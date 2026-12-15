@@ -1,0 +1,52 @@
+; RUN: %nanorust-ir opt --pass cond "%s" | %FileCheck "%s"
+
+; CHECK-LABEL: func f0 "outer"
+; CHECK: block3(v13: i64):
+; CHECK: brif {{v[0-9]+}}, block1({{.*}}), block4
+func f0 "outer" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = iconst.i64 1
+    v3 = iconst.i64 256
+    v20 = iconst.i8 0
+    jump block1(v1, v1)
+block1(v4: i64, v9: i64):
+    v5, v6 = uadd_overflow.i64 v4, v2
+    v7 = icmp uge v4, v1
+    brif v7, block2(v9), block3(v9)
+block2(v10: i64):
+    v11 = iadd.i64 v10, v2
+    v12 = icmp ult v11, v0
+    brif v12, block2(v11), block3(v11)
+block3(v13: i64):
+    v14 = icmp ule v5, v3
+    v15 = icmp eq v6, v20
+    v16 = band.i8 v14, v15
+    brif v16, block1(v5, v13), block4
+block4:
+    return v13
+}
+
+; CHECK-LABEL: func f1 "wrapped"
+; CHECK: icmp ugt v4, v0
+func f1 "wrapped" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 1
+    jump block1(v0, v2, v2)
+block1(v4: i64, v5: i64, v6: i64):
+    v7 = icmp ne v4, v2
+    brif v7, block3, block2
+block2:
+    jump block3
+block3:
+    v8 = icmp ugt v4, v0
+    v9 = zext.i64 v8
+    v10 = iadd.i64 v6, v9
+    v11 = isub.i64 v4, v3
+    v12 = iadd.i64 v5, v3
+    v13 = icmp ult v12, v1
+    brif v13, block1(v11, v12, v10), block4
+block4:
+    return v10
+}

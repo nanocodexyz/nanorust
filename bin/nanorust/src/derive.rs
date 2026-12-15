@@ -10,7 +10,7 @@ pub const NATIVE_FILES_MAX: usize = 4096;
 pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 pub const OUT_DIR_PLACEHOLDER: &str = relocate::OUT_DIR_TOKEN;
 
-pub const DRIVER_VARIABLES: [&str; 55] = [
+pub const DRIVER_VARIABLES: [&str; 71] = [
     "NANORUST_FNCACHE",
     "NANORUST_FNCACHE_SALT",
     "NANORUST_FNCACHE_STATS",
@@ -45,6 +45,12 @@ pub const DRIVER_VARIABLES: [&str; 55] = [
     "NANORUST_REMOTE",
     "NANORUST_REMOTE_PUSH",
     "NANORUST_REMOTE_TOKEN",
+    "NANORUST_REMOTE_TOKEN_FILE",
+    "NANORUST_UPSTREAM_TOKEN",
+    "NANORUST_WRITE_TOKENS",
+    "NANORUST_READ_TOKENS",
+    "NANORUST_TELEMETRY",
+    "NANORUST_TELEMETRY_JSON",
     "NANORUST_NODE_TIER",
     "NANORUST_NODE_DIR",
     "NANORUST_NODE_IDLE_SECONDS",
@@ -66,6 +72,16 @@ pub const DRIVER_VARIABLES: [&str; 55] = [
     "NANORUST_RECORDS_SYSROOT",
     "NANORUST_DRIVER_RETRY",
     "NANORUST_RETRY_LLVM_CRATES",
+    "NANORUST_MAX_THREADS",
+    "NANORUST_ALLOW_THP",
+    "NANORUST_FULL_DEBUG",
+    "NANORUST_CACHED_RUSTC",
+    "NANORUST_CACHED_SYSROOT",
+    "NANORUST_CACHED_VERSION",
+    "NANORUST_CACHED_BACKEND_PATH",
+    "NANORUST_CACHED_BACKEND_DIGEST",
+    "NANORUST_CACHED_LINKER_KEY",
+    "NANORUST_CACHED_LINKER_ID",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,6 +101,9 @@ pub trait Facts {
     fn walk(&self, directory: &str, skip: &[&str]) -> Result<Vec<String>, String>;
     fn identity(&self, digest: &Digest) -> Digest {
         *digest
+    }
+    fn rlib_rmeta_digest(&self, path: &str) -> Option<Digest> {
+        rlib_rmeta_digest(path)
     }
 }
 
@@ -523,4 +542,163 @@ pub fn script_manifest(
         env: env.into_iter().collect(),
         pins,
     })
+}
+
+pub fn rlib_rmeta_digest_bytes(bytes: &[u8]) -> Option<Digest> {
+    if bytes.len() < 8 || &bytes[0..8] != b"!<arch>\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 60 <= bytes.len() {
+        let hdr = &bytes[pos..pos + 60];
+        if &hdr[58..60] != b"`\n" {
+            return None;
+        }
+        let raw_name = std::str::from_utf8(&hdr[0..16]).ok()?.trim_end();
+        let size: usize = std::str::from_utf8(&hdr[48..58]).ok()?.trim().parse().ok()?;
+        let data_start = pos + 60;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > bytes.len() {
+            return None;
+        }
+        let name = raw_name.trim_end_matches('/');
+        if name == "lib.rmeta" {
+            return Some(crate::sha256::digest(&bytes[data_start..data_end]));
+        }
+        if let Some(ext_len_str) = raw_name.strip_prefix("#1/")
+            && let Ok(ext_len) = ext_len_str.trim().parse::<usize>()
+            && ext_len <= size
+        {
+            let ext_name = std::str::from_utf8(&bytes[data_start..data_start + ext_len])
+                .ok()?
+                .trim_end_matches('\0');
+            if ext_name == "lib.rmeta" {
+                return Some(crate::sha256::digest(&bytes[data_start + ext_len..data_end]));
+            }
+        }
+        pos = data_end.checked_add(size & 1)?;
+    }
+    None
+}
+
+fn hash_exact_stream(file: &mut std::fs::File, mut remaining: u64) -> Option<Digest> {
+    use std::io::Read;
+    let mut hasher = crate::sha256::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(buf.len() as u64)).ok()?;
+        file.read_exact(&mut buf[..want]).ok()?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    Some(hasher.finish())
+}
+
+pub fn rlib_rmeta_digest(path: &str) -> Option<Digest> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 8 {
+        return None;
+    }
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).ok()?;
+    if &magic != b"!<arch>\n" {
+        return None;
+    }
+    let mut pos = 8u64;
+    let mut hdr = [0u8; 60];
+    while pos + 60 <= file_len {
+        file.read_exact(&mut hdr).ok()?;
+        if &hdr[58..60] != b"`\n" {
+            return None;
+        }
+        let raw_name = std::str::from_utf8(&hdr[0..16]).ok()?.trim_end();
+        let size: u64 = std::str::from_utf8(&hdr[48..58]).ok()?.trim().parse().ok()?;
+        let data_start = pos + 60;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > file_len {
+            return None;
+        }
+        let name = raw_name.trim_end_matches('/');
+        if name == "lib.rmeta" {
+            return hash_exact_stream(&mut file, size);
+        }
+        if let Some(ext_len_str) = raw_name.strip_prefix("#1/")
+            && let Ok(ext_len) = ext_len_str.trim().parse::<u64>()
+            && ext_len <= size
+        {
+            let mut name_buf = vec![0u8; usize::try_from(ext_len).ok()?];
+            file.read_exact(&mut name_buf).ok()?;
+            let ext_name = std::str::from_utf8(&name_buf).ok()?.trim_end_matches('\0');
+            if ext_name == "lib.rmeta" {
+                return hash_exact_stream(&mut file, size - ext_len);
+            }
+            let rem = (size - ext_len) + (size & 1);
+            file.seek(SeekFrom::Current(i64::try_from(rem).ok()?)).ok()?;
+            pos = data_end + (size & 1);
+            continue;
+        }
+        let step = size + (size & 1);
+        file.seek(SeekFrom::Current(i64::try_from(step).ok()?)).ok()?;
+        pos = data_end + (size & 1);
+    }
+    None
+}
+
+pub fn check_reuse_key(invocation: &Invocation, roots: &Roots, cwd: &str, toolchain: &str, facts: &dyn Facts) -> Result<Digest, String> {
+    assert!(cwd.starts_with('/'));
+    let normalize = |text: &str| roots.normalize(text);
+    let args: Vec<String> = key::check_reuse_args(&invocation.args).iter().map(|arg| normalize(arg)).collect();
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in facts.variables() {
+        if keyed_variable(&name) {
+            env.insert(name, normalize(&value));
+        }
+    }
+    let env: Vec<(String, String)> = env.into_iter().collect();
+    let mut extern_paths: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+    for item in &invocation.externs {
+        if let Some(path) = &item.path {
+            let is_rmeta = path.ends_with(".rmeta");
+            match extern_paths.get(item.name.as_str()) {
+                Some(&(_, true)) if !is_rmeta => {}
+                _ => {
+                    extern_paths.insert(item.name.as_str(), (path.as_str(), is_rmeta));
+                }
+            }
+        }
+    }
+    let mut externs: BTreeMap<String, Digest> = BTreeMap::new();
+    for (name, (path, _)) in extern_paths {
+        let real = absolute(cwd, path);
+        let digest = if real.ends_with(".rlib") {
+            match facts.rlib_rmeta_digest(&real) {
+                Some(digest) => digest,
+                None => facts.digest(&real).map_err(|error| format!("extern {name}: {error}"))?,
+            }
+        } else {
+            facts.digest(&real).map_err(|error| format!("extern {name}: {error}"))?
+        };
+        externs.insert(name.to_string(), digest);
+    }
+    let externs: Vec<(String, Digest)> = externs.into_iter().collect();
+    let mut inputs: Vec<(String, Digest)> = Vec::new();
+    for manifest in [facts.variable("CARGO_MANIFEST_PATH"), Some(format!("{cwd}/Cargo.toml"))]
+        .into_iter()
+        .flatten()
+    {
+        if facts.kind(&manifest) == Kind::File {
+            inputs.push((normalize(&manifest), facts.digest(&manifest)?));
+        }
+    }
+    let normalized_cwd = normalize(cwd);
+    Ok(key::check_reuse_key(&key::CheckReuseKeyInput {
+        toolchain,
+        args: &args,
+        cwd: &normalized_cwd,
+        env: &env,
+        externs: &externs,
+        inputs: &inputs,
+    }))
 }

@@ -518,3 +518,200 @@ pub fn action_blobs(bytes: &[u8]) -> Option<Vec<Digest>> {
         .ok()
         .map(|run| run.files.iter().map(|file| file.digest).collect())
 }
+
+pub fn check_reuse_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut extern_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if matches!(arg, "--color" | "--diagnostic-width" | "--emit" | "--out-dir") {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("--color=")
+            || arg.starts_with("--diagnostic-width=")
+            || arg.starts_with("--emit=")
+            || arg.starts_with("--out-dir=")
+        {
+            index += 1;
+            continue;
+        }
+        if arg == "-C" && index + 1 < args.len() {
+            let value = args[index + 1].as_str();
+            if is_check_ignored_codegen(value) {
+                index += 2;
+                continue;
+            }
+            out.push(args[index].clone());
+            out.push(args[index + 1].clone());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-C")
+            && !value.is_empty()
+            && is_check_ignored_codegen(value)
+        {
+            index += 1;
+            continue;
+        }
+        if arg == "-Z" && index + 1 < args.len() {
+            let value = args[index + 1].as_str();
+            if is_check_ignored_unstable(value) {
+                index += 2;
+                continue;
+            }
+            out.push(args[index].clone());
+            out.push(args[index + 1].clone());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-Z")
+            && !value.is_empty()
+            && is_check_ignored_unstable(value)
+        {
+            index += 1;
+            continue;
+        }
+        if arg == "--extern" && index + 1 < args.len() {
+            let spec = args[index + 1].as_str();
+            let name = spec.split_once('=').map_or(spec, |(name, _)| name);
+            extern_names.insert(name);
+            index += 2;
+            continue;
+        }
+        if let Some(spec) = arg.strip_prefix("--extern=") {
+            let name = spec.split_once('=').map_or(spec, |(name, _)| name);
+            extern_names.insert(name);
+            index += 1;
+            continue;
+        }
+        if arg == "-L" && index + 1 < args.len() {
+            if args[index + 1].starts_with("dependency=") {
+                index += 2;
+                continue;
+            }
+            out.push(args[index].clone());
+            out.push(args[index + 1].clone());
+            index += 2;
+            continue;
+        }
+        if arg.starts_with("-Ldependency=") {
+            index += 1;
+            continue;
+        }
+        out.push(args[index].clone());
+        index += 1;
+    }
+    for name in extern_names {
+        out.push("--extern".to_string());
+        out.push(name.to_string());
+    }
+    out
+}
+
+fn is_check_ignored_codegen(value: &str) -> bool {
+    let name = value.split_once('=').map_or(value, |(name, _)| name);
+    matches!(
+        name,
+        "metadata"
+            | "extra-filename"
+            | "incremental"
+            | "codegen-units"
+            | "embed-bitcode"
+            | "split-debuginfo"
+            | "debuginfo"
+            | "strip"
+            | "lto"
+            | "linker"
+            | "link-arg"
+            | "link-args"
+    )
+}
+
+fn is_check_ignored_unstable(value: &str) -> bool {
+    let name = value.split_once('=').map_or(value, |(name, _)| name);
+    matches!(name, "embed-metadata")
+}
+
+pub struct CheckReuseKeyInput<'a> {
+    pub toolchain: &'a str,
+    pub args: &'a [String],
+    pub cwd: &'a str,
+    pub env: &'a [(String, String)],
+    pub externs: &'a [(String, Digest)],
+    pub inputs: &'a [(String, Digest)],
+}
+
+pub fn check_reuse_key(input: &CheckReuseKeyInput<'_>) -> Digest {
+    let mut hasher = Sha256::new();
+    hasher.field("schema", SCHEMA.as_bytes());
+    hasher.field("kind", b"check-reuse-v1");
+    hasher.field("toolchain", input.toolchain.as_bytes());
+    hasher.field("args", &(input.args.len() as u64).to_le_bytes());
+    for arg in input.args {
+        hasher.field("arg", arg.as_bytes());
+    }
+    hasher.field("cwd", input.cwd.as_bytes());
+    assert!(input.env.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    hasher.field("env", &(input.env.len() as u64).to_le_bytes());
+    for (name, value) in input.env {
+        hasher.field("env-name", name.as_bytes());
+        hasher.field("env-value", value.as_bytes());
+    }
+    hasher.field("externs", &(input.externs.len() as u64).to_le_bytes());
+    for (name, digest) in input.externs {
+        hasher.field("extern-name", name.as_bytes());
+        hasher.field("extern-digest", &digest.0);
+    }
+    hasher.field("inputs", &(input.inputs.len() as u64).to_le_bytes());
+    for (path, digest) in input.inputs {
+        hasher.field("input-path", path.as_bytes());
+        hasher.field("input-digest", &digest.0);
+    }
+    hasher.finish()
+}
+
+const CHECK_INDEX_HEADER: &str = "nanorust-check-index v1";
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CheckIndexEntry {
+    pub pre_key: Digest,
+    pub manifest: Digest,
+    pub action_key: Digest,
+    pub build_stem: String,
+    pub build_out_dir: String,
+}
+
+impl CheckIndexEntry {
+    pub fn encode(&self) -> String {
+        assert!(!self.build_stem.contains('\n') && !self.build_out_dir.contains('\n'));
+        format!(
+            "{CHECK_INDEX_HEADER}\n{}\n{}\n{}\n{}\n{}\n",
+            self.pre_key.hex(),
+            self.manifest.hex(),
+            self.action_key.hex(),
+            self.build_stem,
+            self.build_out_dir,
+        )
+    }
+
+    pub fn decode(text: &str) -> Result<Self, RecordError> {
+        let mut lines = text.lines();
+        if lines.next() != Some(CHECK_INDEX_HEADER) {
+            return Err(RecordError::Header);
+        }
+        let pre_key = lines.next().and_then(Digest::from_hex).ok_or(RecordError::Digest(2))?;
+        let manifest = lines.next().and_then(Digest::from_hex).ok_or(RecordError::Digest(3))?;
+        let action_key = lines.next().and_then(Digest::from_hex).ok_or(RecordError::Digest(4))?;
+        let build_stem = lines.next().filter(|s| !s.is_empty()).ok_or(RecordError::Line(5))?.to_string();
+        let build_out_dir = lines.next().filter(|s| !s.is_empty()).ok_or(RecordError::Line(6))?.to_string();
+        Ok(Self {
+            pre_key,
+            manifest,
+            action_key,
+            build_stem,
+            build_out_dir,
+        })
+    }
+}

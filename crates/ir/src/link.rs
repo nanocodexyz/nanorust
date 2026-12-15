@@ -79,7 +79,15 @@ fn remap_body(body: &mut Body, funcs: &IndexSlice<FuncId, FuncId>, datas: &Index
     }
 }
 
-pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> Result<Module, LinkError> {
+pub fn link_modules_owned_threads(modules: Vec<Module>, threads: usize) -> Result<Module, LinkError> {
+    link(modules, threads, true)
+}
+
+pub fn link_linked_modules_owned(modules: Vec<Module>) -> Result<Module, LinkError> {
+    link(modules, 1, false)
+}
+
+fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Result<Module, LinkError> {
     assert!(threads >= 1);
     if modules.len() > LINK_MODULES_MAX {
         return Err(LinkError::TooManyModules { count: modules.len() });
@@ -113,8 +121,20 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
     out.datas.reserve(data_total / 2);
     let mut func_source: IndexVec<FuncId, Option<(usize, FuncId)>> = IndexVec::with_capacity(func_total / 2);
     let mut data_source: IndexVec<DataId, Option<(usize, DataId)>> = IndexVec::with_capacity(data_total / 2);
+    let mut func_order = Vec::new();
     for (module_index, module) in modules.iter_mut().enumerate() {
-        for (index, function) in module.funcs.iter_enumerated_mut() {
+        let base = func_map.len();
+        func_map.resize(base + module.funcs.len(), FuncId::new(0));
+        func_order.clear();
+        func_order.extend(module.funcs.indices());
+        if imports_by_name {
+            func_order.sort_by_key(|&index| {
+                let function = &module.funcs[index];
+                (function.linkage == Linkage::Import).then_some(function.name.as_str())
+            });
+        }
+        for &index in &func_order {
+            let function = &mut module.funcs[index];
             if function.linkage == Linkage::Local {
                 let name = if !taken.contains_key(&function.name) {
                     std::mem::take(&mut function.name)
@@ -133,7 +153,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                 });
                 taken.insert(name, ());
                 func_source.push(Some((module_index, index)));
-                func_map.push(id);
+                func_map[base + index.index()] = id;
                 continue;
             }
             match names.get(&function.name) {
@@ -158,7 +178,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                             });
                         }
                     }
-                    func_map.push(id);
+                    func_map[base + index.index()] = id;
                 }
                 Some(SymbolRef::Data(_)) => {
                     return Err(LinkError::KindMismatch {
@@ -179,7 +199,7 @@ pub fn link_modules_owned_threads(mut modules: Vec<Module>, threads: usize) -> R
                     });
                     names.insert(name, SymbolRef::Func(id));
                     func_source.push((function.linkage != Linkage::Import).then_some((module_index, index)));
-                    func_map.push(id);
+                    func_map[base + index.index()] = id;
                 }
             }
         }

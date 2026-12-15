@@ -2,7 +2,10 @@ mod elf;
 mod macho;
 pub mod read;
 pub mod sim;
+pub mod strip;
 pub mod unwind;
+
+pub use strip::{StripOptions, strip_elf_object};
 
 use nanorust_index::Idx;
 use std::collections::HashMap;
@@ -19,7 +22,7 @@ pub fn arm_macho_fnid_name_mismatch(armed: bool) {
 
 pub const SECTION_COUNT_MAX: usize = 1 << 24;
 pub const SYMBOL_COUNT_MAX: usize = 1 << 28;
-pub const SECTION_ALIGN_MAX_BYTES: u64 = 1 << 16;
+pub const SECTION_ALIGN_MAX_BYTES: u64 = 1 << 29;
 pub const SECTION_SIZE_MAX_BYTES: u64 = 1 << 40;
 const IMPORT_RESERVE_FRACTION: usize = 4;
 
@@ -910,7 +913,7 @@ impl Object {
             let mask = table.buckets.len().saturating_sub(1);
             for index in 0..total_syms {
                 let symbol = sym_at(index);
-                if symbol.name.is_empty() {
+                if symbol.name.is_empty() || symbol.name == "\u{1}" {
                     return Err(ObjectError::EmptySymbolName);
                 }
                 match symbol.definition {

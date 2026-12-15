@@ -692,7 +692,21 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
     let undefined_count = undefined.len() as u32;
     let all: Vec<Entry> = locals.into_iter().chain(externals).chain(undefined).collect();
     let mut symbol_number = vec![0u32; object.symbols.len()];
-    let mut atoms: Vec<Vec<(u64, u32)>> = merged.iter().map(|_| Vec::new()).collect();
+    let mut atom_counts = vec![0usize; merged.len()];
+    for entry in &all {
+        match entry.source {
+            Some(index) => {
+                if symbol_section[index] != usize::MAX {
+                    atom_counts[symbol_section[index]] += 1;
+                }
+            }
+            None => {
+                let at = (0..merged.len()).find(|&at| number[at] == entry.section).unwrap_or(0);
+                atom_counts[at] += 1;
+            }
+        }
+    }
+    let mut atoms: Vec<Vec<(u64, u32)>> = atom_counts.into_iter().map(Vec::with_capacity).collect();
     for (position, entry) in all.iter().enumerate() {
         match entry.source {
             Some(index) => {
@@ -721,7 +735,19 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
             }
         })
         .collect();
-    let mut records: Vec<Vec<Record>> = merged.iter().map(|_| Vec::new()).collect();
+    let mut record_counts = vec![0usize; merged.len()];
+    for (index, section) in object.sections.iter().enumerate() {
+        let at = piece_merged[index];
+        for relocation in &section.relocations {
+            let extra = match relocation.kind {
+                RelocKind::Pc32 | RelocKind::Pc64 => 2,
+                RelocKind::Abs64 => 1,
+                _ => 1 + usize::from(relocation.addend != 0),
+            };
+            record_counts[at] += extra;
+        }
+    }
+    let mut records: Vec<Vec<Record>> = record_counts.into_iter().map(Vec::with_capacity).collect();
     for (index, section) in object.sections.iter().enumerate() {
         let at = piece_merged[index];
         let base = piece_offset[index];

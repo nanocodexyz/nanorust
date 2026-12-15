@@ -1,0 +1,46 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "panic_bounds" import default c () -> ()
+
+; CHECK-LABEL: func f1 "clamped_strided_scan"
+; CHECK-NOT: call f0
+func f1 "clamped_strided_scan" export default c (ptr, i64) -> (i64) {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 60000
+    v3 = icmp ugt v1, v2
+    v4 = select.i64 v3, v2, v1
+    v5 = iconst.i64 2
+    v6 = iconst.i64 0
+    v7 = icmp ule v5, v4
+    brif v7, block1(v6, v6), block5(v6)
+block1(v8: i64, v9: i64):
+    v10 = icmp ult v8, v1
+    brif v10, block2, block6
+block2:
+    v11 = iconst.i64 3
+    v12 = ishl.i64 v8, v11
+    v27 = bitcast.ptr v12
+    v13 = iadd.ptr v0, v27
+    v14 = load.i64 [v13 + 0] align 8
+    v15 = iconst.i64 1
+    v16 = iadd.i64 v8, v15
+    v17 = icmp ult v16, v1
+    brif v17, block3, block6
+block3:
+    v18 = ishl.i64 v16, v11
+    v28 = bitcast.ptr v18
+    v19 = iadd.ptr v0, v28
+    v20 = load.i64 [v19 + 0] align 8
+    v21 = iadd.i64 v14, v20
+    v22 = iadd.i64 v9, v21
+    v23 = iadd.i64 v8, v5
+    v24 = iadd.i64 v23, v5
+    v25 = icmp ule v24, v4
+    brif v25, block1(v23, v22), block5(v22)
+block5(v26: i64):
+    return v26
+block6:
+    call f0()
+    unreachable
+}

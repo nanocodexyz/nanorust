@@ -1276,7 +1276,7 @@ fn check_resolution(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path,
         edition: Edition::E2024,
         file_name: "resolve.rs",
         crate_name: "resolve",
-        cfg: nanorust_syntax::expand::HOST_CFG,
+        cfg: &rustc_cfg(rustc),
         env: Some(&[]),
         library: Some(library),
         read: None,
@@ -1420,6 +1420,38 @@ fn check_resolution(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path,
 
 static STANDARD_LIBRARY: std::sync::OnceLock<nanorust_syntax::expand::Library> = std::sync::OnceLock::new();
 
+static RUSTC_CFG: std::sync::OnceLock<Vec<(String, Option<String>)>> = std::sync::OnceLock::new();
+
+fn rustc_cfg(rustc: &Path) -> Vec<(&'static str, Option<&'static str>)> {
+    let entries = RUSTC_CFG.get_or_init(|| {
+        let Ok(output) = Command::new(rustc).args(["--print", "cfg"]).output() else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() {
+                    return None;
+                }
+                if let Some((key, value)) = line.split_once('=') {
+                    let unquoted = value.trim().trim_matches('"').to_string();
+                    Some((key.trim().to_string(), Some(unquoted)))
+                } else {
+                    Some((line.to_string(), None))
+                }
+            })
+            .collect()
+    });
+    if entries.is_empty() {
+        return nanorust_syntax::expand::HOST_CFG.to_vec();
+    }
+    entries.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect()
+}
+
 fn standard_library(rustc: &Path) -> &'static nanorust_syntax::expand::Library {
     STANDARD_LIBRARY.get_or_init(|| {
         let sysroot = Command::new(rustc)
@@ -1541,7 +1573,7 @@ fn check_std_expansion(seed: u64, rustc: &Path, dir: &Path, source: &str, stats:
         edition: Edition::E2024,
         file_name: "program.rs",
         crate_name: "program",
-        cfg: nanorust_syntax::expand::HOST_CFG,
+        cfg: &rustc_cfg(rustc),
         env: Some(&[]),
         library: Some(library),
         read: None,
@@ -1773,7 +1805,7 @@ fn check_cross_crate(seed: u64, rustc: &Path, plugin: Option<&Path>, work: &Path
         edition: Edition::E2024,
         file_name: "crossbin.rs",
         crate_name: "crossbin",
-        cfg: nanorust_syntax::expand::HOST_CFG,
+        cfg: &rustc_cfg(rustc),
         env: Some(&[]),
         library: Some(&library),
         read: None,

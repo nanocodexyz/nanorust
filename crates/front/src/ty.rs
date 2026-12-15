@@ -2,6 +2,12 @@ use nanorust_index::{Idx, IndexVec};
 use nanorust_ir::FastSet;
 
 pub const FN_PTR_VARIADIC: u32 = 4;
+pub const SCRATCH_BIT: u32 = 1u32 << 31;
+pub const SCRATCH_TYS_MAX: usize = 1 << 28;
+pub const SCRATCH_ARGS_MAX: usize = 1 << 28;
+const SCRATCH_BUCKETS_INIT: usize = 512;
+const SCRATCH_BUCKETS_SHRINK_MAX: usize = 4096;
+const SCRATCH_VEC_SHRINK_MAX: usize = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Ty(pub u32);
@@ -9,8 +15,26 @@ pub struct Ty(pub u32);
 impl Ty {
     pub const NONE: Ty = Ty(u32::MAX);
 
+    #[inline]
     pub fn is_none(self) -> bool {
         self.0 == u32::MAX
+    }
+
+    #[inline]
+    pub fn is_scratch(self) -> bool {
+        self.0 != u32::MAX && (self.0 & SCRATCH_BIT) != 0
+    }
+
+    #[inline]
+    pub fn scratch_index(self) -> usize {
+        assert!(self.is_scratch(), "expected scratch type");
+        (self.0 & !SCRATCH_BIT) as usize
+    }
+
+    #[inline]
+    pub fn from_scratch_index(index: usize) -> Ty {
+        assert!(index < SCRATCH_TYS_MAX, "scratch type index out of bounds");
+        Ty((index as u32) | SCRATCH_BIT)
     }
 }
 
@@ -165,12 +189,199 @@ impl K {
 pub const TYS_MAX: usize = 1 << 28;
 pub const ARGS_MAX: usize = 1 << 28;
 
-const FLAG_PARAM: u8 = 1;
-const FLAG_INFER: u8 = 2;
-const FLAG_ALIAS: u8 = 4;
-const FLAG_OPAQUE: u8 = 8;
-const FLAG_ERROR: u8 = 16;
-const FLAG_DYN: u8 = 32;
+pub const FLAG_PARAM: u8 = 1;
+pub const FLAG_INFER: u8 = 2;
+pub const FLAG_ALIAS: u8 = 4;
+pub const FLAG_OPAQUE: u8 = 8;
+pub const FLAG_ERROR: u8 = 16;
+pub const FLAG_DYN: u8 = 32;
+
+pub struct ScratchTys {
+    pub kind: Vec<K>,
+    pub a: Vec<u32>,
+    pub b: Vec<u32>,
+    pub args_start: Vec<u32>,
+    pub args: Vec<Ty>,
+    flags: Vec<u8>,
+    hashes: Vec<u64>,
+    buckets: Vec<u32>,
+    pub dyn_hashes: Vec<u128>,
+    pub dyn_preds: Vec<Vec<crate::deps::DynPred>>,
+    dyn_index: nanorust_ir::FastMap<u128, u32>,
+    var_slots: Vec<Ty>,
+}
+
+impl Default for ScratchTys {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScratchTys {
+    pub fn new() -> Self {
+        let mut args_start = Vec::with_capacity(129);
+        args_start.push(0);
+        Self {
+            kind: Vec::with_capacity(128),
+            a: Vec::with_capacity(128),
+            b: Vec::with_capacity(128),
+            args_start,
+            args: Vec::with_capacity(256),
+            flags: Vec::with_capacity(128),
+            hashes: Vec::with_capacity(128),
+            buckets: vec![u32::MAX; SCRATCH_BUCKETS_INIT],
+            dyn_hashes: Vec::new(),
+            dyn_preds: Vec::new(),
+            dyn_index: nanorust_ir::FastMap::default(),
+            var_slots: Vec::with_capacity(192),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.kind.clear();
+        self.a.clear();
+        self.b.clear();
+        self.args_start.clear();
+        self.args_start.push(0);
+        self.args.clear();
+        self.flags.clear();
+        self.hashes.clear();
+        if self.buckets.len() > SCRATCH_BUCKETS_SHRINK_MAX {
+            self.buckets = vec![u32::MAX; SCRATCH_BUCKETS_INIT];
+        } else {
+            self.buckets.fill(u32::MAX);
+        }
+        if self.kind.capacity() > SCRATCH_VEC_SHRINK_MAX {
+            self.kind.shrink_to(512);
+            self.a.shrink_to(512);
+            self.b.shrink_to(512);
+            self.args_start.shrink_to(513);
+            self.flags.shrink_to(512);
+            self.hashes.shrink_to(512);
+        }
+        if self.args.capacity() > SCRATCH_VEC_SHRINK_MAX * 2 {
+            self.args.shrink_to(1024);
+        }
+        self.dyn_hashes.clear();
+        self.dyn_preds.clear();
+        self.dyn_index.clear();
+        self.var_slots.clear();
+        if self.var_slots.capacity() > SCRATCH_VEC_SHRINK_MAX {
+            self.var_slots.shrink_to(384);
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.kind.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.kind.is_empty()
+    }
+
+    #[inline]
+    fn args_at(&self, index: usize) -> &[Ty] {
+        &self.args[self.args_start[index] as usize..self.args_start[index + 1] as usize]
+    }
+
+    fn grow_buckets(&mut self) {
+        let new_len = self.buckets.len() * 2;
+        let mask = new_len - 1;
+        let mut new_buckets = vec![u32::MAX; new_len];
+        for (id, &h) in self.hashes.iter().enumerate() {
+            let mut slot = (h as usize) & mask;
+            while new_buckets[slot] != u32::MAX {
+                slot = (slot + 1) & mask;
+            }
+            new_buckets[slot] = id as u32;
+        }
+        self.buckets = new_buckets;
+    }
+
+    #[inline]
+    pub fn intern_var(&mut self, kind: K, index: u32) -> Ty {
+        let k_off = match kind {
+            K::Var => 0usize,
+            K::IntVar => 1usize,
+            K::FloatVar => 2usize,
+            _ => unreachable!(),
+        };
+        let slot = (index as usize) * 3 + k_off;
+        if slot < self.var_slots.len() {
+            let cached = self.var_slots[slot];
+            if !cached.is_none() {
+                return cached;
+            }
+        }
+        let ty = self.intern(kind, index, 0, &[], FLAG_INFER, 0);
+        if slot >= self.var_slots.len() {
+            self.var_slots.resize(slot + 1, Ty::NONE);
+        }
+        self.var_slots[slot] = ty;
+        ty
+    }
+
+    pub fn intern(&mut self, kind: K, a: u32, b: u32, args: &[Ty], flag: u8, extra_flags: u8) -> Ty {
+        assert!(flag & FLAG_INFER != 0, "scratch intern requires FLAG_INFER");
+        let mut hash = mix(0xcbf2_9ce4_8422_2325, kind as u64);
+        hash = mix(hash, a as u64);
+        hash = mix(hash, b as u64);
+        for arg in args {
+            hash = mix(hash, arg.0 as u64);
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == u32::MAX {
+                break;
+            }
+            let index = entry as usize;
+            if self.hashes[index] == hash
+                && self.kind[index] == kind
+                && self.a[index] == a
+                && self.b[index] == b
+                && self.args_at(index) == args
+            {
+                if extra_flags != 0 {
+                    self.flags[index] |= extra_flags;
+                }
+                return Ty::from_scratch_index(index);
+            }
+            slot = (slot + 1) & mask;
+        }
+        assert!(self.kind.len() < SCRATCH_TYS_MAX, "scratch type table full");
+        assert!(self.args.len() + args.len() < SCRATCH_ARGS_MAX, "scratch type argument table full");
+        let id = self.kind.len();
+        self.kind.push(kind);
+        self.a.push(a);
+        self.b.push(b);
+        self.args.extend_from_slice(args);
+        self.args_start.push(self.args.len() as u32);
+        self.flags.push(flag);
+        self.hashes.push(hash);
+        if (id + 1) * 8 >= self.buckets.len() * 5 {
+            self.grow_buckets();
+        } else {
+            self.buckets[slot] = id as u32;
+        }
+        Ty::from_scratch_index(id)
+    }
+
+    pub fn intern_dyn_preds(&mut self, hash: u128, preds: Vec<crate::deps::DynPred>) -> u32 {
+        if let Some(&existing) = self.dyn_index.get(&hash) {
+            return existing | SCRATCH_BIT;
+        }
+        let next = self.dyn_hashes.len() as u32;
+        assert!((next as usize) < SCRATCH_TYS_MAX, "scratch dyn table full");
+        self.dyn_hashes.push(hash);
+        self.dyn_preds.push(preds);
+        self.dyn_index.insert(hash, next);
+        next | SCRATCH_BIT
+    }
+}
 
 pub struct Tys {
     pub kind: IndexVec<Ty, K>,
@@ -182,6 +393,25 @@ pub struct Tys {
     hashes: IndexVec<Ty, u64>,
     buckets: Vec<u32>,
     pub opaque_defs: FastSet<u32>,
+    scratch: Option<Box<ScratchTys>>,
+}
+
+impl Clone for Tys {
+    fn clone(&self) -> Self {
+        assert!(self.scratch.is_none(), "cannot clone Tys with active scratch overlay");
+        Self {
+            kind: self.kind.clone(),
+            a: self.a.clone(),
+            b: self.b.clone(),
+            args_start: self.args_start.clone(),
+            args: self.args.clone(),
+            flags: self.flags.clone(),
+            hashes: self.hashes.clone(),
+            buckets: self.buckets.clone(),
+            opaque_defs: self.opaque_defs.clone(),
+            scratch: None,
+        }
+    }
 }
 
 #[inline]
@@ -205,6 +435,7 @@ impl Default for Tys {
             hashes: IndexVec::with_capacity(1024),
             buckets: vec![u32::MAX; 4096],
             opaque_defs: FastSet::default(),
+            scratch: None,
         };
         for kind in [
             K::Bool,
@@ -281,7 +512,94 @@ impl Tys {
         self.buckets = new_buckets;
     }
 
-    pub fn intern(&mut self, kind: K, a: u32, b: u32, args: &[Ty]) -> Ty {
+    pub fn attach_scratch(&mut self, mut scratch: Box<ScratchTys>) {
+        assert!(self.scratch.is_none(), "scratch overlay already attached");
+        scratch.clear();
+        self.scratch = Some(scratch);
+    }
+
+    pub fn detach_scratch(&mut self) -> Option<Box<ScratchTys>> {
+        self.scratch.take().map(|mut s| {
+            s.clear();
+            s
+        })
+    }
+
+    #[inline]
+    pub fn has_scratch(&self) -> bool {
+        self.scratch.is_some()
+    }
+
+    #[inline]
+    pub fn scratch_len(&self) -> usize {
+        self.scratch.as_ref().map_or(0, |s| s.len())
+    }
+
+    #[inline]
+    pub fn scratch_dyn_preds(&self, dyn_id: u32) -> Option<&[crate::deps::DynPred]> {
+        if (dyn_id & SCRATCH_BIT) == 0 {
+            return None;
+        }
+        let idx = (dyn_id & !SCRATCH_BIT) as usize;
+        self.scratch.as_ref()?.dyn_preds.get(idx).map(Vec::as_slice)
+    }
+
+    pub fn intern_scratch_dyn_preds(&mut self, hash: u128, preds: Vec<crate::deps::DynPred>) -> u32 {
+        self.scratch
+            .as_mut()
+            .expect("scratch overlay required for scratch dyn")
+            .intern_dyn_preds(hash, preds)
+    }
+
+    #[inline]
+    fn compute_flag(&self, kind: K, a: u32, b: u32, args: &[Ty], extra_flags: u8) -> u8 {
+        let mut flag = extra_flags
+            | match kind {
+                K::Param => FLAG_PARAM,
+                K::Var | K::IntVar | K::FloatVar => FLAG_INFER,
+                K::Alias => FLAG_ALIAS,
+                K::Error => FLAG_ERROR,
+                K::Adt => {
+                    if !self.opaque_defs.is_empty() && self.opaque_defs.contains(&a) {
+                        FLAG_OPAQUE
+                    } else {
+                        0
+                    }
+                }
+                K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.flags_of(Ty(a)),
+                K::ArrayConst => self.flags_of(Ty(a)) | self.flags_of(Ty(b)),
+                K::Dyn => FLAG_DYN,
+                _ => 0,
+            };
+        for &arg in args {
+            flag |= self.flags_of(arg);
+        }
+        flag
+    }
+
+    fn intern_with_flags(&mut self, kind: K, a: u32, b: u32, args: &[Ty], extra_flags: u8) -> Ty {
+        let mut precomputed_flag = None;
+        if self.scratch.is_some() {
+            let flag = self.compute_flag(kind, a, b, args, extra_flags);
+            if (flag & FLAG_INFER) != 0
+                && let Some(scratch) = self.scratch.as_mut()
+            {
+                return scratch.intern(kind, a, b, args, flag, extra_flags);
+            }
+            if matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice | K::ArrayConst) {
+                assert!(!Ty(a).is_scratch(), "concrete type references scratch inner");
+            }
+            if kind == K::ArrayConst {
+                assert!(!Ty(b).is_scratch(), "concrete array const references scratch len");
+            }
+            if kind == K::Dyn {
+                assert!((a & SCRATCH_BIT) == 0, "concrete dyn references scratch dyn_id");
+            }
+            for &arg in args {
+                assert!(!arg.is_scratch(), "concrete type references scratch arg");
+            }
+            precomputed_flag = Some(flag);
+        }
         let mut hash = mix(0xcbf2_9ce4_8422_2325, kind as u64);
         hash = mix(hash, a as u64);
         hash = mix(hash, b as u64);
@@ -295,34 +613,23 @@ impl Tys {
             if entry == u32::MAX {
                 break;
             }
-            let ty = Ty(entry);
-            if self.hashes[ty] == hash && self.kind[ty] == kind && self.a[ty] == a && self.b[ty] == b && self.args_of(ty) == args {
-                return ty;
+            let index = entry as usize;
+            if self.hashes[Ty::new(index)] == hash
+                && self.kind[Ty::new(index)] == kind
+                && self.a[Ty::new(index)] == a
+                && self.b[Ty::new(index)] == b
+                && self.args_of(Ty(entry)) == args
+            {
+                if extra_flags != 0 {
+                    self.flags[Ty::new(index)] |= extra_flags;
+                }
+                return Ty(entry);
             }
             slot = (slot + 1) & mask;
         }
         assert!(self.kind.len() < TYS_MAX, "type table full");
         assert!(self.args.len() + args.len() < ARGS_MAX, "type argument table full");
-        let mut flag = match kind {
-            K::Param => FLAG_PARAM,
-            K::Var | K::IntVar | K::FloatVar => FLAG_INFER,
-            K::Alias => FLAG_ALIAS,
-            K::Error => FLAG_ERROR,
-            K::Adt => {
-                if !self.opaque_defs.is_empty() && self.opaque_defs.contains(&a) {
-                    FLAG_OPAQUE
-                } else {
-                    0
-                }
-            }
-            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.flags[Ty(a)],
-            K::ArrayConst => self.flags[Ty(a)] | self.flags[Ty(b)],
-            K::Dyn => FLAG_DYN,
-            _ => 0,
-        };
-        for arg in args {
-            flag |= self.flags[*arg];
-        }
+        let flag = precomputed_flag.unwrap_or_else(|| self.compute_flag(kind, a, b, args, extra_flags));
         let id = self.kind.len() as u32;
         self.kind.push(kind);
         self.a.push(a);
@@ -339,25 +646,51 @@ impl Tys {
         Ty(id)
     }
 
+    pub fn intern(&mut self, kind: K, a: u32, b: u32, args: &[Ty]) -> Ty {
+        self.intern_with_flags(kind, a, b, args, 0)
+    }
+
+    #[inline]
     pub fn kind(&self, ty: Ty) -> K {
-        self.kind[ty]
+        if (ty.0 & SCRATCH_BIT) != 0 {
+            self.scratch.as_ref().expect("scratch overlay missing").kind[ty.scratch_index()]
+        } else {
+            self.kind[ty]
+        }
     }
 
+    #[inline]
     pub fn a(&self, ty: Ty) -> u32 {
-        self.a[ty]
+        if (ty.0 & SCRATCH_BIT) != 0 {
+            self.scratch.as_ref().expect("scratch overlay missing").a[ty.scratch_index()]
+        } else {
+            self.a[ty]
+        }
     }
 
+    #[inline]
     pub fn b(&self, ty: Ty) -> u32 {
-        self.b[ty]
+        if (ty.0 & SCRATCH_BIT) != 0 {
+            self.scratch.as_ref().expect("scratch overlay missing").b[ty.scratch_index()]
+        } else {
+            self.b[ty]
+        }
     }
 
+    #[inline]
     pub fn inner(&self, ty: Ty) -> Ty {
-        Ty(self.a[ty])
+        Ty(self.a(ty))
     }
 
+    #[inline]
     pub fn args_of(&self, ty: Ty) -> &[Ty] {
-        let index = ty.0 as usize;
-        &self.args[self.args_start[index] as usize..self.args_start[index + 1] as usize]
+        if (ty.0 & SCRATCH_BIT) != 0 {
+            let s = self.scratch.as_ref().expect("scratch overlay missing");
+            s.args_at(ty.scratch_index())
+        } else {
+            let index = ty.0 as usize;
+            &self.args[self.args_start[index] as usize..self.args_start[index + 1] as usize]
+        }
     }
 
     pub fn arg(&self, ty: Ty, index: usize) -> Ty {
@@ -415,55 +748,61 @@ impl Tys {
         self.intern(K::Param, index, 0, &[])
     }
 
+    #[inline]
     pub fn var(&mut self, kind: K, index: u32) -> Ty {
         assert!(kind.is_infer());
+        if let Some(scratch) = self.scratch.as_mut() {
+            return scratch.intern_var(kind, index);
+        }
         self.intern(kind, index, 0, &[])
     }
 
     #[inline]
     pub fn has_param(&self, ty: Ty) -> bool {
-        self.flags[ty] & FLAG_PARAM != 0
+        self.flags_of(ty) & FLAG_PARAM != 0
     }
 
     #[inline]
     pub fn has_infer(&self, ty: Ty) -> bool {
-        self.flags[ty] & FLAG_INFER != 0
+        self.flags_of(ty) & FLAG_INFER != 0
     }
 
     #[inline]
     pub fn has_alias(&self, ty: Ty) -> bool {
-        self.flags[ty] & FLAG_ALIAS != 0
+        self.flags_of(ty) & FLAG_ALIAS != 0
     }
 
     #[inline]
     pub fn has_infer_or_alias(&self, ty: Ty) -> bool {
-        self.flags[ty] & (FLAG_INFER | FLAG_ALIAS) != 0
+        self.flags_of(ty) & (FLAG_INFER | FLAG_ALIAS) != 0
     }
 
     #[inline]
     pub fn has_alias_or_opaque(&self, ty: Ty) -> bool {
-        self.flags[ty] & (FLAG_ALIAS | FLAG_OPAQUE) != 0
+        self.flags_of(ty) & (FLAG_ALIAS | FLAG_OPAQUE) != 0
     }
 
     #[inline]
     pub fn has_infer_or_error(&self, ty: Ty) -> bool {
-        self.flags[ty] & (FLAG_INFER | FLAG_ERROR) != 0
+        self.flags_of(ty) & (FLAG_INFER | FLAG_ERROR) != 0
     }
 
     #[inline]
     pub fn has_dyn(&self, ty: Ty) -> bool {
-        self.flags[ty] & FLAG_DYN != 0
+        self.flags_of(ty) & FLAG_DYN != 0
     }
 
     #[inline]
     pub fn flags_of(&self, ty: Ty) -> u8 {
-        self.flags[ty]
+        if (ty.0 & SCRATCH_BIT) != 0 {
+            self.scratch.as_ref().expect("scratch overlay missing").flags[ty.scratch_index()]
+        } else {
+            self.flags[ty]
+        }
     }
 
     pub fn dyn_ty(&mut self, dyn_id: u32, extra_flags: u8) -> Ty {
-        let ty = self.intern(K::Dyn, dyn_id, 0, &[]);
-        self.flags[ty] |= extra_flags | FLAG_DYN;
-        ty
+        self.intern_with_flags(K::Dyn, dyn_id, 0, &[], extra_flags | FLAG_DYN)
     }
 
     pub fn subst(&mut self, ty: Ty, args: &[Ty]) -> Ty {
@@ -496,9 +835,7 @@ impl Tys {
                 self.array_const(inner, len)
             }
             K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => {
-                let start = self.args_start[ty.0 as usize] as usize;
-                let end = self.args_start[ty.0 as usize + 1] as usize;
-                let count = end - start;
+                let count = self.args_of(ty).len();
                 if count == 0 {
                     return ty;
                 }
@@ -507,7 +844,7 @@ impl Tys {
                     let mut buf = [Ty::NONE; 8];
                     let mut changed = false;
                     for (index, slot) in buf.iter_mut().enumerate().take(count) {
-                        let arg = self.args[start + index];
+                        let arg = self.arg(ty, index);
                         let sub = self.subst(arg, args);
                         changed |= sub != arg;
                         *slot = sub;
@@ -520,7 +857,7 @@ impl Tys {
                     let mut out = Vec::with_capacity(count);
                     let mut changed = false;
                     for index in 0..count {
-                        let arg = self.args[start + index];
+                        let arg = self.arg(ty, index);
                         let sub = self.subst(arg, args);
                         changed |= sub != arg;
                         out.push(sub);

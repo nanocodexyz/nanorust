@@ -11,6 +11,17 @@ pub trait RecordStore {
     fn get(&self, key: Key, out: &mut Vec<u8>) -> bool;
     fn put(&self, key: Key, bytes: &[u8]);
     fn missed(&self, _key: Key, _symbol: &str) {}
+
+    fn get_batch(&self, keys: &[Key], outputs: &mut [Vec<u8>]) -> Vec<bool> {
+        assert_eq!(keys.len(), outputs.len());
+        keys.iter().zip(outputs.iter_mut()).map(|(key, out)| self.get(*key, out)).collect()
+    }
+
+    fn put_batch(&self, items: &[(Key, &[u8])]) {
+        for (key, bytes) in items {
+            self.put(*key, bytes);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -162,6 +173,27 @@ struct KeyedBatch {
     dups: Vec<usize>,
 }
 
+static WORKER_SCRATCH_POOL: std::sync::Mutex<Vec<(RefLookup, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+
+fn take_worker_scratch() -> (RefLookup, Vec<u8>) {
+    if let Ok(mut pool) = WORKER_SCRATCH_POOL.lock()
+        && let Some(mut s) = pool.pop()
+    {
+        s.1.clear();
+        return s;
+    }
+    (RefLookup::new(), Vec::with_capacity(4096))
+}
+
+fn return_worker_scratch(mut s: (RefLookup, Vec<u8>)) {
+    s.1.clear();
+    if let Ok(mut pool) = WORKER_SCRATCH_POOL.lock()
+        && pool.len() < 8
+    {
+        pool.push(s);
+    }
+}
+
 std::thread_local! {
     static LOCAL_KEYER: std::cell::RefCell<Keyer> = std::cell::RefCell::new(Keyer::new());
     static LOCAL_WORKER_SCRATCH: std::cell::RefCell<(RefLookup, Vec<u8>)> = std::cell::RefCell::new((RefLookup::new(), Vec::new()));
@@ -174,8 +206,7 @@ fn with_thread_keyer<R>(keep_local: bool, f: impl FnOnce(&mut Keyer) -> R) -> R 
             f(&mut keyer)
         })
     } else {
-        let mut keyer = Keyer::new();
-        f(&mut keyer)
+        crate::key::with_pooled_keyer(f)
     }
 }
 
@@ -346,10 +377,15 @@ pub fn compile_module(
     stats: &mut Stats,
 ) -> Result<Vec<u8>, BackendError> {
     let optimized;
-    let module = if context.opt == OptLevel::Speed {
+    let module = if context.opt.is_optimized() {
         verify_module(module).map_err(BackendError::Verify)?;
         let mut copy = module.clone();
-        nanorust_opt::optimize(&mut copy);
+        let profile = match context.opt {
+            OptLevel::Size => nanorust_opt::OptProfile::Size,
+            OptLevel::SizeMin => nanorust_opt::OptProfile::SizeMin,
+            _ => nanorust_opt::OptProfile::Speed,
+        };
+        nanorust_opt::optimize_with_profile(&mut copy, profile);
         verify_module(&copy).map_err(BackendError::Verify)?;
         optimized = copy;
         &optimized
@@ -373,19 +409,30 @@ pub fn compile_module(
         }
     }
 
-    let mut compiled: IndexVec<FuncId, Option<CompiledFunction>> = IndexVec::from_elem_n(None, module.funcs.len());
+    let mut compiled: Vec<Option<CompiledFunction>> = vec![None; module.funcs.len()];
+    let group_keys: Vec<Key> = batch.groups.iter().map(|g| g.key).collect();
+    let mut prefetch_bufs: Vec<Vec<u8>> = (0..group_keys.len()).map(|_| Vec::new()).collect();
+    let prefetch_hits = store.get_batch(&group_keys, &mut prefetch_bufs);
+    let mut pending_puts: Vec<(Key, Vec<u8>)> = Vec::new();
     nanorust_backend::with_pooled_generator(target, 0, true, |gen_ref| {
         LOCAL_WORKER_SCRATCH.with(|cell| -> Result<(), BackendError> {
             let mut scratch = cell.borrow_mut();
             let (ref_lookup, record) = &mut *scratch;
-            for group in &batch.groups {
+            for (gid, group) in batch.groups.iter().enumerate() {
                 let primary = &batch.entries[group.primary];
                 let primary_refs = &batch.refs_pool[primary.refs_start as usize..primary.refs_end as usize];
                 let dups = &batch.dups[group.dups_start as usize..group.dups_end as usize];
                 let group_len = 1 + dups.len() as u32;
                 stats.functions += group_len;
 
-                if store.get(group.key, record) {
+                let cache_hit = if prefetch_hits[gid] {
+                    record.clear();
+                    record.extend_from_slice(&prefetch_bufs[gid]);
+                    true
+                } else {
+                    false
+                };
+                if cache_hit {
                     match decode_view(group.key, record).and_then(|view| {
                         let code = view.materialize(primary_refs)?;
                         Ok((view, code))
@@ -397,10 +444,10 @@ pub fn compile_module(
                                 let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
                                 let dup_code = view.materialize(dup_refs).expect("validated record decodes for dup");
                                 check(&module.funcs[dup.func].name, &dup_code)?;
-                                compiled[dup.func] = Some(dup_code);
+                                compiled[dup.func.index()] = Some(dup_code);
                             }
                             stats.hits += group_len;
-                            compiled[primary.func] = Some(code);
+                            compiled[primary.func.index()] = Some(code);
                             continue;
                         }
                         Err(_) => stats.rejected += 1,
@@ -429,7 +476,7 @@ pub fn compile_module(
                     encode(group.key, &code, |symbol| ref_lookup.lookup(symbol), record)
                 };
                 if encoded_ok {
-                    store.put(group.key, record);
+                    pending_puts.push((group.key, record.clone()));
                 } else {
                     stats.unencodable += group_len;
                 }
@@ -442,19 +489,31 @@ pub fn compile_module(
                         gen_ref.compile_function(module, dup.func, context.opt)?
                     };
                     check(&module.funcs[dup.func].name, &dup_code)?;
-                    compiled[dup.func] = Some(dup_code);
+                    compiled[dup.func.index()] = Some(dup_code);
                 }
-                compiled[primary.func] = Some(code);
+                compiled[primary.func.index()] = Some(code);
             }
             Ok(())
         })
     })?;
+    if !pending_puts.is_empty() {
+        let batch_items: Vec<(Key, &[u8])> = pending_puts.iter().map(|(k, v)| (*k, v.as_slice())).collect();
+        store.put_batch(&batch_items);
+    }
 
     if !identities {
-        return nanorust_backend::write_object_owned_with(module, target, compiled, precompiled);
+        return nanorust_backend::write_object_owned_for_opt(module, target, compiled, precompiled, false, context.opt, &[]);
     }
     encode_fnids(module, &mut ids, &mut scratch);
-    nanorust_backend::write_object_owned_extra(module, target, compiled, precompiled, false, &[(FNID_SECTION, &scratch)])
+    nanorust_backend::write_object_owned_for_opt(
+        module,
+        target,
+        compiled,
+        precompiled,
+        false,
+        context.opt,
+        &[(FNID_SECTION, &scratch)],
+    )
 }
 
 pub const CHUNK_FUNCTIONS: usize = 8;
@@ -640,9 +699,9 @@ pub fn generate_functions_threads(
                         run_loop(ref_lookup, record);
                     });
                 } else {
-                    let mut ref_lookup = RefLookup::new();
-                    let mut record = Vec::new();
-                    run_loop(&mut ref_lookup, &mut record);
+                    let mut sc = take_worker_scratch();
+                    run_loop(&mut sc.0, &mut sc.1);
+                    return_worker_scratch(sc);
                 }
             });
             *worker_parts[worker_id].lock().expect("codegen worker result lock") = (done, local_stats);

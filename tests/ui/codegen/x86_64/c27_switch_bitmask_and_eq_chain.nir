@@ -1,0 +1,46 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK: file format elf64-x86-64
+; CHECK-LABEL: <is_json_ws_chain>:
+; CHECK: movl $0x800013
+; CHECK: btl
+; CHECK: retq
+func f0 "is_json_ws_chain" export default c (i8) -> (i32) {
+block0(v0: i8):
+    v1 = iconst.i8 9
+    v2 = icmp eq v0, v1
+    brif v2, block4, block1
+block1:
+    v3 = iconst.i8 10
+    v4 = icmp eq v0, v3
+    brif v4, block4, block2
+block2:
+    v5 = iconst.i8 13
+    v6 = icmp eq v0, v5
+    brif v6, block4, block3
+block3:
+    v7 = iconst.i8 32
+    v8 = icmp eq v0, v7
+    brif v8, block4, block5
+block4:
+    v9 = iconst.i32 1
+    return v9
+block5:
+    v10 = iconst.i32 0
+    return v10
+}
+
+; CHECK-LABEL: <is_json_esc_switch>:
+; CHECK: btq
+; CHECK: retq
+func f1 "is_json_esc_switch" export default c (i8) -> (i32) {
+block0(v0: i8):
+    switch v0, [34: block1, 47: block1, 92: block1], block2
+block1:
+    v1 = iconst.i32 1
+    return v1
+block2:
+    v2 = iconst.i32 0
+    return v2
+}

@@ -193,9 +193,9 @@ fn hash_alloc<'tcx>(
     }
 }
 
-fn hashed_alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> Option<String> {
+fn hashed_alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> Option<std::sync::Arc<str>> {
     if let Some(found) = mcx.cached_alloc_name(alloc_id) {
-        return found.map(|name| name.to_string());
+        return found;
     }
     let mut stable = rustc_data_structures::stable_hash::StableHasher::new();
     let hashed: Option<std::sync::Arc<str>> = if hash_alloc(mcx, alloc_id, ALLOC_NAME_DEPTH_MAX, &mut stable) {
@@ -205,7 +205,7 @@ fn hashed_alloc_name(mcx: &ModuleCx<'_>, alloc_id: AllocId) -> Option<String> {
         None
     };
     mcx.store_alloc_name(alloc_id, hashed.clone());
-    hashed.map(|name| name.to_string())
+    hashed
 }
 
 pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mutability) -> R<DataId> {
@@ -219,11 +219,11 @@ pub fn data_for_alloc(mcx: &mut ModuleCx<'_>, alloc_id: AllocId, mutability: Mut
     };
     let name = match hashed {
         Some(name) => {
-            if let Some(SymbolRef::Data(existing)) = mcx.names.get(name.as_str()).copied() {
+            if let Some(SymbolRef::Data(existing)) = mcx.names.get(name.as_ref()).copied() {
                 mcx.allocs.insert(alloc_id, existing);
                 return Ok(existing);
             }
-            name
+            name.to_string()
         }
         None => mcx.fresh_anon_alloc_name(),
     };
@@ -436,7 +436,11 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
         };
         let alloc = alloc.inner();
         let raw = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len());
-        let align = alloc.align.bytes().clamp(1, u64::from(nanorust_ir::ALIGN_BYTES_MAX)) as u32;
+        let align_bytes = alloc.align.bytes().max(1);
+        if align_bytes > u64::from(nanorust_ir::ALIGN_BYTES_MAX) || !align_bytes.is_power_of_two() {
+            return unsupported(format!("allocation alignment of {align_bytes} bytes"));
+        }
+        let align = align_bytes as u32;
         if alloc.provenance().ptrs().is_empty() && is_all_zero(raw) {
             let data = &mut mcx.module.datas[id];
             data.align = align;

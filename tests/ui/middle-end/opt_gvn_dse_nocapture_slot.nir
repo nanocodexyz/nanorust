@@ -1,0 +1,32 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "unrelated" import default c (i64) -> (i64)
+
+func f1 "read_pair_nc" local default c (ptr) -> (i64) inline_never {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    v2 = load.i64 [v0 + 8] align 8
+    v3 = iadd.i64 v1, v2
+    return v3
+}
+
+; CHECK-LABEL: func f2 "forward_across_unrelated_call"
+; CHECK: call f1(
+; CHECK: [[U:v[0-9]+]] = call f0(
+; CHECK-NOT: load.i64
+; CHECK: return
+func f2 "forward_across_unrelated_call" export default c (i64, i64) -> (i64) {
+    ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = call f1(v2)
+    v4 = call f0(v3)
+    v5 = load.i64 [v2 + 0] align 8
+    v6 = load.i64 [v2 + 8] align 8
+    v7 = iadd.i64 v5, v6
+    v8 = iadd.i64 v7, v4
+    return v8
+}

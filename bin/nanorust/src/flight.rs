@@ -173,7 +173,14 @@ impl Flight {
         if remaining_ms == 0 || self.polls >= LEASE_POLLS_MAX {
             return self.finish(Step::Compile { leased: false });
         }
-        let millis = self.backoff_ms.min(remaining_ms);
+        let jitter_ms = if self.backoff_ms >= 4 {
+            let quarter = self.backoff_ms / 4;
+            let hash = mono_ms.wrapping_mul(0x517c_c1b7_2722_0a95) >> 58;
+            hash.min(quarter)
+        } else {
+            0
+        };
+        let millis = (self.backoff_ms + jitter_ms).min(LEASE_POLL_MILLISECONDS_MAX).min(remaining_ms);
         assert!(millis > 0);
         self.backoff_ms = (self.backoff_ms * 2).min(LEASE_POLL_MILLISECONDS_MAX);
         self.polls += 1;

@@ -12,7 +12,6 @@ pub const POLL_MILLISECONDS: u64 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Backend {
     Llvm,
-    Forge,
     Nanorust,
     LlvmAarch64,
     NanorustAarch64,
@@ -44,7 +43,6 @@ impl Backend {
     pub fn short(self) -> &'static str {
         match self {
             Backend::Llvm => "llvm",
-            Backend::Forge => "forge",
             Backend::Nanorust => "nanorust",
             Backend::LlvmAarch64 => "llvm-a64",
             Backend::NanorustAarch64 => "nanorust-a64",
@@ -100,7 +98,6 @@ impl Split {
 pub struct Toolchain {
     pub aarch64: bool,
     pub rustc: PathBuf,
-    pub forge: Option<PathBuf>,
     pub nanorust: Option<PathBuf>,
     pub linker: Option<PathBuf>,
 }
@@ -153,7 +150,7 @@ pub enum CompileError {
 }
 
 impl Toolchain {
-    pub fn discover(rustc: Option<PathBuf>, forge: Option<PathBuf>, nanorust: Option<PathBuf>) -> Result<Toolchain, String> {
+    pub fn discover(rustc: Option<PathBuf>, nanorust: Option<PathBuf>) -> Result<Toolchain, String> {
         let rustc = match rustc {
             Some(path) => path,
             None => {
@@ -168,11 +165,6 @@ impl Toolchain {
                 Path::new(&sysroot).join("bin").join("rustc")
             }
         };
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let forge = forge.or_else(|| {
-            let default = home.join(".forge/backend/librustc_codegen_forge.so");
-            default.exists().then_some(default)
-        });
         let nanorust = nanorust.or_else(|| {
             let default = default_plugin();
             default.exists().then(|| std::fs::canonicalize(&default).unwrap_or(default))
@@ -198,7 +190,6 @@ impl Toolchain {
         Ok(Toolchain {
             aarch64,
             rustc,
-            forge,
             nanorust,
             linker,
         })
@@ -212,16 +203,6 @@ impl Toolchain {
                 optimize: true,
             },
         ];
-        if self.forge.is_some() {
-            configs.push(Config {
-                backend: Backend::Forge,
-                optimize: false,
-            });
-            configs.push(Config {
-                backend: Backend::Forge,
-                optimize: true,
-            });
-        }
         if self.nanorust.is_some() {
             configs.push(Config {
                 backend: Backend::Nanorust,
@@ -305,10 +286,6 @@ impl Toolchain {
         }
         match backend {
             Backend::Llvm | Backend::LlvmAarch64 => {}
-            Backend::Forge => {
-                let forge = self.forge.as_ref().expect("forge configured");
-                command.arg(format!("-Zcodegen-backend={}", forge.display()));
-            }
             Backend::Nanorust | Backend::NanorustAarch64 | Backend::NanorustLinked | Backend::NanorustTemplate => {
                 let nanorust = self.nanorust.as_ref().expect("nanorust configured");
                 command

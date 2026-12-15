@@ -1,0 +1,31 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "dealloc_cold" import default c (ptr, i64) -> () cold
+
+func f1 "core_ptr_drop_in_place_vec" local default c (ptr) -> () {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    v2 = iconst.i64 0
+    v3 = icmp ne v1, v2
+    brif v3, block1, block2
+block1 cold:
+    v4 = load.ptr [v0 + 8] align 8
+    call f0(v4, v1)
+    jump block2
+block2:
+    return
+}
+
+; CHECK-LABEL: func f2 "hot_caller_inlines_fast_drop"
+; CHECK-NOT: call f1
+func f2 "hot_caller_inlines_fast_drop" export default c (i64) -> (i64) {
+    ss0 = slot 16 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = iconst.i64 0
+    store v2, [v1 + 0] align 8
+    store v2, [v1 + 8] align 8
+    call f1(v1)
+    return v0
+}

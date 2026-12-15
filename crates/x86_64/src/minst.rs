@@ -1,5 +1,6 @@
 use crate::inst::{
     AluOp, BitCountOp, BitImmOp, DoubleShiftOp, FloatPredicate, Label, LogicOp, Scale, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
+    VexBroadcastOp, VexFmaKind, VexPackedImmOp, VexPackedOp, VexShiftImmOp, VexShuffleImmOp, VexVarShiftOp,
 };
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_codegen::{MachInst, Operand, OperandKind, PReg, PRegSet, Reg, RegClass};
@@ -124,6 +125,7 @@ pub enum Extend {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CallTarget {
     Symbol(Symbol),
+    GotSymbol(Symbol),
     Reg(Reg),
 }
 
@@ -426,6 +428,189 @@ pub enum MInst {
         dst: Reg,
         src: Reg,
     },
+    FloatRound {
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+        mode: u8,
+    },
+    RoundScalarVec {
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+        mode: u8,
+    },
+    RoundPacked {
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+        mode: u8,
+    },
+    CvtFloatToIntRound {
+        width: Width,
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+    },
+    CvtPackedFloatToInt {
+        precision: Precision,
+        truncate: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    VexVarShift {
+        op: VexVarShiftOp,
+        dst: Reg,
+        src: Reg,
+        count: Reg,
+    },
+    VexFma {
+        kind: VexFmaKind,
+        wide: bool,
+        precision: Precision,
+        scalar: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+    },
+    VexFmaMem {
+        kind: VexFmaKind,
+        wide: bool,
+        precision: Precision,
+        scalar: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+    },
+    Vex256FmaMem {
+        kind: VexFmaKind,
+        precision: Precision,
+        dst_ptr: Reg,
+        a_ptr: Reg,
+        b_ptr: Reg,
+        c_ptr: Reg,
+    },
+    Vex256VarShiftMem {
+        op: VexVarShiftOp,
+        dst_ptr: Reg,
+        a_ptr: Reg,
+        b_ptr: Reg,
+    },
+    VexLoadDquYmm {
+        dst: Reg,
+        src: Amode,
+    },
+    VexStoreDquYmm {
+        src: Reg,
+        dst: Amode,
+    },
+    VexMovYmm {
+        dst: Reg,
+        src: Reg,
+    },
+    VexMovToXmm {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    VexMovFromXmm {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    VexBroadcast {
+        op: VexBroadcastOp,
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    VexBroadcastI128 {
+        dst: Reg,
+        src: Amode,
+    },
+    VexInsertI128 {
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        imm: u8,
+    },
+    VexExtractI128 {
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    VexPackedRR {
+        op: VexPackedOp,
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+    },
+    VexPackedRM {
+        op: VexPackedOp,
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+    },
+    VexPackedImmRR {
+        op: VexPackedImmOp,
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        imm: u8,
+    },
+    VexPackedImmRM {
+        op: VexPackedImmOp,
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+        imm: u8,
+    },
+    VexShuffleImm {
+        op: VexShuffleImmOp,
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    VexShuffleImmRM {
+        op: VexShuffleImmOp,
+        wide: bool,
+        dst: Reg,
+        src: Amode,
+        imm: u8,
+    },
+    VexShiftImm {
+        op: VexShiftImmOp,
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    VexPblendvb {
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        mask: Reg,
+    },
+    VexMovmsk {
+        op: crate::packed::MovmskOp,
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    VexPtest {
+        wide: bool,
+        a: Reg,
+        b: Reg,
+    },
+    VexOnesYmm {
+        dst: Reg,
+    },
     Logic {
         op: LogicOp,
         precision: Precision,
@@ -478,6 +663,18 @@ pub enum MInst {
         imm: u8,
     },
     Pinsrw {
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    Pextr {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    Pinsr {
+        width: Width,
         dst: Reg,
         src: Reg,
         imm: u8,
@@ -593,7 +790,11 @@ impl MInst {
             | MInst::MovFromXmm { dst, src, .. }
             | MInst::CvtIntToFloat { dst, src, .. }
             | MInst::CvtFloatToInt { dst, src, .. }
+            | MInst::CvtFloatToIntRound { dst, src, .. }
+            | MInst::CvtPackedFloatToInt { dst, src, .. }
             | MInst::CvtFloatToFloat { dst, src, .. }
+            | MInst::FloatRound { dst, src, .. }
+            | MInst::RoundPacked { dst, src, .. }
             | MInst::ImulImm { dst, src, .. } => {
                 f(src, Use);
                 f(dst, Def);
@@ -624,10 +825,88 @@ impl MInst {
                 f(src, Use);
                 f(dst, Def);
             }
-            MInst::Punpcklqdq { dst, src } | MInst::Movhlps { dst, src } => {
+            MInst::Punpcklqdq { dst, src } | MInst::Movhlps { dst, src } | MInst::RoundScalarVec { dst, src, .. } => {
                 f(dst, Mod);
                 f(src, Use);
             }
+            MInst::VexVarShift { dst, src, count, .. } => {
+                f(src, Use);
+                f(count, Use);
+                f(dst, Def);
+            }
+            MInst::VexFma { dst, src1, src2, .. } => {
+                f(dst, Mod);
+                f(src1, Use);
+                f(src2, Use);
+            }
+            MInst::VexFmaMem { dst, src1, src2, .. } => {
+                f(dst, Mod);
+                f(src1, Use);
+                src2.visit(f);
+            }
+            MInst::Vex256FmaMem {
+                dst_ptr,
+                a_ptr,
+                b_ptr,
+                c_ptr,
+                ..
+            } => {
+                f(dst_ptr, Use);
+                f(a_ptr, Use);
+                f(b_ptr, Use);
+                f(c_ptr, Use);
+            }
+            MInst::Vex256VarShiftMem { dst_ptr, a_ptr, b_ptr, .. } => {
+                f(dst_ptr, Use);
+                f(a_ptr, Use);
+                f(b_ptr, Use);
+            }
+            MInst::VexLoadDquYmm { dst, src } | MInst::VexBroadcastI128 { dst, src } => {
+                src.visit(f);
+                f(dst, Def);
+            }
+            MInst::VexStoreDquYmm { src, dst } => {
+                f(src, Use);
+                dst.visit(f);
+            }
+            MInst::VexMovYmm { dst, src }
+            | MInst::VexMovToXmm { dst, src, .. }
+            | MInst::VexMovFromXmm { dst, src, .. }
+            | MInst::VexBroadcast { dst, src, .. }
+            | MInst::VexExtractI128 { dst, src, .. }
+            | MInst::VexShuffleImm { dst, src, .. }
+            | MInst::VexShiftImm { dst, src, .. }
+            | MInst::VexMovmsk { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def);
+            }
+            MInst::VexInsertI128 { dst, src1, src2, .. }
+            | MInst::VexPackedRR { dst, src1, src2, .. }
+            | MInst::VexPackedImmRR { dst, src1, src2, .. } => {
+                f(src1, Use);
+                f(src2, Use);
+                f(dst, Def);
+            }
+            MInst::VexPackedRM { dst, src1, src2, .. } | MInst::VexPackedImmRM { dst, src1, src2, .. } => {
+                f(src1, Use);
+                src2.visit(f);
+                f(dst, Def);
+            }
+            MInst::VexShuffleImmRM { dst, src, .. } => {
+                src.visit(f);
+                f(dst, Def);
+            }
+            MInst::VexPblendvb { dst, src1, src2, mask, .. } => {
+                f(src1, Use);
+                f(src2, Use);
+                f(mask, Use);
+                f(dst, Def);
+            }
+            MInst::VexPtest { a, b, .. } => {
+                f(a, Use);
+                f(b, Use);
+            }
+            MInst::VexOnesYmm { dst } => f(dst, Def),
             MInst::Imul { dst, src, .. }
             | MInst::Cmov { dst, src, .. }
             | MInst::Sse { dst, src, .. }
@@ -697,11 +976,11 @@ impl MInst {
                 f(dst, kind);
             }
             MInst::PackedShiftImm { dst, .. } => f(dst, Mod),
-            MInst::Pinsrw { dst, src, .. } | MInst::Crc32 { dst, src, .. } => {
+            MInst::Pinsrw { dst, src, .. } | MInst::Pinsr { dst, src, .. } | MInst::Crc32 { dst, src, .. } => {
                 f(dst, Mod);
                 f(src, Use);
             }
-            MInst::Pextrw { dst, src, .. } | MInst::Movmsk { dst, src, .. } => {
+            MInst::Pextrw { dst, src, .. } | MInst::Pextr { dst, src, .. } | MInst::Movmsk { dst, src, .. } => {
                 f(src, Use);
                 f(dst, Def);
             }
@@ -751,6 +1030,62 @@ fn gpr_bit(p: PReg) -> u16 {
 
 impl MInst {
     #[inline]
+    pub(crate) fn preserves_flags(&self) -> bool {
+        match self {
+            MInst::Copy { .. }
+            | MInst::Load { .. }
+            | MInst::Store { .. }
+            | MInst::FloatLoad { .. }
+            | MInst::FloatStore { .. }
+            | MInst::VectorLoad { .. }
+            | MInst::VectorStore { .. }
+            | MInst::Lea { .. }
+            | MInst::Lea32 { .. }
+            | MInst::Extend { .. }
+            | MInst::FloatZero { .. }
+            | MInst::MovToXmm { .. }
+            | MInst::MovFromXmm { .. }
+            | MInst::CvtIntToFloat { .. }
+            | MInst::CvtFloatToInt { .. }
+            | MInst::CvtFloatToIntRound { .. }
+            | MInst::CvtPackedFloatToInt { .. }
+            | MInst::CvtFloatToFloat { .. }
+            | MInst::FloatRound { .. }
+            | MInst::RoundScalarVec { .. }
+            | MInst::RoundPacked { .. }
+            | MInst::VexVarShift { .. }
+            | MInst::VexFma { .. }
+            | MInst::VexFmaMem { .. }
+            | MInst::VexLoadDquYmm { .. }
+            | MInst::VexStoreDquYmm { .. }
+            | MInst::VexMovYmm { .. }
+            | MInst::VexMovToXmm { .. }
+            | MInst::VexMovFromXmm { .. }
+            | MInst::VexBroadcast { .. }
+            | MInst::VexBroadcastI128 { .. }
+            | MInst::VexInsertI128 { .. }
+            | MInst::VexExtractI128 { .. }
+            | MInst::VexPackedRR { .. }
+            | MInst::VexPackedRM { .. }
+            | MInst::VexPackedImmRR { .. }
+            | MInst::VexPackedImmRM { .. }
+            | MInst::VexShuffleImm { .. }
+            | MInst::VexShuffleImmRM { .. }
+            | MInst::VexShiftImm { .. }
+            | MInst::VexPblendvb { .. }
+            | MInst::VexMovmsk { .. }
+            | MInst::VexOnesYmm { .. }
+            | MInst::Sse { .. }
+            | MInst::Logic { .. }
+            | MInst::CmpScalar { .. }
+            | MInst::Punpcklqdq { .. }
+            | MInst::Movhlps { .. } => true,
+            MInst::MovImm { imm, .. } => *imm != 0,
+            _ => false,
+        }
+    }
+
+    #[inline]
     pub fn instantiate(&mut self, pregs: &[PReg]) {
         if pregs.is_empty() {
             return;
@@ -765,7 +1100,9 @@ impl MInst {
             | MInst::DoubleShift { dst, src, .. }
             | MInst::Punpcklqdq { dst, src }
             | MInst::Movhlps { dst, src }
+            | MInst::RoundScalarVec { dst, src, .. }
             | MInst::Pinsrw { dst, src, .. }
+            | MInst::Pinsr { dst, src, .. }
             | MInst::Crc32 { dst, src, .. } => {
                 *dst = Reg::Physical(pregs[0]);
                 *src = Reg::Physical(pregs[1]);
@@ -787,10 +1124,15 @@ impl MInst {
             | MInst::MovFromXmm { dst, src, .. }
             | MInst::CvtIntToFloat { dst, src, .. }
             | MInst::CvtFloatToInt { dst, src, .. }
+            | MInst::CvtFloatToIntRound { dst, src, .. }
+            | MInst::CvtPackedFloatToInt { dst, src, .. }
             | MInst::CvtFloatToFloat { dst, src, .. }
+            | MInst::FloatRound { dst, src, .. }
+            | MInst::RoundPacked { dst, src, .. }
             | MInst::ImulImm { dst, src, .. }
             | MInst::BitScan { dst, src, .. }
             | MInst::Pextrw { dst, src, .. }
+            | MInst::Pextr { dst, src, .. }
             | MInst::Movmsk { dst, src, .. }
             | MInst::PackedImm { dst, src, .. } => {
                 *src = Reg::Physical(pregs[0]);
@@ -849,6 +1191,49 @@ impl MInst {
     }
 
     #[inline]
+    pub fn uses_ymm(&self) -> bool {
+        matches!(
+            *self,
+            MInst::VexLoadDquYmm { .. }
+                | MInst::VexStoreDquYmm { .. }
+                | MInst::VexFma { wide: true, .. }
+                | MInst::VexFmaMem { wide: true, .. }
+                | MInst::VexMovYmm { .. }
+                | MInst::VexBroadcastI128 { .. }
+                | MInst::VexInsertI128 { .. }
+                | MInst::VexExtractI128 { .. }
+                | MInst::VexBroadcast { wide: true, .. }
+                | MInst::VexPackedRR { wide: true, .. }
+                | MInst::VexPackedRM { wide: true, .. }
+                | MInst::VexPackedImmRR { wide: true, .. }
+                | MInst::VexPackedImmRR {
+                    op: VexPackedImmOp::Vperm2i128,
+                    ..
+                }
+                | MInst::VexPackedImmRM { wide: true, .. }
+                | MInst::VexPackedImmRM {
+                    op: VexPackedImmOp::Vperm2i128,
+                    ..
+                }
+                | MInst::VexShuffleImm { wide: true, .. }
+                | MInst::VexShuffleImm {
+                    op: VexShuffleImmOp::Vpermq,
+                    ..
+                }
+                | MInst::VexShuffleImmRM { wide: true, .. }
+                | MInst::VexShuffleImmRM {
+                    op: VexShuffleImmOp::Vpermq,
+                    ..
+                }
+                | MInst::VexShiftImm { wide: true, .. }
+                | MInst::VexPblendvb { wide: true, .. }
+                | MInst::VexMovmsk { wide: true, .. }
+                | MInst::VexPtest { wide: true, .. }
+                | MInst::VexOnesYmm { .. }
+        )
+    }
+
+    #[inline]
     pub fn gpr_use_def(&self, pregs: &[PReg]) -> (u16, u16) {
         if pregs.is_empty() {
             return (0, 0);
@@ -875,10 +1260,15 @@ impl MInst {
             | MInst::MovFromXmm { .. }
             | MInst::CvtIntToFloat { .. }
             | MInst::CvtFloatToInt { .. }
+            | MInst::CvtFloatToIntRound { .. }
+            | MInst::CvtPackedFloatToInt { .. }
             | MInst::CvtFloatToFloat { .. }
+            | MInst::FloatRound { .. }
+            | MInst::RoundPacked { .. }
             | MInst::ImulImm { .. }
             | MInst::BitScan { .. }
             | MInst::Pextrw { .. }
+            | MInst::Pextr { .. }
             | MInst::Movmsk { .. } => (gpr_bit(pregs[0]), gpr_bit(pregs[1])),
             MInst::Load { ref src, .. }
             | MInst::FloatLoad { ref src, .. }
@@ -925,7 +1315,9 @@ impl MInst {
             | MInst::DoubleShift { .. }
             | MInst::Punpcklqdq { .. }
             | MInst::Movhlps { .. }
+            | MInst::RoundScalarVec { .. }
             | MInst::Pinsrw { .. }
+            | MInst::Pinsr { .. }
             | MInst::Crc32 { .. } => (gpr_bit(pregs[0]) | gpr_bit(pregs[1]), 0),
             _ => {
                 let mut cursor = 0usize;
@@ -968,10 +1360,15 @@ impl MachInst for MInst {
             | MInst::MovFromXmm { dst, src, .. }
             | MInst::CvtIntToFloat { dst, src, .. }
             | MInst::CvtFloatToInt { dst, src, .. }
+            | MInst::CvtFloatToIntRound { dst, src, .. }
+            | MInst::CvtPackedFloatToInt { dst, src, .. }
             | MInst::CvtFloatToFloat { dst, src, .. }
+            | MInst::FloatRound { dst, src, .. }
+            | MInst::RoundPacked { dst, src, .. }
             | MInst::ImulImm { dst, src, .. }
             | MInst::BitScan { dst, src, .. }
             | MInst::Pextrw { dst, src, .. }
+            | MInst::Pextr { dst, src, .. }
             | MInst::Movmsk { dst, src, .. } => {
                 operands.push(Operand::use_of(src));
                 operands.push(Operand::def_of(dst));
@@ -1025,7 +1422,9 @@ impl MachInst for MInst {
             | MInst::DoubleShift { dst, src, .. }
             | MInst::Punpcklqdq { dst, src }
             | MInst::Movhlps { dst, src }
+            | MInst::RoundScalarVec { dst, src, .. }
             | MInst::Pinsrw { dst, src, .. }
+            | MInst::Pinsr { dst, src, .. }
             | MInst::Crc32 { dst, src, .. } => {
                 operands.push(Operand::mod_of(dst));
                 operands.push(Operand::use_of(src));
@@ -1124,6 +1523,84 @@ impl MachInst for MInst {
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rsi)));
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rcx)));
             }
+            MInst::VexVarShift { dst, src, count, .. } => {
+                operands.push(Operand::use_of(src));
+                operands.push(Operand::use_of(count));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexFma { dst, src1, src2, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+            }
+            MInst::VexFmaMem { dst, src1, ref src2, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src1));
+                src2.push_operands(operands);
+            }
+            MInst::Vex256FmaMem {
+                dst_ptr,
+                a_ptr,
+                b_ptr,
+                c_ptr,
+                ..
+            } => {
+                operands.push(Operand::use_of(dst_ptr));
+                operands.push(Operand::use_of(a_ptr));
+                operands.push(Operand::use_of(b_ptr));
+                operands.push(Operand::use_of(c_ptr));
+            }
+            MInst::Vex256VarShiftMem { dst_ptr, a_ptr, b_ptr, .. } => {
+                operands.push(Operand::use_of(dst_ptr));
+                operands.push(Operand::use_of(a_ptr));
+                operands.push(Operand::use_of(b_ptr));
+            }
+            MInst::VexLoadDquYmm { dst, ref src } | MInst::VexBroadcastI128 { dst, ref src } => {
+                src.push_operands(operands);
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexStoreDquYmm { src, ref dst } => {
+                operands.push(Operand::use_of(src));
+                dst.push_operands(operands);
+            }
+            MInst::VexMovYmm { dst, src }
+            | MInst::VexMovToXmm { dst, src, .. }
+            | MInst::VexMovFromXmm { dst, src, .. }
+            | MInst::VexBroadcast { dst, src, .. }
+            | MInst::VexExtractI128 { dst, src, .. }
+            | MInst::VexShuffleImm { dst, src, .. }
+            | MInst::VexShiftImm { dst, src, .. }
+            | MInst::VexMovmsk { dst, src, .. } => {
+                operands.push(Operand::use_of(src));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexInsertI128 { dst, src1, src2, .. }
+            | MInst::VexPackedRR { dst, src1, src2, .. }
+            | MInst::VexPackedImmRR { dst, src1, src2, .. } => {
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexPackedRM { dst, src1, ref src2, .. } | MInst::VexPackedImmRM { dst, src1, ref src2, .. } => {
+                operands.push(Operand::use_of(src1));
+                src2.push_operands(operands);
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexShuffleImmRM { dst, ref src, .. } => {
+                src.push_operands(operands);
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexPblendvb { dst, src1, src2, mask, .. } => {
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+                operands.push(Operand::use_of(mask));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexPtest { a, b, .. } => {
+                operands.push(Operand::use_of(a));
+                operands.push(Operand::use_of(b));
+            }
+            MInst::VexOnesYmm { dst } => operands.push(Operand::def_of(dst)),
             MInst::RepStosb => {
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rdi)));
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rcx)));
@@ -1135,6 +1612,19 @@ impl MachInst for MInst {
     fn clobbers(&self) -> PRegSet {
         match self {
             MInst::Call { clobbers, .. } | MInst::TlsGetAddr { clobbers, .. } => *clobbers,
+            MInst::Vex256FmaMem { .. } => {
+                let mut set = PRegSet::EMPTY;
+                set.insert(xmm_preg(0));
+                set.insert(xmm_preg(1));
+                set.insert(xmm_preg(2));
+                set
+            }
+            MInst::Vex256VarShiftMem { .. } => {
+                let mut set = PRegSet::EMPTY;
+                set.insert(xmm_preg(0));
+                set.insert(xmm_preg(1));
+                set
+            }
             _ => PRegSet::EMPTY,
         }
     }
@@ -1160,6 +1650,22 @@ impl MachInst for MInst {
 
     fn has_table_targets(&self) -> bool {
         matches!(self, MInst::JumpTable { .. })
+    }
+
+    fn is_rematerializable(&self) -> bool {
+        matches!(
+            self,
+            MInst::MovImm { dst: Reg::Virtual(_), .. }
+                | MInst::FloatZero { dst: Reg::Virtual(_) }
+                | MInst::Lea {
+                    dst: Reg::Virtual(_),
+                    src: Amode::Slot { .. }
+                        | Amode::Symbol {
+                            access: SymbolAccess::Direct,
+                            ..
+                        },
+                }
+        )
     }
 
     fn is_terminator(&self) -> bool {

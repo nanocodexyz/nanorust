@@ -4,9 +4,8 @@ use nanorust::sha256::{Digest, Sha256};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,11 +16,14 @@ pub const HASH_STACK_BYTES: usize = 64 * 1024;
 pub const PARALLEL_COPY_MIN_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub const PARALLEL_COPY_SLICE_BYTES: usize = 8 * 1024 * 1024;
-pub const PARALLEL_COPY_THREADS_MAX: usize = 32;
+pub const PARALLEL_COPY_THREADS_MAX: usize = 256;
 pub const STAT_SETTLED: Duration = Duration::from_secs(2);
 pub const MANIFESTS_PER_KEY_MAX: usize = 64;
 pub const WS_ALIAS_HEX: usize = 32;
 pub const WS_SENTINEL_TAG: &str = "________________________________";
+pub const BLOB_COMPRESS_IN_MEM_MAX_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const RLIB_RMETA_STAT_AUX: u64 = 0x524d_4554_415f_0001;
 
 #[cfg(target_os = "linux")]
 const PROT_READ: i32 = 1;
@@ -58,6 +60,12 @@ const SPARSE_PUNCH_BLOCK_BYTES: usize = 64 * 1024;
 const AT_FDCWD: i32 = -100;
 #[cfg(target_os = "linux")]
 const O_RDONLY: i32 = 0;
+#[cfg(target_os = "linux")]
+const O_WRONLY: i32 = 1;
+#[cfg(target_os = "linux")]
+const O_CREAT: i32 = 0o100;
+#[cfg(target_os = "linux")]
+const O_EXCL: i32 = 0o200;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const O_DIRECTORY: i32 = 0o40000;
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -156,6 +164,7 @@ unsafe extern "C" {
     fn fchmodat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32, flags: i32) -> i32;
     fn statx(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, mask: u32, statxbuf: *mut Statx) -> i32;
     fn close(fd: i32) -> i32;
+    fn getdents64(fd: i32, dirp: *mut u8, count: usize) -> isize;
 }
 
 #[cfg(target_os = "linux")]
@@ -217,7 +226,6 @@ impl DirFd {
     }
 
     pub fn open_file(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<fs::File> {
-        use std::os::unix::io::FromRawFd;
         if !Self::prep_cstr(rel, cbuf) {
             return None;
         }
@@ -225,7 +233,7 @@ impl DirFd {
         if fd < 0 {
             return None;
         }
-        Some(unsafe { fs::File::from_raw_fd(fd) })
+        Some(unsafe { <fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) })
     }
 
     pub fn exists(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> bool {
@@ -275,6 +283,40 @@ impl DirFd {
     }
 
     pub fn link_from_cstr(&self, src_dir: &DirFd, src_cstr: &[u8], dst_cstr: &[u8]) -> Result<(), i32> {
+        let src_fd = unsafe { openat(src_dir.0, src_cstr.as_ptr().cast::<std::ffi::c_char>(), O_RDONLY | O_CLOEXEC) };
+        if src_fd >= 0 {
+            let mut src_file = unsafe { <fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(src_fd) };
+            let mut magic = [0u8; 4];
+            let got = src_file.read(&mut magic).unwrap_or(0);
+            if got == 4 && magic == nanorust::lz4::FRAME_MAGIC {
+                let mut frame = Vec::new();
+                frame.extend_from_slice(&magic);
+                if src_file.read_to_end(&mut frame).is_err() {
+                    return Err(5);
+                }
+                let Ok(decoded) = nanorust::lz4::decompress_frame(&frame) else {
+                    return Err(22);
+                };
+                let dst_fd = unsafe {
+                    openat(
+                        self.0,
+                        dst_cstr.as_ptr().cast::<std::ffi::c_char>(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+                        0o644u32,
+                    )
+                };
+                if dst_fd < 0 {
+                    return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
+                }
+                let mut dst_file = unsafe { <fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(dst_fd) };
+                if dst_file.write_all(&decoded).is_err() {
+                    drop(dst_file);
+                    let _ = self.unlink_cstr(dst_cstr);
+                    return Err(5);
+                }
+                return Ok(());
+            }
+        }
         let rc = unsafe {
             linkat(
                 src_dir.0,
@@ -298,6 +340,58 @@ impl DirFd {
     pub fn chmod_cstr(&self, cstr: &[u8], mode: u32) -> bool {
         unsafe { fchmodat(self.0, cstr.as_ptr().cast::<std::ffi::c_char>(), mode, 0) == 0 }
     }
+
+    pub fn listing_sha256(&self, rel: &[u8], cbuf: &mut Vec<u8>, raw_buf: &mut Vec<u8>, spans: &mut Vec<(usize, usize)>) -> Option<Digest> {
+        let dir = self.open_subdir(if rel.is_empty() { b"." } else { rel }, cbuf)?;
+        if raw_buf.len() < 32 * 1024 {
+            raw_buf.resize(32 * 1024, 0);
+        }
+        spans.clear();
+        let mut used = 0usize;
+        loop {
+            if raw_buf.len() - used < 4096 {
+                raw_buf.resize(raw_buf.len().saturating_mul(2), 0);
+            }
+            let avail = raw_buf.len() - used;
+            let n = unsafe { getdents64(dir.0, raw_buf.as_mut_ptr().add(used), avail) };
+            if n < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if n == 0 {
+                break;
+            }
+            let end = used + n as usize;
+            let mut pos = used;
+            while pos + 19 <= end {
+                let reclen = u16::from_ne_bytes([raw_buf[pos + 16], raw_buf[pos + 17]]) as usize;
+                if reclen < 20 || pos + reclen > end {
+                    break;
+                }
+                let name_start = pos + 19;
+                let max_end = pos + reclen;
+                let mut name_end = name_start;
+                while name_end < max_end && raw_buf[name_end] != 0 {
+                    name_end += 1;
+                }
+                let name = &raw_buf[name_start..name_end];
+                if name != b"." && name != b".." && name != b"target" {
+                    spans.push((name_start, name_end));
+                }
+                pos += reclen;
+            }
+            used = end;
+        }
+        let buf = raw_buf.as_slice();
+        spans.sort_unstable_by(|a, b| buf[a.0..a.1].cmp(&buf[b.0..b.1]));
+        let mut hasher = Sha256::new();
+        for &(start, end) in spans.iter() {
+            hasher.field("name", &buf[start..end]);
+        }
+        Some(hasher.finish())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -306,6 +400,77 @@ impl Drop for DirFd {
         unsafe {
             close(self.0);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct ParentFdCache<'a> {
+    root: &'a DirFd,
+    cached_parent: Vec<u8>,
+    cached_fd: Option<DirFd>,
+    valid: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> ParentFdCache<'a> {
+    pub fn new(root: &'a DirFd) -> Self {
+        Self {
+            root,
+            cached_parent: Vec::with_capacity(128),
+            cached_fd: None,
+            valid: false,
+        }
+    }
+
+    #[inline]
+    fn resolve<'b>(&'b mut self, rel: &'b [u8], cbuf: &mut Vec<u8>) -> (&'b DirFd, &'b [u8]) {
+        let Some(pos) = rel.iter().rposition(|&b| b == b'/') else {
+            return (self.root, rel);
+        };
+        let parent = &rel[..pos];
+        let base = &rel[pos + 1..];
+        if parent.is_empty() || base.is_empty() {
+            return (self.root, rel);
+        }
+        if !self.valid || self.cached_parent.as_slice() != parent {
+            self.cached_parent.clear();
+            self.cached_parent.extend_from_slice(parent);
+            self.cached_fd = self.root.open_subdir(parent, cbuf);
+            self.valid = true;
+        }
+        match self.cached_fd.as_ref() {
+            Some(fd) => (fd, base),
+            None => (self.root, rel),
+        }
+    }
+
+    pub fn stat(&mut self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<StatxLite> {
+        let (dir, base) = self.resolve(rel, cbuf);
+        dir.stat(base, cbuf)
+    }
+
+    pub fn open_file(&mut self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<fs::File> {
+        let (dir, base) = self.resolve(rel, cbuf);
+        dir.open_file(base, cbuf)
+    }
+
+    pub fn exists(&mut self, rel: &[u8], cbuf: &mut Vec<u8>) -> bool {
+        let (dir, base) = self.resolve(rel, cbuf);
+        dir.exists(base, cbuf)
+    }
+
+    pub fn listing_sha256(
+        &mut self,
+        rel: &[u8],
+        cbuf: &mut Vec<u8>,
+        raw_buf: &mut Vec<u8>,
+        spans: &mut Vec<(usize, usize)>,
+    ) -> Option<Digest> {
+        if rel.is_empty() {
+            return self.root.listing_sha256(b".", cbuf, raw_buf, spans);
+        }
+        let (dir, base) = self.resolve(rel, cbuf);
+        dir.listing_sha256(base, cbuf, raw_buf, spans)
     }
 }
 
@@ -430,27 +595,115 @@ pub fn io_at(path: &Path) -> impl FnOnce(io::Error) -> StoreError + '_ {
 }
 
 static TEMPORARY_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+
+fn process_nonce() -> u64 {
+    *PROCESS_NONCE.get_or_init(|| {
+        let mut raw = [0u8; 8];
+        if let Ok(mut file) = fs::File::open("/dev/urandom")
+            && file.read_exact(&mut raw).is_ok()
+        {
+            return u64::from_le_bytes(raw);
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0u128, |elapsed| elapsed.as_nanos());
+        let addr = (&raw as *const [u8; 8] as usize) as u64;
+        let mut x = (nanos as u64) ^ ((nanos >> 64) as u64) ^ addr ^ (u64::from(std::process::id()) << 32);
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    })
+}
 
 pub fn temporary_name(hint: &str) -> String {
     let count = TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.subsec_nanos());
-    format!(".{hint}.{}.{count}.{nanos}.tmp", std::process::id())
+    format!(".{hint}.{}.{:016x}.{count}.tmp", std::process::id(), process_nonce())
+}
+
+fn create_temp_file(parent: &Path, hint: &str, mode: u32) -> io::Result<(PathBuf, fs::File)> {
+    let mut mkdir_attempts = 0u32;
+    for _ in 0..16 {
+        let temporary = parent.join(temporary_name(hint));
+        match fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && mkdir_attempts < 3 => {
+                mkdir_attempts += 1;
+                let _ = fs::create_dir_all(parent);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::AlreadyExists))
+}
+
+fn ensure_executable_blob(target: &Path) {
+    if let Ok(meta) = fs::metadata(target)
+        && meta.permissions().mode() & 0o111 == 0
+    {
+        let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o555));
+    }
+}
+
+fn hard_link_unsupported(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported) || error.raw_os_error() == Some(18)
+}
+
+pub fn commit_immutable(temporary: &Path, target: &Path, executable: bool) -> io::Result<()> {
+    let mut mkdir_attempts = 0u32;
+    loop {
+        match fs::hard_link(temporary, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(temporary);
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(temporary);
+                if executable {
+                    ensure_executable_blob(target);
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && mkdir_attempts < 3 => {
+                if let Some(parent) = target.parent() {
+                    let _ = fs::create_dir_all(parent);
+                    mkdir_attempts += 1;
+                    continue;
+                }
+                let _ = fs::remove_file(temporary);
+                return Err(error);
+            }
+            Err(error) if hard_link_unsupported(&error) => match fs::rename(temporary, target) {
+                Ok(()) => return Ok(()),
+                Err(rename_err) if rename_err.kind() == io::ErrorKind::NotFound && mkdir_attempts < 3 => {
+                    if let Some(parent) = target.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    match fs::rename(temporary, target) {
+                        Ok(()) => return Ok(()),
+                        Err(_) => {
+                            let _ = fs::remove_file(temporary);
+                            return Err(rename_err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(temporary);
+                    return Err(err);
+                }
+            },
+            Err(error) => {
+                let _ = fs::remove_file(temporary);
+                return Err(error);
+            }
+        }
+    }
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
     let parent = path.parent().expect("atomic write target has a parent");
-    let temporary = parent.join(temporary_name("write"));
-    let file_res = match fs::File::create(&temporary) {
-        Ok(file) => Ok(file),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(parent).map_err(io_at(parent))?;
-            fs::File::create(&temporary).map_err(io_at(&temporary))
-        }
-        Err(error) => Err(io_at(&temporary)(error)),
-    };
-    let mut file = file_res?;
+    let (temporary, mut file) = create_temp_file(parent, "write", mode).map_err(io_at(path))?;
     let result = (|| {
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -461,6 +714,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreErr
         let _ = fs::remove_file(&temporary);
     }
     result.map_err(io_at(path))
+}
+
+pub fn write_immutable_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
+    let parent = path.parent().expect("atomic write target has a parent");
+    let (temporary, mut file) = create_temp_file(parent, "write", mode).map_err(io_at(path))?;
+    let write_res = (|| {
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_res {
+        let _ = fs::remove_file(&temporary);
+        return Err(io_at(path)(error));
+    }
+    commit_immutable(&temporary, path, mode & 0o111 != 0).map_err(io_at(path))
 }
 
 pub fn hash_reader(mut reader: impl Read) -> io::Result<(Digest, u64)> {
@@ -476,6 +745,76 @@ pub fn hash_reader(mut reader: impl Read) -> io::Result<(Digest, u64)> {
         hasher.update(&buffer[..read]);
     }
     Ok((hasher.finish(), total))
+}
+
+pub fn file_starts_with_lz4(file: &mut fs::File) -> io::Result<bool> {
+    use std::io::Seek as _;
+    let mut magic = [0u8; 4];
+    let n = file.read(&mut magic)?;
+    file.seek(io::SeekFrom::Start(0))?;
+    Ok(n == 4 && magic == nanorust::lz4::FRAME_MAGIC)
+}
+
+pub fn peek_blob_uncompressed_len(path: &Path) -> io::Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len < nanorust::lz4::FRAME_MAGIC.len() as u64 {
+        return Ok(meta_len);
+    }
+    let mut head = [0u8; nanorust::lz4::FRAME_HEADER_BYTES];
+    let n = file.read(&mut head)?;
+    if n >= 4 && head[..4] == nanorust::lz4::FRAME_MAGIC {
+        if n < nanorust::lz4::FRAME_HEADER_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated lz4 blob header"));
+        }
+        nanorust::lz4::peek_uncompressed_len(&head).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+    } else {
+        Ok(meta_len)
+    }
+}
+
+pub fn hash_blob_file(path: &Path) -> io::Result<(Digest, u64)> {
+    let mut file = fs::File::open(path)?;
+    if file_starts_with_lz4(&mut file)? {
+        let mut frame = Vec::new();
+        file.read_to_end(&mut frame)?;
+        let decoded = nanorust::lz4::decompress_frame(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        Ok((nanorust::sha256::digest(&decoded), decoded.len() as u64))
+    } else {
+        hash_reader(file)
+    }
+}
+
+pub fn materialize_blob_file(source: &Path, destination: &Path) -> io::Result<u64> {
+    let mut file = fs::File::open(source)?;
+    if file_starts_with_lz4(&mut file)? {
+        let mut frame = Vec::new();
+        file.read_to_end(&mut frame)?;
+        let decoded = nanorust::lz4::decompress_frame(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        fs::write(destination, &decoded)?;
+        Ok(decoded.len() as u64)
+    } else {
+        drop(file);
+        copy_file_fast(source, destination)
+    }
+}
+
+fn patch_in_memory(buf: &mut [u8], offsets: &[u64], expected: &[u8], replacement: &[u8]) -> io::Result<()> {
+    assert_eq!(expected.len(), replacement.len());
+    for &offset in offsets {
+        let start = usize::try_from(offset).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "relocation offset overflow"))?;
+        let end = start
+            .checked_add(expected.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "relocation slice overflow"))?;
+        let slot = buf
+            .get_mut(start..end)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "relocation offset out of range"))?;
+        if slot != expected {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "relocation sentinel mismatch"));
+        }
+        slot.copy_from_slice(replacement);
+    }
+    Ok(())
 }
 
 pub fn mtime_nanos(metadata: &fs::Metadata) -> i128 {
@@ -803,8 +1142,7 @@ fn try_copy_and_patch_linux(
                     s = end;
                 }
             }
-            let threads = std::thread::available_parallelism()
-                .map_or(1, |cores| cores.get())
+            let threads = crate::noop::max_workers()
                 .clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX))
                 .min(slices.len().max(1));
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -882,9 +1220,7 @@ fn try_copy_and_patch_linux(
         let _ = fs::remove_file(destination);
         return None;
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX));
+    let threads = crate::noop::max_workers().clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX));
     if let Err(error) = dst_file.set_len(size) {
         drop(dst_file);
         let _ = fs::remove_file(destination);
@@ -961,6 +1297,15 @@ fn try_copy_and_patch_linux(
 }
 
 pub fn copy_file_fast(source: &Path, destination: &Path) -> io::Result<u64> {
+    if let Ok(mut file) = fs::File::open(source)
+        && file_starts_with_lz4(&mut file).unwrap_or(false)
+    {
+        let mut frame = Vec::new();
+        file.read_to_end(&mut frame)?;
+        let decoded = nanorust::lz4::decompress_frame(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        fs::write(destination, &decoded)?;
+        return Ok(decoded.len() as u64);
+    }
     if let Some(result) = try_copy_and_patch_linux(source, destination, None, None, None, PARALLEL_COPY_THREADS_MAX, true) {
         return result;
     }
@@ -1025,9 +1370,7 @@ fn scan_worktree_mmap(
         return None;
     }
     let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .clamp(1, PARALLEL_COPY_THREADS_MAX);
+    let threads = crate::noop::max_workers().clamp(1, PARALLEL_COPY_THREADS_MAX);
     let overlap = ws_needle.len().max(target_needle.len()).max(alias_bytes.map_or(0, <[u8]>::len));
     let chunk = len.div_ceil(threads);
     let found_bad = AtomicBool::new(false);
@@ -1313,17 +1656,29 @@ fn tag_u64(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
+enum RelocatedWork {
+    Raw {
+        _src_file: fs::File,
+        dst_file: std::sync::Mutex<Option<fs::File>>,
+        src_fd: i32,
+        dst_fd: i32,
+        extents: Vec<(i64, i64)>,
+    },
+    Lz4 {
+        src_file: std::sync::Mutex<Option<fs::File>>,
+        disk_len: u64,
+        expected_len: u64,
+    },
+}
+
+#[cfg(target_os = "linux")]
 struct RelocatedFileJob<'a> {
     spec_idx: usize,
-    _src_file: fs::File,
-    dst_file: std::sync::Mutex<Option<fs::File>>,
-    src_fd: i32,
-    dst_fd: i32,
     staging: PathBuf,
     offsets: &'a [u64],
-    extents: Vec<(i64, i64)>,
     mode: u32,
     done_ok: AtomicBool,
+    work: RelocatedWork,
 }
 
 #[cfg(target_os = "linux")]
@@ -1362,33 +1717,71 @@ impl<'a> RelocatedBatch<'a> {
             let Some(job) = self.files.get(idx) else {
                 return;
             };
-            let stopped = AtomicBool::new(false);
-            let failed = AtomicBool::new(false);
-            for &(start, end) in &job.extents {
-                if abort.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
-                    break;
+            match &job.work {
+                RelocatedWork::Raw {
+                    dst_file,
+                    src_fd,
+                    dst_fd,
+                    extents,
+                    ..
+                } => {
+                    let stopped = AtomicBool::new(false);
+                    let failed = AtomicBool::new(false);
+                    for &(start, end) in extents {
+                        if abort.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        copy_extent_linux(*src_fd, *dst_fd, start, end, Some(abort), &stopped, &failed);
+                    }
+                    if !abort.load(Ordering::Relaxed)
+                        && !stopped.load(Ordering::Relaxed)
+                        && !failed.load(Ordering::Relaxed)
+                        && let Ok(mut guard) = dst_file.lock()
+                        && let Some(mut file) = guard.take()
+                    {
+                        let ok = patch_file_offsets(&mut file, job.offsets, &self.sentinel_bytes, &self.alias_bytes).is_ok()
+                            && file.set_permissions(fs::Permissions::from_mode(job.mode)).is_ok();
+                        if ok {
+                            job.done_ok.store(true, Ordering::Release);
+                        } else {
+                            drop(file);
+                            let _ = fs::remove_file(&job.staging);
+                        }
+                    } else {
+                        if let Ok(mut guard) = dst_file.lock() {
+                            let _ = guard.take();
+                        }
+                        let _ = fs::remove_file(&job.staging);
+                    }
                 }
-                copy_extent_linux(job.src_fd, job.dst_fd, start, end, Some(abort), &stopped, &failed);
-            }
-            if !abort.load(Ordering::Relaxed)
-                && !stopped.load(Ordering::Relaxed)
-                && !failed.load(Ordering::Relaxed)
-                && let Ok(mut guard) = job.dst_file.lock()
-                && let Some(mut dst_file) = guard.take()
-            {
-                let ok = patch_file_offsets(&mut dst_file, job.offsets, &self.sentinel_bytes, &self.alias_bytes).is_ok()
-                    && dst_file.set_permissions(fs::Permissions::from_mode(job.mode)).is_ok();
-                if ok {
-                    job.done_ok.store(true, Ordering::Release);
-                } else {
-                    drop(dst_file);
-                    let _ = fs::remove_file(&job.staging);
+                RelocatedWork::Lz4 {
+                    src_file,
+                    disk_len,
+                    expected_len,
+                } => {
+                    let mut ok = false;
+                    if !abort.load(Ordering::Relaxed)
+                        && let Ok(mut guard) = src_file.lock()
+                        && let Some(mut file) = guard.take()
+                    {
+                        let mut frame = Vec::with_capacity(usize::try_from(*disk_len).unwrap_or(0));
+                        if file.read_to_end(&mut frame).is_ok()
+                            && !abort.load(Ordering::Relaxed)
+                            && let Ok(mut decoded) = nanorust::lz4::decompress_frame(&frame)
+                            && (decoded.len() as u64 == *expected_len || *disk_len == *expected_len)
+                            && !abort.load(Ordering::Relaxed)
+                            && patch_in_memory(&mut decoded, job.offsets, &self.sentinel_bytes, &self.alias_bytes).is_ok()
+                            && let Ok(mut dst) = fs::OpenOptions::new().create_new(true).write(true).open(&job.staging)
+                        {
+                            ok = dst.write_all(&decoded).is_ok() && dst.set_permissions(fs::Permissions::from_mode(job.mode)).is_ok();
+                        }
+                    }
+                    if ok && !abort.load(Ordering::Relaxed) {
+                        job.done_ok.store(true, Ordering::Release);
+                    } else {
+                        let _ = fs::remove_file(&job.staging);
+                    }
                 }
-            } else {
-                if let Ok(mut guard) = job.dst_file.lock() {
-                    let _ = guard.take();
-                }
-                let _ = fs::remove_file(&job.staging);
             }
         }
     }
@@ -1398,7 +1791,9 @@ impl<'a> RelocatedBatch<'a> {
             if !aborted && job.done_ok.load(Ordering::Acquire) {
                 self.ready_aliases[job.spec_idx] = Some(self.alias_path.clone());
             } else {
-                if let Ok(mut guard) = job.dst_file.lock() {
+                if let RelocatedWork::Raw { dst_file, .. } = &job.work
+                    && let Ok(mut guard) = dst_file.lock()
+                {
                     let _ = guard.take();
                 }
                 let _ = fs::remove_file(&job.staging);
@@ -1431,12 +1826,17 @@ pub struct Store {
     pub layout: Layout,
     existing_only: bool,
     root_id: Option<(u64, u64)>,
+    stored_delta_bytes: AtomicU64,
     #[cfg(target_os = "linux")]
     stat_table: OnceLock<Option<MmapStatTable>>,
     #[cfg(target_os = "linux")]
     stat_rel_table: OnceLock<Option<MmapStatTable>>,
     #[cfg(target_os = "linux")]
     clean_table: OnceLock<Option<MmapStatTable>>,
+    #[cfg(target_os = "linux")]
+    blobs_dir: OnceLock<DirFd>,
+    #[cfg(target_os = "linux")]
+    actions_dir: OnceLock<DirFd>,
 }
 
 impl Store {
@@ -1458,12 +1858,17 @@ impl Store {
             layout,
             existing_only: false,
             root_id: None,
+            stored_delta_bytes: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             stat_table: OnceLock::new(),
             #[cfg(target_os = "linux")]
             stat_rel_table: OnceLock::new(),
             #[cfg(target_os = "linux")]
             clean_table: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            blobs_dir: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            actions_dir: OnceLock::new(),
         })
     }
 
@@ -1484,12 +1889,17 @@ impl Store {
             layout,
             existing_only: true,
             root_id: Some((metadata.dev(), metadata.ino())),
+            stored_delta_bytes: AtomicU64::new(0),
             #[cfg(target_os = "linux")]
             stat_table: OnceLock::new(),
             #[cfg(target_os = "linux")]
             stat_rel_table: OnceLock::new(),
             #[cfg(target_os = "linux")]
             clean_table: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            blobs_dir: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            actions_dir: OnceLock::new(),
         })
     }
 
@@ -1553,18 +1963,7 @@ impl Store {
     pub fn write_atomic_checked(&self, path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
         self.ensure_intact(path)?;
         let parent = path.parent().expect("atomic write target has a parent");
-        let temporary = parent.join(temporary_name("write"));
-        let mut file = match fs::File::create(&temporary) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(parent).map_err(io_at(parent))?;
-                if !self.root_intact() {
-                    return Err(StoreError::Io(path.to_path_buf(), io::Error::from(io::ErrorKind::NotFound)));
-                }
-                fs::File::create(&temporary).map_err(io_at(&temporary))?
-            }
-            Err(error) => return Err(io_at(&temporary)(error)),
-        };
+        let (temporary, mut file) = create_temp_file(parent, "write", mode).map_err(io_at(path))?;
         let result = (|| {
             file.write_all(bytes)?;
             file.set_permissions(fs::Permissions::from_mode(mode))?;
@@ -1578,6 +1977,27 @@ impl Store {
             let _ = fs::remove_file(&temporary);
         }
         result.map_err(io_at(path))
+    }
+
+    pub fn write_immutable_atomic_checked(&self, path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
+        self.ensure_intact(path)?;
+        let parent = path.parent().expect("atomic write target has a parent");
+        let (temporary, mut file) = create_temp_file(parent, "write", mode).map_err(io_at(path))?;
+        let write_res = (|| {
+            file.write_all(bytes)?;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(error) = write_res {
+            let _ = fs::remove_file(&temporary);
+            return Err(io_at(path)(error));
+        }
+        if !self.root_intact() {
+            let _ = fs::remove_file(&temporary);
+            return Err(StoreError::Io(path.to_path_buf(), io::Error::from(io::ErrorKind::NotFound)));
+        }
+        commit_immutable(&temporary, path, mode & 0o111 != 0).map_err(io_at(path))
     }
 
     pub fn check_worktree_clean(&self, metadata: &fs::Metadata, scope_tag: u64) -> Option<Digest> {
@@ -1665,6 +2085,69 @@ impl Store {
         Ok(digest)
     }
 
+    pub fn note_rlib_rmeta(&self, path: &Path, digest: &Digest) {
+        #[cfg(target_os = "linux")]
+        {
+            if !self.root_intact() {
+                return;
+            }
+            if let Ok(metadata) = fs::metadata(path)
+                && let Some(table) = self.stat_mmap()
+            {
+                table.put(
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.size(),
+                    mtime_nanos(&metadata),
+                    RLIB_RMETA_STAT_AUX,
+                    1,
+                    digest,
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (path, digest);
+        }
+    }
+
+    pub fn rlib_rmeta_digest(&self, path: &Path) -> Option<Digest> {
+        let path_str = path.to_str()?;
+        #[cfg(target_os = "linux")]
+        {
+            let metadata = fs::metadata(path).ok()?;
+            let dev = metadata.dev();
+            let ino = metadata.ino();
+            let size = metadata.size();
+            let mtime = mtime_nanos(&metadata);
+            if let Some(table) = self.stat_mmap()
+                && let Some((1, digest)) = table.get(dev, ino, size, mtime, RLIB_RMETA_STAT_AUX)
+            {
+                return Some(digest);
+            }
+            let digest = nanorust::derive::rlib_rmeta_digest(path_str)?;
+            if let Ok(after) = fs::metadata(path)
+                && after.size() == size
+                && mtime_nanos(&after) == mtime
+                && let Some(table) = self.stat_mmap()
+            {
+                let settled = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age >= STAT_SETTLED);
+                if settled {
+                    table.put(dev, ino, size, mtime, RLIB_RMETA_STAT_AUX, 1, &digest);
+                }
+            }
+            Some(digest)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            nanorust::derive::rlib_rmeta_digest(path_str)
+        }
+    }
+
     pub fn note_written(&self, path: &Path, digest: &Digest) {
         if !self.root_intact() {
             return;
@@ -1689,15 +2172,151 @@ impl Store {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn blobs_dir_fd(&self) -> Option<&DirFd> {
+        if let Some(fd) = self.blobs_dir.get() {
+            return Some(fd);
+        }
+        let opened = DirFd::open(&self.layout.blobs())?;
+        let _ = self.blobs_dir.set(opened);
+        self.blobs_dir.get()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn actions_dir_fd(&self) -> Option<&DirFd> {
+        if let Some(fd) = self.actions_dir.get() {
+            return Some(fd);
+        }
+        let opened = DirFd::open(&self.layout.actions())?;
+        let _ = self.actions_dir.set(opened);
+        self.actions_dir.get()
+    }
+
     pub fn has_blob(&self, digest: &Digest) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(bfd) = self.blobs_dir_fd() {
+                let mut rel = [0u8; 68];
+                write_blob_rel_cstr(digest, &mut rel);
+                return bfd.stat_cstr(&rel).is_some_and(|st| st.is_file());
+            }
+        }
         self.layout.blob(digest).is_file()
+    }
+
+    pub fn open_blob_fast(&self, digest: &Digest) -> io::Result<fs::File> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(bfd) = self.blobs_dir_fd() {
+                let mut rel = [0u8; 68];
+                write_blob_rel_cstr(digest, &mut rel);
+                let fd = unsafe { openat(bfd.0, rel.as_ptr() as *const std::ffi::c_char, O_RDONLY | O_CLOEXEC) };
+                if fd >= 0 {
+                    return Ok(unsafe { <fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) });
+                }
+                return Err(io::Error::last_os_error());
+            }
+        }
+        fs::File::open(self.layout.blob(digest))
+    }
+
+    pub fn open_action_fast(&self, key: &Digest) -> io::Result<fs::File> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(afd) = self.actions_dir_fd() {
+                let mut rel = [0u8; 68];
+                write_blob_rel_cstr(key, &mut rel);
+                let fd = unsafe { openat(afd.0, rel.as_ptr() as *const std::ffi::c_char, O_RDONLY | O_CLOEXEC) };
+                if fd >= 0 {
+                    return Ok(unsafe { <fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) });
+                }
+                return Err(io::Error::last_os_error());
+            }
+        }
+        fs::File::open(self.layout.action(key))
+    }
+
+    pub fn note_stored_bytes(&self, written_bytes: u64) {
+        if written_bytes == 0 || std::env::var("NANORUST_BG_GC").is_ok_and(|value| value == "0") {
+            return;
+        }
+        let budget = crate::storecmd::store_budget_bytes();
+        if budget == 0 {
+            return;
+        }
+        let step = (budget / 64).clamp(4096, 32 * 1024 * 1024);
+        let prev = self.stored_delta_bytes.fetch_add(written_bytes, Ordering::Relaxed);
+        let total = prev.saturating_add(written_bytes);
+        let est_path = self.layout.root.join(crate::storecmd::BG_GC_EST_FILE);
+        let est_exists = est_path.is_file();
+        if total < step && est_exists {
+            return;
+        }
+        let delta = self.stored_delta_bytes.swap(0, Ordering::Relaxed);
+        if !est_exists {
+            let _ = crate::storecmd::spawn_bg_gc(&self.layout.root, budget);
+            return;
+        }
+        let est = fs::read_to_string(&est_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let new_est = est.saturating_add(delta);
+        let _ = write_atomic(
+            &est_path,
+            format!(
+                "{new_est}
+"
+            )
+            .as_bytes(),
+            0o644,
+        );
+        if nanorust::retain::should_trigger_bg_gc(new_est, budget) {
+            let _ = crate::storecmd::spawn_bg_gc(&self.layout.root, budget);
+        }
+    }
+
+    pub fn store_file_as_blob(&self, source: &Path, digest: &Digest, raw_bytes: u64, executable: bool) -> Result<(), StoreError> {
+        let blob = self.layout.blob(digest);
+        let mode = if executable { 0o555 } else { 0o444 };
+        if blob.is_file() {
+            if executable {
+                ensure_executable_blob(&blob);
+            }
+            return Ok(());
+        }
+        if raw_bytes <= BLOB_COMPRESS_IN_MEM_MAX_BYTES && nanorust::lz4::compression_enabled() {
+            let raw = fs::read(source).map_err(io_at(source))?;
+            let encoded = nanorust::lz4::maybe_compress(&raw);
+            self.write_immutable_atomic_checked(&blob, &encoded, mode)?;
+            self.note_stored_bytes(encoded.len() as u64);
+            return Ok(());
+        }
+        let temporary = self.layout.tmp().join(temporary_name("blob-file"));
+        let res = (|| -> Result<(), StoreError> {
+            copy_file_fast(source, &temporary).map_err(io_at(source))?;
+            #[cfg(target_os = "linux")]
+            if raw_bytes >= SPARSE_PUNCH_MIN_FILE_BYTES {
+                punch_zero_holes(&temporary);
+            }
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(mode)).map_err(io_at(&temporary))?;
+            commit_immutable(&temporary, &blob, executable).map_err(io_at(&blob))
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        res?;
+        self.note_stored_bytes(raw_bytes);
+        Ok(())
     }
 
     pub fn put_blob(&self, bytes: &[u8]) -> Result<Digest, StoreError> {
         let digest = nanorust::sha256::digest(bytes);
         let path = self.layout.blob(&digest);
         if !path.is_file() {
-            self.write_atomic_checked(&path, bytes, 0o444)?;
+            let encoded = nanorust::lz4::maybe_compress(bytes);
+            self.write_immutable_atomic_checked(&path, &encoded, 0o444)?;
+            self.note_stored_bytes(encoded.len() as u64);
         }
         Ok(digest)
     }
@@ -1775,7 +2394,7 @@ impl Store {
         for &offset in offsets {
             bytes.extend_from_slice(&offset.to_le_bytes());
         }
-        self.write_atomic_checked(&path, &bytes, 0o444)
+        self.write_immutable_atomic_checked(&path, &bytes, 0o444)
     }
 
     pub fn read_offsets(&self, digest: &Digest) -> Option<Vec<u64>> {
@@ -1912,12 +2531,57 @@ impl Store {
         alias: Option<&str>,
     ) -> Result<(Digest, u64), StoreError> {
         self.ensure_intact(&self.layout.root)?;
-        let temporary = self.layout.tmp().join(temporary_name("ingest"));
         let sentinel = self.ws_sentinel();
+        let meta = fs::metadata(path).map_err(io_at(path))?;
+        if meta.len() <= BLOB_COMPRESS_IN_MEM_MAX_BYTES && nanorust::lz4::compression_enabled() {
+            if self.existing_only && !self.root_intact() {
+                return Err(StoreError::Io(path.to_path_buf(), io::Error::from(io::ErrorKind::NotFound)));
+            }
+            let mut raw = fs::read(path).map_err(io_at(path))?;
+            let rmeta_digest = path
+                .extension()
+                .is_some_and(|ext| ext == "rlib")
+                .then(|| nanorust::derive::rlib_rmeta_digest_bytes(&raw))
+                .flatten();
+            let alias_bytes = alias.map(str::as_bytes);
+            let sentinel_bytes = sentinel.as_bytes();
+            if let Some(from) = alias_bytes {
+                assert_eq!(from.len(), sentinel_bytes.len());
+            }
+            let mut offsets: Vec<u64> = Vec::new();
+            if let Some(from) = alias_bytes
+                && !from.is_empty()
+            {
+                let table = bmh_table(from);
+                replace_fixed_offsets_with(&mut raw, from, sentinel_bytes, &table, 0, &mut offsets);
+            }
+            roots.held_in(&raw, held);
+            let digest = nanorust::sha256::digest(&raw);
+            let total = raw.len() as u64;
+            if !offsets.is_empty() {
+                self.write_offsets(&digest, &offsets)?;
+            }
+            let blob = self.layout.blob(&digest);
+            if !blob.is_file() {
+                let encoded = nanorust::lz4::maybe_compress(&raw);
+                self.write_immutable_atomic_checked(&blob, &encoded, 0o444)?;
+                self.note_stored_bytes(encoded.len() as u64);
+            }
+            if let Some(alias) = alias {
+                self.note_written_relocated(path, &digest, alias);
+            }
+            if offsets.is_empty() {
+                self.note_written(path, &digest);
+            }
+            if let Some(rmeta) = rmeta_digest {
+                self.note_rlib_rmeta(path, &rmeta);
+            }
+            return Ok((digest, total));
+        }
+        let (temporary, mut output) = create_temp_file(&self.layout.tmp(), "ingest", 0o600).map_err(io_at(path))?;
         let result = (|| -> Result<(Digest, u64, Vec<u64>), StoreError> {
             let mut input = fs::File::open(path).map_err(io_at(path))?;
-            let file_size = input.metadata().map_or(HASH_CHUNK_BYTES as u64, |meta| meta.len());
-            let mut output = fs::File::create(&temporary).map_err(io_at(&temporary))?;
+            let file_size = meta.len();
             let mut hasher = Sha256::new();
             let alias_bytes = alias.map(str::as_bytes);
             let sentinel_bytes = sentinel.as_bytes();
@@ -1967,6 +2631,12 @@ impl Store {
             let blob = self.layout.blob(&digest);
             if blob.is_file() {
                 let _ = fs::remove_file(&temporary);
+            } else if emitted <= BLOB_COMPRESS_IN_MEM_MAX_BYTES && nanorust::lz4::compression_enabled() {
+                let raw = fs::read(&temporary).map_err(io_at(&temporary))?;
+                let _ = fs::remove_file(&temporary);
+                let encoded = nanorust::lz4::maybe_compress(&raw);
+                self.write_immutable_atomic_checked(&blob, &encoded, 0o444)?;
+                self.note_stored_bytes(encoded.len() as u64);
             } else {
                 #[cfg(target_os = "linux")]
                 if emitted >= SPARSE_PUNCH_MIN_FILE_BYTES {
@@ -1974,10 +2644,9 @@ impl Store {
                 }
                 self.ensure_intact(&blob)?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(io_at(&temporary))?;
-                let parent = blob.parent().expect("blob has a parent");
-                fs::create_dir_all(parent).map_err(io_at(parent))?;
                 self.ensure_intact(&blob)?;
-                fs::rename(&temporary, &blob).map_err(io_at(&blob))?;
+                commit_immutable(&temporary, &blob, false).map_err(io_at(&blob))?;
+                self.note_stored_bytes(emitted);
             }
             Ok((digest, emitted, offsets))
         })();
@@ -2086,6 +2755,31 @@ impl Store {
             }
             return Ok((digest, offsets));
         }
+        if emitted <= BLOB_COMPRESS_IN_MEM_MAX_BYTES && nanorust::lz4::compression_enabled() {
+            let mut raw = fs::read(path).map_err(|error| error.to_string())?;
+            if raw.len() as u64 != emitted {
+                return Err(format!("{} changed while storing", path.display()));
+            }
+            if relocated {
+                patch_in_memory(&mut raw, &offsets, alias_bytes.expect("relocated has alias"), sentinel_bytes)
+                    .map_err(|error| error.to_string())?;
+            }
+            let after = fs::metadata(path).map_err(|error| error.to_string())?;
+            if after.len() != file_size || mtime_nanos(&after) != mtime {
+                return Err(format!("{} changed while storing", path.display()));
+            }
+            if blob.is_file() {
+                if executable {
+                    ensure_executable_blob(&blob);
+                }
+            } else {
+                let encoded = nanorust::lz4::maybe_compress(&raw);
+                self.write_immutable_atomic_checked(&blob, &encoded, blob_mode)
+                    .map_err(|error| error.to_string())?;
+                self.note_stored_bytes(encoded.len() as u64);
+            }
+            return Ok((digest, offsets));
+        }
         let temporary = self.layout.tmp().join(temporary_name("wt-ingest"));
         let copied_result = (|| -> Result<(), String> {
             let patch = if relocated {
@@ -2111,12 +2805,9 @@ impl Store {
             } else {
                 self.ensure_intact(&blob).map_err(|error| error.to_string())?;
                 fs::set_permissions(&temporary, fs::Permissions::from_mode(blob_mode)).map_err(|error| error.to_string())?;
-                let parent = blob.parent().expect("blob has a parent");
-                if fs::rename(&temporary, &blob).is_err() {
-                    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                    self.ensure_intact(&blob).map_err(|error| error.to_string())?;
-                    fs::rename(&temporary, &blob).map_err(|error| error.to_string())?;
-                }
+                self.ensure_intact(&blob).map_err(|error| error.to_string())?;
+                commit_immutable(&temporary, &blob, executable).map_err(|error| error.to_string())?;
+                self.note_stored_bytes(emitted);
             }
             Ok(())
         })();
@@ -2171,9 +2862,24 @@ impl Store {
             }
             let (digest, offsets, expected_len, staging, executable) = &specs[spec_idx];
             let source = self.layout.blob(digest);
-            let src_file = fs::File::open(&source).ok()?;
+            let mut src_file = fs::File::open(&source).ok()?;
             let src_meta = src_file.metadata().ok()?;
             let size = src_meta.len();
+            if file_starts_with_lz4(&mut src_file).ok()? {
+                let mode = if *executable { 0o755 } else { 0o644 };
+                return Some(PrepItem::Job(RelocatedFileJob {
+                    spec_idx,
+                    staging: staging.clone(),
+                    offsets,
+                    mode,
+                    done_ok: AtomicBool::new(false),
+                    work: RelocatedWork::Lz4 {
+                        src_file: std::sync::Mutex::new(Some(src_file)),
+                        disk_len: size,
+                        expected_len: *expected_len,
+                    },
+                }));
+            }
             if size != *expected_len {
                 return None;
             }
@@ -2238,35 +2944,49 @@ impl Store {
             }
             Some(PrepItem::Job(RelocatedFileJob {
                 spec_idx,
-                _src_file: src_file,
-                dst_file: std::sync::Mutex::new(Some(dst_file)),
-                src_fd,
-                dst_fd,
                 staging: staging.clone(),
                 offsets,
-                extents,
                 mode,
                 done_ok: AtomicBool::new(false),
+                work: RelocatedWork::Raw {
+                    _src_file: src_file,
+                    dst_file: std::sync::Mutex::new(Some(dst_file)),
+                    src_fd,
+                    dst_fd,
+                    extents,
+                },
             }))
         };
-        let prepped: Vec<Option<PrepItem<'a>>> = if order.len() <= 2 {
+        let prepped: Vec<Option<PrepItem<'a>>> = if order.len() <= 1 {
             order.iter().map(|&idx| prep_one(idx)).collect()
         } else {
-            let workers = crate::noop::parallelism().min(16).min(order.len());
-            let chunk = order.len().div_ceil(workers);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = order
-                    .chunks(chunk)
-                    .map(|slice| scope.spawn(move || slice.iter().map(|&idx| prep_one(idx)).collect::<Vec<_>>()))
+            let workers = crate::noop::max_workers().min(order.len());
+            let next = AtomicUsize::new(0);
+            let mut ordered: Vec<Option<PrepItem<'a>>> = (0..order.len()).map(|_| None).collect();
+            let parts: Vec<Vec<(usize, Option<PrepItem<'a>>)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let (order_ref, next_ref, prep_ref) = (&order, &next, &prep_one);
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                                let Some(&idx) = order_ref.get(pos) else {
+                                    return local;
+                                };
+                                local.push((pos, prep_ref(idx)));
+                            }
+                        })
+                    })
                     .collect();
-                let mut out = Vec::with_capacity(order.len());
-                for h in handles {
-                    if let Ok(part) = h.join() {
-                        out.extend(part);
-                    }
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            for part in parts {
+                for (pos, item) in part {
+                    ordered[pos] = item;
                 }
-                out
-            })
+            }
+            ordered
         };
         for item in prepped.into_iter().flatten() {
             match item {
@@ -2323,14 +3043,32 @@ impl Store {
         }
         let source = self.layout.blob(digest);
         let result = (|| -> io::Result<()> {
-            copy_and_patch_file(
-                &source,
-                staging,
-                Some(bytes),
-                Some((offsets, sentinel.as_bytes(), alias.as_bytes())),
-                abort,
-                max_threads,
-            )?;
+            let mut src_file = fs::File::open(&source)?;
+            let disk_len = src_file.metadata()?.len();
+            if file_starts_with_lz4(&mut src_file)? {
+                let mut frame = Vec::with_capacity(usize::try_from(disk_len).unwrap_or(0));
+                src_file.read_to_end(&mut frame)?;
+                let mut decoded =
+                    nanorust::lz4::decompress_frame(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+                if decoded.len() as u64 != bytes && disk_len != bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("blob has {} bytes, record says {bytes}", decoded.len()),
+                    ));
+                }
+                patch_in_memory(&mut decoded, offsets, sentinel.as_bytes(), alias.as_bytes())?;
+                fs::write(staging, &decoded)?;
+            } else {
+                drop(src_file);
+                copy_and_patch_file(
+                    &source,
+                    staging,
+                    Some(bytes),
+                    Some((offsets, sentinel.as_bytes(), alias.as_bytes())),
+                    abort,
+                    max_threads,
+                )?;
+            }
             fs::set_permissions(staging, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))
         })();
         if result.is_err() {
@@ -2367,9 +3105,19 @@ impl Store {
         let parent = destination.parent().expect("restore target has a parent");
         let temporary = parent.join(temporary_name("restore"));
         let alias = self.stage_relocated_blob(digest, &offsets, bytes, &temporary, executable, ws, None)?;
-        if let Err(error) = fs::rename(&temporary, destination) {
-            let _ = fs::remove_file(&temporary);
-            return Err(io_at(destination)(error));
+        match fs::rename(&temporary, destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(destination);
+                if let Err(e2) = fs::rename(&temporary, destination) {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(io_at(destination)(e2));
+                }
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                return Err(io_at(destination)(error));
+            }
         }
         self.note_written_relocated(destination, digest, &alias);
         Ok(())
@@ -2377,7 +3125,12 @@ impl Store {
 
     pub fn read_blob(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
         let path = self.layout.blob(digest);
-        fs::read(&path).map_err(io_at(&path))
+        let raw = fs::read(&path).map_err(io_at(&path))?;
+        if nanorust::lz4::is_frame(&raw) {
+            nanorust::lz4::decompress_frame(&raw).map_err(|err| StoreError::Corrupt(path, err.to_string()))
+        } else {
+            Ok(raw)
+        }
     }
 
     pub fn restore_blob(&self, digest: &Digest, bytes: u64, destination: &Path, executable: bool) -> Result<(), StoreError> {
@@ -2392,8 +3145,8 @@ impl Store {
         }
         let parent = destination.parent().expect("restore target has a parent");
         let temporary = parent.join(temporary_name("restore"));
-        let result = (|| {
-            let copied = copy_file_fast(&source, &temporary)?;
+        let result = (|| -> io::Result<()> {
+            let copied = materialize_blob_file(&source, &temporary)?;
             if copied != bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -2401,7 +3154,14 @@ impl Store {
                 ));
             }
             fs::set_permissions(&temporary, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))?;
-            fs::rename(&temporary, destination)
+            match fs::rename(&temporary, destination) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(destination);
+                    fs::rename(&temporary, destination)
+                }
+                Err(error) => Err(error),
+            }
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -2411,26 +3171,27 @@ impl Store {
         Ok(())
     }
 
-    pub fn write_dep_bundle(&self, key: &Digest, rows: &[nanorust::journal::DepBundleRow]) -> Result<(), StoreError> {
+    pub fn write_dep_bundle(&self, key: &Digest, rows: &[nanorust::journal::DepBundleRow], env: &str) -> Result<(), StoreError> {
         if rows.is_empty() {
             return Ok(());
         }
         let mut sorted = rows.to_vec();
         sorted.sort_by(|left, right| left.path.cmp(&right.path));
         sorted.dedup_by(|left, right| left.path == right.path);
-        let bytes = nanorust::journal::encode_dep_bundle(&sorted);
+        let mut bytes = nanorust::journal::encode_dep_bundle(&sorted);
+        crate::noop::append_env(&mut bytes, env);
         let path = self.layout.bundle(key);
         if path.is_file() {
             return Ok(());
         }
-        self.write_atomic_checked(&path, &bytes, 0o444)
+        self.write_immutable_atomic_checked(&path, &bytes, 0o444)
     }
 
     pub fn hydrate_dep_bundle(&self, key: &Digest, target_dir: &Path) -> Option<usize> {
         use std::os::unix::ffi::OsStrExt;
         let path = self.layout.bundle(key);
         let mapped = nanorust::journal::MappedBytes::open(&path).ok()?;
-        let view = nanorust::journal::DepBundleView::open(&mapped)?;
+        let view = nanorust::journal::DepBundleView::open(crate::noop::check_env(&mapped)?.0)?;
         let count = view.len();
         if count == 0 {
             return Some(0);
@@ -2469,7 +3230,7 @@ impl Store {
                 }
             }
         } else {
-            let workers = crate::noop::parallelism().clamp(1, 16).min(leaf_parents.len());
+            let workers = crate::noop::max_workers().min(leaf_parents.len());
             let next_dir = AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 for _ in 0..workers {
@@ -2513,7 +3274,7 @@ impl Store {
             Vec::new()
         };
         const BATCH: usize = 16;
-        let threads = crate::noop::parallelism().clamp(1, 32).min(count.div_ceil(BATCH).max(1));
+        let threads = crate::noop::max_workers().min(count.div_ceil(BATCH).max(1));
         let next = AtomicUsize::new(0);
         let hydrated = AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -2542,28 +3303,36 @@ impl Store {
                                 let Some(st) = bfd.stat_cstr(&blob_rel) else {
                                     continue;
                                 };
-                                if !st.is_file() || st.size != view.size(index) {
+                                if !st.is_file() {
                                     continue;
                                 }
-                                if executable && (st.mode & 0o111) == 0 {
-                                    let _ = bfd.chmod_cstr(&blob_rel, 0o555);
-                                }
-                                let rel = view.path(index);
-                                let (dst_dir, dst_rel) = match rel.iter().rposition(|&b| b == b'/') {
-                                    Some(pos) => match parent_fds_ref.binary_search_by_key(&&rel[..pos], |entry| entry.0) {
-                                        Ok(pidx) => (&parent_fds_ref[pidx].1, &rel[pos + 1..]),
-                                        Err(_) => (tfd, rel),
-                                    },
-                                    None => (tfd, rel),
-                                };
-                                if DirFd::prep_cstr(dst_rel, &mut cbuf) {
-                                    match dst_dir.link_from_cstr(bfd, &blob_rel, &cbuf) {
-                                        Ok(()) => {
-                                            local_hydrated += 1;
-                                            continue;
+                                let blob_path = self.layout.blob(&digest);
+                                let maybe_lz4 = st.size != view.size(index)
+                                    || fs::File::open(&blob_path)
+                                        .ok()
+                                        .and_then(|mut file| file_starts_with_lz4(&mut file).ok())
+                                        .unwrap_or(false);
+                                if !maybe_lz4 {
+                                    if executable && (st.mode & 0o111) == 0 {
+                                        let _ = bfd.chmod_cstr(&blob_rel, 0o555);
+                                    }
+                                    let rel = view.path(index);
+                                    let (dst_dir, dst_rel) = match rel.iter().rposition(|&b| b == b'/') {
+                                        Some(pos) => match parent_fds_ref.binary_search_by_key(&&rel[..pos], |entry| entry.0) {
+                                            Ok(pidx) => (&parent_fds_ref[pidx].1, &rel[pos + 1..]),
+                                            Err(_) => (tfd, rel),
+                                        },
+                                        None => (tfd, rel),
+                                    };
+                                    if DirFd::prep_cstr(dst_rel, &mut cbuf) {
+                                        match dst_dir.link_from_cstr(bfd, &blob_rel, &cbuf) {
+                                            Ok(()) => {
+                                                local_hydrated += 1;
+                                                continue;
+                                            }
+                                            Err(EEXIST) => continue,
+                                            Err(_) => {}
                                         }
-                                        Err(EEXIST) => continue,
-                                        Err(_) => {}
                                     }
                                 }
                             }
@@ -2571,19 +3340,31 @@ impl Store {
                             let Ok(blob_meta) = fs::metadata(&blob) else {
                                 continue;
                             };
-                            if !blob_meta.is_file() || blob_meta.len() != view.size(index) {
+                            let compressed = fs::File::open(&blob)
+                                .ok()
+                                .and_then(|mut file| file_starts_with_lz4(&mut file).ok())
+                                .unwrap_or(false);
+                            let logical_len = if compressed {
+                                let Ok(len) = peek_blob_uncompressed_len(&blob) else {
+                                    continue;
+                                };
+                                len
+                            } else {
+                                blob_meta.len()
+                            };
+                            if !blob_meta.is_file() || logical_len != view.size(index) {
                                 continue;
                             }
-                            if executable && blob_meta.permissions().mode() & 0o111 == 0 {
+                            if executable && !compressed && blob_meta.permissions().mode() & 0o111 == 0 {
                                 let _ = fs::set_permissions(&blob, fs::Permissions::from_mode(0o555));
                             }
                             let dst = target_dir.join(std::ffi::OsStr::from_bytes(view.path(index)));
                             if dst.exists() {
                                 continue;
                             }
-                            if fs::hard_link(&blob, &dst).is_ok() {
+                            if !compressed && fs::hard_link(&blob, &dst).is_ok() {
                                 local_hydrated += 1;
-                            } else if copy_file_fast(&blob, &dst).is_ok() {
+                            } else if materialize_blob_file(&blob, &dst).is_ok() {
                                 let mode = if executable { 0o755 } else { 0o644 };
                                 let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode));
                                 local_hydrated += 1;
@@ -2618,7 +3399,10 @@ impl Store {
     }
 
     pub fn write_action(&self, key: &Digest, action: &Action) -> Result<(), StoreError> {
-        self.write_atomic_checked(&self.layout.action(key), &action.encode(), 0o444)
+        let encoded = action.encode();
+        self.write_immutable_atomic_checked(&self.layout.action(key), &encoded, 0o444)?;
+        self.note_stored_bytes(encoded.len() as u64);
+        Ok(())
     }
 
     pub fn manifests(&self, pre_key: &Digest) -> Vec<(Digest, PathBuf)> {
@@ -2656,7 +3440,7 @@ impl Store {
                 let _ = file.set_modified(SystemTime::now());
             }
         } else {
-            self.write_atomic_checked(&path, text.as_bytes(), 0o444)?;
+            self.write_immutable_atomic_checked(&path, text.as_bytes(), 0o444)?;
         }
         Ok(digest)
     }
@@ -2666,6 +3450,16 @@ impl Store {
             return;
         }
         append_line(&self.layout.events(), line);
+    }
+
+    #[allow(dead_code)]
+    pub fn batch_blobs_by_shard(&self, digests: &[Digest], servers: &[String]) -> Vec<Vec<usize>> {
+        nanorust::shard::group_by_owner(digests, servers)
+    }
+
+    #[allow(dead_code)]
+    pub fn batch_blob_owners(&self, digests: &[Digest], servers: &[String]) -> Vec<usize> {
+        nanorust::shard::owners_batch(digests, servers)
     }
 }
 

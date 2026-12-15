@@ -8,11 +8,11 @@ use std::fs;
 use std::path::Path;
 
 pub const SCHEMA: &str = "nanorust-neutral-v1";
-pub const JOURNAL_SCHEMA: &str = "nanorust-neutral-journal-v1";
+pub const JOURNAL_SCHEMA: &str = "nanorust-neutral-journal-v2";
 pub const SOURCE_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const ANALYZE_BYTES_MAX: u64 = 256 * 1024;
 pub const SOURCES_MAX: usize = 65536;
-pub const COLLECT_THREADS_MAX: usize = 16;
+pub const COLLECT_THREADS_MAX: usize = 256;
 
 pub fn enabled() -> bool {
     std::env::var("NANORUST_NEUTRAL_EDITS").map_or(true, |value| value != "0")
@@ -42,10 +42,6 @@ impl Sources for Disk {
     fn exists(&mut self, path: &str) -> bool {
         !self.tainted && Path::new(path).exists()
     }
-}
-
-fn parent(path: &str) -> &str {
-    path.rfind('/').map_or("", |at| &path[..at])
 }
 
 pub fn edition_of(args: &[String]) -> Edition {
@@ -103,27 +99,6 @@ impl EditClass {
     }
 }
 
-pub fn changed_functions(previous: &[u8], current: &[u8]) -> Vec<String> {
-    let (Ok(old), Ok(new)) = (crate_table::Record::parse(previous), crate_table::Record::parse(current)) else {
-        return Vec::new();
-    };
-    let mut changes = Vec::new();
-    crate_table::diff(&old, &new, &mut changes);
-    let mut names: Vec<String> = changes
-        .iter()
-        .filter(|(_, change)| {
-            matches!(
-                change,
-                nanorust_syntax::identity::Change::Body | nanorust_syntax::identity::Change::Layout
-            )
-        })
-        .filter_map(|(key, _)| last_segment(key).strip_prefix("fn ").map(str::to_string))
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
 pub fn classify(previous: &[u8], current: &[u8]) -> Option<EditClass> {
     let old = crate_table::Record::parse(previous).ok()?;
     let new = crate_table::Record::parse(current).ok()?;
@@ -154,15 +129,9 @@ pub fn classify(previous: &[u8], current: &[u8]) -> Option<EditClass> {
 
 fn eligible(table: &crate_table::Table, workspace: &str) -> BTreeSet<String> {
     let mut chosen = BTreeSet::new();
-    let mut included: BTreeSet<String> = BTreeSet::new();
-    for entry in &table.entries {
-        let Some(at) = entry.key.find("#include ") else { continue };
-        let Some(from) = table.files.get(entry.file as usize) else {
-            return chosen;
-        };
-        let include = &entry.key[at + "#include ".len()..];
-        included.insert(crate_table::normalize(&format!("{}/{include}", parent(&from.path))));
-    }
+    let Some(included) = &table.literal_includes else {
+        return chosen;
+    };
     for file in &table.files {
         if file.present && file.path.ends_with(".rs") && under(&file.path, workspace) && !included.contains(&file.path) {
             chosen.insert(file.path.clone());
@@ -284,6 +253,10 @@ impl Facts for Neutral<'_> {
     fn identity(&self, digest: &Digest) -> Digest {
         self.inner.identity(digest)
     }
+
+    fn rlib_rmeta_digest(&self, path: &str) -> Option<Digest> {
+        self.inner.rlib_rmeta_digest(path)
+    }
 }
 
 struct CachingDisk {
@@ -327,49 +300,27 @@ impl Sources for CachingDisk {
     }
 }
 
-fn collect_one(root_file: &str, edition: Edition, workspace: &str) -> (BTreeMap<String, Digest>, BTreeSet<String>) {
+type WorkspaceDigests = (BTreeMap<String, Digest>, BTreeSet<String>);
+
+fn collect_one(root_file: &str, edition: Edition, workspace: &str) -> Option<WorkspaceDigests> {
     let mut disk = CachingDisk {
         read: BTreeMap::new(),
         skipped: BTreeSet::new(),
         tainted: false,
     };
-    let Ok(table) = crate_table::build(root_file, edition, "", &mut disk) else {
-        return (BTreeMap::new(), BTreeSet::new());
-    };
+    let table = crate_table::build(root_file, edition, "", &mut disk).ok()?;
     if disk.tainted {
-        return (BTreeMap::new(), BTreeSet::new());
-    }
-    let mut included = BTreeSet::new();
-    for entry in &table.entries {
-        let Some(at) = entry.key.find("#include ") else { continue };
-        let Some(from) = table.files.get(entry.file as usize) else {
-            return (BTreeMap::new(), included);
-        };
-        let include = &entry.key[at + "#include ".len()..];
-        included.insert(crate_table::normalize(&format!("{}/{include}", parent(&from.path))));
+        return None;
     }
     let mut digests = BTreeMap::new();
-    for file in &table.files {
-        if file.present && file.path.ends_with(".rs") && under(&file.path, workspace) && !included.contains(&file.path) {
-            let normalized = crate_table::normalize(&file.path);
-            if disk.skipped.contains(&normalized) {
-                continue;
-            }
-            let bytes = disk.read.get(&normalized).map(Vec::as_slice);
-            let found = match bytes {
-                Some(bytes) => digest_of(bytes),
-                None => fs::metadata(&normalized)
-                    .ok()
-                    .filter(|metadata| metadata.len() <= SOURCE_BYTES_MAX)
-                    .and_then(|_| fs::read(&normalized).ok())
-                    .and_then(|bytes| digest_of(&bytes)),
-            };
-            if let Some(digest) = found {
-                digests.insert(normalized, digest);
-            }
+    for path in eligible(&table, workspace) {
+        if let Some(bytes) = disk.read.get(&path)
+            && let Some(digest) = digest_of(bytes)
+        {
+            digests.insert(path, digest);
         }
     }
-    (digests, included)
+    Some((digests, table.literal_includes?))
 }
 
 pub fn collect_workspace_digests(
@@ -377,7 +328,7 @@ pub fn collect_workspace_digests(
     workspace: &str,
     excluded_dirs: &[String],
     excluded_files: &BTreeSet<String>,
-) -> (BTreeMap<String, Digest>, BTreeSet<String>) {
+) -> Option<WorkspaceDigests> {
     let workspace = crate_table::normalize(workspace);
     let mut unique: Vec<(String, Edition)> = crates
         .iter()
@@ -387,15 +338,11 @@ pub fn collect_workspace_digests(
     unique.sort_by(|left, right| left.0.cmp(&right.0));
     unique.dedup_by(|left, right| left.0 == right.0);
     if unique.is_empty() {
-        return (BTreeMap::new(), BTreeSet::new());
+        return None;
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .min(COLLECT_THREADS_MAX)
-        .min(unique.len())
-        .max(1);
+    let threads = crate::noop::max_workers().min(COLLECT_THREADS_MAX).min(unique.len()).max(1);
     let chunk = unique.len().div_ceil(threads);
-    let parts: Vec<(BTreeMap<String, Digest>, BTreeSet<String>)> = std::thread::scope(|scope| {
+    let parts: Vec<Option<WorkspaceDigests>> = std::thread::scope(|scope| {
         let handles: Vec<_> = unique
             .chunks(chunk)
             .map(|slice| {
@@ -404,11 +351,11 @@ pub fn collect_workspace_digests(
                     let mut digests = BTreeMap::new();
                     let mut included = BTreeSet::new();
                     for (root_file, edition) in slice {
-                        let (found, inc) = collect_one(root_file, *edition, workspace);
+                        let (found, inc) = collect_one(root_file, *edition, workspace)?;
                         digests.extend(found);
                         included.extend(inc);
                     }
-                    (digests, included)
+                    Some((digests, included))
                 })
             })
             .collect();
@@ -416,13 +363,14 @@ pub fn collect_workspace_digests(
     });
     let mut digests = BTreeMap::new();
     let mut included = BTreeSet::new();
-    for (part_digests, part_included) in parts {
+    for part in parts {
+        let (part_digests, part_included) = part?;
         digests.extend(part_digests);
         included.extend(part_included);
     }
     digests
         .retain(|path, _| !included.contains(path) && !excluded_files.contains(path) && !excluded_dirs.iter().any(|dir| under(path, dir)));
-    (digests, included)
+    Some((digests, included))
 }
 
 pub fn encode_journal(digests: &BTreeMap<String, Digest>) -> Vec<u8> {

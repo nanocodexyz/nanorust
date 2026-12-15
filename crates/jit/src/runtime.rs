@@ -61,6 +61,10 @@ impl SharedLib {
         Ok(SharedLib { handle, cached: true })
     }
 
+    pub fn handle(&self) -> *mut c_void {
+        self.handle
+    }
+
     pub fn dlsym(&self, name: &str) -> Option<usize> {
         dlsym_with_handle(self.handle, name)
     }
@@ -200,26 +204,46 @@ extern "C" fn jit_memset(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
     dst
 }
 
+pub const TLS_KIND_LOCAL: u32 = 0;
+pub const TLS_KIND_EXTERNAL_DLSYM: u32 = 1;
+pub const TLS_KIND_EXTERNAL_TPOFF: u32 = 2;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TlsDesc {
     pub engine_id: u64,
     pub data_id: u32,
+    pub kind: u32,
     pub init_len: u32,
     pub init_ptr: *const u8,
+    pub handle: *mut u8,
 }
 
 type TlsMap = BTreeMap<(u64, u32), Box<[u8]>>;
+type ExtTlsMap = BTreeMap<(u64, u32), usize>;
 
 thread_local! {
     static TLS_STORAGE: RefCell<TlsMap> = const { RefCell::new(BTreeMap::new()) };
+    static EXT_TLS_CACHE: RefCell<ExtTlsMap> = const { RefCell::new(BTreeMap::new()) };
 }
 
 pub extern "C" fn jit_tls_get_addr(desc: *const TlsDesc) -> *mut u8 {
     let desc = unsafe { *desc };
-    if desc.engine_id == 0 {
+    if desc.kind == TLS_KIND_EXTERNAL_TPOFF {
         let tpoff = desc.init_ptr as isize;
         return nanorust_sys::thread_pointer().wrapping_add_signed(tpoff) as *mut u8;
+    }
+    if desc.kind == TLS_KIND_EXTERNAL_DLSYM {
+        return EXT_TLS_CACHE.with(|cache| {
+            let key = (desc.engine_id, desc.data_id);
+            if let Some(&addr) = cache.borrow().get(&key) {
+                return addr as *mut u8;
+            }
+            let ptr = unsafe { dlsym(desc.handle.cast(), desc.init_ptr as *const i8) }.cast::<u8>();
+            assert!(!ptr.is_null(), "external TLS symbol lookup returned null");
+            cache.borrow_mut().insert(key, ptr as usize);
+            ptr
+        });
     }
     TLS_STORAGE.with(|storage| {
         let mut map = storage.borrow_mut();
@@ -240,6 +264,9 @@ pub extern "C" fn jit_tls_get_addr(desc: *const TlsDesc) -> *mut u8 {
 pub fn cleanup_tls_for_engine(engine_id: u64) {
     TLS_STORAGE.with(|storage| {
         storage.borrow_mut().retain(|&(id, _), _| id != engine_id);
+    });
+    EXT_TLS_CACHE.with(|cache| {
+        cache.borrow_mut().retain(|&(id, _), _| id != engine_id);
     });
 }
 
@@ -297,9 +324,16 @@ fn libm_handle() -> Option<usize> {
     })
 }
 
-pub fn dlsym_default(name: &str) -> Option<usize> {
+pub fn dlsym_default_handle(name: &str) -> Option<(usize, *mut c_void)> {
     if let Some(addr) = dlsym_with_handle(RTLD_DEFAULT, name) {
-        return Some(addr);
+        return Some((addr, RTLD_DEFAULT));
     }
-    libm_handle().and_then(|handle| dlsym_with_handle(handle as *mut c_void, name))
+    libm_handle().and_then(|handle| {
+        let ptr = handle as *mut c_void;
+        dlsym_with_handle(ptr, name).map(|addr| (addr, ptr))
+    })
+}
+
+pub fn dlsym_default(name: &str) -> Option<usize> {
+    dlsym_default_handle(name).map(|(addr, _)| addr)
 }

@@ -1,0 +1,21 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s" --check-prefixes=ELF,CODE
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.macho.o" | %FileCheck "%s" --check-prefixes=MACHO,CODE
+
+; ELF: file format elf64-littleaarch64
+
+; Mask low 64 bits: and with 0x0000000000000000_ffffffffffffffff
+; High half should be zeroed without an AND instruction.
+; ELF-LABEL: <mask_low64>:
+; MACHO: file format mach-o arm64
+; MACHO-LABEL: <_mask_low64>:
+; CODE-NOT: and
+; CODE: mov x1, #0x0
+; CODE: ret
+func f0 "mask_low64" export default c (i128) -> (i128) {
+block0(v0: i128):
+    v1 = iconst.i128 18446744073709551615
+    v2 = band.i128 v0, v1
+    return v2
+}

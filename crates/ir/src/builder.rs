@@ -26,6 +26,23 @@ fn def_key(block: Block, var: Variable) -> u64 {
     (u64::from(block.0) << 32) | u64::from(var.0)
 }
 
+thread_local! {
+    static BUILDER_SCRATCH_POOL: std::cell::RefCell<Vec<FunctionBuilderScratch>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_builder_scratch() -> FunctionBuilderScratch {
+    BUILDER_SCRATCH_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_default()
+}
+
+fn return_builder_scratch(scratch: FunctionBuilderScratch) {
+    BUILDER_SCRATCH_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < 4 {
+            pool.push(scratch);
+        }
+    });
+}
+
 #[derive(Default)]
 pub struct FunctionBuilderScratch {
     variables: IndexVec<Variable, Type>,
@@ -43,6 +60,7 @@ pub struct FunctionBuilder {
     pub body: Body,
     current: Option<Block>,
     blocks_used: usize,
+    pooled: bool,
     variables: IndexVec<Variable, Type>,
     last_def: IndexVec<Variable, (u32, Value)>,
     defs: FastMap<u64, Value>,
@@ -56,7 +74,9 @@ pub struct FunctionBuilder {
 
 impl FunctionBuilder {
     pub fn new(sig: &Signature) -> FunctionBuilder {
-        Self::new_with_scratch(sig, FunctionBuilderScratch::default())
+        let mut builder = Self::new_with_scratch(sig, take_builder_scratch());
+        builder.pooled = true;
+        builder
     }
 
     pub fn new_with_scratch(sig: &Signature, mut scratch: FunctionBuilderScratch) -> FunctionBuilder {
@@ -71,6 +91,7 @@ impl FunctionBuilder {
             body: Body::default(),
             current: None,
             blocks_used: 0,
+            pooled: false,
             variables: scratch.variables,
             last_def: scratch.last_def,
             defs: scratch.defs,
@@ -141,6 +162,10 @@ impl FunctionBuilder {
 
     pub fn set_cold(&mut self, block: Block) {
         self.body.blocks[block].cold = true;
+    }
+
+    pub fn is_cold(&self, block: Block) -> bool {
+        self.body.blocks[block].cold
     }
 
     pub fn set_catch(&mut self, block: Block) {
@@ -380,7 +405,12 @@ impl FunctionBuilder {
     }
 
     pub fn finish(self) -> Body {
-        self.finish_with_scratch().0
+        let pooled = self.pooled;
+        let (body, scratch) = self.finish_with_scratch();
+        if pooled {
+            return_builder_scratch(scratch);
+        }
+        body
     }
 
     pub fn finish_with_scratch(mut self) -> (Body, FunctionBuilderScratch) {
@@ -618,10 +648,19 @@ impl FunctionBuilder {
     }
 
     pub fn call_indirect(&mut self, sig: SigId, callee: Value, args: &[Value], returns: &[Type]) -> Vec<Value> {
-        let mut all = Vec::with_capacity(args.len() + 1);
-        all.push(callee);
-        all.extend_from_slice(args);
-        self.call_with(Callee::Indirect(sig), &all, returns)
+        self.tmp_args.clear();
+        self.tmp_args.reserve(args.len() + 1);
+        self.tmp_args.push(callee);
+        self.tmp_args.extend_from_slice(args);
+        let list = self.body.make_list(&self.tmp_args);
+        let inst = self.ins(
+            InstData::Call {
+                callee: Callee::Indirect(sig),
+                args: list,
+            },
+            returns,
+        );
+        self.body.inst_results(inst).to_vec()
     }
 
     pub fn call_with(&mut self, callee: Callee, args: &[Value], returns: &[Type]) -> Vec<Value> {
@@ -642,10 +681,18 @@ impl FunctionBuilder {
     }
 
     pub fn tail_call_indirect(&mut self, sig: SigId, callee: Value, args: &[Value]) {
-        let mut all = Vec::with_capacity(args.len() + 1);
-        all.push(callee);
-        all.extend_from_slice(args);
-        self.tail_call_with(Callee::Indirect(sig), &all);
+        self.tmp_args.clear();
+        self.tmp_args.reserve(args.len() + 1);
+        self.tmp_args.push(callee);
+        self.tmp_args.extend_from_slice(args);
+        let list = self.body.make_list(&self.tmp_args);
+        self.ins(
+            InstData::TailCall {
+                callee: Callee::Indirect(sig),
+                args: list,
+            },
+            &[],
+        );
     }
 
     pub fn tail_call_with(&mut self, callee: Callee, args: &[Value]) {

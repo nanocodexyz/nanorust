@@ -1,0 +1,47 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "panic_bounds" import default c () -> ()
+
+; CHECK-LABEL: func f1 "inductive_upper_and_strict_diff"
+; CHECK-NOT: call f0
+func f1 "inductive_upper_and_strict_diff" export default c (ptr, i64, i64, i64) -> (i64) {
+block0(v0: ptr, v1: i64, v2: i64, v3: i64):
+    v4 = icmp ult v2, v1
+    brif v4, block1, block8
+block1:
+    jump block2(v2, v3)
+block2(v5: i64, v6: i64):
+    v7 = icmp ult v5, v1
+    brif v7, block3, block9
+block3:
+    v8 = isub.i64 v1, v5
+    v9 = icmp ult v6, v8
+    brif v9, block4, block8
+block4:
+    v10 = iadd.i64 v5, v6
+    v11 = icmp ult v10, v1
+    brif v11, block5, block9
+block5:
+    v12 = iconst.i64 3
+    v13 = ishl.i64 v10, v12
+    v14 = bitcast.ptr v13
+    v15 = iadd.ptr v0, v14
+    v16 = load.i64 [v15 + 0] align 8
+    v17 = iconst.i64 0
+    v18 = icmp eq v5, v17
+    brif v18, block7(v16), block6
+block6:
+    v19 = iconst.i64 1
+    v20 = isub.i64 v5, v19
+    v21 = icmp ule v20, v5
+    brif v21, block2(v20, v6), block7(v16)
+block7(v22: i64):
+    return v22
+block8:
+    v23 = iconst.i64 0
+    return v23
+block9 cold:
+    call f0()
+    unreachable
+}

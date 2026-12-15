@@ -36,12 +36,13 @@ fn root() -> PathBuf {
     }
 }
 
-fn token() -> Option<String> {
-    std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty())
+fn token_source() -> Option<crate::config::TokenSource> {
+    crate::config::TokenSource::from_env()
 }
 
-fn set_dir(list: &str, token: Option<&str>) -> PathBuf {
-    root().join(node::set_name(&node::set_id(list, token)))
+fn set_dir(list: &str, token: Option<&crate::config::TokenSource>) -> PathBuf {
+    let key = token.map(crate::config::TokenSource::set_key);
+    root().join(node::set_name(&node::set_id(list, key.as_deref())))
 }
 
 fn own_stamp() -> Option<Digest> {
@@ -56,8 +57,8 @@ fn socket_url(dir: &Path) -> Option<String> {
     (text.len() <= node::NODE_SOCKET_PATH_BYTES_MAX).then(|| format!("{}{text}", http::UNIX_PREFIX))
 }
 
-fn probe(url: &str, token: Option<&str>) -> (Probe, Option<Remote>) {
-    let Ok(remote) = Remote::parse(url, token.map(str::to_string)) else {
+fn probe(url: &str, token: Option<&crate::config::TokenSource>) -> (Probe, Option<Remote>) {
+    let Ok(remote) = Remote::parse(url, token.cloned()) else {
         return (Probe::Silent, None);
     };
     let answered = remote
@@ -72,7 +73,7 @@ fn probe(url: &str, token: Option<&str>) -> (Probe, Option<Remote>) {
     }
 }
 
-pub fn client(list: &str, token: Option<&str>) -> Option<Mirror> {
+pub fn client(list: &str, token: Option<&crate::config::TokenSource>) -> Option<Mirror> {
     if !enabled() || list.starts_with(http::UNIX_PREFIX) {
         return None;
     }
@@ -126,12 +127,12 @@ pub fn ensure(home: &Path) {
         return;
     }
     let Some(list) = crate::mirror::remote_url(home) else { return };
-    let token = token();
+    let token = token_source();
     if list.starts_with(http::UNIX_PREFIX) || Mirror::new(&list, token.clone(), None).is_err() {
         return;
     }
     let Some(mine) = own_stamp() else { return };
-    let dir = set_dir(&list, token.as_deref());
+    let dir = set_dir(&list, token.as_ref());
     if fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).is_err() {
         return;
     }
@@ -147,7 +148,7 @@ pub fn ensure(home: &Path) {
         match starter.next(seen, &mine) {
             Step::Probe => {
                 let begin = Instant::now();
-                let (answer, _) = probe(&url, token.as_deref());
+                let (answer, _) = probe(&url, token.as_ref());
                 let elapsed_ms = u64::try_from(begin.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let exited = child.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None)));
                 seen = if exited && !node::usable(&answer, &mine) {

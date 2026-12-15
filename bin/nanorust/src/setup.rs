@@ -42,23 +42,228 @@ fn install_self(home: &Path) -> Result<PathBuf, String> {
     Ok(destination)
 }
 
+fn posix_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn cargo_shim_script(installed_exe: &Path) -> String {
+    let exe = posix_quote(&installed_exe.display().to_string());
+    format!(
+        "#!/bin/sh\n\
+set -eu\n\
+SHIM_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
+SHIM_DIR_REAL=$(CDPATH= cd -- \"$SHIM_DIR\" && pwd -P 2>/dev/null || printf '%s' \"$SHIM_DIR\")\n\
+OLD_PATH=${{PATH:-}}\n\
+NEW_PATH=\n\
+OLD_IFS=$IFS\n\
+IFS=:\n\
+set -f\n\
+for entry in $OLD_PATH; do\n\
+    [ -n \"$entry\" ] || continue\n\
+    clean=${{entry%/}}\n\
+    [ -n \"$clean\" ] || clean=/\n\
+    if [ \"$clean\" = \"$SHIM_DIR\" ] || [ \"$clean\" = \"$SHIM_DIR_REAL\" ]; then\n\
+        continue\n\
+    fi\n\
+    if [ -d \"$clean\" ]; then\n\
+        entry_real=$(CDPATH= cd -- \"$clean\" 2>/dev/null && pwd -P 2>/dev/null || printf '%s' \"$clean\")\n\
+        if [ \"$entry_real\" = \"$SHIM_DIR_REAL\" ]; then\n\
+            continue\n\
+        fi\n\
+    fi\n\
+    if [ -n \"$NEW_PATH\" ]; then\n\
+        NEW_PATH=\"$NEW_PATH:$entry\"\n\
+    else\n\
+        NEW_PATH=\"$entry\"\n\
+    fi\n\
+done\n\
+set +f\n\
+IFS=$OLD_IFS\n\
+PATH=$NEW_PATH\n\
+export PATH\n\
+REAL_CARGO=$(command -v cargo 2>/dev/null || true)\n\
+if [ -n \"$REAL_CARGO\" ]; then\n\
+    export NANORUST_REAL_CARGO=\"$REAL_CARGO\"\n\
+fi\n\
+export NANORUST_SHIM_ACTIVE=1\n\
+exec {exe} \"$@\"\n"
+    )
+}
+
+fn cargo_nanorust_script(installed_exe: &Path) -> String {
+    let exe = posix_quote(&installed_exe.display().to_string());
+    format!(
+        "#!/bin/sh\n\
+set -eu\n\
+if [ \"${{1:-}}\" = \"nanorust\" ]; then\n\
+    shift\n\
+fi\n\
+SHIM_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
+SHIM_DIR_REAL=$(CDPATH= cd -- \"$SHIM_DIR\" && pwd -P 2>/dev/null || printf '%s' \"$SHIM_DIR\")\n\
+OLD_PATH=${{PATH:-}}\n\
+NEW_PATH=\n\
+OLD_IFS=$IFS\n\
+IFS=:\n\
+set -f\n\
+for entry in $OLD_PATH; do\n\
+    [ -n \"$entry\" ] || continue\n\
+    clean=${{entry%/}}\n\
+    [ -n \"$clean\" ] || clean=/\n\
+    if [ \"$clean\" = \"$SHIM_DIR\" ] || [ \"$clean\" = \"$SHIM_DIR_REAL\" ]; then\n\
+        continue\n\
+    fi\n\
+    if [ -d \"$clean\" ]; then\n\
+        entry_real=$(CDPATH= cd -- \"$clean\" 2>/dev/null && pwd -P 2>/dev/null || printf '%s' \"$clean\")\n\
+        if [ \"$entry_real\" = \"$SHIM_DIR_REAL\" ]; then\n\
+            continue\n\
+        fi\n\
+    fi\n\
+    if [ -n \"$NEW_PATH\" ]; then\n\
+        NEW_PATH=\"$NEW_PATH:$entry\"\n\
+    else\n\
+        NEW_PATH=\"$entry\"\n\
+    fi\n\
+done\n\
+set +f\n\
+IFS=$OLD_IFS\n\
+PATH=$NEW_PATH\n\
+export PATH\n\
+REAL_CARGO=$(command -v cargo 2>/dev/null || true)\n\
+if [ -n \"$REAL_CARGO\" ]; then\n\
+    export NANORUST_REAL_CARGO=\"$REAL_CARGO\"\n\
+fi\n\
+PT_LIST=$(printf '%s' \"${{NANORUST_ENV_PASSTHROUGH:-}}\" | tr -d ' \\t\\r\\n')\n\
+ENV_NAMES=$(awk 'BEGIN {{ for (k in ENVIRON) print k }}' 2>/dev/null | LC_ALL=C sort || env | sed -n 's|=.*||p' | LC_ALL=C sort -u)\n\
+ORIG_ARGC=$#\n\
+OLD_IFS=$IFS\n\
+IFS='\n'\n\
+set -f\n\
+for k in $ENV_NAMES; do\n\
+    case \"$k\" in\n\
+        \"\"|[0-9]*|*[!A-Za-z0-9_]*) continue ;;\n\
+    esac\n\
+    explicit=0\n\
+    if [ -n \"$PT_LIST\" ]; then\n\
+        case \",$PT_LIST,\" in\n\
+            *\",${{k}},\"*) explicit=1 ;;\n\
+        esac\n\
+    fi\n\
+    if [ \"$explicit\" -eq 0 ]; then\n\
+        case \"$k\" in\n\
+            *TOKEN*|*SECRET*|*KEY*|*AUTH*|GITHUB_*|AWS_*|SSH_*) continue ;;\n\
+        esac\n\
+        case \"$k\" in\n\
+            PATH|HOME|USER|TMPDIR|LANG|LC_*|TERM|TZ|CARGO_*|RUST*|CC|CXX|AR|LD|CFLAGS|CXXFLAGS|LDFLAGS|PKG_CONFIG_*|OPENSSL_*|LLVM_*|PROTOC*|NEXTEST_*|NANORUST_*|SOURCE_DATE_EPOCH) ;;\n\
+            *) continue ;;\n\
+        esac\n\
+    fi\n\
+    eval \"val=\\${{$k}}\"\n\
+    set -- \"$@\" \"$k=$val\"\n\
+done\n\
+set +f\n\
+IFS=$OLD_IFS\n\
+set -- \"$@\" {exe}\n\
+i=0\n\
+while [ \"$i\" -lt \"$ORIG_ARGC\" ]; do\n\
+    arg=$1\n\
+    shift\n\
+    set -- \"$@\" \"$arg\"\n\
+    i=$((i + 1))\n\
+done\n\
+exec env -i \"$@\"\n"
+    )
+}
+
+fn install_shims(shim_dir: &Path, installed_exe: &Path) -> Result<(PathBuf, PathBuf), String> {
+    fs::create_dir_all(shim_dir).map_err(|error| format!("{}: {error}", shim_dir.display()))?;
+    let exe_canonical = fs::canonicalize(installed_exe).unwrap_or_else(|_| installed_exe.to_path_buf());
+    let cargo_shim = shim_dir.join("cargo");
+    let wrapper_shim = shim_dir.join("cargo-nanorust");
+    write_atomic(&cargo_shim, cargo_shim_script(&exe_canonical).as_bytes(), 0o755).map_err(|error| error.to_string())?;
+    write_atomic(&wrapper_shim, cargo_nanorust_script(&exe_canonical).as_bytes(), 0o755).map_err(|error| error.to_string())?;
+    Ok((cargo_shim, wrapper_shim))
+}
+
 pub fn run(args: &[String]) -> i32 {
     let mut source = None;
+    let mut shim_dir: Option<PathBuf> = None;
+    let mut shim_only = false;
     let mut index = 0usize;
     while index < args.len() {
-        match args[index].as_str() {
-            "--source" => {
-                source = args.get(index + 1).map(String::as_str);
+        let arg = args[index].as_str();
+        if arg == "--source" {
+            source = args.get(index + 1).map(String::as_str);
+            index += 1;
+        } else if let Some(value) = arg.strip_prefix("--source=") {
+            source = Some(value);
+        } else if arg == "--shim" {
+            let dir = args.get(index + 1).filter(|next| !next.starts_with('-')).map(PathBuf::from);
+            if dir.is_some() {
                 index += 1;
             }
-            other => {
-                eprintln!("nanorust setup: unknown argument {other}");
-                return 2;
+            shim_dir = Some(dir.unwrap_or_else(|| nanorust_home().join("shims")));
+        } else if let Some(value) = arg.strip_prefix("--shim=") {
+            shim_dir = Some(if value.is_empty() {
+                nanorust_home().join("shims")
+            } else {
+                PathBuf::from(value)
+            });
+        } else if arg == "--shim-only" {
+            shim_only = true;
+            let dir = args.get(index + 1).filter(|next| !next.starts_with('-')).map(PathBuf::from);
+            if dir.is_some() {
+                index += 1;
             }
+            shim_dir = Some(dir.unwrap_or_else(|| nanorust_home().join("shims")));
+        } else if let Some(value) = arg.strip_prefix("--shim-only=") {
+            shim_only = true;
+            shim_dir = Some(if value.is_empty() {
+                nanorust_home().join("shims")
+            } else {
+                PathBuf::from(value)
+            });
+        } else {
+            eprintln!("nanorust setup: unknown argument {arg}");
+            return 2;
         }
         index += 1;
     }
     let home = nanorust_home();
+    let installed_exe = match install_self(&home) {
+        Ok(path) => {
+            println!("installed {}", path.display());
+            path
+        }
+        Err(error) => {
+            eprintln!("nanorust setup: {error}");
+            return 1;
+        }
+    };
+    if let Some(dir) = &shim_dir {
+        match install_shims(dir, &installed_exe) {
+            Ok((cargo_shim, wrapper_shim)) => {
+                println!("installed shim {}", cargo_shim.display());
+                println!("installed shim {}", wrapper_shim.display());
+            }
+            Err(error) => {
+                eprintln!("nanorust setup: {error}");
+                return 1;
+            }
+        }
+    }
+    if shim_only {
+        return 0;
+    }
     let store = match Store::open(&home.join("store")) {
         Ok(store) => store,
         Err(error) => {
@@ -66,13 +271,6 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match install_self(&home) {
-        Ok(path) => println!("installed {}", path.display()),
-        Err(error) => {
-            eprintln!("nanorust setup: {error}");
-            return 1;
-        }
-    }
     let Some(source) = find_source(source) else {
         eprintln!("nanorust setup: nanorust source not found; pass --source DIR (every crate builds with LLVM until then)");
         return 1;

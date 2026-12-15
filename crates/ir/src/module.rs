@@ -109,6 +109,8 @@ pub mod features {
     pub const AES: u64 = 1 << 11;
     pub const PCLMULQDQ: u64 = 1 << 12;
     pub const FMA: u64 = 1 << 13;
+    pub const CX16: u64 = 1 << 14;
+    pub const NO_CX16: u64 = 1 << 15;
     pub const NEON: u64 = 1 << 32;
     pub const LSE: u64 = 1 << 33;
 }

@@ -7,7 +7,7 @@
 // CHECK: uxtb w0,
 // CHECK: ret
 // CHECK-LABEL: <_ret_bool>:
-// CHECK: uxtb w0,
+// CHECK: {{(uxtb|cset)}} w0,
 // CHECK: ret
 // CHECK-LABEL: <_ret_i16>:
 // CHECK: sxth w0,

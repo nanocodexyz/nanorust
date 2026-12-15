@@ -4,6 +4,7 @@ pub mod emit;
 pub mod encode;
 pub mod inst;
 pub mod lower;
+mod lower_avx2;
 mod lower_float;
 pub mod lower_inst;
 mod lower_int;

@@ -376,7 +376,7 @@ fn summarize_elf(object: &Object) -> Summary {
             _ => 0,
         };
         summary.symbols.push(SummarySymbol {
-            name: symbol.name.clone(),
+            name: crate::elf::mangle(&symbol.name).to_string(),
             binding: binding_char(symbol, Format::Elf),
             visibility: match symbol.visibility {
                 Visibility::Default => 'D',
@@ -402,7 +402,7 @@ fn summarize_elf(object: &Object) -> Summary {
                     addend: relocation.addend.wrapping_add(offset_bytes as i64),
                 },
                 _ => SummaryTarget::Named {
-                    name: symbol.name.clone(),
+                    name: crate::elf::mangle(&symbol.name).to_string(),
                     addend: relocation.addend,
                 },
             };

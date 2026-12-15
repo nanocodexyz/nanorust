@@ -3,12 +3,13 @@
 
 ; CHECK-LABEL: func f0 "dup2"
 ; CHECK: [[LOW:v[0-9]+]] = icmp ult [[LEN:v[0-9]+]], {{v[0-9]+}}
+; CHECK-NEXT: brif [[LOW]], [[COLD:block[0-9]+]], [[NEXT:block[0-9]+]]
+; CHECK: [[NEXT]]:
 ; CHECK-NEXT: [[TOP:v[0-9]+]] = icmp eq [[LEN]], [[LIMIT:v[0-9]+]]
-; CHECK-NEXT: [[ANY:v[0-9]+]] = bor.i8 [[LOW]], [[TOP]]
-; CHECK-NEXT: brif [[ANY]], [[COLD:block[0-9]+]], block
+; CHECK-NEXT: brif [[TOP]], [[COLD]], block
 ; CHECK: [[COLD]] cold:
 ; CHECK-NOT: select
-; CHECK: [[COPY:v[0-9]+]] = icmp eq [[LEN]], {{v[0-9]+}}
+; CHECK: [[COPY:v[0-9]+]] = icmp eq [[LEN]], [[LIMIT]]
 ; CHECK-NEXT: select.i8 [[COPY]],
 func f0 "dup2" export default c (i64, ptr noalias(32768), i64, ptr noalias(288)) -> (i64, i64) {
 block0(v0: i64, v1: ptr, v2: i64, v3: ptr):

@@ -173,8 +173,11 @@ struct Paths {
     cache: PathBuf,
 }
 
-fn paths(work: &Path, repo: &Repo, config: &Config) -> Paths {
-    let name = format!("{}-{}", config.compiler.name(), config.profile.name());
+fn paths(work: &Path, repo: &Repo, config: &Config, job_tag: Option<u64>) -> Paths {
+    let name = match job_tag {
+        Some(jobs) => format!("{}-{}-j{jobs}", config.compiler.name(), config.profile.name()),
+        None => format!("{}-{}", config.compiler.name(), config.profile.name()),
+    };
     let root = work.join("runs").join(&repo.name).join(name);
     Paths {
         target: root.join("target"),
@@ -184,14 +187,11 @@ fn paths(work: &Path, repo: &Repo, config: &Config) -> Paths {
     }
 }
 
-fn reset(options: &Options, config: &Config, paths: &Paths) -> Fallible<()> {
+fn reset(paths: &Paths) -> Fallible<()> {
     checkout::remove(&paths.target)?;
     checkout::remove(&paths.worktree_target)?;
     checkout::remove(&paths.store)?;
     checkout::remove(&paths.cache)?;
-    if config.compiler == Compiler::Forge {
-        checkout::remove(&options.tools.forge_home.join("native-cache"))?;
-    }
     Ok(())
 }
 
@@ -209,7 +209,7 @@ pub fn backend_units(log: &Path) -> Option<(u64, u64)> {
             let mut parts = entry.split_whitespace();
             let count = parts.next().and_then(|count| count.parse::<u64>().ok()).unwrap_or(0);
             match parts.next() {
-                Some("nanorust") => nanorust += count,
+                Some("nanorust") | Some("cold-front") => nanorust += count,
                 Some("llvm") => llvm += count,
                 _ => {}
             }
@@ -219,7 +219,10 @@ pub fn backend_units(log: &Path) -> Option<(u64, u64)> {
 }
 
 fn assert_backend(key: &Key, sample: &mut Sample, log: &Path, results: &mut BTreeMap<Key, Cell>) {
-    if key.compiler != Compiler::Nanorust || !sample.exit.ok() || !matches!(key.scenario, Scenario::Cold | Scenario::Edit) {
+    if !matches!(key.compiler, Compiler::Nanorust | Compiler::ColdFront)
+        || !sample.exit.ok()
+        || !matches!(key.scenario, Scenario::Cold | Scenario::Edit)
+    {
         return;
     }
     let units = backend_units(log);
@@ -229,8 +232,9 @@ fn assert_backend(key: &Key, sample: &mut Sample, log: &Path, results: &mut BTre
     }
     if !built_by_nanorust {
         eprintln!(
-            "failure repo={} compiler=nanorust profile={} scenario={} no crate was compiled by the nanorust backend (summary {:?}); the sample does not count",
+            "failure repo={} compiler={} profile={} scenario={} no crate was compiled by the nanorust backend (summary {:?}); the sample does not count",
             key.repo,
+            key.compiler.name(),
             key.profile.name(),
             key.scenario.name(),
             units
@@ -266,8 +270,14 @@ fn record(results: &mut BTreeMap<Key, Cell>, key: Key, mut sample: Sample, round
     }
 }
 
+struct RunSpec<'a> {
+    options: &'a Options,
+    tools: &'a compiler::Tools,
+    job_tag: Option<u64>,
+}
+
 fn sequence(
-    options: &Options,
+    spec: &RunSpec<'_>,
     repo: &Repo,
     prepared: &Prepared,
     config: &Config,
@@ -275,9 +285,14 @@ fn sequence(
     results: &mut BTreeMap<Key, Cell>,
     bounds: &mut BTreeMap<(String, Profile), Bounds>,
 ) -> Fallible<()> {
-    let paths = paths(&options.work, repo, config);
-    reset(options, config, &paths)?;
-    let logs = options.work.join("logs").join(&repo.name);
+    let options = spec.options;
+    let tools = spec.tools;
+    let paths = paths(&options.work, repo, config, spec.job_tag);
+    reset(&paths)?;
+    let logs = match spec.job_tag {
+        Some(jobs) => options.work.join("logs").join(&repo.name).join(format!("j{jobs}")),
+        None => options.work.join("logs").join(&repo.name),
+    };
     let key = |scenario| Key {
         repo: repo.name.clone(),
         compiler: config.compiler,
@@ -299,7 +314,7 @@ fn sequence(
         cache: &paths.cache,
         env: &repo.env,
     };
-    let build = |dirs: &Dirs| compiler::command(&options.tools, config.compiler, config.profile, Verb::Build, dirs, &repo.build);
+    let build = |dirs: &Dirs| compiler::command(tools, config.compiler, config.profile, Verb::Build, dirs, &repo.build);
     let wants = |scenario| match config.profile {
         Profile::Debug => options.scenarios.contains(&scenario),
         Profile::Release => options.release_scenarios.contains(&scenario),
@@ -308,11 +323,11 @@ fn sequence(
     if config.compiler == Compiler::Llvm {
         cold_args.push("--timings".to_string());
     }
-    let cold_command = compiler::command(&options.tools, config.compiler, config.profile, Verb::Build, &main, &cold_args);
+    let cold_command = compiler::command(tools, config.compiler, config.profile, Verb::Build, &main, &cold_args);
     let cold_log = log(Scenario::Cold);
     let cold = measure::run(cold_command, &cold_log, options.timeout)?;
     if cold.exit.ok() && config.compiler == Compiler::Llvm {
-        let jobs = options.tools.jobs.unwrap_or(compiler::cpus() as u64);
+        let jobs = tools.jobs.unwrap_or(compiler::cpus() as u64);
         let measured = bound::measure(&paths.target, config.profile, jobs)?;
         bounds.entry((repo.name.clone(), config.profile)).or_default().merge_min(&measured);
     }
@@ -377,7 +392,84 @@ fn sequence(
         }
         results.entry(key(Scenario::Cold)).or_default().cold_failures += 1;
     }
-    reset(options, config, &paths)
+    reset(&paths)
+}
+
+pub fn run_scale(options: &Options, repos: &[Repo]) -> Fallible<()> {
+    let mut scale_results: BTreeMap<(u64, Key), Cell> = BTreeMap::new();
+    let mut skips: Vec<String> = Vec::new();
+    let mut configs = Vec::new();
+    for &compiler in &options.compilers {
+        if let Err(reason) = options.tools.available(compiler) {
+            skips.push(format!("skip compiler={} reason={reason:?}", compiler.name()));
+            continue;
+        }
+        for &profile in &options.profiles {
+            configs.push(Config { compiler, profile });
+        }
+    }
+    for line in &skips {
+        eprintln!("{line}");
+    }
+    let mut active_repos: Vec<String> = Vec::new();
+    for repo in repos {
+        let prepared = match prepare(options, repo) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                let line = format!("skip repo={} reason={reason:?}", repo.name);
+                eprintln!("{line}");
+                skips.push(line);
+                continue;
+            }
+        };
+        active_repos.push(repo.name.clone());
+        for &jobs in &options.scale_jobs {
+            let mut tools = options.tools.clone();
+            tools.jobs = Some(jobs);
+            let spec = RunSpec {
+                options,
+                tools: &tools,
+                job_tag: Some(jobs),
+            };
+            let mut results: BTreeMap<Key, Cell> = BTreeMap::new();
+            let mut bounds: BTreeMap<(String, Profile), Bounds> = BTreeMap::new();
+            for round in 0..options.runs {
+                let count = configs.len();
+                for offset in 0..count {
+                    let config = &configs[(offset + round as usize) % count];
+                    if let Err(error) = sequence(&spec, repo, &prepared, config, round, &mut results, &mut bounds) {
+                        eprintln!(
+                            "failure repo={} compiler={} profile={} jobs={jobs} round={round} sequence stopped: {error}",
+                            repo.name,
+                            config.compiler.name(),
+                            config.profile.name()
+                        );
+                        if let Err(error) = checkout::clean(&prepared.checkout.source) {
+                            eprintln!("failure repo={} checkout still dirty after a failed sequence: {error}", repo.name);
+                        }
+                    }
+                }
+            }
+            for (key, cell) in results {
+                scale_results.insert((jobs, key), cell);
+            }
+        }
+    }
+    println!();
+    report::scaling(
+        &options.scale_jobs,
+        &active_repos,
+        &options.profiles,
+        &options.scenarios,
+        &options.release_scenarios,
+        &options.compilers,
+        &scale_results,
+        options.markdown,
+    );
+    for line in skips {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
@@ -411,7 +503,12 @@ pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
             let count = configs.len();
             for offset in 0..count {
                 let config = &configs[(offset + round as usize) % count];
-                if let Err(error) = sequence(options, repo, &prepared, config, round, &mut results, &mut bounds) {
+                let spec = RunSpec {
+                    options,
+                    tools: &options.tools,
+                    job_tag: None,
+                };
+                if let Err(error) = sequence(&spec, repo, &prepared, config, round, &mut results, &mut bounds) {
                     eprintln!(
                         "failure repo={} compiler={} profile={} round={round} sequence stopped: {error}",
                         repo.name,

@@ -1,0 +1,78 @@
+; RUN: %nanorust-ir opt --size "%s" > "%t.size.nir"
+; RUN: %FileCheck --check-prefix=SIZE "%s" --input-file="%t.size.nir"
+; RUN: %nanorust-ir opt "%s" > "%t.speed.nir"
+; RUN: %FileCheck --check-prefix=SPEED "%s" --input-file="%t.speed.nir"
+
+; Verify OptProfile::Size multi-site caps:
+; - Medium inline-hint helper called at 4 sites must NOT be duplicated under --size,
+;   while it DOES inline under Speed.
+; - Tiny leaf helper still inlines at all sites under both --size and Speed.
+
+func f0 "ext_step" import default c (i64) -> (i64)
+
+func f1 "medium_helper" local default c (i64, i64) -> (i64) inline {
+block0(v0: i64, v1: i64):
+    v2 = iadd.i64 v0, v1
+    v3 = call f0(v2)
+    v4 = bxor.i64 v3, v0
+    v5 = imul.i64 v4, v1
+    v6 = iadd.i64 v5, v2
+    v7 = call f0(v6)
+    v8 = bxor.i64 v7, v4
+    v9 = imul.i64 v8, v3
+    v10 = iadd.i64 v9, v5
+    v11 = call f0(v10)
+    v12 = bxor.i64 v11, v7
+    v13 = imul.i64 v12, v8
+    v14 = iadd.i64 v13, v9
+    v15 = bxor.i64 v14, v11
+    v16 = iadd.i64 v15, v12
+    v17 = bxor.i64 v16, v13
+    v18 = iadd.i64 v17, v14
+    v19 = bxor.i64 v18, v15
+    v20 = iadd.i64 v19, v16
+    v21 = bxor.i64 v20, v17
+    v22 = iadd.i64 v21, v18
+    v23 = bxor.i64 v22, v19
+    v24 = iadd.i64 v23, v20
+    v25 = bxor.i64 v24, v21
+    v26 = iadd.i64 v25, v22
+    v27 = bxor.i64 v26, v23
+    v28 = iadd.i64 v27, v24
+    v29 = bxor.i64 v28, v25
+    v30 = iadd.i64 v29, v26
+    return v30
+}
+
+func f2 "tiny_helper" local default c (i64, i64) -> (i64) inline {
+block0(v0: i64, v1: i64):
+    v2 = iadd.i64 v0, v1
+    v3 = bxor.i64 v2, v0
+    return v3
+}
+
+; SIZE-LABEL: func f3 "caller_multi"
+; SIZE-NOT: call f2
+; SIZE: call f1
+; SIZE: call f1
+; SIZE: call f1
+; SIZE: call f1
+; SIZE-NOT: call f2
+; SIZE: return
+
+; SPEED-LABEL: func f3 "caller_multi"
+; SPEED-NOT: call f1
+; SPEED-NOT: call f2
+; SPEED: return
+func f3 "caller_multi" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f2(v0, v1)
+    v3 = call f1(v2, v1)
+    v4 = call f2(v3, v0)
+    v5 = call f1(v4, v2)
+    v6 = call f2(v5, v1)
+    v7 = call f1(v6, v3)
+    v8 = call f2(v7, v0)
+    v9 = call f1(v8, v4)
+    return v9
+}

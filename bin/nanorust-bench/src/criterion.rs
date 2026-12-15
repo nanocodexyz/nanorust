@@ -349,8 +349,8 @@ pub fn run(options: &Options, repo: &Repo, source: &Path, profile: Profile, comp
 pub fn markdown(rows: &[BenchRow]) -> String {
     let ns = |row: &BenchRow, compiler: Compiler| row.ns.get(&compiler).map_or("-".to_string(), |value| format!("{value:.1}"));
     let mut out = String::new();
-    out.push_str("| repo | case | llvm_ns | forge_ns | nanorust_ns | nanorust / llvm | <=1.10x |\n");
-    out.push_str("| --- | --- | ---: | ---: | ---: | ---: | --- |\n");
+    out.push_str("| repo | case | llvm_ns | nanorust_ns | nanorust / llvm | <=1.10x |\n");
+    out.push_str("| --- | --- | ---: | ---: | ---: | --- |\n");
     let mut geomeans: BTreeMap<(&str, &str), Vec<f64>> = BTreeMap::new();
     for row in rows {
         let nanorust = ratio(&row.ns, Compiler::Nanorust);
@@ -358,11 +358,10 @@ pub fn markdown(rows: &[BenchRow]) -> String {
             geomeans.entry((&row.repo, &row.spec)).or_default().push(value);
         }
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} |\n",
             row.repo,
             row.case,
             ns(row, Compiler::Llvm),
-            ns(row, Compiler::Forge),
             ns(row, Compiler::Nanorust),
             nanorust.map_or("-".to_string(), |value| format!("{value:.2}x")),
             nanorust.map_or("-", |value| if within_target(value) { "PASS" } else { "FAIL" }),
@@ -371,7 +370,7 @@ pub fn markdown(rows: &[BenchRow]) -> String {
     for ((repo, _), ratios) in &geomeans {
         let geomean = (ratios.iter().map(|r| r.ln()).sum::<f64>() / ratios.len() as f64).exp();
         out.push_str(&format!(
-            "| {repo} | geomean of {} | | | | {geomean:.2}x | {} |\n",
+            "| {repo} | geomean of {} | | | {geomean:.2}x | {} |\n",
             ratios.len(),
             if within_target(geomean) { "PASS" } else { "FAIL" }
         ));

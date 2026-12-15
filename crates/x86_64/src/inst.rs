@@ -148,6 +148,459 @@ pub const BIT_COUNT_OPS: [BitCountOp; 5] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VexFmaKind {
+    Fmadd213,
+    Fmsub213,
+    Fnmadd213,
+    Fnmsub213,
+    Fmadd231,
+    Fmsub231,
+    Fnmadd231,
+    Fnmsub231,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VexVarShiftOp {
+    SllD,
+    SrlD,
+    SraD,
+    SllQ,
+    SrlQ,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VexBroadcastOp {
+    B,
+    W,
+    D,
+    Q,
+}
+
+pub const VEX_BROADCAST_OPS: [VexBroadcastOp; 4] = [VexBroadcastOp::B, VexBroadcastOp::W, VexBroadcastOp::D, VexBroadcastOp::Q];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VexPackedOp {
+    Vpand,
+    Vpor,
+    Vpxor,
+    Vpandn,
+    Vpcmpeqb,
+    Vpcmpeqw,
+    Vpcmpeqd,
+    Vpcmpeqq,
+    Vpcmpgtb,
+    Vpcmpgtw,
+    Vpcmpgtd,
+    Vpcmpgtq,
+    Vpshufb,
+    Vpaddb,
+    Vpaddw,
+    Vpaddd,
+    Vpaddq,
+    Vpsubb,
+    Vpsubw,
+    Vpsubd,
+    Vpsubq,
+    Vpaddsb,
+    Vpaddsw,
+    Vpaddusb,
+    Vpaddusw,
+    Vpsubsb,
+    Vpsubsw,
+    Vpsubusb,
+    Vpsubusw,
+    Vpmullw,
+    Vpmulld,
+    Vpmulhw,
+    Vpmulhuw,
+    Vpmuludq,
+    Vpminsb,
+    Vpmaxsb,
+    Vpminub,
+    Vpmaxub,
+    Vpminsw,
+    Vpmaxsw,
+    Vpminuw,
+    Vpmaxuw,
+    Vpminsd,
+    Vpmaxsd,
+    Vpminud,
+    Vpmaxud,
+    Vpavgb,
+    Vpavgw,
+    Vpacksswb,
+    Vpackssdw,
+    Vpackuswb,
+    Vpackusdw,
+    Vpunpcklbw,
+    Vpunpcklwd,
+    Vpunpckldq,
+    Vpunpcklqdq,
+    Vpunpckhbw,
+    Vpunpckhwd,
+    Vpunpckhdq,
+    Vpunpckhqdq,
+    Vpmaddwd,
+    Vpmaddubsw,
+    Vpsadbw,
+    Vpsllw,
+    Vpslld,
+    Vpsllq,
+    Vpsrlw,
+    Vpsrld,
+    Vpsrlq,
+    Vpsraw,
+    Vpsrad,
+    Vaddps,
+    Vaddpd,
+    Vsubps,
+    Vsubpd,
+    Vmulps,
+    Vmulpd,
+    Vdivps,
+    Vdivpd,
+    Vminps,
+    Vminpd,
+    Vmaxps,
+    Vmaxpd,
+}
+
+impl VexPackedOp {
+    pub fn is_xmm_count(self) -> bool {
+        matches!(
+            self,
+            VexPackedOp::Vpsllw
+                | VexPackedOp::Vpslld
+                | VexPackedOp::Vpsllq
+                | VexPackedOp::Vpsrlw
+                | VexPackedOp::Vpsrld
+                | VexPackedOp::Vpsrlq
+                | VexPackedOp::Vpsraw
+                | VexPackedOp::Vpsrad
+        )
+    }
+
+    pub fn encoding(self) -> (u8, u8, u8) {
+        match self {
+            VexPackedOp::Vpand => (1, 1, 0xdb),
+            VexPackedOp::Vpor => (1, 1, 0xeb),
+            VexPackedOp::Vpxor => (1, 1, 0xef),
+            VexPackedOp::Vpandn => (1, 1, 0xdf),
+            VexPackedOp::Vpcmpeqb => (1, 1, 0x74),
+            VexPackedOp::Vpcmpeqw => (1, 1, 0x75),
+            VexPackedOp::Vpcmpeqd => (1, 1, 0x76),
+            VexPackedOp::Vpcmpeqq => (2, 1, 0x29),
+            VexPackedOp::Vpcmpgtb => (1, 1, 0x64),
+            VexPackedOp::Vpcmpgtw => (1, 1, 0x65),
+            VexPackedOp::Vpcmpgtd => (1, 1, 0x66),
+            VexPackedOp::Vpcmpgtq => (2, 1, 0x37),
+            VexPackedOp::Vpshufb => (2, 1, 0x00),
+            VexPackedOp::Vpaddb => (1, 1, 0xfc),
+            VexPackedOp::Vpaddw => (1, 1, 0xfd),
+            VexPackedOp::Vpaddd => (1, 1, 0xfe),
+            VexPackedOp::Vpaddq => (1, 1, 0xd4),
+            VexPackedOp::Vpsubb => (1, 1, 0xf8),
+            VexPackedOp::Vpsubw => (1, 1, 0xf9),
+            VexPackedOp::Vpsubd => (1, 1, 0xfa),
+            VexPackedOp::Vpsubq => (1, 1, 0xfb),
+            VexPackedOp::Vpaddsb => (1, 1, 0xec),
+            VexPackedOp::Vpaddsw => (1, 1, 0xed),
+            VexPackedOp::Vpaddusb => (1, 1, 0xdc),
+            VexPackedOp::Vpaddusw => (1, 1, 0xdd),
+            VexPackedOp::Vpsubsb => (1, 1, 0xe8),
+            VexPackedOp::Vpsubsw => (1, 1, 0xe9),
+            VexPackedOp::Vpsubusb => (1, 1, 0xd8),
+            VexPackedOp::Vpsubusw => (1, 1, 0xd9),
+            VexPackedOp::Vpmullw => (1, 1, 0xd5),
+            VexPackedOp::Vpmulld => (2, 1, 0x40),
+            VexPackedOp::Vpmulhw => (1, 1, 0xe5),
+            VexPackedOp::Vpmulhuw => (1, 1, 0xe4),
+            VexPackedOp::Vpmuludq => (1, 1, 0xf4),
+            VexPackedOp::Vpminsb => (2, 1, 0x38),
+            VexPackedOp::Vpmaxsb => (2, 1, 0x3c),
+            VexPackedOp::Vpminub => (1, 1, 0xda),
+            VexPackedOp::Vpmaxub => (1, 1, 0xde),
+            VexPackedOp::Vpminsw => (1, 1, 0xea),
+            VexPackedOp::Vpmaxsw => (1, 1, 0xee),
+            VexPackedOp::Vpminuw => (2, 1, 0x3a),
+            VexPackedOp::Vpmaxuw => (2, 1, 0x3e),
+            VexPackedOp::Vpminsd => (2, 1, 0x39),
+            VexPackedOp::Vpmaxsd => (2, 1, 0x3d),
+            VexPackedOp::Vpminud => (2, 1, 0x3b),
+            VexPackedOp::Vpmaxud => (2, 1, 0x3f),
+            VexPackedOp::Vpavgb => (1, 1, 0xe0),
+            VexPackedOp::Vpavgw => (1, 1, 0xe3),
+            VexPackedOp::Vpacksswb => (1, 1, 0x63),
+            VexPackedOp::Vpackssdw => (1, 1, 0x6b),
+            VexPackedOp::Vpackuswb => (1, 1, 0x67),
+            VexPackedOp::Vpackusdw => (2, 1, 0x2b),
+            VexPackedOp::Vpunpcklbw => (1, 1, 0x60),
+            VexPackedOp::Vpunpcklwd => (1, 1, 0x61),
+            VexPackedOp::Vpunpckldq => (1, 1, 0x62),
+            VexPackedOp::Vpunpcklqdq => (1, 1, 0x6c),
+            VexPackedOp::Vpunpckhbw => (1, 1, 0x68),
+            VexPackedOp::Vpunpckhwd => (1, 1, 0x69),
+            VexPackedOp::Vpunpckhdq => (1, 1, 0x6a),
+            VexPackedOp::Vpunpckhqdq => (1, 1, 0x6d),
+            VexPackedOp::Vpmaddwd => (1, 1, 0xf5),
+            VexPackedOp::Vpmaddubsw => (2, 1, 0x04),
+            VexPackedOp::Vpsadbw => (1, 1, 0xf6),
+            VexPackedOp::Vpsllw => (1, 1, 0xf1),
+            VexPackedOp::Vpslld => (1, 1, 0xf2),
+            VexPackedOp::Vpsllq => (1, 1, 0xf3),
+            VexPackedOp::Vpsrlw => (1, 1, 0xd1),
+            VexPackedOp::Vpsrld => (1, 1, 0xd2),
+            VexPackedOp::Vpsrlq => (1, 1, 0xd3),
+            VexPackedOp::Vpsraw => (1, 1, 0xe1),
+            VexPackedOp::Vpsrad => (1, 1, 0xe2),
+            VexPackedOp::Vaddps => (1, 0, 0x58),
+            VexPackedOp::Vaddpd => (1, 1, 0x58),
+            VexPackedOp::Vsubps => (1, 0, 0x5c),
+            VexPackedOp::Vsubpd => (1, 1, 0x5c),
+            VexPackedOp::Vmulps => (1, 0, 0x59),
+            VexPackedOp::Vmulpd => (1, 1, 0x59),
+            VexPackedOp::Vdivps => (1, 0, 0x5e),
+            VexPackedOp::Vdivpd => (1, 1, 0x5e),
+            VexPackedOp::Vminps => (1, 0, 0x5d),
+            VexPackedOp::Vminpd => (1, 1, 0x5d),
+            VexPackedOp::Vmaxps => (1, 0, 0x5f),
+            VexPackedOp::Vmaxpd => (1, 1, 0x5f),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VexPackedOp::Vpand => "vpand",
+            VexPackedOp::Vpor => "vpor",
+            VexPackedOp::Vpxor => "vpxor",
+            VexPackedOp::Vpandn => "vpandn",
+            VexPackedOp::Vpcmpeqb => "vpcmpeqb",
+            VexPackedOp::Vpcmpeqw => "vpcmpeqw",
+            VexPackedOp::Vpcmpeqd => "vpcmpeqd",
+            VexPackedOp::Vpcmpeqq => "vpcmpeqq",
+            VexPackedOp::Vpcmpgtb => "vpcmpgtb",
+            VexPackedOp::Vpcmpgtw => "vpcmpgtw",
+            VexPackedOp::Vpcmpgtd => "vpcmpgtd",
+            VexPackedOp::Vpcmpgtq => "vpcmpgtq",
+            VexPackedOp::Vpshufb => "vpshufb",
+            VexPackedOp::Vpaddb => "vpaddb",
+            VexPackedOp::Vpaddw => "vpaddw",
+            VexPackedOp::Vpaddd => "vpaddd",
+            VexPackedOp::Vpaddq => "vpaddq",
+            VexPackedOp::Vpsubb => "vpsubb",
+            VexPackedOp::Vpsubw => "vpsubw",
+            VexPackedOp::Vpsubd => "vpsubd",
+            VexPackedOp::Vpsubq => "vpsubq",
+            VexPackedOp::Vpaddsb => "vpaddsb",
+            VexPackedOp::Vpaddsw => "vpaddsw",
+            VexPackedOp::Vpaddusb => "vpaddusb",
+            VexPackedOp::Vpaddusw => "vpaddusw",
+            VexPackedOp::Vpsubsb => "vpsubsb",
+            VexPackedOp::Vpsubsw => "vpsubsw",
+            VexPackedOp::Vpsubusb => "vpsubusb",
+            VexPackedOp::Vpsubusw => "vpsubusw",
+            VexPackedOp::Vpmullw => "vpmullw",
+            VexPackedOp::Vpmulld => "vpmulld",
+            VexPackedOp::Vpmulhw => "vpmulhw",
+            VexPackedOp::Vpmulhuw => "vpmulhuw",
+            VexPackedOp::Vpmuludq => "vpmuludq",
+            VexPackedOp::Vpminsb => "vpminsb",
+            VexPackedOp::Vpmaxsb => "vpmaxsb",
+            VexPackedOp::Vpminub => "vpminub",
+            VexPackedOp::Vpmaxub => "vpmaxub",
+            VexPackedOp::Vpminsw => "vpminsw",
+            VexPackedOp::Vpmaxsw => "vpmaxsw",
+            VexPackedOp::Vpminuw => "vpminuw",
+            VexPackedOp::Vpmaxuw => "vpmaxuw",
+            VexPackedOp::Vpminsd => "vpminsd",
+            VexPackedOp::Vpmaxsd => "vpmaxsd",
+            VexPackedOp::Vpminud => "vpminud",
+            VexPackedOp::Vpmaxud => "vpmaxud",
+            VexPackedOp::Vpavgb => "vpavgb",
+            VexPackedOp::Vpavgw => "vpavgw",
+            VexPackedOp::Vpacksswb => "vpacksswb",
+            VexPackedOp::Vpackssdw => "vpackssdw",
+            VexPackedOp::Vpackuswb => "vpackuswb",
+            VexPackedOp::Vpackusdw => "vpackusdw",
+            VexPackedOp::Vpunpcklbw => "vpunpcklbw",
+            VexPackedOp::Vpunpcklwd => "vpunpcklwd",
+            VexPackedOp::Vpunpckldq => "vpunpckldq",
+            VexPackedOp::Vpunpcklqdq => "vpunpcklqdq",
+            VexPackedOp::Vpunpckhbw => "vpunpckhbw",
+            VexPackedOp::Vpunpckhwd => "vpunpckhwd",
+            VexPackedOp::Vpunpckhdq => "vpunpckhdq",
+            VexPackedOp::Vpunpckhqdq => "vpunpckhqdq",
+            VexPackedOp::Vpmaddwd => "vpmaddwd",
+            VexPackedOp::Vpmaddubsw => "vpmaddubsw",
+            VexPackedOp::Vpsadbw => "vpsadbw",
+            VexPackedOp::Vpsllw => "vpsllw",
+            VexPackedOp::Vpslld => "vpslld",
+            VexPackedOp::Vpsllq => "vpsllq",
+            VexPackedOp::Vpsrlw => "vpsrlw",
+            VexPackedOp::Vpsrld => "vpsrld",
+            VexPackedOp::Vpsrlq => "vpsrlq",
+            VexPackedOp::Vpsraw => "vpsraw",
+            VexPackedOp::Vpsrad => "vpsrad",
+            VexPackedOp::Vaddps => "vaddps",
+            VexPackedOp::Vaddpd => "vaddpd",
+            VexPackedOp::Vsubps => "vsubps",
+            VexPackedOp::Vsubpd => "vsubpd",
+            VexPackedOp::Vmulps => "vmulps",
+            VexPackedOp::Vmulpd => "vmulpd",
+            VexPackedOp::Vdivps => "vdivps",
+            VexPackedOp::Vdivpd => "vdivpd",
+            VexPackedOp::Vminps => "vminps",
+            VexPackedOp::Vminpd => "vminpd",
+            VexPackedOp::Vmaxps => "vmaxps",
+            VexPackedOp::Vmaxpd => "vmaxpd",
+        }
+    }
+}
+
+pub const VEX_PACKED_OPS: [VexPackedOp; 83] = [
+    VexPackedOp::Vpand,
+    VexPackedOp::Vpor,
+    VexPackedOp::Vpxor,
+    VexPackedOp::Vpandn,
+    VexPackedOp::Vpcmpeqb,
+    VexPackedOp::Vpcmpeqw,
+    VexPackedOp::Vpcmpeqd,
+    VexPackedOp::Vpcmpeqq,
+    VexPackedOp::Vpcmpgtb,
+    VexPackedOp::Vpcmpgtw,
+    VexPackedOp::Vpcmpgtd,
+    VexPackedOp::Vpcmpgtq,
+    VexPackedOp::Vpshufb,
+    VexPackedOp::Vpaddb,
+    VexPackedOp::Vpaddw,
+    VexPackedOp::Vpaddd,
+    VexPackedOp::Vpaddq,
+    VexPackedOp::Vpsubb,
+    VexPackedOp::Vpsubw,
+    VexPackedOp::Vpsubd,
+    VexPackedOp::Vpsubq,
+    VexPackedOp::Vpaddsb,
+    VexPackedOp::Vpaddsw,
+    VexPackedOp::Vpaddusb,
+    VexPackedOp::Vpaddusw,
+    VexPackedOp::Vpsubsb,
+    VexPackedOp::Vpsubsw,
+    VexPackedOp::Vpsubusb,
+    VexPackedOp::Vpsubusw,
+    VexPackedOp::Vpmullw,
+    VexPackedOp::Vpmulld,
+    VexPackedOp::Vpmulhw,
+    VexPackedOp::Vpmulhuw,
+    VexPackedOp::Vpmuludq,
+    VexPackedOp::Vpminsb,
+    VexPackedOp::Vpmaxsb,
+    VexPackedOp::Vpminub,
+    VexPackedOp::Vpmaxub,
+    VexPackedOp::Vpminsw,
+    VexPackedOp::Vpmaxsw,
+    VexPackedOp::Vpminuw,
+    VexPackedOp::Vpmaxuw,
+    VexPackedOp::Vpminsd,
+    VexPackedOp::Vpmaxsd,
+    VexPackedOp::Vpminud,
+    VexPackedOp::Vpmaxud,
+    VexPackedOp::Vpavgb,
+    VexPackedOp::Vpavgw,
+    VexPackedOp::Vpacksswb,
+    VexPackedOp::Vpackssdw,
+    VexPackedOp::Vpackuswb,
+    VexPackedOp::Vpackusdw,
+    VexPackedOp::Vpunpcklbw,
+    VexPackedOp::Vpunpcklwd,
+    VexPackedOp::Vpunpckldq,
+    VexPackedOp::Vpunpcklqdq,
+    VexPackedOp::Vpunpckhbw,
+    VexPackedOp::Vpunpckhwd,
+    VexPackedOp::Vpunpckhdq,
+    VexPackedOp::Vpunpckhqdq,
+    VexPackedOp::Vpmaddwd,
+    VexPackedOp::Vpmaddubsw,
+    VexPackedOp::Vpsadbw,
+    VexPackedOp::Vpsllw,
+    VexPackedOp::Vpslld,
+    VexPackedOp::Vpsllq,
+    VexPackedOp::Vpsrlw,
+    VexPackedOp::Vpsrld,
+    VexPackedOp::Vpsrlq,
+    VexPackedOp::Vpsraw,
+    VexPackedOp::Vpsrad,
+    VexPackedOp::Vaddps,
+    VexPackedOp::Vaddpd,
+    VexPackedOp::Vsubps,
+    VexPackedOp::Vsubpd,
+    VexPackedOp::Vmulps,
+    VexPackedOp::Vmulpd,
+    VexPackedOp::Vdivps,
+    VexPackedOp::Vdivpd,
+    VexPackedOp::Vminps,
+    VexPackedOp::Vminpd,
+    VexPackedOp::Vmaxps,
+    VexPackedOp::Vmaxpd,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VexPackedImmOp {
+    Vpalignr,
+    Vperm2i128,
+    Vpblendw,
+    Vpblendd,
+}
+
+pub const VEX_PACKED_IMM_OPS: [VexPackedImmOp; 4] = [
+    VexPackedImmOp::Vpalignr,
+    VexPackedImmOp::Vperm2i128,
+    VexPackedImmOp::Vpblendw,
+    VexPackedImmOp::Vpblendd,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VexShuffleImmOp {
+    Vpshufd,
+    Vpshuflw,
+    Vpshufhw,
+    Vpermq,
+}
+
+pub const VEX_SHUFFLE_IMM_OPS: [VexShuffleImmOp; 4] = [
+    VexShuffleImmOp::Vpshufd,
+    VexShuffleImmOp::Vpshuflw,
+    VexShuffleImmOp::Vpshufhw,
+    VexShuffleImmOp::Vpermq,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VexShiftImmOp {
+    Vpsllw,
+    Vpslld,
+    Vpsllq,
+    Vpsrlw,
+    Vpsrld,
+    Vpsrlq,
+    Vpsraw,
+    Vpsrad,
+    Vpslldq,
+    Vpsrldq,
+}
+
+pub const VEX_SHIFT_IMM_OPS: [VexShiftImmOp; 10] = [
+    VexShiftImmOp::Vpsllw,
+    VexShiftImmOp::Vpslld,
+    VexShiftImmOp::Vpsllq,
+    VexShiftImmOp::Vpsrlw,
+    VexShiftImmOp::Vpsrld,
+    VexShiftImmOp::Vpsrlq,
+    VexShiftImmOp::Vpsraw,
+    VexShiftImmOp::Vpsrad,
+    VexShiftImmOp::Vpslldq,
+    VexShiftImmOp::Vpsrldq,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum DoubleShiftOp {
     Shld,
     Shrd,
@@ -491,10 +944,21 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    PackedRM {
+        op: crate::packed::PackedOp,
+        dst: Xmm,
+        src: Mem,
+    },
     PackedImm {
         op: crate::packed::PackedImmOp,
         dst: Xmm,
         src: Xmm,
+        imm: u8,
+    },
+    PackedImmRM {
+        op: crate::packed::PackedImmOp,
+        dst: Xmm,
+        src: Mem,
         imm: u8,
     },
     PackedShiftImm {
@@ -508,6 +972,18 @@ pub enum Inst {
         imm: u8,
     },
     Pinsrw {
+        dst: Xmm,
+        src: Gpr,
+        imm: u8,
+    },
+    Pextr {
+        width: Width,
+        dst: Gpr,
+        src: Xmm,
+        imm: u8,
+    },
+    Pinsr {
+        width: Width,
         dst: Xmm,
         src: Gpr,
         imm: u8,
@@ -532,6 +1008,192 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    RoundFloat {
+        precision: Precision,
+        dst: Xmm,
+        src: Xmm,
+        mode: u8,
+    },
+    RoundPacked {
+        precision: Precision,
+        dst: Xmm,
+        src: Xmm,
+        mode: u8,
+    },
+    CvtFloatToIntRound {
+        width: Width,
+        precision: Precision,
+        dst: Gpr,
+        src: Xmm,
+    },
+    CvtPackedFloatToInt {
+        precision: Precision,
+        truncate: bool,
+        dst: Xmm,
+        src: Xmm,
+    },
+    VexVarShift {
+        op: VexVarShiftOp,
+        wide: bool,
+        dst: Xmm,
+        src: Xmm,
+        count: Xmm,
+    },
+    VexFma {
+        kind: VexFmaKind,
+        wide: bool,
+        precision: Precision,
+        scalar: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+    },
+    VexFmaMem {
+        kind: VexFmaKind,
+        wide: bool,
+        precision: Precision,
+        scalar: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+    },
+    VexLoadYmm {
+        dst: Xmm,
+        src: Mem,
+    },
+    VexStoreYmm {
+        dst: Mem,
+        src: Xmm,
+    },
+    VexLoadDquYmm {
+        dst: Xmm,
+        src: Mem,
+    },
+    VexStoreDquYmm {
+        dst: Mem,
+        src: Xmm,
+    },
+    VexLoadDqaYmm {
+        dst: Xmm,
+        src: Mem,
+    },
+    VexStoreDqaYmm {
+        dst: Mem,
+        src: Xmm,
+    },
+    VexLoadXmm {
+        dst: Xmm,
+        src: Mem,
+    },
+    VexStoreXmm {
+        dst: Mem,
+        src: Xmm,
+    },
+    VexMovYmm {
+        dst: Xmm,
+        src: Xmm,
+    },
+    VexMovToXmm {
+        width: Width,
+        dst: Xmm,
+        src: Gpr,
+    },
+    VexMovFromXmm {
+        width: Width,
+        dst: Gpr,
+        src: Xmm,
+    },
+    VexBroadcast {
+        op: VexBroadcastOp,
+        wide: bool,
+        dst: Xmm,
+        src: Xmm,
+    },
+    VexBroadcastI128 {
+        dst: Xmm,
+        src: Mem,
+    },
+    VexInsertI128 {
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+        imm: u8,
+    },
+    VexExtractI128 {
+        dst: Xmm,
+        src: Xmm,
+        imm: u8,
+    },
+    VexPackedRR {
+        op: VexPackedOp,
+        wide: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+    },
+    VexPackedRM {
+        op: VexPackedOp,
+        wide: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+    },
+    VexPackedImmRR {
+        op: VexPackedImmOp,
+        wide: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+        imm: u8,
+    },
+    VexPackedImmRM {
+        op: VexPackedImmOp,
+        wide: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+        imm: u8,
+    },
+    VexShuffleImm {
+        op: VexShuffleImmOp,
+        wide: bool,
+        dst: Xmm,
+        src: Xmm,
+        imm: u8,
+    },
+    VexShuffleImmRM {
+        op: VexShuffleImmOp,
+        wide: bool,
+        dst: Xmm,
+        src: Mem,
+        imm: u8,
+    },
+    VexShiftImm {
+        op: VexShiftImmOp,
+        wide: bool,
+        dst: Xmm,
+        src: Xmm,
+        imm: u8,
+    },
+    VexPblendvb {
+        wide: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+        mask: Xmm,
+    },
+    VexMovmsk {
+        op: crate::packed::MovmskOp,
+        wide: bool,
+        dst: Gpr,
+        src: Xmm,
+    },
+    VexPtest {
+        wide: bool,
+        a: Xmm,
+        b: Xmm,
+    },
+    Vzeroupper,
     SseRM {
         op: SseOp,
         precision: Precision,
@@ -654,5 +1316,53 @@ impl FloatPredicate {
     pub fn name(self) -> &'static str {
         const NAMES: [&str; 8] = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"];
         NAMES[self as usize]
+    }
+}
+
+impl Inst {
+    pub fn touches_ymm(&self) -> bool {
+        matches!(
+            *self,
+            Inst::VexLoadYmm { .. }
+                | Inst::VexStoreYmm { .. }
+                | Inst::VexLoadDquYmm { .. }
+                | Inst::VexStoreDquYmm { .. }
+                | Inst::VexLoadDqaYmm { .. }
+                | Inst::VexStoreDqaYmm { .. }
+                | Inst::VexMovYmm { .. }
+                | Inst::VexBroadcastI128 { .. }
+                | Inst::VexInsertI128 { .. }
+                | Inst::VexExtractI128 { .. }
+                | Inst::VexVarShift { wide: true, .. }
+                | Inst::VexFma { wide: true, .. }
+                | Inst::VexFmaMem { wide: true, .. }
+                | Inst::VexBroadcast { wide: true, .. }
+                | Inst::VexPackedRR { wide: true, .. }
+                | Inst::VexPackedRM { wide: true, .. }
+                | Inst::VexPackedImmRR { wide: true, .. }
+                | Inst::VexPackedImmRR {
+                    op: VexPackedImmOp::Vperm2i128,
+                    ..
+                }
+                | Inst::VexPackedImmRM { wide: true, .. }
+                | Inst::VexPackedImmRM {
+                    op: VexPackedImmOp::Vperm2i128,
+                    ..
+                }
+                | Inst::VexShuffleImm { wide: true, .. }
+                | Inst::VexShuffleImm {
+                    op: VexShuffleImmOp::Vpermq,
+                    ..
+                }
+                | Inst::VexShuffleImmRM { wide: true, .. }
+                | Inst::VexShuffleImmRM {
+                    op: VexShuffleImmOp::Vpermq,
+                    ..
+                }
+                | Inst::VexShiftImm { wide: true, .. }
+                | Inst::VexPblendvb { wide: true, .. }
+                | Inst::VexMovmsk { wide: true, .. }
+                | Inst::VexPtest { wide: true, .. }
+        )
     }
 }

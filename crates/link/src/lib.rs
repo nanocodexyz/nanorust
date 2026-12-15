@@ -257,7 +257,7 @@ pub fn link(
         options.icf = args::Icf::Safe;
     }
     par::set_threads(options.threads);
-    if output.wants_incremental() && !options.strip_all && !options.strip_debug && options.optimize == 0 && options.icf == args::Icf::None {
+    if output.wants_incremental() && !options.strip_all && options.optimize == 0 && options.icf == args::Icf::None {
         match patch::try_patch(arguments, &options, files, output, mark) {
             Ok(outcome) => {
                 mark("patch");
@@ -282,7 +282,8 @@ pub fn link(
     }
     gc::classify(&mut linker);
     mark("classify");
-    let parsed = par::map(linker.objects.len(), |index| {
+    let parse_weights: Vec<u64> = linker.objects.iter().map(|object| object.bytes.len() as u64).collect();
+    let parsed = par::map_work_steal_lpt(&parse_weights, |index| {
         let object = &linker.objects[index];
         let mut frames = Vec::new();
         for section in 0..object.sections.len() as u32 {
@@ -306,7 +307,8 @@ pub fn link(
     }
     mark("gc");
     let objects_ref = &linker.objects;
-    par::for_each_mut(&mut frames, |_, frame| {
+    let frame_weights: Vec<u64> = frames.iter().map(|frame| frame.records.len() as u64).collect();
+    par::for_each_mut_work_steal_lpt(&mut frames, &frame_weights, |_, frame| {
         frame.decide(&objects_ref[frame.object as usize]);
     });
     let (bytes, state) = image::Image::new(&linker, &mut frames).build(output, mark, state::fingerprint(arguments))?;

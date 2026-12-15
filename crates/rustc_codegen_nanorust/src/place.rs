@@ -109,7 +109,14 @@ impl<'tcx> CValue<'tcx> {
                     return unsupported(format!("scalar load of {}", self.layout.ty));
                 };
                 let ty = crate::module::scalar_type(fx.tcx, scalar)?;
-                Ok(fx.b.load(ty, align_flags(self.layout.align.bytes()), ptr, 0))
+                let val = fx.b.load(ty, align_flags(self.layout.align.bytes()), ptr, 0);
+                if !fx.mcx.fast_debug
+                    && ty == Type::Ptr
+                    && matches!(scalar, rustc_abi::Scalar::Initialized { valid_range, .. } if !valid_range.contains(0))
+                {
+                    fx.emit_assume_nonnull(val);
+                }
+                Ok(val)
             }
             CValueInner::Ref(_, Some(_)) => unsupported(format!("scalar load of unsized {}", self.layout.ty)),
             CValueInner::Pair(..) => unsupported(format!("scalar load of pair {}", self.layout.ty)),
@@ -133,6 +140,14 @@ impl<'tcx> CValue<'tcx> {
                     ptr,
                     b_offset.bytes() as i32,
                 );
+                if !fx.mcx.fast_debug {
+                    if a_ty == Type::Ptr && matches!(a, rustc_abi::Scalar::Initialized { valid_range, .. } if !valid_range.contains(0)) {
+                        fx.emit_assume_nonnull(a_value);
+                    }
+                    if b_ty == Type::Ptr && matches!(b, rustc_abi::Scalar::Initialized { valid_range, .. } if !valid_range.contains(0)) {
+                        fx.emit_assume_nonnull(b_value);
+                    }
+                }
                 Ok((a_value, b_value))
             }
             _ => unsupported(format!("pair load of {}", self.layout.ty)),
@@ -425,6 +440,26 @@ impl<'tcx> CPlace<'tcx> {
                             let flags = align_flags(offset_align(align, part.offset));
                             let value = fx.b.load(part.ty, flags, ptr, part.offset as i32);
                             fx.b.def_var(part.var, value);
+                            if !fx.mcx.fast_debug && part.ty == Type::Ptr {
+                                let nonnull = match from.layout.backend_repr {
+                                    BackendRepr::Scalar(s) if part.offset == 0 => {
+                                        matches!(s, rustc_abi::Scalar::Initialized { valid_range, .. } if !valid_range.contains(0))
+                                    }
+                                    BackendRepr::ScalarPair { a, b, b_offset } => {
+                                        if part.offset == 0 {
+                                            matches!(a, rustc_abi::Scalar::Initialized { valid_range, .. } if !valid_range.contains(0))
+                                        } else if part.offset == b_offset.bytes() {
+                                            matches!(b, rustc_abi::Scalar::Initialized { valid_range, .. } if !valid_range.contains(0))
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    _ => false,
+                                };
+                                if nonnull {
+                                    fx.emit_assume_nonnull(value);
+                                }
+                            }
                         }
                         return Ok(());
                     }

@@ -16,7 +16,7 @@ use nanorust_ir::{
 };
 use nanorust_opt::{Pass, noalias_params, run_function_pass};
 use nanorust_x86_64::{CodeReloc, Compiler as X86Compiler, RelocKind, RelocTarget};
-use runtime::{TlsDesc, builtin_symbol, cleanup_tls_for_engine, dlsym_default};
+use runtime::{TLS_KIND_LOCAL, TlsDesc, builtin_symbol, cleanup_tls_for_engine, dlsym_default};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -1541,8 +1541,10 @@ fn materialize_datas(
         let desc = TlsDesc {
             engine_id,
             data_id: idx.0,
+            kind: TLS_KIND_LOCAL,
             init_len: init_len as u32,
             init_ptr: (ro_base + init_off) as *const u8,
+            handle: std::ptr::null_mut(),
         };
         unsafe {
             ((ro_base + desc_off) as *mut TlsDesc).write(desc);

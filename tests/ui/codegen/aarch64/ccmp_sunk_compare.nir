@@ -3,9 +3,10 @@
 ; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
 
 ; CHECK-LABEL: <_dup2>:
-; CHECK: cmp [[LEN:x[0-9]+]], #0x400
-; CHECK-NEXT: ccmp [[LEN]], #0x2, #0x0, ne
-; CHECK-NEXT: b.lo
+; CHECK: cmp [[LEN:x[0-9]+]], #0x2
+; CHECK-NEXT: b.lo [[COLD:0x[0-9a-f]+]]
+; CHECK-NEXT: cmp [[LEN]], #0x400
+; CHECK-NEXT: b.eq [[COLD]]
 ; CHECK-NOT: cset
 ; CHECK: ret
 ; CHECK: cmp [[LEN]], #0x400

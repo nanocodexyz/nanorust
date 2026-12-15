@@ -1,0 +1,2196 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; Verify Speed big-caller icache caps (> 2,000 insts):
+; - Non-leaf slot-arg callee outside a loop must NOT bypass the big-caller cap.
+; - Small leaf callee inside a loop MUST still inline.
+
+func f0 "ext_sink" import default c (i64) -> (i64)
+
+func f1 "slot_nonleaf_helper" local default c (ptr) -> () inline {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    v2 = load.i64 [v0 + 8] align 8
+    v3 = iadd.i64 v1, v2
+    v4 = call f0(v3)
+    v5 = load.i64 [v0 + 16] align 8
+    v6 = bxor.i64 v4, v5
+    v7 = imul.i64 v6, v1
+    v8 = call f0(v7)
+    v9 = iadd.i64 v8, v2
+    v10 = bxor.i64 v9, v5
+    v11 = imul.i64 v10, v3
+    v12 = call f0(v11)
+    v13 = iadd.i64 v12, v6
+    v14 = bxor.i64 v13, v9
+    v15 = imul.i64 v14, v10
+    v16 = call f0(v15)
+    v17 = iadd.i64 v16, v13
+    v18 = bxor.i64 v17, v14
+    v19 = iadd.i64 v18, v1
+    v20 = bxor.i64 v19, v2
+    v21 = iadd.i64 v20, v5
+    v22 = bxor.i64 v21, v3
+    v23 = iadd.i64 v22, v4
+    v24 = bxor.i64 v23, v8
+    v25 = iadd.i64 v24, v12
+    v26 = bxor.i64 v25, v16
+    v27 = iadd.i64 v26, v17
+    v28 = bxor.i64 v27, v18
+    v29 = iadd.i64 v28, v19
+    v30 = bxor.i64 v29, v20
+    v31 = iadd.i64 v30, v21
+    v32 = bxor.i64 v31, v22
+    store v32, [v0 + 0] align 8
+    store v31, [v0 + 8] align 8
+    store v30, [v0 + 16] align 8
+    return
+}
+
+func f2 "leaf_loop_helper" local default c (ptr) -> () inline {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    v2 = load.i64 [v0 + 8] align 8
+    v3 = iconst.i64 13
+    v4 = ishl.i64 v1, v3
+    v5 = bxor.i64 v1, v4
+    v6 = iconst.i64 7
+    v7 = ushr.i64 v5, v6
+    v8 = bxor.i64 v5, v7
+    v9 = iadd.i64 v8, v2
+    store v9, [v0 + 0] align 8
+    store v8, [v0 + 8] align 8
+    return
+}
+
+; CHECK-LABEL: func f3 "big_caller"
+; CHECK-NOT: call f2
+; CHECK: call f1
+; CHECK-NOT: call f2
+; CHECK: return
+func f3 "big_caller" export default c (i64, ptr) -> (i64) {
+    ss0 = slot 24 align 8
+block0(v0: i64, v1: ptr):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v0, [v2 + 8] align 8
+    store v0, [v2 + 16] align 8
+    v3 = iconst.i64 8
+    jump block1(v0, v3)
+block1(v4: i64, v5: i64):
+    v6 = iconst.i64 0
+    v7 = icmp eq v5, v6
+    brif v7, block2, block3
+block3:
+    call f2(v2)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = iadd.i64 v4, v8
+    v10 = iconst.i64 1
+    v11 = isub.i64 v5, v10
+    jump block1(v9, v11)
+block2:
+    call f1(v2)
+    v12 = load.i64 [v2 + 0] align 8
+    v13 = iadd.i64 v4, v12
+    v14 = load.i64 [v1 + 0] align 8
+    v15 = iadd.i64 v13, v14
+    v16 = bxor.i64 v15, v0
+    v17 = call f0(v16)
+    store v17, [v1 + 0] align 8
+    v18 = load.i64 [v1 + 8] align 8
+    v19 = iadd.i64 v17, v18
+    v20 = bxor.i64 v19, v0
+    v21 = call f0(v20)
+    store v21, [v1 + 8] align 8
+    v22 = load.i64 [v1 + 16] align 8
+    v23 = iadd.i64 v21, v22
+    v24 = bxor.i64 v23, v0
+    v25 = call f0(v24)
+    store v25, [v1 + 16] align 8
+    v26 = load.i64 [v1 + 24] align 8
+    v27 = iadd.i64 v25, v26
+    v28 = bxor.i64 v27, v0
+    v29 = call f0(v28)
+    store v29, [v1 + 24] align 8
+    v30 = load.i64 [v1 + 32] align 8
+    v31 = iadd.i64 v29, v30
+    v32 = bxor.i64 v31, v0
+    v33 = call f0(v32)
+    store v33, [v1 + 32] align 8
+    v34 = load.i64 [v1 + 40] align 8
+    v35 = iadd.i64 v33, v34
+    v36 = bxor.i64 v35, v0
+    v37 = call f0(v36)
+    store v37, [v1 + 40] align 8
+    v38 = load.i64 [v1 + 48] align 8
+    v39 = iadd.i64 v37, v38
+    v40 = bxor.i64 v39, v0
+    v41 = call f0(v40)
+    store v41, [v1 + 48] align 8
+    v42 = load.i64 [v1 + 56] align 8
+    v43 = iadd.i64 v41, v42
+    v44 = bxor.i64 v43, v0
+    v45 = call f0(v44)
+    store v45, [v1 + 56] align 8
+    v46 = load.i64 [v1 + 0] align 8
+    v47 = iadd.i64 v45, v46
+    v48 = bxor.i64 v47, v0
+    v49 = call f0(v48)
+    store v49, [v1 + 0] align 8
+    v50 = load.i64 [v1 + 8] align 8
+    v51 = iadd.i64 v49, v50
+    v52 = bxor.i64 v51, v0
+    v53 = call f0(v52)
+    store v53, [v1 + 8] align 8
+    v54 = load.i64 [v1 + 16] align 8
+    v55 = iadd.i64 v53, v54
+    v56 = bxor.i64 v55, v0
+    v57 = call f0(v56)
+    store v57, [v1 + 16] align 8
+    v58 = load.i64 [v1 + 24] align 8
+    v59 = iadd.i64 v57, v58
+    v60 = bxor.i64 v59, v0
+    v61 = call f0(v60)
+    store v61, [v1 + 24] align 8
+    v62 = load.i64 [v1 + 32] align 8
+    v63 = iadd.i64 v61, v62
+    v64 = bxor.i64 v63, v0
+    v65 = call f0(v64)
+    store v65, [v1 + 32] align 8
+    v66 = load.i64 [v1 + 40] align 8
+    v67 = iadd.i64 v65, v66
+    v68 = bxor.i64 v67, v0
+    v69 = call f0(v68)
+    store v69, [v1 + 40] align 8
+    v70 = load.i64 [v1 + 48] align 8
+    v71 = iadd.i64 v69, v70
+    v72 = bxor.i64 v71, v0
+    v73 = call f0(v72)
+    store v73, [v1 + 48] align 8
+    v74 = load.i64 [v1 + 56] align 8
+    v75 = iadd.i64 v73, v74
+    v76 = bxor.i64 v75, v0
+    v77 = call f0(v76)
+    store v77, [v1 + 56] align 8
+    v78 = load.i64 [v1 + 0] align 8
+    v79 = iadd.i64 v77, v78
+    v80 = bxor.i64 v79, v0
+    v81 = call f0(v80)
+    store v81, [v1 + 0] align 8
+    v82 = load.i64 [v1 + 8] align 8
+    v83 = iadd.i64 v81, v82
+    v84 = bxor.i64 v83, v0
+    v85 = call f0(v84)
+    store v85, [v1 + 8] align 8
+    v86 = load.i64 [v1 + 16] align 8
+    v87 = iadd.i64 v85, v86
+    v88 = bxor.i64 v87, v0
+    v89 = call f0(v88)
+    store v89, [v1 + 16] align 8
+    v90 = load.i64 [v1 + 24] align 8
+    v91 = iadd.i64 v89, v90
+    v92 = bxor.i64 v91, v0
+    v93 = call f0(v92)
+    store v93, [v1 + 24] align 8
+    v94 = load.i64 [v1 + 32] align 8
+    v95 = iadd.i64 v93, v94
+    v96 = bxor.i64 v95, v0
+    v97 = call f0(v96)
+    store v97, [v1 + 32] align 8
+    v98 = load.i64 [v1 + 40] align 8
+    v99 = iadd.i64 v97, v98
+    v100 = bxor.i64 v99, v0
+    v101 = call f0(v100)
+    store v101, [v1 + 40] align 8
+    v102 = load.i64 [v1 + 48] align 8
+    v103 = iadd.i64 v101, v102
+    v104 = bxor.i64 v103, v0
+    v105 = call f0(v104)
+    store v105, [v1 + 48] align 8
+    v106 = load.i64 [v1 + 56] align 8
+    v107 = iadd.i64 v105, v106
+    v108 = bxor.i64 v107, v0
+    v109 = call f0(v108)
+    store v109, [v1 + 56] align 8
+    v110 = load.i64 [v1 + 0] align 8
+    v111 = iadd.i64 v109, v110
+    v112 = bxor.i64 v111, v0
+    v113 = call f0(v112)
+    store v113, [v1 + 0] align 8
+    v114 = load.i64 [v1 + 8] align 8
+    v115 = iadd.i64 v113, v114
+    v116 = bxor.i64 v115, v0
+    v117 = call f0(v116)
+    store v117, [v1 + 8] align 8
+    v118 = load.i64 [v1 + 16] align 8
+    v119 = iadd.i64 v117, v118
+    v120 = bxor.i64 v119, v0
+    v121 = call f0(v120)
+    store v121, [v1 + 16] align 8
+    v122 = load.i64 [v1 + 24] align 8
+    v123 = iadd.i64 v121, v122
+    v124 = bxor.i64 v123, v0
+    v125 = call f0(v124)
+    store v125, [v1 + 24] align 8
+    v126 = load.i64 [v1 + 32] align 8
+    v127 = iadd.i64 v125, v126
+    v128 = bxor.i64 v127, v0
+    v129 = call f0(v128)
+    store v129, [v1 + 32] align 8
+    v130 = load.i64 [v1 + 40] align 8
+    v131 = iadd.i64 v129, v130
+    v132 = bxor.i64 v131, v0
+    v133 = call f0(v132)
+    store v133, [v1 + 40] align 8
+    v134 = load.i64 [v1 + 48] align 8
+    v135 = iadd.i64 v133, v134
+    v136 = bxor.i64 v135, v0
+    v137 = call f0(v136)
+    store v137, [v1 + 48] align 8
+    v138 = load.i64 [v1 + 56] align 8
+    v139 = iadd.i64 v137, v138
+    v140 = bxor.i64 v139, v0
+    v141 = call f0(v140)
+    store v141, [v1 + 56] align 8
+    v142 = load.i64 [v1 + 0] align 8
+    v143 = iadd.i64 v141, v142
+    v144 = bxor.i64 v143, v0
+    v145 = call f0(v144)
+    store v145, [v1 + 0] align 8
+    v146 = load.i64 [v1 + 8] align 8
+    v147 = iadd.i64 v145, v146
+    v148 = bxor.i64 v147, v0
+    v149 = call f0(v148)
+    store v149, [v1 + 8] align 8
+    v150 = load.i64 [v1 + 16] align 8
+    v151 = iadd.i64 v149, v150
+    v152 = bxor.i64 v151, v0
+    v153 = call f0(v152)
+    store v153, [v1 + 16] align 8
+    v154 = load.i64 [v1 + 24] align 8
+    v155 = iadd.i64 v153, v154
+    v156 = bxor.i64 v155, v0
+    v157 = call f0(v156)
+    store v157, [v1 + 24] align 8
+    v158 = load.i64 [v1 + 32] align 8
+    v159 = iadd.i64 v157, v158
+    v160 = bxor.i64 v159, v0
+    v161 = call f0(v160)
+    store v161, [v1 + 32] align 8
+    v162 = load.i64 [v1 + 40] align 8
+    v163 = iadd.i64 v161, v162
+    v164 = bxor.i64 v163, v0
+    v165 = call f0(v164)
+    store v165, [v1 + 40] align 8
+    v166 = load.i64 [v1 + 48] align 8
+    v167 = iadd.i64 v165, v166
+    v168 = bxor.i64 v167, v0
+    v169 = call f0(v168)
+    store v169, [v1 + 48] align 8
+    v170 = load.i64 [v1 + 56] align 8
+    v171 = iadd.i64 v169, v170
+    v172 = bxor.i64 v171, v0
+    v173 = call f0(v172)
+    store v173, [v1 + 56] align 8
+    v174 = load.i64 [v1 + 0] align 8
+    v175 = iadd.i64 v173, v174
+    v176 = bxor.i64 v175, v0
+    v177 = call f0(v176)
+    store v177, [v1 + 0] align 8
+    v178 = load.i64 [v1 + 8] align 8
+    v179 = iadd.i64 v177, v178
+    v180 = bxor.i64 v179, v0
+    v181 = call f0(v180)
+    store v181, [v1 + 8] align 8
+    v182 = load.i64 [v1 + 16] align 8
+    v183 = iadd.i64 v181, v182
+    v184 = bxor.i64 v183, v0
+    v185 = call f0(v184)
+    store v185, [v1 + 16] align 8
+    v186 = load.i64 [v1 + 24] align 8
+    v187 = iadd.i64 v185, v186
+    v188 = bxor.i64 v187, v0
+    v189 = call f0(v188)
+    store v189, [v1 + 24] align 8
+    v190 = load.i64 [v1 + 32] align 8
+    v191 = iadd.i64 v189, v190
+    v192 = bxor.i64 v191, v0
+    v193 = call f0(v192)
+    store v193, [v1 + 32] align 8
+    v194 = load.i64 [v1 + 40] align 8
+    v195 = iadd.i64 v193, v194
+    v196 = bxor.i64 v195, v0
+    v197 = call f0(v196)
+    store v197, [v1 + 40] align 8
+    v198 = load.i64 [v1 + 48] align 8
+    v199 = iadd.i64 v197, v198
+    v200 = bxor.i64 v199, v0
+    v201 = call f0(v200)
+    store v201, [v1 + 48] align 8
+    v202 = load.i64 [v1 + 56] align 8
+    v203 = iadd.i64 v201, v202
+    v204 = bxor.i64 v203, v0
+    v205 = call f0(v204)
+    store v205, [v1 + 56] align 8
+    v206 = load.i64 [v1 + 0] align 8
+    v207 = iadd.i64 v205, v206
+    v208 = bxor.i64 v207, v0
+    v209 = call f0(v208)
+    store v209, [v1 + 0] align 8
+    v210 = load.i64 [v1 + 8] align 8
+    v211 = iadd.i64 v209, v210
+    v212 = bxor.i64 v211, v0
+    v213 = call f0(v212)
+    store v213, [v1 + 8] align 8
+    v214 = load.i64 [v1 + 16] align 8
+    v215 = iadd.i64 v213, v214
+    v216 = bxor.i64 v215, v0
+    v217 = call f0(v216)
+    store v217, [v1 + 16] align 8
+    v218 = load.i64 [v1 + 24] align 8
+    v219 = iadd.i64 v217, v218
+    v220 = bxor.i64 v219, v0
+    v221 = call f0(v220)
+    store v221, [v1 + 24] align 8
+    v222 = load.i64 [v1 + 32] align 8
+    v223 = iadd.i64 v221, v222
+    v224 = bxor.i64 v223, v0
+    v225 = call f0(v224)
+    store v225, [v1 + 32] align 8
+    v226 = load.i64 [v1 + 40] align 8
+    v227 = iadd.i64 v225, v226
+    v228 = bxor.i64 v227, v0
+    v229 = call f0(v228)
+    store v229, [v1 + 40] align 8
+    v230 = load.i64 [v1 + 48] align 8
+    v231 = iadd.i64 v229, v230
+    v232 = bxor.i64 v231, v0
+    v233 = call f0(v232)
+    store v233, [v1 + 48] align 8
+    v234 = load.i64 [v1 + 56] align 8
+    v235 = iadd.i64 v233, v234
+    v236 = bxor.i64 v235, v0
+    v237 = call f0(v236)
+    store v237, [v1 + 56] align 8
+    v238 = load.i64 [v1 + 0] align 8
+    v239 = iadd.i64 v237, v238
+    v240 = bxor.i64 v239, v0
+    v241 = call f0(v240)
+    store v241, [v1 + 0] align 8
+    v242 = load.i64 [v1 + 8] align 8
+    v243 = iadd.i64 v241, v242
+    v244 = bxor.i64 v243, v0
+    v245 = call f0(v244)
+    store v245, [v1 + 8] align 8
+    v246 = load.i64 [v1 + 16] align 8
+    v247 = iadd.i64 v245, v246
+    v248 = bxor.i64 v247, v0
+    v249 = call f0(v248)
+    store v249, [v1 + 16] align 8
+    v250 = load.i64 [v1 + 24] align 8
+    v251 = iadd.i64 v249, v250
+    v252 = bxor.i64 v251, v0
+    v253 = call f0(v252)
+    store v253, [v1 + 24] align 8
+    v254 = load.i64 [v1 + 32] align 8
+    v255 = iadd.i64 v253, v254
+    v256 = bxor.i64 v255, v0
+    v257 = call f0(v256)
+    store v257, [v1 + 32] align 8
+    v258 = load.i64 [v1 + 40] align 8
+    v259 = iadd.i64 v257, v258
+    v260 = bxor.i64 v259, v0
+    v261 = call f0(v260)
+    store v261, [v1 + 40] align 8
+    v262 = load.i64 [v1 + 48] align 8
+    v263 = iadd.i64 v261, v262
+    v264 = bxor.i64 v263, v0
+    v265 = call f0(v264)
+    store v265, [v1 + 48] align 8
+    v266 = load.i64 [v1 + 56] align 8
+    v267 = iadd.i64 v265, v266
+    v268 = bxor.i64 v267, v0
+    v269 = call f0(v268)
+    store v269, [v1 + 56] align 8
+    v270 = load.i64 [v1 + 0] align 8
+    v271 = iadd.i64 v269, v270
+    v272 = bxor.i64 v271, v0
+    v273 = call f0(v272)
+    store v273, [v1 + 0] align 8
+    v274 = load.i64 [v1 + 8] align 8
+    v275 = iadd.i64 v273, v274
+    v276 = bxor.i64 v275, v0
+    v277 = call f0(v276)
+    store v277, [v1 + 8] align 8
+    v278 = load.i64 [v1 + 16] align 8
+    v279 = iadd.i64 v277, v278
+    v280 = bxor.i64 v279, v0
+    v281 = call f0(v280)
+    store v281, [v1 + 16] align 8
+    v282 = load.i64 [v1 + 24] align 8
+    v283 = iadd.i64 v281, v282
+    v284 = bxor.i64 v283, v0
+    v285 = call f0(v284)
+    store v285, [v1 + 24] align 8
+    v286 = load.i64 [v1 + 32] align 8
+    v287 = iadd.i64 v285, v286
+    v288 = bxor.i64 v287, v0
+    v289 = call f0(v288)
+    store v289, [v1 + 32] align 8
+    v290 = load.i64 [v1 + 40] align 8
+    v291 = iadd.i64 v289, v290
+    v292 = bxor.i64 v291, v0
+    v293 = call f0(v292)
+    store v293, [v1 + 40] align 8
+    v294 = load.i64 [v1 + 48] align 8
+    v295 = iadd.i64 v293, v294
+    v296 = bxor.i64 v295, v0
+    v297 = call f0(v296)
+    store v297, [v1 + 48] align 8
+    v298 = load.i64 [v1 + 56] align 8
+    v299 = iadd.i64 v297, v298
+    v300 = bxor.i64 v299, v0
+    v301 = call f0(v300)
+    store v301, [v1 + 56] align 8
+    v302 = load.i64 [v1 + 0] align 8
+    v303 = iadd.i64 v301, v302
+    v304 = bxor.i64 v303, v0
+    v305 = call f0(v304)
+    store v305, [v1 + 0] align 8
+    v306 = load.i64 [v1 + 8] align 8
+    v307 = iadd.i64 v305, v306
+    v308 = bxor.i64 v307, v0
+    v309 = call f0(v308)
+    store v309, [v1 + 8] align 8
+    v310 = load.i64 [v1 + 16] align 8
+    v311 = iadd.i64 v309, v310
+    v312 = bxor.i64 v311, v0
+    v313 = call f0(v312)
+    store v313, [v1 + 16] align 8
+    v314 = load.i64 [v1 + 24] align 8
+    v315 = iadd.i64 v313, v314
+    v316 = bxor.i64 v315, v0
+    v317 = call f0(v316)
+    store v317, [v1 + 24] align 8
+    v318 = load.i64 [v1 + 32] align 8
+    v319 = iadd.i64 v317, v318
+    v320 = bxor.i64 v319, v0
+    v321 = call f0(v320)
+    store v321, [v1 + 32] align 8
+    v322 = load.i64 [v1 + 40] align 8
+    v323 = iadd.i64 v321, v322
+    v324 = bxor.i64 v323, v0
+    v325 = call f0(v324)
+    store v325, [v1 + 40] align 8
+    v326 = load.i64 [v1 + 48] align 8
+    v327 = iadd.i64 v325, v326
+    v328 = bxor.i64 v327, v0
+    v329 = call f0(v328)
+    store v329, [v1 + 48] align 8
+    v330 = load.i64 [v1 + 56] align 8
+    v331 = iadd.i64 v329, v330
+    v332 = bxor.i64 v331, v0
+    v333 = call f0(v332)
+    store v333, [v1 + 56] align 8
+    v334 = load.i64 [v1 + 0] align 8
+    v335 = iadd.i64 v333, v334
+    v336 = bxor.i64 v335, v0
+    v337 = call f0(v336)
+    store v337, [v1 + 0] align 8
+    v338 = load.i64 [v1 + 8] align 8
+    v339 = iadd.i64 v337, v338
+    v340 = bxor.i64 v339, v0
+    v341 = call f0(v340)
+    store v341, [v1 + 8] align 8
+    v342 = load.i64 [v1 + 16] align 8
+    v343 = iadd.i64 v341, v342
+    v344 = bxor.i64 v343, v0
+    v345 = call f0(v344)
+    store v345, [v1 + 16] align 8
+    v346 = load.i64 [v1 + 24] align 8
+    v347 = iadd.i64 v345, v346
+    v348 = bxor.i64 v347, v0
+    v349 = call f0(v348)
+    store v349, [v1 + 24] align 8
+    v350 = load.i64 [v1 + 32] align 8
+    v351 = iadd.i64 v349, v350
+    v352 = bxor.i64 v351, v0
+    v353 = call f0(v352)
+    store v353, [v1 + 32] align 8
+    v354 = load.i64 [v1 + 40] align 8
+    v355 = iadd.i64 v353, v354
+    v356 = bxor.i64 v355, v0
+    v357 = call f0(v356)
+    store v357, [v1 + 40] align 8
+    v358 = load.i64 [v1 + 48] align 8
+    v359 = iadd.i64 v357, v358
+    v360 = bxor.i64 v359, v0
+    v361 = call f0(v360)
+    store v361, [v1 + 48] align 8
+    v362 = load.i64 [v1 + 56] align 8
+    v363 = iadd.i64 v361, v362
+    v364 = bxor.i64 v363, v0
+    v365 = call f0(v364)
+    store v365, [v1 + 56] align 8
+    v366 = load.i64 [v1 + 0] align 8
+    v367 = iadd.i64 v365, v366
+    v368 = bxor.i64 v367, v0
+    v369 = call f0(v368)
+    store v369, [v1 + 0] align 8
+    v370 = load.i64 [v1 + 8] align 8
+    v371 = iadd.i64 v369, v370
+    v372 = bxor.i64 v371, v0
+    v373 = call f0(v372)
+    store v373, [v1 + 8] align 8
+    v374 = load.i64 [v1 + 16] align 8
+    v375 = iadd.i64 v373, v374
+    v376 = bxor.i64 v375, v0
+    v377 = call f0(v376)
+    store v377, [v1 + 16] align 8
+    v378 = load.i64 [v1 + 24] align 8
+    v379 = iadd.i64 v377, v378
+    v380 = bxor.i64 v379, v0
+    v381 = call f0(v380)
+    store v381, [v1 + 24] align 8
+    v382 = load.i64 [v1 + 32] align 8
+    v383 = iadd.i64 v381, v382
+    v384 = bxor.i64 v383, v0
+    v385 = call f0(v384)
+    store v385, [v1 + 32] align 8
+    v386 = load.i64 [v1 + 40] align 8
+    v387 = iadd.i64 v385, v386
+    v388 = bxor.i64 v387, v0
+    v389 = call f0(v388)
+    store v389, [v1 + 40] align 8
+    v390 = load.i64 [v1 + 48] align 8
+    v391 = iadd.i64 v389, v390
+    v392 = bxor.i64 v391, v0
+    v393 = call f0(v392)
+    store v393, [v1 + 48] align 8
+    v394 = load.i64 [v1 + 56] align 8
+    v395 = iadd.i64 v393, v394
+    v396 = bxor.i64 v395, v0
+    v397 = call f0(v396)
+    store v397, [v1 + 56] align 8
+    v398 = load.i64 [v1 + 0] align 8
+    v399 = iadd.i64 v397, v398
+    v400 = bxor.i64 v399, v0
+    v401 = call f0(v400)
+    store v401, [v1 + 0] align 8
+    v402 = load.i64 [v1 + 8] align 8
+    v403 = iadd.i64 v401, v402
+    v404 = bxor.i64 v403, v0
+    v405 = call f0(v404)
+    store v405, [v1 + 8] align 8
+    v406 = load.i64 [v1 + 16] align 8
+    v407 = iadd.i64 v405, v406
+    v408 = bxor.i64 v407, v0
+    v409 = call f0(v408)
+    store v409, [v1 + 16] align 8
+    v410 = load.i64 [v1 + 24] align 8
+    v411 = iadd.i64 v409, v410
+    v412 = bxor.i64 v411, v0
+    v413 = call f0(v412)
+    store v413, [v1 + 24] align 8
+    v414 = load.i64 [v1 + 32] align 8
+    v415 = iadd.i64 v413, v414
+    v416 = bxor.i64 v415, v0
+    v417 = call f0(v416)
+    store v417, [v1 + 32] align 8
+    v418 = load.i64 [v1 + 40] align 8
+    v419 = iadd.i64 v417, v418
+    v420 = bxor.i64 v419, v0
+    v421 = call f0(v420)
+    store v421, [v1 + 40] align 8
+    v422 = load.i64 [v1 + 48] align 8
+    v423 = iadd.i64 v421, v422
+    v424 = bxor.i64 v423, v0
+    v425 = call f0(v424)
+    store v425, [v1 + 48] align 8
+    v426 = load.i64 [v1 + 56] align 8
+    v427 = iadd.i64 v425, v426
+    v428 = bxor.i64 v427, v0
+    v429 = call f0(v428)
+    store v429, [v1 + 56] align 8
+    v430 = load.i64 [v1 + 0] align 8
+    v431 = iadd.i64 v429, v430
+    v432 = bxor.i64 v431, v0
+    v433 = call f0(v432)
+    store v433, [v1 + 0] align 8
+    v434 = load.i64 [v1 + 8] align 8
+    v435 = iadd.i64 v433, v434
+    v436 = bxor.i64 v435, v0
+    v437 = call f0(v436)
+    store v437, [v1 + 8] align 8
+    v438 = load.i64 [v1 + 16] align 8
+    v439 = iadd.i64 v437, v438
+    v440 = bxor.i64 v439, v0
+    v441 = call f0(v440)
+    store v441, [v1 + 16] align 8
+    v442 = load.i64 [v1 + 24] align 8
+    v443 = iadd.i64 v441, v442
+    v444 = bxor.i64 v443, v0
+    v445 = call f0(v444)
+    store v445, [v1 + 24] align 8
+    v446 = load.i64 [v1 + 32] align 8
+    v447 = iadd.i64 v445, v446
+    v448 = bxor.i64 v447, v0
+    v449 = call f0(v448)
+    store v449, [v1 + 32] align 8
+    v450 = load.i64 [v1 + 40] align 8
+    v451 = iadd.i64 v449, v450
+    v452 = bxor.i64 v451, v0
+    v453 = call f0(v452)
+    store v453, [v1 + 40] align 8
+    v454 = load.i64 [v1 + 48] align 8
+    v455 = iadd.i64 v453, v454
+    v456 = bxor.i64 v455, v0
+    v457 = call f0(v456)
+    store v457, [v1 + 48] align 8
+    v458 = load.i64 [v1 + 56] align 8
+    v459 = iadd.i64 v457, v458
+    v460 = bxor.i64 v459, v0
+    v461 = call f0(v460)
+    store v461, [v1 + 56] align 8
+    v462 = load.i64 [v1 + 0] align 8
+    v463 = iadd.i64 v461, v462
+    v464 = bxor.i64 v463, v0
+    v465 = call f0(v464)
+    store v465, [v1 + 0] align 8
+    v466 = load.i64 [v1 + 8] align 8
+    v467 = iadd.i64 v465, v466
+    v468 = bxor.i64 v467, v0
+    v469 = call f0(v468)
+    store v469, [v1 + 8] align 8
+    v470 = load.i64 [v1 + 16] align 8
+    v471 = iadd.i64 v469, v470
+    v472 = bxor.i64 v471, v0
+    v473 = call f0(v472)
+    store v473, [v1 + 16] align 8
+    v474 = load.i64 [v1 + 24] align 8
+    v475 = iadd.i64 v473, v474
+    v476 = bxor.i64 v475, v0
+    v477 = call f0(v476)
+    store v477, [v1 + 24] align 8
+    v478 = load.i64 [v1 + 32] align 8
+    v479 = iadd.i64 v477, v478
+    v480 = bxor.i64 v479, v0
+    v481 = call f0(v480)
+    store v481, [v1 + 32] align 8
+    v482 = load.i64 [v1 + 40] align 8
+    v483 = iadd.i64 v481, v482
+    v484 = bxor.i64 v483, v0
+    v485 = call f0(v484)
+    store v485, [v1 + 40] align 8
+    v486 = load.i64 [v1 + 48] align 8
+    v487 = iadd.i64 v485, v486
+    v488 = bxor.i64 v487, v0
+    v489 = call f0(v488)
+    store v489, [v1 + 48] align 8
+    v490 = load.i64 [v1 + 56] align 8
+    v491 = iadd.i64 v489, v490
+    v492 = bxor.i64 v491, v0
+    v493 = call f0(v492)
+    store v493, [v1 + 56] align 8
+    v494 = load.i64 [v1 + 0] align 8
+    v495 = iadd.i64 v493, v494
+    v496 = bxor.i64 v495, v0
+    v497 = call f0(v496)
+    store v497, [v1 + 0] align 8
+    v498 = load.i64 [v1 + 8] align 8
+    v499 = iadd.i64 v497, v498
+    v500 = bxor.i64 v499, v0
+    v501 = call f0(v500)
+    store v501, [v1 + 8] align 8
+    v502 = load.i64 [v1 + 16] align 8
+    v503 = iadd.i64 v501, v502
+    v504 = bxor.i64 v503, v0
+    v505 = call f0(v504)
+    store v505, [v1 + 16] align 8
+    v506 = load.i64 [v1 + 24] align 8
+    v507 = iadd.i64 v505, v506
+    v508 = bxor.i64 v507, v0
+    v509 = call f0(v508)
+    store v509, [v1 + 24] align 8
+    v510 = load.i64 [v1 + 32] align 8
+    v511 = iadd.i64 v509, v510
+    v512 = bxor.i64 v511, v0
+    v513 = call f0(v512)
+    store v513, [v1 + 32] align 8
+    v514 = load.i64 [v1 + 40] align 8
+    v515 = iadd.i64 v513, v514
+    v516 = bxor.i64 v515, v0
+    v517 = call f0(v516)
+    store v517, [v1 + 40] align 8
+    v518 = load.i64 [v1 + 48] align 8
+    v519 = iadd.i64 v517, v518
+    v520 = bxor.i64 v519, v0
+    v521 = call f0(v520)
+    store v521, [v1 + 48] align 8
+    v522 = load.i64 [v1 + 56] align 8
+    v523 = iadd.i64 v521, v522
+    v524 = bxor.i64 v523, v0
+    v525 = call f0(v524)
+    store v525, [v1 + 56] align 8
+    v526 = load.i64 [v1 + 0] align 8
+    v527 = iadd.i64 v525, v526
+    v528 = bxor.i64 v527, v0
+    v529 = call f0(v528)
+    store v529, [v1 + 0] align 8
+    v530 = load.i64 [v1 + 8] align 8
+    v531 = iadd.i64 v529, v530
+    v532 = bxor.i64 v531, v0
+    v533 = call f0(v532)
+    store v533, [v1 + 8] align 8
+    v534 = load.i64 [v1 + 16] align 8
+    v535 = iadd.i64 v533, v534
+    v536 = bxor.i64 v535, v0
+    v537 = call f0(v536)
+    store v537, [v1 + 16] align 8
+    v538 = load.i64 [v1 + 24] align 8
+    v539 = iadd.i64 v537, v538
+    v540 = bxor.i64 v539, v0
+    v541 = call f0(v540)
+    store v541, [v1 + 24] align 8
+    v542 = load.i64 [v1 + 32] align 8
+    v543 = iadd.i64 v541, v542
+    v544 = bxor.i64 v543, v0
+    v545 = call f0(v544)
+    store v545, [v1 + 32] align 8
+    v546 = load.i64 [v1 + 40] align 8
+    v547 = iadd.i64 v545, v546
+    v548 = bxor.i64 v547, v0
+    v549 = call f0(v548)
+    store v549, [v1 + 40] align 8
+    v550 = load.i64 [v1 + 48] align 8
+    v551 = iadd.i64 v549, v550
+    v552 = bxor.i64 v551, v0
+    v553 = call f0(v552)
+    store v553, [v1 + 48] align 8
+    v554 = load.i64 [v1 + 56] align 8
+    v555 = iadd.i64 v553, v554
+    v556 = bxor.i64 v555, v0
+    v557 = call f0(v556)
+    store v557, [v1 + 56] align 8
+    v558 = load.i64 [v1 + 0] align 8
+    v559 = iadd.i64 v557, v558
+    v560 = bxor.i64 v559, v0
+    v561 = call f0(v560)
+    store v561, [v1 + 0] align 8
+    v562 = load.i64 [v1 + 8] align 8
+    v563 = iadd.i64 v561, v562
+    v564 = bxor.i64 v563, v0
+    v565 = call f0(v564)
+    store v565, [v1 + 8] align 8
+    v566 = load.i64 [v1 + 16] align 8
+    v567 = iadd.i64 v565, v566
+    v568 = bxor.i64 v567, v0
+    v569 = call f0(v568)
+    store v569, [v1 + 16] align 8
+    v570 = load.i64 [v1 + 24] align 8
+    v571 = iadd.i64 v569, v570
+    v572 = bxor.i64 v571, v0
+    v573 = call f0(v572)
+    store v573, [v1 + 24] align 8
+    v574 = load.i64 [v1 + 32] align 8
+    v575 = iadd.i64 v573, v574
+    v576 = bxor.i64 v575, v0
+    v577 = call f0(v576)
+    store v577, [v1 + 32] align 8
+    v578 = load.i64 [v1 + 40] align 8
+    v579 = iadd.i64 v577, v578
+    v580 = bxor.i64 v579, v0
+    v581 = call f0(v580)
+    store v581, [v1 + 40] align 8
+    v582 = load.i64 [v1 + 48] align 8
+    v583 = iadd.i64 v581, v582
+    v584 = bxor.i64 v583, v0
+    v585 = call f0(v584)
+    store v585, [v1 + 48] align 8
+    v586 = load.i64 [v1 + 56] align 8
+    v587 = iadd.i64 v585, v586
+    v588 = bxor.i64 v587, v0
+    v589 = call f0(v588)
+    store v589, [v1 + 56] align 8
+    v590 = load.i64 [v1 + 0] align 8
+    v591 = iadd.i64 v589, v590
+    v592 = bxor.i64 v591, v0
+    v593 = call f0(v592)
+    store v593, [v1 + 0] align 8
+    v594 = load.i64 [v1 + 8] align 8
+    v595 = iadd.i64 v593, v594
+    v596 = bxor.i64 v595, v0
+    v597 = call f0(v596)
+    store v597, [v1 + 8] align 8
+    v598 = load.i64 [v1 + 16] align 8
+    v599 = iadd.i64 v597, v598
+    v600 = bxor.i64 v599, v0
+    v601 = call f0(v600)
+    store v601, [v1 + 16] align 8
+    v602 = load.i64 [v1 + 24] align 8
+    v603 = iadd.i64 v601, v602
+    v604 = bxor.i64 v603, v0
+    v605 = call f0(v604)
+    store v605, [v1 + 24] align 8
+    v606 = load.i64 [v1 + 32] align 8
+    v607 = iadd.i64 v605, v606
+    v608 = bxor.i64 v607, v0
+    v609 = call f0(v608)
+    store v609, [v1 + 32] align 8
+    v610 = load.i64 [v1 + 40] align 8
+    v611 = iadd.i64 v609, v610
+    v612 = bxor.i64 v611, v0
+    v613 = call f0(v612)
+    store v613, [v1 + 40] align 8
+    v614 = load.i64 [v1 + 48] align 8
+    v615 = iadd.i64 v613, v614
+    v616 = bxor.i64 v615, v0
+    v617 = call f0(v616)
+    store v617, [v1 + 48] align 8
+    v618 = load.i64 [v1 + 56] align 8
+    v619 = iadd.i64 v617, v618
+    v620 = bxor.i64 v619, v0
+    v621 = call f0(v620)
+    store v621, [v1 + 56] align 8
+    v622 = load.i64 [v1 + 0] align 8
+    v623 = iadd.i64 v621, v622
+    v624 = bxor.i64 v623, v0
+    v625 = call f0(v624)
+    store v625, [v1 + 0] align 8
+    v626 = load.i64 [v1 + 8] align 8
+    v627 = iadd.i64 v625, v626
+    v628 = bxor.i64 v627, v0
+    v629 = call f0(v628)
+    store v629, [v1 + 8] align 8
+    v630 = load.i64 [v1 + 16] align 8
+    v631 = iadd.i64 v629, v630
+    v632 = bxor.i64 v631, v0
+    v633 = call f0(v632)
+    store v633, [v1 + 16] align 8
+    v634 = load.i64 [v1 + 24] align 8
+    v635 = iadd.i64 v633, v634
+    v636 = bxor.i64 v635, v0
+    v637 = call f0(v636)
+    store v637, [v1 + 24] align 8
+    v638 = load.i64 [v1 + 32] align 8
+    v639 = iadd.i64 v637, v638
+    v640 = bxor.i64 v639, v0
+    v641 = call f0(v640)
+    store v641, [v1 + 32] align 8
+    v642 = load.i64 [v1 + 40] align 8
+    v643 = iadd.i64 v641, v642
+    v644 = bxor.i64 v643, v0
+    v645 = call f0(v644)
+    store v645, [v1 + 40] align 8
+    v646 = load.i64 [v1 + 48] align 8
+    v647 = iadd.i64 v645, v646
+    v648 = bxor.i64 v647, v0
+    v649 = call f0(v648)
+    store v649, [v1 + 48] align 8
+    v650 = load.i64 [v1 + 56] align 8
+    v651 = iadd.i64 v649, v650
+    v652 = bxor.i64 v651, v0
+    v653 = call f0(v652)
+    store v653, [v1 + 56] align 8
+    v654 = load.i64 [v1 + 0] align 8
+    v655 = iadd.i64 v653, v654
+    v656 = bxor.i64 v655, v0
+    v657 = call f0(v656)
+    store v657, [v1 + 0] align 8
+    v658 = load.i64 [v1 + 8] align 8
+    v659 = iadd.i64 v657, v658
+    v660 = bxor.i64 v659, v0
+    v661 = call f0(v660)
+    store v661, [v1 + 8] align 8
+    v662 = load.i64 [v1 + 16] align 8
+    v663 = iadd.i64 v661, v662
+    v664 = bxor.i64 v663, v0
+    v665 = call f0(v664)
+    store v665, [v1 + 16] align 8
+    v666 = load.i64 [v1 + 24] align 8
+    v667 = iadd.i64 v665, v666
+    v668 = bxor.i64 v667, v0
+    v669 = call f0(v668)
+    store v669, [v1 + 24] align 8
+    v670 = load.i64 [v1 + 32] align 8
+    v671 = iadd.i64 v669, v670
+    v672 = bxor.i64 v671, v0
+    v673 = call f0(v672)
+    store v673, [v1 + 32] align 8
+    v674 = load.i64 [v1 + 40] align 8
+    v675 = iadd.i64 v673, v674
+    v676 = bxor.i64 v675, v0
+    v677 = call f0(v676)
+    store v677, [v1 + 40] align 8
+    v678 = load.i64 [v1 + 48] align 8
+    v679 = iadd.i64 v677, v678
+    v680 = bxor.i64 v679, v0
+    v681 = call f0(v680)
+    store v681, [v1 + 48] align 8
+    v682 = load.i64 [v1 + 56] align 8
+    v683 = iadd.i64 v681, v682
+    v684 = bxor.i64 v683, v0
+    v685 = call f0(v684)
+    store v685, [v1 + 56] align 8
+    v686 = load.i64 [v1 + 0] align 8
+    v687 = iadd.i64 v685, v686
+    v688 = bxor.i64 v687, v0
+    v689 = call f0(v688)
+    store v689, [v1 + 0] align 8
+    v690 = load.i64 [v1 + 8] align 8
+    v691 = iadd.i64 v689, v690
+    v692 = bxor.i64 v691, v0
+    v693 = call f0(v692)
+    store v693, [v1 + 8] align 8
+    v694 = load.i64 [v1 + 16] align 8
+    v695 = iadd.i64 v693, v694
+    v696 = bxor.i64 v695, v0
+    v697 = call f0(v696)
+    store v697, [v1 + 16] align 8
+    v698 = load.i64 [v1 + 24] align 8
+    v699 = iadd.i64 v697, v698
+    v700 = bxor.i64 v699, v0
+    v701 = call f0(v700)
+    store v701, [v1 + 24] align 8
+    v702 = load.i64 [v1 + 32] align 8
+    v703 = iadd.i64 v701, v702
+    v704 = bxor.i64 v703, v0
+    v705 = call f0(v704)
+    store v705, [v1 + 32] align 8
+    v706 = load.i64 [v1 + 40] align 8
+    v707 = iadd.i64 v705, v706
+    v708 = bxor.i64 v707, v0
+    v709 = call f0(v708)
+    store v709, [v1 + 40] align 8
+    v710 = load.i64 [v1 + 48] align 8
+    v711 = iadd.i64 v709, v710
+    v712 = bxor.i64 v711, v0
+    v713 = call f0(v712)
+    store v713, [v1 + 48] align 8
+    v714 = load.i64 [v1 + 56] align 8
+    v715 = iadd.i64 v713, v714
+    v716 = bxor.i64 v715, v0
+    v717 = call f0(v716)
+    store v717, [v1 + 56] align 8
+    v718 = load.i64 [v1 + 0] align 8
+    v719 = iadd.i64 v717, v718
+    v720 = bxor.i64 v719, v0
+    v721 = call f0(v720)
+    store v721, [v1 + 0] align 8
+    v722 = load.i64 [v1 + 8] align 8
+    v723 = iadd.i64 v721, v722
+    v724 = bxor.i64 v723, v0
+    v725 = call f0(v724)
+    store v725, [v1 + 8] align 8
+    v726 = load.i64 [v1 + 16] align 8
+    v727 = iadd.i64 v725, v726
+    v728 = bxor.i64 v727, v0
+    v729 = call f0(v728)
+    store v729, [v1 + 16] align 8
+    v730 = load.i64 [v1 + 24] align 8
+    v731 = iadd.i64 v729, v730
+    v732 = bxor.i64 v731, v0
+    v733 = call f0(v732)
+    store v733, [v1 + 24] align 8
+    v734 = load.i64 [v1 + 32] align 8
+    v735 = iadd.i64 v733, v734
+    v736 = bxor.i64 v735, v0
+    v737 = call f0(v736)
+    store v737, [v1 + 32] align 8
+    v738 = load.i64 [v1 + 40] align 8
+    v739 = iadd.i64 v737, v738
+    v740 = bxor.i64 v739, v0
+    v741 = call f0(v740)
+    store v741, [v1 + 40] align 8
+    v742 = load.i64 [v1 + 48] align 8
+    v743 = iadd.i64 v741, v742
+    v744 = bxor.i64 v743, v0
+    v745 = call f0(v744)
+    store v745, [v1 + 48] align 8
+    v746 = load.i64 [v1 + 56] align 8
+    v747 = iadd.i64 v745, v746
+    v748 = bxor.i64 v747, v0
+    v749 = call f0(v748)
+    store v749, [v1 + 56] align 8
+    v750 = load.i64 [v1 + 0] align 8
+    v751 = iadd.i64 v749, v750
+    v752 = bxor.i64 v751, v0
+    v753 = call f0(v752)
+    store v753, [v1 + 0] align 8
+    v754 = load.i64 [v1 + 8] align 8
+    v755 = iadd.i64 v753, v754
+    v756 = bxor.i64 v755, v0
+    v757 = call f0(v756)
+    store v757, [v1 + 8] align 8
+    v758 = load.i64 [v1 + 16] align 8
+    v759 = iadd.i64 v757, v758
+    v760 = bxor.i64 v759, v0
+    v761 = call f0(v760)
+    store v761, [v1 + 16] align 8
+    v762 = load.i64 [v1 + 24] align 8
+    v763 = iadd.i64 v761, v762
+    v764 = bxor.i64 v763, v0
+    v765 = call f0(v764)
+    store v765, [v1 + 24] align 8
+    v766 = load.i64 [v1 + 32] align 8
+    v767 = iadd.i64 v765, v766
+    v768 = bxor.i64 v767, v0
+    v769 = call f0(v768)
+    store v769, [v1 + 32] align 8
+    v770 = load.i64 [v1 + 40] align 8
+    v771 = iadd.i64 v769, v770
+    v772 = bxor.i64 v771, v0
+    v773 = call f0(v772)
+    store v773, [v1 + 40] align 8
+    v774 = load.i64 [v1 + 48] align 8
+    v775 = iadd.i64 v773, v774
+    v776 = bxor.i64 v775, v0
+    v777 = call f0(v776)
+    store v777, [v1 + 48] align 8
+    v778 = load.i64 [v1 + 56] align 8
+    v779 = iadd.i64 v777, v778
+    v780 = bxor.i64 v779, v0
+    v781 = call f0(v780)
+    store v781, [v1 + 56] align 8
+    v782 = load.i64 [v1 + 0] align 8
+    v783 = iadd.i64 v781, v782
+    v784 = bxor.i64 v783, v0
+    v785 = call f0(v784)
+    store v785, [v1 + 0] align 8
+    v786 = load.i64 [v1 + 8] align 8
+    v787 = iadd.i64 v785, v786
+    v788 = bxor.i64 v787, v0
+    v789 = call f0(v788)
+    store v789, [v1 + 8] align 8
+    v790 = load.i64 [v1 + 16] align 8
+    v791 = iadd.i64 v789, v790
+    v792 = bxor.i64 v791, v0
+    v793 = call f0(v792)
+    store v793, [v1 + 16] align 8
+    v794 = load.i64 [v1 + 24] align 8
+    v795 = iadd.i64 v793, v794
+    v796 = bxor.i64 v795, v0
+    v797 = call f0(v796)
+    store v797, [v1 + 24] align 8
+    v798 = load.i64 [v1 + 32] align 8
+    v799 = iadd.i64 v797, v798
+    v800 = bxor.i64 v799, v0
+    v801 = call f0(v800)
+    store v801, [v1 + 32] align 8
+    v802 = load.i64 [v1 + 40] align 8
+    v803 = iadd.i64 v801, v802
+    v804 = bxor.i64 v803, v0
+    v805 = call f0(v804)
+    store v805, [v1 + 40] align 8
+    v806 = load.i64 [v1 + 48] align 8
+    v807 = iadd.i64 v805, v806
+    v808 = bxor.i64 v807, v0
+    v809 = call f0(v808)
+    store v809, [v1 + 48] align 8
+    v810 = load.i64 [v1 + 56] align 8
+    v811 = iadd.i64 v809, v810
+    v812 = bxor.i64 v811, v0
+    v813 = call f0(v812)
+    store v813, [v1 + 56] align 8
+    v814 = load.i64 [v1 + 0] align 8
+    v815 = iadd.i64 v813, v814
+    v816 = bxor.i64 v815, v0
+    v817 = call f0(v816)
+    store v817, [v1 + 0] align 8
+    v818 = load.i64 [v1 + 8] align 8
+    v819 = iadd.i64 v817, v818
+    v820 = bxor.i64 v819, v0
+    v821 = call f0(v820)
+    store v821, [v1 + 8] align 8
+    v822 = load.i64 [v1 + 16] align 8
+    v823 = iadd.i64 v821, v822
+    v824 = bxor.i64 v823, v0
+    v825 = call f0(v824)
+    store v825, [v1 + 16] align 8
+    v826 = load.i64 [v1 + 24] align 8
+    v827 = iadd.i64 v825, v826
+    v828 = bxor.i64 v827, v0
+    v829 = call f0(v828)
+    store v829, [v1 + 24] align 8
+    v830 = load.i64 [v1 + 32] align 8
+    v831 = iadd.i64 v829, v830
+    v832 = bxor.i64 v831, v0
+    v833 = call f0(v832)
+    store v833, [v1 + 32] align 8
+    v834 = load.i64 [v1 + 40] align 8
+    v835 = iadd.i64 v833, v834
+    v836 = bxor.i64 v835, v0
+    v837 = call f0(v836)
+    store v837, [v1 + 40] align 8
+    v838 = load.i64 [v1 + 48] align 8
+    v839 = iadd.i64 v837, v838
+    v840 = bxor.i64 v839, v0
+    v841 = call f0(v840)
+    store v841, [v1 + 48] align 8
+    v842 = load.i64 [v1 + 56] align 8
+    v843 = iadd.i64 v841, v842
+    v844 = bxor.i64 v843, v0
+    v845 = call f0(v844)
+    store v845, [v1 + 56] align 8
+    v846 = load.i64 [v1 + 0] align 8
+    v847 = iadd.i64 v845, v846
+    v848 = bxor.i64 v847, v0
+    v849 = call f0(v848)
+    store v849, [v1 + 0] align 8
+    v850 = load.i64 [v1 + 8] align 8
+    v851 = iadd.i64 v849, v850
+    v852 = bxor.i64 v851, v0
+    v853 = call f0(v852)
+    store v853, [v1 + 8] align 8
+    v854 = load.i64 [v1 + 16] align 8
+    v855 = iadd.i64 v853, v854
+    v856 = bxor.i64 v855, v0
+    v857 = call f0(v856)
+    store v857, [v1 + 16] align 8
+    v858 = load.i64 [v1 + 24] align 8
+    v859 = iadd.i64 v857, v858
+    v860 = bxor.i64 v859, v0
+    v861 = call f0(v860)
+    store v861, [v1 + 24] align 8
+    v862 = load.i64 [v1 + 32] align 8
+    v863 = iadd.i64 v861, v862
+    v864 = bxor.i64 v863, v0
+    v865 = call f0(v864)
+    store v865, [v1 + 32] align 8
+    v866 = load.i64 [v1 + 40] align 8
+    v867 = iadd.i64 v865, v866
+    v868 = bxor.i64 v867, v0
+    v869 = call f0(v868)
+    store v869, [v1 + 40] align 8
+    v870 = load.i64 [v1 + 48] align 8
+    v871 = iadd.i64 v869, v870
+    v872 = bxor.i64 v871, v0
+    v873 = call f0(v872)
+    store v873, [v1 + 48] align 8
+    v874 = load.i64 [v1 + 56] align 8
+    v875 = iadd.i64 v873, v874
+    v876 = bxor.i64 v875, v0
+    v877 = call f0(v876)
+    store v877, [v1 + 56] align 8
+    v878 = load.i64 [v1 + 0] align 8
+    v879 = iadd.i64 v877, v878
+    v880 = bxor.i64 v879, v0
+    v881 = call f0(v880)
+    store v881, [v1 + 0] align 8
+    v882 = load.i64 [v1 + 8] align 8
+    v883 = iadd.i64 v881, v882
+    v884 = bxor.i64 v883, v0
+    v885 = call f0(v884)
+    store v885, [v1 + 8] align 8
+    v886 = load.i64 [v1 + 16] align 8
+    v887 = iadd.i64 v885, v886
+    v888 = bxor.i64 v887, v0
+    v889 = call f0(v888)
+    store v889, [v1 + 16] align 8
+    v890 = load.i64 [v1 + 24] align 8
+    v891 = iadd.i64 v889, v890
+    v892 = bxor.i64 v891, v0
+    v893 = call f0(v892)
+    store v893, [v1 + 24] align 8
+    v894 = load.i64 [v1 + 32] align 8
+    v895 = iadd.i64 v893, v894
+    v896 = bxor.i64 v895, v0
+    v897 = call f0(v896)
+    store v897, [v1 + 32] align 8
+    v898 = load.i64 [v1 + 40] align 8
+    v899 = iadd.i64 v897, v898
+    v900 = bxor.i64 v899, v0
+    v901 = call f0(v900)
+    store v901, [v1 + 40] align 8
+    v902 = load.i64 [v1 + 48] align 8
+    v903 = iadd.i64 v901, v902
+    v904 = bxor.i64 v903, v0
+    v905 = call f0(v904)
+    store v905, [v1 + 48] align 8
+    v906 = load.i64 [v1 + 56] align 8
+    v907 = iadd.i64 v905, v906
+    v908 = bxor.i64 v907, v0
+    v909 = call f0(v908)
+    store v909, [v1 + 56] align 8
+    v910 = load.i64 [v1 + 0] align 8
+    v911 = iadd.i64 v909, v910
+    v912 = bxor.i64 v911, v0
+    v913 = call f0(v912)
+    store v913, [v1 + 0] align 8
+    v914 = load.i64 [v1 + 8] align 8
+    v915 = iadd.i64 v913, v914
+    v916 = bxor.i64 v915, v0
+    v917 = call f0(v916)
+    store v917, [v1 + 8] align 8
+    v918 = load.i64 [v1 + 16] align 8
+    v919 = iadd.i64 v917, v918
+    v920 = bxor.i64 v919, v0
+    v921 = call f0(v920)
+    store v921, [v1 + 16] align 8
+    v922 = load.i64 [v1 + 24] align 8
+    v923 = iadd.i64 v921, v922
+    v924 = bxor.i64 v923, v0
+    v925 = call f0(v924)
+    store v925, [v1 + 24] align 8
+    v926 = load.i64 [v1 + 32] align 8
+    v927 = iadd.i64 v925, v926
+    v928 = bxor.i64 v927, v0
+    v929 = call f0(v928)
+    store v929, [v1 + 32] align 8
+    v930 = load.i64 [v1 + 40] align 8
+    v931 = iadd.i64 v929, v930
+    v932 = bxor.i64 v931, v0
+    v933 = call f0(v932)
+    store v933, [v1 + 40] align 8
+    v934 = load.i64 [v1 + 48] align 8
+    v935 = iadd.i64 v933, v934
+    v936 = bxor.i64 v935, v0
+    v937 = call f0(v936)
+    store v937, [v1 + 48] align 8
+    v938 = load.i64 [v1 + 56] align 8
+    v939 = iadd.i64 v937, v938
+    v940 = bxor.i64 v939, v0
+    v941 = call f0(v940)
+    store v941, [v1 + 56] align 8
+    v942 = load.i64 [v1 + 0] align 8
+    v943 = iadd.i64 v941, v942
+    v944 = bxor.i64 v943, v0
+    v945 = call f0(v944)
+    store v945, [v1 + 0] align 8
+    v946 = load.i64 [v1 + 8] align 8
+    v947 = iadd.i64 v945, v946
+    v948 = bxor.i64 v947, v0
+    v949 = call f0(v948)
+    store v949, [v1 + 8] align 8
+    v950 = load.i64 [v1 + 16] align 8
+    v951 = iadd.i64 v949, v950
+    v952 = bxor.i64 v951, v0
+    v953 = call f0(v952)
+    store v953, [v1 + 16] align 8
+    v954 = load.i64 [v1 + 24] align 8
+    v955 = iadd.i64 v953, v954
+    v956 = bxor.i64 v955, v0
+    v957 = call f0(v956)
+    store v957, [v1 + 24] align 8
+    v958 = load.i64 [v1 + 32] align 8
+    v959 = iadd.i64 v957, v958
+    v960 = bxor.i64 v959, v0
+    v961 = call f0(v960)
+    store v961, [v1 + 32] align 8
+    v962 = load.i64 [v1 + 40] align 8
+    v963 = iadd.i64 v961, v962
+    v964 = bxor.i64 v963, v0
+    v965 = call f0(v964)
+    store v965, [v1 + 40] align 8
+    v966 = load.i64 [v1 + 48] align 8
+    v967 = iadd.i64 v965, v966
+    v968 = bxor.i64 v967, v0
+    v969 = call f0(v968)
+    store v969, [v1 + 48] align 8
+    v970 = load.i64 [v1 + 56] align 8
+    v971 = iadd.i64 v969, v970
+    v972 = bxor.i64 v971, v0
+    v973 = call f0(v972)
+    store v973, [v1 + 56] align 8
+    v974 = load.i64 [v1 + 0] align 8
+    v975 = iadd.i64 v973, v974
+    v976 = bxor.i64 v975, v0
+    v977 = call f0(v976)
+    store v977, [v1 + 0] align 8
+    v978 = load.i64 [v1 + 8] align 8
+    v979 = iadd.i64 v977, v978
+    v980 = bxor.i64 v979, v0
+    v981 = call f0(v980)
+    store v981, [v1 + 8] align 8
+    v982 = load.i64 [v1 + 16] align 8
+    v983 = iadd.i64 v981, v982
+    v984 = bxor.i64 v983, v0
+    v985 = call f0(v984)
+    store v985, [v1 + 16] align 8
+    v986 = load.i64 [v1 + 24] align 8
+    v987 = iadd.i64 v985, v986
+    v988 = bxor.i64 v987, v0
+    v989 = call f0(v988)
+    store v989, [v1 + 24] align 8
+    v990 = load.i64 [v1 + 32] align 8
+    v991 = iadd.i64 v989, v990
+    v992 = bxor.i64 v991, v0
+    v993 = call f0(v992)
+    store v993, [v1 + 32] align 8
+    v994 = load.i64 [v1 + 40] align 8
+    v995 = iadd.i64 v993, v994
+    v996 = bxor.i64 v995, v0
+    v997 = call f0(v996)
+    store v997, [v1 + 40] align 8
+    v998 = load.i64 [v1 + 48] align 8
+    v999 = iadd.i64 v997, v998
+    v1000 = bxor.i64 v999, v0
+    v1001 = call f0(v1000)
+    store v1001, [v1 + 48] align 8
+    v1002 = load.i64 [v1 + 56] align 8
+    v1003 = iadd.i64 v1001, v1002
+    v1004 = bxor.i64 v1003, v0
+    v1005 = call f0(v1004)
+    store v1005, [v1 + 56] align 8
+    v1006 = load.i64 [v1 + 0] align 8
+    v1007 = iadd.i64 v1005, v1006
+    v1008 = bxor.i64 v1007, v0
+    v1009 = call f0(v1008)
+    store v1009, [v1 + 0] align 8
+    v1010 = load.i64 [v1 + 8] align 8
+    v1011 = iadd.i64 v1009, v1010
+    v1012 = bxor.i64 v1011, v0
+    v1013 = call f0(v1012)
+    store v1013, [v1 + 8] align 8
+    v1014 = load.i64 [v1 + 16] align 8
+    v1015 = iadd.i64 v1013, v1014
+    v1016 = bxor.i64 v1015, v0
+    v1017 = call f0(v1016)
+    store v1017, [v1 + 16] align 8
+    v1018 = load.i64 [v1 + 24] align 8
+    v1019 = iadd.i64 v1017, v1018
+    v1020 = bxor.i64 v1019, v0
+    v1021 = call f0(v1020)
+    store v1021, [v1 + 24] align 8
+    v1022 = load.i64 [v1 + 32] align 8
+    v1023 = iadd.i64 v1021, v1022
+    v1024 = bxor.i64 v1023, v0
+    v1025 = call f0(v1024)
+    store v1025, [v1 + 32] align 8
+    v1026 = load.i64 [v1 + 40] align 8
+    v1027 = iadd.i64 v1025, v1026
+    v1028 = bxor.i64 v1027, v0
+    v1029 = call f0(v1028)
+    store v1029, [v1 + 40] align 8
+    v1030 = load.i64 [v1 + 48] align 8
+    v1031 = iadd.i64 v1029, v1030
+    v1032 = bxor.i64 v1031, v0
+    v1033 = call f0(v1032)
+    store v1033, [v1 + 48] align 8
+    v1034 = load.i64 [v1 + 56] align 8
+    v1035 = iadd.i64 v1033, v1034
+    v1036 = bxor.i64 v1035, v0
+    v1037 = call f0(v1036)
+    store v1037, [v1 + 56] align 8
+    v1038 = load.i64 [v1 + 0] align 8
+    v1039 = iadd.i64 v1037, v1038
+    v1040 = bxor.i64 v1039, v0
+    v1041 = call f0(v1040)
+    store v1041, [v1 + 0] align 8
+    v1042 = load.i64 [v1 + 8] align 8
+    v1043 = iadd.i64 v1041, v1042
+    v1044 = bxor.i64 v1043, v0
+    v1045 = call f0(v1044)
+    store v1045, [v1 + 8] align 8
+    v1046 = load.i64 [v1 + 16] align 8
+    v1047 = iadd.i64 v1045, v1046
+    v1048 = bxor.i64 v1047, v0
+    v1049 = call f0(v1048)
+    store v1049, [v1 + 16] align 8
+    v1050 = load.i64 [v1 + 24] align 8
+    v1051 = iadd.i64 v1049, v1050
+    v1052 = bxor.i64 v1051, v0
+    v1053 = call f0(v1052)
+    store v1053, [v1 + 24] align 8
+    v1054 = load.i64 [v1 + 32] align 8
+    v1055 = iadd.i64 v1053, v1054
+    v1056 = bxor.i64 v1055, v0
+    v1057 = call f0(v1056)
+    store v1057, [v1 + 32] align 8
+    v1058 = load.i64 [v1 + 40] align 8
+    v1059 = iadd.i64 v1057, v1058
+    v1060 = bxor.i64 v1059, v0
+    v1061 = call f0(v1060)
+    store v1061, [v1 + 40] align 8
+    v1062 = load.i64 [v1 + 48] align 8
+    v1063 = iadd.i64 v1061, v1062
+    v1064 = bxor.i64 v1063, v0
+    v1065 = call f0(v1064)
+    store v1065, [v1 + 48] align 8
+    v1066 = load.i64 [v1 + 56] align 8
+    v1067 = iadd.i64 v1065, v1066
+    v1068 = bxor.i64 v1067, v0
+    v1069 = call f0(v1068)
+    store v1069, [v1 + 56] align 8
+    v1070 = load.i64 [v1 + 0] align 8
+    v1071 = iadd.i64 v1069, v1070
+    v1072 = bxor.i64 v1071, v0
+    v1073 = call f0(v1072)
+    store v1073, [v1 + 0] align 8
+    v1074 = load.i64 [v1 + 8] align 8
+    v1075 = iadd.i64 v1073, v1074
+    v1076 = bxor.i64 v1075, v0
+    v1077 = call f0(v1076)
+    store v1077, [v1 + 8] align 8
+    v1078 = load.i64 [v1 + 16] align 8
+    v1079 = iadd.i64 v1077, v1078
+    v1080 = bxor.i64 v1079, v0
+    v1081 = call f0(v1080)
+    store v1081, [v1 + 16] align 8
+    v1082 = load.i64 [v1 + 24] align 8
+    v1083 = iadd.i64 v1081, v1082
+    v1084 = bxor.i64 v1083, v0
+    v1085 = call f0(v1084)
+    store v1085, [v1 + 24] align 8
+    v1086 = load.i64 [v1 + 32] align 8
+    v1087 = iadd.i64 v1085, v1086
+    v1088 = bxor.i64 v1087, v0
+    v1089 = call f0(v1088)
+    store v1089, [v1 + 32] align 8
+    v1090 = load.i64 [v1 + 40] align 8
+    v1091 = iadd.i64 v1089, v1090
+    v1092 = bxor.i64 v1091, v0
+    v1093 = call f0(v1092)
+    store v1093, [v1 + 40] align 8
+    v1094 = load.i64 [v1 + 48] align 8
+    v1095 = iadd.i64 v1093, v1094
+    v1096 = bxor.i64 v1095, v0
+    v1097 = call f0(v1096)
+    store v1097, [v1 + 48] align 8
+    v1098 = load.i64 [v1 + 56] align 8
+    v1099 = iadd.i64 v1097, v1098
+    v1100 = bxor.i64 v1099, v0
+    v1101 = call f0(v1100)
+    store v1101, [v1 + 56] align 8
+    v1102 = load.i64 [v1 + 0] align 8
+    v1103 = iadd.i64 v1101, v1102
+    v1104 = bxor.i64 v1103, v0
+    v1105 = call f0(v1104)
+    store v1105, [v1 + 0] align 8
+    v1106 = load.i64 [v1 + 8] align 8
+    v1107 = iadd.i64 v1105, v1106
+    v1108 = bxor.i64 v1107, v0
+    v1109 = call f0(v1108)
+    store v1109, [v1 + 8] align 8
+    v1110 = load.i64 [v1 + 16] align 8
+    v1111 = iadd.i64 v1109, v1110
+    v1112 = bxor.i64 v1111, v0
+    v1113 = call f0(v1112)
+    store v1113, [v1 + 16] align 8
+    v1114 = load.i64 [v1 + 24] align 8
+    v1115 = iadd.i64 v1113, v1114
+    v1116 = bxor.i64 v1115, v0
+    v1117 = call f0(v1116)
+    store v1117, [v1 + 24] align 8
+    v1118 = load.i64 [v1 + 32] align 8
+    v1119 = iadd.i64 v1117, v1118
+    v1120 = bxor.i64 v1119, v0
+    v1121 = call f0(v1120)
+    store v1121, [v1 + 32] align 8
+    v1122 = load.i64 [v1 + 40] align 8
+    v1123 = iadd.i64 v1121, v1122
+    v1124 = bxor.i64 v1123, v0
+    v1125 = call f0(v1124)
+    store v1125, [v1 + 40] align 8
+    v1126 = load.i64 [v1 + 48] align 8
+    v1127 = iadd.i64 v1125, v1126
+    v1128 = bxor.i64 v1127, v0
+    v1129 = call f0(v1128)
+    store v1129, [v1 + 48] align 8
+    v1130 = load.i64 [v1 + 56] align 8
+    v1131 = iadd.i64 v1129, v1130
+    v1132 = bxor.i64 v1131, v0
+    v1133 = call f0(v1132)
+    store v1133, [v1 + 56] align 8
+    v1134 = load.i64 [v1 + 0] align 8
+    v1135 = iadd.i64 v1133, v1134
+    v1136 = bxor.i64 v1135, v0
+    v1137 = call f0(v1136)
+    store v1137, [v1 + 0] align 8
+    v1138 = load.i64 [v1 + 8] align 8
+    v1139 = iadd.i64 v1137, v1138
+    v1140 = bxor.i64 v1139, v0
+    v1141 = call f0(v1140)
+    store v1141, [v1 + 8] align 8
+    v1142 = load.i64 [v1 + 16] align 8
+    v1143 = iadd.i64 v1141, v1142
+    v1144 = bxor.i64 v1143, v0
+    v1145 = call f0(v1144)
+    store v1145, [v1 + 16] align 8
+    v1146 = load.i64 [v1 + 24] align 8
+    v1147 = iadd.i64 v1145, v1146
+    v1148 = bxor.i64 v1147, v0
+    v1149 = call f0(v1148)
+    store v1149, [v1 + 24] align 8
+    v1150 = load.i64 [v1 + 32] align 8
+    v1151 = iadd.i64 v1149, v1150
+    v1152 = bxor.i64 v1151, v0
+    v1153 = call f0(v1152)
+    store v1153, [v1 + 32] align 8
+    v1154 = load.i64 [v1 + 40] align 8
+    v1155 = iadd.i64 v1153, v1154
+    v1156 = bxor.i64 v1155, v0
+    v1157 = call f0(v1156)
+    store v1157, [v1 + 40] align 8
+    v1158 = load.i64 [v1 + 48] align 8
+    v1159 = iadd.i64 v1157, v1158
+    v1160 = bxor.i64 v1159, v0
+    v1161 = call f0(v1160)
+    store v1161, [v1 + 48] align 8
+    v1162 = load.i64 [v1 + 56] align 8
+    v1163 = iadd.i64 v1161, v1162
+    v1164 = bxor.i64 v1163, v0
+    v1165 = call f0(v1164)
+    store v1165, [v1 + 56] align 8
+    v1166 = load.i64 [v1 + 0] align 8
+    v1167 = iadd.i64 v1165, v1166
+    v1168 = bxor.i64 v1167, v0
+    v1169 = call f0(v1168)
+    store v1169, [v1 + 0] align 8
+    v1170 = load.i64 [v1 + 8] align 8
+    v1171 = iadd.i64 v1169, v1170
+    v1172 = bxor.i64 v1171, v0
+    v1173 = call f0(v1172)
+    store v1173, [v1 + 8] align 8
+    v1174 = load.i64 [v1 + 16] align 8
+    v1175 = iadd.i64 v1173, v1174
+    v1176 = bxor.i64 v1175, v0
+    v1177 = call f0(v1176)
+    store v1177, [v1 + 16] align 8
+    v1178 = load.i64 [v1 + 24] align 8
+    v1179 = iadd.i64 v1177, v1178
+    v1180 = bxor.i64 v1179, v0
+    v1181 = call f0(v1180)
+    store v1181, [v1 + 24] align 8
+    v1182 = load.i64 [v1 + 32] align 8
+    v1183 = iadd.i64 v1181, v1182
+    v1184 = bxor.i64 v1183, v0
+    v1185 = call f0(v1184)
+    store v1185, [v1 + 32] align 8
+    v1186 = load.i64 [v1 + 40] align 8
+    v1187 = iadd.i64 v1185, v1186
+    v1188 = bxor.i64 v1187, v0
+    v1189 = call f0(v1188)
+    store v1189, [v1 + 40] align 8
+    v1190 = load.i64 [v1 + 48] align 8
+    v1191 = iadd.i64 v1189, v1190
+    v1192 = bxor.i64 v1191, v0
+    v1193 = call f0(v1192)
+    store v1193, [v1 + 48] align 8
+    v1194 = load.i64 [v1 + 56] align 8
+    v1195 = iadd.i64 v1193, v1194
+    v1196 = bxor.i64 v1195, v0
+    v1197 = call f0(v1196)
+    store v1197, [v1 + 56] align 8
+    v1198 = load.i64 [v1 + 0] align 8
+    v1199 = iadd.i64 v1197, v1198
+    v1200 = bxor.i64 v1199, v0
+    v1201 = call f0(v1200)
+    store v1201, [v1 + 0] align 8
+    v1202 = load.i64 [v1 + 8] align 8
+    v1203 = iadd.i64 v1201, v1202
+    v1204 = bxor.i64 v1203, v0
+    v1205 = call f0(v1204)
+    store v1205, [v1 + 8] align 8
+    v1206 = load.i64 [v1 + 16] align 8
+    v1207 = iadd.i64 v1205, v1206
+    v1208 = bxor.i64 v1207, v0
+    v1209 = call f0(v1208)
+    store v1209, [v1 + 16] align 8
+    v1210 = load.i64 [v1 + 24] align 8
+    v1211 = iadd.i64 v1209, v1210
+    v1212 = bxor.i64 v1211, v0
+    v1213 = call f0(v1212)
+    store v1213, [v1 + 24] align 8
+    v1214 = load.i64 [v1 + 32] align 8
+    v1215 = iadd.i64 v1213, v1214
+    v1216 = bxor.i64 v1215, v0
+    v1217 = call f0(v1216)
+    store v1217, [v1 + 32] align 8
+    v1218 = load.i64 [v1 + 40] align 8
+    v1219 = iadd.i64 v1217, v1218
+    v1220 = bxor.i64 v1219, v0
+    v1221 = call f0(v1220)
+    store v1221, [v1 + 40] align 8
+    v1222 = load.i64 [v1 + 48] align 8
+    v1223 = iadd.i64 v1221, v1222
+    v1224 = bxor.i64 v1223, v0
+    v1225 = call f0(v1224)
+    store v1225, [v1 + 48] align 8
+    v1226 = load.i64 [v1 + 56] align 8
+    v1227 = iadd.i64 v1225, v1226
+    v1228 = bxor.i64 v1227, v0
+    v1229 = call f0(v1228)
+    store v1229, [v1 + 56] align 8
+    v1230 = load.i64 [v1 + 0] align 8
+    v1231 = iadd.i64 v1229, v1230
+    v1232 = bxor.i64 v1231, v0
+    v1233 = call f0(v1232)
+    store v1233, [v1 + 0] align 8
+    v1234 = load.i64 [v1 + 8] align 8
+    v1235 = iadd.i64 v1233, v1234
+    v1236 = bxor.i64 v1235, v0
+    v1237 = call f0(v1236)
+    store v1237, [v1 + 8] align 8
+    v1238 = load.i64 [v1 + 16] align 8
+    v1239 = iadd.i64 v1237, v1238
+    v1240 = bxor.i64 v1239, v0
+    v1241 = call f0(v1240)
+    store v1241, [v1 + 16] align 8
+    v1242 = load.i64 [v1 + 24] align 8
+    v1243 = iadd.i64 v1241, v1242
+    v1244 = bxor.i64 v1243, v0
+    v1245 = call f0(v1244)
+    store v1245, [v1 + 24] align 8
+    v1246 = load.i64 [v1 + 32] align 8
+    v1247 = iadd.i64 v1245, v1246
+    v1248 = bxor.i64 v1247, v0
+    v1249 = call f0(v1248)
+    store v1249, [v1 + 32] align 8
+    v1250 = load.i64 [v1 + 40] align 8
+    v1251 = iadd.i64 v1249, v1250
+    v1252 = bxor.i64 v1251, v0
+    v1253 = call f0(v1252)
+    store v1253, [v1 + 40] align 8
+    v1254 = load.i64 [v1 + 48] align 8
+    v1255 = iadd.i64 v1253, v1254
+    v1256 = bxor.i64 v1255, v0
+    v1257 = call f0(v1256)
+    store v1257, [v1 + 48] align 8
+    v1258 = load.i64 [v1 + 56] align 8
+    v1259 = iadd.i64 v1257, v1258
+    v1260 = bxor.i64 v1259, v0
+    v1261 = call f0(v1260)
+    store v1261, [v1 + 56] align 8
+    v1262 = load.i64 [v1 + 0] align 8
+    v1263 = iadd.i64 v1261, v1262
+    v1264 = bxor.i64 v1263, v0
+    v1265 = call f0(v1264)
+    store v1265, [v1 + 0] align 8
+    v1266 = load.i64 [v1 + 8] align 8
+    v1267 = iadd.i64 v1265, v1266
+    v1268 = bxor.i64 v1267, v0
+    v1269 = call f0(v1268)
+    store v1269, [v1 + 8] align 8
+    v1270 = load.i64 [v1 + 16] align 8
+    v1271 = iadd.i64 v1269, v1270
+    v1272 = bxor.i64 v1271, v0
+    v1273 = call f0(v1272)
+    store v1273, [v1 + 16] align 8
+    v1274 = load.i64 [v1 + 24] align 8
+    v1275 = iadd.i64 v1273, v1274
+    v1276 = bxor.i64 v1275, v0
+    v1277 = call f0(v1276)
+    store v1277, [v1 + 24] align 8
+    v1278 = load.i64 [v1 + 32] align 8
+    v1279 = iadd.i64 v1277, v1278
+    v1280 = bxor.i64 v1279, v0
+    v1281 = call f0(v1280)
+    store v1281, [v1 + 32] align 8
+    v1282 = load.i64 [v1 + 40] align 8
+    v1283 = iadd.i64 v1281, v1282
+    v1284 = bxor.i64 v1283, v0
+    v1285 = call f0(v1284)
+    store v1285, [v1 + 40] align 8
+    v1286 = load.i64 [v1 + 48] align 8
+    v1287 = iadd.i64 v1285, v1286
+    v1288 = bxor.i64 v1287, v0
+    v1289 = call f0(v1288)
+    store v1289, [v1 + 48] align 8
+    v1290 = load.i64 [v1 + 56] align 8
+    v1291 = iadd.i64 v1289, v1290
+    v1292 = bxor.i64 v1291, v0
+    v1293 = call f0(v1292)
+    store v1293, [v1 + 56] align 8
+    v1294 = load.i64 [v1 + 0] align 8
+    v1295 = iadd.i64 v1293, v1294
+    v1296 = bxor.i64 v1295, v0
+    v1297 = call f0(v1296)
+    store v1297, [v1 + 0] align 8
+    v1298 = load.i64 [v1 + 8] align 8
+    v1299 = iadd.i64 v1297, v1298
+    v1300 = bxor.i64 v1299, v0
+    v1301 = call f0(v1300)
+    store v1301, [v1 + 8] align 8
+    v1302 = load.i64 [v1 + 16] align 8
+    v1303 = iadd.i64 v1301, v1302
+    v1304 = bxor.i64 v1303, v0
+    v1305 = call f0(v1304)
+    store v1305, [v1 + 16] align 8
+    v1306 = load.i64 [v1 + 24] align 8
+    v1307 = iadd.i64 v1305, v1306
+    v1308 = bxor.i64 v1307, v0
+    v1309 = call f0(v1308)
+    store v1309, [v1 + 24] align 8
+    v1310 = load.i64 [v1 + 32] align 8
+    v1311 = iadd.i64 v1309, v1310
+    v1312 = bxor.i64 v1311, v0
+    v1313 = call f0(v1312)
+    store v1313, [v1 + 32] align 8
+    v1314 = load.i64 [v1 + 40] align 8
+    v1315 = iadd.i64 v1313, v1314
+    v1316 = bxor.i64 v1315, v0
+    v1317 = call f0(v1316)
+    store v1317, [v1 + 40] align 8
+    v1318 = load.i64 [v1 + 48] align 8
+    v1319 = iadd.i64 v1317, v1318
+    v1320 = bxor.i64 v1319, v0
+    v1321 = call f0(v1320)
+    store v1321, [v1 + 48] align 8
+    v1322 = load.i64 [v1 + 56] align 8
+    v1323 = iadd.i64 v1321, v1322
+    v1324 = bxor.i64 v1323, v0
+    v1325 = call f0(v1324)
+    store v1325, [v1 + 56] align 8
+    v1326 = load.i64 [v1 + 0] align 8
+    v1327 = iadd.i64 v1325, v1326
+    v1328 = bxor.i64 v1327, v0
+    v1329 = call f0(v1328)
+    store v1329, [v1 + 0] align 8
+    v1330 = load.i64 [v1 + 8] align 8
+    v1331 = iadd.i64 v1329, v1330
+    v1332 = bxor.i64 v1331, v0
+    v1333 = call f0(v1332)
+    store v1333, [v1 + 8] align 8
+    v1334 = load.i64 [v1 + 16] align 8
+    v1335 = iadd.i64 v1333, v1334
+    v1336 = bxor.i64 v1335, v0
+    v1337 = call f0(v1336)
+    store v1337, [v1 + 16] align 8
+    v1338 = load.i64 [v1 + 24] align 8
+    v1339 = iadd.i64 v1337, v1338
+    v1340 = bxor.i64 v1339, v0
+    v1341 = call f0(v1340)
+    store v1341, [v1 + 24] align 8
+    v1342 = load.i64 [v1 + 32] align 8
+    v1343 = iadd.i64 v1341, v1342
+    v1344 = bxor.i64 v1343, v0
+    v1345 = call f0(v1344)
+    store v1345, [v1 + 32] align 8
+    v1346 = load.i64 [v1 + 40] align 8
+    v1347 = iadd.i64 v1345, v1346
+    v1348 = bxor.i64 v1347, v0
+    v1349 = call f0(v1348)
+    store v1349, [v1 + 40] align 8
+    v1350 = load.i64 [v1 + 48] align 8
+    v1351 = iadd.i64 v1349, v1350
+    v1352 = bxor.i64 v1351, v0
+    v1353 = call f0(v1352)
+    store v1353, [v1 + 48] align 8
+    v1354 = load.i64 [v1 + 56] align 8
+    v1355 = iadd.i64 v1353, v1354
+    v1356 = bxor.i64 v1355, v0
+    v1357 = call f0(v1356)
+    store v1357, [v1 + 56] align 8
+    v1358 = load.i64 [v1 + 0] align 8
+    v1359 = iadd.i64 v1357, v1358
+    v1360 = bxor.i64 v1359, v0
+    v1361 = call f0(v1360)
+    store v1361, [v1 + 0] align 8
+    v1362 = load.i64 [v1 + 8] align 8
+    v1363 = iadd.i64 v1361, v1362
+    v1364 = bxor.i64 v1363, v0
+    v1365 = call f0(v1364)
+    store v1365, [v1 + 8] align 8
+    v1366 = load.i64 [v1 + 16] align 8
+    v1367 = iadd.i64 v1365, v1366
+    v1368 = bxor.i64 v1367, v0
+    v1369 = call f0(v1368)
+    store v1369, [v1 + 16] align 8
+    v1370 = load.i64 [v1 + 24] align 8
+    v1371 = iadd.i64 v1369, v1370
+    v1372 = bxor.i64 v1371, v0
+    v1373 = call f0(v1372)
+    store v1373, [v1 + 24] align 8
+    v1374 = load.i64 [v1 + 32] align 8
+    v1375 = iadd.i64 v1373, v1374
+    v1376 = bxor.i64 v1375, v0
+    v1377 = call f0(v1376)
+    store v1377, [v1 + 32] align 8
+    v1378 = load.i64 [v1 + 40] align 8
+    v1379 = iadd.i64 v1377, v1378
+    v1380 = bxor.i64 v1379, v0
+    v1381 = call f0(v1380)
+    store v1381, [v1 + 40] align 8
+    v1382 = load.i64 [v1 + 48] align 8
+    v1383 = iadd.i64 v1381, v1382
+    v1384 = bxor.i64 v1383, v0
+    v1385 = call f0(v1384)
+    store v1385, [v1 + 48] align 8
+    v1386 = load.i64 [v1 + 56] align 8
+    v1387 = iadd.i64 v1385, v1386
+    v1388 = bxor.i64 v1387, v0
+    v1389 = call f0(v1388)
+    store v1389, [v1 + 56] align 8
+    v1390 = load.i64 [v1 + 0] align 8
+    v1391 = iadd.i64 v1389, v1390
+    v1392 = bxor.i64 v1391, v0
+    v1393 = call f0(v1392)
+    store v1393, [v1 + 0] align 8
+    v1394 = load.i64 [v1 + 8] align 8
+    v1395 = iadd.i64 v1393, v1394
+    v1396 = bxor.i64 v1395, v0
+    v1397 = call f0(v1396)
+    store v1397, [v1 + 8] align 8
+    v1398 = load.i64 [v1 + 16] align 8
+    v1399 = iadd.i64 v1397, v1398
+    v1400 = bxor.i64 v1399, v0
+    v1401 = call f0(v1400)
+    store v1401, [v1 + 16] align 8
+    v1402 = load.i64 [v1 + 24] align 8
+    v1403 = iadd.i64 v1401, v1402
+    v1404 = bxor.i64 v1403, v0
+    v1405 = call f0(v1404)
+    store v1405, [v1 + 24] align 8
+    v1406 = load.i64 [v1 + 32] align 8
+    v1407 = iadd.i64 v1405, v1406
+    v1408 = bxor.i64 v1407, v0
+    v1409 = call f0(v1408)
+    store v1409, [v1 + 32] align 8
+    v1410 = load.i64 [v1 + 40] align 8
+    v1411 = iadd.i64 v1409, v1410
+    v1412 = bxor.i64 v1411, v0
+    v1413 = call f0(v1412)
+    store v1413, [v1 + 40] align 8
+    v1414 = load.i64 [v1 + 48] align 8
+    v1415 = iadd.i64 v1413, v1414
+    v1416 = bxor.i64 v1415, v0
+    v1417 = call f0(v1416)
+    store v1417, [v1 + 48] align 8
+    v1418 = load.i64 [v1 + 56] align 8
+    v1419 = iadd.i64 v1417, v1418
+    v1420 = bxor.i64 v1419, v0
+    v1421 = call f0(v1420)
+    store v1421, [v1 + 56] align 8
+    v1422 = load.i64 [v1 + 0] align 8
+    v1423 = iadd.i64 v1421, v1422
+    v1424 = bxor.i64 v1423, v0
+    v1425 = call f0(v1424)
+    store v1425, [v1 + 0] align 8
+    v1426 = load.i64 [v1 + 8] align 8
+    v1427 = iadd.i64 v1425, v1426
+    v1428 = bxor.i64 v1427, v0
+    v1429 = call f0(v1428)
+    store v1429, [v1 + 8] align 8
+    v1430 = load.i64 [v1 + 16] align 8
+    v1431 = iadd.i64 v1429, v1430
+    v1432 = bxor.i64 v1431, v0
+    v1433 = call f0(v1432)
+    store v1433, [v1 + 16] align 8
+    v1434 = load.i64 [v1 + 24] align 8
+    v1435 = iadd.i64 v1433, v1434
+    v1436 = bxor.i64 v1435, v0
+    v1437 = call f0(v1436)
+    store v1437, [v1 + 24] align 8
+    v1438 = load.i64 [v1 + 32] align 8
+    v1439 = iadd.i64 v1437, v1438
+    v1440 = bxor.i64 v1439, v0
+    v1441 = call f0(v1440)
+    store v1441, [v1 + 32] align 8
+    v1442 = load.i64 [v1 + 40] align 8
+    v1443 = iadd.i64 v1441, v1442
+    v1444 = bxor.i64 v1443, v0
+    v1445 = call f0(v1444)
+    store v1445, [v1 + 40] align 8
+    v1446 = load.i64 [v1 + 48] align 8
+    v1447 = iadd.i64 v1445, v1446
+    v1448 = bxor.i64 v1447, v0
+    v1449 = call f0(v1448)
+    store v1449, [v1 + 48] align 8
+    v1450 = load.i64 [v1 + 56] align 8
+    v1451 = iadd.i64 v1449, v1450
+    v1452 = bxor.i64 v1451, v0
+    v1453 = call f0(v1452)
+    store v1453, [v1 + 56] align 8
+    v1454 = load.i64 [v1 + 0] align 8
+    v1455 = iadd.i64 v1453, v1454
+    v1456 = bxor.i64 v1455, v0
+    v1457 = call f0(v1456)
+    store v1457, [v1 + 0] align 8
+    v1458 = load.i64 [v1 + 8] align 8
+    v1459 = iadd.i64 v1457, v1458
+    v1460 = bxor.i64 v1459, v0
+    v1461 = call f0(v1460)
+    store v1461, [v1 + 8] align 8
+    v1462 = load.i64 [v1 + 16] align 8
+    v1463 = iadd.i64 v1461, v1462
+    v1464 = bxor.i64 v1463, v0
+    v1465 = call f0(v1464)
+    store v1465, [v1 + 16] align 8
+    v1466 = load.i64 [v1 + 24] align 8
+    v1467 = iadd.i64 v1465, v1466
+    v1468 = bxor.i64 v1467, v0
+    v1469 = call f0(v1468)
+    store v1469, [v1 + 24] align 8
+    v1470 = load.i64 [v1 + 32] align 8
+    v1471 = iadd.i64 v1469, v1470
+    v1472 = bxor.i64 v1471, v0
+    v1473 = call f0(v1472)
+    store v1473, [v1 + 32] align 8
+    v1474 = load.i64 [v1 + 40] align 8
+    v1475 = iadd.i64 v1473, v1474
+    v1476 = bxor.i64 v1475, v0
+    v1477 = call f0(v1476)
+    store v1477, [v1 + 40] align 8
+    v1478 = load.i64 [v1 + 48] align 8
+    v1479 = iadd.i64 v1477, v1478
+    v1480 = bxor.i64 v1479, v0
+    v1481 = call f0(v1480)
+    store v1481, [v1 + 48] align 8
+    v1482 = load.i64 [v1 + 56] align 8
+    v1483 = iadd.i64 v1481, v1482
+    v1484 = bxor.i64 v1483, v0
+    v1485 = call f0(v1484)
+    store v1485, [v1 + 56] align 8
+    v1486 = load.i64 [v1 + 0] align 8
+    v1487 = iadd.i64 v1485, v1486
+    v1488 = bxor.i64 v1487, v0
+    v1489 = call f0(v1488)
+    store v1489, [v1 + 0] align 8
+    v1490 = load.i64 [v1 + 8] align 8
+    v1491 = iadd.i64 v1489, v1490
+    v1492 = bxor.i64 v1491, v0
+    v1493 = call f0(v1492)
+    store v1493, [v1 + 8] align 8
+    v1494 = load.i64 [v1 + 16] align 8
+    v1495 = iadd.i64 v1493, v1494
+    v1496 = bxor.i64 v1495, v0
+    v1497 = call f0(v1496)
+    store v1497, [v1 + 16] align 8
+    v1498 = load.i64 [v1 + 24] align 8
+    v1499 = iadd.i64 v1497, v1498
+    v1500 = bxor.i64 v1499, v0
+    v1501 = call f0(v1500)
+    store v1501, [v1 + 24] align 8
+    v1502 = load.i64 [v1 + 32] align 8
+    v1503 = iadd.i64 v1501, v1502
+    v1504 = bxor.i64 v1503, v0
+    v1505 = call f0(v1504)
+    store v1505, [v1 + 32] align 8
+    v1506 = load.i64 [v1 + 40] align 8
+    v1507 = iadd.i64 v1505, v1506
+    v1508 = bxor.i64 v1507, v0
+    v1509 = call f0(v1508)
+    store v1509, [v1 + 40] align 8
+    v1510 = load.i64 [v1 + 48] align 8
+    v1511 = iadd.i64 v1509, v1510
+    v1512 = bxor.i64 v1511, v0
+    v1513 = call f0(v1512)
+    store v1513, [v1 + 48] align 8
+    v1514 = load.i64 [v1 + 56] align 8
+    v1515 = iadd.i64 v1513, v1514
+    v1516 = bxor.i64 v1515, v0
+    v1517 = call f0(v1516)
+    store v1517, [v1 + 56] align 8
+    v1518 = load.i64 [v1 + 0] align 8
+    v1519 = iadd.i64 v1517, v1518
+    v1520 = bxor.i64 v1519, v0
+    v1521 = call f0(v1520)
+    store v1521, [v1 + 0] align 8
+    v1522 = load.i64 [v1 + 8] align 8
+    v1523 = iadd.i64 v1521, v1522
+    v1524 = bxor.i64 v1523, v0
+    v1525 = call f0(v1524)
+    store v1525, [v1 + 8] align 8
+    v1526 = load.i64 [v1 + 16] align 8
+    v1527 = iadd.i64 v1525, v1526
+    v1528 = bxor.i64 v1527, v0
+    v1529 = call f0(v1528)
+    store v1529, [v1 + 16] align 8
+    v1530 = load.i64 [v1 + 24] align 8
+    v1531 = iadd.i64 v1529, v1530
+    v1532 = bxor.i64 v1531, v0
+    v1533 = call f0(v1532)
+    store v1533, [v1 + 24] align 8
+    v1534 = load.i64 [v1 + 32] align 8
+    v1535 = iadd.i64 v1533, v1534
+    v1536 = bxor.i64 v1535, v0
+    v1537 = call f0(v1536)
+    store v1537, [v1 + 32] align 8
+    v1538 = load.i64 [v1 + 40] align 8
+    v1539 = iadd.i64 v1537, v1538
+    v1540 = bxor.i64 v1539, v0
+    v1541 = call f0(v1540)
+    store v1541, [v1 + 40] align 8
+    v1542 = load.i64 [v1 + 48] align 8
+    v1543 = iadd.i64 v1541, v1542
+    v1544 = bxor.i64 v1543, v0
+    v1545 = call f0(v1544)
+    store v1545, [v1 + 48] align 8
+    v1546 = load.i64 [v1 + 56] align 8
+    v1547 = iadd.i64 v1545, v1546
+    v1548 = bxor.i64 v1547, v0
+    v1549 = call f0(v1548)
+    store v1549, [v1 + 56] align 8
+    v1550 = load.i64 [v1 + 0] align 8
+    v1551 = iadd.i64 v1549, v1550
+    v1552 = bxor.i64 v1551, v0
+    v1553 = call f0(v1552)
+    store v1553, [v1 + 0] align 8
+    v1554 = load.i64 [v1 + 8] align 8
+    v1555 = iadd.i64 v1553, v1554
+    v1556 = bxor.i64 v1555, v0
+    v1557 = call f0(v1556)
+    store v1557, [v1 + 8] align 8
+    v1558 = load.i64 [v1 + 16] align 8
+    v1559 = iadd.i64 v1557, v1558
+    v1560 = bxor.i64 v1559, v0
+    v1561 = call f0(v1560)
+    store v1561, [v1 + 16] align 8
+    v1562 = load.i64 [v1 + 24] align 8
+    v1563 = iadd.i64 v1561, v1562
+    v1564 = bxor.i64 v1563, v0
+    v1565 = call f0(v1564)
+    store v1565, [v1 + 24] align 8
+    v1566 = load.i64 [v1 + 32] align 8
+    v1567 = iadd.i64 v1565, v1566
+    v1568 = bxor.i64 v1567, v0
+    v1569 = call f0(v1568)
+    store v1569, [v1 + 32] align 8
+    v1570 = load.i64 [v1 + 40] align 8
+    v1571 = iadd.i64 v1569, v1570
+    v1572 = bxor.i64 v1571, v0
+    v1573 = call f0(v1572)
+    store v1573, [v1 + 40] align 8
+    v1574 = load.i64 [v1 + 48] align 8
+    v1575 = iadd.i64 v1573, v1574
+    v1576 = bxor.i64 v1575, v0
+    v1577 = call f0(v1576)
+    store v1577, [v1 + 48] align 8
+    v1578 = load.i64 [v1 + 56] align 8
+    v1579 = iadd.i64 v1577, v1578
+    v1580 = bxor.i64 v1579, v0
+    v1581 = call f0(v1580)
+    store v1581, [v1 + 56] align 8
+    v1582 = load.i64 [v1 + 0] align 8
+    v1583 = iadd.i64 v1581, v1582
+    v1584 = bxor.i64 v1583, v0
+    v1585 = call f0(v1584)
+    store v1585, [v1 + 0] align 8
+    v1586 = load.i64 [v1 + 8] align 8
+    v1587 = iadd.i64 v1585, v1586
+    v1588 = bxor.i64 v1587, v0
+    v1589 = call f0(v1588)
+    store v1589, [v1 + 8] align 8
+    v1590 = load.i64 [v1 + 16] align 8
+    v1591 = iadd.i64 v1589, v1590
+    v1592 = bxor.i64 v1591, v0
+    v1593 = call f0(v1592)
+    store v1593, [v1 + 16] align 8
+    v1594 = load.i64 [v1 + 24] align 8
+    v1595 = iadd.i64 v1593, v1594
+    v1596 = bxor.i64 v1595, v0
+    v1597 = call f0(v1596)
+    store v1597, [v1 + 24] align 8
+    v1598 = load.i64 [v1 + 32] align 8
+    v1599 = iadd.i64 v1597, v1598
+    v1600 = bxor.i64 v1599, v0
+    v1601 = call f0(v1600)
+    store v1601, [v1 + 32] align 8
+    v1602 = load.i64 [v1 + 40] align 8
+    v1603 = iadd.i64 v1601, v1602
+    v1604 = bxor.i64 v1603, v0
+    v1605 = call f0(v1604)
+    store v1605, [v1 + 40] align 8
+    v1606 = load.i64 [v1 + 48] align 8
+    v1607 = iadd.i64 v1605, v1606
+    v1608 = bxor.i64 v1607, v0
+    v1609 = call f0(v1608)
+    store v1609, [v1 + 48] align 8
+    v1610 = load.i64 [v1 + 56] align 8
+    v1611 = iadd.i64 v1609, v1610
+    v1612 = bxor.i64 v1611, v0
+    v1613 = call f0(v1612)
+    store v1613, [v1 + 56] align 8
+    v1614 = load.i64 [v1 + 0] align 8
+    v1615 = iadd.i64 v1613, v1614
+    v1616 = bxor.i64 v1615, v0
+    v1617 = call f0(v1616)
+    store v1617, [v1 + 0] align 8
+    v1618 = load.i64 [v1 + 8] align 8
+    v1619 = iadd.i64 v1617, v1618
+    v1620 = bxor.i64 v1619, v0
+    v1621 = call f0(v1620)
+    store v1621, [v1 + 8] align 8
+    v1622 = load.i64 [v1 + 16] align 8
+    v1623 = iadd.i64 v1621, v1622
+    v1624 = bxor.i64 v1623, v0
+    v1625 = call f0(v1624)
+    store v1625, [v1 + 16] align 8
+    v1626 = load.i64 [v1 + 24] align 8
+    v1627 = iadd.i64 v1625, v1626
+    v1628 = bxor.i64 v1627, v0
+    v1629 = call f0(v1628)
+    store v1629, [v1 + 24] align 8
+    v1630 = load.i64 [v1 + 32] align 8
+    v1631 = iadd.i64 v1629, v1630
+    v1632 = bxor.i64 v1631, v0
+    v1633 = call f0(v1632)
+    store v1633, [v1 + 32] align 8
+    v1634 = load.i64 [v1 + 40] align 8
+    v1635 = iadd.i64 v1633, v1634
+    v1636 = bxor.i64 v1635, v0
+    v1637 = call f0(v1636)
+    store v1637, [v1 + 40] align 8
+    v1638 = load.i64 [v1 + 48] align 8
+    v1639 = iadd.i64 v1637, v1638
+    v1640 = bxor.i64 v1639, v0
+    v1641 = call f0(v1640)
+    store v1641, [v1 + 48] align 8
+    v1642 = load.i64 [v1 + 56] align 8
+    v1643 = iadd.i64 v1641, v1642
+    v1644 = bxor.i64 v1643, v0
+    v1645 = call f0(v1644)
+    store v1645, [v1 + 56] align 8
+    v1646 = load.i64 [v1 + 0] align 8
+    v1647 = iadd.i64 v1645, v1646
+    v1648 = bxor.i64 v1647, v0
+    v1649 = call f0(v1648)
+    store v1649, [v1 + 0] align 8
+    v1650 = load.i64 [v1 + 8] align 8
+    v1651 = iadd.i64 v1649, v1650
+    v1652 = bxor.i64 v1651, v0
+    v1653 = call f0(v1652)
+    store v1653, [v1 + 8] align 8
+    v1654 = load.i64 [v1 + 16] align 8
+    v1655 = iadd.i64 v1653, v1654
+    v1656 = bxor.i64 v1655, v0
+    v1657 = call f0(v1656)
+    store v1657, [v1 + 16] align 8
+    v1658 = load.i64 [v1 + 24] align 8
+    v1659 = iadd.i64 v1657, v1658
+    v1660 = bxor.i64 v1659, v0
+    v1661 = call f0(v1660)
+    store v1661, [v1 + 24] align 8
+    v1662 = load.i64 [v1 + 32] align 8
+    v1663 = iadd.i64 v1661, v1662
+    v1664 = bxor.i64 v1663, v0
+    v1665 = call f0(v1664)
+    store v1665, [v1 + 32] align 8
+    v1666 = load.i64 [v1 + 40] align 8
+    v1667 = iadd.i64 v1665, v1666
+    v1668 = bxor.i64 v1667, v0
+    v1669 = call f0(v1668)
+    store v1669, [v1 + 40] align 8
+    v1670 = load.i64 [v1 + 48] align 8
+    v1671 = iadd.i64 v1669, v1670
+    v1672 = bxor.i64 v1671, v0
+    v1673 = call f0(v1672)
+    store v1673, [v1 + 48] align 8
+    v1674 = load.i64 [v1 + 56] align 8
+    v1675 = iadd.i64 v1673, v1674
+    v1676 = bxor.i64 v1675, v0
+    v1677 = call f0(v1676)
+    store v1677, [v1 + 56] align 8
+    v1678 = load.i64 [v1 + 0] align 8
+    v1679 = iadd.i64 v1677, v1678
+    v1680 = bxor.i64 v1679, v0
+    v1681 = call f0(v1680)
+    store v1681, [v1 + 0] align 8
+    v1682 = load.i64 [v1 + 8] align 8
+    v1683 = iadd.i64 v1681, v1682
+    v1684 = bxor.i64 v1683, v0
+    v1685 = call f0(v1684)
+    store v1685, [v1 + 8] align 8
+    v1686 = load.i64 [v1 + 16] align 8
+    v1687 = iadd.i64 v1685, v1686
+    v1688 = bxor.i64 v1687, v0
+    v1689 = call f0(v1688)
+    store v1689, [v1 + 16] align 8
+    v1690 = load.i64 [v1 + 24] align 8
+    v1691 = iadd.i64 v1689, v1690
+    v1692 = bxor.i64 v1691, v0
+    v1693 = call f0(v1692)
+    store v1693, [v1 + 24] align 8
+    return v1693
+}

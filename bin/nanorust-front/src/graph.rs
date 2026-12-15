@@ -1,12 +1,16 @@
 use crate::{enforce_strict_cold, nrx, rlib};
 use nanorust_front::macros::MacroEnv;
-use nanorust_front::program::{ColdConfig, build_crate_with_deps_timed, expand_file_with_library, parse_file};
+use nanorust_front::program::{
+    ColdConfig, PreparedCrate, SharedBaseDeps, SharedDepRecord, expand_file_with_library, has_macro_invocation, lower_and_finish_crate,
+    parse_edition, prepare_and_check_crate, upgrade_prepared_deps, verify_and_prune_cold_program,
+};
 use nanorust_syntax::{Edition, File};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,9 +72,8 @@ struct MemberManifest {
     deps: Vec<MemberDepRef>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct NodeOutcome {
-    node_id: usize,
     crate_name: String,
     ok: bool,
     bodies: usize,
@@ -84,7 +87,118 @@ struct NodeOutcome {
     obj_bytes: usize,
     elapsed_ms: f64,
     error: Option<String>,
-    nrx_leak: Option<&'static [u8]>,
+    dep_record: Option<Arc<SharedDepRecord>>,
+}
+
+struct DagState {
+    ready_stage34: Vec<BinaryHeap<(u64, usize, Reverse<usize>)>>,
+    ready_stage12_final: BinaryHeap<(u64, usize, Reverse<usize>)>,
+    ready_stage12_early: BinaryHeap<(u64, usize, Reverse<usize>)>,
+    stage12_started: Vec<bool>,
+    early_notified: Vec<bool>,
+    final_notified: Vec<bool>,
+    remaining_early_deps: Vec<usize>,
+    remaining_final_deps: Vec<usize>,
+    early_emitted: Vec<Option<Arc<SharedDepRecord>>>,
+    final_emitted: Vec<Option<Arc<SharedDepRecord>>>,
+    parked_owner: Vec<Option<usize>>,
+    parked_count: usize,
+    outcomes: Vec<Option<NodeOutcome>>,
+    in_flight: usize,
+    completed: usize,
+}
+
+impl DagState {
+    fn update_busy(&self, busy_ref: &AtomicUsize, max_parked: usize) {
+        let s34: usize = self.ready_stage34.iter().map(BinaryHeap::len).sum();
+        let early_avail = if self.parked_count < max_parked {
+            self.ready_stage12_early.len().min(max_parked - self.parked_count)
+        } else {
+            0
+        };
+        busy_ref.store(
+            self.in_flight + s34 + self.ready_stage12_final.len() + early_avail,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+enum WorkerTask {
+    Stage12(usize, Vec<Arc<SharedDepRecord>>),
+    Stage34(usize, Vec<Arc<SharedDepRecord>>),
+}
+
+struct ParkedEntry {
+    prepared: PreparedCrate,
+    started: Instant,
+}
+
+fn estimate_node_weight(node: &GraphNode) -> u64 {
+    let mut bytes = std::fs::metadata(&node.root).map_or(1024, |m| m.len());
+    if node.root.file_name().and_then(|s| s.to_str()) == Some("lib.rs")
+        && let Ok(text) = std::fs::read_to_string(&node.root)
+        && let Some(dir) = node.root.parent()
+    {
+        for line in text.lines() {
+            let t = line.trim();
+            let rest = t.strip_prefix("pub mod ").or_else(|| t.strip_prefix("mod "));
+            if let Some(rest) = rest {
+                let name = rest.trim_end_matches(';').trim();
+                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    let f1 = dir.join(format!("{name}.rs"));
+                    let f2 = dir.join(name).join("mod.rs");
+                    if let Ok(m) = std::fs::metadata(&f1) {
+                        bytes = bytes.saturating_add(m.len());
+                    } else if let Ok(m) = std::fs::metadata(&f2) {
+                        bytes = bytes.saturating_add(m.len());
+                    }
+                }
+            }
+        }
+    } else if let Some(dir) = node.root.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p != node.root
+                && p.extension().and_then(|e| e.to_str()) == Some("rs")
+                && let Ok(m) = std::fs::metadata(&p)
+            {
+                bytes = bytes.saturating_add(m.len());
+            }
+        }
+    }
+    bytes.max(1024)
+}
+
+fn compute_critical_priorities(nodes: &[GraphNode], levels: &[Vec<usize>]) -> (Vec<Vec<usize>>, Vec<(u64, usize)>) {
+    let n = nodes.len();
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for node in nodes {
+        for &dep in &node.deps {
+            dependents[dep].push(node.id);
+        }
+    }
+    for list in &mut dependents {
+        list.sort_unstable();
+    }
+    let self_weight: Vec<u64> = nodes.iter().map(estimate_node_weight).collect();
+    let mut cp_weight = vec![0u64; n];
+    let mut downstream_count = vec![0usize; n];
+    for level in levels.iter().rev() {
+        for &u in level {
+            let mut max_child = 0u64;
+            let mut down = 0usize;
+            for &v in &dependents[u] {
+                max_child = max_child.max(cp_weight[v]);
+                down = down.saturating_add(1 + downstream_count[v]);
+            }
+            cp_weight[u] = self_weight[u].saturating_add(max_child);
+            downstream_count[u] = down;
+        }
+    }
+    let priorities = (0..n).map(|i| (cp_weight[i], downstream_count[i])).collect();
+    (dependents, priorities)
 }
 
 pub fn run_compile_graph(args: &[String]) -> ExitCode {
@@ -96,15 +210,21 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     let mut strict = std::env::var("NANORUST_FRONT_STRICT").ok().as_deref() == Some("1");
     let mut plan_only = false;
     let mut verbose = false;
-    let mut jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let mut jobs = nanorust_front::program::max_threads();
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--deps" => {
+            "--deps" | "--sysroot-nrx" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     dep_paths.push(PathBuf::from(p));
+                }
+            }
+            "--manifest-path" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    workspace_arg = Some(PathBuf::from(p));
                 }
             }
             "-p" | "--package" => {
@@ -119,7 +239,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                     jobs = val.max(1);
                 }
             }
-            "--emit-dir" => {
+            "--emit-dir" | "--out-dir" => {
                 i += 1;
                 emit_dir = args.get(i).map(PathBuf::from);
             }
@@ -197,11 +317,342 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     }
 
     dep_paths.sort();
-    let base_deps = collect_dep_records(&dep_paths);
-    let transitive_deps = compute_transitive_deps(&graph.nodes);
-
+    let base_dep_blobs = collect_dep_records(&dep_paths);
     let total_start = Instant::now();
-    let mut emitted_nrx: Vec<Option<&'static [u8]>> = vec![None; graph.nodes.len()];
+    let shared_base = match SharedBaseDeps::from_blobs(&base_dep_blobs, false, jobs) {
+        Ok(b) => b,
+        Err(err) => {
+            if strict {
+                panic!("strict compile-graph failed: load deps: {err}");
+            }
+            eprintln!("compile-graph: load deps: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let transitive_deps = compute_transitive_deps(&graph.nodes);
+    let (dependents, priorities) = compute_critical_priorities(&graph.nodes, &graph.levels);
+    let host_cfg = default_host_cfg();
+
+    let n_nodes = graph.nodes.len();
+    let worker_count = jobs.min(n_nodes.max(1)).max(1);
+    let max_parked = if worker_count <= 1 { 0 } else { worker_count };
+    let mut init_ready: BinaryHeap<(u64, usize, Reverse<usize>)> = BinaryHeap::new();
+    let mut remaining_deps = vec![0usize; n_nodes];
+    for node in &graph.nodes {
+        remaining_deps[node.id] = node.deps.len();
+        if node.deps.is_empty() {
+            let (cp, down) = priorities[node.id];
+            init_ready.push((cp, down, Reverse(node.id)));
+        }
+    }
+    let init_ready_len = init_ready.len();
+    let busy_crates = AtomicUsize::new(init_ready_len);
+    let intra_pool_lock = Mutex::new(());
+    let backend_pool_lock = Mutex::new(());
+    let abort = AtomicBool::new(false);
+    let dag_lock = Mutex::new(DagState {
+        ready_stage34: (0..worker_count).map(|_| BinaryHeap::new()).collect(),
+        ready_stage12_final: init_ready,
+        ready_stage12_early: BinaryHeap::new(),
+        stage12_started: vec![false; n_nodes],
+        early_notified: vec![false; n_nodes],
+        final_notified: vec![false; n_nodes],
+        remaining_early_deps: remaining_deps.clone(),
+        remaining_final_deps: remaining_deps,
+        early_emitted: vec![None; n_nodes],
+        final_emitted: vec![None; n_nodes],
+        parked_owner: vec![None; n_nodes],
+        parked_count: 0,
+        outcomes: (0..n_nodes).map(|_| None).collect(),
+        in_flight: 0,
+        completed: 0,
+    });
+    let dag_cvar = Condvar::new();
+
+    let nodes_ref = &graph.nodes;
+    let trans_ref = &transitive_deps;
+    let deps_map_ref = &dependents;
+    let prio_ref = &priorities;
+    let base_ref = &shared_base;
+    let emit_dir_ref = emit_dir.as_deref();
+    let host_cfg_ref = &host_cfg;
+    let busy_ref = &busy_crates;
+    let intra_lock_ref = &intra_pool_lock;
+    let backend_lock_ref = &backend_pool_lock;
+    let abort_ref = &abort;
+    let lock_ref = &dag_lock;
+    let cvar_ref = &dag_cvar;
+
+    let collect_extra_deps = |st: &DagState, id: usize, require_final: bool| -> Vec<Arc<SharedDepRecord>> {
+        let mut dep_entries: Vec<(&str, usize)> = trans_ref[id]
+            .iter()
+            .map(|&dep_id| (nodes_ref[dep_id].crate_name.as_str(), dep_id))
+            .collect();
+        dep_entries.sort_unstable();
+        let mut extra = Vec::with_capacity(dep_entries.len());
+        for (_, dep_id) in dep_entries {
+            let rec_opt = if require_final {
+                st.final_emitted[dep_id].as_ref()
+            } else {
+                st.final_emitted[dep_id].as_ref().or(st.early_emitted[dep_id].as_ref())
+            };
+            if let Some(rec) = rec_opt {
+                extra.push(Arc::clone(rec));
+            } else if strict {
+                abort_ref.store(true, Ordering::Release);
+                cvar_ref.notify_all();
+                panic!(
+                    "strict compile-graph missing emitted .nrx for upstream dependency {} of {}",
+                    nodes_ref[dep_id].crate_name, nodes_ref[id].crate_name
+                );
+            }
+        }
+        extra
+    };
+
+    let run_worker = |worker_idx: usize| {
+        let cg_cap = |_min_heavy: usize| -> usize {
+            if jobs <= 1 {
+                return 1;
+            }
+            let busy = busy_ref.load(Ordering::Relaxed);
+            if busy < jobs { (jobs - busy + 1).min(jobs) } else { 1 }
+        };
+        let mut local_parked: HashMap<usize, ParkedEntry> = HashMap::new();
+        loop {
+            let task = {
+                let mut st = lock_ref.lock().expect("dag lock");
+                loop {
+                    if (strict && abort_ref.load(Ordering::Acquire)) || st.completed == n_nodes {
+                        return;
+                    }
+                    if let Some((_, _, Reverse(id))) = st.ready_stage34[worker_idx].pop() {
+                        st.parked_owner[id] = None;
+                        st.parked_count -= 1;
+                        st.in_flight += 1;
+                        st.update_busy(busy_ref, max_parked);
+                        let extra = collect_extra_deps(&st, id, true);
+                        break WorkerTask::Stage34(id, extra);
+                    }
+                    let mut popped_final = None;
+                    while let Some((_, _, Reverse(id))) = st.ready_stage12_final.pop() {
+                        if !st.stage12_started[id] {
+                            st.stage12_started[id] = true;
+                            popped_final = Some(id);
+                            break;
+                        }
+                    }
+                    if let Some(id) = popped_final {
+                        st.in_flight += 1;
+                        st.update_busy(busy_ref, max_parked);
+                        let extra = collect_extra_deps(&st, id, true);
+                        break WorkerTask::Stage12(id, extra);
+                    }
+                    if st.parked_count < max_parked {
+                        let mut popped_early = None;
+                        while let Some((_, _, Reverse(id))) = st.ready_stage12_early.pop() {
+                            if !st.stage12_started[id] {
+                                st.stage12_started[id] = true;
+                                popped_early = Some(id);
+                                break;
+                            }
+                        }
+                        if let Some(id) = popped_early {
+                            st.in_flight += 1;
+                            st.update_busy(busy_ref, max_parked);
+                            let extra = collect_extra_deps(&st, id, false);
+                            break WorkerTask::Stage12(id, extra);
+                        }
+                    }
+                    if st.in_flight == 0 && st.parked_count == 0 {
+                        return;
+                    }
+                    st = cvar_ref.wait(st).expect("dag cvar wait");
+                }
+            };
+
+            let publish_early = |node_id: usize, rec: Option<Arc<SharedDepRecord>>| {
+                let mut st = lock_ref.lock().expect("dag lock");
+                if st.early_notified[node_id] {
+                    return;
+                }
+                st.early_notified[node_id] = true;
+                if let Some(r) = rec {
+                    st.early_emitted[node_id] = Some(r);
+                }
+                for &v in &deps_map_ref[node_id] {
+                    st.remaining_early_deps[v] -= 1;
+                    if st.remaining_early_deps[v] == 0 && !st.stage12_started[v] && st.remaining_final_deps[v] > 0 {
+                        let (cp, down) = prio_ref[v];
+                        st.ready_stage12_early.push((cp, down, Reverse(v)));
+                    }
+                }
+                st.update_busy(busy_ref, max_parked);
+                cvar_ref.notify_all();
+            };
+
+            let publish_final = |node_id: usize, rec: Option<Arc<SharedDepRecord>>| {
+                let mut st = lock_ref.lock().expect("dag lock");
+                if st.final_notified[node_id] {
+                    return;
+                }
+                st.final_notified[node_id] = true;
+                if !st.early_notified[node_id] {
+                    st.early_notified[node_id] = true;
+                    for &v in &deps_map_ref[node_id] {
+                        st.remaining_early_deps[v] -= 1;
+                    }
+                }
+                if let Some(r) = rec {
+                    st.final_emitted[node_id] = Some(r);
+                }
+                for &v in &deps_map_ref[node_id] {
+                    st.remaining_final_deps[v] -= 1;
+                    if st.remaining_final_deps[v] == 0 {
+                        let (cp, down) = prio_ref[v];
+                        if let Some(owner) = st.parked_owner[v] {
+                            st.ready_stage34[owner].push((cp, down, Reverse(v)));
+                        } else if !st.stage12_started[v] {
+                            st.ready_stage12_final.push((cp, down, Reverse(v)));
+                        }
+                    }
+                }
+                st.update_busy(busy_ref, max_parked);
+                cvar_ref.notify_all();
+            };
+
+            match task {
+                WorkerTask::Stage12(node_id, extra_deps) => {
+                    let node = &nodes_ref[node_id];
+                    let has_dependents = !deps_map_ref[node_id].is_empty();
+                    let emit_early_for_node = has_dependents && worker_count >= 2;
+                    let mut on_early = |rec: Option<Arc<SharedDepRecord>>| {
+                        publish_early(node_id, rec);
+                    };
+                    match run_stage12(
+                        node,
+                        base_ref,
+                        &extra_deps,
+                        emit_early_for_node,
+                        host_cfg_ref,
+                        strict,
+                        abort_ref,
+                        &cg_cap,
+                        intra_lock_ref,
+                        &mut on_early,
+                    ) {
+                        Ok(entry) => {
+                            let immediate_final_deps = {
+                                let mut st = lock_ref.lock().expect("dag lock");
+                                if st.remaining_final_deps[node_id] == 0 {
+                                    Some(collect_extra_deps(&st, node_id, true))
+                                } else {
+                                    st.parked_owner[node_id] = Some(worker_idx);
+                                    st.parked_count += 1;
+                                    st.in_flight -= 1;
+                                    st.update_busy(busy_ref, max_parked);
+                                    cvar_ref.notify_all();
+                                    None
+                                }
+                            };
+                            if let Some(final_deps) = immediate_final_deps {
+                                let mut on_final = |rec: Option<Arc<SharedDepRecord>>| {
+                                    publish_final(node_id, rec);
+                                };
+                                let outcome = run_stage34(
+                                    node,
+                                    entry,
+                                    base_ref,
+                                    &final_deps,
+                                    has_dependents,
+                                    emit_dir_ref,
+                                    emit_obj,
+                                    strict,
+                                    abort_ref,
+                                    &cg_cap,
+                                    intra_lock_ref,
+                                    backend_lock_ref,
+                                    &mut on_final,
+                                );
+                                publish_final(node_id, outcome.dep_record.clone());
+                                let mut st = lock_ref.lock().expect("dag lock");
+                                st.in_flight -= 1;
+                                st.completed += 1;
+                                st.outcomes[node_id] = Some(outcome);
+                                st.update_busy(busy_ref, max_parked);
+                                cvar_ref.notify_all();
+                            } else {
+                                local_parked.insert(node_id, entry);
+                            }
+                        }
+                        Err(outcome) => {
+                            publish_final(node_id, None);
+                            let mut st = lock_ref.lock().expect("dag lock");
+                            st.in_flight -= 1;
+                            st.completed += 1;
+                            st.outcomes[node_id] = Some(*outcome);
+                            st.update_busy(busy_ref, max_parked);
+                            cvar_ref.notify_all();
+                        }
+                    }
+                }
+                WorkerTask::Stage34(node_id, final_deps) => {
+                    let node = &nodes_ref[node_id];
+                    let has_dependents = !deps_map_ref[node_id].is_empty();
+                    let entry = local_parked.remove(&node_id).expect("parked crate");
+                    let mut on_final = |rec: Option<Arc<SharedDepRecord>>| {
+                        publish_final(node_id, rec);
+                    };
+                    let outcome = run_stage34(
+                        node,
+                        entry,
+                        base_ref,
+                        &final_deps,
+                        has_dependents,
+                        emit_dir_ref,
+                        emit_obj,
+                        strict,
+                        abort_ref,
+                        &cg_cap,
+                        intra_lock_ref,
+                        backend_lock_ref,
+                        &mut on_final,
+                    );
+                    publish_final(node_id, outcome.dep_record.clone());
+                    let mut st = lock_ref.lock().expect("dag lock");
+                    st.in_flight -= 1;
+                    st.completed += 1;
+                    st.outcomes[node_id] = Some(outcome);
+                    st.update_busy(busy_ref, max_parked);
+                    cvar_ref.notify_all();
+                }
+            }
+        }
+    };
+
+    if worker_count <= 1 {
+        run_worker(0);
+    } else {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count - 1);
+            for idx in 1..worker_count {
+                let h = std::thread::Builder::new()
+                    .name(format!("graph-dag-{idx}"))
+                    .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
+                    .spawn_scoped(scope, move || run_worker(idx))
+                    .expect("spawn dag worker");
+                handles.push(h);
+            }
+            run_worker(0);
+            for h in handles {
+                if let Err(payload) = h.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        });
+    }
+
+    let outcomes = dag_lock.into_inner().expect("dag into_inner").outcomes;
     let mut total_compiled = 0usize;
     let mut total_failed = 0usize;
     let mut total_bodies = 0usize;
@@ -215,53 +666,16 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     let mut total_obj_bytes = 0usize;
 
     for (lvl_idx, level) in graph.levels.iter().enumerate() {
-        let level_start = Instant::now();
-        let next = AtomicUsize::new(0);
-        let abort = AtomicBool::new(false);
-        let slots: Vec<Mutex<Option<NodeOutcome>>> = (0..level.len()).map(|_| Mutex::new(None)).collect();
-        let worker_count = jobs.min(level.len()).max(1);
-        let emitted_ref = &emitted_nrx;
-        let base_ref = &base_deps;
-        let trans_ref = &transitive_deps;
-        let nodes_ref = &graph.nodes;
-        let emit_dir_ref = emit_dir.as_deref();
-
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| {
-                    loop {
-                        if strict && abort.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let slot = next.fetch_add(1, Ordering::Relaxed);
-                        if slot >= level.len() {
-                            break;
-                        }
-                        let node_id = level[slot];
-                        let node = &nodes_ref[node_id];
-                        let outcome = compile_graph_node(
-                            node,
-                            nodes_ref,
-                            &trans_ref[node_id],
-                            base_ref,
-                            emitted_ref,
-                            emit_dir_ref,
-                            emit_obj,
-                            strict,
-                            &abort,
-                        );
-                        *slots[slot].lock().expect("slot lock") = Some(outcome);
-                    }
-                });
-            }
-        });
-
         let mut level_ok = 0usize;
         let mut level_fail = 0usize;
-        for slot in slots {
-            let Some(outcome) = slot.into_inner().expect("slot into_inner") else {
+        let mut level_max_ms = 0.0f64;
+        for &node_id in level {
+            let Some(outcome) = outcomes[node_id].as_ref() else {
                 continue;
             };
+            if outcome.elapsed_ms > level_max_ms {
+                level_max_ms = outcome.elapsed_ms;
+            }
             if outcome.ok {
                 level_ok += 1;
                 total_compiled += 1;
@@ -274,7 +688,6 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                 total_rlib_bytes += outcome.rlib_bytes;
                 total_nrx_bytes += outcome.nrx_bytes;
                 total_obj_bytes += outcome.obj_bytes;
-                emitted_nrx[outcome.node_id] = outcome.nrx_leak;
                 if verbose {
                     println!(
                         "  [L{lvl_idx}] ok {} bodies={} lowered={} funcs={} sig_err={} refused={} rlib={}B nrx={}B obj={}B {:.1}ms",
@@ -293,7 +706,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
             } else {
                 level_fail += 1;
                 total_failed += 1;
-                let msg = outcome.error.unwrap_or_else(|| "unknown error".to_string());
+                let msg = outcome.error.as_deref().unwrap_or("unknown error");
                 if strict {
                     panic!("strict compile-graph failed on crate {}: {msg}", outcome.crate_name);
                 }
@@ -306,7 +719,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                 level.len(),
                 level_ok,
                 level_fail,
-                level_start.elapsed().as_secs_f64() * 1e3
+                level_max_ms
             );
         }
     }
@@ -334,18 +747,61 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     if total_failed > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }
 
+fn expand_or_parse_source(
+    path: &str,
+    text: String,
+    edition: Edition,
+    cfg: &[(String, Option<String>)],
+    menv: &MacroEnv<'_>,
+    lib_ref: Option<&nanorust_syntax::expand::Library>,
+) -> nanorust_front::collect::SourceFile {
+    if lib_ref.is_none() && !has_macro_invocation(&text) && !text.contains("derive") {
+        let fallback = text.clone();
+        if let Ok(parsed) = parse_edition(path, text, edition) {
+            return parsed;
+        }
+        return expand_file_with_library(path, &fallback, edition, true, Some(cfg), menv, lib_ref);
+    }
+    expand_file_with_library(path, &text, edition, true, Some(cfg), menv, lib_ref)
+}
+
+fn collect_root_mod_paths(root_source: &str, root_dir: &Path, raw_files_map: &HashMap<PathBuf, String>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in root_source.lines() {
+        let t = line.trim();
+        let rest = t
+            .strip_prefix("pub mod ")
+            .or_else(|| t.strip_prefix("pub(crate) mod "))
+            .or_else(|| t.strip_prefix("mod "));
+        if let Some(rest) = rest {
+            let name = rest.trim_end_matches(';').trim();
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                let f1 = root_dir.join(format!("{name}.rs"));
+                let f2 = root_dir.join(name).join("mod.rs");
+                if raw_files_map.contains_key(&f1) {
+                    out.push(f1);
+                } else if raw_files_map.contains_key(&f2) {
+                    out.push(f2);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-fn compile_graph_node(
+fn run_stage12(
     node: &GraphNode,
-    all_nodes: &[GraphNode],
-    transitive_dep_ids: &[usize],
-    base_deps: &[&'static [u8]],
-    emitted_nrx: &[Option<&'static [u8]>],
-    emit_dir: Option<&Path>,
-    emit_obj: bool,
+    base_deps: &SharedBaseDeps,
+    extra_deps: &[Arc<SharedDepRecord>],
+    emit_early: bool,
+    host_cfg: &[(String, Option<String>)],
     strict: bool,
     abort: &AtomicBool,
-) -> NodeOutcome {
+    worker_cap: &(dyn Fn(usize) -> usize + Sync),
+    intra_pool_lock: &Mutex<()>,
+    publish_early: &mut dyn FnMut(Option<Arc<SharedDepRecord>>),
+) -> Result<ParkedEntry, Box<NodeOutcome>> {
     let started = Instant::now();
     let source = match std::fs::read_to_string(&node.root) {
         Ok(s) => s,
@@ -355,7 +811,7 @@ fn compile_graph_node(
                 abort.store(true, Ordering::Release);
                 panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
             }
-            return fail_outcome(node, started, msg);
+            return Err(Box::new(fail_outcome(node, started, msg)));
         }
     };
 
@@ -368,7 +824,7 @@ fn compile_graph_node(
         }
     }
 
-    let cfg = default_host_cfg();
+    let cfg = host_cfg.to_vec();
     let env_vars = discover_cargo_env(&node.root);
     let root_str = node.root.to_string_lossy().into_owned();
     let disk_read = |p: &str| std::fs::read(p).ok();
@@ -378,10 +834,14 @@ fn compile_graph_node(
     };
 
     let mut macro_lib = nanorust_syntax::expand::Library::default();
-    let mut preloaded = HashMap::new();
+    let mut raw_files_map: HashMap<PathBuf, String> = HashMap::new();
     if let Some(root_dir) = node.root.parent() {
+        if source.contains("macro_rules!") {
+            let rel = node.root.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+            let module = nanorust_syntax::expand::module_of(rel);
+            macro_lib.add_crate_source_edition("crate", &module, &source, node.edition);
+        }
         let mut stack = vec![root_dir.to_path_buf()];
-        let mut raw_files = Vec::new();
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -391,7 +851,8 @@ fn compile_graph_node(
             for p in paths {
                 if p.is_dir() {
                     stack.push(p);
-                } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                } else if p != node.root
+                    && p.extension().and_then(|e| e.to_str()) == Some("rs")
                     && let Ok(text) = std::fs::read_to_string(&p)
                 {
                     if strict {
@@ -407,31 +868,67 @@ fn compile_graph_node(
                         let module = nanorust_syntax::expand::module_of(rel);
                         macro_lib.add_crate_source_edition("crate", &module, &text, node.edition);
                     }
-                    if p != node.root {
-                        raw_files.push((p, text));
-                    }
+                    raw_files_map.insert(p, text);
                 }
             }
-        }
-        let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
-        for (p, text) in raw_files {
-            let ps = p.to_string_lossy().into_owned();
-            let sf = if lib_ref.is_none()
-                && !text.contains("include!")
-                && !text.contains("macro_rules!")
-                && !text.contains("thread_local!")
-                && let Ok(parsed) = parse_file(&ps, text.clone())
-            {
-                parsed
-            } else {
-                expand_file_with_library(&ps, &text, node.edition, true, Some(&cfg), &menv, lib_ref)
-            };
-            preloaded.insert(p, sf);
         }
     }
 
     let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
-    let root = expand_file_with_library(&root_str, &source, node.edition, true, Some(&cfg), &menv, lib_ref);
+    let mut preloaded: HashMap<PathBuf, nanorust_front::collect::SourceFile> = HashMap::new();
+    if let Some(root_dir) = node.root.parent() {
+        let mod_paths = collect_root_mod_paths(&source, root_dir, &raw_files_map);
+        let parse_min = if mod_paths.len() >= 10 { usize::MAX } else { 1 };
+        let cap_parse = worker_cap(parse_min);
+        if cap_parse >= 2
+            && mod_paths.len() >= 4
+            && let Ok(_guard) = intra_pool_lock.try_lock()
+        {
+            let mut items: Vec<(PathBuf, String)> = Vec::with_capacity(mod_paths.len());
+            for p in mod_paths {
+                if let Some(t) = raw_files_map.remove(&p) {
+                    items.push((p, t));
+                }
+            }
+            items.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+            let p_workers = nanorust_front::pool::workers_for_cap(items.len(), nanorust_front::pool::MIN_ITEMS_PER_WORKER_PARSE, cap_parse);
+            if p_workers >= 2 {
+                let next = AtomicUsize::new(0);
+                let mut slots: Vec<Vec<(PathBuf, nanorust_front::collect::SourceFile)>> = (0..p_workers).map(|_| Vec::new()).collect();
+                let items_ref = &items;
+                let cfg_ref = &cfg;
+                let env_ref = &env_vars;
+                let ed = node.edition;
+                nanorust_front::pool::run_workers_mut(&mut slots, |_, out| {
+                    let mod_read = |p: &str| std::fs::read(p).ok();
+                    let mod_env = MacroEnv {
+                        env: Some(env_ref),
+                        read_file: Some(&mod_read),
+                    };
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items_ref.len() {
+                            break;
+                        }
+                        let (ref p, ref text) = items_ref[idx];
+                        let ps = p.to_string_lossy().into_owned();
+                        let sf = expand_or_parse_source(&ps, text.clone(), ed, cfg_ref, &mod_env, lib_ref);
+                        out.push((p.clone(), sf));
+                    }
+                });
+                for part in slots {
+                    for (p, sf) in part {
+                        preloaded.insert(p, sf);
+                    }
+                }
+            } else {
+                for (p, t) in items {
+                    raw_files_map.insert(p, t);
+                }
+            }
+        }
+    }
+    let root = expand_or_parse_source(&root_str, source, node.edition, &cfg, &menv, lib_ref);
     let cfg_clone = cfg.clone();
     let env_clone = env_vars.clone();
     let edition = node.edition;
@@ -439,57 +936,30 @@ fn compile_graph_node(
         let parent_path = Path::new(parent);
         let dir = parent_path.parent()?;
         let stem = parent_path.file_stem()?.to_str()?;
-        let mut candidates = Vec::new();
-        if matches!(stem, "lib" | "main" | "mod") {
-            candidates.push(dir.join(format!("{name}.rs")));
-            candidates.push(dir.join(name).join("mod.rs"));
+        let candidates = if matches!(stem, "lib" | "main" | "mod") {
+            [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
         } else {
-            candidates.push(dir.join(stem).join(format!("{name}.rs")));
-            candidates.push(dir.join(stem).join(name).join("mod.rs"));
-        }
+            [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+        };
         for candidate in candidates {
             if let Some(sf) = preloaded.remove(&candidate) {
                 return Some(sf);
             }
-            if let Ok(text) = std::fs::read_to_string(&candidate) {
+            let text_opt = raw_files_map
+                .remove(&candidate)
+                .or_else(|| std::fs::read_to_string(&candidate).ok());
+            if let Some(text) = text_opt {
                 let ps = candidate.to_string_lossy().into_owned();
                 let mod_read = |p: &str| std::fs::read(p).ok();
                 let mod_env = MacroEnv {
                     env: Some(&env_clone),
                     read_file: Some(&mod_read),
                 };
-                return Some(expand_file_with_library(
-                    &ps,
-                    &text,
-                    edition,
-                    true,
-                    Some(&cfg_clone),
-                    &mod_env,
-                    lib_ref,
-                ));
+                return Some(expand_or_parse_source(&ps, text, edition, &cfg_clone, &mod_env, lib_ref));
             }
         }
         None
     };
-
-    let mut deps: Vec<&'static [u8]> = Vec::with_capacity(base_deps.len() + transitive_dep_ids.len());
-    deps.extend_from_slice(base_deps);
-    let mut dep_entries: Vec<(&str, usize)> = transitive_dep_ids
-        .iter()
-        .map(|&dep_id| (all_nodes[dep_id].crate_name.as_str(), dep_id))
-        .collect();
-    dep_entries.sort();
-    for (_, dep_id) in dep_entries {
-        if let Some(bytes) = emitted_nrx[dep_id] {
-            deps.push(bytes);
-        } else if strict {
-            abort.store(true, Ordering::Release);
-            panic!(
-                "strict compile-graph missing emitted .nrx for upstream dependency {} of {}",
-                all_nodes[dep_id].crate_name, node.crate_name
-            );
-        }
-    }
 
     let config = ColdConfig {
         crate_name: node.crate_name.clone(),
@@ -499,8 +969,68 @@ fn compile_graph_node(
         workspace_deps: Vec::new(),
     };
 
-    let mut built = match build_crate_with_deps_timed(root, &mut load, deps, config) {
-        Ok((built, _)) => built,
+    let crate_name = node.crate_name.as_str();
+    let mut early_cb = |world: &mut nanorust_front::world::World| {
+        if !emit_early {
+            return;
+        }
+        let early_bytes = nrx::emit_early_nrx(crate_name, world);
+        let leaked: &'static [u8] = Box::leak(early_bytes.into_boxed_slice());
+        if let Ok(rec) = SharedDepRecord::from_bytes(leaked, false) {
+            publish_early(Some(Arc::new(rec)));
+        }
+    };
+    let prepared = match prepare_and_check_crate(
+        root,
+        &mut load,
+        base_deps,
+        extra_deps,
+        config,
+        Some(worker_cap),
+        Some(intra_pool_lock),
+        emit_early.then_some(&mut early_cb as &mut dyn FnMut(&mut nanorust_front::world::World)),
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let msg = format!("front error: {err:?}");
+            if strict {
+                abort.store(true, Ordering::Release);
+                panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
+            }
+            return Err(Box::new(fail_outcome(node, started, msg)));
+        }
+    };
+    Ok(ParkedEntry { prepared, started })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stage34(
+    node: &GraphNode,
+    mut entry: ParkedEntry,
+    base_deps: &SharedBaseDeps,
+    final_deps: &[Arc<SharedDepRecord>],
+    has_dependents: bool,
+    emit_dir: Option<&Path>,
+    emit_obj: bool,
+    strict: bool,
+    abort: &AtomicBool,
+    worker_cap: &(dyn Fn(usize) -> usize + Sync),
+    intra_pool_lock: &Mutex<()>,
+    backend_pool_lock: &Mutex<()>,
+    publish_nrx: &mut dyn FnMut(Option<Arc<SharedDepRecord>>),
+) -> NodeOutcome {
+    let started = entry.started;
+    if let Err(err) = upgrade_prepared_deps(&mut entry.prepared, base_deps, final_deps) {
+        let msg = format!("front error: {err:?}");
+        if strict {
+            abort.store(true, Ordering::Release);
+            panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
+        }
+        return fail_outcome(node, started, msg);
+    }
+    let (mut built, to_verify, _cold_timings) = match lower_and_finish_crate(entry.prepared, Some(worker_cap), Some(intra_pool_lock), true)
+    {
+        Ok(res) => res,
         Err(err) => {
             let msg = format!("front error: {err:?}");
             if strict {
@@ -511,17 +1041,56 @@ fn compile_graph_node(
         }
     };
 
-    if strict {
-        if built.signature_errors > 0 || !built.refused.is_empty() {
-            abort.store(true, Ordering::Release);
-        }
-        enforce_strict_cold(&node.crate_name, &built);
-    }
-
-    let obj = match nanorust_front::patch::compile_object(&built.module) {
+    let target = if cfg!(target_arch = "aarch64") {
+        nanorust_backend::Target::Aarch64Linux
+    } else {
+        nanorust_backend::Target::X86_64Linux
+    };
+    let defined = built.module.funcs.iter().filter(|f| f.body.is_some()).count();
+    let cg_min = if defined >= 500 { 2 } else { 1 };
+    let desired_cg = if defined >= 16 {
+        worker_cap(cg_min).min(defined / 8).max(1)
+    } else {
+        1
+    };
+    let (cg_threads, _cg_lease) = if desired_cg >= 2
+        && let Ok(g) = backend_pool_lock.try_lock()
+    {
+        (desired_cg, Some(g))
+    } else {
+        (1, None)
+    };
+    let empty_precompiled = BTreeMap::new();
+    let obj = match nanorust_backend::compile_module_threads(
+        &built.module,
+        target,
+        nanorust_backend::OptLevel::None,
+        &empty_precompiled,
+        cg_threads,
+    ) {
         Ok(obj) => obj,
+        Err(nanorust_backend::BackendError::Verify(_)) => {
+            verify_and_prune_cold_program(&mut built, &node.crate_name, &to_verify, strict);
+            match nanorust_backend::compile_module_threads(
+                &built.module,
+                target,
+                nanorust_backend::OptLevel::None,
+                &empty_precompiled,
+                cg_threads,
+            ) {
+                Ok(obj) => obj,
+                Err(err) => {
+                    let msg = format!("codegen error: codegen failed: {err:?}");
+                    if strict {
+                        abort.store(true, Ordering::Release);
+                        panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
+                    }
+                    return fail_outcome(node, started, msg);
+                }
+            }
+        }
         Err(err) => {
-            let msg = format!("codegen error: {err}");
+            let msg = format!("codegen error: codegen failed: {err:?}");
             if strict {
                 abort.store(true, Ordering::Release);
                 panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
@@ -529,14 +1098,46 @@ fn compile_graph_node(
             return fail_outcome(node, started, msg);
         }
     };
+    drop(_cg_lease);
 
-    let rlib_bytes = rlib::package_rlib(&node.crate_name, &obj);
-    let nrx_bytes = nrx::emit_nrx(&node.crate_name, &mut built);
-    if let Err(err) = nanorust_export::Record::parse(&nrx_bytes) {
-        abort.store(true, Ordering::Release);
-        panic!("compile-graph produced invalid .nrx for {}: {err:?}", node.crate_name);
+    if strict {
+        if built.signature_errors > 0 || !built.refused.is_empty() {
+            abort.store(true, Ordering::Release);
+        }
+        enforce_strict_cold(&node.crate_name, &built);
     }
 
+    let nrx_bytes = nrx::emit_nrx(&node.crate_name, &mut built);
+    let nrx_len = nrx_bytes.len();
+    let (nrx_slice, dep_record): (&[u8], Option<Arc<SharedDepRecord>>) = if has_dependents {
+        let nrx_leak: &'static [u8] = Box::leak(nrx_bytes.into_boxed_slice());
+        let rec = match SharedDepRecord::from_bytes(nrx_leak, true) {
+            Ok(rec) => Arc::new(rec),
+            Err(err) => {
+                abort.store(true, Ordering::Release);
+                panic!("compile-graph produced invalid .nrx for {}: {err:?}", node.crate_name);
+            }
+        };
+        publish_nrx(Some(Arc::clone(&rec)));
+        (nrx_leak, Some(rec))
+    } else {
+        if let Err(err) = nanorust_export::Record::parse(&nrx_bytes) {
+            abort.store(true, Ordering::Release);
+            panic!("compile-graph produced invalid .nrx for {}: {err:?}", node.crate_name);
+        }
+        publish_nrx(None);
+        (&nrx_bytes, None)
+    };
+
+    let bodies_count = built.bodies;
+    let checked_count = built.checked;
+    let lowered_count = built.lowered;
+    let funcs_count = built.module.funcs.len();
+    let sig_err_count = built.signature_errors;
+    let refused_count = built.refused.len();
+    drop(built);
+
+    let rlib_len: usize;
     if let Some(dir) = emit_dir {
         let stem = if node.kind == CrateKind::Bin {
             node.package_name.replace('-', "_")
@@ -545,15 +1146,18 @@ fn compile_graph_node(
         };
         let rlib_path = dir.join(format!("lib{stem}.rlib"));
         let nrx_path = dir.join(format!("{stem}.nrx"));
-        if let Err(err) = std::fs::write(&rlib_path, &rlib_bytes) {
-            let msg = format!("write {}: {err}", rlib_path.display());
-            if strict {
-                abort.store(true, Ordering::Release);
-                panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
+        match rlib::write_rlib_to_file(&rlib_path, &node.crate_name, &obj) {
+            Ok(len) => rlib_len = len,
+            Err(err) => {
+                let msg = format!("write {}: {err}", rlib_path.display());
+                if strict {
+                    abort.store(true, Ordering::Release);
+                    panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
+                }
+                return fail_outcome(node, started, msg);
             }
-            return fail_outcome(node, started, msg);
         }
-        if let Err(err) = std::fs::write(&nrx_path, &nrx_bytes) {
+        if let Err(err) = std::fs::write(&nrx_path, nrx_slice) {
             let msg = format!("write {}: {err}", nrx_path.display());
             if strict {
                 abort.store(true, Ordering::Release);
@@ -572,33 +1176,30 @@ fn compile_graph_node(
                 return fail_outcome(node, started, msg);
             }
         }
+    } else {
+        rlib_len = rlib::measure_rlib_bytes(&node.crate_name, &obj);
     }
 
-    let nrx_len = nrx_bytes.len();
-    let nrx_leak: &'static [u8] = Box::leak(nrx_bytes.into_boxed_slice());
-
     NodeOutcome {
-        node_id: node.id,
         crate_name: node.crate_name.clone(),
         ok: true,
-        bodies: built.bodies,
-        checked: built.checked,
-        lowered: built.lowered,
-        funcs: built.module.funcs.len(),
-        sig_err: built.signature_errors,
-        refused: built.refused.len(),
-        rlib_bytes: rlib_bytes.len(),
+        bodies: bodies_count,
+        checked: checked_count,
+        lowered: lowered_count,
+        funcs: funcs_count,
+        sig_err: sig_err_count,
+        refused: refused_count,
+        rlib_bytes: rlib_len,
         nrx_bytes: nrx_len,
         obj_bytes: obj.len(),
         elapsed_ms: started.elapsed().as_secs_f64() * 1e3,
         error: None,
-        nrx_leak: Some(nrx_leak),
+        dep_record,
     }
 }
 
 fn fail_outcome(node: &GraphNode, started: Instant, msg: String) -> NodeOutcome {
     NodeOutcome {
-        node_id: node.id,
         crate_name: node.crate_name.clone(),
         ok: false,
         bodies: 0,
@@ -612,7 +1213,7 @@ fn fail_outcome(node: &GraphNode, started: Instant, msg: String) -> NodeOutcome 
         obj_bytes: 0,
         elapsed_ms: started.elapsed().as_secs_f64() * 1e3,
         error: Some(msg),
-        nrx_leak: None,
+        dep_record: None,
     }
 }
 

@@ -3,6 +3,62 @@ use nanorust_index::{DenseBitSet, IndexVec};
 use nanorust_ir::{FastMap, FastSet, Signature};
 
 pub const NONE: u32 = u32::MAX;
+const SMALL_PATH_CAP: usize = 192;
+
+pub struct SmallPath {
+    buf: [std::mem::MaybeUninit<u8>; SMALL_PATH_CAP],
+    len: u16,
+    heap: Option<String>,
+}
+
+impl SmallPath {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.heap {
+            Some(s) => s.as_str(),
+            None => unsafe {
+                let bytes = std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, self.len as usize);
+                std::str::from_utf8_unchecked(bytes)
+            },
+        }
+    }
+}
+
+impl std::ops::Deref for SmallPath {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for SmallPath {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SmallPath {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl AsRef<str> for SmallPath {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for SmallPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum DefKind {
@@ -49,7 +105,7 @@ impl Syms {
     }
 
     pub fn str(&self, sym: u32) -> &str {
-        &self.text[sym as usize]
+        self.text.get(sym as usize).map(Box::as_ref).unwrap_or("")
     }
 }
 
@@ -254,6 +310,9 @@ pub struct ClosureInfo {
     pub param_nodes: Vec<u32>,
 }
 
+pub type BoundsMap = std::sync::Arc<FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>>;
+pub type ProjBoundsMap = std::sync::Arc<FastMap<u32, Vec<(Ty, u32, u32, Ty)>>>;
+
 #[derive(Default)]
 pub struct World {
     pub tys: Tys,
@@ -269,18 +328,19 @@ pub struct World {
     pub def_variant_idx: FastMap<u32, u32>,
     pub def_fields: Vec<Vec<Field>>,
     pub def_discr: Vec<u128>,
+    pub def_repr: FastMap<u32, (Prim, bool)>,
     pub def_ctor_fn: DenseBitSet<u32>,
-    pub types_ns: FastMap<(u32, u32), u32>,
-    pub values_ns: FastMap<(u32, u32), u32>,
-    pub impl_trait: FastMap<u32, (u32, Vec<Ty>)>,
-    pub impl_self: FastMap<u32, Ty>,
-    pub impl_items: FastMap<(u32, u32), u32>,
-    pub inherent: FastMap<u32, Vec<u32>>,
-    pub prim_inherent: FastMap<K, Vec<u32>>,
-    pub trait_impls: FastMap<u32, Vec<u32>>,
-    pub trait_impls_by_adt: FastMap<(u32, u32), Vec<u32>>,
-    pub trait_impls_non_adt: FastMap<u32, Vec<u32>>,
-    pub trait_impls_by_method: FastMap<u32, Vec<u32>>,
+    pub types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    pub values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    pub impl_trait: std::sync::Arc<FastMap<u32, (u32, Vec<Ty>)>>,
+    pub impl_self: std::sync::Arc<FastMap<u32, Ty>>,
+    pub impl_items: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    pub inherent: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    pub prim_inherent: std::sync::Arc<FastMap<K, Vec<u32>>>,
+    pub trait_impls: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    pub trait_impls_by_adt: std::sync::Arc<FastMap<(u32, u32), Vec<u32>>>,
+    pub trait_impls_non_adt: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    pub trait_impls_by_method: std::sync::Arc<FastMap<u32, Vec<u32>>>,
     pub trait_items: FastMap<(u32, u32), u32>,
     pub tls_statics: FastMap<u32, u32>,
     pub lang: FastMap<u32, u32>,
@@ -293,13 +353,14 @@ pub struct World {
     pub unwind: bool,
     pub exported: bool,
     pub def_hash: FastMap<u32, u128>,
-    pub panic_symbols: std::collections::BTreeMap<String, (String, Signature)>,
+    pub panic_symbols: std::sync::Arc<std::collections::BTreeMap<String, (String, Signature)>>,
     pub ext: crate::deps::Ext,
-    pub bounds: FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
-    pub proj_bounds: FastMap<u32, Vec<(Ty, u32, u32, Ty)>>,
+    pub bounds: BoundsMap,
+    pub proj_bounds: ProjBoundsMap,
     pub const_values: FastMap<u32, ConstVal>,
     pub closures: Vec<ClosureInfo>,
     pub closures_by_parent: FastMap<u32, Vec<u32>>,
+    pub extern_closure_symbols: FastMap<u32, String>,
     pub extern_symbols: FastMap<u32, String>,
     pub foreign_defs: FastSet<u32>,
     pub workspace_crates: FastMap<u32, u32>,
@@ -308,6 +369,10 @@ pub struct World {
     pub opaque_bounds: FastMap<u32, Vec<(u32, Vec<Ty>)>>,
     pub opaque_proj: FastMap<u32, Vec<(u32, u32, Ty)>>,
     pub async_fns: FastSet<u32>,
+    pub def_param_kinds: FastMap<u32, Vec<u8>>,
+    pub nrx_meta_consts_len: usize,
+    pub nrx_meta_opaques_len: usize,
+    pub nrx_meta_defs_len: usize,
 }
 
 impl World {
@@ -356,20 +421,126 @@ impl World {
         self.syms.str(self.def_name[def as usize])
     }
 
-    pub fn path(&self, def: u32) -> String {
-        let mut parts = Vec::new();
+    pub fn write_path(&self, def: u32, out: &mut String) {
+        let mut stack = [""; 16];
+        let mut depth = 0usize;
+        let mut overflow = Vec::new();
         let mut cursor = def;
         while cursor != NONE {
-            parts.push(self.name(cursor).to_string());
+            let seg = self.name(cursor);
+            if depth < stack.len() {
+                stack[depth] = seg;
+                depth += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&stack);
+                }
+                overflow.push(seg);
+            }
             cursor = self.def_parent[cursor as usize];
         }
-        parts.reverse();
-        parts.join("::")
+        let segs: &[&str] = if overflow.is_empty() { &stack[..depth] } else { &overflow };
+        let extra_bytes: usize = segs.iter().map(|s| s.len()).sum::<usize>() + segs.len().saturating_sub(1) * 2;
+        out.reserve(extra_bytes);
+        for (i, seg) in segs.iter().rev().enumerate() {
+            if i > 0 {
+                out.push_str("::");
+            }
+            out.push_str(seg);
+        }
+    }
+
+    pub fn path(&self, def: u32) -> String {
+        let mut out = String::new();
+        self.write_path(def, &mut out);
+        out
+    }
+
+    #[inline]
+    pub fn path_small(&self, def: u32) -> SmallPath {
+        let mut stack = [""; 16];
+        let mut depth = 0usize;
+        let mut overflow = Vec::new();
+        let mut cursor = def;
+        while cursor != NONE {
+            let seg = self.name(cursor);
+            if depth < stack.len() {
+                stack[depth] = seg;
+                depth += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&stack);
+                }
+                overflow.push(seg);
+            }
+            cursor = self.def_parent[cursor as usize];
+        }
+        let segs: &[&str] = if overflow.is_empty() { &stack[..depth] } else { &overflow };
+        let total_bytes: usize = segs.iter().map(|s| s.len()).sum::<usize>() + segs.len().saturating_sub(1) * 2;
+        if total_bytes <= SMALL_PATH_CAP {
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); SMALL_PATH_CAP];
+            let mut pos = 0usize;
+            for (i, seg) in segs.iter().rev().enumerate() {
+                if i > 0 {
+                    buf[pos].write(b':');
+                    buf[pos + 1].write(b':');
+                    pos += 2;
+                }
+                let bytes = seg.as_bytes();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), (buf.as_mut_ptr() as *mut u8).add(pos), bytes.len());
+                }
+                pos += bytes.len();
+            }
+            SmallPath {
+                buf,
+                len: pos as u16,
+                heap: None,
+            }
+        } else {
+            let mut out = String::with_capacity(total_bytes);
+            for (i, seg) in segs.iter().rev().enumerate() {
+                if i > 0 {
+                    out.push_str("::");
+                }
+                out.push_str(seg);
+            }
+            SmallPath {
+                buf: [std::mem::MaybeUninit::<u8>::uninit(); SMALL_PATH_CAP],
+                len: 0,
+                heap: Some(out),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn path_eq(&self, def: u32, expected: &str) -> bool {
+        let mut rem = expected;
+        let mut cursor = def;
+        let mut first = true;
+        while cursor != NONE {
+            if !first {
+                let Some(stripped) = rem.strip_suffix("::") else {
+                    return false;
+                };
+                rem = stripped;
+            }
+            first = false;
+            let seg = self.name(cursor);
+            let Some(stripped) = rem.strip_suffix(seg) else {
+                return false;
+            };
+            rem = stripped;
+            cursor = self.def_parent[cursor as usize];
+        }
+        rem.is_empty() && !first
     }
 
     pub fn has_drop_impl(&self, def: u32) -> bool {
-        if let (Some(&drop_trait), Some(&hash)) = (self.ext.lang.get("drop"), self.def_hash.get(&def)) {
-            if self.has_trait_impl(drop_trait, hash) {
+        if let Some(&drop_trait) = self.ext.lang.get("drop") {
+            if let Some(&hash) = self.def_hash.get(&def)
+                && self.has_trait_impl(drop_trait, hash)
+            {
                 return true;
             }
             if let Some(&trait_def) = self.ext.def_of_hash.get(&drop_trait)
@@ -401,14 +572,31 @@ impl World {
     }
 
     #[inline]
+    pub fn dyn_preds_of(&self, dyn_id: u32) -> Option<&[crate::deps::DynPred]> {
+        if (dyn_id & crate::ty::SCRATCH_BIT) != 0 {
+            self.tys.scratch_dyn_preds(dyn_id)
+        } else {
+            self.ext.dyn_preds.get(dyn_id as usize).map(Vec::as_slice)
+        }
+    }
+
+    #[inline]
     pub fn layout_id(&self, ty: Ty) -> Option<u32> {
+        if ty.is_scratch() {
+            return None;
+        }
         let id = *self.layout_of.get(ty)?;
         if id == NONE { None } else { Some(id) }
     }
 
     #[inline]
     pub fn set_layout_id(&mut self, ty: Ty, id: u32) {
-        *self.layout_of.ensure_contains_elem(ty, || NONE) = id;
+        assert!(!ty.is_scratch(), "cannot cache layout for scratch type");
+        let idx = ty.0 as usize;
+        if idx >= self.layout_of.len() {
+            self.layout_of.resize(idx + 1, NONE);
+        }
+        self.layout_of[ty] = id;
     }
 
     pub fn add_mono(&mut self, def: u32, args: Ty, mono: Mono) -> u32 {
@@ -418,67 +606,882 @@ impl World {
         id
     }
 
-    pub fn ty_name(&self, ty: Ty) -> String {
-        let tys = &self.tys;
-        let kind = tys.kind(ty);
-        let list = |world: &World, args: &[Ty]| args.iter().map(|arg| world.ty_name(*arg)).collect::<Vec<_>>().join(", ");
-        match kind {
-            _ if kind <= K::Str => kind.prim_name().to_string(),
-            K::Never => "!".to_string(),
-            K::Tuple => {
-                let args = tys.args_of(ty);
-                if args.len() == 1 {
-                    format!("({},)", self.ty_name(args[0]))
-                } else {
-                    format!("({})", list(self, args))
+    pub fn sync_nrx_meta(&mut self) {
+        let clen = self.const_values.len();
+        let olen = self.opaque_concrete.len();
+        let dlen = self.def_kind.len();
+        if clen == self.nrx_meta_consts_len && olen == self.nrx_meta_opaques_len && dlen == self.nrx_meta_defs_len {
+            return;
+        }
+        self.nrx_meta_consts_len = clen;
+        self.nrx_meta_opaques_len = olen;
+        self.nrx_meta_defs_len = dlen;
+        let total = dlen;
+        let mut updates: Vec<(u32, Ty, String)> = Vec::new();
+        for def_idx in 0..total {
+            let def = def_idx as u32;
+            if self.ext.def_src.contains_key(&def) {
+                continue;
+            }
+            let kind = self.def_kind[def_idx];
+            match kind {
+                DefKind::Const | DefKind::AssocConst => {
+                    if !self.monos.contains_key(&(def, Tys::NEVER))
+                        && let Some(val) = self.const_values.get(&def)
+                    {
+                        let mut sym = String::from("__nr_m:c:");
+                        self.push_nrx_canon_path(def, &mut sym);
+                        sym.push('=');
+                        if self.encode_nrx_const_val(val, &mut sym, 0) {
+                            updates.push((def, Tys::NEVER, sym));
+                        }
+                    }
+                }
+                DefKind::Opaque => {
+                    let concrete = self.opaque_concrete.get(&def).copied();
+                    let bounds = self.opaque_bounds.get(&def);
+                    let projs = self.opaque_proj.get(&def);
+                    if concrete.is_some() || bounds.is_some_and(|v| !v.is_empty()) || projs.is_some_and(|v| !v.is_empty()) {
+                        let mut sym = String::from("__nr_m:o:");
+                        self.push_nrx_canon_path(def, &mut sym);
+                        sym.push('=');
+                        let mut ok = true;
+                        if let Some(cty) = concrete
+                            && !cty.is_none()
+                            && cty != Tys::ERROR
+                            && !self.tys.has_infer(cty)
+                        {
+                            sym.push('Y');
+                            ok &= self.encode_nrx_ty(cty, &mut sym, 0);
+                        } else {
+                            sym.push('N');
+                        }
+                        sym.push(';');
+                        let blen = bounds.map_or(0, Vec::len);
+                        push_u32_str(&mut sym, blen as u32);
+                        sym.push('[');
+                        if let Some(blist) = bounds {
+                            for (idx, (tdef, bargs)) in blist.iter().enumerate() {
+                                if idx > 0 {
+                                    sym.push(',');
+                                }
+                                ok &= self.encode_nrx_def_ref(*tdef, &mut sym);
+                                sym.push('(');
+                                push_u32_str(&mut sym, bargs.len() as u32);
+                                sym.push(':');
+                                for (ai, &arg) in bargs.iter().enumerate() {
+                                    if ai > 0 {
+                                        sym.push(',');
+                                    }
+                                    ok &= self.encode_nrx_ty(arg, &mut sym, 0);
+                                }
+                                sym.push(')');
+                            }
+                        }
+                        sym.push(']');
+                        sym.push(';');
+                        let plen = projs.map_or(0, Vec::len);
+                        push_u32_str(&mut sym, plen as u32);
+                        sym.push('[');
+                        if let Some(plist) = projs {
+                            for (idx, &(tdef, asym, eq_ty)) in plist.iter().enumerate() {
+                                if idx > 0 {
+                                    sym.push(',');
+                                }
+                                ok &= self.encode_nrx_def_ref(tdef, &mut sym);
+                                sym.push(',');
+                                let s = self.syms.str(asym);
+                                push_u32_str(&mut sym, s.len() as u32);
+                                sym.push(':');
+                                sym.push_str(s);
+                                sym.push(',');
+                                ok &= self.encode_nrx_ty(eq_ty, &mut sym, 0);
+                            }
+                        }
+                        sym.push(']');
+                        if ok {
+                            updates.push((def, Tys::NEVER, sym));
+                        }
+                    }
+                }
+                DefKind::Struct | DefKind::Enum | DefKind::Union if !self.monos.contains_key(&(def, Tys::prim(K::I16))) => {
+                    let single = [def];
+                    let variants: &[u32] = if kind == DefKind::Enum {
+                        &self.def_variants[def_idx]
+                    } else {
+                        &single
+                    };
+                    let any_needs = variants
+                        .iter()
+                        .any(|&vd| self.def_fields[vd as usize].iter().any(|f| self.ty_needs_nrx_meta(f.ty, 0)));
+                    if any_needs {
+                        let mut sym = String::from("__nr_m:f:");
+                        self.push_nrx_canon_path(def, &mut sym);
+                        sym.push('=');
+                        push_u32_str(&mut sym, variants.len() as u32);
+                        sym.push('[');
+                        let mut ok = true;
+                        for (vi, &vd) in variants.iter().enumerate() {
+                            if vi > 0 {
+                                sym.push(',');
+                            }
+                            ok &= self.encode_nrx_def_ref(vd, &mut sym);
+                            sym.push(',');
+                            let fields = &self.def_fields[vd as usize];
+                            push_u32_str(&mut sym, fields.len() as u32);
+                            sym.push('[');
+                            for (fi, f) in fields.iter().enumerate() {
+                                if fi > 0 {
+                                    sym.push(',');
+                                }
+                                let fname = self.syms.str(f.name);
+                                push_u32_str(&mut sym, fname.len() as u32);
+                                sym.push(':');
+                                sym.push_str(fname);
+                                sym.push(',');
+                                ok &= self.encode_nrx_ty(f.ty, &mut sym, 0);
+                            }
+                            sym.push(']');
+                        }
+                        sym.push(']');
+                        if ok {
+                            updates.push((def, Tys::prim(K::I16), sym));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if matches!(
+                kind,
+                DefKind::Fn
+                    | DefKind::AssocFn
+                    | DefKind::TyAlias
+                    | DefKind::AssocTy
+                    | DefKind::Static
+                    | DefKind::Const
+                    | DefKind::AssocConst
+            ) && !self.monos.contains_key(&(def, Tys::prim(K::I8)))
+            {
+                let dty = self.def_ty[def_idx];
+                if !dty.is_none() && dty != Tys::ERROR && !self.tys.has_infer(dty) && self.ty_needs_nrx_meta(dty, 0) {
+                    let mut sym = String::from("__nr_m:t:");
+                    self.push_nrx_canon_path(def, &mut sym);
+                    sym.push('=');
+                    if self.encode_nrx_ty(dty, &mut sym, 0) {
+                        updates.push((def, Tys::prim(K::I8), sym));
+                    }
                 }
             }
-            K::Ref => format!("&{}", self.ty_name(tys.inner(ty))),
-            K::RefMut => format!("&mut {}", self.ty_name(tys.inner(ty))),
-            K::Ptr => format!("*const {}", self.ty_name(tys.inner(ty))),
-            K::PtrMut => format!("*mut {}", self.ty_name(tys.inner(ty))),
-            K::Array => format!("[{}; {}]", self.ty_name(tys.inner(ty)), tys.b(ty)),
-            K::ConstInt => format!("{}", tys.a(ty)),
-            K::ArrayConst => format!("[{}; {}]", self.ty_name(tys.inner(ty)), self.ty_name(Ty(tys.b(ty)))),
-            K::Slice => format!("[{}]", self.ty_name(tys.inner(ty))),
+            if !self.monos.contains_key(&(def, Tys::I32)) {
+                let blist = self.bounds.get(&def);
+                let plist = self.proj_bounds.get(&def);
+                if blist.is_some_and(|v| !v.is_empty()) || plist.is_some_and(|v| !v.is_empty()) {
+                    let mut sym = String::from("__nr_m:b:");
+                    self.push_nrx_canon_path(def, &mut sym);
+                    sym.push('=');
+                    let mut ok = true;
+                    push_u32_str(&mut sym, blist.map_or(0, Vec::len) as u32);
+                    sym.push('[');
+                    if let Some(bl) = blist {
+                        for (bi, (bty, tdef, bargs)) in bl.iter().enumerate() {
+                            if bi > 0 {
+                                sym.push(',');
+                            }
+                            ok &= self.encode_nrx_ty(*bty, &mut sym, 0);
+                            sym.push(',');
+                            ok &= self.encode_nrx_def_ref(*tdef, &mut sym);
+                            sym.push('(');
+                            push_u32_str(&mut sym, bargs.len() as u32);
+                            sym.push(':');
+                            for (ai, &arg) in bargs.iter().enumerate() {
+                                if ai > 0 {
+                                    sym.push(',');
+                                }
+                                ok &= self.encode_nrx_ty(arg, &mut sym, 0);
+                            }
+                            sym.push(')');
+                        }
+                    }
+                    sym.push(']');
+                    sym.push(';');
+                    push_u32_str(&mut sym, plist.map_or(0, Vec::len) as u32);
+                    sym.push('[');
+                    if let Some(pl) = plist {
+                        for (pi, &(pty, tdef, asym, eq_ty)) in pl.iter().enumerate() {
+                            if pi > 0 {
+                                sym.push(',');
+                            }
+                            ok &= self.encode_nrx_ty(pty, &mut sym, 0);
+                            sym.push(',');
+                            ok &= self.encode_nrx_def_ref(tdef, &mut sym);
+                            sym.push(',');
+                            let s = self.syms.str(asym);
+                            push_u32_str(&mut sym, s.len() as u32);
+                            sym.push(':');
+                            sym.push_str(s);
+                            sym.push(',');
+                            ok &= self.encode_nrx_ty(eq_ty, &mut sym, 0);
+                        }
+                    }
+                    sym.push(']');
+                    if ok {
+                        updates.push((def, Tys::I32, sym));
+                    }
+                }
+            }
+            if !self.monos.contains_key(&(def, Tys::prim(K::I64)))
+                && let Some(pk) = self.def_param_kinds.get(&def)
+                && !pk.is_empty()
+            {
+                let total_params = self.def_params[def_idx] as usize;
+                let mut sym = String::from("__nr_m:p:");
+                self.push_nrx_canon_path(def, &mut sym);
+                sym.push('=');
+                for i in 0..total_params.max(pk.len()) {
+                    let k = pk.get(i).copied().unwrap_or(nanorust_export::schema::PARAM_TYPE);
+                    sym.push(match k {
+                        nanorust_export::schema::PARAM_LIFETIME => 'L',
+                        nanorust_export::schema::PARAM_CONST => 'C',
+                        _ => 'T',
+                    });
+                }
+                updates.push((def, Tys::prim(K::I64), sym));
+            }
+        }
+        for (def, key_ty, symbol) in updates {
+            if let Some(&mono_id) = self.monos.get(&(def, key_ty)) {
+                self.mono[mono_id as usize].symbol = symbol;
+            } else {
+                self.add_mono(
+                    def,
+                    key_ty,
+                    Mono {
+                        symbol,
+                        sig: Signature::new(&[], &[]),
+                        args: Vec::new(),
+                        arg_casts: Vec::new(),
+                        ret: Pass::Ignore,
+                        ret_cast: Vec::new(),
+                        can_unwind: false,
+                        local: true,
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn push_nrx_canon_path(&self, def: u32, out: &mut String) {
+        let mut segs: Vec<&str> = Vec::new();
+        let mut cur = def;
+        let mut depth = 0usize;
+        while cur != NONE && (cur as usize) < self.def_parent.len() && depth < 64 {
+            depth += 1;
+            let parent = self.def_parent[cur as usize];
+            if parent == NONE || parent == cur {
+                break;
+            }
+            let name = self.name(cur);
+            if !name.is_empty() {
+                segs.push(name);
+            }
+            cur = parent;
+        }
+        for (i, s) in segs.iter().rev().enumerate() {
+            if i > 0 {
+                out.push_str("::");
+            }
+            out.push_str(s);
+        }
+    }
+
+    fn ty_needs_nrx_meta(&self, ty: Ty, depth: u8) -> bool {
+        if ty.is_none() || depth > 24 {
+            return false;
+        }
+        match self.tys.kind(ty) {
+            K::Dyn | K::Foreign | K::ConstInt | K::ArrayConst | K::Closure => true,
+            K::FnPtr if self.tys.b(ty) != 0 => true,
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => self.ty_needs_nrx_meta(self.tys.inner(ty), depth + 1),
+            K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Alias => {
+                self.tys.args_of(ty).iter().any(|&a| self.ty_needs_nrx_meta(a, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    fn encode_nrx_def_ref(&self, def: u32, out: &mut String) -> bool {
+        if def == NONE || (def as usize) >= self.def_kind.len() {
+            return false;
+        }
+        if let Some(&hash) = self.def_hash.get(&def) {
+            out.push('h');
+            push_hex_u128(out, hash);
+            return true;
+        }
+        if let Some(&(rec_id, row)) = self.ext.def_src.get(&def) {
+            let hash = self.ext.recs[rec_id as usize].def_hash(row);
+            out.push('h');
+            push_hex_u128(out, hash);
+            return true;
+        }
+        let mut rel = String::new();
+        self.push_nrx_canon_path(def, &mut rel);
+        out.push('l');
+        push_u32_str(out, rel.len() as u32);
+        out.push(':');
+        out.push_str(&rel);
+        true
+    }
+
+    fn encode_nrx_ty(&self, ty: Ty, out: &mut String, depth: u8) -> bool {
+        if ty.is_none() || depth > 32 {
+            return false;
+        }
+        let k = self.tys.kind(ty);
+        let a = self.tys.a(ty);
+        let b = self.tys.b(ty);
+        match k {
+            K::Bool => out.push('b'),
+            K::Char => out.push('c'),
+            K::I8 => out.push_str("s1"),
+            K::I16 => out.push_str("s2"),
+            K::I32 => out.push_str("s3"),
+            K::I64 => out.push_str("s4"),
+            K::I128 => out.push_str("s5"),
+            K::Isize => out.push_str("s0"),
+            K::U8 => out.push_str("u1"),
+            K::U16 => out.push_str("u2"),
+            K::U32 => out.push_str("u3"),
+            K::U64 => out.push_str("u4"),
+            K::U128 => out.push_str("u5"),
+            K::Usize => out.push_str("u0"),
+            K::F32 => out.push_str("f1"),
+            K::F64 => out.push_str("f2"),
+            K::Str => out.push('S'),
+            K::Never => out.push('!'),
+            K::Region => out.push('g'),
+            K::Error => out.push('E'),
+            K::Ref => {
+                out.push('&');
+                return self.encode_nrx_ty(Ty(a), out, depth + 1);
+            }
+            K::RefMut => {
+                out.push('m');
+                return self.encode_nrx_ty(Ty(a), out, depth + 1);
+            }
+            K::Ptr => {
+                out.push('*');
+                return self.encode_nrx_ty(Ty(a), out, depth + 1);
+            }
+            K::PtrMut => {
+                out.push('M');
+                return self.encode_nrx_ty(Ty(a), out, depth + 1);
+            }
+            K::Slice => {
+                out.push('[');
+                if !self.encode_nrx_ty(Ty(a), out, depth + 1) {
+                    return false;
+                }
+                out.push(']');
+            }
+            K::Array => {
+                out.push('a');
+                push_u32_str(out, b);
+                out.push(';');
+                return self.encode_nrx_ty(Ty(a), out, depth + 1);
+            }
+            K::ArrayConst => {
+                out.push('A');
+                if !self.encode_nrx_ty(Ty(b), out, depth + 1) {
+                    return false;
+                }
+                out.push(';');
+                return self.encode_nrx_ty(Ty(a), out, depth + 1);
+            }
+            K::Tuple => {
+                let args = self.tys.args_of(ty);
+                out.push('(');
+                push_u32_str(out, args.len() as u32);
+                out.push(':');
+                for (i, &arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !self.encode_nrx_ty(arg, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(')');
+            }
+            K::Adt | K::FnDef | K::Alias => {
+                out.push(match k {
+                    K::Adt => 'd',
+                    K::FnDef => 'F',
+                    _ => 'q',
+                });
+                if !self.encode_nrx_def_ref(a, out) {
+                    return false;
+                }
+                let args = self.tys.args_of(ty);
+                out.push('(');
+                push_u32_str(out, args.len() as u32);
+                out.push(':');
+                for (i, &arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !self.encode_nrx_ty(arg, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(')');
+            }
+            K::FnPtr => {
+                out.push('P');
+                push_u32_str(out, b);
+                let args = self.tys.args_of(ty);
+                out.push('(');
+                push_u32_str(out, args.len() as u32);
+                out.push(':');
+                for (i, &arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !self.encode_nrx_ty(arg, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(')');
+            }
+            K::Param => {
+                out.push('p');
+                push_u32_str(out, a);
+                out.push(';');
+            }
+            K::ConstInt => {
+                out.push('k');
+                push_u32_str(out, a);
+                out.push(';');
+            }
+            K::Foreign => {
+                out.push('x');
+                return self.encode_nrx_def_ref(a, out);
+            }
+            K::Dyn => {
+                let Some(preds) = self.dyn_preds_of(a) else {
+                    return false;
+                };
+                out.push('D');
+                out.push('(');
+                push_u32_str(out, preds.len() as u32);
+                out.push(':');
+                for (i, (pkind, pdef_hash, pargs, term)) in preds.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    push_u32_str(out, *pkind as u32);
+                    out.push(',');
+                    if *pdef_hash == 0 {
+                        out.push('z');
+                    } else if self.ext.def_of_hash.contains_key(pdef_hash) || *pdef_hash > (u32::MAX as u128) {
+                        out.push('h');
+                        push_hex_u128(out, *pdef_hash);
+                    } else if (*pdef_hash as usize) < self.def_kind.len() {
+                        if !self.encode_nrx_def_ref(*pdef_hash as u32, out) {
+                            return false;
+                        }
+                    } else {
+                        out.push('h');
+                        push_hex_u128(out, *pdef_hash);
+                    }
+                    out.push('(');
+                    push_u32_str(out, pargs.len() as u32);
+                    out.push(':');
+                    for (ai, &arg) in pargs.iter().enumerate() {
+                        if ai > 0 {
+                            out.push(',');
+                        }
+                        if !self.encode_nrx_ty(arg, out, depth + 1) {
+                            return false;
+                        }
+                    }
+                    out.push(')');
+                    if let Some(tty) = term {
+                        out.push('Y');
+                        if !self.encode_nrx_ty(*tty, out, depth + 1) {
+                            return false;
+                        }
+                    } else {
+                        out.push('N');
+                    }
+                }
+                out.push(')');
+            }
+            K::Closure => {
+                let Some(info) = self.closures.get(a as usize) else {
+                    return false;
+                };
+                if info.parent_def == NONE || self.ext.def_src.contains_key(&info.parent_def) {
+                    return false;
+                }
+                let local_ord = self.closures[..a as usize]
+                    .iter()
+                    .filter(|c| c.parent_def == info.parent_def)
+                    .count() as u32;
+                let kind_code: u32 = match info.kind {
+                    ClosureKind::Fn => 0,
+                    ClosureKind::FnMut => 1,
+                    ClosureKind::FnOnce => 2,
+                };
+                out.push('L');
+                push_u32_str(out, kind_code);
+                out.push(',');
+                let mut rel = String::new();
+                self.push_nrx_canon_path(info.parent_def, &mut rel);
+                push_u32_str(out, rel.len() as u32);
+                out.push(':');
+                out.push_str(&rel);
+                out.push(',');
+                push_u32_str(out, local_ord);
+                out.push(',');
+                push_u32_str(out, info.captures.len() as u32);
+                out.push('[');
+                for (ci, cap) in info.captures.iter().enumerate() {
+                    if ci > 0 {
+                        out.push(',');
+                    }
+                    let mcode: u32 = match cap.mode {
+                        CaptureMode::ByValue => 0,
+                        CaptureMode::ByRef => 1,
+                        CaptureMode::ByMutRef => 2,
+                    };
+                    push_u32_str(out, mcode);
+                    out.push(',');
+                    if !self.encode_nrx_ty(cap.ty, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(']');
+                out.push(',');
+                push_u32_str(out, info.params.len() as u32);
+                out.push('[');
+                for (pi, &pt) in info.params.iter().enumerate() {
+                    if pi > 0 {
+                        out.push(',');
+                    }
+                    if !self.encode_nrx_ty(pt, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(']');
+                out.push(',');
+                if !self.encode_nrx_ty(info.ret, out, depth + 1) {
+                    return false;
+                }
+                let cargs = self.tys.args_of(ty);
+                out.push('(');
+                push_u32_str(out, cargs.len() as u32);
+                out.push(':');
+                for (ai, &carg) in cargs.iter().enumerate() {
+                    if ai > 0 {
+                        out.push(',');
+                    }
+                    if !self.encode_nrx_ty(carg, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(')');
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn encode_nrx_const_val(&self, val: &ConstVal, out: &mut String, depth: u8) -> bool {
+        if depth > 32 || out.len() > 131_072 {
+            return false;
+        }
+        match val {
+            ConstVal::Int(v) => {
+                out.push('I');
+                push_hex_u128_compact(out, *v);
+                out.push(';');
+                true
+            }
+            ConstVal::Float(bits) => {
+                out.push('F');
+                push_hex_u128_compact(out, u128::from(*bits));
+                out.push(';');
+                true
+            }
+            ConstVal::Bool(b) => {
+                out.push('B');
+                out.push(if *b { '1' } else { '0' });
+                true
+            }
+            ConstVal::Char(c) => {
+                out.push('C');
+                push_hex_u128_compact(out, u128::from(*c));
+                out.push(';');
+                true
+            }
+            ConstVal::Str(s) => {
+                out.push('S');
+                push_u32_str(out, s.len() as u32);
+                out.push(':');
+                push_hex_bytes(out, s.as_bytes());
+                true
+            }
+            ConstVal::Bytes(b) => {
+                if b.len() > 65_536 {
+                    return false;
+                }
+                out.push('Y');
+                push_u32_str(out, b.len() as u32);
+                out.push(':');
+                push_hex_bytes(out, b);
+                true
+            }
+            ConstVal::Array(elems) => {
+                out.push('A');
+                push_u32_str(out, elems.len() as u32);
+                out.push('[');
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !self.encode_nrx_const_val(e, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(']');
+                true
+            }
+            ConstVal::Repeat(elem, count) => {
+                out.push('P');
+                push_u32_str(out, *count as u32);
+                out.push(';');
+                self.encode_nrx_const_val(elem, out, depth + 1)
+            }
+            ConstVal::Tuple(elems) => {
+                out.push('T');
+                push_u32_str(out, elems.len() as u32);
+                out.push('[');
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !self.encode_nrx_const_val(e, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(']');
+                true
+            }
+            ConstVal::Struct(def, fields) => {
+                out.push('K');
+                if !self.encode_nrx_def_ref(*def, out) {
+                    return false;
+                }
+                out.push(',');
+                push_u32_str(out, fields.len() as u32);
+                out.push('[');
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !self.encode_nrx_const_val(f, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(']');
+                true
+            }
+            ConstVal::Ref(inner) => {
+                out.push('R');
+                self.encode_nrx_const_val(inner, out, depth + 1)
+            }
+            ConstVal::StdInit(kind) => {
+                out.push('Z');
+                match kind {
+                    StdInitKind::Once => {
+                        out.push('0');
+                        true
+                    }
+                    StdInitKind::OnceLock => {
+                        out.push('1');
+                        true
+                    }
+                    StdInitKind::Mutex(v) => {
+                        out.push('2');
+                        self.encode_nrx_const_val(v, out, depth + 1)
+                    }
+                    StdInitKind::RwLock(v) => {
+                        out.push('3');
+                        self.encode_nrx_const_val(v, out, depth + 1)
+                    }
+                    StdInitKind::VecEmpty => {
+                        out.push('4');
+                        true
+                    }
+                    StdInitKind::BTreeMapEmpty => {
+                        out.push('5');
+                        true
+                    }
+                }
+            }
+            ConstVal::RawBytes(b) => {
+                if b.len() > 65_536 {
+                    return false;
+                }
+                out.push('W');
+                push_u32_str(out, b.len() as u32);
+                out.push(':');
+                push_hex_bytes(out, b);
+                true
+            }
+            ConstVal::Uninit => {
+                out.push('X');
+                true
+            }
+        }
+    }
+
+    pub fn write_ty_name(&self, ty: Ty, out: &mut String) {
+        use std::fmt::Write as _;
+        let tys = &self.tys;
+        let kind = tys.kind(ty);
+        match kind {
+            _ if kind <= K::Str => out.push_str(kind.prim_name()),
+            K::Never => out.push('!'),
+            K::Tuple => {
+                let args = tys.args_of(ty);
+                out.push('(');
+                for (i, &arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.write_ty_name(arg, out);
+                }
+                if args.len() == 1 {
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            K::Ref => {
+                out.push('&');
+                self.write_ty_name(tys.inner(ty), out);
+            }
+            K::RefMut => {
+                out.push_str("&mut ");
+                self.write_ty_name(tys.inner(ty), out);
+            }
+            K::Ptr => {
+                out.push_str("*const ");
+                self.write_ty_name(tys.inner(ty), out);
+            }
+            K::PtrMut => {
+                out.push_str("*mut ");
+                self.write_ty_name(tys.inner(ty), out);
+            }
+            K::Array => {
+                out.push('[');
+                self.write_ty_name(tys.inner(ty), out);
+                let _ = write!(out, "; {}]", tys.b(ty));
+            }
+            K::ConstInt => {
+                let _ = write!(out, "{}", tys.a(ty));
+            }
+            K::ArrayConst => {
+                out.push('[');
+                self.write_ty_name(tys.inner(ty), out);
+                out.push_str("; ");
+                self.write_ty_name(Ty(tys.b(ty)), out);
+                out.push(']');
+            }
+            K::Slice => {
+                out.push('[');
+                self.write_ty_name(tys.inner(ty), out);
+                out.push(']');
+            }
             K::Adt | K::FnDef => {
                 let args = tys.args_of(ty);
-                let head = self.path(tys.a(ty));
-                if args.is_empty() {
-                    head
-                } else {
-                    format!("{head}<{}>", list(self, args))
+                self.write_path(tys.a(ty), out);
+                if !args.is_empty() {
+                    out.push('<');
+                    for (i, &arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        self.write_ty_name(arg, out);
+                    }
+                    out.push('>');
                 }
             }
             K::FnPtr => {
                 let args = tys.args_of(ty);
                 let (output, inputs) = args.split_last().expect("fn pointer output");
-                format!("fn({}) -> {}", list(self, inputs), self.ty_name(*output))
+                out.push_str("fn(");
+                for (i, &arg) in inputs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.write_ty_name(arg, out);
+                }
+                out.push_str(") -> ");
+                self.write_ty_name(*output, out);
             }
             K::Closure => {
                 let args = tys.args_of(ty);
-                let head = format!("closure#{}", tys.a(ty));
-                if args.is_empty() {
-                    head
-                } else {
-                    format!("{head}<{}>", list(self, args))
+                let _ = write!(out, "closure#{}", tys.a(ty));
+                if !args.is_empty() {
+                    out.push('<');
+                    for (i, &arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        self.write_ty_name(arg, out);
+                    }
+                    out.push('>');
                 }
             }
-            K::Param => format!("P{}", tys.a(ty)),
-            K::Region => "'_".to_string(),
-            K::Alias => format!(
-                "<{} as _>::{}",
-                self.ty_name(tys.args_of(ty).first().copied().unwrap_or(Ty::NONE)),
-                self.name(tys.a(ty))
-            ),
-            K::Var => format!("?{}", tys.a(ty)),
-            K::IntVar => format!("{{integer{}}}", tys.a(ty)),
-            K::FloatVar => format!("{{float{}}}", tys.a(ty)),
-            other => format!("{other:?}"),
+            K::Param => {
+                let _ = write!(out, "P{}", tys.a(ty));
+            }
+            K::Region => out.push_str("'_"),
+            K::Alias => {
+                out.push('<');
+                self.write_ty_name(tys.args_of(ty).first().copied().unwrap_or(Ty::NONE), out);
+                out.push_str(" as _>::");
+                out.push_str(self.name(tys.a(ty)));
+            }
+            K::Var => {
+                let _ = write!(out, "?{}", tys.a(ty));
+            }
+            K::IntVar => {
+                let _ = write!(out, "{{integer{}}}", tys.a(ty));
+            }
+            K::FloatVar => {
+                let _ = write!(out, "{{float{}}}", tys.a(ty));
+            }
+            other => {
+                let _ = write!(out, "{other:?}");
+            }
         }
     }
 
+    pub fn ty_name(&self, ty: Ty) -> String {
+        let mut out = String::with_capacity(32);
+        self.write_ty_name(ty, &mut out);
+        out
+    }
+
     pub fn extract_delta(&self, base_tys: u32, base_defs: u32, base_dyns: u32) -> WorkerWorldDelta {
+        self.extract_delta_with_syms(base_tys, base_defs, base_dyns, self.syms.text.len() as u32)
+    }
+
+    pub fn extract_delta_with_syms(&self, base_tys: u32, base_defs: u32, base_dyns: u32, base_syms: u32) -> WorkerWorldDelta {
+        assert!(!self.tys.has_scratch(), "cannot extract delta while scratch overlay is active");
         let bt = base_tys as usize;
         let base_args = self.tys.args_start[bt] as usize;
         let kind = self.tys.kind.raw[bt..].to_vec();
@@ -487,24 +1490,25 @@ impl World {
         let args_start: Vec<u32> = self.tys.args_start[bt..].iter().map(|&s| s - base_args as u32).collect();
         let args = self.tys.args[base_args..].to_vec();
         let mut new_def_hashes: FastMap<u32, u128> = FastMap::default();
-        for (&def, &hash) in &self.def_hash {
-            if def >= base_defs {
+        let end_defs = self.def_kind.len() as u32;
+        for def in base_defs..end_defs {
+            if let Some(&hash) = self.def_hash.get(&def) {
                 new_def_hashes.insert(def, hash);
-            }
-        }
-        for (&def, &(rec_id, row)) in &self.ext.def_src {
-            if def >= base_defs {
+            } else if let Some(&(rec_id, row)) = self.ext.def_src.get(&def) {
                 let hash = self.ext.recs[rec_id as usize].def_hash(row);
-                new_def_hashes.entry(def).or_insert(hash);
+                new_def_hashes.insert(def, hash);
             }
         }
         let bd = base_dyns as usize;
         let dyn_hashes = self.ext.dyn_hashes[bd..].to_vec();
         let dyn_preds = self.ext.dyn_preds[bd..].to_vec();
+        let bs = (base_syms as usize).min(self.syms.text.len());
+        let new_syms = self.syms.text[bs..].to_vec();
         WorkerWorldDelta {
             base_tys,
             base_defs,
             base_dyns,
+            base_syms,
             kind,
             a,
             b,
@@ -513,75 +1517,125 @@ impl World {
             new_def_hashes,
             dyn_hashes,
             dyn_preds,
+            new_syms,
         }
     }
 
-    pub fn translate_ty_from_delta(&mut self, delta: &WorkerWorldDelta, ty: Ty, memo: &mut FastMap<Ty, Ty>) -> Ty {
+    #[inline]
+    pub fn translate_sym_from_delta(&mut self, delta: &WorkerWorldDelta, sym: u32) -> u32 {
+        if sym >= delta.base_syms {
+            let rel = (sym - delta.base_syms) as usize;
+            if let Some(text) = delta.new_syms.get(rel) {
+                return self.syms.intern(text);
+            }
+        }
+        sym
+    }
+
+    #[inline]
+    pub fn translate_def_from_delta(&mut self, delta: &WorkerWorldDelta, def: u32) -> u32 {
+        if def >= delta.base_defs
+            && let Some(&hash) = delta.new_def_hashes.get(&def)
+        {
+            self.def_for_hash(hash).unwrap_or(def)
+        } else {
+            def
+        }
+    }
+
+    #[inline]
+    pub fn translate_ty_from_delta(&mut self, delta: &WorkerWorldDelta, ty: Ty, memo: &mut [Ty]) -> Ty {
+        self.translate_ty_from_delta_with_closures(delta, None, ty, memo)
+    }
+
+    #[inline]
+    pub fn translate_ty_from_delta_with_closures(
+        &mut self,
+        delta: &WorkerWorldDelta,
+        closures: Option<(u32, &[u32])>,
+        ty: Ty,
+        memo: &mut [Ty],
+    ) -> Ty {
         if ty.is_none() || ty.0 < delta.base_tys {
             return ty;
         }
-        if let Some(&mapped) = memo.get(&ty) {
-            return mapped;
-        }
         let rel = (ty.0 - delta.base_tys) as usize;
+        let cached = memo[rel];
+        if !cached.is_none() {
+            return cached;
+        }
+        self.translate_ty_from_delta_slow(delta, closures, rel, memo)
+    }
+
+    fn translate_ty_from_delta_slow(
+        &mut self,
+        delta: &WorkerWorldDelta,
+        closures: Option<(u32, &[u32])>,
+        rel: usize,
+        memo: &mut [Ty],
+    ) -> Ty {
         let kind = delta.kind[rel];
         let raw_a = delta.a[rel];
         let raw_b = delta.b[rel];
+        if kind == K::Dyn {
+            let interned = if raw_a >= delta.base_dyns {
+                let drel = (raw_a - delta.base_dyns) as usize;
+                let preds: Vec<crate::deps::DynPred> = delta.dyn_preds[drel]
+                    .iter()
+                    .map(|(pk, th, pargs, pty)| {
+                        let mpargs = pargs
+                            .iter()
+                            .map(|&t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo))
+                            .collect();
+                        let mpty = pty.map(|t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo));
+                        (*pk, *th, mpargs, mpty)
+                    })
+                    .collect();
+                self.intern_dyn(preds)
+            } else {
+                self.tys.intern(K::Dyn, raw_a, raw_b, &[])
+            };
+            memo[rel] = interned;
+            return interned;
+        }
         let new_a = match kind {
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice | K::ArrayConst => {
-                self.translate_ty_from_delta(delta, Ty(raw_a), memo).0
+                self.translate_ty_from_delta_with_closures(delta, closures, Ty(raw_a), memo).0
             }
-            K::Adt | K::Alias | K::FnDef | K::Foreign => {
-                if raw_a >= delta.base_defs {
-                    if let Some(&hash) = delta.new_def_hashes.get(&raw_a) {
-                        self.def_for_hash(hash).unwrap_or(raw_a)
-                    } else {
-                        raw_a
-                    }
+            K::Closure => {
+                if let Some((base_c, cmap)) = closures
+                    && raw_a >= base_c
+                {
+                    cmap[(raw_a - base_c) as usize]
                 } else {
                     raw_a
                 }
             }
-            K::Dyn => {
-                if raw_a >= delta.base_dyns {
-                    let drel = (raw_a - delta.base_dyns) as usize;
-                    let dhash = delta.dyn_hashes[drel];
-                    if let Some(&existing) = self.ext.dyn_index.get(&dhash) {
-                        existing
-                    } else {
-                        let preds: Vec<crate::deps::DynPred> = delta.dyn_preds[drel]
-                            .iter()
-                            .map(|(pk, th, pargs, pty)| {
-                                let mpargs = pargs.iter().map(|&t| self.translate_ty_from_delta(delta, t, memo)).collect();
-                                let mpty = pty.map(|t| self.translate_ty_from_delta(delta, t, memo));
-                                (*pk, *th, mpargs, mpty)
-                            })
-                            .collect();
-                        let id = self.ext.dyn_hashes.len() as u32;
-                        self.ext.dyn_hashes.push(dhash);
-                        self.ext.dyn_preds.push(preds);
-                        self.ext.dyn_index.insert(dhash, id);
-                        id
-                    }
-                } else {
-                    raw_a
-                }
-            }
+            K::Adt | K::Alias | K::FnDef | K::Foreign => self.translate_def_from_delta(delta, raw_a),
             _ => raw_a,
         };
         let new_b = if kind == K::ArrayConst {
-            self.translate_ty_from_delta(delta, Ty(raw_b), memo).0
+            self.translate_ty_from_delta_with_closures(delta, closures, Ty(raw_b), memo).0
         } else {
             raw_b
         };
         let s0 = delta.args_start[rel] as usize;
         let s1 = delta.args_start[rel + 1] as usize;
-        let mut new_args = Vec::with_capacity(s1 - s0);
-        for &arg in &delta.args[s0..s1] {
-            new_args.push(self.translate_ty_from_delta(delta, arg, memo));
-        }
-        let interned = self.tys.intern(kind, new_a, new_b, &new_args);
-        memo.insert(ty, interned);
+        let argc = s1 - s0;
+        let interned = if argc <= 8 {
+            let mut stack_args = [Ty::NONE; 8];
+            for i in 0..argc {
+                stack_args[i] = self.translate_ty_from_delta_with_closures(delta, closures, delta.args[s0 + i], memo);
+            }
+            self.tys.intern(kind, new_a, new_b, &stack_args[..argc])
+        } else {
+            let mut new_args = Vec::with_capacity(argc);
+            for &arg in &delta.args[s0..s1] {
+                new_args.push(self.translate_ty_from_delta_with_closures(delta, closures, arg, memo));
+            }
+            self.tys.intern(kind, new_a, new_b, &new_args)
+        };
+        memo[rel] = interned;
         interned
     }
 }
@@ -590,6 +1644,7 @@ pub struct WorkerWorldDelta {
     pub base_tys: u32,
     pub base_defs: u32,
     pub base_dyns: u32,
+    pub base_syms: u32,
     pub kind: Vec<K>,
     pub a: Vec<u32>,
     pub b: Vec<u32>,
@@ -598,20 +1653,17 @@ pub struct WorkerWorldDelta {
     pub new_def_hashes: FastMap<u32, u128>,
     pub dyn_hashes: Vec<u128>,
     pub dyn_preds: Vec<Vec<crate::deps::DynPred>>,
+    pub new_syms: Vec<Box<str>>,
 }
 
-pub type ImplsBySelfIndex = (Vec<(u16, u32)>, FastMap<u128, (u32, u32)>);
+pub type ImplsBySelfIndex = (std::sync::Arc<[(u16, u32)]>, std::sync::Arc<FastMap<u128, (u32, u32)>>);
 
 pub struct WorldSnapshot {
     pub base_tys: u32,
     pub base_defs: u32,
     pub base_dyns: u32,
-    tys_kind: IndexVec<Ty, K>,
-    tys_a: IndexVec<Ty, u32>,
-    tys_b: IndexVec<Ty, u32>,
-    tys_args_start: Vec<u32>,
-    tys_args: Vec<Ty>,
-    tys_opaque_defs: FastSet<u32>,
+    pub base_syms: u32,
+    tys: Tys,
     syms: Syms,
     def_kind: Vec<DefKind>,
     def_name: Vec<u32>,
@@ -624,18 +1676,19 @@ pub struct WorldSnapshot {
     def_variant_idx: FastMap<u32, u32>,
     def_fields: Vec<Vec<Field>>,
     def_discr: Vec<u128>,
+    def_repr: FastMap<u32, (Prim, bool)>,
     def_ctor_fn: DenseBitSet<u32>,
-    types_ns: FastMap<(u32, u32), u32>,
-    values_ns: FastMap<(u32, u32), u32>,
-    impl_trait: FastMap<u32, (u32, Vec<Ty>)>,
-    impl_self: FastMap<u32, Ty>,
-    impl_items: FastMap<(u32, u32), u32>,
-    inherent: FastMap<u32, Vec<u32>>,
-    prim_inherent: FastMap<K, Vec<u32>>,
-    trait_impls: FastMap<u32, Vec<u32>>,
-    trait_impls_by_adt: FastMap<(u32, u32), Vec<u32>>,
-    trait_impls_non_adt: FastMap<u32, Vec<u32>>,
-    trait_impls_by_method: FastMap<u32, Vec<u32>>,
+    types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    impl_trait: std::sync::Arc<FastMap<u32, (u32, Vec<Ty>)>>,
+    impl_self: std::sync::Arc<FastMap<u32, Ty>>,
+    impl_items: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    inherent: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    prim_inherent: std::sync::Arc<FastMap<K, Vec<u32>>>,
+    trait_impls: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    trait_impls_by_adt: std::sync::Arc<FastMap<(u32, u32), Vec<u32>>>,
+    trait_impls_non_adt: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    trait_impls_by_method: std::sync::Arc<FastMap<u32, Vec<u32>>>,
     trait_items: FastMap<(u32, u32), u32>,
     tls_statics: FastMap<u32, u32>,
     lang: FastMap<u32, u32>,
@@ -648,12 +1701,13 @@ pub struct WorldSnapshot {
     unwind: bool,
     exported: bool,
     def_hash: FastMap<u32, u128>,
-    panic_symbols: std::collections::BTreeMap<String, (String, Signature)>,
-    bounds: FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
-    proj_bounds: FastMap<u32, Vec<(Ty, u32, u32, Ty)>>,
+    panic_symbols: std::sync::Arc<std::collections::BTreeMap<String, (String, Signature)>>,
+    bounds: BoundsMap,
+    proj_bounds: ProjBoundsMap,
     const_values: FastMap<u32, ConstVal>,
     closures: Vec<ClosureInfo>,
     closures_by_parent: FastMap<u32, Vec<u32>>,
+    extern_closure_symbols: FastMap<u32, String>,
     extern_symbols: FastMap<u32, String>,
     foreign_defs: FastSet<u32>,
     workspace_crates: FastMap<u32, u32>,
@@ -662,7 +1716,12 @@ pub struct WorldSnapshot {
     opaque_bounds: FastMap<u32, Vec<(u32, Vec<Ty>)>>,
     opaque_proj: FastMap<u32, Vec<(u32, u32, Ty)>>,
     async_fns: FastSet<u32>,
-    dep_records: Vec<&'static [u8]>,
+    def_param_kinds: FastMap<u32, Vec<u8>>,
+    ext_recs: Vec<nanorust_export::Record<'static>>,
+    ext_universe: Option<std::sync::Arc<nanorust_export::Universe<'static>>>,
+    ext_lang: FastMap<String, u128>,
+    ext_marker_hashes: [u128; 7],
+    ext_marker_hashes_len: usize,
     impls_index: Option<ImplsBySelfIndex>,
     ext_def_of_hash: FastMap<u128, u32>,
     ext_def_src: FastMap<u32, (u16, u32)>,
@@ -684,20 +1743,29 @@ pub struct WorldSnapshot {
     ext_upstream_shard_dirs: Vec<std::path::PathBuf>,
     ext_upstream_next_dir: usize,
     ext_implemented_cache: FastMap<(u32, Ty), bool>,
+    ext_mono_index_recs_len: usize,
+    ext_mono_by_def_sorted: std::sync::Arc<[(u64, u16, u32)]>,
+    ext_layout_index_recs_len: usize,
+    ext_layout_by_key_sorted: std::sync::Arc<[(u64, u16, u32)]>,
+    ext_nrx_meta_indexed_recs: usize,
+    ext_nrx_meta_by_def: FastMap<(u16, u32, u8), u32>,
+    ext_opaque_loaded: FastSet<u32>,
+    ext_bounds_loaded: FastSet<u32>,
+    ext_closure_by_sym: FastMap<Box<str>, u32>,
+    nrx_meta_consts_len: usize,
+    nrx_meta_opaques_len: usize,
+    nrx_meta_defs_len: usize,
 }
 
 impl WorldSnapshot {
-    pub fn from_world(world: &World, dep_records: Vec<&'static [u8]>, impls_index: Option<ImplsBySelfIndex>) -> WorldSnapshot {
+    pub fn from_world(world: &World, _dep_records: Vec<&'static [u8]>, impls_index: Option<ImplsBySelfIndex>) -> WorldSnapshot {
+        assert!(!world.tys.has_scratch(), "cannot snapshot world while scratch overlay is active");
         WorldSnapshot {
             base_tys: world.tys.len() as u32,
             base_defs: world.def_kind.len() as u32,
             base_dyns: world.ext.dyn_hashes.len() as u32,
-            tys_kind: world.tys.kind.clone(),
-            tys_a: world.tys.a.clone(),
-            tys_b: world.tys.b.clone(),
-            tys_args_start: world.tys.args_start.clone(),
-            tys_args: world.tys.args.clone(),
-            tys_opaque_defs: world.tys.opaque_defs.clone(),
+            base_syms: world.syms.text.len() as u32,
+            tys: world.tys.clone(),
             syms: world.syms.clone(),
             def_kind: world.def_kind.clone(),
             def_name: world.def_name.clone(),
@@ -710,6 +1778,7 @@ impl WorldSnapshot {
             def_variant_idx: world.def_variant_idx.clone(),
             def_fields: world.def_fields.clone(),
             def_discr: world.def_discr.clone(),
+            def_repr: world.def_repr.clone(),
             def_ctor_fn: world.def_ctor_fn.clone(),
             types_ns: world.types_ns.clone(),
             values_ns: world.values_ns.clone(),
@@ -740,6 +1809,7 @@ impl WorldSnapshot {
             const_values: world.const_values.clone(),
             closures: world.closures.clone(),
             closures_by_parent: world.closures_by_parent.clone(),
+            extern_closure_symbols: world.extern_closure_symbols.clone(),
             extern_symbols: world.extern_symbols.clone(),
             foreign_defs: world.foreign_defs.clone(),
             workspace_crates: world.workspace_crates.clone(),
@@ -748,7 +1818,12 @@ impl WorldSnapshot {
             opaque_bounds: world.opaque_bounds.clone(),
             opaque_proj: world.opaque_proj.clone(),
             async_fns: world.async_fns.clone(),
-            dep_records,
+            def_param_kinds: world.def_param_kinds.clone(),
+            ext_recs: world.ext.recs.clone(),
+            ext_universe: world.ext.universe.as_ref().map(std::sync::Arc::clone),
+            ext_lang: world.ext.lang.clone(),
+            ext_marker_hashes: world.ext.marker_hashes,
+            ext_marker_hashes_len: world.ext.marker_hashes_len,
             impls_index,
             ext_def_of_hash: world.ext.def_of_hash.clone(),
             ext_def_src: world.ext.def_src.clone(),
@@ -770,22 +1845,24 @@ impl WorldSnapshot {
             ext_upstream_shard_dirs: world.ext.upstream_shard_dirs.clone(),
             ext_upstream_next_dir: world.ext.upstream_next_dir,
             ext_implemented_cache: world.ext.implemented_cache.clone(),
+            ext_mono_index_recs_len: world.ext.mono_index_recs_len,
+            ext_mono_by_def_sorted: std::sync::Arc::clone(&world.ext.mono_by_def_sorted),
+            ext_layout_index_recs_len: world.ext.layout_index_recs_len,
+            ext_layout_by_key_sorted: std::sync::Arc::clone(&world.ext.layout_by_key_sorted),
+            ext_nrx_meta_indexed_recs: world.ext.nrx_meta_indexed_recs,
+            ext_nrx_meta_by_def: world.ext.nrx_meta_by_def.clone(),
+            ext_opaque_loaded: world.ext.ext_opaque_loaded.clone(),
+            ext_bounds_loaded: world.ext.ext_bounds_loaded.clone(),
+            ext_closure_by_sym: world.ext.ext_closure_by_sym.clone(),
+            nrx_meta_consts_len: world.nrx_meta_consts_len,
+            nrx_meta_opaques_len: world.nrx_meta_opaques_len,
+            nrx_meta_defs_len: world.nrx_meta_defs_len,
         }
     }
 
     pub fn materialize(&self) -> World {
-        let mut tys = Tys::default();
-        tys.opaque_defs = self.tys_opaque_defs.clone();
-        let start = Tys::REGION.0 as usize + 1;
-        for ty in self.tys_kind.indices().skip(start) {
-            let idx = ty.0 as usize;
-            let s0 = self.tys_args_start[idx] as usize;
-            let s1 = self.tys_args_start[idx + 1] as usize;
-            let interned = tys.intern(self.tys_kind[ty], self.tys_a[ty], self.tys_b[ty], &self.tys_args[s0..s1]);
-            debug_assert_eq!(interned, ty);
-        }
         let mut world = World {
-            tys,
+            tys: self.tys.clone(),
             syms: self.syms.clone(),
             def_kind: self.def_kind.clone(),
             def_name: self.def_name.clone(),
@@ -798,6 +1875,7 @@ impl WorldSnapshot {
             def_variant_idx: self.def_variant_idx.clone(),
             def_fields: self.def_fields.clone(),
             def_discr: self.def_discr.clone(),
+            def_repr: self.def_repr.clone(),
             def_ctor_fn: self.def_ctor_fn.clone(),
             types_ns: self.types_ns.clone(),
             values_ns: self.values_ns.clone(),
@@ -829,6 +1907,7 @@ impl WorldSnapshot {
             const_values: self.const_values.clone(),
             closures: self.closures.clone(),
             closures_by_parent: self.closures_by_parent.clone(),
+            extern_closure_symbols: self.extern_closure_symbols.clone(),
             extern_symbols: self.extern_symbols.clone(),
             foreign_defs: self.foreign_defs.clone(),
             workspace_crates: self.workspace_crates.clone(),
@@ -837,12 +1916,18 @@ impl WorldSnapshot {
             opaque_bounds: self.opaque_bounds.clone(),
             opaque_proj: self.opaque_proj.clone(),
             async_fns: self.async_fns.clone(),
+            def_param_kinds: self.def_param_kinds.clone(),
+            nrx_meta_consts_len: self.nrx_meta_consts_len,
+            nrx_meta_opaques_len: self.nrx_meta_opaques_len,
+            nrx_meta_defs_len: self.nrx_meta_defs_len,
         };
-        if !self.dep_records.is_empty() {
-            let _ = world.load_records(self.dep_records.clone(), None);
-        }
+        world.ext.recs = self.ext_recs.clone();
+        world.ext.universe = self.ext_universe.as_ref().map(std::sync::Arc::clone);
+        world.ext.lang = self.ext_lang.clone();
+        world.ext.marker_hashes = self.ext_marker_hashes;
+        world.ext.marker_hashes_len = self.ext_marker_hashes_len;
         if let Some((ref pool, ref ranges)) = self.impls_index {
-            world.install_impls_by_self_index(pool.clone(), ranges.clone());
+            world.install_impls_by_self_index_arc(std::sync::Arc::clone(pool), std::sync::Arc::clone(ranges));
         }
         world.ext.def_of_hash = self.ext_def_of_hash.clone();
         world.ext.def_src = self.ext_def_src.clone();
@@ -864,6 +1949,71 @@ impl WorldSnapshot {
         world.ext.upstream_shard_dirs = self.ext_upstream_shard_dirs.clone();
         world.ext.upstream_next_dir = self.ext_upstream_next_dir;
         world.ext.implemented_cache = self.ext_implemented_cache.clone();
+        world.ext.nrx_meta_indexed_recs = self.ext_nrx_meta_indexed_recs;
+        world.ext.nrx_meta_by_def = self.ext_nrx_meta_by_def.clone();
+        world.ext.ext_opaque_loaded = self.ext_opaque_loaded.clone();
+        world.ext.ext_bounds_loaded = self.ext_bounds_loaded.clone();
+        world.ext.ext_closure_by_sym = self.ext_closure_by_sym.clone();
+        if self.ext_mono_index_recs_len > 0 {
+            world.install_mono_index_arc(std::sync::Arc::clone(&self.ext_mono_by_def_sorted), self.ext_mono_index_recs_len);
+        }
+        if self.ext_layout_index_recs_len > 0 {
+            world.install_layout_index_arc(
+                std::sync::Arc::clone(&self.ext_layout_by_key_sorted),
+                self.ext_layout_index_recs_len,
+            );
+        }
         world
+    }
+}
+
+fn push_u32_str(out: &mut String, mut v: u32) {
+    let mut buf = [0u8; 10];
+    let mut pos = buf.len();
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    for &b in &buf[pos..] {
+        out.push(b as char);
+    }
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn push_hex_u128(out: &mut String, v: u128) {
+    for shift in (0..32).rev() {
+        let nib = ((v >> (shift * 4)) & 0xf) as usize;
+        out.push(HEX_DIGITS[nib] as char);
+    }
+}
+
+fn push_hex_u128_compact(out: &mut String, mut v: u128) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 32];
+    let mut pos = buf.len();
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = HEX_DIGITS[(v & 0xf) as usize];
+        v >>= 4;
+    }
+    for &b in &buf[pos..] {
+        out.push(b as char);
+    }
+}
+
+fn push_hex_bytes(out: &mut String, bytes: &[u8]) {
+    out.reserve(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(b & 0xf) as usize] as char);
     }
 }

@@ -1,3 +1,4 @@
+mod cas_sim;
 mod corpus_mode;
 mod export;
 mod flightsim;
@@ -16,6 +17,7 @@ mod nodesim;
 mod programs;
 mod relocsim;
 mod rust;
+mod smt;
 mod swarm;
 mod syntax;
 mod toolchain;
@@ -59,14 +61,18 @@ pub struct Stats {
     pub incr_rebuilt: u64,
     pub incr_over: u64,
     pub incr_neutral_rebuilt: u64,
+    pub smt_proofs: u64,
+    pub smt_queries: u64,
     pub skipped: BTreeSet<String>,
     pub unsupported: BTreeMap<String, u64>,
     pub edits: BTreeMap<String, (u64, u64, u64)>,
+    pub smt_templates: BTreeMap<String, (u64, u64, u64)>,
+    pub smt_rewrites: BTreeMap<(String, String), (u64, u64)>,
     pub notes: Vec<String>,
 }
 
 impl Stats {
-    fn counters(&mut self) -> [(&'static str, &mut u64); 14] {
+    fn counters(&mut self) -> [(&'static str, &mut u64); 16] {
         [
             ("programs", &mut self.programs),
             ("runs", &mut self.runs),
@@ -82,6 +88,8 @@ impl Stats {
             ("incr_rebuilt", &mut self.incr_rebuilt),
             ("incr_over", &mut self.incr_over),
             ("incr_neutral_rebuilt", &mut self.incr_neutral_rebuilt),
+            ("smt_proofs", &mut self.smt_proofs),
+            ("smt_queries", &mut self.smt_queries),
         ]
     }
 
@@ -98,6 +106,17 @@ impl Stats {
             entry.1 += rebuilt;
             entry.2 += functions;
         }
+        for (template, (bodies, steps, proven)) in other.smt_templates {
+            let entry = self.smt_templates.entry(template).or_insert((0, 0, 0));
+            entry.0 += bodies;
+            entry.1 += steps;
+            entry.2 += proven;
+        }
+        for (rewrite, (fired, proven)) in other.smt_rewrites {
+            let entry = self.smt_rewrites.entry(rewrite).or_insert((0, 0));
+            entry.0 += fired;
+            entry.1 += proven;
+        }
         self.notes.extend(other.notes);
         self.skipped.extend(other.skipped);
     }
@@ -110,6 +129,12 @@ impl Stats {
         }
         for (edit, (steps, rebuilt, functions)) in &self.edits {
             out.push_str(&format!("edit {edit} {steps} {rebuilt} {functions}\n"));
+        }
+        for (template, (bodies, steps, proven)) in &self.smt_templates {
+            out.push_str(&format!("smt_template {template} {bodies} {steps} {proven}\n"));
+        }
+        for ((rewrite, ty), (fired, proven)) in &self.smt_rewrites {
+            out.push_str(&format!("smt_rewrite {fired} {proven} {ty} {rewrite}\n"));
         }
         for note in &self.notes {
             out.push_str(&format!("note {note}\n"));
@@ -143,6 +168,21 @@ impl Stats {
                 entry.1 += rebuilt.parse::<u64>().unwrap_or(0);
                 entry.2 += functions.parse::<u64>().unwrap_or(0);
             }
+        } else if let Some(rest) = line.strip_prefix("smt_template ") {
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            if let [template, bodies, steps, proven] = fields[..] {
+                let entry = self.smt_templates.entry(template.to_string()).or_insert((0, 0, 0));
+                entry.0 += bodies.parse::<u64>().unwrap_or(0);
+                entry.1 += steps.parse::<u64>().unwrap_or(0);
+                entry.2 += proven.parse::<u64>().unwrap_or(0);
+            }
+        } else if let Some(rest) = line.strip_prefix("smt_rewrite ") {
+            let fields: Vec<&str> = rest.splitn(4, ' ').collect();
+            if let [fired, proven, ty, rewrite] = fields[..] {
+                let entry = self.smt_rewrites.entry((rewrite.to_string(), ty.to_string())).or_insert((0, 0));
+                entry.0 += fired.parse::<u64>().unwrap_or(0);
+                entry.1 += proven.parse::<u64>().unwrap_or(0);
+            }
         } else if let Some(rest) = line.strip_prefix("note ") {
             self.notes.push(rest.to_string());
         } else if let Some(rest) = line.strip_prefix("skipped ") {
@@ -153,7 +193,7 @@ impl Stats {
     fn summary(&self, options: &Options, configs: &[String], failures: usize) -> String {
         let checks: Vec<&str> = options.checks.iter().map(|check| check.name()).collect();
         let mut out = format!(
-            "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} native calls, {} encoded instructions, {} object bytes, {} keys, {} edit steps ({} crates rebuilt, {} over-invalidated, {} after neutral edits), {failures} failures\n",
+            "seeds {}..{} checks {} configs {}: {} programs, {} runs, {} abnormal exits, {} reductions, {} ir modules, {} ir calls, {} native calls, {} encoded instructions, {} object bytes, {} keys, {} edit steps ({} crates rebuilt, {} over-invalidated, {} after neutral edits), {} rewrites proven ({} solver queries), {failures} failures\n",
             options.seeds.0,
             options.seeds.1,
             checks.join(","),
@@ -171,7 +211,9 @@ impl Stats {
             self.incr_steps,
             self.incr_rebuilt,
             self.incr_over,
-            self.incr_neutral_rebuilt
+            self.incr_neutral_rebuilt,
+            self.smt_proofs,
+            self.smt_queries
         );
         for (construct, count) in &self.unsupported {
             out.push_str(&format!("unsupported {count}x: {construct}\n"));
@@ -183,6 +225,21 @@ impl Stats {
                 .map(|(edit, (steps, rebuilt, functions))| format!("{edit} {rebuilt}/{steps} ({functions} fn)"))
                 .collect();
             out.push_str(&format!("crates rebuilt per edit (functions generated): {}\n", rows.join(", ")));
+        }
+        if !self.smt_templates.is_empty() {
+            let rows: Vec<String> = self
+                .smt_templates
+                .iter()
+                .map(|(template, (bodies, steps, proven))| format!("{template} {proven}/{steps} ({bodies} bodies)"))
+                .collect();
+            out.push_str(&format!("fold steps proven per template (bodies generated): {}\n", rows.join(", ")));
+        }
+        let mut rewrites: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for ((rewrite, ty), (fired, proven)) in &self.smt_rewrites {
+            rewrites.entry(rewrite).or_default().push(format!("{ty} {proven}/{fired}"));
+        }
+        for (rewrite, types) in rewrites {
+            out.push_str(&format!("rewrite {rewrite}, proven/fired: {}\n", types.join(", ")));
         }
         for note in &self.notes {
             out.push_str(&format!("{note}\n"));
@@ -207,9 +264,9 @@ struct Options {
     reduce: bool,
     reduce_budget: usize,
     rustc: Option<PathBuf>,
-    forge: Option<PathBuf>,
     backend: Option<PathBuf>,
     llvm_mc: Option<PathBuf>,
+    bitwuzla: Option<PathBuf>,
     nir: Option<(PathBuf, bool)>,
     corpus: Option<PathBuf>,
     incr_corpus: Option<PathBuf>,
@@ -218,8 +275,6 @@ struct Options {
     repos: Vec<String>,
     nanorust: PathBuf,
     scoreboard: Option<PathBuf>,
-    no_forge: bool,
-    forge_strict: bool,
     crates_optimize: Option<bool>,
     passthrough: Vec<String>,
 }
@@ -259,9 +314,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         reduce: true,
         reduce_budget: REDUCE_TESTS_DEFAULT,
         rustc: None,
-        forge: None,
         backend: None,
         llvm_mc: None,
+        bitwuzla: None,
         nir: None,
         corpus: None,
         incr_corpus: None,
@@ -270,8 +325,6 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         repos: Vec::new(),
         nanorust: PathBuf::from("target/release/nanorust"),
         scoreboard: None,
-        no_forge: false,
-        forge_strict: false,
         crates_optimize: None,
         passthrough: Vec::new(),
     };
@@ -326,9 +379,9 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--emit" => options.emit = Some(PathBuf::from(&value)),
             "--reduce-budget" => options.reduce_budget = usize::try_from(parse_number(&value)?).map_err(|_| "budget too large")?,
             "--rustc" => options.rustc = Some(PathBuf::from(&value)),
-            "--forge" => options.forge = Some(PathBuf::from(&value)),
             "--backend" => options.backend = Some(PathBuf::from(&value)),
             "--llvm-mc" => options.llvm_mc = Some(PathBuf::from(&value)),
+            "--bitwuzla" => options.bitwuzla = Some(PathBuf::from(&value)),
             "--corpus" => options.corpus = Some(PathBuf::from(&value)),
             "--incr-corpus" => options.incr_corpus = Some(PathBuf::from(&value)),
             "--export-corpus" => options.export_corpus = Some(PathBuf::from(&value)),
@@ -359,8 +412,6 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     }
                     "--keep" => options.keep = true,
                     "--no-reduce" => options.reduce = false,
-                    "--no-forge" => options.no_forge = true,
-                    "--forge-strict" => options.forge_strict = true,
                     other => return Err(format!("unknown argument {other}")),
                 }
             }
@@ -402,11 +453,8 @@ fn driver_path(configured: &Path) -> PathBuf {
 }
 
 fn settings(options: &Options) -> Result<programs::Settings, String> {
-    let mut toolchain = toolchain::Toolchain::discover(options.rustc.clone(), options.forge.clone(), options.backend.clone())?;
-    if options.no_forge {
-        toolchain.forge = None;
-    }
-    let tools = machine::Tools::discover(options.llvm_mc.clone(), &toolchain.rustc);
+    let toolchain = toolchain::Toolchain::discover(options.rustc.clone(), options.backend.clone())?;
+    let tools = machine::Tools::discover(options.llvm_mc.clone(), options.bitwuzla.clone(), &toolchain.rustc);
     Ok(programs::Settings {
         tools,
         toolchain,
@@ -414,7 +462,6 @@ fn settings(options: &Options) -> Result<programs::Settings, String> {
         keep: options.keep,
         reduce: options.reduce,
         reduce_budget: options.reduce_budget,
-        forge_strict: options.forge_strict,
         crates_optimize: options.crates_optimize,
         driver: driver_path(&options.nanorust),
     })
@@ -446,12 +493,14 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 journalsim::check(seed, &mut stats)?;
                 relocsim::check(seed, &mut stats)?;
                 nodesim::check(seed, &mut stats)?;
+                cas_sim::check(seed, &mut stats)?;
             }
             Check::Opt => ir::opt::check(seed, &mut stats)?,
             Check::Incremental => incr::check(seed, settings, &mut stats)?,
             Check::Syntax => syntax::check(seed, settings, &mut stats)?,
             Check::Export => export::check(seed, settings, &mut stats)?,
             Check::Front => front::check(seed, settings, &mut stats)?,
+            Check::Smt => smt::check(seed, &settings.tools, &mut stats)?,
             Check::FunctionCache => {
                 ir::fncache::check(seed, &mut stats)?;
                 ir::lto::check(seed, &mut stats)?;
@@ -757,6 +806,10 @@ fn run_canaries(options: &Options) -> ExitCode {
     specs.push((machine::MACHO_FNID_NAME_MISMATCH_CANARY, Check::Objects));
     specs.push((machine::AARCH64_DARWIN_O0_COMPILE_CANARY, Check::Objects));
     specs.push((export::EXPORT_NESTED_CONST_MISSING_CANARY, Check::Export));
+    if machine::find_bitwuzla(options.bitwuzla.clone()).is_none() {
+        specs.retain(|(_, check)| *check != Check::Smt);
+        println!("skipped smt canaries: no bitwuzla found");
+    }
     let total = specs.len();
     let mut order: Vec<usize> = (0..total).collect();
     order.sort_by_key(|&idx| (canary_weight(specs[idx].1), idx));
@@ -782,22 +835,16 @@ fn run_canaries(options: &Options) -> ExitCode {
                     };
                     let mut command = Command::new(&executable);
                     command
-                        .args([
-                            "--canary",
-                            name,
-                            "--check",
-                            check.name(),
-                            "--no-reduce",
-                            "--no-forge",
-                            "--jobs",
-                            "1",
-                        ])
+                        .args(["--canary", name, "--check", check.name(), "--no-reduce", "--jobs", "1"])
                         .args(["--seeds", &format!("0..{seeds}")]);
                     if let Some(rustc) = &options.rustc {
                         command.arg("--rustc").arg(rustc);
                     }
                     if let Some(backend) = &options.backend {
                         command.arg("--backend").arg(backend);
+                    }
+                    if let Some(bitwuzla) = &options.bitwuzla {
+                        command.arg("--bitwuzla").arg(bitwuzla);
                     }
                     let output = command.stdout(Stdio::piped()).stderr(Stdio::piped()).output().expect("run canary");
                     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -859,7 +906,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("nanorust-sim: {error}");
             eprintln!(
-                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys,syntax] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
+                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys,syntax,smt] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--backend PATH] [--llvm-mc PATH] [--bitwuzla PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
             );
             return ExitCode::FAILURE;
         }

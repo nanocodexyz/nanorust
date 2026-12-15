@@ -569,13 +569,109 @@ fn v0_base_and_suffix(sym: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&sym[..end_path], vendor))
 }
 
+fn v0_parse_base62_val(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
+    if i >= s.len() {
+        return None;
+    }
+    if s[i] == b'_' {
+        return Some((0, i + 1));
+    }
+    let mut val = 0usize;
+    while i < s.len() && s[i] != b'_' {
+        let d = match s[i] {
+            b'0'..=b'9' => (s[i] - b'0') as usize,
+            b'a'..=b'z' => (s[i] - b'a') as usize + 10,
+            b'A'..=b'Z' => (s[i] - b'A') as usize + 36,
+            _ => return None,
+        };
+        val = val.checked_mul(62)?.checked_add(d)?;
+        i += 1;
+    }
+    if i >= s.len() || s[i] != b'_' {
+        return None;
+    }
+    Some((val.checked_add(1)?, i + 1))
+}
+
+fn v0_parse_ident_bytes(s: &[u8], mut i: usize) -> Option<&[u8]> {
+    if i < s.len() && s[i] == b'u' {
+        i += 1;
+    }
+    if i >= s.len() || !s[i].is_ascii_digit() {
+        return None;
+    }
+    let len = if s[i] == b'0' {
+        i += 1;
+        0usize
+    } else {
+        let mut n = 0usize;
+        while i < s.len() && s[i].is_ascii_digit() {
+            n = n.checked_mul(10)?.checked_add((s[i] - b'0') as usize)?;
+            i += 1;
+        }
+        n
+    };
+    if len > 0 && i < s.len() && s[i] == b'_' {
+        i += 1;
+    }
+    let end = i.checked_add(len)?;
+    s.get(i..end)
+}
+
+pub(crate) fn v0_instantiating_crate(sym: &str) -> Option<&str> {
+    let sb = sym.as_bytes();
+    if !sb.starts_with(b"_R") {
+        return None;
+    }
+    let mut i = 2;
+    while i < sb.len() && sb[i].is_ascii_digit() {
+        i += 1;
+    }
+    let end_path = v0_parse_path(sb, i, 0)?;
+    let rem = &sb[end_path..];
+    if rem.is_empty() || rem[0] == b'.' || rem[0] == b'$' {
+        return None;
+    }
+    let crate_bytes = match rem[0] {
+        b'C' => rem,
+        b'B' => {
+            let (off, _) = v0_parse_base62_val(rem, 1)?;
+            let target = sb.get(2 + off..)?;
+            if *target.first()? != b'C' {
+                return None;
+            }
+            target
+        }
+        _ => return None,
+    };
+    let ci = v0_parse_disamb(crate_bytes, 1)?;
+    let ident = v0_parse_ident_bytes(crate_bytes, ci)?;
+    std::str::from_utf8(ident).ok()
+}
+
 pub fn compile_object(module: &nanorust_ir::Module) -> Result<Vec<u8>, String> {
+    compile_object_with_opt(module, false)
+}
+
+pub fn compile_object_with_opt(module: &nanorust_ir::Module, release: bool) -> Result<Vec<u8>, String> {
     let target = if cfg!(target_arch = "aarch64") {
         nanorust_backend::Target::Aarch64Linux
     } else {
         nanorust_backend::Target::X86_64Linux
     };
-    nanorust_backend::compile_module(module, target, nanorust_backend::OptLevel::None).map_err(|e| format!("codegen failed: {e:?}"))
+    let defined = module.funcs.iter().filter(|f| f.body.is_some()).count();
+    let threads = if defined >= 16 {
+        crate::program::max_threads().min(defined / 8).max(1)
+    } else {
+        1
+    };
+    let empty = std::collections::BTreeMap::new();
+    let opt = if release {
+        nanorust_backend::OptLevel::Speed
+    } else {
+        nanorust_backend::OptLevel::Template
+    };
+    nanorust_backend::compile_module_threads(module, target, opt, &empty, threads).map_err(|e| format!("codegen failed: {e:?}"))
 }
 
 #[derive(Default)]
@@ -588,7 +684,32 @@ impl Hasher for FastHasher {
 
     fn write(&mut self, bytes: &[u8]) {
         let mut hash = self.0;
-        let (chunks, rest) = bytes.as_chunks::<8>();
+        let tail = if bytes.len() >= 32 {
+            let (blocks, rest) = bytes.as_chunks::<32>();
+            let mut h0 = hash;
+            let mut h1 = hash ^ 0x9e37_79b9_7f4a_7c15;
+            let mut h2 = hash ^ 0xc2b2_ae3d_27d4_eb4f;
+            let mut h3 = hash ^ 0x1656_67b1_9e37_79f9;
+            for block in blocks {
+                let w0 = u64::from_le_bytes([block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7]]);
+                let w1 = u64::from_le_bytes([block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15]]);
+                let w2 = u64::from_le_bytes([
+                    block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+                ]);
+                let w3 = u64::from_le_bytes([
+                    block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+                ]);
+                h0 = (h0.rotate_left(5) ^ w0).wrapping_mul(HASH_MULTIPLIER);
+                h1 = (h1.rotate_left(5) ^ w1).wrapping_mul(HASH_MULTIPLIER);
+                h2 = (h2.rotate_left(5) ^ w2).wrapping_mul(HASH_MULTIPLIER);
+                h3 = (h3.rotate_left(5) ^ w3).wrapping_mul(HASH_MULTIPLIER);
+            }
+            hash = (h0.rotate_left(7) ^ h1.rotate_left(13) ^ h2.rotate_left(19) ^ h3.rotate_left(29)).wrapping_mul(HASH_MULTIPLIER);
+            rest
+        } else {
+            bytes
+        };
+        let (chunks, rest) = tail.as_chunks::<8>();
         for chunk in chunks {
             hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*chunk)).wrapping_mul(HASH_MULTIPLIER);
         }

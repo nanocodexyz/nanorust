@@ -1,9 +1,9 @@
 use crate::inst::{AluOp, BitCountOp, DoubleShiftOp, ShiftOp, SseOp, UnaryOp as XUnary};
 use crate::lower::{Lower, Lowered, caller_saved};
-use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
+use crate::minst::{Amode, CallTarget, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_codegen::{PRegSet, Reg, RegClass, VReg};
-use nanorust_ir::{BinaryOp, Inst, Type, UnaryOp, Value};
+use nanorust_ir::{AtomicOrdering, BinaryOp, Inst, Type, UnaryOp, Value};
 
 const INT_ARGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
 const INT_RETS: [Gpr; 2] = [Gpr::Rax, Gpr::Rdx];
@@ -43,8 +43,13 @@ impl Lower<'_> {
         for index in 0..float_rets.len() {
             defs.insert(xmm_preg(index as u8));
         }
+        let target = if self.use_got_call_extern() {
+            CallTarget::GotSymbol(symbol)
+        } else {
+            CallTarget::Symbol(symbol)
+        };
         self.push(MInst::Call {
-            target: CallTarget::Symbol(symbol),
+            target,
             uses,
             defs,
             clobbers: caller_saved(),
@@ -290,7 +295,93 @@ impl Lower<'_> {
         });
     }
 
-    pub fn atomic_cas_wide(&mut self, inst: Inst, args: [Value; 3]) -> Lowered<()> {
+    fn atomic_order_code(order: AtomicOrdering) -> i64 {
+        match order {
+            AtomicOrdering::Relaxed => 0,
+            AtomicOrdering::Acquire => 2,
+            AtomicOrdering::Release => 3,
+            AtomicOrdering::AcqRel => 4,
+            AtomicOrdering::SeqCst => 5,
+            AtomicOrdering::Compiler => 0,
+        }
+    }
+
+    fn atomic_failure_order(order: AtomicOrdering) -> AtomicOrdering {
+        match order {
+            AtomicOrdering::Release => AtomicOrdering::Relaxed,
+            AtomicOrdering::AcqRel => AtomicOrdering::Acquire,
+            other => other,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn atomic_cas_16_libcall(
+        &mut self,
+        addr: VReg,
+        expected: (VReg, VReg),
+        replacement: (VReg, VReg),
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+        old_out: (VReg, VReg),
+        ok_out: VReg,
+    ) {
+        let slot = self.temp_slot(16, 16);
+        self.push(MInst::Store {
+            width: Width::W64,
+            src: virt(expected.0),
+            dst: Amode::Slot { slot, offset: 0 },
+        });
+        self.push(MInst::Store {
+            width: Width::W64,
+            src: virt(expected.1),
+            dst: Amode::Slot { slot, offset: 8 },
+        });
+        let exp_ptr = self.int();
+        self.push(MInst::Lea {
+            dst: virt(exp_ptr),
+            src: Amode::Slot { slot, offset: 0 },
+        });
+        let s_ord = self.imm_reg(Self::atomic_order_code(success));
+        let f_ord = self.imm_reg(Self::atomic_order_code(Self::atomic_failure_order(failure)));
+        let raw = self.int();
+        self.call_extern(
+            "__atomic_compare_exchange_16",
+            &[addr, exp_ptr, replacement.0, replacement.1, s_ord, f_ord],
+            &[],
+            &[raw],
+            &[],
+        );
+        self.push(MInst::Load {
+            width: Width::W64,
+            extend: Extend::None,
+            dst: virt(old_out.0),
+            src: Amode::Slot { slot, offset: 0 },
+        });
+        self.push(MInst::Load {
+            width: Width::W64,
+            extend: Extend::None,
+            dst: virt(old_out.1),
+            src: Amode::Slot { slot, offset: 8 },
+        });
+        self.copy(RegClass::Int, ok_out, raw);
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(ok_out),
+            imm: 1,
+        });
+    }
+
+    pub fn atomic_cas_wide(&mut self, inst: Inst, success: AtomicOrdering, failure: AtomicOrdering, args: [Value; 3]) -> Lowered<()> {
+        if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+            let ptr = self.get_one(args[0])?;
+            let expected = self.get_two(args[1])?;
+            let replacement = self.get_two(args[2])?;
+            let old = self.result(inst, 0).two();
+            let flag = self.result(inst, 1).one();
+            self.atomic_cas_16_libcall(ptr, expected, replacement, success, failure, old, flag);
+            return Ok(());
+        }
         let (expected_lo, expected_hi) = self.get_two(args[1])?;
         let new = self.get_two(args[2])?;
         let amode = self.amode(args[0], 0)?;
@@ -306,7 +397,14 @@ impl Lower<'_> {
         Ok(())
     }
 
-    pub fn atomic_load_wide(&mut self, inst: Inst, addr: Value) -> Lowered<()> {
+    pub fn atomic_load_wide(&mut self, inst: Inst, order: AtomicOrdering, addr: Value) -> Lowered<()> {
+        if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+            let ptr = self.get_one(addr)?;
+            let ord = self.imm_reg(Self::atomic_order_code(order));
+            let (lo, hi) = self.result(inst, 0).two();
+            self.call_extern("__atomic_load_16", &[ptr, ord], &[], &[lo, hi], &[]);
+            return Ok(());
+        }
         let amode = self.amode(addr, 0)?;
         let (lo, hi) = self.result(inst, 0).two();
         let (zero_lo, zero_hi) = (self.imm_reg(0), self.imm_reg(0));
@@ -343,7 +441,14 @@ impl Lower<'_> {
         self.begin(done, &[]);
     }
 
-    pub fn atomic_store_wide(&mut self, args: [Value; 2]) -> Lowered<()> {
+    pub fn atomic_store_wide(&mut self, order: AtomicOrdering, args: [Value; 2]) -> Lowered<()> {
+        if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+            let value = self.get_two(args[0])?;
+            let ptr = self.get_one(args[1])?;
+            let ord = self.imm_reg(Self::atomic_order_code(order));
+            self.call_extern("__atomic_store_16", &[ptr, value.0, value.1, ord], &[], &[], &[]);
+            return Ok(());
+        }
         let value = self.get_two(args[0])?;
         let amode = self.amode(args[1], 0)?;
         let old = (self.int(), self.int());
@@ -351,8 +456,94 @@ impl Lower<'_> {
         Ok(())
     }
 
-    pub fn atomic_rmw_wide(&mut self, inst: Inst, op: nanorust_ir::RmwOp, args: [Value; 2]) -> Lowered<()> {
+    pub fn atomic_rmw_wide(&mut self, inst: Inst, op: nanorust_ir::RmwOp, order: AtomicOrdering, args: [Value; 2]) -> Lowered<()> {
         use nanorust_ir::RmwOp;
+        if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+            let ptr = self.get_one(args[0])?;
+            let value = self.get_two(args[1])?;
+            let (dst_lo, dst_hi) = self.result(inst, 0).two();
+            let direct = match op {
+                RmwOp::Xchg => Some("__atomic_exchange_16"),
+                RmwOp::Add => Some("__atomic_fetch_add_16"),
+                RmwOp::Sub => Some("__atomic_fetch_sub_16"),
+                RmwOp::And => Some("__atomic_fetch_and_16"),
+                RmwOp::Nand => Some("__atomic_fetch_nand_16"),
+                RmwOp::Or => Some("__atomic_fetch_or_16"),
+                RmwOp::Xor => Some("__atomic_fetch_xor_16"),
+                _ => None,
+            };
+            if let Some(name) = direct {
+                let ord = self.imm_reg(Self::atomic_order_code(order));
+                self.call_extern(name, &[ptr, value.0, value.1, ord], &[], &[dst_lo, dst_hi], &[]);
+                return Ok(());
+            }
+            let load_ord = self.imm_reg(Self::atomic_order_code(AtomicOrdering::Relaxed));
+            let cur_lo = self.int();
+            let cur_hi = self.int();
+            self.call_extern("__atomic_load_16", &[ptr, load_ord], &[], &[cur_lo, cur_hi], &[]);
+            let head = self.new_block_id();
+            let done = self.new_block_id();
+            self.s.func.edge(head, &[]);
+            self.push(MInst::Jmp { target: head });
+            self.end();
+            self.begin(head, &[]);
+            let new_lo = self.int();
+            let new_hi = self.int();
+            self.copy(RegClass::Int, new_lo, cur_lo);
+            self.copy(RegClass::Int, new_hi, cur_hi);
+            let scratch = self.int();
+            self.copy(RegClass::Int, scratch, cur_hi);
+            self.push(MInst::Alu {
+                op: AluOp::Cmp,
+                width: Width::W64,
+                dst: virt(cur_lo),
+                src: virt(value.0),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Sbb,
+                width: Width::W64,
+                dst: virt(scratch),
+                src: virt(value.1),
+            });
+            let cond = match op {
+                RmwOp::Smax => Cond::L,
+                RmwOp::Smin => Cond::Ge,
+                RmwOp::Umax => Cond::B,
+                _ => Cond::Ae,
+            };
+            self.push(MInst::Cmov {
+                cond,
+                width: Width::W64,
+                dst: virt(new_lo),
+                src: virt(value.0),
+            });
+            self.push(MInst::Cmov {
+                cond,
+                width: Width::W64,
+                dst: virt(new_hi),
+                src: virt(value.1),
+            });
+            let ok = self.int();
+            self.atomic_cas_16_libcall(ptr, (cur_lo, cur_hi), (new_lo, new_hi), order, order, (cur_lo, cur_hi), ok);
+            self.push(MInst::AluImm {
+                op: AluOp::Cmp,
+                width: Width::W32,
+                dst: virt(ok),
+                imm: 0,
+            });
+            self.s.func.edge(head, &[]);
+            self.s.func.edge(done, &[]);
+            self.push(MInst::Jcc {
+                cond: Cond::E,
+                taken: head,
+                not_taken: done,
+            });
+            self.end();
+            self.begin(done, &[]);
+            self.copy(RegClass::Int, dst_lo, cur_lo);
+            self.copy(RegClass::Int, dst_hi, cur_hi);
+            return Ok(());
+        }
         let value = self.get_two(args[1])?;
         let amode = self.amode(args[0], 0)?;
         let old = (self.int(), self.int());
@@ -442,6 +633,21 @@ impl Lower<'_> {
     }
 
     pub fn lower_wide_divide(&mut self, op: BinaryOp, lo: VReg, hi: VReg, args: [Value; 2]) -> Lowered<()> {
+        if matches!(op, BinaryOp::Udiv | BinaryOp::Urem)
+            && let Some(divisor) = self.const_of(args[1])
+            && divisor != 0
+        {
+            let dividend = self.body.resolve(args[0]);
+            let (left_lo, left_hi) = self.get_two(args[0])?;
+            if op == BinaryOp::Udiv {
+                let (q_lo, q_hi) = self.cached_udiv_wide_const(dividend, left_lo, left_hi, divisor);
+                self.copy(RegClass::Int, lo, q_lo);
+                self.copy(RegClass::Int, hi, q_hi);
+            } else {
+                self.urem_wide_const(lo, hi, dividend, left_lo, left_hi, divisor);
+            }
+            return Ok(());
+        }
         let (left_lo, left_hi) = self.get_two(args[0])?;
         let (right_lo, right_hi) = self.get_two(args[1])?;
         let name = match op {
@@ -452,6 +658,351 @@ impl Lower<'_> {
         };
         self.call_extern(name, &[left_lo, left_hi, right_lo, right_hi], &[], &[lo, hi], &[]);
         Ok(())
+    }
+
+    fn shr_wide_const(&mut self, lo: VReg, hi: VReg, shift: u32) {
+        if shift == 0 {
+            return;
+        }
+        if shift < 64 {
+            self.push(MInst::DoubleShift {
+                op: DoubleShiftOp::Shrd,
+                width: Width::W64,
+                dst: virt(lo),
+                src: virt(hi),
+                amount: shift as u8,
+            });
+            self.push(MInst::Shift {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: virt(hi),
+                amount: shift as u8,
+            });
+        } else if shift == 64 {
+            self.copy(RegClass::Int, lo, hi);
+            self.mov_imm(hi, 0);
+        } else {
+            self.copy(RegClass::Int, lo, hi);
+            self.push(MInst::Shift {
+                op: ShiftOp::Shr,
+                width: Width::W64,
+                dst: virt(lo),
+                amount: (shift - 64) as u8,
+            });
+            self.mov_imm(hi, 0);
+        }
+    }
+
+    fn mulhi_u128_const(&mut self, x_lo: VReg, x_hi: VReg, m: u128) -> (VReg, VReg) {
+        let m_lo = m as u64;
+        let m_hi = (m >> 64) as u64;
+        let m_lo_reg = self.imm_reg(m_lo as i64);
+        let zero = self.imm_reg(0);
+        if m_hi == 0 {
+            let (_, p00h) = self.mul_full(x_lo, m_lo_reg);
+            let (p10l, p10h) = self.mul_full(x_hi, m_lo_reg);
+            self.push(MInst::Alu {
+                op: AluOp::Add,
+                width: Width::W64,
+                dst: virt(p10l),
+                src: virt(p00h),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Adc,
+                width: Width::W64,
+                dst: virt(p10h),
+                src: virt(zero),
+            });
+            let hi = self.imm_reg(0);
+            return (p10h, hi);
+        }
+        let m_hi_reg = self.imm_reg(m_hi as i64);
+        let (_, p00h) = self.mul_full(x_lo, m_lo_reg);
+        let (p01l, p01h) = self.mul_full(x_lo, m_hi_reg);
+        let (p10l, p10h) = self.mul_full(x_hi, m_lo_reg);
+        let (p11l, p11h) = self.mul_full(x_hi, m_hi_reg);
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(p01l),
+            src: virt(p00h),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Adc,
+            width: Width::W64,
+            dst: virt(p01h),
+            src: virt(zero),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(p10l),
+            src: virt(p01l),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Adc,
+            width: Width::W64,
+            dst: virt(p10h),
+            src: virt(zero),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(p11l),
+            src: virt(p01h),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Adc,
+            width: Width::W64,
+            dst: virt(p11h),
+            src: virt(zero),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(p11l),
+            src: virt(p10h),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Adc,
+            width: Width::W64,
+            dst: virt(p11h),
+            src: virt(zero),
+        });
+        (p11l, p11h)
+    }
+
+    fn cached_udiv_wide_const(&mut self, dividend: Value, x_lo: VReg, x_hi: VReg, d: u128) -> (VReg, VReg) {
+        if let Some((blk, val, div, q_lo, q_hi)) = self.last_wide_udiv
+            && blk == self.current_block
+            && val == dividend
+            && div == d
+        {
+            return (q_lo, q_hi);
+        }
+        let (q_lo, q_hi) = self.udiv_wide_const_regs(x_lo, x_hi, d);
+        self.last_wide_udiv = Some((self.current_block, dividend, d, q_lo, q_hi));
+        (q_lo, q_hi)
+    }
+
+    fn udiv_wide_const_regs(&mut self, x_lo: VReg, x_hi: VReg, d: u128) -> (VReg, VReg) {
+        if d == 1 {
+            let q_lo = self.int();
+            let q_hi = self.int();
+            self.copy(RegClass::Int, q_lo, x_lo);
+            self.copy(RegClass::Int, q_hi, x_hi);
+            return (q_lo, q_hi);
+        }
+        if d.is_power_of_two() {
+            let q_lo = self.int();
+            let q_hi = self.int();
+            self.copy(RegClass::Int, q_lo, x_lo);
+            self.copy(RegClass::Int, q_hi, x_hi);
+            self.shr_wide_const(q_lo, q_hi, d.trailing_zeros());
+            return (q_lo, q_hi);
+        }
+        if d >= (1u128 << 127) {
+            let d_lo_reg = self.imm_reg(d as u64 as i64);
+            let d_hi_reg = self.imm_reg((d >> 64) as u64 as i64);
+            let tmp_lo = self.int();
+            let tmp_hi = self.int();
+            self.copy(RegClass::Int, tmp_lo, x_lo);
+            self.copy(RegClass::Int, tmp_hi, x_hi);
+            self.push(MInst::Alu {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: virt(tmp_lo),
+                src: virt(d_lo_reg),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Sbb,
+                width: Width::W64,
+                dst: virt(tmp_hi),
+                src: virt(d_hi_reg),
+            });
+            let byte = self.int();
+            self.push(MInst::Setcc {
+                cond: Cond::Ae,
+                dst: virt(byte),
+            });
+            let q_lo = self.int();
+            self.push(MInst::Extend {
+                signed: false,
+                from: Width::W8,
+                to: Width::W32,
+                dst: virt(q_lo),
+                src: virt(byte),
+            });
+            let q_hi = self.imm_reg(0);
+            return (q_lo, q_hi);
+        }
+        let (m, add, s) = magic_u128(d);
+        let (t_lo, t_hi) = self.mulhi_u128_const(x_lo, x_hi, m);
+        if !add {
+            self.shr_wide_const(t_lo, t_hi, s);
+            return (t_lo, t_hi);
+        }
+        let diff_lo = self.int();
+        let diff_hi = self.int();
+        self.copy(RegClass::Int, diff_lo, x_lo);
+        self.copy(RegClass::Int, diff_hi, x_hi);
+        self.push(MInst::Alu {
+            op: AluOp::Sub,
+            width: Width::W64,
+            dst: virt(diff_lo),
+            src: virt(t_lo),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Sbb,
+            width: Width::W64,
+            dst: virt(diff_hi),
+            src: virt(t_hi),
+        });
+        self.shr_wide_const(diff_lo, diff_hi, 1);
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(diff_lo),
+            src: virt(t_lo),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Adc,
+            width: Width::W64,
+            dst: virt(diff_hi),
+            src: virt(t_hi),
+        });
+        self.shr_wide_const(diff_lo, diff_hi, s - 1);
+        (diff_lo, diff_hi)
+    }
+
+    fn urem_wide_const(&mut self, lo: VReg, hi: VReg, dividend: Value, x_lo: VReg, x_hi: VReg, d: u128) {
+        if d == 1 {
+            self.mov_imm(lo, 0);
+            self.mov_imm(hi, 0);
+            return;
+        }
+        if d.is_power_of_two() {
+            let mask = d - 1;
+            let mask_lo = mask as u64;
+            let mask_hi = (mask >> 64) as u64;
+            self.copy(RegClass::Int, lo, x_lo);
+            if mask_lo != u64::MAX {
+                let m_lo = self.imm_reg(mask_lo as i64);
+                self.push(MInst::Alu {
+                    op: AluOp::And,
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(m_lo),
+                });
+            }
+            if mask_hi == 0 {
+                self.mov_imm(hi, 0);
+            } else {
+                self.copy(RegClass::Int, hi, x_hi);
+                if mask_hi != u64::MAX {
+                    let m_hi = self.imm_reg(mask_hi as i64);
+                    self.push(MInst::Alu {
+                        op: AluOp::And,
+                        width: Width::W64,
+                        dst: virt(hi),
+                        src: virt(m_hi),
+                    });
+                }
+            }
+            return;
+        }
+        if d >= (1u128 << 127) {
+            let d_lo_reg = self.imm_reg(d as u64 as i64);
+            let d_hi_reg = self.imm_reg((d >> 64) as u64 as i64);
+            let diff_lo = self.int();
+            let diff_hi = self.int();
+            self.copy(RegClass::Int, diff_lo, x_lo);
+            self.copy(RegClass::Int, diff_hi, x_hi);
+            self.copy(RegClass::Int, lo, x_lo);
+            self.copy(RegClass::Int, hi, x_hi);
+            self.push(MInst::Alu {
+                op: AluOp::Sub,
+                width: Width::W64,
+                dst: virt(diff_lo),
+                src: virt(d_lo_reg),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Sbb,
+                width: Width::W64,
+                dst: virt(diff_hi),
+                src: virt(d_hi_reg),
+            });
+            self.push(MInst::Cmov {
+                cond: Cond::Ae,
+                width: Width::W64,
+                dst: virt(lo),
+                src: virt(diff_lo),
+            });
+            self.push(MInst::Cmov {
+                cond: Cond::Ae,
+                width: Width::W64,
+                dst: virt(hi),
+                src: virt(diff_hi),
+            });
+            return;
+        }
+        let (q_lo, q_hi) = self.cached_udiv_wide_const(dividend, x_lo, x_hi, d);
+        let d_lo = d as u64;
+        let d_hi = (d >> 64) as u64;
+        let d_lo_reg = self.imm_reg(d_lo as i64);
+        let (p_lo, p_hi) = self.mul_full(q_lo, d_lo_reg);
+        let cross1 = self.int();
+        if let Ok(imm) = i32::try_from(d_lo as i64) {
+            self.push(MInst::ImulImm {
+                width: Width::W64,
+                dst: virt(cross1),
+                src: virt(q_hi),
+                imm,
+            });
+        } else {
+            self.copy(RegClass::Int, cross1, q_hi);
+            self.push(MInst::Imul {
+                width: Width::W64,
+                dst: virt(cross1),
+                src: virt(d_lo_reg),
+            });
+        }
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W64,
+            dst: virt(p_hi),
+            src: virt(cross1),
+        });
+        if d_hi != 0 {
+            let d_hi_reg = self.imm_reg(d_hi as i64);
+            let cross2 = self.int();
+            self.copy(RegClass::Int, cross2, q_lo);
+            self.push(MInst::Imul {
+                width: Width::W64,
+                dst: virt(cross2),
+                src: virt(d_hi_reg),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Add,
+                width: Width::W64,
+                dst: virt(p_hi),
+                src: virt(cross2),
+            });
+        }
+        self.copy(RegClass::Int, lo, x_lo);
+        self.copy(RegClass::Int, hi, x_hi);
+        self.push(MInst::Alu {
+            op: AluOp::Sub,
+            width: Width::W64,
+            dst: virt(lo),
+            src: virt(p_lo),
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Sbb,
+            width: Width::W64,
+            dst: virt(hi),
+            src: virt(p_hi),
+        });
     }
 
     pub fn lower_float_libcall(&mut self, inst: Inst, op_name: &'static str, ty: Type, args: &[Value]) -> Lowered<()> {
@@ -1011,6 +1562,62 @@ impl Lower<'_> {
 
     pub fn rotate_wide(&mut self, op: BinaryOp, lo: VReg, hi: VReg, value: Value, amount: Value) -> Lowered<()> {
         let (src_lo, src_hi) = self.get_two(value)?;
+        if let Some(c) = self.const_of(amount) {
+            let k = (c % 128) as u8;
+            if k == 0 {
+                self.copy(RegClass::Int, lo, src_lo);
+                self.copy(RegClass::Int, hi, src_hi);
+                return Ok(());
+            }
+            if k == 64 {
+                self.copy(RegClass::Int, lo, src_hi);
+                self.copy(RegClass::Int, hi, src_lo);
+                return Ok(());
+            }
+            let (left, shift) = match (op, k < 64) {
+                (BinaryOp::Rotl, true) => (true, k),
+                (BinaryOp::Rotl, false) => (false, 128 - k),
+                (BinaryOp::Rotr, true) => (false, k),
+                (BinaryOp::Rotr, false) => (true, 128 - k),
+                _ => unreachable!(),
+            };
+            if left {
+                self.copy(RegClass::Int, hi, src_hi);
+                self.push(MInst::DoubleShift {
+                    op: DoubleShiftOp::Shld,
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(src_lo),
+                    amount: shift,
+                });
+                self.copy(RegClass::Int, lo, src_lo);
+                self.push(MInst::DoubleShift {
+                    op: DoubleShiftOp::Shld,
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(src_hi),
+                    amount: shift,
+                });
+            } else {
+                self.copy(RegClass::Int, lo, src_lo);
+                self.push(MInst::DoubleShift {
+                    op: DoubleShiftOp::Shrd,
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(src_hi),
+                    amount: shift,
+                });
+                self.copy(RegClass::Int, hi, src_hi);
+                self.push(MInst::DoubleShift {
+                    op: DoubleShiftOp::Shrd,
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(src_lo),
+                    amount: shift,
+                });
+            }
+            return Ok(());
+        }
         let amount_ty = self.value_type(amount);
         let raw = if amount_ty == Type::I128 {
             self.get_two(amount)?.0
@@ -1089,4 +1696,43 @@ impl Lower<'_> {
         });
         Ok(())
     }
+}
+
+fn magic_u128(d: u128) -> (u128, bool, u32) {
+    let nc = u128::MAX - ((u128::MAX % d) + 1);
+    let mut p = 127u32;
+    let two127 = 1u128 << 127;
+    let mut q1 = two127 / nc;
+    let mut r1 = two127 % nc;
+    let mut q2 = (two127 - 1) / d;
+    let mut r2 = (two127 - 1) % d;
+    let mut add = false;
+    loop {
+        p += 1;
+        if r1 >= nc - r1 {
+            q1 = q1.wrapping_mul(2).wrapping_add(1);
+            r1 = r1.wrapping_sub(nc - r1);
+        } else {
+            q1 = q1.wrapping_mul(2);
+            r1 = r1.wrapping_mul(2);
+        }
+        if r2 + 1 >= d - r2 {
+            if q2 >= two127 - 1 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2).wrapping_add(1);
+            r2 = r2.wrapping_add(1).wrapping_sub(d - r2);
+        } else {
+            if q2 >= two127 {
+                add = true;
+            }
+            q2 = q2.wrapping_mul(2);
+            r2 = r2.wrapping_mul(2).wrapping_add(1);
+        }
+        let delta = d - 1 - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    (q2.wrapping_add(1), add, p - 128)
 }

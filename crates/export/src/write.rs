@@ -476,13 +476,13 @@ impl Builder {
         self.list_hash(&mut hasher, list);
         let id = self.rows(S::TyKind);
         assert!(id <= schema::ID_MAX);
-        self.push(S::TyKind, kind as u128);
-        self.push(S::TyA, a as u128);
-        self.push(S::TyB, b as u128);
-        self.push(S::TyC, c as u128);
-        self.push(S::TyList, list as u128);
+        self.push_u8(S::TyKind, kind as u8);
+        self.push_u32(S::TyA, a);
+        self.push_u32(S::TyB, b);
+        self.push_u32(S::TyC, c);
+        self.push_u32(S::TyList, list);
         let hash = hasher.finish();
-        self.push(S::TyHash, hash);
+        self.push_u128(S::TyHash, hash);
         self.ty_hashes.push(hash);
         self.tys.insert(key, id);
         id
@@ -564,24 +564,49 @@ impl Builder {
             return id;
         }
         let id = self.rows(S::ScPrim);
-        self.push(S::ScPrim, prim as u128);
-        self.push(S::ScFlags, flags as u128);
-        self.push(S::ScStart, start);
-        self.push(S::ScEnd, end);
+        self.push_u8(S::ScPrim, prim);
+        self.push_u8(S::ScFlags, flags);
+        self.push_u128(S::ScStart, start);
+        self.push_u128(S::ScEnd, end);
         self.scalars.insert(key, id);
         id
     }
 
+    pub fn clear(&mut self) {
+        for col in &mut self.cols {
+            col.clear();
+        }
+        self.str_slots.fill(EMPTY_SLOT);
+        self.str_count = 0;
+        self.list_slots.fill(EMPTY_SLOT);
+        self.list_count = 0;
+        self.defs.clear();
+        self.def_hashes.clear();
+        self.tys.clear();
+        self.ty_hashes.clear();
+        self.regions.clear();
+        self.region_hashes.clear();
+        self.consts.clear();
+        self.const_hashes.clear();
+        self.preds.clear();
+        self.pred_hashes.clear();
+        self.scalars.clear();
+        self.str("");
+        self.list(&[]);
+    }
+
     pub fn finish(mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
+        self.finish_reusable(krate, stable_crate_id, out);
+    }
+
+    pub fn finish_reusable(&mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
         let krate = self.str(krate);
         let mut by_hash: Vec<u32> = (0..self.def_hashes.len() as u32).collect();
         by_hash.sort_by_key(|&def| self.def_hashes[def as usize]);
-        for def in by_hash {
-            self.push(S::DefByHash, def as u128);
-        }
+        self.push_u32_slice(S::DefByHash, &by_hash);
         let mut impls: Vec<u32> = (0..self.rows(S::ImplDef)).collect();
         impls.sort_by_key(|&row| {
-            let trait_def = self.get(S::ImplTrait, row) as u32;
+            let trait_def = self.get_u32(S::ImplTrait, row);
             let trait_hash = if trait_def == NONE {
                 0
             } else {
@@ -589,12 +614,10 @@ impl Builder {
             };
             (trait_hash, self.get(S::ImplSimple, row), row)
         });
-        for row in impls {
-            self.push(S::ImplOrder, row as u128);
-        }
+        self.push_u32_slice(S::ImplOrder, &impls);
         for (start, target) in CSR.iter().chain(std::iter::once(&CAST_CSR)) {
             let rows = self.rows(*target);
-            self.push(*start, rows as u128);
+            self.push_u32(*start, rows);
         }
         let payload: usize = self.cols.iter().map(|col| col.len() + SECTION_ALIGN_BYTES).sum();
         out.clear();

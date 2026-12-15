@@ -30,9 +30,16 @@ block3:
 }
 
 ; CHECK-LABEL: func f2 "promote_deref_before_loop_store"
-; CHECK: block2:
+; CHECK: block5(
 ; CHECK-NOT: store {{.*}}, [v0 + 8] align 8
-; CHECK: brif {{.*}}, block1(
+; CHECK: load.v128
+; CHECK: vcmpeq.i8x16
+; CHECK: movemask.i8x16
+; CHECK: brif {{.*}}, block5(
+; CHECK: store {{.*}}, [v0 + 8] align 8
+; CHECK: block12(
+; CHECK-NOT: store {{.*}}, [v0 + 8] align 8
+; CHECK: brif {{.*}}, block12(
 ; CHECK: store {{.*}}, [v0 + 8] align 8
 func f2 "promote_deref_before_loop_store" export default c (ptr noalias(16), ptr, i64) -> () {
 block0(v0: ptr, v1: ptr, v2: i64):

@@ -242,10 +242,8 @@ fn vec_reg_by_name(name: &str) -> Option<(u8, u16)> {
         (digits, 128)
     } else if let Some(digits) = name.strip_prefix("ymm") {
         (digits, 256)
-    } else if let Some(digits) = name.strip_prefix("zmm") {
-        (digits, 512)
     } else {
-        return None;
+        (name.strip_prefix("zmm")?, 512)
     };
     let number = digits.parse::<u8>().ok()?;
     (number < 32).then_some((number, bits))

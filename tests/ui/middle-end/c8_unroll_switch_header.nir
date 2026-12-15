@@ -1,0 +1,31 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "switch_header_latch_exit"
+; CHECK: switch
+; CHECK: return
+func f0 "switch_header_latch_exit" export default c (ptr) -> (i64) {
+block0(v0: ptr):
+    v1 = iconst.i64 4
+    v2 = iconst.i64 0
+    jump block1(v2)
+block1(v3: i64):
+    v4 = bitcast.ptr v3
+    v5 = iadd.ptr v0, v4
+    v6 = load.i8 [v5 + 0] align 1
+    v7 = zext.i64 v6
+    switch v7, [34: block3, 92: block4], block2
+block2:
+    v8 = iconst.i64 1
+    v9 = iadd.i64 v3, v8
+    v10 = icmp ult v9, v1
+    brif v10, block1(v9), block5(v9)
+block3:
+    return v3
+block4:
+    v11 = iconst.i64 100
+    v12 = iadd.i64 v3, v11
+    return v12
+block5(v13: i64):
+    return v13
+}

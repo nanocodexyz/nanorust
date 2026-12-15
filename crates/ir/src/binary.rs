@@ -10,8 +10,37 @@ use crate::vector::{ArmOp, Lanes, VectorOp, VectorReduceOp, VectorShiftOp, X86Op
 use std::cell::RefCell;
 use std::fmt;
 
+type WorkerSlab = (Vec<u8>, Vec<(usize, usize, usize)>);
+static ENCODE_WORKER_POOL: std::sync::Mutex<Vec<WorkerSlab>> = std::sync::Mutex::new(Vec::new());
+
+fn take_worker_slab() -> WorkerSlab {
+    if let Ok(mut pool) = ENCODE_WORKER_POOL.lock()
+        && let Some(mut slab) = pool.pop()
+    {
+        slab.0.clear();
+        slab.1.clear();
+        return slab;
+    }
+    (Vec::with_capacity(4096), Vec::new())
+}
+
+fn return_worker_slab(mut slab: WorkerSlab) {
+    slab.0.clear();
+    slab.1.clear();
+    if slab.0.capacity() > 4 * 1024 * 1024 {
+        slab.0 = Vec::new();
+    }
+    if let Ok(mut pool) = ENCODE_WORKER_POOL.lock()
+        && pool.len() < 8
+    {
+        pool.push(slab);
+    }
+}
+
 thread_local! {
     static ENCODE_BODY_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static ENCODE_LOCS_SCRATCH: RefCell<Vec<Option<(usize, usize, usize)>>> = const { RefCell::new(Vec::new()) };
+    static DECODE_BODIES_SCRATCH: RefCell<Vec<Option<(usize, usize)>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub const BINARY_MAGIC: &[u8; 8] = b"NRIRBIN1";
@@ -37,13 +66,6 @@ struct Writer {
 }
 
 impl Writer {
-    fn with_capacity(capacity: usize, loses_flags: bool) -> Writer {
-        Writer {
-            out: Vec::with_capacity(capacity),
-            loses_flags,
-        }
-    }
-
     #[inline(always)]
     fn u8(&mut self, value: u8) {
         self.out.push(value);
@@ -734,62 +756,69 @@ pub fn encode_module_threads_into(module: &Module, threads: usize, out: &mut Vec
     let count = module.funcs.len();
     let chunk = count.div_ceil(threads * 8).clamp(1, BINARY_CHUNK_BODIES_MAX);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut slabs: Vec<Vec<u8>> = Vec::with_capacity(threads);
-    let mut locs: Vec<Option<(usize, usize, usize)>> = vec![None; count];
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut scratch = Writer::with_capacity(4096, loses_flags);
-                    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
-                    loop {
-                        let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
-                        if start >= count {
-                            break;
+    let mut slabs: Vec<WorkerSlab> = Vec::with_capacity(threads);
+    ENCODE_LOCS_SCRATCH.with(|locs_cell| {
+        let mut locs = locs_cell.borrow_mut();
+        locs.clear();
+        locs.resize(count, None);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let (buf, mut ranges) = take_worker_slab();
+                        let mut scratch = Writer { out: buf, loses_flags };
+                        loop {
+                            let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                            if start >= count {
+                                break;
+                            }
+                            for (offset, function) in module.funcs.raw[start..(start + chunk).min(count)].iter().enumerate() {
+                                let Some(body) = &function.body else {
+                                    continue;
+                                };
+                                let begin = scratch.out.len();
+                                scratch.body(body);
+                                ranges.push((start + offset, begin, scratch.out.len()));
+                            }
                         }
-                        for (offset, function) in module.funcs.raw[start..(start + chunk).min(count)].iter().enumerate() {
-                            let Some(body) = &function.body else {
-                                continue;
-                            };
-                            let begin = scratch.out.len();
-                            scratch.body(body);
-                            ranges.push((start + offset, begin, scratch.out.len()));
-                        }
-                    }
-                    (scratch.out, ranges)
+                        (scratch.out, ranges)
+                    })
                 })
-            })
-            .collect();
-        for worker in workers {
-            let (slab, ranges) = worker.join().expect("binary IR worker panicked");
-            let slab_id = slabs.len();
-            for (index, begin, end) in ranges {
-                locs[index] = Some((slab_id, begin, end));
+                .collect();
+            for worker in workers {
+                let slab = worker.join().expect("binary IR worker panicked");
+                let slab_id = slabs.len();
+                for &(index, begin, end) in &slab.1 {
+                    locs[index] = Some((slab_id, begin, end));
+                }
+                slabs.push(slab);
             }
-            slabs.push(slab);
+        });
+        let total: usize = slabs.iter().map(|(buf, _)| buf.len()).sum();
+        let est = total + data_bytes + module.funcs.len() * 80 + 64;
+        if out.capacity() < est {
+            out.reserve(est - out.len());
         }
+        let mut writer = Writer {
+            out: std::mem::take(out),
+            loses_flags,
+        };
+        write_module_header(&mut writer, module);
+        for (index, function) in module.funcs.iter().enumerate() {
+            write_function_meta(&mut writer, function);
+            match locs[index] {
+                None => writer.u8(0),
+                Some((slab_id, begin, end)) => {
+                    writer.u8(1);
+                    writer.bytes(&slabs[slab_id].0[begin..end]);
+                }
+            }
+        }
+        *out = writer.out;
     });
-    let total: usize = slabs.iter().map(Vec::len).sum();
-    let est = total + data_bytes + module.funcs.len() * 80 + 64;
-    if out.capacity() < est {
-        out.reserve(est - out.len());
+    for slab in slabs {
+        return_worker_slab(slab);
     }
-    let mut writer = Writer {
-        out: std::mem::take(out),
-        loses_flags,
-    };
-    write_module_header(&mut writer, module);
-    for (index, function) in module.funcs.iter().enumerate() {
-        write_function_meta(&mut writer, function);
-        match locs[index] {
-            None => writer.u8(0),
-            Some((slab_id, begin, end)) => {
-                writer.u8(1);
-                writer.bytes(&slabs[slab_id][begin..end]);
-            }
-        }
-    }
-    *out = writer.out;
 }
 
 fn map_bodies<T: Send>(count: usize, threads: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -982,7 +1011,7 @@ impl<'a> Reader<'a> {
         let Some(&b) = self.data.get(self.at) else {
             return self.fail("truncated");
         };
-        if (b as usize) < all.len() {
+        if b < 0x80 && (b as usize) < all.len() {
             self.at += 1;
             return Ok(all[b as usize]);
         }
@@ -1481,56 +1510,61 @@ pub fn decode_module_threads(data: &[u8], threads: usize) -> Result<Module, Deco
         }
         return Ok(module);
     }
-    let mut bodies: Vec<Option<(usize, usize)>> = Vec::with_capacity(count);
-    for _ in 0..count {
-        let name = reader.string()?;
-        let sig = reader.sig()?;
-        let linkage = reader.named(Linkage::ALL)?;
-        let visibility = reader.named(Visibility::ALL)?;
-        let target_features = reader.uv()?;
-        let inline = reader.named(InlineHint::ALL)?;
-        let cold = reader.bool()?;
-        let body = match reader.u8()? {
-            0 => None,
-            1 => {
-                let len = reader.len()?;
-                let start = reader.at;
-                reader.at += len;
-                Some((start, len))
-            }
-            _ => return reader.fail("bad body flag"),
-        };
-        bodies.push(body);
-        module.funcs.push(Function {
-            name,
-            sig,
-            linkage,
-            visibility,
-            target_features,
-            inline,
-            cold,
-            body: None,
-        });
-    }
-    if reader.at != data.len() {
-        return reader.fail("trailing bytes");
-    }
-    let decoded: Vec<Result<Option<Body>, DecodeError>> = map_bodies(bodies.len(), threads, |index| {
-        let Some((start, len)) = bodies[index] else {
-            return Ok(None);
-        };
-        let mut body_reader = Reader {
-            data: &data[..start + len],
-            at: start,
-        };
-        let body = body_reader.body()?;
-        if body_reader.at != start + len {
-            return body_reader.fail("body has trailing bytes");
+    DECODE_BODIES_SCRATCH.with(|cell| {
+        let mut bodies = cell.borrow_mut();
+        bodies.clear();
+        bodies.reserve(count);
+        for _ in 0..count {
+            let name = reader.string()?;
+            let sig = reader.sig()?;
+            let linkage = reader.named(Linkage::ALL)?;
+            let visibility = reader.named(Visibility::ALL)?;
+            let target_features = reader.uv()?;
+            let inline = reader.named(InlineHint::ALL)?;
+            let cold = reader.bool()?;
+            let body = match reader.u8()? {
+                0 => None,
+                1 => {
+                    let len = reader.len()?;
+                    let start = reader.at;
+                    reader.at += len;
+                    Some((start, len))
+                }
+                _ => return reader.fail("bad body flag"),
+            };
+            bodies.push(body);
+            module.funcs.push(Function {
+                name,
+                sig,
+                linkage,
+                visibility,
+                target_features,
+                inline,
+                cold,
+                body: None,
+            });
         }
-        Ok(Some(body))
-    });
-    for (function, body) in module.funcs.iter_mut().zip(decoded) {
-        function.body = body?;
-    }
-    Ok(module)
+        if reader.at != data.len() {
+            return reader.fail("trailing bytes");
+        }
+        let bodies_slice = bodies.as_slice();
+        let decoded: Vec<Result<Option<Body>, DecodeError>> = map_bodies(bodies_slice.len(), threads, |index| {
+            let Some((start, len)) = bodies_slice[index] else {
+                return Ok(None);
+            };
+            let mut body_reader = Reader {
+                data: &data[..start + len],
+                at: start,
+            };
+            let body = body_reader.body()?;
+            if body_reader.at != start + len {
+                return body_reader.fail("body has trailing bytes");
+            }
+            Ok(Some(body))
+        });
+        for (function, body) in module.funcs.iter_mut().zip(decoded) {
+            function.body = body?;
+        }
+        Ok(module)
+    })
 }

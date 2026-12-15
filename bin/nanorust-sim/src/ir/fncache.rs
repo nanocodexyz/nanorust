@@ -240,7 +240,7 @@ fn check_threads(seed: u64, module: &Module, context: &KeyContext) -> Result<(),
                 module,
             )
         })?;
-        if compiled != plain || (round == "warm" && cache.hits + cache.unencodable != cache.functions) {
+        if compiled.raw != plain || (round == "warm" && cache.hits + cache.unencodable != cache.functions) {
             return Err(violation(
                 "FncacheThreads",
                 seed,
@@ -248,7 +248,7 @@ fn check_threads(seed: u64, module: &Module, context: &KeyContext) -> Result<(),
                     "{round} {:?} {:?}: {cache:?}, equal {}",
                     context.target,
                     context.opt,
-                    compiled == plain
+                    compiled.raw == plain
                 ),
                 module,
             ));
@@ -794,7 +794,7 @@ fn check_parallel_worker_swarm_stress(seed: u64, stats: &mut Stats) -> Result<()
             let mut s1 = CacheStats::default();
             let fns_1 = generate_functions_threads(&prepared, &context, &store_1, 1, &mut s1)
                 .map_err(|e| violation("SwarmFncache1", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
-            let fobj_1 = nanorust_backend::write_object_owned_with(&prepared, target, fns_1, &empty)
+            let fobj_1 = nanorust_backend::write_object_owned_with(&prepared, target, fns_1.raw, &empty)
                 .map_err(|e| violation("SwarmFncacheObj1", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
 
             let store_par = MemoryStore::default();
@@ -808,7 +808,7 @@ fn check_parallel_worker_swarm_stress(seed: u64, stats: &mut Stats) -> Result<()
             {
                 dup_fn.code[0] ^= 0xff;
             }
-            let fobj_4_cold = nanorust_backend::write_object_owned_with(&prepared, target, fns_4_cold, &empty)
+            let fobj_4_cold = nanorust_backend::write_object_owned_with(&prepared, target, fns_4_cold.raw, &empty)
                 .map_err(|e| violation("SwarmFncacheObj4Cold", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
             if fobj_1 != fobj_4_cold {
                 return Err(violation(
@@ -833,7 +833,7 @@ fn check_parallel_worker_swarm_stress(seed: u64, stats: &mut Stats) -> Result<()
                     &prepared,
                 ));
             }
-            let fobj_8_warm = nanorust_backend::write_object_owned_with(&prepared, target, fns_8_warm, &empty)
+            let fobj_8_warm = nanorust_backend::write_object_owned_with(&prepared, target, fns_8_warm.raw, &empty)
                 .map_err(|e| violation("SwarmFncacheObj8Warm", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
             if fobj_1 != fobj_8_warm {
                 return Err(violation(

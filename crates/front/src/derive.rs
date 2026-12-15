@@ -17,18 +17,26 @@ struct VariantSpec {
     name: String,
     fields: FieldsShape,
     is_default: bool,
+    discriminant: Option<i128>,
 }
 
-pub fn synthesize(source: &str, file: &File) -> Option<String> {
+pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<String>)]>) -> Option<String> {
+    if !source.contains("derive") {
+        return None;
+    }
     let ast = &file.ast;
     let toks = &file.tokens;
+    let src = crate::syn::Src { source, tokens: toks, ast };
     let mut insertions: Vec<(usize, String)> = Vec::new();
     for node in 0..ast.kind.len() {
         let kind = ast.kind[node];
         if kind != N::ItemStruct && kind != N::ItemEnum && kind != N::ItemUnion {
             continue;
         }
-        let traits = collect_derive_traits(source, file, node as u32);
+        if crate::collect::cfg_off(&src, cfg, node as u32) {
+            continue;
+        }
+        let traits = collect_derive_traits(source, file, cfg, node as u32);
         if traits.is_empty() {
             continue;
         }
@@ -59,14 +67,14 @@ pub fn synthesize(source: &str, file: &File) -> Option<String> {
         let name = tok_text(source, file, kw_tok + 1).to_string();
         let generics = parse_generics(source, file, node as u32);
         let has_copy = traits.iter().any(|t| t == "Copy");
-        let mut generated = String::new();
+        let mut generated = String::with_capacity(256);
         if kind == N::ItemStruct {
-            let fields = parse_struct_fields(source, file, node as u32);
+            let fields = parse_struct_fields(source, file, &src, cfg, node as u32);
             for tr in &traits {
                 emit_struct_derive(&mut generated, tr, &name, &generics, &fields, has_copy);
             }
         } else if kind == N::ItemEnum {
-            let variants = parse_enum_variants(source, file, node as u32);
+            let variants = parse_enum_variants(source, file, &src, cfg, node as u32);
             for tr in &traits {
                 emit_enum_derive(&mut generated, tr, &name, &generics, &variants, has_copy);
             }
@@ -141,36 +149,148 @@ fn children_of(file: &File, node: u32) -> crate::syn::SmallChildren {
     src.children(node)
 }
 
-fn collect_derive_traits(source: &str, file: &File, node: u32) -> Vec<String> {
+fn clean_ident(s: &str) -> &str {
+    s.strip_prefix("r#").unwrap_or(s)
+}
+
+fn split_top_level_eq(s: &str) -> &str {
+    let mut depth = 0i32;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth -= 1,
+            '=' if depth == 0 => return s[..i].trim(),
+            _ => {}
+        }
+    }
+    s.trim()
+}
+
+fn matching_paren_byte(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (rel, ch) in s[open..].char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(open + rel);
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= s.len() {
+        let tail = s[start..].trim();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+    }
+    out
+}
+
+fn eval_cfg_str(pred: &str, cfg: Option<&[(String, Option<String>)]>) -> bool {
+    let pred = pred.trim().trim_end_matches(',').trim();
+    if pred == "true" {
+        return true;
+    }
+    if pred == "false" {
+        return false;
+    }
+    let Some(cfg_list) = cfg else {
+        return false;
+    };
+    if let Some(rest) = pred.strip_prefix("all(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return split_top_level_commas(inner).into_iter().all(|p| eval_cfg_str(p, cfg));
+    }
+    if let Some(rest) = pred.strip_prefix("any(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return split_top_level_commas(inner).into_iter().any(|p| eval_cfg_str(p, cfg));
+    }
+    if let Some(rest) = pred.strip_prefix("not(")
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return !eval_cfg_str(inner, cfg);
+    }
+    if let Some((k, v)) = pred.split_once('=') {
+        let key = k.trim();
+        let val = v.trim().trim_matches('"');
+        return cfg_list.iter().any(|(ck, cv)| ck == key && cv.as_deref() == Some(val));
+    }
+    cfg_list.iter().any(|(ck, cv)| ck == pred && cv.is_none())
+}
+
+fn push_derive_list(list_str: &str, out: &mut Vec<String>) {
+    for part in list_str.split(',') {
+        let tr = part.trim().rsplit("::").next().unwrap_or("").trim();
+        if matches!(
+            tr,
+            "Clone" | "Copy" | "Debug" | "PartialEq" | "Eq" | "Hash" | "PartialOrd" | "Ord" | "Default"
+        ) && !out.iter().any(|existing| existing == tr)
+        {
+            out.push(tr.to_string());
+        }
+    }
+}
+
+fn extract_derives_from_attr(inner: &str, cfg: Option<&[(String, Option<String>)]>, out: &mut Vec<String>) {
+    let inner = inner.trim();
+    if let Some(rest) = inner.strip_prefix("cfg_attr")
+        && let Some(open) = rest.find('(')
+        && let Some(close) = matching_paren_byte(rest, open)
+    {
+        let parts = split_top_level_commas(&rest[open + 1..close]);
+        if parts.len() >= 2 && eval_cfg_str(parts[0], cfg) {
+            for attr_part in &parts[1..] {
+                extract_derives_from_attr(attr_part, cfg, out);
+            }
+        }
+        return;
+    }
+    if let Some(open) = inner.find('(')
+        && let Some(close) = matching_paren_byte(inner, open)
+    {
+        let head = inner[..open].trim();
+        let last = head.rsplit("::").next().unwrap_or(head).trim();
+        if last == "derive" {
+            push_derive_list(&inner[open + 1..close], out);
+        }
+    }
+}
+
+fn collect_derive_traits(source: &str, file: &File, cfg: Option<&[(String, Option<String>)]>, node: u32) -> Vec<String> {
     let mut out = Vec::new();
     for child in children_of(file, node) {
         if file.ast.kind[child as usize] != N::Attr {
             continue;
         }
         let text = node_text(source, file, child);
-        let Some(pos) = text.find("derive") else {
-            continue;
-        };
-        let after = &text[pos + "derive".len()..];
-        let Some(open) = after.find('(') else {
-            continue;
-        };
-        let Some(close) = after.rfind(')') else {
-            continue;
-        };
-        if open >= close {
-            continue;
-        }
-        for part in after[open + 1..close].split(',') {
-            let tr = part.trim().rsplit("::").next().unwrap_or("").trim();
-            if matches!(
-                tr,
-                "Clone" | "Copy" | "Debug" | "PartialEq" | "Eq" | "Hash" | "PartialOrd" | "Ord" | "Default"
-            ) && !out.iter().any(|existing| existing == tr)
-            {
-                out.push(tr.to_string());
-            }
-        }
+        let inner = text
+            .trim()
+            .strip_prefix("#[")
+            .or_else(|| text.trim().strip_prefix("#!["))
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(text);
+        extract_derives_from_attr(inner, cfg, &mut out);
     }
     out
 }
@@ -195,14 +315,14 @@ fn parse_generics(source: &str, file: &File, node: u32) -> GenericSpec {
                             arg_names.push(lt);
                         }
                         N::TypeParam => {
-                            let clean = txt.split('=').next().unwrap_or(txt).trim();
+                            let clean = split_top_level_eq(txt);
                             let pname = clean.split(':').next().unwrap_or(clean).trim().to_string();
                             raw_params.push(clean.to_string());
                             type_params.push(pname.clone());
                             arg_names.push(pname);
                         }
                         N::ConstParam => {
-                            let clean = txt.split('=').next().unwrap_or(txt).trim();
+                            let clean = split_top_level_eq(txt);
                             let after_const = clean.strip_prefix("const").unwrap_or(clean).trim();
                             let cname = after_const.split(':').next().unwrap_or(after_const).trim().to_string();
                             raw_params.push(clean.to_string());
@@ -226,12 +346,21 @@ fn parse_generics(source: &str, file: &File, node: u32) -> GenericSpec {
     }
 }
 
-fn parse_struct_fields(source: &str, file: &File, node: u32) -> FieldsShape {
+fn parse_struct_fields(
+    source: &str,
+    file: &File,
+    src: &crate::syn::Src,
+    cfg: Option<&[(String, Option<String>)]>,
+    node: u32,
+) -> FieldsShape {
     let mut named = Vec::new();
     let mut tuple_count = 0usize;
     for child in children_of(file, node) {
         match file.ast.kind[child as usize] {
             N::NamedField => {
+                if crate::collect::cfg_off(src, cfg, child) {
+                    continue;
+                }
                 let lo = file.ast.lo[child as usize] as usize;
                 let hi = file.ast.hi[child as usize] as usize;
                 if let Some(colon) = (lo..hi).find(|&t| file.tokens.kind[t] == T::Colon)
@@ -242,6 +371,9 @@ fn parse_struct_fields(source: &str, file: &File, node: u32) -> FieldsShape {
                 }
             }
             N::TupleField => {
+                if crate::collect::cfg_off(src, cfg, child) {
+                    continue;
+                }
                 tuple_count += 1;
             }
             _ => {}
@@ -252,14 +384,50 @@ fn parse_struct_fields(source: &str, file: &File, node: u32) -> FieldsShape {
     } else if tuple_count > 0 {
         FieldsShape::Tuple(tuple_count)
     } else {
-        FieldsShape::Unit
+        let lo = file.ast.lo[node as usize] as usize;
+        let hi = file.ast.hi[node as usize] as usize;
+        let start = (lo..hi).find(|&t| file.tokens.kind[t] == T::KwStruct).map(|t| t + 1).unwrap_or(lo);
+        let mut has_brace = false;
+        let mut has_paren = false;
+        let mut depth = 0i32;
+        for &tk in file.tokens.kind.iter().take(hi).skip(start) {
+            match tk {
+                T::Lt => depth += 1,
+                T::Gt => depth -= 1,
+                T::OpenBrace if depth <= 0 => {
+                    has_brace = true;
+                    break;
+                }
+                T::OpenParen if depth <= 0 => {
+                    has_paren = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if has_brace {
+            FieldsShape::Named(Vec::new())
+        } else if has_paren {
+            FieldsShape::Tuple(0)
+        } else {
+            FieldsShape::Unit
+        }
     }
 }
 
-fn parse_enum_variants(source: &str, file: &File, node: u32) -> Vec<VariantSpec> {
+fn parse_enum_variants(
+    source: &str,
+    file: &File,
+    src: &crate::syn::Src,
+    cfg: Option<&[(String, Option<String>)]>,
+    node: u32,
+) -> Vec<VariantSpec> {
     let mut out = Vec::new();
     for child in children_of(file, node) {
         if file.ast.kind[child as usize] != N::Variant {
+            continue;
+        }
+        if crate::collect::cfg_off(src, cfg, child) {
             continue;
         }
         let mut is_default = false;
@@ -280,6 +448,9 @@ fn parse_enum_variants(source: &str, file: &File, node: u32) -> Vec<VariantSpec>
                     }
                 }
                 N::NamedField => {
+                    if crate::collect::cfg_off(src, cfg, vc) {
+                        continue;
+                    }
                     let lo = file.ast.lo[vc as usize] as usize;
                     let hi = file.ast.hi[vc as usize] as usize;
                     if let Some(colon) = (lo..hi).find(|&t| file.tokens.kind[t] == T::Colon)
@@ -290,6 +461,9 @@ fn parse_enum_variants(source: &str, file: &File, node: u32) -> Vec<VariantSpec>
                     }
                 }
                 N::TupleField => {
+                    if crate::collect::cfg_off(src, cfg, vc) {
+                        continue;
+                    }
                     tuple_count += 1;
                 }
                 _ => {}
@@ -304,13 +478,53 @@ fn parse_enum_variants(source: &str, file: &File, node: u32) -> Vec<VariantSpec>
             FieldsShape::Named(named)
         } else if tuple_count > 0 {
             FieldsShape::Tuple(tuple_count)
+        } else if name_tok + 1 < hi && file.tokens.kind[name_tok + 1] == T::OpenBrace {
+            FieldsShape::Named(Vec::new())
+        } else if name_tok + 1 < hi && file.tokens.kind[name_tok + 1] == T::OpenParen {
+            FieldsShape::Tuple(0)
         } else {
             FieldsShape::Unit
         };
+        let mut discriminant = None;
+        if matches!(fields, FieldsShape::Unit)
+            && let Some(eq_tok) = (name_tok + 1..hi).find(|&t| file.tokens.kind[t] == T::Eq)
+            && eq_tok + 1 < hi
+        {
+            let neg = file.tokens.kind[eq_tok + 1] == T::Minus;
+            let num_tok = if neg { eq_tok + 2 } else { eq_tok + 1 };
+            if num_tok < hi && file.tokens.kind[num_tok] == T::Int {
+                let raw = tok_text(source, file, num_tok).replace('_', "");
+                let stripped = raw
+                    .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == 'u' || c == 'i')
+                    .trim_end_matches("u8")
+                    .trim_end_matches("i8")
+                    .trim_end_matches("u16")
+                    .trim_end_matches("i16")
+                    .trim_end_matches("u32")
+                    .trim_end_matches("i32")
+                    .trim_end_matches("u64")
+                    .trim_end_matches("i64")
+                    .trim_end_matches("usize")
+                    .trim_end_matches("isize");
+                let parsed = if let Some(h) = stripped.strip_prefix("0x").or_else(|| stripped.strip_prefix("0X")) {
+                    i128::from_str_radix(h, 16).ok()
+                } else if let Some(b) = stripped.strip_prefix("0b").or_else(|| stripped.strip_prefix("0B")) {
+                    i128::from_str_radix(b, 2).ok()
+                } else if let Some(o) = stripped.strip_prefix("0o").or_else(|| stripped.strip_prefix("0O")) {
+                    i128::from_str_radix(o, 8).ok()
+                } else {
+                    stripped.parse::<i128>().ok()
+                };
+                if let Some(v) = parsed {
+                    discriminant = Some(if neg { -v } else { v });
+                }
+            }
+        }
         out.push(VariantSpec {
             name: vname,
             fields,
             is_default,
+            discriminant,
         });
     }
     out
@@ -376,7 +590,7 @@ fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &Generic
         }
         "Clone" => {
             let hdr = impl_header(generics, "core::clone::Clone", name, "core::clone::Clone");
-            let body = if has_copy {
+            let body = if has_copy && generics.type_params.is_empty() {
                 "*self".to_string()
             } else {
                 match fields {
@@ -396,7 +610,8 @@ fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &Generic
         "PartialEq" => {
             let hdr = impl_header(generics, "core::cmp::PartialEq", name, "core::cmp::PartialEq");
             let body = match fields {
-                FieldsShape::Unit => "true".to_string(),
+                FieldsShape::Unit | FieldsShape::Tuple(0) => "true".to_string(),
+                FieldsShape::Named(fs) if fs.is_empty() => "true".to_string(),
                 FieldsShape::Tuple(n) => {
                     let checks: Vec<String> = (0..*n)
                         .map(|i| format!("core::cmp::PartialEq::eq(&self.{i}, &other.{i})"))
@@ -485,10 +700,12 @@ fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &Generic
         }
         "Debug" => {
             let hdr = impl_header(generics, "core::fmt::Debug", name, "core::fmt::Debug");
+            let dname = clean_ident(name);
             let body = match fields {
-                FieldsShape::Unit => format!("__f.write_str(\"{name}\")"),
+                FieldsShape::Unit | FieldsShape::Tuple(0) => format!("__f.write_str(\"{dname}\")"),
+                FieldsShape::Named(fs) if fs.is_empty() => format!("__f.write_str(\"{dname}\")"),
                 FieldsShape::Tuple(n) => {
-                    let mut s = format!("__f.write_str(\"{name}(\")?; ");
+                    let mut s = format!("__f.write_str(\"{dname}(\")?; ");
                     for i in 0..*n {
                         if i > 0 {
                             s.push_str("__f.write_str(\", \")?; ");
@@ -499,14 +716,15 @@ fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &Generic
                     s
                 }
                 FieldsShape::Named(fs) => {
-                    let mut s = format!("__f.write_str(\"{name} {{{{ \")?; ");
+                    let mut s = format!("__f.write_str(\"{dname} {{ \")?; ");
                     for (i, f) in fs.iter().enumerate() {
                         if i > 0 {
                             s.push_str("__f.write_str(\", \")?; ");
                         }
-                        s.push_str(&format!("__f.write_str(\"{f}: \")?; core::fmt::Debug::fmt(&self.{f}, __f)?; "));
+                        let df = clean_ident(f);
+                        s.push_str(&format!("__f.write_str(\"{df}: \")?; core::fmt::Debug::fmt(&self.{f}, __f)?; "));
                     }
-                    s.push_str("__f.write_str(\" }}\")");
+                    s.push_str("__f.write_str(\" }\")");
                     s
                 }
             };
@@ -548,7 +766,7 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
         }
         "Clone" => {
             let hdr = impl_header(generics, "core::clone::Clone", name, "core::clone::Clone");
-            if has_copy {
+            if has_copy && generics.type_params.is_empty() {
                 out.push_str(&format!("{hdr} {{ fn clone(&self) -> Self {{ *self }} }}\n"));
                 return;
             }
@@ -560,6 +778,7 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
             for v in variants {
                 match &v.fields {
                     FieldsShape::Unit => arms.push(format!("Self::{} => Self::{}", v.name, v.name)),
+                    FieldsShape::Tuple(0) => arms.push(format!("Self::{}() => Self::{}()", v.name, v.name)),
                     FieldsShape::Tuple(n) => {
                         let pats: Vec<String> = (0..*n).map(|i| format!("__f{i}")).collect();
                         let exprs: Vec<String> = (0..*n).map(|i| format!("core::clone::Clone::clone(__f{i})")).collect();
@@ -571,9 +790,15 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                             exprs.join(", ")
                         ));
                     }
+                    FieldsShape::Named(fs) if fs.is_empty() => {
+                        arms.push(format!("Self::{} {{}} => Self::{} {{}}", v.name, v.name));
+                    }
                     FieldsShape::Named(fs) => {
-                        let pats: Vec<String> = fs.iter().map(|f| format!("{f}: __f_{f}")).collect();
-                        let exprs: Vec<String> = fs.iter().map(|f| format!("{f}: core::clone::Clone::clone(__f_{f})")).collect();
+                        let pats: Vec<String> = fs.iter().map(|f| format!("{f}: __f_{}", clean_ident(f))).collect();
+                        let exprs: Vec<String> = fs
+                            .iter()
+                            .map(|f| format!("{f}: core::clone::Clone::clone(__f_{})", clean_ident(f)))
+                            .collect();
                         arms.push(format!(
                             "Self::{} {{ {} }} => Self::{} {{ {} }}",
                             v.name,
@@ -599,6 +824,7 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
             for v in variants {
                 match &v.fields {
                     FieldsShape::Unit => arms.push(format!("(Self::{}, Self::{}) => true", v.name, v.name)),
+                    FieldsShape::Tuple(0) => arms.push(format!("(Self::{}(), Self::{}()) => true", v.name, v.name)),
                     FieldsShape::Tuple(n) => {
                         let pa: Vec<String> = (0..*n).map(|i| format!("__a{i}")).collect();
                         let pb: Vec<String> = (0..*n).map(|i| format!("__b{i}")).collect();
@@ -612,10 +838,16 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                             eqs.join(" && ")
                         ));
                     }
+                    FieldsShape::Named(fs) if fs.is_empty() => {
+                        arms.push(format!("(Self::{} {{}}, Self::{} {{}}) => true", v.name, v.name));
+                    }
                     FieldsShape::Named(fs) => {
-                        let pa: Vec<String> = fs.iter().map(|f| format!("{f}: __a_{f}")).collect();
-                        let pb: Vec<String> = fs.iter().map(|f| format!("{f}: __b_{f}")).collect();
-                        let eqs: Vec<String> = fs.iter().map(|f| format!("core::cmp::PartialEq::eq(__a_{f}, __b_{f})")).collect();
+                        let pa: Vec<String> = fs.iter().map(|f| format!("{f}: __a_{}", clean_ident(f))).collect();
+                        let pb: Vec<String> = fs.iter().map(|f| format!("{f}: __b_{}", clean_ident(f))).collect();
+                        let eqs: Vec<String> = fs
+                            .iter()
+                            .map(|f| format!("core::cmp::PartialEq::eq(__a_{}, __b_{})", clean_ident(f), clean_ident(f)))
+                            .collect();
                         arms.push(format!(
                             "(Self::{} {{ {} }}, Self::{} {{ {} }}) => {}",
                             v.name,
@@ -643,6 +875,9 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                 ));
                 return;
             }
+            let has_explicit = variants.iter().any(|v| v.discriminant.is_some());
+            let disc_ty = if has_explicit { "i128" } else { "usize" };
+            let mut next_disc = 0i128;
             let mut disc_arms = Vec::new();
             for (idx, v) in variants.iter().enumerate() {
                 let pat = match &v.fields {
@@ -650,13 +885,20 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                     FieldsShape::Tuple(_) => format!("Self::{}(..)", v.name),
                     FieldsShape::Named(_) => format!("Self::{} {{ .. }}", v.name),
                 };
-                disc_arms.push(format!("{pat} => {idx}usize"));
+                if has_explicit {
+                    let d = v.discriminant.unwrap_or(next_disc);
+                    next_disc = d.wrapping_add(1);
+                    disc_arms.push(format!("{pat} => {d}i128"));
+                } else {
+                    disc_arms.push(format!("{pat} => {idx}usize"));
+                }
             }
             let disc = disc_arms.join(", ");
             let mut cmp_arms = Vec::new();
             for v in variants {
                 match &v.fields {
-                    FieldsShape::Unit => {}
+                    FieldsShape::Unit | FieldsShape::Tuple(0) => {}
+                    FieldsShape::Named(fs) if fs.is_empty() => {}
                     FieldsShape::Tuple(n) => {
                         let pa: Vec<String> = (0..*n).map(|i| format!("__a{i}")).collect();
                         let pb: Vec<String> = (0..*n).map(|i| format!("__b{i}")).collect();
@@ -676,12 +918,13 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                         ));
                     }
                     FieldsShape::Named(fs) => {
-                        let pa: Vec<String> = fs.iter().map(|f| format!("{f}: __a_{f}")).collect();
-                        let pb: Vec<String> = fs.iter().map(|f| format!("{f}: __b_{f}")).collect();
+                        let pa: Vec<String> = fs.iter().map(|f| format!("{f}: __a_{}", clean_ident(f))).collect();
+                        let pb: Vec<String> = fs.iter().map(|f| format!("{f}: __b_{}", clean_ident(f))).collect();
                         let mut body = String::new();
                         for f in fs {
+                            let cf = clean_ident(f);
                             body.push_str(&format!(
-                                "match core::cmp::PartialOrd::partial_cmp(__a_{f}, __b_{f}) {{ core::option::Option::Some(core::cmp::Ordering::Equal) => {{}} __ord => return __ord, }} "
+                                "match core::cmp::PartialOrd::partial_cmp(__a_{cf}, __b_{cf}) {{ core::option::Option::Some(core::cmp::Ordering::Equal) => {{}} __ord => return __ord, }} "
                             ));
                         }
                         body.push_str("core::option::Option::Some(core::cmp::Ordering::Equal)");
@@ -697,7 +940,7 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
             }
             cmp_arms.push("_ => core::option::Option::Some(core::cmp::Ordering::Equal)".to_string());
             out.push_str(&format!(
-                "{hdr} {{ fn partial_cmp(&self, other: &Self) -> core::option::Option<core::cmp::Ordering> {{ let __d0: usize = match self {{ {disc} }}; let __d1: usize = match other {{ {disc} }}; match core::cmp::Ord::cmp(&__d0, &__d1) {{ core::cmp::Ordering::Equal => match (self, other) {{ {} }}, __ord => core::option::Option::Some(__ord) }} }} }}\n",
+                "{hdr} {{ fn partial_cmp(&self, other: &Self) -> core::option::Option<core::cmp::Ordering> {{ let __d0: {disc_ty} = match self {{ {disc} }}; let __d1: {disc_ty} = match other {{ {disc} }}; match core::cmp::Ord::cmp(&__d0, &__d1) {{ core::cmp::Ordering::Equal => match (self, other) {{ {} }}, __ord => core::option::Option::Some(__ord) }} }} }}\n",
                 cmp_arms.join(", ")
             ));
         }
@@ -709,6 +952,9 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                 ));
                 return;
             }
+            let has_explicit = variants.iter().any(|v| v.discriminant.is_some());
+            let disc_ty = if has_explicit { "i128" } else { "usize" };
+            let mut next_disc = 0i128;
             let mut disc_arms = Vec::new();
             for (idx, v) in variants.iter().enumerate() {
                 let pat = match &v.fields {
@@ -716,13 +962,20 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                     FieldsShape::Tuple(_) => format!("Self::{}(..)", v.name),
                     FieldsShape::Named(_) => format!("Self::{} {{ .. }}", v.name),
                 };
-                disc_arms.push(format!("{pat} => {idx}usize"));
+                if has_explicit {
+                    let d = v.discriminant.unwrap_or(next_disc);
+                    next_disc = d.wrapping_add(1);
+                    disc_arms.push(format!("{pat} => {d}i128"));
+                } else {
+                    disc_arms.push(format!("{pat} => {idx}usize"));
+                }
             }
             let disc = disc_arms.join(", ");
             let mut cmp_arms = Vec::new();
             for v in variants {
                 match &v.fields {
-                    FieldsShape::Unit => {}
+                    FieldsShape::Unit | FieldsShape::Tuple(0) => {}
+                    FieldsShape::Named(fs) if fs.is_empty() => {}
                     FieldsShape::Tuple(n) => {
                         let pa: Vec<String> = (0..*n).map(|i| format!("__a{i}")).collect();
                         let pb: Vec<String> = (0..*n).map(|i| format!("__b{i}")).collect();
@@ -742,12 +995,13 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                         ));
                     }
                     FieldsShape::Named(fs) => {
-                        let pa: Vec<String> = fs.iter().map(|f| format!("{f}: __a_{f}")).collect();
-                        let pb: Vec<String> = fs.iter().map(|f| format!("{f}: __b_{f}")).collect();
+                        let pa: Vec<String> = fs.iter().map(|f| format!("{f}: __a_{}", clean_ident(f))).collect();
+                        let pb: Vec<String> = fs.iter().map(|f| format!("{f}: __b_{}", clean_ident(f))).collect();
                         let mut body = String::new();
                         for f in fs {
+                            let cf = clean_ident(f);
                             body.push_str(&format!(
-                                "match core::cmp::Ord::cmp(__a_{f}, __b_{f}) {{ core::cmp::Ordering::Equal => {{}} __ord => return __ord, }} "
+                                "match core::cmp::Ord::cmp(__a_{cf}, __b_{cf}) {{ core::cmp::Ordering::Equal => {{}} __ord => return __ord, }} "
                             ));
                         }
                         body.push_str("core::cmp::Ordering::Equal");
@@ -763,7 +1017,7 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
             }
             cmp_arms.push("_ => core::cmp::Ordering::Equal".to_string());
             out.push_str(&format!(
-                "{hdr} {{ fn cmp(&self, other: &Self) -> core::cmp::Ordering {{ let __d0: usize = match self {{ {disc} }}; let __d1: usize = match other {{ {disc} }}; match core::cmp::Ord::cmp(&__d0, &__d1) {{ core::cmp::Ordering::Equal => match (self, other) {{ {} }}, __ord => __ord }} }} }}\n",
+                "{hdr} {{ fn cmp(&self, other: &Self) -> core::cmp::Ordering {{ let __d0: {disc_ty} = match self {{ {disc} }}; let __d1: {disc_ty} = match other {{ {disc} }}; match core::cmp::Ord::cmp(&__d0, &__d1) {{ core::cmp::Ordering::Equal => match (self, other) {{ {} }}, __ord => __ord }} }} }}\n",
                 cmp_arms.join(", ")
             ));
         }
@@ -781,6 +1035,12 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                     FieldsShape::Unit => {
                         arms.push(format!("Self::{} => core::hash::Hash::hash(&{idx}usize, __state)", v.name));
                     }
+                    FieldsShape::Tuple(0) => {
+                        arms.push(format!("Self::{}() => core::hash::Hash::hash(&{idx}usize, __state)", v.name));
+                    }
+                    FieldsShape::Named(fs) if fs.is_empty() => {
+                        arms.push(format!("Self::{} {{}} => core::hash::Hash::hash(&{idx}usize, __state)", v.name));
+                    }
                     FieldsShape::Tuple(n) => {
                         let pats: Vec<String> = (0..*n).map(|i| format!("__f{i}")).collect();
                         let mut body = format!("core::hash::Hash::hash(&{idx}usize, __state); ");
@@ -790,10 +1050,10 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                         arms.push(format!("Self::{}({}) => {{ {body} }}", v.name, pats.join(", ")));
                     }
                     FieldsShape::Named(fs) => {
-                        let pats: Vec<String> = fs.iter().map(|f| format!("{f}: __f_{f}")).collect();
+                        let pats: Vec<String> = fs.iter().map(|f| format!("{f}: __f_{}", clean_ident(f))).collect();
                         let mut body = format!("core::hash::Hash::hash(&{idx}usize, __state); ");
                         for f in fs {
-                            body.push_str(&format!("core::hash::Hash::hash(__f_{f}, __state); "));
+                            body.push_str(&format!("core::hash::Hash::hash(__f_{}, __state); ", clean_ident(f)));
                         }
                         arms.push(format!("Self::{} {{ {} }} => {{ {body} }}", v.name, pats.join(", ")));
                     }
@@ -814,13 +1074,20 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
             }
             let mut arms = Vec::new();
             for v in variants {
+                let dv = clean_ident(&v.name);
                 match &v.fields {
                     FieldsShape::Unit => {
-                        arms.push(format!("Self::{} => __f.write_str(\"{}\")", v.name, v.name));
+                        arms.push(format!("Self::{} => __f.write_str(\"{dv}\")", v.name));
+                    }
+                    FieldsShape::Tuple(0) => {
+                        arms.push(format!("Self::{}() => __f.write_str(\"{dv}\")", v.name));
+                    }
+                    FieldsShape::Named(fs) if fs.is_empty() => {
+                        arms.push(format!("Self::{} {{}} => __f.write_str(\"{dv}\")", v.name));
                     }
                     FieldsShape::Tuple(n) => {
                         let pats: Vec<String> = (0..*n).map(|i| format!("__f{i}")).collect();
-                        let mut body = format!("__f.write_str(\"{}(\")?; ", v.name);
+                        let mut body = format!("__f.write_str(\"{dv}(\")?; ");
                         for i in 0..*n {
                             if i > 0 {
                                 body.push_str("__f.write_str(\", \")?; ");
@@ -831,15 +1098,16 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
                         arms.push(format!("Self::{}({}) => {{ {body} }}", v.name, pats.join(", ")));
                     }
                     FieldsShape::Named(fs) => {
-                        let pats: Vec<String> = fs.iter().map(|f| format!("{f}: __f_{f}")).collect();
-                        let mut body = format!("__f.write_str(\"{} {{{{ \")?; ", v.name);
+                        let pats: Vec<String> = fs.iter().map(|f| format!("{f}: __f_{}", clean_ident(f))).collect();
+                        let mut body = format!("__f.write_str(\"{dv} {{ \")?; ");
                         for (i, f) in fs.iter().enumerate() {
                             if i > 0 {
                                 body.push_str("__f.write_str(\", \")?; ");
                             }
-                            body.push_str(&format!("__f.write_str(\"{f}: \")?; core::fmt::Debug::fmt(__f_{f}, __f)?; "));
+                            let cf = clean_ident(f);
+                            body.push_str(&format!("__f.write_str(\"{cf}: \")?; core::fmt::Debug::fmt(__f_{cf}, __f)?; "));
                         }
-                        body.push_str("__f.write_str(\" }}\")");
+                        body.push_str("__f.write_str(\" }\")");
                         arms.push(format!("Self::{} {{ {} }} => {{ {body} }}", v.name, pats.join(", ")));
                     }
                 }

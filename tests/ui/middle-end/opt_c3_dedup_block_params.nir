@@ -1,0 +1,25 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "sink" import default c (i64, i64) -> ()
+
+; CHECK-LABEL: func f1 "twin_params"
+; CHECK: jump [[LOOP:block[0-9]+]]([[A:v[0-9]+]], [[B:v[0-9]+]])
+; CHECK: [[LOOP]]([[P:v[0-9]+]]: i64, [[N:v[0-9]+]]: i64):
+; CHECK: call f0([[P]], [[P]])
+; CHECK: return
+func f1 "twin_params" export default c (i64, i64) -> () {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v0, v1)
+block1(v2: i64, v3: i64, v4: i64):
+    call f0(v2, v3)
+    v5 = iconst.i64 3
+    v6 = imul.i64 v2, v5
+    v8 = iconst.i64 1
+    v9 = isub.i64 v4, v8
+    v10 = iconst.i64 0
+    v11 = icmp eq v9, v10
+    brif v11, block2, block1(v6, v6, v9)
+block2:
+    return
+}

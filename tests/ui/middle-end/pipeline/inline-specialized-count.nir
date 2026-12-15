@@ -1,0 +1,270 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f1 "site_1"
+; CHECK-NOT: call
+; CHECK: return
+; CHECK-LABEL: func f8 "site_8"
+; CHECK-NOT: call
+; CHECK: return
+
+func f0 "count_like" local default c (i64, i64) -> (i64) inline {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    jump block1(v1, v2)
+block1(v3: i64, v4: i64):
+    v5 = icmp ult v4, v0
+    brif v5, block2, block3(v3, v4)
+block2:
+    v6 = iconst.i64 -7046029254386353131
+    v7 = imul.i64 v3, v6
+    v8 = bxor.i64 v7, v4
+    v9 = iconst.i64 1
+    v10 = iadd.i64 v4, v9
+    jump block1(v8, v10)
+block3(v11: i64, v12: i64):
+    v13 = iconst.i64 8
+    v14 = icmp ugt v12, v13
+    brif v14, block4, block5
+block5:
+    return v11
+block4:
+    v15 = iadd.i64 v11, v12
+    v16 = bxor.i64 v15, v12
+    v17 = imul.i64 v16, v12
+    v18 = iadd.i64 v17, v12
+    v19 = bxor.i64 v18, v12
+    v20 = imul.i64 v19, v12
+    v21 = iadd.i64 v20, v12
+    v22 = bxor.i64 v21, v12
+    v23 = imul.i64 v22, v12
+    v24 = iadd.i64 v23, v12
+    v25 = bxor.i64 v24, v12
+    v26 = imul.i64 v25, v12
+    v27 = iadd.i64 v26, v12
+    v28 = bxor.i64 v27, v12
+    v29 = imul.i64 v28, v12
+    v30 = iadd.i64 v29, v12
+    v31 = bxor.i64 v30, v12
+    v32 = imul.i64 v31, v12
+    v33 = iadd.i64 v32, v12
+    v34 = bxor.i64 v33, v12
+    v35 = imul.i64 v34, v12
+    v36 = iadd.i64 v35, v12
+    v37 = bxor.i64 v36, v12
+    v38 = imul.i64 v37, v12
+    v39 = iadd.i64 v38, v12
+    v40 = bxor.i64 v39, v12
+    v41 = imul.i64 v40, v12
+    v42 = iadd.i64 v41, v12
+    v43 = bxor.i64 v42, v12
+    v44 = imul.i64 v43, v12
+    v45 = iadd.i64 v44, v12
+    v46 = bxor.i64 v45, v12
+    v47 = imul.i64 v46, v12
+    v48 = iadd.i64 v47, v12
+    v49 = bxor.i64 v48, v12
+    v50 = imul.i64 v49, v12
+    v51 = iadd.i64 v50, v12
+    v52 = bxor.i64 v51, v12
+    v53 = imul.i64 v52, v12
+    v54 = iadd.i64 v53, v12
+    v55 = bxor.i64 v54, v12
+    v56 = imul.i64 v55, v12
+    v57 = iadd.i64 v56, v12
+    v58 = bxor.i64 v57, v12
+    v59 = imul.i64 v58, v12
+    v60 = iadd.i64 v59, v12
+    v61 = bxor.i64 v60, v12
+    v62 = imul.i64 v61, v12
+    v63 = iadd.i64 v62, v12
+    v64 = bxor.i64 v63, v12
+    v65 = imul.i64 v64, v12
+    v66 = iadd.i64 v65, v12
+    v67 = bxor.i64 v66, v12
+    v68 = imul.i64 v67, v12
+    v69 = iadd.i64 v68, v12
+    v70 = bxor.i64 v69, v12
+    v71 = imul.i64 v70, v12
+    v72 = iadd.i64 v71, v12
+    v73 = bxor.i64 v72, v12
+    v74 = imul.i64 v73, v12
+    v75 = iadd.i64 v74, v12
+    v76 = bxor.i64 v75, v12
+    v77 = imul.i64 v76, v12
+    v78 = iadd.i64 v77, v12
+    v79 = bxor.i64 v78, v12
+    v80 = imul.i64 v79, v12
+    v81 = iadd.i64 v80, v12
+    v82 = bxor.i64 v81, v12
+    v83 = imul.i64 v82, v12
+    v84 = iadd.i64 v83, v12
+    v85 = bxor.i64 v84, v12
+    v86 = imul.i64 v85, v12
+    v87 = iadd.i64 v86, v12
+    v88 = bxor.i64 v87, v12
+    v89 = imul.i64 v88, v12
+    v90 = iadd.i64 v89, v12
+    v91 = bxor.i64 v90, v12
+    v92 = imul.i64 v91, v12
+    v93 = iadd.i64 v92, v12
+    v94 = bxor.i64 v93, v12
+    v95 = imul.i64 v94, v12
+    v96 = iadd.i64 v95, v12
+    v97 = bxor.i64 v96, v12
+    v98 = imul.i64 v97, v12
+    v99 = iadd.i64 v98, v12
+    v100 = bxor.i64 v99, v12
+    v101 = imul.i64 v100, v12
+    v102 = iadd.i64 v101, v12
+    v103 = bxor.i64 v102, v12
+    v104 = imul.i64 v103, v12
+    v105 = iadd.i64 v104, v12
+    v106 = bxor.i64 v105, v12
+    v107 = imul.i64 v106, v12
+    v108 = iadd.i64 v107, v12
+    v109 = bxor.i64 v108, v12
+    v110 = imul.i64 v109, v12
+    v111 = iadd.i64 v110, v12
+    v112 = bxor.i64 v111, v12
+    v113 = imul.i64 v112, v12
+    v114 = iadd.i64 v113, v12
+    v115 = bxor.i64 v114, v12
+    v116 = imul.i64 v115, v12
+    v117 = iadd.i64 v116, v12
+    v118 = bxor.i64 v117, v12
+    v119 = imul.i64 v118, v12
+    v120 = iadd.i64 v119, v12
+    v121 = bxor.i64 v120, v12
+    v122 = imul.i64 v121, v12
+    v123 = iadd.i64 v122, v12
+    v124 = bxor.i64 v123, v12
+    v125 = imul.i64 v124, v12
+    v126 = iadd.i64 v125, v12
+    v127 = bxor.i64 v126, v12
+    v128 = imul.i64 v127, v12
+    v129 = iadd.i64 v128, v12
+    v130 = bxor.i64 v129, v12
+    v131 = imul.i64 v130, v12
+    v132 = iadd.i64 v131, v12
+    v133 = bxor.i64 v132, v12
+    v134 = imul.i64 v133, v12
+    return v134
+}
+
+func f1 "site_1" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 1
+    v5 = call f0(v4, v2)
+    v6 = iconst.i64 1
+    v7 = isub.i64 v3, v6
+    brif v7, block1(v5, v7), block2(v5)
+block2(v8: i64):
+    return v8
+}
+
+func f2 "site_2" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 2
+    v5 = call f0(v4, v2)
+    v6 = iconst.i64 1
+    v7 = isub.i64 v3, v6
+    brif v7, block1(v5, v7), block2(v5)
+block2(v8: i64):
+    return v8
+}
+
+func f3 "site_3" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 3
+    v5 = call f0(v4, v2)
+    v6 = iconst.i64 1
+    v7 = isub.i64 v3, v6
+    brif v7, block1(v5, v7), block2(v5)
+block2(v8: i64):
+    return v8
+}
+
+func f4 "site_4" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 4
+    v5 = call f0(v4, v2)
+    v6 = iconst.i64 1
+    v7 = isub.i64 v3, v6
+    brif v7, block1(v5, v7), block2(v5)
+block2(v8: i64):
+    return v8
+}
+
+func f5 "site_5" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 5
+    v5 = call f0(v4, v2)
+    v6 = iconst.i64 1
+    v7 = isub.i64 v3, v6
+    brif v7, block1(v5, v7), block2(v5)
+block2(v8: i64):
+    return v8
+}
+
+func f6 "site_6" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 6
+    v5 = call f0(v4, v2)
+    v6 = iconst.i64 1
+    v7 = isub.i64 v3, v6
+    brif v7, block1(v5, v7), block2(v5)
+block2(v8: i64):
+    return v8
+}
+
+func f7 "site_7" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 7
+    v5 = call f0(v4, v2)
+    v6 = iconst.i64 1
+    v7 = isub.i64 v3, v6
+    brif v7, block1(v5, v7), block2(v5)
+block2(v8: i64):
+    return v8
+}
+
+func f8 "site_8" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 8
+    v5 = call f0(v4, v2)
+    v6 = iconst.i64 1
+    v7 = isub.i64 v3, v6
+    brif v7, block1(v5, v7), block2(v5)
+block2(v8: i64):
+    return v8
+}
+
+func f9 "site_9" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = iconst.i64 9
+    v5 = call f0(v4, v2)
+    v6 = iconst.i64 1
+    v7 = isub.i64 v3, v6
+    brif v7, block1(v5, v7), block2(v5)
+block2(v8: i64):
+    return v8
+}

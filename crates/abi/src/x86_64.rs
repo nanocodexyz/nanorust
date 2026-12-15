@@ -1,6 +1,7 @@
-use crate::{FRAME_ALIGN_MAX_BYTES, Lowered, take_first_free, unsupported};
+use crate::{Lowered, take_first_free, unsupported};
 use nanorust_ir::{AbiParam, CallConv, ParamKind, Type};
 
+pub const FRAME_ALIGN_MAX_BYTES: u32 = 1 << 29;
 pub const RAX: u8 = 0;
 pub const RCX: u8 = 1;
 pub const RDX: u8 = 2;

@@ -1,0 +1,60 @@
+; RUN: %nanorust-ir opt "%s" > "%t.speed.nir"
+; RUN: %FileCheck "%s" --check-prefix=SPEED --input-file="%t.speed.nir"
+; RUN: %nanorust-ir opt --size "%s" > "%t.size.nir"
+; RUN: %FileCheck "%s" --check-prefix=SIZE --input-file="%t.size.nir"
+
+func f0 "memcmp" import default c (ptr, ptr, ptr) -> (i32)
+
+; SPEED-LABEL: func f1 "cmp20_order"
+; SPEED-NOT: call f0
+; SPEED: load.i64
+; SPEED: bswap.i64
+; SPEED: return
+; SIZE-LABEL: func f1 "cmp20_order"
+; SIZE: call f0
+; SIZE: return
+func f1 "cmp20_order" export default c (ptr, ptr) -> (i32) {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.ptr 20
+    v3 = call f0(v0, v1, v2)
+    return v3
+}
+
+; SPEED-LABEL: func f2 "select_eq_sext"
+; SPEED-NOT: select
+; SPEED: sext.i64
+; SPEED: return
+func f2 "select_eq_sext" export default c (i32) -> (i64) {
+block0(v0: i32):
+    v1 = iconst.i32 0
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v1
+    v4 = sext.i64 v0
+    v5 = select.i64 v3, v2, v4
+    return v5
+}
+
+; SPEED-LABEL: func f3 "niche_select_ptr_collapse"
+; SPEED-NOT: select
+; SPEED: load.i8
+; SPEED: brif
+; SPEED: return
+func f3 "niche_select_ptr_collapse" export default c (ptr, i64) -> (i64) {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.ptr 0
+    v4 = load.i8 [v0 + 0] align 1
+    v5 = select.i64 v4, v1, v2
+    v6 = select.ptr v4, v0, v3
+    v7 = bitcast.i64 v6
+    v8 = select.i64 v7, v5, v2
+    v9 = select.ptr v7, v6, v3
+    brif v9, block1, block2
+block1:
+    v10 = load.i8 [v9 + 0] align 1
+    v11 = zext.i64 v10
+    v12 = iadd.i64 v8, v11
+    return v12
+block2:
+    return v2
+}

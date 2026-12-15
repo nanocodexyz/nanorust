@@ -350,7 +350,17 @@ impl Meet {
         if remaining_ms == 0 || self.polls >= MEET_POLLS_MAX {
             return self.finish(Step::Compile { leased: false });
         }
-        let millis = self.backoff_ms.min(retry_ms.max(MEET_POLL_MILLISECONDS_MIN)).min(remaining_ms);
+        let jitter_ms = if self.backoff_ms >= 8 {
+            let quarter = self.backoff_ms / 4;
+            let hash = mono_ms.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58;
+            hash.min(quarter)
+        } else {
+            0
+        };
+        let millis = (self.backoff_ms + jitter_ms)
+            .min(retry_ms.max(MEET_POLL_MILLISECONDS_MIN))
+            .min(MEET_POLL_MILLISECONDS_MAX)
+            .min(remaining_ms);
         assert!(millis > 0);
         self.backoff_ms = (self.backoff_ms * 2).min(MEET_POLL_MILLISECONDS_MAX);
         self.polls += 1;

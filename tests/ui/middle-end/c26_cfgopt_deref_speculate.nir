@@ -1,0 +1,35 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "tuple_lt_if_convert"
+; CHECK-NOT: brif
+; CHECK: select.i8
+func f0 "tuple_lt_if_convert" export default c (ptr, ptr) -> (i8) {
+block0(v0: ptr, v1: ptr):
+    v2 = load.i64 [v0 + 0] align 8
+    v3 = load.i64 [v1 + 0] align 8
+    v4 = load.i64 [v0 + 8] align 8
+    v5 = load.i64 [v1 + 8] align 8
+    v6 = iconst.i8 1
+    v7 = iconst.i8 0
+    v8 = icmp eq v2, v3
+    brif v8, block1, block2
+block1:
+    v9 = load.i64 [v0 + 8] align 8
+    v10 = load.i64 [v1 + 8] align 8
+    v11 = icmp ult v9, v10
+    v12 = select.i8 v11, v6, v7
+    jump block3(v12)
+block2:
+    v13 = icmp ult v2, v3
+    v14 = select.i8 v13, v6, v7
+    jump block3(v14)
+block3(v15: i8):
+    v16 = load.i64 [v0 + 8] align 8
+    v17 = load.i64 [v1 + 8] align 8
+    v18 = iadd.i64 v4, v5
+    v19 = iadd.i64 v16, v17
+    v20 = icmp eq v18, v19
+    v21 = select.i8 v20, v15, v7
+    return v21
+}

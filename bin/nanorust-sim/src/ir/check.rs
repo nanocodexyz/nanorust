@@ -745,9 +745,9 @@ block0(v0: i64):
                     reproducer: Some(print_module(&module)),
                 }
             })?;
-        for (idx, func) in compiled.iter_enumerated() {
+        for (idx, func) in compiled.iter().enumerate() {
             let Some(func) = func else { continue };
-            let name = &module.funcs[idx].name;
+            let name = &module.funcs[FuncId::new(idx)].name;
             let words: Vec<u32> = func
                 .code
                 .as_chunks::<4>()
@@ -797,6 +797,9 @@ pub fn check_native(seed: u64, settings: &crate::programs::Settings, stats: &mut
     super::workloads::check_wide_memops(seed, settings, stats)?;
     super::workloads::check_nullable_noalias(seed, settings, stats)?;
     super::workloads::check_debug_non_rpo_liveness(seed, settings, stats)?;
+    super::workloads::check_brif_chains(seed, settings, stats)?;
+    super::workloads::check_unsigned_reduces(seed, settings, stats)?;
+    super::workloads::check_select_flags(seed, settings, stats)?;
     crate::link_gc::check_parallel_link_small_sections(seed, stats)?;
     let mut generated = generate(seed);
     host_lse(seed, &mut generated.module);

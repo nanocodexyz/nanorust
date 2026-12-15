@@ -11,7 +11,10 @@ use nanorust_ir::{Signature, Type};
 use crate::archive;
 use crate::eh::RegisteredEhFrames;
 use crate::mem::{ARENA_BYTES_DEFAULT, Arena, NearAllocation, page_bytes};
-use crate::runtime::{SharedLib, TlsDesc, builtin_symbol, cleanup_tls_for_engine, dlsym_default};
+use crate::runtime::{
+    SharedLib, TLS_KIND_EXTERNAL_DLSYM, TLS_KIND_EXTERNAL_TPOFF, TLS_KIND_LOCAL, TlsDesc, builtin_symbol, cleanup_tls_for_engine,
+    dlsym_default, dlsym_default_handle,
+};
 use crate::table::{IntMap, OwnedSymTable, StrMap, StrSet, read_cstr_ascii_fast};
 use crate::trampoline::{CallFrame, PLT_STUB_BYTES, cached_invoke_trampoline, write_plt_stub};
 use crate::{JitError, check_call_signature, pack_call_frame, unpack_call_frame};
@@ -1709,12 +1712,19 @@ pub struct ElfModule {
     symbols_compat: OnceLock<BTreeMap<String, ElfSymbolInfo>>,
     stats: ElfStats,
     tls_engine_id: Option<u64>,
+    tls_range: Option<(usize, usize)>,
+    _tls_ext_names: Vec<CString>,
+    requires_main_thread: bool,
 }
 
 unsafe impl Send for ElfModule {}
 unsafe impl Sync for ElfModule {}
 
 impl ElfModule {
+    pub fn requires_main_thread(&self) -> bool {
+        self.requires_main_thread
+    }
+
     pub fn load(bytes: &[u8]) -> Result<ElfModule, JitError> {
         let empty = BTreeMap::new();
         Self::load_objects(&[bytes], &empty)
@@ -2621,11 +2631,13 @@ impl ElfModule {
         let mut ext_cache: StrMap<'a, usize> = StrMap::new();
         let tls_engine_id = has_tls.then(|| NEXT_ELF_TLS_ID.fetch_add(1, Ordering::Relaxed));
         let mut tls_map: BTreeMap<(usize, usize, bool), usize> = BTreeMap::new();
+        let mut tls_ext_names: Vec<CString> = Vec::new();
         let mut tls_ld_desc: Option<usize> = None;
         let mut got_used = 0usize;
         let mut plt_used = 0usize;
         let mut tls_used = 0usize;
         let mut relocs_applied = 0usize;
+        let mut uses_local_tpoff = false;
         let got_base_addr = got_ptr as usize;
 
         let mut alloc_got_word = |word: usize| -> usize {
@@ -2848,19 +2860,42 @@ impl ElfModule {
                             let data_id = tls_used as u32;
                             tls_used += 1;
                             let desc = if is_external {
-                                let tpoff = (sym_addr as isize).wrapping_sub(tp as isize);
-                                TlsDesc {
-                                    engine_id: 0,
-                                    data_id: 0,
-                                    init_len: 0,
-                                    init_ptr: tpoff as usize as *const u8,
+                                let ext_handle = shared_libs
+                                    .iter()
+                                    .find_map(|lib| lib.dlsym(sym.name).map(|_| lib.handle()))
+                                    .or_else(|| dlsym_default_handle(sym.name).map(|(_, handle)| handle));
+                                if let Some(handle) = ext_handle
+                                    && let Ok(c_name) = CString::new(sym.name)
+                                {
+                                    let name_ptr = c_name.as_ptr() as *const u8;
+                                    tls_ext_names.push(c_name);
+                                    TlsDesc {
+                                        engine_id: eng_id,
+                                        data_id,
+                                        kind: TLS_KIND_EXTERNAL_DLSYM,
+                                        init_len: 0,
+                                        init_ptr: name_ptr,
+                                        handle: handle.cast(),
+                                    }
+                                } else {
+                                    let tpoff = (sym_addr as isize).wrapping_sub(tp as isize);
+                                    TlsDesc {
+                                        engine_id: 0,
+                                        data_id: 0,
+                                        kind: TLS_KIND_EXTERNAL_TPOFF,
+                                        init_len: 0,
+                                        init_ptr: tpoff as usize as *const u8,
+                                        handle: std::ptr::null_mut(),
+                                    }
                                 }
                             } else {
                                 TlsDesc {
                                     engine_id: eng_id,
                                     data_id,
+                                    kind: TLS_KIND_LOCAL,
                                     init_len: tls_len as u32,
                                     init_ptr: sym_addr as *const u8,
+                                    handle: std::ptr::null_mut(),
                                 }
                             };
                             unsafe { desc_ptr.write(desc) };
@@ -2874,7 +2909,7 @@ impl ElfModule {
                             delta,
                         })?;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                         }
                     }
                     R_X86_64_TLSLD => {
@@ -2888,8 +2923,10 @@ impl ElfModule {
                                 desc_ptr.write(TlsDesc {
                                     engine_id: eng_id,
                                     data_id: u32::MAX,
+                                    kind: TLS_KIND_LOCAL,
                                     init_len: tls_size.max(1) as u32,
                                     init_ptr: tls_base as *const u8,
+                                    handle: std::ptr::null_mut(),
                                 });
                             }
                             let addr = desc_ptr as usize;
@@ -2902,7 +2939,7 @@ impl ElfModule {
                             delta,
                         })?;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                         }
                     }
                     R_X86_64_DTPOFF32 => {
@@ -2912,13 +2949,13 @@ impl ElfModule {
                             delta: sym_off,
                         })?;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                         }
                     }
                     R_X86_64_DTPOFF64 => {
                         let val = (sym_addr.wrapping_sub(tls_base) as i64).wrapping_add(rela.addend) as u64;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                         }
                     }
                     R_X86_64_16 => {
@@ -3005,6 +3042,11 @@ impl ElfModule {
                         }
                     }
                     R_X86_64_GOTTPOFF => {
+                        if (tls_size > 0 && sym_addr >= tls_base && sym_addr <= tls_base.saturating_add(tls_size))
+                            || (is_external && shared_libs.iter().any(|lib| lib.dlsym(sym.name).is_some()))
+                        {
+                            uses_local_tpoff = true;
+                        }
                         let tpoff = (sym_addr as i64).wrapping_sub(tp as i64);
                         let slot_addr = if let Some(&slot) = tpoff_got_map.get(tpoff as u64) {
                             slot
@@ -3023,19 +3065,29 @@ impl ElfModule {
                         }
                     }
                     R_X86_64_TPOFF32 => {
+                        if (tls_size > 0 && sym_addr >= tls_base && sym_addr <= tls_base.saturating_add(tls_size))
+                            || (is_external && shared_libs.iter().any(|lib| lib.dlsym(sym.name).is_some()))
+                        {
+                            uses_local_tpoff = true;
+                        }
                         let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64);
                         let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
                             offset: rela.offset as u32,
                             delta,
                         })?;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 4);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 4);
                         }
                     }
                     R_X86_64_TPOFF64 => {
+                        if (tls_size > 0 && sym_addr >= tls_base && sym_addr <= tls_base.saturating_add(tls_size))
+                            || (is_external && shared_libs.iter().any(|lib| lib.dlsym(sym.name).is_some()))
+                        {
+                            uses_local_tpoff = true;
+                        }
                         let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64) as u64;
                         unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), place as *mut u8, 8);
+                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_place as *mut u8, 8);
                         }
                     }
                     other => {
@@ -3307,6 +3359,9 @@ impl ElfModule {
             symbols_compat: OnceLock::new(),
             stats,
             tls_engine_id,
+            tls_range: (tls_size > 0).then_some((tls_base, tls_base.saturating_add(tls_size))),
+            _tls_ext_names: tls_ext_names,
+            requires_main_thread: uses_local_tpoff,
         })
     }
 
@@ -3627,6 +3682,8 @@ impl ElfModule {
         };
         let mut ext_cache: StrMap<'_, usize> = StrMap::new();
         let tp = nanorust_sys::thread_pointer();
+        let tls_range = self.tls_range;
+        let mut patch_uses_local_tpoff = false;
         let mut got_used = 0usize;
         let mut plt_used = 0usize;
         let mut relocs_applied = 0usize;
@@ -3772,6 +3829,11 @@ impl ElfModule {
                             unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                         }
                         R_X86_64_GOTTPOFF => {
+                            if (tls_range.is_some_and(|(tls_lo, tls_hi)| sym_addr >= tls_lo && sym_addr <= tls_hi))
+                                || (is_external && self.shared_libs.iter().any(|lib| lib.dlsym(sym.name).is_some()))
+                            {
+                                patch_uses_local_tpoff = true;
+                            }
                             let tpoff = (sym_addr as i64).wrapping_sub(tp as i64);
                             let slot_addr = if let Some(&slot) = tpoff_got_map.get(tpoff as u64) {
                                 slot
@@ -3788,6 +3850,11 @@ impl ElfModule {
                             unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                         }
                         R_X86_64_TPOFF32 => {
+                            if (tls_range.is_some_and(|(tls_lo, tls_hi)| sym_addr >= tls_lo && sym_addr <= tls_hi))
+                                || (is_external && self.shared_libs.iter().any(|lib| lib.dlsym(sym.name).is_some()))
+                            {
+                                patch_uses_local_tpoff = true;
+                            }
                             let delta = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64);
                             let val = i32::try_from(delta).map_err(|_| JitError::RelocOutOfRange {
                                 offset: rela.offset as u32,
@@ -3796,6 +3863,11 @@ impl ElfModule {
                             unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 4) };
                         }
                         R_X86_64_TPOFF64 => {
+                            if (tls_range.is_some_and(|(tls_lo, tls_hi)| sym_addr >= tls_lo && sym_addr <= tls_hi))
+                                || (is_external && self.shared_libs.iter().any(|lib| lib.dlsym(sym.name).is_some()))
+                            {
+                                patch_uses_local_tpoff = true;
+                            }
                             let val = (sym_addr as i64).wrapping_add(rela.addend).wrapping_sub(tp as i64) as u64;
                             unsafe { std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), write_ptr, 8) };
                         }
@@ -3813,6 +3885,9 @@ impl ElfModule {
                     Ok(())
                 })?;
             }
+        }
+        if patch_uses_local_tpoff {
+            self.requires_main_thread = true;
         }
         {
             let PatchScratch {

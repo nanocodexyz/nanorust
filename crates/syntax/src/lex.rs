@@ -784,6 +784,22 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn line_doc(&self, at: usize) -> Option<T> {
+        match self.byte(at + 2) {
+            b'!' => Some(T::DocInnerLine),
+            b'/' if self.byte(at + 3) != b'/' => Some(T::DocOuterLine),
+            _ => None,
+        }
+    }
+
+    fn block_doc(&self, at: usize) -> Option<T> {
+        match self.byte(at + 2) {
+            b'!' => Some(T::DocInnerBlock),
+            b'*' if !matches!(self.byte(at + 3), b'*' | b'/') => Some(T::DocOuterBlock),
+            _ => None,
+        }
+    }
+
     #[inline(always)]
     fn block_comment(&mut self, errors: &mut Vec<LexError>, start: usize, find_either: impl Fn(&[u8], usize, u8, u8) -> usize) {
         let src = self.src;
@@ -1246,15 +1262,29 @@ unsafe fn lex_kernel<S: TokenSink, C: Scanner>(
     if src.starts_with("\u{feff}".as_bytes()) {
         lx.pos = 3;
     }
-    if src[lx.pos..].starts_with(b"#!") {
-        let rest = &src[lx.pos + 2..];
-        let first = rest.iter().position(|b| !b.is_ascii_whitespace()).map(|at| rest[at]);
-        if first != Some(b'[') {
-            lx.pos = unsafe { scanner.find_byte(src, lx.pos, b'\n') };
-        }
-    }
     let find_byte = |s: &[u8], a: usize, b: u8| unsafe { scanner.find_byte(s, a, b) };
     let find_either = |s: &[u8], a: usize, b: u8, c: u8| unsafe { scanner.find_either(s, a, b, c) };
+    if src[lx.pos..].starts_with(b"#!") {
+        let start = lx.pos;
+        lx.pos += 2;
+        loop {
+            let at = lx.pos;
+            match lx.byte(at) {
+                b'[' => {
+                    lx.pos = start;
+                    break;
+                }
+                b if CLASS[b as usize] == C_SPACE => lx.pos = unsafe { scanner.skip_spaces(src, at + 1) },
+                b if b >= 0x80 && is_unicode_space(decode(src, at).0) => lx.pos += decode(src, at).1,
+                b'/' if lx.byte(at + 1) == b'/' && lx.line_doc(at).is_none() => lx.pos = find_byte(src, at, b'\n'),
+                b'/' if lx.byte(at + 1) == b'*' && lx.block_doc(at).is_none() => lx.block_comment(&mut Vec::new(), at, find_either),
+                _ => {
+                    lx.pos = find_byte(src, start, b'\n');
+                    break;
+                }
+            }
+        }
+    }
     let block_limit = src.len().saturating_sub(BLOCK_SLACK_BYTES);
     while lx.pos < src.len() {
         let mut pos = lx.pos;
@@ -1288,28 +1318,14 @@ unsafe fn lex_kernel<S: TokenSink, C: Scanner>(
             }
             C_SLASH => match lx.byte(start + 1) {
                 b'/' => {
-                    let end = find_byte(src, start, b'\n');
-                    lx.pos = end;
-                    let third = lx.byte(start + 2);
-                    if third == b'/' && lx.byte(start + 3) != b'/' && start + 2 < end {
-                        T::DocOuterLine
-                    } else if third == b'!' && start + 2 < end {
-                        T::DocInnerLine
-                    } else {
-                        continue;
-                    }
+                    lx.pos = find_byte(src, start, b'\n');
+                    let Some(kind) = lx.line_doc(start) else { continue };
+                    kind
                 }
                 b'*' => {
                     lx.block_comment(errors, start, find_either);
-                    let third = lx.byte(start + 2);
-                    let fourth = lx.byte(start + 3);
-                    if third == b'*' && fourth != b'*' && fourth != b'/' && lx.pos - start >= 5 {
-                        T::DocOuterBlock
-                    } else if third == b'!' && lx.pos - start >= 4 {
-                        T::DocInnerBlock
-                    } else {
-                        continue;
-                    }
+                    let Some(kind) = lx.block_doc(start) else { continue };
+                    kind
                 }
                 _ => {
                     lx.pos += 1;

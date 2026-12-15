@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod cas_core;
 pub mod compare;
 pub mod depinfo;
 pub mod derive;
@@ -9,6 +10,7 @@ pub mod journal;
 pub mod json;
 pub mod key;
 pub mod layout;
+pub mod lz4;
 pub mod meet;
 pub mod node;
 pub mod policy;

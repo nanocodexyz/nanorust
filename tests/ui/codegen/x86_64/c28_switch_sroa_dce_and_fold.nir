@@ -1,0 +1,62 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK: file format elf64-x86-64
+
+func f0 "ext_sink" import default c (i64) -> (i64)
+
+; CHECK-LABEL: <switch_sroa_merge>:
+; CHECK: retq
+func f1 "switch_sroa_merge" export default c (i32, i64, i64) -> (i64) {
+    ss0 = slot 8 align 8
+    ss1 = slot 8 align 8
+block0(v0: i32, v1: i64, v2: i64):
+    v3 = stack_addr ss0 + 0
+    v4 = stack_addr ss1 + 0
+    store v1, [v3 + 0] align 8
+    store v2, [v4 + 0] align 8
+    v5 = iconst.i32 1
+    v6 = icmp eq v0, v5
+    brif v6, block5, block1
+block1:
+    v7 = iconst.i32 2
+    v8 = icmp eq v0, v7
+    brif v8, block5, block2
+block2:
+    v9 = iconst.i32 3
+    v10 = icmp eq v0, v9
+    brif v10, block5, block3
+block3:
+    v11 = iconst.i32 4
+    v12 = icmp eq v0, v11
+    brif v12, block5, block4
+block4:
+    v13 = iconst.i64 99
+    store v13, [v3 + 0] align 8
+    jump block5
+block5:
+    v14 = load.i64 [v3 + 0] align 8
+    v15 = load.i64 [v4 + 0] align 8
+    v16 = iadd.i64 v14, v15
+    return v16
+}
+
+; CHECK-LABEL: <sub_and_mask_fold>:
+; CHECK-NOT: sub
+; CHECK: andq
+; CHECK: retq
+func f2 "sub_and_mask_fold" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 7
+    v2 = band.i64 v0, v1
+    v3 = isub.i64 v0, v2
+    return v3
+}
+
+; CHECK-LABEL: <got_direct_tail_call>:
+; CHECK: jmpq *(%rip)
+func f3 "got_direct_tail_call" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = call f0(v0)
+    return v1
+}

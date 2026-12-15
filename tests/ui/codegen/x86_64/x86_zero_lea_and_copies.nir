@@ -1,0 +1,35 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+func f0 "sink4" import default c (i64, i64, i64, i64) -> (i64)
+
+; CHECK: file format elf64-x86-64
+; CHECK-LABEL: <init_small_consts>:
+; CHECK-NOT: leal 0x1(
+; CHECK-NOT: leaq 0x1(
+; CHECK: movl $0x1
+; CHECK: movl $0x2
+; CHECK: jmp
+func f1 "init_small_consts" export default c () -> (i64) {
+block0:
+    v0 = iconst.i64 0
+    v1 = iconst.i64 1
+    v2 = iconst.i64 1
+    v3 = iconst.i64 2
+    v4 = call f0(v0, v1, v2, v3)
+    return v4
+}
+
+; CHECK-LABEL: <zero_base_add>:
+; CHECK-NOT: leal
+; CHECK-NOT: leaq
+; CHECK-NOT: addq
+; CHECK: movl $0x5, %eax
+; CHECK: retq
+func f2 "zero_base_add" export default c () -> (i64) {
+block0:
+    v0 = iconst.i64 0
+    v1 = iconst.i64 5
+    v2 = iadd.i64 v0, v1
+    return v2
+}

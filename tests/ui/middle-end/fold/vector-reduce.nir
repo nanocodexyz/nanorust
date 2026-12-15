@@ -46,7 +46,7 @@ block0:
 }
 
 ; CHECK-LABEL: "splat_or"
-; CHECK: splat.i32x4
+; CHECK: iconst.v128
 ; CHECK-NOT: vreduce
 ; CHECK: [[R:v[0-9]+]] = iconst.i32 1431655765
 ; CHECK-NEXT: return [[R]]

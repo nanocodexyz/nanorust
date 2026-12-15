@@ -60,6 +60,21 @@ impl Lower<'_> {
     }
 
     fn blend(&mut self, mask: VReg, when_set: VReg, when_clear: VReg) -> VReg {
+        if self.has(features::SSE41) {
+            let dst = self.float();
+            self.push(MInst::Copy {
+                class: RegClass::Float,
+                dst: crate::minst::xmm_reg(0),
+                src: virt(mask),
+            });
+            self.copy(RegClass::Float, dst, when_clear);
+            self.push(MInst::Packed {
+                op: PackedOp::Pblendvb,
+                dst: virt(dst),
+                src: virt(when_set),
+            });
+            return dst;
+        }
         let set = self.packed(PackedOp::Pand, mask, when_set);
         let clear = self.packed(PackedOp::Pandn, mask, when_clear);
         self.packed(PackedOp::Por, set, clear)
@@ -95,78 +110,84 @@ impl Lower<'_> {
         Some(self.packed(op, left, right))
     }
 
-    fn lanes_via_gprs(&mut self, op: VectorOp, a: VReg, b: VReg) -> Lowered<VReg> {
-        let (a0, a1) = (self.int(), self.int());
-        let (b0, b1) = (self.int(), self.int());
-        self.unpack_vector(a, Vals::Two(a0, a1));
-        self.unpack_vector(b, Vals::Two(b0, b1));
-        let mut out = [self.int(), self.int()];
-        for (index, (x, y)) in [(a0, b0), (a1, b1)].into_iter().enumerate() {
-            let dst = out[index];
-            match op {
-                VectorOp::Mul => {
-                    self.copy(RegClass::Int, dst, x);
-                    self.push(MInst::Imul {
-                        width: Width::W64,
-                        dst: virt(dst),
-                        src: virt(y),
-                    });
-                }
-                VectorOp::MinS | VectorOp::MaxS | VectorOp::MinU | VectorOp::MaxU => {
-                    self.copy(RegClass::Int, dst, x);
-                    self.push(MInst::Alu {
-                        op: AluOp::Cmp,
-                        width: Width::W64,
-                        dst: virt(x),
-                        src: virt(y),
-                    });
-                    let cond = match op {
-                        VectorOp::MinS => Cond::G,
-                        VectorOp::MaxS => Cond::L,
-                        VectorOp::MinU => Cond::A,
-                        _ => Cond::B,
-                    };
-                    self.push(MInst::Cmov {
-                        cond,
-                        width: Width::W64,
-                        dst: virt(dst),
-                        src: virt(y),
-                    });
-                }
-                VectorOp::CmpGtS | VectorOp::CmpEq => {
-                    let flag = self.int();
-                    self.mov_imm(dst, 0);
-                    self.push(MInst::Alu {
-                        op: AluOp::Cmp,
-                        width: Width::W64,
-                        dst: virt(x),
-                        src: virt(y),
-                    });
-                    let cond = if op == VectorOp::CmpEq { Cond::E } else { Cond::G };
-                    self.push(MInst::Setcc { cond, dst: virt(flag) });
-                    self.push(MInst::Extend {
-                        signed: false,
-                        from: Width::W8,
-                        to: Width::W32,
-                        dst: virt(dst),
-                        src: virt(flag),
-                    });
-                    self.push(MInst::Unary {
-                        op: crate::inst::UnaryOp::Neg,
-                        width: Width::W64,
-                        dst: virt(dst),
-                    });
-                }
-                other => return unsupported(format!("vector {other} on 64-bit lanes")),
-            }
-            out[index] = dst;
+    fn i64x2_gt(&mut self, a: VReg, b: VReg, unsigned: bool) -> VReg {
+        let (lhs, rhs) = if unsigned {
+            let bias = self.vector_const(Self::lane_pattern(Lanes::I64x2, 1u128 << 63));
+            (self.packed(PackedOp::Pxor, a, bias), self.packed(PackedOp::Pxor, b, bias))
+        } else {
+            (a, b)
+        };
+        if self.has(features::SSE42) {
+            return self.packed(PackedOp::Pcmpgtq, lhs, rhs);
         }
-        Ok(self.pack_vector(Vals::Two(out[0], out[1])))
+        let gt_s = self.packed(PackedOp::Pcmpgtd, lhs, rhs);
+        let eq = self.packed(PackedOp::Pcmpeqd, lhs, rhs);
+        let bias32 = self.vector_const(Self::lane_pattern(Lanes::I32x4, 1u128 << 31));
+        let lhs_u = self.packed(PackedOp::Pxor, lhs, bias32);
+        let rhs_u = self.packed(PackedOp::Pxor, rhs, bias32);
+        let gt_u = self.packed(PackedOp::Pcmpgtd, lhs_u, rhs_u);
+        let gt_u_hi = self.pshufd(gt_u, 0xa0);
+        let lo_win = self.packed(PackedOp::Pand, eq, gt_u_hi);
+        let hi_res = self.packed(PackedOp::Por, gt_s, lo_win);
+        self.pshufd(hi_res, 0xf5)
+    }
+
+    fn i64x2_mul(&mut self, a: VReg, b: VReg) -> VReg {
+        let a_hi = self.float();
+        self.copy(RegClass::Float, a_hi, a);
+        self.push(MInst::PackedShiftImm {
+            op: PackedShiftOp::Psrlq,
+            dst: virt(a_hi),
+            imm: 32,
+        });
+        let b_hi = self.float();
+        self.copy(RegClass::Float, b_hi, b);
+        self.push(MInst::PackedShiftImm {
+            op: PackedShiftOp::Psrlq,
+            dst: virt(b_hi),
+            imm: 32,
+        });
+        let p_lo = self.packed(PackedOp::Pmuludq, a, b);
+        let p_hl = self.packed(PackedOp::Pmuludq, a_hi, b);
+        let p_lh = self.packed(PackedOp::Pmuludq, a, b_hi);
+        let cross = self.packed(PackedOp::Paddq, p_hl, p_lh);
+        let cross_hi = self.float();
+        self.copy(RegClass::Float, cross_hi, cross);
+        self.push(MInst::PackedShiftImm {
+            op: PackedShiftOp::Psllq,
+            dst: virt(cross_hi),
+            imm: 32,
+        });
+        self.packed(PackedOp::Paddq, p_lo, cross_hi)
     }
 
     pub fn lower_vector(&mut self, inst: Inst, op: VectorOp, lanes: Lanes, args: [Value; 2]) -> Lowered<()> {
-        let a = self.get_one(args[0])?;
-        let b = self.get_one(args[1])?;
+        let commutative = matches!(
+            op,
+            VectorOp::And
+                | VectorOp::Or
+                | VectorOp::Xor
+                | VectorOp::Add
+                | VectorOp::Mul
+                | VectorOp::AvgU
+                | VectorOp::AddSatS
+                | VectorOp::AddSatU
+                | VectorOp::MulHiS
+                | VectorOp::MulHiU
+                | VectorOp::MinS
+                | VectorOp::MaxS
+                | VectorOp::MinU
+                | VectorOp::MaxU
+                | VectorOp::CmpEq
+                | VectorOp::CmpUnord
+        );
+        let (a_val, b_val) = if commutative && self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1 {
+            (args[1], args[0])
+        } else {
+            (args[0], args[1])
+        };
+        let a = self.get_one(a_val)?;
+        let b = self.get_one(b_val)?;
         let result = self.vector_op(op, lanes, a, b)?;
         if !self.alias_result(inst, Vals::One(result)) {
             let dst = self.result(inst, 0).one();
@@ -240,8 +261,7 @@ impl Lower<'_> {
                 _ => self.packed(by_lane(lanes, [P::Pcmpeqb, P::Pcmpeqw, P::Pcmpeqd, P::Pcmpeqq]), a, b),
             },
             VectorOp::CmpGtS => match lanes {
-                Lanes::I64x2 if self.has(features::SSE42) => self.packed(P::Pcmpgtq, a, b),
-                Lanes::I64x2 => self.lanes_via_gprs(op, a, b)?,
+                Lanes::I64x2 => self.i64x2_gt(a, b, false),
                 _ => self.signed_gt(lanes, a, b, false).expect("narrow lanes compare"),
             },
             VectorOp::Mul => match lanes {
@@ -281,7 +301,7 @@ impl Lower<'_> {
                     let hi = self.packed(P::Pand, hi, mask);
                     self.packed(P::Packuswb, lo, hi)
                 }
-                _ => self.lanes_via_gprs(op, a, b)?,
+                _ => self.i64x2_mul(a, b),
             },
             VectorOp::MinS | VectorOp::MaxS | VectorOp::MinU | VectorOp::MaxU => self.min_max(op, lanes, a, b)?,
         })
@@ -308,11 +328,12 @@ impl Lower<'_> {
         if let Some(direct) = direct {
             return Ok(self.packed(direct, a, b));
         }
-        if lanes == Lanes::I64x2 {
-            return self.lanes_via_gprs(op, a, b);
-        }
         let unsigned = matches!(op, VectorOp::MinU | VectorOp::MaxU);
-        let greater = self.signed_gt(lanes, a, b, unsigned).expect("narrow lanes compare");
+        let greater = if lanes == Lanes::I64x2 {
+            self.i64x2_gt(a, b, unsigned)
+        } else {
+            self.signed_gt(lanes, a, b, unsigned).expect("narrow lanes compare")
+        };
         Ok(if matches!(op, VectorOp::MinS | VectorOp::MinU) {
             self.blend(greater, b, a)
         } else {
@@ -500,6 +521,49 @@ impl Lower<'_> {
             return Ok(());
         }
         let scalar = self.get_one(arg)?;
+        if self.has(features::AVX2) {
+            match lanes {
+                Lanes::I8x16 | Lanes::I16x8 | Lanes::I32x4 | Lanes::I64x2 => {
+                    let (w, bop) = match lanes {
+                        Lanes::I8x16 => (Width::W32, crate::inst::VexBroadcastOp::B),
+                        Lanes::I16x8 => (Width::W32, crate::inst::VexBroadcastOp::W),
+                        Lanes::I32x4 => (Width::W32, crate::inst::VexBroadcastOp::D),
+                        _ => (Width::W64, crate::inst::VexBroadcastOp::Q),
+                    };
+                    let moved = self.float();
+                    self.push(MInst::VexMovToXmm {
+                        width: w,
+                        dst: virt(moved),
+                        src: virt(scalar),
+                    });
+                    self.push(MInst::VexBroadcast {
+                        op: bop,
+                        wide: false,
+                        dst: virt(dst),
+                        src: virt(moved),
+                    });
+                    return Ok(());
+                }
+                Lanes::F32x4 => {
+                    self.push(MInst::VexBroadcast {
+                        op: crate::inst::VexBroadcastOp::D,
+                        wide: false,
+                        dst: virt(dst),
+                        src: virt(scalar),
+                    });
+                    return Ok(());
+                }
+                Lanes::F64x2 => {
+                    self.push(MInst::VexBroadcast {
+                        op: crate::inst::VexBroadcastOp::Q,
+                        wide: false,
+                        dst: virt(dst),
+                        src: virt(scalar),
+                    });
+                    return Ok(());
+                }
+            }
+        }
         match lanes {
             Lanes::F32x4 => {
                 self.copy(RegClass::Float, dst, scalar);
@@ -571,15 +635,6 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn vector_temp(&mut self, vector: VReg) -> u32 {
-        let slot = self.temp_slot(32, 16);
-        self.push(MInst::VectorStore {
-            src: virt(vector),
-            dst: Amode::Slot { slot, offset: 0 },
-        });
-        slot
-    }
-
     pub fn lower_extract_lane(&mut self, inst: Inst, lanes: Lanes, lane: u8, arg: Value) -> Lowered<()> {
         let vector = self.get_one(arg)?;
         let dst = self.result(inst, 0).one();
@@ -589,6 +644,14 @@ impl Lower<'_> {
                 src: virt(vector),
                 imm: lane,
             }),
+            Lanes::I32x4 if lane != 0 && self.has(features::SSE41) => {
+                self.push(MInst::Pextr {
+                    width: Width::W32,
+                    dst: virt(dst),
+                    src: virt(vector),
+                    imm: lane,
+                });
+            }
             Lanes::I32x4 | Lanes::F32x4 => {
                 let shuffled = if lane == 0 { vector } else { self.pshufd(vector, lane) };
                 if lanes == Lanes::F32x4 {
@@ -600,6 +663,14 @@ impl Lower<'_> {
                         src: virt(shuffled),
                     });
                 }
+            }
+            Lanes::I64x2 if lane == 1 && self.has(features::SSE41) => {
+                self.push(MInst::Pextr {
+                    width: Width::W64,
+                    dst: virt(dst),
+                    src: virt(vector),
+                    imm: 1,
+                });
             }
             Lanes::I64x2 | Lanes::F64x2 => {
                 let source = if lane == 0 {
@@ -622,6 +693,14 @@ impl Lower<'_> {
                         src: virt(source),
                     });
                 }
+            }
+            Lanes::I8x16 if self.has(features::SSE41) => {
+                self.push(MInst::Pextr {
+                    width: Width::W8,
+                    dst: virt(dst),
+                    src: virt(vector),
+                    imm: lane,
+                });
             }
             Lanes::I8x16 => {
                 self.push(MInst::Pextrw {
@@ -655,22 +734,31 @@ impl Lower<'_> {
             {
                 let lo = self.get_one(lo_val)?;
                 let hi = self.get_one(args[1])?;
-                let tmp = self.float();
                 self.push(MInst::MovToXmm {
                     width: Width::W64,
                     dst: virt(dst),
                     src: virt(lo),
                 });
-                self.push(MInst::MovToXmm {
-                    width: Width::W64,
-                    dst: virt(tmp),
-                    src: virt(hi),
-                });
-                self.push(MInst::Packed {
-                    op: PackedOp::Punpcklqdq,
-                    dst: virt(dst),
-                    src: virt(tmp),
-                });
+                if self.has(features::SSE41) {
+                    self.push(MInst::Pinsr {
+                        width: Width::W64,
+                        dst: virt(dst),
+                        src: virt(hi),
+                        imm: 1,
+                    });
+                } else {
+                    let tmp = self.float();
+                    self.push(MInst::MovToXmm {
+                        width: Width::W64,
+                        dst: virt(tmp),
+                        src: virt(hi),
+                    });
+                    self.push(MInst::Packed {
+                        op: PackedOp::Punpcklqdq,
+                        dst: virt(dst),
+                        src: virt(tmp),
+                    });
+                }
                 return Ok(());
             }
         }
@@ -684,7 +772,17 @@ impl Lower<'_> {
                     src: virt(scalar),
                     imm: lane,
                 });
-                return Ok(());
+                Ok(())
+            }
+            Lanes::I64x2 if self.has(features::SSE41) => {
+                self.copy(RegClass::Float, dst, vector);
+                self.push(MInst::Pinsr {
+                    width: Width::W64,
+                    dst: virt(dst),
+                    src: virt(scalar),
+                    imm: lane,
+                });
+                Ok(())
             }
             Lanes::I64x2 => {
                 if lane == 1 {
@@ -713,7 +811,7 @@ impl Lower<'_> {
                         imm: 0xe4,
                     });
                 }
-                return Ok(());
+                Ok(())
             }
             Lanes::F64x2 => {
                 if lane == 1 {
@@ -732,7 +830,17 @@ impl Lower<'_> {
                         imm: 0xe4,
                     });
                 }
-                return Ok(());
+                Ok(())
+            }
+            Lanes::I32x4 if self.has(features::SSE41) => {
+                self.copy(RegClass::Float, dst, vector);
+                self.push(MInst::Pinsr {
+                    width: Width::W32,
+                    dst: virt(dst),
+                    src: virt(scalar),
+                    imm: lane,
+                });
+                Ok(())
             }
             Lanes::I32x4 | Lanes::F32x4 => {
                 let elem = if lanes == Lanes::I32x4 {
@@ -813,23 +921,70 @@ impl Lower<'_> {
                     }
                     _ => unreachable!("lane out of range"),
                 }
-                return Ok(());
+                Ok(())
             }
-            Lanes::I8x16 => {}
+            Lanes::I8x16 if self.has(features::SSE41) => {
+                self.copy(RegClass::Float, dst, vector);
+                self.push(MInst::Pinsr {
+                    width: Width::W8,
+                    dst: virt(dst),
+                    src: virt(scalar),
+                    imm: lane,
+                });
+                Ok(())
+            }
+            Lanes::I8x16 => {
+                let word_index = lane / 2;
+                let word = self.int();
+                self.push(MInst::Pextrw {
+                    dst: virt(word),
+                    src: virt(vector),
+                    imm: word_index,
+                });
+                let byte_val = self.int();
+                self.push(MInst::Extend {
+                    signed: false,
+                    from: Width::W8,
+                    to: Width::W32,
+                    dst: virt(byte_val),
+                    src: virt(scalar),
+                });
+                if lane % 2 == 0 {
+                    self.push(MInst::AluImm {
+                        op: AluOp::And,
+                        width: Width::W32,
+                        dst: virt(word),
+                        imm: 0xff00,
+                    });
+                } else {
+                    self.push(MInst::AluImm {
+                        op: AluOp::And,
+                        width: Width::W32,
+                        dst: virt(word),
+                        imm: 0x00ff,
+                    });
+                    self.push(MInst::Shift {
+                        op: ShiftOp::Shl,
+                        width: Width::W32,
+                        dst: virt(byte_val),
+                        amount: 8,
+                    });
+                }
+                self.push(MInst::Alu {
+                    op: AluOp::Or,
+                    width: Width::W32,
+                    dst: virt(word),
+                    src: virt(byte_val),
+                });
+                self.copy(RegClass::Float, dst, vector);
+                self.push(MInst::Pinsrw {
+                    dst: virt(dst),
+                    src: virt(word),
+                    imm: word_index,
+                });
+                Ok(())
+            }
         }
-        let slot = self.vector_temp(vector);
-        let offset = i32::from(lane) * (lanes.lane_bits() / 8) as i32;
-        let at = Amode::Slot { slot, offset };
-        self.push(MInst::Store {
-            width: crate::lower::int_width(lanes.lane()),
-            src: virt(scalar),
-            dst: at,
-        });
-        self.push(MInst::VectorLoad {
-            dst: virt(dst),
-            src: Amode::Slot { slot, offset: 0 },
-        });
-        Ok(())
     }
 
     pub fn lower_vector_reduce(&mut self, inst: Inst, op: VectorReduceOp, lanes: Lanes, arg: Value) -> Lowered<()> {
@@ -887,13 +1042,21 @@ impl Lower<'_> {
         let a = self.get_one(args[0])?;
         let b = self.get_one(args[1])?;
         let bytes = self.body.shuffles[mask as usize];
-        let dst = self.result(inst, 0).one();
         let result = self.shuffle_bytes(a, b, &bytes);
-        self.copy(RegClass::Float, dst, result);
+        if !self.alias_result(inst, Vals::One(result)) {
+            let dst = self.result(inst, 0).one();
+            self.copy(RegClass::Float, dst, result);
+        }
         Ok(())
     }
 
     fn shuffle_bytes(&mut self, a: VReg, b: VReg, bytes: &[u8; 16]) -> VReg {
+        if bytes.iter().enumerate().all(|(index, &select)| select == index as u8) {
+            return a;
+        }
+        if bytes.iter().enumerate().all(|(index, &select)| select == (index as u8) + 16) {
+            return b;
+        }
         let dwords: Option<[u8; 4]> = (|| {
             let mut out = [0u8; 4];
             for (index, chunk) in bytes.chunks(4).enumerate() {
@@ -905,6 +1068,17 @@ impl Lower<'_> {
             Some(out)
         })();
         if let Some(dwords) = dwords {
+            match dwords {
+                [0, 1, 4, 5] => return self.packed(PackedOp::Punpcklqdq, a, b),
+                [4, 5, 0, 1] => return self.packed(PackedOp::Punpcklqdq, b, a),
+                [2, 3, 6, 7] => return self.packed(PackedOp::Punpckhqdq, a, b),
+                [6, 7, 2, 3] => return self.packed(PackedOp::Punpckhqdq, b, a),
+                [0, 4, 1, 5] => return self.packed(PackedOp::Punpckldq, a, b),
+                [4, 0, 5, 1] => return self.packed(PackedOp::Punpckldq, b, a),
+                [2, 6, 3, 7] => return self.packed(PackedOp::Punpckhdq, a, b),
+                [6, 2, 7, 3] => return self.packed(PackedOp::Punpckhdq, b, a),
+                _ => {}
+            }
             let imm = |selection: [u8; 4]| {
                 selection
                     .iter()
@@ -928,25 +1102,108 @@ impl Lower<'_> {
                 return self.packed_imm(PackedImmOp::Shufps, b, a, imm(dwords));
             }
         }
-        if bytes.iter().enumerate().all(|(index, &select)| select == index as u8) {
-            return a;
+        let words: Option<[u8; 8]> = (|| {
+            let mut out = [0u8; 8];
+            for (index, chunk) in bytes.chunks(2).enumerate() {
+                if chunk[0] % 2 != 0 || chunk[1] != chunk[0] + 1 {
+                    return None;
+                }
+                out[index] = chunk[0] / 2;
+            }
+            Some(out)
+        })();
+        if let Some(words) = words {
+            match words {
+                [0, 8, 1, 9, 2, 10, 3, 11] => return self.packed(PackedOp::Punpcklwd, a, b),
+                [8, 0, 9, 1, 10, 2, 11, 3] => return self.packed(PackedOp::Punpcklwd, b, a),
+                [4, 12, 5, 13, 6, 14, 7, 15] => return self.packed(PackedOp::Punpckhwd, a, b),
+                [12, 4, 13, 5, 14, 6, 15, 7] => return self.packed(PackedOp::Punpckhwd, b, a),
+                _ => {}
+            }
+            let one_src = if words.iter().all(|&w| w < 8) {
+                Some((a, 0u8))
+            } else if words.iter().all(|&w| w >= 8) {
+                Some((b, 8u8))
+            } else {
+                None
+            };
+            if let Some((src, base)) = one_src {
+                let norm = [
+                    words[0] - base,
+                    words[1] - base,
+                    words[2] - base,
+                    words[3] - base,
+                    words[4] - base,
+                    words[5] - base,
+                    words[6] - base,
+                    words[7] - base,
+                ];
+                if norm[4] == 4 && norm[5] == 5 && norm[6] == 6 && norm[7] == 7 && norm[..4].iter().all(|&w| w < 4) {
+                    let imm = norm[0] | (norm[1] << 2) | (norm[2] << 4) | (norm[3] << 6);
+                    let dst = self.float();
+                    self.push(MInst::PackedImm {
+                        op: PackedImmOp::Pshuflw,
+                        dst: virt(dst),
+                        src: virt(src),
+                        imm,
+                    });
+                    return dst;
+                }
+                if norm[0] == 0 && norm[1] == 1 && norm[2] == 2 && norm[3] == 3 && norm[4..].iter().all(|&w| w >= 4) {
+                    let imm = (norm[4] - 4) | ((norm[5] - 4) << 2) | ((norm[6] - 4) << 4) | ((norm[7] - 4) << 6);
+                    let dst = self.float();
+                    self.push(MInst::PackedImm {
+                        op: PackedImmOp::Pshufhw,
+                        dst: virt(dst),
+                        src: virt(src),
+                        imm,
+                    });
+                    return dst;
+                }
+            }
         }
-        if bytes.iter().enumerate().all(|(index, &select)| select == (index as u8) + 16) {
-            return b;
+        if bytes == &[0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23] {
+            return self.packed(PackedOp::Punpcklbw, a, b);
+        }
+        if bytes == &[16, 0, 17, 1, 18, 2, 19, 3, 20, 4, 21, 5, 22, 6, 23, 7] {
+            return self.packed(PackedOp::Punpcklbw, b, a);
+        }
+        if bytes == &[8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31] {
+            return self.packed(PackedOp::Punpckhbw, a, b);
+        }
+        if bytes == &[24, 8, 25, 9, 26, 10, 27, 11, 28, 12, 29, 13, 30, 14, 31, 15] {
+            return self.packed(PackedOp::Punpckhbw, b, a);
         }
         if self.has(features::SSSE3) {
             let start = bytes[0];
-            if start > 0 && start < 16 && bytes.iter().enumerate().all(|(index, &select)| select == start + index as u8) {
-                return self.packed_imm(PackedImmOp::Palignr, b, a, start);
+            if start > 0 && start < 16 {
+                if bytes.iter().enumerate().all(|(index, &select)| select == start + index as u8) {
+                    return self.packed_imm(PackedImmOp::Palignr, b, a, start);
+                }
+                if bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &select)| usize::from(select) == (usize::from(start) + index) % 16)
+                {
+                    return self.packed_imm(PackedImmOp::Palignr, a, a, start);
+                }
             }
-            if start > 16
-                && start < 32
-                && bytes
+            if start > 16 && start < 32 {
+                let k = start - 16;
+                if bytes
                     .iter()
                     .enumerate()
                     .all(|(index, &select)| usize::from(select) == (usize::from(start) + index) % 32)
-            {
-                return self.packed_imm(PackedImmOp::Palignr, a, b, start - 16);
+                {
+                    return self.packed_imm(PackedImmOp::Palignr, a, b, k);
+                }
+                if bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &select)| usize::from(select) == 16 + ((usize::from(k) + index) % 16))
+                {
+                    return self.packed_imm(PackedImmOp::Palignr, b, b, k);
+                }
             }
         }
         if self.has(features::SSE41) {
@@ -980,14 +1237,81 @@ impl Lower<'_> {
                     from_b[index] = select - 16;
                 }
             }
+            if bytes.iter().all(|select| *select < 16) {
+                let mask_a = self.vector_const(u128::from_le_bytes(from_a));
+                return self.packed(PackedOp::Pshufb, a, mask_a);
+            }
+            if bytes.iter().all(|select| *select >= 16) {
+                let mask_b = self.vector_const(u128::from_le_bytes(from_b));
+                return self.packed(PackedOp::Pshufb, b, mask_b);
+            }
             let mask_a = self.vector_const(u128::from_le_bytes(from_a));
             let left = self.packed(PackedOp::Pshufb, a, mask_a);
-            if bytes.iter().all(|select| *select < 16) {
-                return left;
-            }
             let mask_b = self.vector_const(u128::from_le_bytes(from_b));
             let right = self.packed(PackedOp::Pshufb, b, mask_b);
             return self.packed(PackedOp::Por, left, right);
+        }
+        let b0 = bytes[0];
+        if bytes.iter().all(|&select| select == b0) {
+            let src = if b0 < 16 { a } else { b };
+            let lane = b0 % 16;
+            let word = self.int();
+            self.push(MInst::Pextrw {
+                dst: virt(word),
+                src: virt(src),
+                imm: lane / 2,
+            });
+            if lane % 2 == 1 {
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shr,
+                    width: Width::W32,
+                    dst: virt(word),
+                    amount: 8,
+                });
+            }
+            let moved = self.float();
+            self.push(MInst::MovToXmm {
+                width: Width::W32,
+                dst: virt(moved),
+                src: virt(word),
+            });
+            self.push(MInst::Packed {
+                op: PackedOp::Punpcklbw,
+                dst: virt(moved),
+                src: virt(moved),
+            });
+            let low = self.float();
+            self.push(MInst::PackedImm {
+                op: PackedImmOp::Pshuflw,
+                dst: virt(low),
+                src: virt(moved),
+                imm: 0,
+            });
+            return self.pshufd(low, 0);
+        }
+        if b0 % 2 == 0 && bytes[1] == b0 + 1 && bytes.as_chunks::<2>().0.iter().all(|chunk| chunk[0] == b0 && chunk[1] == b0 + 1) {
+            let src = if b0 < 16 { a } else { b };
+            let word_lane = (b0 % 16) / 2;
+            let word = self.int();
+            self.push(MInst::Pextrw {
+                dst: virt(word),
+                src: virt(src),
+                imm: word_lane,
+            });
+            let moved = self.float();
+            self.push(MInst::MovToXmm {
+                width: Width::W32,
+                dst: virt(moved),
+                src: virt(word),
+            });
+            let low = self.float();
+            self.push(MInst::PackedImm {
+                op: PackedImmOp::Pshuflw,
+                dst: virt(low),
+                src: virt(moved),
+                imm: 0,
+            });
+            return self.pshufd(low, 0);
         }
         let source = self.temp_slot(32, 16);
         self.push(MInst::VectorStore {
@@ -1027,10 +1351,57 @@ impl Lower<'_> {
         out
     }
 
+    pub fn lower_arm_vec(&mut self, inst: Inst, op: nanorust_ir::ArmOp, args: nanorust_ir::ValueList) -> Lowered<()> {
+        if !matches!(op, nanorust_ir::ArmOp::Fmla32 | nanorust_ir::ArmOp::Fmla64) {
+            return unsupported(format!("arm operation {op} on x86-64"));
+        }
+        let values = self.body.list(args);
+        if values.len() != 3 {
+            return unsupported(format!("arm operation {op} arg count"));
+        }
+        let dst = self.result(inst, 0).one();
+        let precision = if op == nanorust_ir::ArmOp::Fmla64 {
+            crate::regs::Precision::F64
+        } else {
+            crate::regs::Precision::F32
+        };
+        if !self.has(nanorust_ir::features::FMA) {
+            return unsupported(format!("arm.{op} without fma feature on x86-64"));
+        }
+        self.emit_vex_fma_fused(
+            crate::inst::VexFmaKind::Fmadd231,
+            precision,
+            false,
+            true,
+            dst,
+            values[0],
+            values[1],
+            values[2],
+        )
+    }
+
     pub fn lower_x86(&mut self, inst: Inst, op: X86Op, imm: u8, args: nanorust_ir::ValueList) -> Lowered<()> {
         let values = self.body.list(args);
         let dst = self.result(inst, 0).one();
         if matches!(op, X86Op::Fmadd64 | X86Op::Fmadd32) {
+            if self.has(nanorust_ir::features::FMA) {
+                let precision = if op == X86Op::Fmadd64 {
+                    crate::regs::Precision::F64
+                } else {
+                    crate::regs::Precision::F32
+                };
+                self.emit_vex_fma_fused(
+                    crate::inst::VexFmaKind::Fmadd231,
+                    precision,
+                    true,
+                    true,
+                    dst,
+                    values[0],
+                    values[1],
+                    values[2],
+                )?;
+                return Ok(());
+            }
             let a = self.get_one(values[0])?;
             let b = self.get_one(values[1])?;
             let c = self.get_one(values[2])?;

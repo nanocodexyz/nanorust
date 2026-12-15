@@ -1,0 +1,288 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "_RNvCsc4aNUjb6LIV_7___rustc12___rust_alloc" import default c (i64, i64) -> (ptr)
+func f1 "_RNvCsc4aNUjb6LIV_7___rustc14___rust_dealloc" import default c (ptr, i64, i64) -> ()
+func f2 "_RNvCsc4aNUjb6LIV_7___rustc19___rust_alloc_zeroed" import default c (i64, i64) -> (ptr)
+func f3 "_RNvCsc4aNUjb6LIV_7___rustc35___rust_no_alloc_shim_is_unstable_v2" import default c () -> ()
+func f4 "calloc" import default c (i64, i64) -> (ptr)
+func f5 "free" import default c (ptr) -> ()
+func f6 "external_grow" import default c (ptr) -> ()
+func f7 "external_sink" import default c (ptr) -> ()
+
+; CHECK-LABEL: func f8 "promote_box_and_shim"
+; CHECK-NOT: call f0(
+; CHECK-NOT: call f1(
+; CHECK-NOT: call f3(
+; CHECK: iadd.i64
+; CHECK: return
+func f8 "promote_box_and_shim" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    call f3()
+    v2 = iconst.i64 16
+    v3 = iconst.i64 8
+    v4 = call f0(v2, v3)
+    brif v4, block1, block2
+block1:
+    store v0, [v4 + 0] align 8
+    store v1, [v4 + 8] align 8
+    v5 = load.i64 [v4 + 0] align 8
+    v6 = load.i64 [v4 + 8] align 8
+    v7 = iadd.i64 v5, v6
+    call f1(v4, v2, v3)
+    return v7
+block2 cold:
+    trap
+}
+
+; CHECK-LABEL: func f9 "promote_vec_slot_with_cap_check"
+; CHECK-NOT: call f0(
+; CHECK-NOT: call f1(
+; CHECK-NOT: call f6(
+; CHECK: iadd.i64
+; CHECK: return
+func f9 "promote_vec_slot_with_cap_check" export default c (i64, i64, i64) -> (i64) {
+    ss0 = slot 24 align 8
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = stack_addr ss0 + 0
+    v4 = iconst.i64 32
+    v5 = iconst.i64 8
+    v6 = call f0(v4, v5)
+    brif v6, block1, block5
+block1:
+    v7 = iconst.i64 4
+    v8 = iconst.i64 2
+    store v7, [v3 + 0] align 8
+    store v6, [v3 + 8] align 8
+    store v0, [v6 + 0] align 8
+    store v1, [v6 + 8] align 8
+    store v8, [v3 + 16] align 8
+    v9 = load.i64 [v3 + 0] align 8
+    v10 = icmp eq v9, v8
+    brif v10, block2, block3(v6)
+block2 cold:
+    call f6(v3)
+    v11 = load.ptr [v3 + 8] align 8
+    jump block3(v11)
+block3(v12: ptr):
+    store v2, [v12 + 16] align 8
+    v13 = load.i64 [v12 + 0] align 8
+    v14 = load.i64 [v12 + 8] align 8
+    v15 = load.i64 [v12 + 16] align 8
+    v16 = iadd.i64 v13, v14
+    v17 = iadd.i64 v16, v15
+    call f1(v12, v4, v5)
+    return v17
+block5 cold:
+    trap
+}
+
+; CHECK-LABEL: func f10 "promote_alloc_zeroed"
+; CHECK-NOT: call f2(
+; CHECK-NOT: call f1(
+; CHECK: memset
+; CHECK: return
+func f10 "promote_alloc_zeroed" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 64
+    v3 = iconst.i64 8
+    v4 = call f2(v2, v3)
+    brif v4, block1, block2
+block1:
+    v5 = iconst.i64 7
+    v6 = band.i64 v0, v5
+    v7 = iconst.i64 3
+    v8 = ishl.i64 v6, v7
+    v9 = bitcast.ptr v8
+    v10 = iadd.ptr v4, v9
+    store v1, [v10 + 0] align 8
+    v11 = load.i64 [v4 + 0] align 8
+    v12 = load.i64 [v4 + 8] align 8
+    v13 = iadd.i64 v11, v12
+    call f1(v4, v2, v3)
+    return v13
+block2 cold:
+    trap
+}
+
+; CHECK-LABEL: func f11 "promote_calloc"
+; CHECK-NOT: call f4(
+; CHECK-NOT: call f5(
+; CHECK: return
+func f11 "promote_calloc" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 4
+    v2 = iconst.i64 8
+    v3 = call f4(v1, v2)
+    brif v3, block1, block2
+block1:
+    store v0, [v3 + 8] align 8
+    v4 = load.i64 [v3 + 0] align 8
+    v5 = load.i64 [v3 + 8] align 8
+    v6 = iadd.i64 v4, v5
+    call f5(v3)
+    return v6
+block2 cold:
+    trap
+}
+
+; CHECK-LABEL: func f12 "promote_loop_local_alloc"
+; CHECK-NOT: call f0(
+; CHECK-NOT: call f1(
+; CHECK: return
+func f12 "promote_loop_local_alloc" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = iconst.i64 8
+    v3 = iconst.i64 1
+    jump block1(v1, v1)
+block1(v4: i64, v5: i64):
+    v6 = icmp ult v4, v0
+    brif v6, block2, block4(v5)
+block2:
+    v7 = call f0(v2, v2)
+    brif v7, block3, block5
+block3:
+    store v4, [v7 + 0] align 8
+    v8 = load.i64 [v7 + 0] align 8
+    v9 = iadd.i64 v5, v8
+    call f1(v7, v2, v2)
+    v10 = iadd.i64 v4, v3
+    jump block1(v10, v9)
+block4(v11: i64):
+    return v11
+block5 cold:
+    trap
+}
+
+; CHECK-LABEL: func f13 "escape_returned_must_stay"
+; CHECK: call f0(
+; CHECK: return
+func f13 "escape_returned_must_stay" export default c (i64) -> (ptr) {
+block0(v0: i64):
+    v1 = iconst.i64 8
+    v2 = call f0(v1, v1)
+    brif v2, block1, block2
+block1:
+    store v0, [v2 + 0] align 8
+    return v2
+block2 cold:
+    trap
+}
+
+; CHECK-LABEL: func f14 "escape_stored_to_param_must_stay"
+; CHECK: call f0(
+; CHECK: return
+func f14 "escape_stored_to_param_must_stay" export default c (ptr, i64) -> () {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 8
+    v3 = call f0(v2, v2)
+    brif v3, block1, block2
+block1:
+    store v1, [v3 + 0] align 8
+    store v3, [v0 + 0] align 8
+    return
+block2 cold:
+    trap
+}
+
+; CHECK-LABEL: func f15 "escape_unknown_call_must_stay"
+; CHECK: call f0(
+; CHECK: call f7(
+; CHECK: return
+func f15 "escape_unknown_call_must_stay" export default c (i64) -> () {
+block0(v0: i64):
+    v1 = iconst.i64 8
+    v2 = call f0(v1, v1)
+    brif v2, block1, block2
+block1:
+    store v0, [v2 + 0] align 8
+    call f7(v2)
+    call f1(v2, v1, v1)
+    return
+block2 cold:
+    trap
+}
+
+; CHECK-LABEL: func f16 "escape_loop_carried_must_stay"
+; CHECK: call f0(
+; CHECK: return
+func f16 "escape_loop_carried_must_stay" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = iconst.i64 8
+    v3 = iconst.i64 1
+    v4 = iconst.ptr 0
+    jump block1(v1, v1, v4)
+block1(v5: i64, v6: i64, v7: ptr):
+    v8 = icmp ult v5, v0
+    brif v8, block2, block6(v6)
+block2:
+    v9 = call f0(v2, v2)
+    brif v9, block3, block7
+block3:
+    store v5, [v9 + 0] align 8
+    brif v7, block4, block5(v6)
+block4:
+    v10 = load.i64 [v7 + 0] align 8
+    call f1(v7, v2, v2)
+    v11 = iadd.i64 v6, v10
+    jump block5(v11)
+block5(v12: i64):
+    v13 = iadd.i64 v5, v3
+    jump block1(v13, v12, v9)
+block6(v14: i64):
+    return v14
+block7 cold:
+    trap
+}
+
+func f17 "read_pair_nocapture" local default c (ptr) -> (i64) inline_never {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    v2 = load.i64 [v0 + 8] align 8
+    v3 = iadd.i64 v1, v2
+    return v3
+}
+
+; CHECK-LABEL: func f18 "promote_with_local_nocapture_call"
+; CHECK-NOT: call f0(
+; CHECK-NOT: call f1(
+; CHECK: call f17(
+; CHECK: return
+func f18 "promote_with_local_nocapture_call" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 16
+    v3 = iconst.i64 8
+    v4 = call f0(v2, v3)
+    brif v4, block1, block2
+block1:
+    store v0, [v4 + 0] align 8
+    store v1, [v4 + 8] align 8
+    v5 = call f17(v4)
+    call f1(v4, v2, v3)
+    return v5
+block2 cold:
+    trap
+}
+
+; CHECK-LABEL: func f19 "escape_slot_passed_to_unknown_must_stay"
+; CHECK: call f0(
+; CHECK: call f7(
+; CHECK: return
+func f19 "escape_slot_passed_to_unknown_must_stay" export default c (i64) -> () {
+    ss0 = slot 16 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = iconst.i64 8
+    v3 = call f0(v2, v2)
+    brif v3, block1, block2
+block1:
+    store v0, [v3 + 0] align 8
+    store v3, [v1 + 0] align 8
+    call f7(v1)
+    call f1(v3, v2, v2)
+    return
+block2 cold:
+    trap
+}

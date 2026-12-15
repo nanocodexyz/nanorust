@@ -426,7 +426,7 @@ fn measure_objects(corpus: &Corpus, rounds: u64, target: Target, opt: Opt, merge
         let start = Instant::now();
         for (module, code) in corpus.modules.iter().zip(&compiled) {
             let none = std::collections::BTreeMap::new();
-            if let Ok(written) = nanorust_backend::write_object_sections(module, object, code, &none, merged) {
+            if let Ok(written) = nanorust_backend::write_object_sections(module, object, &code.raw, &none, merged) {
                 bytes += written.len() as u64;
             }
         }

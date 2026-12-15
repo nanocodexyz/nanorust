@@ -7,7 +7,7 @@ pub const IR_SECTION: &str = ".nanorust.ir";
 const MAGIC: &[u8] = b"NANORUST-IR 3\n";
 pub const PAYLOAD_BYTES_MAX: usize = 1 << 34;
 const CODEC_BYTES_PER_THREAD: usize = 4 << 20;
-const CODEC_THREADS_MAX: usize = 8;
+const CODEC_THREADS_MAX: usize = 256;
 
 pub fn serialize(
     module: &Module,
@@ -136,7 +136,7 @@ pub fn deserialize(payload: &[u8]) -> Result<Unit, String> {
         return Err("not a nanorust IR payload".to_string());
     }
     let encoded = reader.bytes()?;
-    let threads = (encoded.len() / CODEC_BYTES_PER_THREAD).clamp(1, CODEC_THREADS_MAX);
+    let threads = (encoded.len() / CODEC_BYTES_PER_THREAD).clamp(1, crate::driver::lto_threads().min(CODEC_THREADS_MAX));
     let module = nanorust_ir::decode_module_threads(encoded, threads).map_err(|error| format!("decoding IR: {error}"))?;
     let count = reader.u32()?;
     let mut precompiled = BTreeMap::new();

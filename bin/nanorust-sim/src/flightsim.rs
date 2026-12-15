@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const KEYS_MAX: u64 = 3;
 pub const VERSIONS_MAX: u64 = 2;
-pub const UNITS_MIN: u64 = 6;
-pub const UNITS_MAX: u64 = 24;
+pub const UNITS_MIN: u64 = 8;
+pub const UNITS_MAX: u64 = 48;
 pub const COMPILE_MILLISECONDS_MAX: u64 = 15 * 60 * 1000;
 pub const ARRIVAL_MILLISECONDS_MAX: u64 = 3 * 60 * 60 * 1000;
 pub const CLUSTER_MILLISECONDS_MAX: u64 = 2_000;

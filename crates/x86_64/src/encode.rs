@@ -1,5 +1,6 @@
 use crate::inst::{
     AluOp, BitCountOp, BitImmOp, DoubleShiftOp, ExtendFrom, Inst, Label, LogicOp, Mem, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
+    VexBroadcastOp, VexFmaKind, VexPackedImmOp, VexShiftImmOp, VexShuffleImmOp, VexVarShiftOp,
 };
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_index::IndexVec;
@@ -55,6 +56,7 @@ struct Fixup {
     end: u32,
     label: Label,
     addend: i32,
+    inst_end: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -299,6 +301,7 @@ impl Encoder {
             end: base,
             label: target,
             addend: 0,
+            inst_end: false,
         });
     }
 
@@ -325,6 +328,60 @@ impl Encoder {
         self.moved(offset)
     }
 
+    pub fn final_offset_end(&self, offset: u32) -> u32 {
+        assert!(self.finished);
+        if self.fast {
+            return offset;
+        }
+        self.moved_end(offset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vex3_rr(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
+        let r = (reg >> 3) & 1;
+        let b = (rm >> 3) & 1;
+        if map == 1 && !w && b == 0 {
+            let b1 = ((r ^ 1) << 7) | (((!vvvv) & 0x0f) << 3) | (u8::from(l) << 2) | (pp & 3);
+            self.bytes.push(0xc5);
+            self.bytes.push(b1);
+        } else {
+            let b1 = ((r ^ 1) << 7) | (1 << 6) | ((b ^ 1) << 5) | (map & 0x1f);
+            let b2 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | (u8::from(l) << 2) | (pp & 3);
+            self.bytes.push(0xc4);
+            self.bytes.push(b1);
+            self.bytes.push(b2);
+        }
+        self.bytes.push(opcode);
+        self.bytes.push(0xc0 | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vex3_rm(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, mem: &Mem) {
+        self.vex3_rm_imm_bytes(map, pp, w, l, opcode, reg, vvvv, mem, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vex3_rm_imm_bytes(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, mem: &Mem, imm_bytes: u32) {
+        let r = (reg >> 3) & 1;
+        let (x, b) = match *mem {
+            Mem::Base { base, index, .. } => (index.map_or(0, |(idx, _)| (idx.number() >> 3) & 1), (base.number() >> 3) & 1),
+            _ => (0, 0),
+        };
+        if map == 1 && !w && x == 0 && b == 0 {
+            let b1 = ((r ^ 1) << 7) | (((!vvvv) & 0x0f) << 3) | (u8::from(l) << 2) | (pp & 3);
+            self.bytes.push(0xc5);
+            self.bytes.push(b1);
+        } else {
+            let b1 = ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | (map & 0x1f);
+            let b2 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | (u8::from(l) << 2) | (pp & 3);
+            self.bytes.push(0xc4);
+            self.bytes.push(b1);
+            self.bytes.push(b2);
+        }
+        self.bytes.push(opcode);
+        self.mem_operand(reg, mem, imm_bytes);
+    }
+
     fn removed_until(&self, offset: u32) -> u32 {
         if self.branches.is_empty() {
             return 0;
@@ -341,8 +398,20 @@ impl Encoder {
         self.added_through[count]
     }
 
+    fn added_before(&self, offset: u32) -> u32 {
+        if self.aligns.is_empty() {
+            return 0;
+        }
+        let count = self.aligns.partition_point(|align| align.at < offset);
+        self.added_through[count]
+    }
+
     fn moved(&self, offset: u32) -> u32 {
         offset - self.removed_until(offset) + self.added_through(offset)
+    }
+
+    fn moved_end(&self, offset: u32) -> u32 {
+        offset - self.removed_until(offset) + self.added_before(offset)
     }
 
     fn put(&mut self, byte: u8) {
@@ -519,6 +588,7 @@ impl Encoder {
                     end: at + 4 + trailing,
                     label,
                     addend,
+                    inst_end: true,
                 });
             }
         }
@@ -998,9 +1068,18 @@ impl Encoder {
                 let (prefix, opcode) = op.encoding();
                 self.op_rr(prefix, false, opcode, dst.number(), src.number(), false);
             }
+            Inst::PackedRM { op, dst, src } => {
+                let (prefix, opcode) = op.encoding();
+                self.op_rm(prefix, false, opcode, dst.number(), &src, false, 0);
+            }
             Inst::PackedImm { op, dst, src, imm } => {
                 let (prefix, opcode) = op.encoding();
                 self.op_rr(prefix, false, opcode, dst.number(), src.number(), false);
+                self.put(imm);
+            }
+            Inst::PackedImmRM { op, dst, src, imm } => {
+                let (prefix, opcode) = op.encoding();
+                self.op_rm(prefix, false, opcode, dst.number(), &src, false, 1);
                 self.put(imm);
             }
             Inst::PackedShiftImm { op, dst, imm } => {
@@ -1014,6 +1093,26 @@ impl Encoder {
             }
             Inst::Pinsrw { dst, src, imm } => {
                 self.op_rr(&[0x66], false, &[0x0f, 0xc4], dst.number(), src.number(), false);
+                self.put(imm);
+            }
+            Inst::Pextr { width, dst, src, imm } => {
+                let (rex_w, op) = match width {
+                    Width::W8 => (false, 0x14),
+                    Width::W32 => (false, 0x16),
+                    Width::W64 => (true, 0x16),
+                    Width::W16 => unreachable!("use Pextrw for 16-bit extract"),
+                };
+                self.op_rr(&[0x66], rex_w, &[0x0f, 0x3a, op], src.number(), dst.number(), false);
+                self.put(imm);
+            }
+            Inst::Pinsr { width, dst, src, imm } => {
+                let (rex_w, op) = match width {
+                    Width::W8 => (false, 0x20),
+                    Width::W32 => (false, 0x22),
+                    Width::W64 => (true, 0x22),
+                    Width::W16 => unreachable!("use Pinsrw for 16-bit insert"),
+                };
+                self.op_rr(&[0x66], rex_w, &[0x0f, 0x3a, op], dst.number(), src.number(), false);
                 self.put(imm);
             }
             Inst::Movmsk { op, dst, src } => {
@@ -1073,6 +1172,278 @@ impl Encoder {
                     src.number(),
                     false,
                 );
+            }
+            Inst::RoundFloat { precision, dst, src, mode } => {
+                let opcode = match precision {
+                    Precision::F32 => 0x0a,
+                    Precision::F64 => 0x0b,
+                };
+                self.op_rr(&[0x66], false, &[0x0f, 0x3a, opcode], dst.number(), src.number(), false);
+                self.put(mode);
+            }
+            Inst::RoundPacked { precision, dst, src, mode } => {
+                let opcode = match precision {
+                    Precision::F32 => 0x08,
+                    Precision::F64 => 0x09,
+                };
+                self.op_rr(&[0x66], false, &[0x0f, 0x3a, opcode], dst.number(), src.number(), false);
+                self.put(mode);
+            }
+            Inst::CvtFloatToIntRound {
+                width,
+                precision,
+                dst,
+                src,
+            } => {
+                let w = match width {
+                    Width::W32 => false,
+                    Width::W64 => true,
+                    _ => unreachable!("cvtsd2si/cvtss2si width"),
+                };
+                self.op_rr(&[scalar_prefix(precision)], w, &[0x0f, 0x2d], dst.number(), src.number(), false);
+            }
+            Inst::CvtPackedFloatToInt {
+                precision,
+                truncate,
+                dst,
+                src,
+            } => {
+                let (prefix, opcode) = match (precision, truncate) {
+                    (Precision::F32, false) => (0x66, 0x5b),
+                    (Precision::F32, true) => (0xf3, 0x5b),
+                    (Precision::F64, false) => (0xf2, 0xe6),
+                    (Precision::F64, true) => (0x66, 0xe6),
+                };
+                self.op_rr(&[prefix], false, &[0x0f, opcode], dst.number(), src.number(), false);
+            }
+            Inst::VexVarShift { op, wide, dst, src, count } => {
+                let (w, opcode) = match op {
+                    VexVarShiftOp::SllD => (false, 0x47),
+                    VexVarShiftOp::SrlD => (false, 0x45),
+                    VexVarShiftOp::SraD => (false, 0x46),
+                    VexVarShiftOp::SllQ => (true, 0x47),
+                    VexVarShiftOp::SrlQ => (true, 0x45),
+                };
+                self.vex3_rr(2, 1, w, wide, opcode, dst.number(), src.number(), count.number());
+            }
+            Inst::VexFma {
+                kind,
+                wide,
+                precision,
+                scalar,
+                dst,
+                src1,
+                src2,
+            } => {
+                let w = precision == Precision::F64;
+                let l = wide && !scalar;
+                let opcode = match (kind, scalar) {
+                    (VexFmaKind::Fmadd213, false) => 0xa8,
+                    (VexFmaKind::Fmadd213, true) => 0xa9,
+                    (VexFmaKind::Fmsub213, false) => 0xaa,
+                    (VexFmaKind::Fmsub213, true) => 0xab,
+                    (VexFmaKind::Fnmadd213, false) => 0xac,
+                    (VexFmaKind::Fnmadd213, true) => 0xad,
+                    (VexFmaKind::Fnmsub213, false) => 0xae,
+                    (VexFmaKind::Fnmsub213, true) => 0xaf,
+                    (VexFmaKind::Fmadd231, false) => 0xb8,
+                    (VexFmaKind::Fmadd231, true) => 0xb9,
+                    (VexFmaKind::Fmsub231, false) => 0xba,
+                    (VexFmaKind::Fmsub231, true) => 0xbb,
+                    (VexFmaKind::Fnmadd231, false) => 0xbc,
+                    (VexFmaKind::Fnmadd231, true) => 0xbd,
+                    (VexFmaKind::Fnmsub231, false) => 0xbe,
+                    (VexFmaKind::Fnmsub231, true) => 0xbf,
+                };
+                self.vex3_rr(2, 1, w, l, opcode, dst.number(), src1.number(), src2.number());
+            }
+            Inst::VexFmaMem {
+                kind,
+                wide,
+                precision,
+                scalar,
+                dst,
+                src1,
+                src2,
+            } => {
+                let w = precision == Precision::F64;
+                let l = wide && !scalar;
+                let opcode = match (kind, scalar) {
+                    (VexFmaKind::Fmadd213, false) => 0xa8,
+                    (VexFmaKind::Fmadd213, true) => 0xa9,
+                    (VexFmaKind::Fmsub213, false) => 0xaa,
+                    (VexFmaKind::Fmsub213, true) => 0xab,
+                    (VexFmaKind::Fnmadd213, false) => 0xac,
+                    (VexFmaKind::Fnmadd213, true) => 0xad,
+                    (VexFmaKind::Fnmsub213, false) => 0xae,
+                    (VexFmaKind::Fnmsub213, true) => 0xaf,
+                    (VexFmaKind::Fmadd231, false) => 0xb8,
+                    (VexFmaKind::Fmadd231, true) => 0xb9,
+                    (VexFmaKind::Fmsub231, false) => 0xba,
+                    (VexFmaKind::Fmsub231, true) => 0xbb,
+                    (VexFmaKind::Fnmadd231, false) => 0xbc,
+                    (VexFmaKind::Fnmadd231, true) => 0xbd,
+                    (VexFmaKind::Fnmsub231, false) => 0xbe,
+                    (VexFmaKind::Fnmsub231, true) => 0xbf,
+                };
+                self.vex3_rm(2, 1, w, l, opcode, dst.number(), src1.number(), &src2);
+            }
+            Inst::VexLoadYmm { dst, src } => {
+                self.vex3_rm(1, 0, false, true, 0x10, dst.number(), 0, &src);
+            }
+            Inst::VexStoreYmm { dst, src } => {
+                self.vex3_rm(1, 0, false, true, 0x11, src.number(), 0, &dst);
+            }
+            Inst::VexLoadDquYmm { dst, src } => {
+                self.vex3_rm(1, 2, false, true, 0x6f, dst.number(), 0, &src);
+            }
+            Inst::VexStoreDquYmm { dst, src } => {
+                self.vex3_rm(1, 2, false, true, 0x7f, src.number(), 0, &dst);
+            }
+            Inst::VexLoadDqaYmm { dst, src } => {
+                self.vex3_rm(1, 1, false, true, 0x6f, dst.number(), 0, &src);
+            }
+            Inst::VexStoreDqaYmm { dst, src } => {
+                self.vex3_rm(1, 1, false, true, 0x7f, src.number(), 0, &dst);
+            }
+            Inst::VexLoadXmm { dst, src } => {
+                self.vex3_rm(1, 0, false, false, 0x10, dst.number(), 0, &src);
+            }
+            Inst::VexStoreXmm { dst, src } => {
+                self.vex3_rm(1, 0, false, false, 0x11, src.number(), 0, &dst);
+            }
+            Inst::VexMovYmm { dst, src } => {
+                self.vex3_rr(1, 1, false, true, 0x6f, dst.number(), 0, src.number());
+            }
+            Inst::VexMovToXmm { width, dst, src } => {
+                assert!(matches!(width, Width::W32 | Width::W64));
+                self.vex3_rr(1, 1, width == Width::W64, false, 0x6e, dst.number(), 0, src.number());
+            }
+            Inst::VexMovFromXmm { width, dst, src } => {
+                assert!(matches!(width, Width::W32 | Width::W64));
+                self.vex3_rr(1, 1, width == Width::W64, false, 0x7e, src.number(), 0, dst.number());
+            }
+            Inst::VexBroadcast { op, wide, dst, src } => {
+                let opcode = match op {
+                    VexBroadcastOp::B => 0x78,
+                    VexBroadcastOp::W => 0x79,
+                    VexBroadcastOp::D => 0x58,
+                    VexBroadcastOp::Q => 0x59,
+                };
+                self.vex3_rr(2, 1, false, wide, opcode, dst.number(), 0, src.number());
+            }
+            Inst::VexBroadcastI128 { dst, src } => {
+                self.vex3_rm(2, 1, false, true, 0x5a, dst.number(), 0, &src);
+            }
+            Inst::VexInsertI128 { dst, src1, src2, imm } => {
+                self.vex3_rr(3, 1, false, true, 0x38, dst.number(), src1.number(), src2.number());
+                self.bytes.push(imm);
+            }
+            Inst::VexExtractI128 { dst, src, imm } => {
+                self.vex3_rr(3, 1, false, true, 0x39, src.number(), 0, dst.number());
+                self.bytes.push(imm);
+            }
+            Inst::VexPackedRR { op, wide, dst, src1, src2 } => {
+                let (map, pp, opcode) = op.encoding();
+                self.vex3_rr(map, pp, false, wide, opcode, dst.number(), src1.number(), src2.number());
+            }
+            Inst::VexPackedRM { op, wide, dst, src1, src2 } => {
+                let (map, pp, opcode) = op.encoding();
+                self.vex3_rm(map, pp, false, wide, opcode, dst.number(), src1.number(), &src2);
+            }
+            Inst::VexPackedImmRR {
+                op,
+                wide,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                let (l, opcode) = match op {
+                    VexPackedImmOp::Vpalignr => (wide, 0x0f),
+                    VexPackedImmOp::Vperm2i128 => (true, 0x46),
+                    VexPackedImmOp::Vpblendw => (wide, 0x0e),
+                    VexPackedImmOp::Vpblendd => (wide, 0x02),
+                };
+                self.vex3_rr(3, 1, false, l, opcode, dst.number(), src1.number(), src2.number());
+                self.bytes.push(imm);
+            }
+            Inst::VexPackedImmRM {
+                op,
+                wide,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                let (l, opcode) = match op {
+                    VexPackedImmOp::Vpalignr => (wide, 0x0f),
+                    VexPackedImmOp::Vperm2i128 => (true, 0x46),
+                    VexPackedImmOp::Vpblendw => (wide, 0x0e),
+                    VexPackedImmOp::Vpblendd => (wide, 0x02),
+                };
+                self.vex3_rm_imm_bytes(3, 1, false, l, opcode, dst.number(), src1.number(), &src2, 1);
+                self.bytes.push(imm);
+            }
+            Inst::VexShuffleImm { op, wide, dst, src, imm } => {
+                let (map, pp, w, l, opcode) = match op {
+                    VexShuffleImmOp::Vpshufd => (1, 1, false, wide, 0x70),
+                    VexShuffleImmOp::Vpshuflw => (1, 3, false, wide, 0x70),
+                    VexShuffleImmOp::Vpshufhw => (1, 2, false, wide, 0x70),
+                    VexShuffleImmOp::Vpermq => (3, 1, true, true, 0x00),
+                };
+                self.vex3_rr(map, pp, w, l, opcode, dst.number(), 0, src.number());
+                self.bytes.push(imm);
+            }
+            Inst::VexShuffleImmRM { op, wide, dst, src, imm } => {
+                let (map, pp, w, l, opcode) = match op {
+                    VexShuffleImmOp::Vpshufd => (1, 1, false, wide, 0x70),
+                    VexShuffleImmOp::Vpshuflw => (1, 3, false, wide, 0x70),
+                    VexShuffleImmOp::Vpshufhw => (1, 2, false, wide, 0x70),
+                    VexShuffleImmOp::Vpermq => (3, 1, true, true, 0x00),
+                };
+                self.vex3_rm_imm_bytes(map, pp, w, l, opcode, dst.number(), 0, &src, 1);
+                self.bytes.push(imm);
+            }
+            Inst::VexShiftImm { op, wide, dst, src, imm } => {
+                let (opcode, ext) = match op {
+                    VexShiftImmOp::Vpsllw => (0x71, 6),
+                    VexShiftImmOp::Vpslld => (0x72, 6),
+                    VexShiftImmOp::Vpsllq => (0x73, 6),
+                    VexShiftImmOp::Vpsrlw => (0x71, 2),
+                    VexShiftImmOp::Vpsrld => (0x72, 2),
+                    VexShiftImmOp::Vpsrlq => (0x73, 2),
+                    VexShiftImmOp::Vpsraw => (0x71, 4),
+                    VexShiftImmOp::Vpsrad => (0x72, 4),
+                    VexShiftImmOp::Vpslldq => (0x73, 7),
+                    VexShiftImmOp::Vpsrldq => (0x73, 3),
+                };
+                self.vex3_rr(1, 1, false, wide, opcode, ext, dst.number(), src.number());
+                self.bytes.push(imm);
+            }
+            Inst::VexPblendvb {
+                wide,
+                dst,
+                src1,
+                src2,
+                mask,
+            } => {
+                self.vex3_rr(3, 1, false, wide, 0x4c, dst.number(), src1.number(), src2.number());
+                self.bytes.push((mask.number() & 0x0f) << 4);
+            }
+            Inst::VexMovmsk { op, wide, dst, src } => {
+                let (pp, opcode) = match op {
+                    crate::packed::MovmskOp::Pmovmskb => (1, 0xd7),
+                    crate::packed::MovmskOp::Movmskps => (0, 0x50),
+                    crate::packed::MovmskOp::Movmskpd => (1, 0x50),
+                };
+                self.vex3_rr(1, pp, false, wide, opcode, dst.number(), 0, src.number());
+            }
+            Inst::VexPtest { wide, a, b } => {
+                self.vex3_rr(2, 1, false, wide, 0x17, a.number(), 0, b.number());
+            }
+            Inst::Vzeroupper => {
+                self.put_slice(&[0xc5, 0xf8, 0x77]);
             }
             Inst::SseRM { op, precision, dst, src } => {
                 self.op_rm(
@@ -1554,7 +1925,11 @@ impl Encoder {
         for index in 0..self.fixups.len() {
             let fixup = self.fixups[index];
             self.fixups[index].at = self.moved(fixup.at);
-            self.fixups[index].end = self.moved(fixup.end);
+            self.fixups[index].end = if fixup.inst_end {
+                self.moved_end(fixup.end)
+            } else {
+                self.moved(fixup.end)
+            };
         }
         for label in self.labels.indices() {
             let offset = self.labels[label];

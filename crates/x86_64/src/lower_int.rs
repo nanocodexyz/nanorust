@@ -48,6 +48,17 @@ impl Lower<'_> {
             return self.lower_binary_wide(inst, op, args);
         }
         let dst = self.result(inst, 0).one();
+        if op == BinaryOp::Band
+            && ty == Type::I8
+            && let Some((x, bit)) = self.try_absorbed_var_bt(args)
+        {
+            self.emit_var_bt(x, bit)?;
+            self.push(MInst::Setcc {
+                cond: Cond::B,
+                dst: virt(dst),
+            });
+            return Ok(());
+        }
         if let Some((base, index, pre_scale, scale, disp)) = self.scaled_add(inst) {
             let base = self.get_one(base)?;
             let index = self.get_one(index)?;
@@ -154,6 +165,105 @@ impl Lower<'_> {
             if alu == AluOp::Add && self.use_count(left) > 1 {
                 return self.add_three_address(dst, left, right);
             }
+            if ty == Type::I8
+                && matches!(alu, AluOp::And | AluOp::Or | AluOp::Xor)
+                && self.const_of(args[0]).is_none()
+                && self.const_of(args[1]).is_none()
+                && let Some(flag_val) = self.fuses_brif(inst, 0)
+            {
+                let a = self.get_one(args[0])?;
+                let b = self.get_one(args[1])?;
+                match alu {
+                    AluOp::And => {
+                        self.push(MInst::Test {
+                            width: Width::W8,
+                            left: virt(a),
+                            right: virt(b),
+                        });
+                    }
+                    AluOp::Xor => {
+                        self.push(MInst::Alu {
+                            op: AluOp::Cmp,
+                            width: Width::W8,
+                            dst: virt(a),
+                            src: virt(b),
+                        });
+                    }
+                    AluOp::Or => {
+                        let (first, second) = if self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1 {
+                            (b, a)
+                        } else {
+                            (a, b)
+                        };
+                        self.copy(RegClass::Int, dst, first);
+                        self.push(MInst::Alu {
+                            op: AluOp::Or,
+                            width: Width::W8,
+                            dst: virt(dst),
+                            src: virt(second),
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+                self.set_pending_flag(flag_val, Cond::Ne);
+                return Ok(());
+            }
+            if self.features & nanorust_ir::features::LZCNT == 0
+                && matches!(alu, AluOp::Sub | AluOp::Xor)
+                && matches!(ty, Type::I32 | Type::I64)
+            {
+                let top = if ty == Type::I64 { 63u128 } else { 31u128 };
+                let clz_val = match alu {
+                    AluOp::Sub if self.const_of(args[0]) == Some(top) => Some(args[1]),
+                    AluOp::Xor if self.const_of(args[0]) == Some(top) => Some(args[1]),
+                    AluOp::Xor if self.const_of(args[1]) == Some(top) => Some(args[0]),
+                    _ => None,
+                };
+                if let Some(clz_val) = clz_val
+                    && let nanorust_ir::ValueDef::Result(clz_inst, 0) = self.body.values[self.body.resolve(clz_val)].def
+                    && self.is_absorbed(clz_inst)
+                    && let InstData::Unary {
+                        op: nanorust_ir::UnaryOp::Clz,
+                        arg: clz_arg,
+                    } = self.body.insts[clz_inst]
+                {
+                    let width = if ty == Type::I64 { Width::W64 } else { Width::W32 };
+                    let src = self.get_one(clz_arg)?;
+                    self.push(MInst::BitScan {
+                        op: crate::inst::BitCountOp::Bsr,
+                        width,
+                        dst: virt(dst),
+                        src: virt(src),
+                    });
+                    if !self.arg_proven_nonzero(clz_inst, clz_arg) {
+                        let zero_val = if alu == AluOp::Sub {
+                            if ty == Type::I64 { -1i64 } else { 0xffff_ffffi64 }
+                        } else if ty == Type::I64 {
+                            127i64
+                        } else {
+                            63i64
+                        };
+                        let fallback = self.imm_reg(zero_val);
+                        self.push(MInst::Cmov {
+                            cond: Cond::E,
+                            width,
+                            dst: virt(dst),
+                            src: virt(fallback),
+                        });
+                    }
+                    return Ok(());
+                }
+            }
+            if alu == AluOp::Sub && self.const_of(args[0]) == Some(0) {
+                let rhs = self.get_one(args[1])?;
+                self.copy(RegClass::Int, dst, rhs);
+                self.push(MInst::Unary {
+                    op: XUnary::Neg,
+                    width: op_width(ty),
+                    dst: virt(dst),
+                });
+                return Ok(());
+            }
             if alu == AluOp::Sub
                 && self.use_count(left) > 1
                 && let Some(imm) = self.imm32_of(right)
@@ -163,7 +273,17 @@ impl Lower<'_> {
                 self.push_lea(op_width(ty), dst, Amode::base(virt(base), neg));
                 return Ok(());
             }
-            return self.alu_into(alu, op_width(ty), dst, left, right);
+            let alu_w = if ty == Type::I8
+                && matches!(alu, AluOp::Add | AluOp::Sub | AluOp::And | AluOp::Or | AluOp::Xor)
+                && self.imm32_of(right).is_none()
+                && (matches!(self.defining(left), Some(InstData::Icmp { .. } | InstData::Fcmp { .. }))
+                    || matches!(self.defining(right), Some(InstData::Icmp { .. } | InstData::Fcmp { .. })))
+            {
+                Width::W8
+            } else {
+                op_width(ty)
+            };
+            return self.alu_into(alu, alu_w, dst, left, right);
         }
         match op {
             BinaryOp::Imul => self.lower_imul(ty, dst, args),
@@ -384,6 +504,53 @@ impl Lower<'_> {
                         disp: 0,
                     },
                 );
+                return Ok(());
+            }
+            if let Some((shift, sub)) = match imm {
+                7 => Some((3u8, true)),
+                15 => Some((4, true)),
+                _ => None,
+            } {
+                self.copy(RegClass::Int, dst, left);
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shl,
+                    width,
+                    dst: virt(dst),
+                    amount: shift,
+                });
+                if sub {
+                    self.push(MInst::Alu {
+                        op: AluOp::Sub,
+                        width,
+                        dst: virt(dst),
+                        src: virt(left),
+                    });
+                }
+                return Ok(());
+            }
+            if let Some((lea_scale, shl)) = match imm {
+                6 => Some((Scale::S2, 1u8)),
+                10 => Some((Scale::S4, 1)),
+                12 => Some((Scale::S2, 2)),
+                24 => Some((Scale::S2, 3)),
+                40 => Some((Scale::S4, 3)),
+                _ => None,
+            } {
+                self.push_lea(
+                    width,
+                    dst,
+                    Amode::Base {
+                        base: virt(left),
+                        index: Some((virt(left), lea_scale)),
+                        disp: 0,
+                    },
+                );
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shl,
+                    width,
+                    dst: virt(dst),
+                    amount: shl,
+                });
                 return Ok(());
             }
             if imm > 2 && (imm as u32).is_power_of_two() {
@@ -1231,6 +1398,27 @@ impl Lower<'_> {
         }
     }
 
+    fn wide_high_is_zero(&self, value: Value) -> bool {
+        if let Some(c) = self.const_of(value) {
+            return (c >> 64) == 0;
+        }
+        let resolved = self.body.resolve(value);
+        match self.body.values[resolved].def {
+            nanorust_ir::ValueDef::Result(inst, 0) => match self.body.insts[inst] {
+                InstData::Cast {
+                    op: nanorust_ir::CastOp::Zext,
+                    ..
+                } => true,
+                InstData::Binary { op: BinaryOp::Band, args } => self.wide_high_is_zero(args[0]) || self.wide_high_is_zero(args[1]),
+                InstData::Binary { op: BinaryOp::Ushr, args } => {
+                    self.const_of(args[1]).is_some_and(|n| (n & 127) >= 64) || self.wide_high_is_zero(args[0])
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn lower_binary_wide(&mut self, inst: Inst, op: BinaryOp, args: [Value; 2]) -> Lowered<()> {
         let (lo, hi) = self.result(inst, 0).two();
         if op.is_shift() {
@@ -1292,6 +1480,8 @@ impl Lower<'_> {
             BinaryOp::Bor => (AluOp::Or, AluOp::Or),
             BinaryOp::Bxor => (AluOp::Xor, AluOp::Xor),
             BinaryOp::Imul => {
+                let left_hi_zero = self.wide_high_is_zero(args[0]);
+                let right_hi_zero = self.wide_high_is_zero(args[1]);
                 self.push(MInst::Copy {
                     class: RegClass::Int,
                     dst: gpr_reg(Gpr::Rax),
@@ -1301,20 +1491,6 @@ impl Lower<'_> {
                     op: XUnary::Mul,
                     width: Width::W64,
                     src: virt(right_lo),
-                });
-                let cross_a = self.int();
-                let cross_b = self.int();
-                self.copy(RegClass::Int, cross_a, left_hi);
-                self.push(MInst::Imul {
-                    width: Width::W64,
-                    dst: virt(cross_a),
-                    src: virt(right_lo),
-                });
-                self.copy(RegClass::Int, cross_b, left_lo);
-                self.push(MInst::Imul {
-                    width: Width::W64,
-                    dst: virt(cross_b),
-                    src: virt(right_hi),
                 });
                 self.push(MInst::Copy {
                     class: RegClass::Int,
@@ -1326,18 +1502,36 @@ impl Lower<'_> {
                     dst: virt(hi),
                     src: gpr_reg(Gpr::Rdx),
                 });
-                self.push(MInst::Alu {
-                    op: AluOp::Add,
-                    width: Width::W64,
-                    dst: virt(hi),
-                    src: virt(cross_a),
-                });
-                self.push(MInst::Alu {
-                    op: AluOp::Add,
-                    width: Width::W64,
-                    dst: virt(hi),
-                    src: virt(cross_b),
-                });
+                if !left_hi_zero {
+                    let cross_a = self.int();
+                    self.copy(RegClass::Int, cross_a, left_hi);
+                    self.push(MInst::Imul {
+                        width: Width::W64,
+                        dst: virt(cross_a),
+                        src: virt(right_lo),
+                    });
+                    self.push(MInst::Alu {
+                        op: AluOp::Add,
+                        width: Width::W64,
+                        dst: virt(hi),
+                        src: virt(cross_a),
+                    });
+                }
+                if !right_hi_zero {
+                    let cross_b = self.int();
+                    self.copy(RegClass::Int, cross_b, left_lo);
+                    self.push(MInst::Imul {
+                        width: Width::W64,
+                        dst: virt(cross_b),
+                        src: virt(right_hi),
+                    });
+                    self.push(MInst::Alu {
+                        op: AluOp::Add,
+                        width: Width::W64,
+                        dst: virt(hi),
+                        src: virt(cross_b),
+                    });
+                }
                 return Ok(());
             }
             other => return unsupported(format!("128-bit {other}")),
@@ -1653,12 +1847,17 @@ impl Lower<'_> {
             }) if int_or_ptr && self.use_count(args[0]) == 1 && self.fused_icmp_before(args[0]) => Some((*code, *compared)),
             _ => None,
         };
-        if let Some((code, compared)) = fused
+        let has_absorbed_cond = ty != Type::V128 && self.absorbed_band_of(self.body.resolve(args[0])).is_some();
+        if (fused.is_some() || has_absorbed_cond)
+            && int_or_ptr
             && ty != Type::I128
             && let (Some(ct), Some(cf)) = (self.const_of(args[1]), self.const_of(args[2]))
             && ((ct == 1 && cf == 0) || (ct == 0 && cf == 1))
         {
-            let flag = self.emit_icmp(code, compared)?;
+            let flag = match fused {
+                Some((code, compared)) => self.emit_icmp(code, compared)?,
+                None => self.emit_cond_flag(args[0])?,
+            };
             let cond = if ct == 1 { flag } else { flag.invert() };
             let dst = self.result(inst, 0).one();
             if ty == Type::I8 {
@@ -1690,31 +1889,11 @@ impl Lower<'_> {
                 let base = self.get_one(base_val)?;
                 let src = self.amode(addr, offset)?;
                 self.copy(RegClass::Int, dst, base);
-                let cc = if let Some((code, compared)) = fused {
-                    let flag = self.emit_icmp(code, compared)?;
-                    if mem_is_true { flag } else { flag.invert() }
-                } else {
-                    let (cond, cond_ty) = if cond_ty == Type::I128 {
-                        let (lo, hi) = self.get_two(args[0])?;
-                        let merged = self.int();
-                        self.copy(RegClass::Int, merged, lo);
-                        self.push(MInst::Alu {
-                            op: AluOp::Or,
-                            width: Width::W64,
-                            dst: virt(merged),
-                            src: virt(hi),
-                        });
-                        (merged, Type::I64)
-                    } else {
-                        (self.get_one(args[0])?, cond_ty)
-                    };
-                    self.push(MInst::Test {
-                        width: int_width(cond_ty),
-                        left: virt(cond),
-                        right: virt(cond),
-                    });
-                    if mem_is_true { Cond::Ne } else { Cond::E }
+                let flag = match fused {
+                    Some((code, compared)) => self.emit_icmp(code, compared)?,
+                    None => self.emit_cond_flag(args[0])?,
                 };
+                let cc = if mem_is_true { flag } else { flag.invert() };
                 self.push(MInst::CmovMem {
                     cond: cc,
                     width: op_width(ty),
@@ -1726,59 +1905,22 @@ impl Lower<'_> {
         }
         let when_true = self.get(args[1])?;
         let when_false = self.get(args[2])?;
-        if let Some((code, compared)) = fused {
-            let flag = self.emit_icmp(code, compared)?;
-            match (self.result(inst, 0), when_true, when_false) {
-                (Vals::Two(lo, hi), Vals::Two(true_lo, true_hi), Vals::Two(false_lo, false_hi)) => {
-                    self.copy(RegClass::Int, lo, false_lo);
-                    self.copy(RegClass::Int, hi, false_hi);
-                    self.push(MInst::Cmov {
-                        cond: flag,
-                        width: Width::W64,
-                        dst: virt(lo),
-                        src: virt(true_lo),
-                    });
-                    self.push(MInst::Cmov {
-                        cond: flag,
-                        width: Width::W64,
-                        dst: virt(hi),
-                        src: virt(true_hi),
-                    });
-                }
-                (Vals::One(dst), Vals::One(when_true), Vals::One(when_false)) => {
-                    let (base, alt, cond) = if self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1 {
-                        (when_true, when_false, flag.invert())
-                    } else {
-                        (when_false, when_true, flag)
-                    };
-                    self.copy(RegClass::Int, dst, base);
-                    self.push(MInst::Cmov {
-                        cond,
-                        width: op_width(ty),
-                        dst: virt(dst),
-                        src: virt(alt),
-                    });
-                }
-                _ => unreachable!("select operands share a shape"),
-            }
-            return Ok(());
-        }
-        let (cond, cond_ty) = if cond_ty == Type::I128 {
-            let (lo, hi) = self.get_two(args[0])?;
-            let merged = self.int();
-            self.copy(RegClass::Int, merged, lo);
-            self.push(MInst::Alu {
-                op: AluOp::Or,
-                width: Width::W64,
-                dst: virt(merged),
-                src: virt(hi),
-            });
-            (merged, Type::I64)
-        } else {
-            (self.get_one(args[0])?, cond_ty)
-        };
         let dst = self.result(inst, 0);
         if ty == Type::V128 {
+            let (cond, cond_ty) = if cond_ty == Type::I128 {
+                let (lo, hi) = self.get_two(args[0])?;
+                let merged = self.int();
+                self.copy(RegClass::Int, merged, lo);
+                self.push(MInst::Alu {
+                    op: AluOp::Or,
+                    width: Width::W64,
+                    dst: virt(merged),
+                    src: virt(hi),
+                });
+                (merged, Type::I64)
+            } else {
+                (self.get_one(args[0])?, cond_ty)
+            };
             self.select_vector(dst.one(), cond, cond_ty, when_true.one(), when_false.one());
             return Ok(());
         }
@@ -1796,13 +1938,12 @@ impl Lower<'_> {
                 dst: virt(false_bits),
                 src: virt(when_false.one()),
             });
-            self.push(MInst::Test {
-                width: int_width(cond_ty),
-                left: virt(cond),
-                right: virt(cond),
-            });
+            let flag = match fused {
+                Some((code, compared)) => self.emit_icmp(code, compared)?,
+                None => self.emit_cond_flag(args[0])?,
+            };
             self.push(MInst::Cmov {
-                cond: Cond::Ne,
+                cond: flag,
                 width: Width::W64,
                 dst: virt(false_bits),
                 src: virt(true_bits),
@@ -1818,38 +1959,48 @@ impl Lower<'_> {
             (Vals::Two(lo, hi), Vals::Two(true_lo, true_hi), Vals::Two(false_lo, false_hi)) => {
                 self.copy(RegClass::Int, lo, false_lo);
                 self.copy(RegClass::Int, hi, false_hi);
-                self.push(MInst::Test {
-                    width: int_width(cond_ty),
-                    left: virt(cond),
-                    right: virt(cond),
-                });
+                let flag = match fused {
+                    Some((code, compared)) => self.emit_icmp(code, compared)?,
+                    None => self.emit_cond_flag(args[0])?,
+                };
                 self.push(MInst::Cmov {
-                    cond: Cond::Ne,
+                    cond: flag,
                     width: Width::W64,
                     dst: virt(lo),
                     src: virt(true_lo),
                 });
                 self.push(MInst::Cmov {
-                    cond: Cond::Ne,
+                    cond: flag,
                     width: Width::W64,
                     dst: virt(hi),
                     src: virt(true_hi),
                 });
             }
             (Vals::One(dst), Vals::One(when_true), Vals::One(when_false)) => {
-                let (base, alt, cc) = if self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1 {
-                    (when_true, when_false, Cond::E)
+                let t_param = matches!(
+                    self.body.values[self.body.resolve(args[1])].def,
+                    nanorust_ir::ValueDef::Param(b, _) if self.s.block_ids[b] == self.current_block
+                );
+                let f_param = matches!(
+                    self.body.values[self.body.resolve(args[2])].def,
+                    nanorust_ir::ValueDef::Param(b, _) if self.s.block_ids[b] == self.current_block
+                );
+                let swap = if t_param && !f_param {
+                    true
+                } else if f_param && !t_param {
+                    false
                 } else {
-                    (when_false, when_true, Cond::Ne)
+                    self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1
                 };
+                let (base, alt) = if swap { (when_true, when_false) } else { (when_false, when_true) };
                 self.copy(RegClass::Int, dst, base);
-                self.push(MInst::Test {
-                    width: int_width(cond_ty),
-                    left: virt(cond),
-                    right: virt(cond),
-                });
+                let flag = match fused {
+                    Some((code, compared)) => self.emit_icmp(code, compared)?,
+                    None => self.emit_cond_flag(args[0])?,
+                };
+                let cond = if swap { flag.invert() } else { flag };
                 self.push(MInst::Cmov {
-                    cond: cc,
+                    cond,
                     width: op_width(ty),
                     dst: virt(dst),
                     src: virt(alt),
@@ -1938,6 +2089,18 @@ impl Lower<'_> {
                 Ok(())
             }
             CastOp::Trunc => {
+                if to == Type::I8
+                    && let Some((_, band_args)) = self.absorbed_band_of(self.body.resolve(arg))
+                    && let Some((x, bit)) = self.try_absorbed_var_bt(band_args)
+                {
+                    let dst = self.result(inst, 0).one();
+                    self.emit_var_bt(x, bit)?;
+                    self.push(MInst::Setcc {
+                        cond: Cond::B,
+                        dst: virt(dst),
+                    });
+                    return Ok(());
+                }
                 let src = match self.get(arg)? {
                     Vals::Two(lo, _) => lo,
                     Vals::One(reg) => reg,

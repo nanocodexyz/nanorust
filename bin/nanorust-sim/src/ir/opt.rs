@@ -1,7 +1,9 @@
 use super::check::{Call, calls_for, interpret};
 use super::generate::generate;
 use crate::{Stats, Violation};
-use nanorust_ir::{BinaryOp, Block, FuncId, InstData, Module, Type, Value, parse_module, print_module, verify_module};
+use nanorust_ir::{
+    BinaryOp, Block, FuncId, InstData, Module, Type, Value, VectorOp, encode_module, parse_module, print_module, verify_module,
+};
 use nanorust_opt::Pass;
 use nanorust_sim_core::{Canary, Check};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,7 +103,8 @@ fn compare(
     Ok(())
 }
 
-pub const PARALLEL_THREADS: usize = 3;
+pub const PARALLEL_THREADS: usize = 4;
+pub const LPT_FUNCTIONS_COUNT: usize = 8;
 
 pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let generated = generate(seed);
@@ -163,6 +166,11 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_chunk_site_inline(seed, stats)?;
     check_dead_edge_fold(seed, stats)?;
     check_const_lane_fold(seed, stats)?;
+    check_byte_loop_before_unroll(seed, stats)?;
+    check_sroa_float_word(seed, stats)?;
+    check_vector_min_max(seed, stats)?;
+    check_specialized_site_inline(seed, stats)?;
+    check_lpt_parallel_determinism(seed, module, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -757,19 +765,18 @@ fn check_table_dispatch_inline(seed: u64, stats: &mut Stats) -> Result<(), Viola
 }
 
 pub fn pruned_site_module() -> String {
-    const SLOW_INSTS: usize = 100;
+    const SLOW_INSTS: usize = 60;
     let mut text = String::from(
-        "func f0 \"push_like\" local default c (i64, i64) -> (i64) inline {\nblock0(v0: i64, v1: i64):\n    v2 = iconst.i64 8\n    v3 = icmp ule v0, v2\n    brif v3, block1, block2\nblock1:\n    v4 = iadd.i64 v1, v0\n    return v4\nblock2:\n",
+        "func f0 \"push_like\" local default c (i64, i64) -> (i64) inline {\nblock0(v0: i64, v1: i64):\n    v2 = iconst.i64 8\n    v3 = icmp ule v0, v2\n    brif v3, block1, block2\nblock1:\n    v4 = iadd.i64 v1, v0\n    return v4\nblock2:\n    jump block3(v1, v0)\nblock3(v5: i64, v6: i64):\n    v7 = iconst.i64 -7046029254386353131\n    v8 = imul.i64 v5, v7\n    v9 = bxor.i64 v8, v6\n    v10 = iconst.i64 1\n    v11 = isub.i64 v6, v10\n    brif v11, block3(v9, v11), block4(v9)\nblock4(v12: i64):\n",
     );
     for step in 0..SLOW_INSTS {
         let op = ["iadd", "bxor", "imul"][step % 3];
-        let source = if step == 0 { 1 } else { 4 + step };
-        text.push_str(&format!("    v{} = {op}.i64 v{source}, v0\n", 5 + step));
+        text.push_str(&format!("    v{} = {op}.i64 v{}, v0\n", 13 + step, 12 + step));
     }
-    text.push_str(&format!("    return v{}\n}}\n", 4 + SLOW_INSTS));
+    text.push_str(&format!("    return v{}\n}}\n", 12 + SLOW_INSTS));
     for site in 1..=9 {
         text.push_str(&format!(
-            "func f{site} \"site_{site}\" export default c (i64) -> (i64) {{\nblock0(v0: i64):\n    v1 = iconst.i64 {site}\n    v2 = call f0(v1, v0)\n    return v2\n}}\n"
+            "func f{site} \"site_{site}\" export default c (i64, i64) -> (i64) {{\nblock0(v0: i64, v1: i64):\n    jump block1(v0, v1)\nblock1(v2: i64, v3: i64):\n    v4 = iconst.i64 {site}\n    v5 = call f0(v4, v2)\n    v6 = iconst.i64 1\n    v7 = isub.i64 v3, v6\n    brif v7, block1(v5, v7), block2(v5)\nblock2(v8: i64):\n    return v8\n}}\n"
         ));
     }
     text
@@ -779,7 +786,9 @@ fn check_pruned_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Violatio
     let module = parse_module(&pruned_site_module()).expect("valid pruned site module");
     verify_module(&module).expect("pruned site module verifies");
     let input = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let calls: Vec<(String, Vec<u128>)> = (1..=9u128).map(|site| (format!("site_{site}"), vec![input ^ site])).collect();
+    let calls: Vec<(String, Vec<u128>)> = (1..=9u128)
+        .map(|site| (format!("site_{site}"), vec![input ^ site, 1 + site % 3]))
+        .collect();
     let expected = interpret(&module, &calls);
     if expected.iter().any(|call| call.result.is_err()) {
         return Err(violation("PrunedSiteTrap", seed, "pruned site module trapped".to_string(), &module));
@@ -815,25 +824,26 @@ fn check_pruned_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Violatio
 }
 
 pub const MEMCMP_BRANCH_MODULE: &str = r#"func f0 "memcmp" import default c (ptr, ptr, ptr) -> (i32)
-data d0 "zero_word" local default align 8 const bytes "0000000000000000000000000000000000000000000000000000000000000000"
-func f1 "word_is_nonzero" export default c (i64, i64, i64, i64) -> (i64) {
-    ss0 = slot 32 align 8
-block0(v0: i64, v1: i64, v2: i64, v3: i64):
-    v4 = stack_addr ss0 + 0
-    store v0, [v4 + 0] align 8
-    store v1, [v4 + 8] align 8
-    store v2, [v4 + 16] align 8
-    store v3, [v4 + 24] align 8
-    v5 = data_addr d0 + 0
-    v6 = iconst.ptr 32
-    v7 = call f0(v4, v5, v6)
-    brif v7, block1, block2
+data d0 "zero_words" local default align 8 const bytes "00000000000000000000000000000000000000000000000000000000000000000000000000000000"
+func f1 "words_are_nonzero" export default c (i64, i64, i64, i64, i64) -> (i64) {
+    ss0 = slot 40 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
+    v5 = stack_addr ss0 + 0
+    store v0, [v5 + 0] align 8
+    store v1, [v5 + 8] align 8
+    store v2, [v5 + 16] align 8
+    store v3, [v5 + 24] align 8
+    store v4, [v5 + 32] align 8
+    v6 = data_addr d0 + 0
+    v7 = iconst.ptr 40
+    v8 = call f0(v5, v6, v7)
+    brif v8, block1, block2
 block1:
-    v8 = iconst.i64 1
-    return v8
-block2:
-    v9 = iconst.i64 0
+    v9 = iconst.i64 1
     return v9
+block2:
+    v10 = iconst.i64 0
+    return v10
 }
 "#;
 
@@ -842,10 +852,10 @@ fn check_memcmp_branch(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     verify_module(&module).expect("memcmp branch module verifies");
     let limb = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let calls = vec![
-        ("word_is_nonzero".to_string(), vec![0, 0, 0, 0]),
-        ("word_is_nonzero".to_string(), vec![limb, 0, 0, 0]),
-        ("word_is_nonzero".to_string(), vec![0, 0, 0, limb]),
-        ("word_is_nonzero".to_string(), vec![limb, limb, limb, limb]),
+        ("words_are_nonzero".to_string(), vec![0, 0, 0, 0, 0]),
+        ("words_are_nonzero".to_string(), vec![limb, 0, 0, 0, 0]),
+        ("words_are_nonzero".to_string(), vec![0, 0, 0, 0, limb]),
+        ("words_are_nonzero".to_string(), vec![limb, limb, limb, limb, limb]),
     ];
     let expected = interpret(&module, &calls);
     if expected.iter().any(|call| call.result.is_err()) {
@@ -862,9 +872,9 @@ fn check_memcmp_branch(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let entry = optimized
         .funcs
         .iter()
-        .find(|function| function.name == "word_is_nonzero")
+        .find(|function| function.name == "words_are_nonzero")
         .and_then(|function| function.body.as_ref())
-        .expect("word_is_nonzero keeps its body");
+        .expect("words_are_nonzero keeps its body");
     let calls_left = entry
         .layout
         .iter()
@@ -875,7 +885,7 @@ fn check_memcmp_branch(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         return Err(violation(
             "MemcmpBranchNotExpanded",
             seed,
-            format!("word_is_nonzero keeps {calls_left} memcmp calls"),
+            format!("words_are_nonzero keeps {calls_left} memcmp calls"),
             &optimized,
         ));
     }
@@ -1429,9 +1439,10 @@ block0(v0: i64):
 }
 "#;
 
+pub const CHUNK_SITE_LENGTHS: [u32; 8] = [8, 16, 24, 32, 8, 16, 24, 32];
+
 pub fn chunk_site_module() -> String {
     const SLOW_INSTS: usize = 100;
-    const LENGTHS: [u32; 8] = [8, 16, 24, 32, 8, 16, 24, 32];
     let mut text = String::from(
         "func f0 \"push_chunks\" local default c (ptr, ptr, i64) -> (i64) inline {\nblock0(v0: ptr, v1: ptr, v2: i64):\n    v3 = iconst.i64 3\n    v4 = ushr.i64 v2, v3\n    v5 = ishl.i64 v4, v3\n    v6 = bitcast.ptr v5\n    v7 = iadd.ptr v1, v6\n    v8 = bitcast.i64 v1\n    v9 = iconst.i64 0\n    jump block1(v8, v9)\nblock1(v10: i64, v11: i64):\n    v12 = bitcast.ptr v10\n    v13 = icmp eq v7, v12\n    brif v13, block4, block2\nblock2:\n    v14 = iconst.ptr 8\n    v15 = iadd.ptr v12, v14\n    v16 = bitcast.i64 v15\n    brif v10, block3, block4\nblock3:\n    v17 = load.i64 [v12 + 0] align 1\n    v18 = bswap.i64 v17\n    v19 = bitcast.ptr v11\n    v20 = iadd.ptr v0, v19\n    store v18, [v20 + 0] align 8\n    v21 = iconst.i64 8\n    v22 = iadd.i64 v11, v21\n    jump block1(v16, v22)\nblock4:\n    v23 = isub.i64 v2, v5\n    brif v23, block5, block6(v4)\nblock5:\n",
     );
@@ -1445,7 +1456,7 @@ pub fn chunk_site_module() -> String {
         24 + SLOW_INSTS,
         24 + SLOW_INSTS
     ));
-    for (index, length) in LENGTHS.iter().enumerate() {
+    for (index, length) in CHUNK_SITE_LENGTHS.iter().enumerate() {
         let site = index + 1;
         text.push_str(&format!(
             "func f{site} \"site_{site}\" export default c (i64) -> (i64) {{\n    ss0 = slot 32 align 8\n    ss1 = slot 32 align 8\nblock0(v0: i64):\n    v1 = stack_addr ss0 + 0\n    v2 = stack_addr ss1 + 0\n    v3 = iconst.i64 -7046029254386353131\n    v4 = imul.i64 v0, v3\n    store v0, [v1 + 0] align 8\n    store v4, [v1 + 8] align 8\n    store v0, [v1 + 16] align 8\n    store v4, [v1 + 24] align 8\n    v5 = iconst.i64 0\n    store v5, [v2 + 0] align 8\n    store v5, [v2 + 8] align 8\n    store v5, [v2 + 16] align 8\n    store v5, [v2 + 24] align 8\n    v6 = iconst.i64 {length}\n    v7 = call f0(v2, v1, v6)\n    v8 = load.i64 [v2 + 0] align 8\n    v9 = load.i64 [v2 + 8] align 8\n    v10 = load.i64 [v2 + 16] align 8\n    v11 = load.i64 [v2 + 24] align 8\n    v12 = bxor.i64 v8, v9\n    v13 = bxor.i64 v10, v11\n    v14 = iadd.i64 v12, v13\n    v15 = iadd.i64 v14, v7\n    return v15\n}}\n"
@@ -1453,7 +1464,7 @@ pub fn chunk_site_module() -> String {
     }
     text.push_str(&format!(
         "func f{} \"site_var\" export default c (i64) -> (i64) {{\n    ss0 = slot 32 align 8\n    ss1 = slot 32 align 8\nblock0(v0: i64):\n    v1 = stack_addr ss0 + 0\n    v2 = stack_addr ss1 + 0\n    store v0, [v1 + 0] align 8\n    store v0, [v1 + 8] align 8\n    store v0, [v1 + 16] align 8\n    store v0, [v1 + 24] align 8\n    v3 = iconst.i64 31\n    v4 = band.i64 v0, v3\n    v5 = call f0(v2, v1, v4)\n    v6 = load.i64 [v2 + 0] align 8\n    v7 = iadd.i64 v6, v5\n    return v7\n}}\n",
-        LENGTHS.len() + 1
+        CHUNK_SITE_LENGTHS.len() + 1
     ));
     text.push_str(CHUNK_SITE_LOOPS);
     text
@@ -1481,28 +1492,36 @@ fn check_chunk_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation
     let mut optimized = module.clone();
     nanorust_opt::optimize(&mut optimized);
     compare(seed, "chunk-site", &module, &optimized, &calls, &expected)?;
-    let kept: Vec<String> = (1..=8)
-        .map(|site| format!("site_{site}"))
-        .filter(|name| {
-            let body = optimized
-                .funcs
-                .iter()
-                .find(|function| &function.name == name)
-                .and_then(|function| function.body.as_ref())
-                .expect("chunk site caller keeps its body");
-            body.layout
-                .iter()
-                .flat_map(|&block| body.blocks[block].insts.iter())
-                .any(|&inst| matches!(body.insts[inst], InstData::Call { .. } | InstData::Invoke { .. }))
-        })
-        .collect();
+    let mut kept = Vec::new();
+    for (index, &length) in CHUNK_SITE_LENGTHS.iter().enumerate() {
+        let name = format!("site_{}", index + 1);
+        let body = optimized
+            .funcs
+            .iter()
+            .find(|function| function.name == name)
+            .and_then(|function| function.body.as_ref())
+            .expect("chunk site caller keeps its body");
+        let insts: Vec<&InstData> = body
+            .layout
+            .iter()
+            .flat_map(|&block| body.blocks[block].insts.iter())
+            .map(|&inst| &body.insts[inst])
+            .collect();
+        let calls = insts
+            .iter()
+            .filter(|data| matches!(data, InstData::Call { .. } | InstData::Invoke { .. }))
+            .count();
+        let selects = if length == 8 {
+            insts.iter().filter(|data| matches!(data, InstData::Select { .. })).count()
+        } else {
+            0
+        };
+        if calls != 0 || selects != 0 {
+            kept.push(format!("{name} keeps {calls} calls and {selects} selects"));
+        }
+    }
     if !kept.is_empty() {
-        return Err(violation(
-            "ChunkSiteNotInlined",
-            seed,
-            format!("{} keep their calls to push_chunks", kept.join(", ")),
-            &optimized,
-        ));
+        return Err(violation("ChunkSiteNotInlined", seed, kept.join(", "), &optimized));
     }
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -1646,6 +1665,349 @@ fn check_dead_edge_fold(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
             "DeadEdgeKept",
             seed,
             format!("pick_dead keeps {branches} branches, its edge to unreachable was not folded"),
+            &optimized,
+        ));
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+fn lpt_parallel_module(seed: u64) -> Module {
+    let mut text = String::new();
+    for idx in 0..LPT_FUNCTIONS_COUNT {
+        let k = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(idx as u64 * 131)) & 0x7fff) as i64 + 5;
+        let rounds = (idx + 1) * 3;
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!(
+                r#"func f{idx} "lpt_fn_{idx}" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k}
+    v3 = iconst.i64 0
+    v4 = iconst.i64 {rounds}
+    jump block1(v3, v0, v1, v2)
+block1(v5: i64, v6: i64, v7: i64, v8: i64):
+    v9 = icmp slt v5, v4
+    brif v9, block2, block3
+block2:
+    v10 = iadd.i64 v6, v7
+    v11 = bxor.i64 v10, v8
+    v12 = imul.i64 v11, v2
+    v13 = iadd.i64 v12, v5
+    v14 = iconst.i64 1
+    v15 = iadd.i64 v5, v14
+    jump block1(v15, v7, v13, v11)
+block3:
+    v16 = iadd.i64 v6, v7
+    v17 = bxor.i64 v16, v8
+    return v17
+}}
+"#
+            ),
+        );
+    }
+    let module = parse_module(&text).expect("valid LPT parallel stress module");
+    verify_module(&module).expect("LPT parallel stress module verifies");
+    module
+}
+
+fn plant_opt_parallel_order_drift(module: &mut Module) {
+    if module.funcs.len() >= 2 {
+        module.funcs.raw.swap(0, 1);
+    }
+}
+
+fn verify_lpt_module_pair(seed: u64, label: &str, module: &Module, require_object: bool) -> Result<(), Violation> {
+    let mut opt1 = module.clone();
+    nanorust_opt::optimize_threads(&mut opt1, 1);
+    let mut opt4 = module.clone();
+    nanorust_opt::optimize_threads(&mut opt4, PARALLEL_THREADS);
+    if nanorust_sim_core::armed(Canary::OptParallelOrderDrift) {
+        plant_opt_parallel_order_drift(&mut opt4);
+    }
+    let ir1 = encode_module(&opt1);
+    let ir4 = encode_module(&opt4);
+    if opt1 != opt4 || ir1 != ir4 {
+        return Err(violation(
+            "OptParallelOrderDrift",
+            seed,
+            format!(
+                "{label}: 1-thread IR ({}B) != {PARALLEL_THREADS}-thread IR ({}B)",
+                ir1.len(),
+                ir4.len()
+            ),
+            &opt4,
+        ));
+    }
+    let empty = std::collections::BTreeMap::new();
+    let o1 = nanorust_backend::compile_module_threads(
+        &opt1,
+        nanorust_backend::Target::X86_64Linux,
+        nanorust_backend::OptLevel::Speed,
+        &empty,
+        1,
+    );
+    let o4 = nanorust_backend::compile_module_threads(
+        &opt4,
+        nanorust_backend::Target::X86_64Linux,
+        nanorust_backend::OptLevel::Speed,
+        &empty,
+        PARALLEL_THREADS,
+    );
+    match (o1, o4) {
+        (Ok(b1), Ok(b4)) => {
+            if b1 != b4 {
+                return Err(violation(
+                    "OptParallelObjectDrift",
+                    seed,
+                    format!(
+                        "{label}: 1-thread obj ({}B) != {PARALLEL_THREADS}-thread obj ({}B)",
+                        b1.len(),
+                        b4.len()
+                    ),
+                    &opt4,
+                ));
+            }
+        }
+        (Err(nanorust_backend::BackendError::Unsupported { .. }), Err(nanorust_backend::BackendError::Unsupported { .. }))
+            if !require_object => {}
+        (r1, r4) => {
+            return Err(violation(
+                "OptParallelCodegenError",
+                seed,
+                format!("{label}: 1-thread={:?} {PARALLEL_THREADS}-thread={:?}", r1.err(), r4.err()),
+                &opt4,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_lpt_parallel_determinism(seed: u64, module: &Module, stats: &mut Stats) -> Result<(), Violation> {
+    verify_lpt_module_pair(seed, "generated", module, false)?;
+    let stress = lpt_parallel_module(seed);
+    verify_lpt_module_pair(seed, "lpt-stress", &stress, true)?;
+    stats.ir_modules += 1;
+    Ok(())
+}
+
+pub const BYTE_LOOP_MODULE: &str = r#"func f0 "all_zero_24" export default c (ptr noalias(24)) -> (i8) {
+block0(v0: ptr):
+    v1 = iconst.ptr 24
+    v2 = iconst.ptr 1
+    v3 = iadd.ptr v0, v1
+    v4 = iconst.i8 1
+    v5 = iconst.i8 0
+    jump block1(v0)
+block1(v6: ptr):
+    v7 = icmp eq v3, v6
+    brif v7, block3(v4), block2
+block2:
+    v8 = iadd.ptr v6, v2
+    v9 = load.i8 [v6 + 0] align 1
+    brif v9, block3(v5), block1(v8)
+block3(v10: i8):
+    return v10
+}
+"#;
+
+fn check_byte_loop_before_unroll(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(BYTE_LOOP_MODULE).expect("valid byte loop module");
+    verify_module(&module).expect("byte loop module verifies");
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    verify_module(&optimized).map_err(|error| violation("ByteLoopVerify", seed, error.to_string(), &optimized))?;
+    let body = optimized
+        .funcs
+        .iter()
+        .find(|function| function.name == "all_zero_24")
+        .and_then(|function| function.body.as_ref())
+        .expect("all_zero_24 keeps its body");
+    let byte_loads = body
+        .layout
+        .iter()
+        .flat_map(|&block| body.blocks[block].insts.iter())
+        .filter(|&&inst| matches!(body.insts[inst], InstData::Load { ty: Type::I8, .. }))
+        .count();
+    if byte_loads != 0 {
+        return Err(violation(
+            "ByteLoopUnrolledBeforeWidening",
+            seed,
+            format!("all_zero_24 keeps {byte_loads} byte loads"),
+            &optimized,
+        ));
+    }
+    stats.ir_modules += 1;
+    Ok(())
+}
+
+pub const SROA_FLOAT_WORD_MODULE: &str = r#"func f0 "float_word" export default c (i32, i32, i64) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i32, v1: i32, v2: i64):
+    v3 = stack_addr ss0 + 0
+    store v0, [v3 + 0] align 4
+    store v1, [v3 + 4] align 4
+    v4 = load.f64 [v3 + 0] align 8
+    v5 = bitcast.i64 v4
+    v6 = bitcast.f64 v2
+    store v6, [v3 + 0] align 8
+    v7 = load.i32 [v3 + 4] align 4
+    v8 = zext.i64 v7
+    v9 = bxor.i64 v5, v8
+    return v9
+}
+"#;
+
+fn check_sroa_float_word(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(SROA_FLOAT_WORD_MODULE).expect("valid sroa float word module");
+    verify_module(&module).expect("sroa float word module verifies");
+    let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let inputs: [[u128; 3]; 2] = [
+        [0x1234_5678, 0x9abc_def0, 0x0123_4567_89ab_cdef],
+        [
+            u128::from(r as u32),
+            u128::from((r >> 32) as u32),
+            u128::from(r.rotate_left(17) & 0x7fef_ffff_ffff_ffff),
+        ],
+    ];
+    let calls: Vec<(String, Vec<u128>)> = inputs.iter().map(|args| ("float_word".to_string(), args.to_vec())).collect();
+    let expected = interpret(&module, &calls);
+    let mut sroa = module.clone();
+    nanorust_opt::run_pass(&mut sroa, Pass::Sroa);
+    compare(seed, "sroa-float-word", &module, &sroa, &calls, &expected)?;
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "sroa-float-word-pipeline", &module, &optimized, &calls, &expected)?;
+    stats.ir_modules += 1;
+    Ok(())
+}
+
+pub const VECTOR_MIN_MAX_MODULE: &str = r#"func f0 "umin_u8" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = iconst.i8 128
+    v3 = splat.i8x16 v2
+    v4 = vxor.i8x16 v0, v3
+    v5 = vxor.i8x16 v1, v3
+    v6 = vcmpgt_s.i8x16 v4, v5
+    v7 = iconst.i64 18446744073709551615
+    v8 = splat.i64x2 v7
+    v9 = vxor.i64x2 v6, v8
+    v10 = vand.i64x2 v9, v0
+    v11 = vandnot.i64x2 v9, v1
+    v12 = vor.i64x2 v10, v11
+    return v12
+}
+func f1 "umax_u64" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = iconst.i64 9223372036854775808
+    v3 = splat.i64x2 v2
+    v4 = vxor.i64x2 v0, v3
+    v5 = vxor.i64x2 v3, v1
+    v6 = vcmpgt_s.i64x2 v4, v5
+    v7 = vand.i64x2 v6, v0
+    v8 = vandnot.i64x2 v6, v1
+    v9 = vor.i64x2 v7, v8
+    return v9
+}
+"#;
+
+fn check_vector_min_max(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(VECTOR_MIN_MAX_MODULE).expect("valid vector min max module");
+    verify_module(&module).expect("vector min max module verifies");
+    let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed = u128::from(r) | (u128::from(r.rotate_left(29)) << 64);
+    let low = 0x80ff_7f01_00fe_8081_7f80_0102_ff00_8001u128;
+    let high = 0x7f01_80fe_ff00_7f80_8000_fffe_0102_7fffu128;
+    let pairs = [[low, high], [high, low], [mixed, low], [mixed, !mixed]];
+    let calls: Vec<(String, Vec<u128>)> = ["umin_u8", "umax_u64"]
+        .iter()
+        .flat_map(|name| pairs.iter().map(|pair| (name.to_string(), pair.to_vec())))
+        .collect();
+    let expected = interpret(&module, &calls);
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "vector-min-max", &module, &optimized, &calls, &expected)?;
+    for function in &optimized.funcs {
+        let Some(body) = function.body.as_ref() else { continue };
+        let compares = body
+            .layout
+            .iter()
+            .flat_map(|&block| body.blocks[block].insts.iter())
+            .filter(|&&inst| matches!(body.insts[inst], InstData::Vector { op: VectorOp::CmpGtS, .. }))
+            .count();
+        if compares != 0 {
+            return Err(violation(
+                "VectorMinMaxNotFolded",
+                seed,
+                format!("{} keeps {compares} vector compares", function.name),
+                &optimized,
+            ));
+        }
+    }
+    stats.ir_modules += 1;
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub fn specialized_site_module() -> String {
+    const TAIL_INSTS: usize = 120;
+    let mut text = String::from(
+        "func f0 \"count_like\" local default c (i64, i64) -> (i64) inline {\nblock0(v0: i64, v1: i64):\n    v2 = iconst.i64 0\n    jump block1(v1, v2)\nblock1(v3: i64, v4: i64):\n    v5 = icmp ult v4, v0\n    brif v5, block2, block3(v3, v4)\nblock2:\n    v6 = iconst.i64 -7046029254386353131\n    v7 = imul.i64 v3, v6\n    v8 = bxor.i64 v7, v4\n    v9 = iconst.i64 1\n    v10 = iadd.i64 v4, v9\n    jump block1(v8, v10)\nblock3(v11: i64, v12: i64):\n    v13 = iconst.i64 8\n    v14 = icmp ugt v12, v13\n    brif v14, block4, block5\nblock5:\n    return v11\nblock4:\n",
+    );
+    let mut last = 11;
+    for step in 0..TAIL_INSTS {
+        let op = ["iadd", "bxor", "imul"][step % 3];
+        text.push_str(&format!("    v{} = {op}.i64 v{last}, v12\n", 15 + step));
+        last = 15 + step;
+    }
+    text.push_str(&format!("    return v{last}\n}}\n"));
+    for site in 1..=9 {
+        text.push_str(&format!(
+            "func f{site} \"site_{site}\" export default c (i64, i64) -> (i64) {{\nblock0(v0: i64, v1: i64):\n    jump block1(v0, v1)\nblock1(v2: i64, v3: i64):\n    v4 = iconst.i64 {site}\n    v5 = call f0(v4, v2)\n    v6 = iconst.i64 1\n    v7 = isub.i64 v3, v6\n    brif v7, block1(v5, v7), block2(v5)\nblock2(v8: i64):\n    return v8\n}}\n"
+        ));
+    }
+    text
+}
+
+fn check_specialized_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(&specialized_site_module()).expect("valid specialized site module");
+    verify_module(&module).expect("specialized site module verifies");
+    let input = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let calls: Vec<(String, Vec<u128>)> = (1..=9u128)
+        .map(|site| (format!("site_{site}"), vec![input ^ site, 1 + site % 3]))
+        .collect();
+    let expected = interpret(&module, &calls);
+    if expected.iter().any(|call| call.result.is_err()) {
+        return Err(violation(
+            "SpecializedSiteTrap",
+            seed,
+            "specialized site module trapped".to_string(),
+            &module,
+        ));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "specialized-site", &module, &optimized, &calls, &expected)?;
+    let kept: Vec<String> = (1..=8)
+        .map(|site| format!("site_{site}"))
+        .filter(|name| {
+            let body = optimized
+                .funcs
+                .iter()
+                .find(|function| &function.name == name)
+                .and_then(|function| function.body.as_ref())
+                .expect("specialized site caller keeps its body");
+            body.layout
+                .iter()
+                .flat_map(|&block| body.blocks[block].insts.iter())
+                .any(|&inst| matches!(body.insts[inst], InstData::Call { .. } | InstData::Invoke { .. }))
+        })
+        .collect();
+    if !kept.is_empty() {
+        return Err(violation(
+            "SpecializedSiteNotInlined",
+            seed,
+            format!("{} keep their calls to count_like", kept.join(", ")),
             &optimized,
         ));
     }

@@ -201,7 +201,7 @@ pub fn splice_crate_with_upstream(
     let mut phases = vec![("start", std::time::Instant::now(), 0.0)];
     let mut world = World::new();
     world.overflow_checks = target.overflow_checks;
-    world.panic_symbols = target.panic_symbols;
+    world.panic_symbols = std::sync::Arc::new(target.panic_symbols);
     world.ext.upstream_shard_dirs = upstream_shard_dirs;
     crate::import::load(&mut world, target.record, target.deps).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
     lap(&mut phases, "load records");
@@ -361,30 +361,32 @@ pub fn splice_crate_with_upstream(
         }
     }
     lap(&mut phases, "verify");
-    let mut by_path: BTreeMap<String, u32> = BTreeMap::new();
-    for def in items.bodies.iter().rev() {
-        by_path.insert(world.path(*def), *def);
-    }
-    for (path, error) in refused.iter_mut() {
-        let node = error.node();
-        let Some(&def) = by_path.get(path.as_str()) else {
-            continue;
-        };
-        let file = items.def_file[&def];
-        let src = items.files[file as usize].src();
-        if (node as usize) < src.ast.kind.len() && src.lo(node) < src.hi(node) {
-            let start = src.tokens.start[src.lo(node) as usize] as usize;
-            let end = src.tokens.end[src.hi(node) as usize - 1] as usize;
-            let snippet: String = src.source[start..end]
-                .chars()
-                .take(48)
-                .map(|c| if c == '\n' { ' ' } else { c })
-                .collect();
-            path.push_str(&format!(" [{snippet}]"));
+    if !refused.is_empty() {
+        let mut by_path: BTreeMap<String, u32> = BTreeMap::new();
+        for def in items.bodies.iter().rev() {
+            by_path.insert(world.path(*def), *def);
         }
+        for (path, error) in refused.iter_mut() {
+            let node = error.node();
+            let Some(&def) = by_path.get(path.as_str()) else {
+                continue;
+            };
+            let file = items.def_file[&def];
+            let src = items.files[file as usize].src();
+            if (node as usize) < src.ast.kind.len() && src.lo(node) < src.hi(node) {
+                let start = src.tokens.start[src.lo(node) as usize] as usize;
+                let end = src.tokens.end[src.hi(node) as usize - 1] as usize;
+                let snippet: String = src.source[start..end]
+                    .chars()
+                    .take(48)
+                    .map(|c| if c == '\n' { ' ' } else { c })
+                    .collect();
+                path.push_str(&format!(" [{snippet}]"));
+            }
+        }
+        refused.sort_by(|a, b| a.0.cmp(&b.0));
     }
     lap(&mut phases, "refusals");
-    refused.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(Splice {
         module,
         bodies: verified,

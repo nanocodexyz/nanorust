@@ -1,0 +1,48 @@
+; RUN: %nanorust-ir opt "%s" | %FileCheck "%s"
+
+func f0 "may_unwind" import default c (i64) -> ()
+func f1 "memcpy" import default c (ptr, ptr, i64) -> (ptr)
+
+; CHECK-LABEL: func f2 "bump"
+; CHECK: store {{v[0-9]+}}, [v0 + 0]
+; CHECK: call f0(
+func f2 "bump" export default c (ptr noalias(8), i64) -> () {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v1, v2
+    brif v3, block2, block1(v2)
+block1(v4: i64):
+    v5 = load.i64 [v0 + 0] align 8
+    v6 = iconst.i64 1
+    v7 = iadd.i64 v5, v6
+    store v7, [v0 + 0] align 8
+    call f0(v4)
+    v8 = iadd.i64 v4, v6
+    v9 = icmp ult v8, v1
+    brif v9, block1(v8), block2
+block2:
+    return
+}
+
+; CHECK-LABEL: func f3 "bump_nounwind"
+; CHECK-NOT: store {{v[0-9]+}}, [v0 + 0]
+; CHECK: call f1(
+; CHECK: brif
+; CHECK: store {{v[0-9]+}}, [v0 + 0]
+func f3 "bump_nounwind" export default c (ptr noalias(8), i64, ptr, ptr) -> () {
+block0(v0: ptr, v1: i64, v2: ptr, v3: ptr):
+    v4 = iconst.i64 0
+    v5 = icmp eq v1, v4
+    brif v5, block2, block1(v4)
+block1(v6: i64):
+    v7 = load.i64 [v0 + 0] align 8
+    v8 = iconst.i64 1
+    v9 = iadd.i64 v7, v8
+    store v9, [v0 + 0] align 8
+    v10 = call f1(v2, v3, v6)
+    v11 = iadd.i64 v6, v8
+    v12 = icmp ult v11, v1
+    brif v12, block1(v11), block2
+block2:
+    return
+}

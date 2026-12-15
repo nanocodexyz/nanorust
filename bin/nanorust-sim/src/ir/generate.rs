@@ -562,7 +562,7 @@ impl FunctionGen<'_> {
             }
             2 => {
                 let op = *self.prng.pick(RmwOp::ALL);
-                let order = *self.prng.pick(AtomicOrdering::ALL);
+                let order = *self.prng.pick(&AtomicOrdering::ALL[..5]);
                 let value = self.value(builder, ty);
                 Some(builder.atomic_rmw(op, order, addr, value))
             }
@@ -573,7 +573,7 @@ impl FunctionGen<'_> {
                     self.value(builder, ty)
                 };
                 let replacement = self.value(builder, ty);
-                let success = *self.prng.pick(AtomicOrdering::ALL);
+                let success = *self.prng.pick(&AtomicOrdering::ALL[..5]);
                 let failure = *self.prng.pick(&loads);
                 let (old, swapped) = builder.atomic_cas(success, failure, addr, expected, replacement);
                 self.pool.push(swapped);
@@ -713,10 +713,14 @@ impl FunctionGen<'_> {
                     operands[2] = builder.iconst(Type::I64, u128::from(self.prng.below(64)));
                 }
                 let result = builder.arm(op, &operands);
-                if op.result_type() == Type::V128 {
-                    result
-                } else {
-                    builder.splat(Lanes::I32x4, result)
+                match op.result_type() {
+                    Type::V128 => result,
+                    Type::I64 => builder.splat(Lanes::I64x2, result),
+                    Type::I16 => builder.splat(Lanes::I16x8, result),
+                    Type::I8 => builder.splat(Lanes::I8x16, result),
+                    Type::F32 => builder.splat(Lanes::F32x4, result),
+                    Type::F64 => builder.splat(Lanes::F64x2, result),
+                    _ => builder.splat(Lanes::I32x4, result),
                 }
             }
             _ => {

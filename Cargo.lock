@@ -222,6 +222,7 @@ dependencies = [
  "nanorust-index",
  "nanorust-ir",
  "nanorust-object",
+ "nanorust-opt",
  "nanorust-sim-core",
 ]
 

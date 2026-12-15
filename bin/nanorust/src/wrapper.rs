@@ -18,7 +18,7 @@ use std::time::{Instant, SystemTime};
 pub const REMAPPED_WS: &str = "/nanorust/ws";
 pub const REMAPPED_TARGET: &str = "/nanorust/target";
 
-fn append_ws_remaps(extra: &mut Vec<String>, ws: Option<&str>, cwd: &str, target: Option<&str>) {
+fn append_ws_remaps(extra: &mut Vec<String>, ws: Option<&str>, cwd: &str, target: Option<&str>, nightly: bool) {
     let mut canonical_ws: Option<String> = None;
     if let Some(ws) = ws {
         extra.push(format!("--remap-path-prefix={ws}={REMAPPED_WS}"));
@@ -31,25 +31,27 @@ fn append_ws_remaps(extra: &mut Vec<String>, ws: Option<&str>, cwd: &str, target
                 canonical_ws = Some(plain);
             }
         }
-        let plain_cwd = nanorust::roots::plain(cwd);
-        if Path::new(ws) == Path::new(&plain_cwd) {
-            extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
-        } else if under(&plain_cwd, ws) {
-            let tail = plain_cwd[ws.len()..].trim_start_matches('/');
-            if tail.is_empty() {
+        if nightly {
+            let plain_cwd = nanorust::roots::plain(cwd);
+            if Path::new(ws) == Path::new(&plain_cwd) {
                 extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
-            } else {
-                extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}/{tail}"));
-            }
-        } else if let Some(canon) = &canonical_ws {
-            if Path::new(canon) == Path::new(&plain_cwd) {
-                extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
-            } else if under(&plain_cwd, canon) {
-                let tail = plain_cwd[canon.len()..].trim_start_matches('/');
+            } else if under(&plain_cwd, ws) {
+                let tail = plain_cwd[ws.len()..].trim_start_matches('/');
                 if tail.is_empty() {
                     extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
                 } else {
                     extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}/{tail}"));
+                }
+            } else if let Some(canon) = &canonical_ws {
+                if Path::new(canon) == Path::new(&plain_cwd) {
+                    extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
+                } else if under(&plain_cwd, canon) {
+                    let tail = plain_cwd[canon.len()..].trim_start_matches('/');
+                    if tail.is_empty() {
+                        extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
+                    } else {
+                        extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}/{tail}"));
+                    }
                 }
             }
         }
@@ -120,6 +122,9 @@ fn rustc_command(rustc: &str) -> Command {
     };
     if let Some(sysroot) = sysroot_records() {
         command.env("NANORUST_RECORDS_SYSROOT", sysroot);
+    }
+    if !crate::driver::thp_allowed() && std::env::var_os("MIMALLOC_ALLOW_THP").is_none() {
+        command.env("MIMALLOC_ALLOW_THP", "0");
     }
     command
 }
@@ -204,8 +209,8 @@ struct Buffered {
 }
 
 pub const ATTEMPT_SECONDS_DEFAULT: u64 = 120;
-pub const FRONTEND_THREADS_MAX: usize = 8;
-pub const LIBRARY_FRONTEND_THREADS_MAX: usize = 4;
+pub const FRONTEND_THREADS_MAX: usize = 256;
+pub const LIBRARY_FRONTEND_THREADS_MAX: usize = 16;
 pub const SMALL_CRATE_SOURCE_BYTES_MAX: u64 = 32 * 1024;
 pub const SMALL_CRATE_FILES_MAX: usize = 4;
 pub const SMALL_CRATE_EXTERNS_MAX: usize = 16;
@@ -265,21 +270,27 @@ fn frontend_flags(invocation: &Invocation) -> Vec<String> {
     let threads = match std::env::var("NANORUST_THREADS").ok().and_then(|text| text.parse::<usize>().ok()) {
         Some(threads) => threads,
         None if is_small_crate(invocation) => 1,
-        None => std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(cap),
+        None => crate::noop::max_workers().min(cap),
     };
     let user_threads = invocation.args.iter().any(|arg| arg.contains("threads="));
     if threads > 1 && !user_threads {
         flags.push(format!("-Zthreads={threads}"));
     }
+    flags.extend(linker_flags(invocation));
+    if let Ok(extra) = std::env::var("NANORUST_RUSTC_FLAGS") {
+        flags.extend(extra.split_whitespace().map(str::to_string));
+    }
+    flags
+}
+
+fn linker_flags(invocation: &Invocation) -> Vec<String> {
+    let mut flags = Vec::new();
     if mold_linker(invocation) {
         flags.push("-Clinker-features=-lld".to_string());
         flags.push("-Clink-arg=-fuse-ld=mold".to_string());
         if let Some(shim) = nanorust_linker_shim() {
             flags.push(format!("-Clink-arg=-B{}", shim.display()));
         }
-    }
-    if let Ok(extra) = std::env::var("NANORUST_RUSTC_FLAGS") {
-        flags.extend(extra.split_whitespace().map(str::to_string));
     }
     flags
 }
@@ -312,6 +323,10 @@ pub fn nanorust_linker() -> Option<std::path::PathBuf> {
     linker.is_file().then_some(linker)
 }
 
+pub fn ensure_linker_shim() {
+    let _ = nanorust_linker_shim();
+}
+
 fn nanorust_linker_shim() -> Option<std::path::PathBuf> {
     let linker = nanorust_linker()?;
     let directory = linker.parent()?.join(LINKER_SHIM_DIRECTORY);
@@ -320,10 +335,17 @@ fn nanorust_linker_shim() -> Option<std::path::PathBuf> {
         return Some(directory);
     }
     std::fs::create_dir_all(&directory).ok()?;
-    let staged = directory.join(format!("ld.mold.{}", std::process::id()));
-    let _ = std::fs::remove_file(&staged);
-    std::os::unix::fs::symlink(&linker, &staged).ok()?;
-    std::fs::rename(&staged, &shim).ok()?;
+    let staged = directory.join(crate::store::temporary_name("ld.mold"));
+    if std::os::unix::fs::symlink(&linker, &staged).is_err() {
+        let _ = std::fs::remove_file(&staged);
+        return None;
+    }
+    if std::fs::rename(&staged, &shim).is_err() {
+        let _ = std::fs::remove_file(&staged);
+        if std::fs::read_link(&shim).ok().as_deref() != Some(linker.as_path()) {
+            return None;
+        }
+    }
     Some(directory)
 }
 
@@ -443,17 +465,26 @@ fn apply_rewrites(bytes: &[u8], rewrites: &[(&str, &str)]) -> Vec<u8> {
     current
 }
 
-#[allow(clippy::too_many_arguments)]
+struct StreamOpts<'a> {
+    rewrites: &'a [(&'a str, &'a str)],
+    skip: &'a std::collections::BTreeSet<Vec<u8>>,
+    limit: Option<std::time::Duration>,
+    hold_errors: bool,
+}
+
 fn run_streaming_with(
     rustc: &str,
     args: &[String],
     extra: &[String],
     env: &[(&str, String)],
-    rewrites: &[(&str, &str)],
-    skip: &std::collections::BTreeSet<Vec<u8>>,
-    limit: Option<std::time::Duration>,
-    hold_errors: bool,
+    opts: &StreamOpts<'_>,
 ) -> std::io::Result<Streamed> {
+    let StreamOpts {
+        rewrites,
+        skip,
+        limit,
+        hold_errors,
+    } = *opts;
     let mut command = rustc_command(rustc);
     command
         .args(args)
@@ -662,7 +693,19 @@ fn run_streaming(
 ) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     wait_native(args);
     let rewrites: Vec<(&str, &str)> = rewrite.into_iter().collect();
-    let streamed = run_streaming_with(rustc, args, extra, env, &rewrites, &std::collections::BTreeSet::new(), None, false)?;
+    let empty_skip = std::collections::BTreeSet::new();
+    let streamed = run_streaming_with(
+        rustc,
+        args,
+        extra,
+        env,
+        &StreamOpts {
+            rewrites: &rewrites,
+            skip: &empty_skip,
+            limit: None,
+            hold_errors: false,
+        },
+    )?;
     Ok((streamed.code, streamed.stdout, streamed.stderr))
 }
 
@@ -891,21 +934,30 @@ fn commit_staged_outputs(
     Ok(rmeta_changed)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_pipelined(
-    rustc: &str,
-    args: &[String],
-    llvm_args: &[String],
-    extra: &[String],
-    env: &[(&str, String)],
-    rewrite: Option<(&str, &str)>,
-    backend: &str,
-    invocation: &Invocation,
-    cwd: &str,
-    retry: bool,
+struct CompileSpec<'a> {
+    rustc: &'a str,
+    args: &'a [String],
+    llvm_args: &'a [String],
+    extra: &'a [String],
+    env: &'a [(&'a str, String)],
+    rewrite: Option<(&'a str, &'a str)>,
+    invocation: &'a Invocation,
+    cwd: &'a str,
     no_rustc: bool,
-    on_fallback: &dyn Fn(&str),
-) -> Compiled {
+}
+
+fn compile_pipelined(spec: &CompileSpec<'_>, backend: &str, retry: bool, on_fallback: &dyn Fn(&str)) -> Compiled {
+    let CompileSpec {
+        rustc,
+        args,
+        llvm_args,
+        extra,
+        env,
+        rewrite,
+        invocation,
+        cwd,
+        no_rustc,
+    } = *spec;
     let crate_name = invocation.crate_name.as_str();
     let mut with_backend = extra.to_vec();
     with_backend.push(format!("-Zcodegen-backend={backend}"));
@@ -916,10 +968,12 @@ fn compile_pipelined(
         args,
         &with_backend,
         env,
-        &attempt_rewrites,
-        &empty,
-        Some(attempt_limit()),
-        true,
+        &StreamOpts {
+            rewrites: &attempt_rewrites,
+            skip: &empty,
+            limit: Some(attempt_limit()),
+            hold_errors: true,
+        },
     ) {
         Ok(attempt) => attempt,
         Err(error) => {
@@ -998,7 +1052,18 @@ fn compile_pipelined(
                 fallback: Some(reason),
             };
         }
-        return match run_streaming_with(rustc, llvm_args, extra, env, &attempt_rewrites, &shown, None, false) {
+        return match run_streaming_with(
+            rustc,
+            llvm_args,
+            extra,
+            env,
+            &StreamOpts {
+                rewrites: &attempt_rewrites,
+                skip: &shown,
+                limit: None,
+                hold_errors: false,
+            },
+        ) {
             Ok(rerun) => Compiled {
                 code: rerun.code,
                 stdout: rerun.stdout,
@@ -1104,7 +1169,18 @@ fn compile_pipelined(
             };
         }
     }
-    match run_streaming_with(rustc, args, &with_backend, &fallback_env, &attempt_rewrites, &shown, None, false) {
+    match run_streaming_with(
+        rustc,
+        args,
+        &with_backend,
+        &fallback_env,
+        &StreamOpts {
+            rewrites: &attempt_rewrites,
+            skip: &shown,
+            limit: None,
+            hold_errors: false,
+        },
+    ) {
         Ok(rerun) => Compiled {
             code: rerun.code,
             stdout: rerun.stdout,
@@ -1132,23 +1208,25 @@ fn emit(stdout: &[u8], stderr: &[u8]) {
     let _ = std::io::stderr().flush();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile(
-    rustc: &str,
-    args: &[String],
-    llvm_args: &[String],
-    extra: &[String],
-    env: &[(&str, String)],
-    rewrite: Option<(&str, &str)>,
+    spec: &CompileSpec<'_>,
     choice: &Choice,
     backend: Option<&str>,
-    invocation: &Invocation,
-    cwd: &str,
     remembered: Option<&str>,
     pipelined: bool,
-    no_rustc: bool,
     on_fallback: &dyn Fn(&str),
 ) -> Compiled {
+    let CompileSpec {
+        rustc,
+        args,
+        llvm_args,
+        extra,
+        env,
+        rewrite,
+        invocation,
+        cwd: _,
+        no_rustc,
+    } = *spec;
     let crate_name = invocation.crate_name.as_str();
     if *choice == Choice::Nanorust
         && let Some(reason) = remembered
@@ -1189,17 +1267,9 @@ fn compile(
     }
     if *choice == Choice::Nanorust && pipelined {
         return compile_pipelined(
-            rustc,
-            args,
-            llvm_args,
-            extra,
-            env,
-            rewrite,
+            spec,
             backend.expect("nanorust choice has a backend"),
-            invocation,
-            cwd,
             args != llvm_args,
-            no_rustc,
             on_fallback,
         );
     }
@@ -1318,6 +1388,7 @@ struct Prepared {
     cwd: String,
     pre_key: Digest,
     relocatable: Digest,
+    check_key: Option<Digest>,
     strip_lto: bool,
 }
 
@@ -1348,6 +1419,51 @@ pub fn workspace_root(start: &Path, cargo_home: &str) -> Option<String> {
         _ => start_text.to_string(),
     };
     Some(root)
+}
+
+pub(crate) fn discover_roots_with_env(
+    invocation: &Invocation,
+    toolchain: &Toolchain,
+    cwd: &str,
+    base_env: &std::collections::BTreeMap<String, String>,
+    unit_env: &[(String, String)],
+) -> Result<Roots, String> {
+    let lookup = |name: &str| -> Option<&str> {
+        unit_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .or_else(|| base_env.get(name).map(String::as_str))
+    };
+    let cargo_home_raw = lookup("CARGO_HOME")
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(cargo_home);
+    let cargo_home = nanorust::roots::plain(&cargo_home_raw);
+    let mut given: Vec<(Root, String)> = Vec::new();
+    let ws = match lookup("NANORUST_WS") {
+        Some(ws) if !ws.is_empty() => Some(ws.to_string()),
+        _ => workspace_root(Path::new(cwd), &cargo_home),
+    };
+    if let Some(ws) = ws {
+        given.push((Root::Ws, nanorust::roots::plain(&ws)));
+    }
+    let out_dir = absolute(cwd, &invocation.out_dir);
+    let target = find_upwards(Path::new(&out_dir), "CACHEDIR.TAG").ok_or("no CACHEDIR.TAG above the output directory")?;
+    given.push((
+        Root::Target,
+        nanorust::roots::plain(target.to_str().ok_or("target directory is not UTF-8")?),
+    ));
+    given.push((Root::CargoHome, cargo_home));
+    given.push((Root::Sysroot, nanorust::roots::plain(&toolchain.sysroot)));
+    let mut unique: Vec<(Root, String)> = Vec::new();
+    for (root, path) in given {
+        if !unique.iter().any(|(_, seen)| *seen == path) {
+            unique.push((root, path));
+        }
+    }
+    Roots::new(&unique).map_err(|error| error.to_string())
 }
 
 fn discover_roots(invocation: &Invocation, toolchain: &Toolchain, cwd: &str) -> Result<Roots, String> {
@@ -1536,6 +1652,96 @@ impl Facts for Machine<'_> {
             .map(|metadata| mtime_nanos(&metadata))
             .map_err(|error| format!("{path}: {error}"))
     }
+
+    fn rlib_rmeta_digest(&self, path: &str) -> Option<Digest> {
+        self.store.rlib_rmeta_digest(Path::new(path))
+    }
+}
+
+pub(crate) struct EnvMachine<'a> {
+    inner: Machine<'a>,
+    base_env: &'a std::collections::BTreeMap<String, String>,
+    unit_env: &'a [(String, String)],
+    cached_backend: Option<(&'a str, Digest)>,
+}
+
+impl<'a> EnvMachine<'a> {
+    pub(crate) fn for_roots(
+        store: &'a Store,
+        roots: &Roots,
+        base_env: &'a std::collections::BTreeMap<String, String>,
+        unit_env: &'a [(String, String)],
+        cached_backend: Option<(&'a str, Digest)>,
+    ) -> EnvMachine<'a> {
+        EnvMachine {
+            inner: Machine::for_roots(store, roots),
+            base_env,
+            unit_env,
+            cached_backend,
+        }
+    }
+}
+
+impl Facts for EnvMachine<'_> {
+    fn variables(&self) -> Vec<(String, String)> {
+        let mut merged: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+        for (k, v) in self.base_env {
+            if derive::keyed_variable(k) {
+                merged.insert(k.as_str(), v.as_str());
+            }
+        }
+        for (k, v) in self.unit_env {
+            if !crate::direct::DROPPED.contains(&k.as_str()) && derive::keyed_variable(k) {
+                merged.insert(k.as_str(), v.as_str());
+            }
+        }
+        merged.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn variable(&self, name: &str) -> Option<String> {
+        if let Some((_, v)) = self
+            .unit_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name && !crate::direct::DROPPED.contains(&k.as_str()))
+        {
+            return Some(v.clone());
+        }
+        self.base_env.get(name).cloned()
+    }
+
+    fn digest(&self, path: &str) -> Result<Digest, String> {
+        if let Some((bpath, bdigest)) = self.cached_backend
+            && path == bpath
+        {
+            return Ok(bdigest);
+        }
+        self.inner.digest(path)
+    }
+
+    fn kind(&self, path: &str) -> Kind {
+        self.inner.kind(path)
+    }
+
+    fn list(&self, directory: &str) -> Vec<(String, u64)> {
+        self.inner.list(directory)
+    }
+
+    fn walk(&self, directory: &str, skip: &[&str]) -> Result<Vec<String>, String> {
+        self.inner.walk(directory, skip)
+    }
+
+    fn identity(&self, digest: &Digest) -> Digest {
+        self.inner.identity(digest)
+    }
+
+    fn modified_nanos(&self, path: &str) -> Result<i128, String> {
+        self.inner.modified_nanos(path)
+    }
+
+    fn rlib_rmeta_digest(&self, path: &str) -> Option<Digest> {
+        self.inner.rlib_rmeta_digest(path)
+    }
 }
 
 struct Plan<'a> {
@@ -1584,7 +1790,13 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         backend: &backend_identity,
         linker: &linker,
     };
-    let derived = derive::pre_key(invocation, &roots, cwd, &identity, &Machine::for_roots(store, &roots))?;
+    let machine = Machine::for_roots(store, &roots);
+    let derived = derive::pre_key(invocation, &roots, cwd, &identity, &machine)?;
+    let check_key = if invocation.emits.contains(&Emit::Metadata) || check_index_eligible(invocation) {
+        derive::check_reuse_key(invocation, &roots, cwd, &toolchain.version, &machine).ok()
+    } else {
+        None
+    };
     let root_file = nanorust_syntax::crate_table::normalize(&absolute(cwd, &invocation.source));
     let syntax = match roots.get(Root::Ws) {
         Some(ws) if under(&root_file, ws) => crate::neutral::analyze(&root_file, crate::neutral::edition_of(&invocation.args), ws),
@@ -1598,6 +1810,7 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         cwd: cwd.to_string(),
         pre_key: derived.pre_key,
         relocatable: derived.relocatable,
+        check_key,
         strip_lto: plan.strip_lto,
     })
 }
@@ -1608,7 +1821,232 @@ fn syntax_table_path(store: &Store, prepared: &Prepared) -> PathBuf {
     store.layout.root.join("tables").join(prepared.pre_key.hex())
 }
 
-fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)> {
+pub(crate) fn check_index_path(store: &Store, check_key: &Digest) -> PathBuf {
+    store.layout.root.join("check-index").join(check_key.hex())
+}
+
+fn write_check_index(
+    store: &Store,
+    check_key: &Digest,
+    pre_key: Digest,
+    manifest: Digest,
+    action_key: Digest,
+    build_stem: &str,
+    build_out_dir: &str,
+) {
+    let dir = store.layout.root.join("check-index");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let entry = key::CheckIndexEntry {
+        pre_key,
+        manifest,
+        action_key,
+        build_stem: build_stem.to_string(),
+        build_out_dir: build_out_dir.to_string(),
+    };
+    let _ = write_atomic(&check_index_path(store, check_key), entry.encode().as_bytes(), 0o644);
+}
+
+pub(crate) fn is_pure_bin(invocation: &Invocation) -> bool {
+    !invocation.crate_types.is_empty() && invocation.crate_types.iter().all(|kind| *kind == CrateType::Bin)
+}
+
+pub(crate) fn check_index_eligible(invocation: &Invocation) -> bool {
+    !invocation.is_build_script()
+        && invocation.emits.contains(&Emit::Link)
+        && (invocation.emits.contains(&Emit::Metadata) || is_pure_bin(invocation))
+}
+
+fn json_escape_path(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub(crate) fn rewrite_check_dep_info(
+    text: &str,
+    build_out_dir: &str,
+    check_out_dir: &str,
+    build_stem: &str,
+    check_stem: &str,
+    check_rmeta_name: &str,
+    bin_mode: bool,
+) -> String {
+    let build_dep = format!("{build_out_dir}/{build_stem}.d");
+    let check_dep = format!("{check_out_dir}/{check_stem}.d");
+    let build_rmeta = format!("{build_out_dir}/lib{build_stem}.rmeta");
+    let build_bin = format!("{build_out_dir}/{build_stem}");
+    let check_rmeta = format!("{check_out_dir}/{check_rmeta_name}");
+    let prefix = format!("{build_out_dir}/");
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.split_inclusive('\n') {
+        if let Some((target, rest)) = line.split_once(": ") {
+            let trimmed = target.trim();
+            if trimmed == build_dep {
+                out.push_str(&check_dep);
+                out.push_str(": ");
+                out.push_str(rest);
+                continue;
+            }
+            if trimmed == build_rmeta || (bin_mode && trimmed == build_bin) {
+                out.push_str(&check_rmeta);
+                out.push_str(": ");
+                out.push_str(rest);
+                continue;
+            }
+            if trimmed.starts_with(&prefix) {
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+pub(crate) fn rewrite_check_stderr(
+    text: &str,
+    build_out_dir: &str,
+    check_out_dir: &str,
+    build_stem: &str,
+    check_stem: &str,
+    check_rmeta_name: &str,
+    bin_mode: bool,
+) -> String {
+    let build_dep = json_escape_path(&format!("{build_out_dir}/{build_stem}.d"));
+    let check_dep = json_escape_path(&format!("{check_out_dir}/{check_stem}.d"));
+    let build_rmeta = json_escape_path(&format!("{build_out_dir}/lib{build_stem}.rmeta"));
+    let check_rmeta = json_escape_path(&format!("{check_out_dir}/{check_rmeta_name}"));
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.split_inclusive('\n') {
+        if line.contains("\"$message_type\":\"artifact\"") {
+            if line.contains("\"emit\":\"link\"") {
+                if bin_mode {
+                    out.push_str(&format!(
+                        "{{\"$message_type\":\"artifact\",\"artifact\":\"{check_rmeta}\",\"emit\":\"metadata\"}}\n"
+                    ));
+                }
+                continue;
+            }
+            let rewritten = line.replace(&build_dep, &check_dep).replace(&build_rmeta, &check_rmeta);
+            out.push_str(&rewritten);
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn restore_check_reuse(
+    store: &Store,
+    invocation: &Invocation,
+    prepared: &Prepared,
+    check_key: &Digest,
+) -> Result<(Backend, Vec<u8>, Vec<u8>), String> {
+    let index_text = fs::read_to_string(check_index_path(store, check_key)).map_err(|_| "no check index".to_string())?;
+    let entry = key::CheckIndexEntry::decode(&index_text).map_err(|error| format!("check index: {error:?}"))?;
+    let manifest_path = store.layout.manifest(&entry.pre_key, &entry.manifest);
+    let manifest = store.read_manifest(&manifest_path).map_err(|error| error.to_string())?;
+    let machine = Machine::for_roots(store, &prepared.roots);
+    let facts = crate::neutral::Neutral::new(&machine, &prepared.neutral);
+    if manifest.digest() != entry.manifest || !derive::matches(&manifest, &prepared.roots, &prepared.cwd, &facts) {
+        return Err("check manifest stale".to_string());
+    }
+    let Some(action) = store.read_action(&entry.action_key).map_err(|error| error.to_string())? else {
+        return Err("check action missing".to_string());
+    };
+    let expected = invocation.outputs();
+    let check_rmeta_name = expected
+        .iter()
+        .find(|(emit, _)| *emit == Emit::Metadata)
+        .map(|(_, name)| name.as_str())
+        .ok_or_else(|| "no metadata output".to_string())?;
+    let stored_rmeta = action.outputs.iter().find(|output| output.name.ends_with(".rmeta"));
+    let bin_mode = stored_rmeta.is_none();
+    if let Some(stored_rmeta) = stored_rmeta {
+        if !store.has_blob(&stored_rmeta.digest) {
+            return Err(format!("rmeta blob {} missing", stored_rmeta.digest));
+        }
+    } else if !is_pure_bin(invocation) || action.outputs.is_empty() {
+        return Err("action lacks rmeta".to_string());
+    }
+    let needs_dep_info = invocation.emits.contains(&Emit::DepInfo);
+    if needs_dep_info {
+        let Some(digest) = &action.dep_info else {
+            return Err("action lacks dep-info".to_string());
+        };
+        if !store.has_blob(digest) {
+            return Err(format!("dep-info blob {digest} missing"));
+        }
+    }
+    let build_out_dir = prepared
+        .roots
+        .expand(&entry.build_out_dir)
+        .map_err(|root| format!("check-index out-dir names {root}"))?;
+    let check_out_dir = absolute(&prepared.cwd, &invocation.out_dir);
+    let check_stem = invocation.stem();
+    let out_dir = PathBuf::from(&check_out_dir);
+    fs::create_dir_all(&out_dir).map_err(|error| io_at(&out_dir)(error).to_string())?;
+    let rmeta_dest = out_dir.join(check_rmeta_name);
+    if let Some(stored_rmeta) = stored_rmeta {
+        store
+            .restore_blob_for_ws(
+                &stored_rmeta.digest,
+                stored_rmeta.bytes,
+                &rmeta_dest,
+                stored_rmeta.executable,
+                prepared.roots.get(Root::Ws),
+            )
+            .map_err(|error| error.to_string())?;
+    } else {
+        write_atomic(&rmeta_dest, b"", 0o644).map_err(|error| error.to_string())?;
+    }
+    if needs_dep_info && let Some(digest) = &action.dep_info {
+        let raw = String::from_utf8(store.read_blob(digest).map_err(|error| error.to_string())?).map_err(|_| "dep-info is not UTF-8")?;
+        let expanded = prepared.roots.expand(&raw).map_err(|root| format!("dep-info names {root}"))?;
+        let rewritten = rewrite_check_dep_info(
+            &expanded,
+            &build_out_dir,
+            &check_out_dir,
+            &entry.build_stem,
+            &check_stem,
+            check_rmeta_name,
+            bin_mode,
+        );
+        let path = out_dir.join(format!("{check_stem}.d"));
+        write_atomic(&path, rewritten.as_bytes(), 0o644).map_err(|error| error.to_string())?;
+    }
+    let build_dep = format!("{build_out_dir}/{}.d", entry.build_stem);
+    let check_dep = format!("{check_out_dir}/{check_stem}.d");
+    let build_rmeta = format!("{build_out_dir}/lib{}.rmeta", entry.build_stem);
+    let check_rmeta = format!("{check_out_dir}/{check_rmeta_name}");
+    let expand_stdout = |bytes: &[u8]| -> Result<Vec<u8>, String> {
+        let raw = std::str::from_utf8(bytes).map_err(|_| "stored stdout is not UTF-8")?;
+        let expanded = prepared.roots.expand(raw).map_err(|root| format!("stdout names {root}"))?;
+        Ok(expanded
+            .replace(&build_dep, &check_dep)
+            .replace(&build_rmeta, &check_rmeta)
+            .into_bytes())
+    };
+    let expand_stderr = |bytes: &[u8]| -> Result<Vec<u8>, String> {
+        let raw = std::str::from_utf8(bytes).map_err(|_| "stored stderr is not UTF-8")?;
+        let expanded = prepared.roots.expand(raw).map_err(|root| format!("stderr names {root}"))?;
+        Ok(rewrite_check_stderr(
+            &expanded,
+            &build_out_dir,
+            &check_out_dir,
+            &entry.build_stem,
+            &check_stem,
+            check_rmeta_name,
+            bin_mode,
+        )
+        .into_bytes())
+    };
+    let stdout = expand_stdout(&action.stdout)?;
+    let stderr = expand_stderr(&action.stderr)?;
+    store.touch_action(&entry.action_key);
+    Ok((action.backend, stdout, stderr))
+}
+
+fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest, Digest)> {
     for (manifest_digest, path) in store.manifests(&prepared.pre_key) {
         let Ok(manifest) = store.read_manifest(&path) else { continue };
         let machine = Machine::for_roots(store, &prepared.roots);
@@ -1623,7 +2061,7 @@ fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)
                 .and_then(|text| Digest::from_hex(text.trim()))
                 .unwrap_or_else(|| derive::program(&prepared.relocatable, &manifest, &facts));
             note_identities(store, &program, &action);
-            return Some((action_key, action, program));
+            return Some((action_key, action, program, manifest_digest));
         }
     }
     None
@@ -1652,7 +2090,7 @@ fn restore(store: &Store, invocation: &Invocation, prepared: &Prepared, action: 
         .outputs
         .iter()
         .map(|output| output.name.as_str())
-        .filter(|name| !name.ends_with(RECORD_EXTENSION))
+        .filter(|name| !name.ends_with(RECORD_EXTENSION) && !name.ends_with(".dwo"))
         .collect();
     if names != stored {
         return Err(format!("stored outputs {stored:?} are not {names:?}"));
@@ -1710,6 +2148,7 @@ struct Recording {
     cwd: String,
     pre_key: Digest,
     relocatable: Digest,
+    check_index: Option<(Digest, String, String)>,
     hold_all: bool,
     backend: Backend,
     fallback: Option<String>,
@@ -1719,12 +2158,21 @@ struct Recording {
 }
 
 fn recording(invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Recording {
+    let check_index = if check_index_eligible(invocation) {
+        prepared.check_key.map(|check_key| {
+            let out_dir = absolute(&prepared.cwd, &invocation.out_dir);
+            (check_key, invocation.stem(), prepared.roots.normalize(&out_dir))
+        })
+    } else {
+        None
+    };
     Recording {
         neutral: prepared.neutral.clone(),
         roots: prepared.roots.clone(),
         cwd: prepared.cwd.clone(),
         pre_key: prepared.pre_key,
         relocatable: prepared.relocatable,
+        check_index,
         hold_all: invocation.bitcode_only && compiled.backend == Backend::Llvm && !prepared.strip_lto,
         backend: compiled.backend,
         fallback: compiled.fallback.clone(),
@@ -1845,12 +2293,23 @@ fn conclude(
         let _ = store.write_atomic_checked(&program_path, format!("{}\n", program.hex()).as_bytes(), 0o644);
     }
     note_identities(store, &program, &action);
+    if let Some((check_key, build_stem, build_out_dir)) = &recording.check_index {
+        write_check_index(
+            store,
+            check_key,
+            recording.pre_key,
+            manifest_digest,
+            action_key,
+            build_stem,
+            build_out_dir,
+        );
+    }
     Ok((detail, program, manifest_digest))
 }
 
 pub const DETACHED_RECORD_BYTES_MIN: u64 = 64 * 1024 * 1024;
 pub const DETACHED_RECORD_HINT: &str = "nanorust-record";
-pub const DETACHED_RECORD_SCHEMA: &str = "nanorust-detached-record-v1";
+pub const DETACHED_RECORD_SCHEMA: &str = "nanorust-detached-record-v2";
 pub const DETACHED_OUTPUTS_MAX: usize = 64;
 
 fn collect_split_dwo_outputs(invocation: &Invocation, out_dir: &Path) -> Vec<String> {
@@ -1994,6 +2453,12 @@ fn detach_record(
             }
             text.push_str(&format!("{path}\n"));
         }
+        match &recording.check_index {
+            Some((check_key, build_stem, build_out_dir)) => {
+                text.push_str(&format!("1\n{}\n{build_stem}\n{build_out_dir}\n", check_key.hex()));
+            }
+            None => text.push_str("0\n"),
+        }
         let mut dep_info = false;
         let mut produced = invocation.outputs();
         if let Some(name) = fresh_record(invocation, &out_dir, started) {
@@ -2116,6 +2581,14 @@ fn recorded_job(job: &Path) -> Result<(), String> {
     for _ in 0..neutral_count.min(crate::neutral::SOURCES_MAX) {
         neutral.insert(next()?.to_string());
     }
+    let check_index = if next()? == "1" {
+        let check_key = Digest::from_hex(next()?).ok_or("check-key")?;
+        let build_stem = next()?.to_string();
+        let build_out_dir = next()?.to_string();
+        Some((check_key, build_stem, build_out_dir))
+    } else {
+        None
+    };
     let mut pinned: Vec<(bool, u64, i128, String)> = Vec::new();
     for line in lines.by_ref() {
         let mut parts = line.splitn(4, ' ');
@@ -2181,6 +2654,7 @@ fn recorded_job(job: &Path) -> Result<(), String> {
         cwd,
         pre_key,
         relocatable,
+        check_index,
         hold_all,
         backend,
         fallback,
@@ -2247,7 +2721,7 @@ pub(crate) fn log_event_backend(
     }
 }
 
-fn unit_id(invocation: &Invocation) -> Option<String> {
+pub(crate) fn unit_id(invocation: &Invocation) -> Option<String> {
     invocation.codegen_option("metadata").filter(|value| !value.is_empty()).or_else(|| {
         let trimmed = invocation.extra_filename.trim_start_matches('-');
         (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -2365,7 +2839,7 @@ fn note_unit(rustc: &str, args: &[String]) {
     let Some(cwd) = std::env::current_dir().ok().and_then(|path| path.to_str().map(str::to_string)) else {
         return;
     };
-    let clean = |text: &str| !text.contains(UNIT_FIELD) && !text.contains(UNIT_RECORD) && !text.contains('\n');
+    let clean = |text: &str| !text.contains(UNIT_FIELD) && !text.contains(UNIT_RECORD);
     if !clean(&cwd) || !clean(rustc) || !args.iter().all(|arg| clean(arg)) {
         return;
     }
@@ -2399,9 +2873,10 @@ fn note_unit(rustc: &str, args: &[String]) {
 }
 
 pub fn run(rustc: &str, args: &[String]) -> i32 {
-    note_unit(rustc, args);
+    crate::driver::disable_thp();
     let host_args = host_speed(args);
     let args = host_args.as_deref().unwrap_or(args);
+    note_unit(rustc, args);
     let invocation = match invocation::parse(args) {
         Ok(invocation) => invocation,
         Err(_) if args.iter().any(|arg| arg == "-vV") => return version_with_backend(rustc, args),
@@ -2411,10 +2886,12 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     let clock = Instant::now();
     let started = SystemTime::now();
     let toolchain = toolchain::identify(&config.home, Path::new(rustc));
+    let nightly = toolchain.as_ref().is_ok_and(|tc| crate::config::is_nightly_rustc(&tc.version));
     let backend_matches = match (&config.backend_commit, &toolchain) {
-        (Some(commit), Ok(toolchain)) => crate::config::commit_of(&toolchain.version) == Some(commit.as_str()),
+        (Some(commit), Ok(toolchain)) => nightly && crate::config::commit_of(&toolchain.version) == Some(commit.as_str()),
         (Some(_), Err(_)) => false,
-        (None, _) => true,
+        (None, Ok(_)) => nightly,
+        (None, Err(_)) => true,
     };
     let user_backend = invocation.codegen_backend.is_some();
     let choice = if user_backend {
@@ -2435,6 +2912,10 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     let pipelined = std::env::var("NANORUST_PIPELINE").map_or(true, |value| value != "0");
     let frontend = if choice == Choice::Nanorust {
         frontend_flags(&invocation)
+    } else if matches!(choice, Choice::Llvm(LlvmReason::Requested | LlvmReason::NoBackend))
+        && crate::config::env_flag("NANORUST_LLVM_LINKER")
+    {
+        linker_flags(&invocation)
     } else {
         Vec::new()
     };
@@ -2474,8 +2955,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             prepared.roots.get(Root::Ws),
             &prepared.cwd,
             prepared.roots.get(Root::Target),
+            nightly,
         );
-        if !invocation.args.iter().any(|arg| arg.contains("binary-dep-depinfo")) {
+        if nightly && !invocation.args.iter().any(|arg| arg.contains("binary-dep-depinfo")) {
             extra.push("-Zbinary-dep-depinfo".to_string());
         }
         let records_requested = std::env::var("NANORUST_RECORDS").is_ok_and(|value| !value.is_empty() && value != "0");
@@ -2489,6 +2971,11 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             && std::env::var_os("NANORUST_EXPORT").is_none()
             && eligible_export
             && (records_requested || workspace_export);
+        if let Some(store) = store.as_ref()
+            && std::env::var_os("NANORUST_STORE").is_none()
+        {
+            unsafe { std::env::set_var("NANORUST_STORE", &store.layout.root) };
+        }
         if export_on && let Some(target) = prepared.roots.get(Root::Target) {
             let directory = crate::fastpath::export_directory(target);
             if fs::create_dir_all(&directory).is_ok() {
@@ -2606,7 +3093,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
-            if let Some((action_key, action, program)) = found {
+            if let Some((action_key, action, program, manifest_digest)) = found {
                 if let Some(mirror) = &mirror {
                     let mut blobs: Vec<Digest> = action.outputs.iter().map(|output| output.digest).collect();
                     blobs.extend(action.dep_info);
@@ -2619,6 +3106,20 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 match restore(store, &invocation, prepared, &action) {
                     Ok((stdout, stderr)) => {
                         store.touch_action(&action_key);
+                        if check_index_eligible(&invocation)
+                            && let Some(check_key) = prepared.check_key
+                        {
+                            let out_dir = absolute(&prepared.cwd, &invocation.out_dir);
+                            write_check_index(
+                                store,
+                                &check_key,
+                                prepared.pre_key,
+                                manifest_digest,
+                                action_key,
+                                &invocation.stem(),
+                                &prepared.roots.normalize(&out_dir),
+                            );
+                        }
                         if !prepared.syntax.is_empty() {
                             let _ = write_atomic(&syntax_table_path(store, prepared), &prepared.syntax, 0o644);
                         }
@@ -2667,42 +3168,28 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
+            if invocation.emits.contains(&Emit::Metadata)
+                && !invocation.generates_code()
+                && let Some(check_key) = prepared.check_key
+                && let Ok((backend, stdout, stderr)) = restore_check_reuse(store, &invocation, prepared, &check_key)
+            {
+                emit(&stdout, &stderr);
+                log_event(
+                    &config,
+                    Some(store),
+                    "hit",
+                    &invocation,
+                    backend,
+                    clock.elapsed().as_millis(),
+                    "check-reuse",
+                );
+                return 0;
+            }
             let tables = syntax_table_path(store, prepared);
             let previous_table = fs::read(&tables).ok().filter(|_| !prepared.syntax.is_empty());
             let edit = previous_table
                 .as_ref()
                 .and_then(|previous| crate::neutral::classify(previous, &prepared.syntax));
-            if std::env::var("NANORUST_FASTPATH_DRY_RUN").is_ok_and(|value| value == "1")
-                && crate::fastpath::enabled()
-                && let (Some(crate::neutral::EditClass::Functions(_)), Some(previous), Some(incremental), Some(target)) =
-                    (&edit, &previous_table, &invocation.incremental, prepared.roots.get(Root::Target))
-                && let Some(session) =
-                    crate::fastpath::latest_session(Path::new(&absolute(&prepared.cwd, incremental)), &invocation.crate_name)
-            {
-                let changed = crate::neutral::changed_functions(previous, &prepared.syntax);
-                let root_file = absolute(&prepared.cwd, &invocation.source);
-                let overflow = invocation
-                    .args
-                    .iter()
-                    .any(|arg| arg == "overflow-checks=on" || arg == "debug-assertions=on" || arg.ends_with("overflow-checks=on"));
-                match crate::fastpath::dry_run(&session, &crate::fastpath::export_directory(target), &root_file, &changed, overflow) {
-                    Ok(run) => {
-                        eprintln!(
-                            "nanorust: fastpath dry run: {}: {} bodies ours, {} refused; {} of {} changed functions refused; {} ms",
-                            invocation.crate_name,
-                            run.accepted,
-                            run.refused,
-                            run.changed_refused.len(),
-                            run.changed,
-                            run.millis
-                        );
-                        for line in run.changed_refused.iter().take(crate::fastpath::REASONS_SHOWN_MAX) {
-                            eprintln!("nanorust: fastpath refused {line}");
-                        }
-                    }
-                    Err(error) => eprintln!("nanorust: fastpath dry run: {}: {error}", invocation.crate_name),
-                }
-            }
             let edit_detail = edit.as_ref().map(|class| format!(" edit={}", class.name())).unwrap_or_default() + &flight_detail;
             let lineage = crate::incremental::begin(
                 store,
@@ -2811,19 +3298,21 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             }
             let rewrite = ws_alias.as_ref().map(|(ws, alias)| (alias.as_str(), ws.as_str()));
             let compiled = compile(
-                rustc,
-                args,
-                &llvm_args,
-                &compile_extra,
-                &extra_env,
-                rewrite,
+                &CompileSpec {
+                    rustc,
+                    args,
+                    llvm_args: &llvm_args,
+                    extra: &compile_extra,
+                    env: &extra_env,
+                    rewrite,
+                    invocation: &invocation,
+                    cwd: &prepared.cwd,
+                    no_rustc: config.no_rustc,
+                },
                 &choice,
                 backend_argument.as_deref(),
-                &invocation,
-                &prepared.cwd,
                 remembered.as_deref(),
                 pipelined,
-                config.no_rustc,
                 &remember_reason,
             );
             if compiled.code == 0
@@ -2942,19 +3431,21 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 extra_env.push((crate::fnstore::ENV_IDENTITIES, "0".to_string()));
             }
             let compiled = compile(
-                rustc,
-                args,
-                &llvm_args,
-                &extra,
-                &extra_env,
-                None,
+                &CompileSpec {
+                    rustc,
+                    args,
+                    llvm_args: &llvm_args,
+                    extra: &extra,
+                    env: &extra_env,
+                    rewrite: None,
+                    invocation: &invocation,
+                    cwd: cold_cwd,
+                    no_rustc: config.no_rustc,
+                },
                 &choice,
                 backend_argument.as_deref(),
-                &invocation,
-                cold_cwd,
                 remembered.as_deref(),
                 pipelined,
-                config.no_rustc,
                 &remember_reason,
             );
             remember(&compiled);
@@ -3209,14 +3700,26 @@ fn discover_sysroot_export(home: &Path) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let base = home.join("sysroot-export");
-    let entries = fs::read_dir(&base).ok()?;
-    let mut ranked: Vec<(u64, u128, PathBuf)> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .filter_map(|path| sysroot_export_rank(&path))
-        .collect();
+    let mut bases = vec![home.join("sysroot-export")];
+    if let Some(store) = std::env::var_os("NANORUST_STORE").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(store).join("nrx-cache"));
+    } else {
+        bases.push(home.join("store").join("nrx-cache"));
+    }
+    let mut ranked: Vec<(u64, u128, PathBuf)> = Vec::new();
+    for base in bases {
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && let Some(item) = sysroot_export_rank(&path)
+            {
+                ranked.push(item);
+            }
+        }
+    }
     ranked.sort();
     ranked.pop().map(|(_, _, path)| path)
 }
@@ -3710,7 +4213,36 @@ fn discover_alloc_shim_prefix(syslib: &Path) -> Option<String> {
     std::str::from_utf8(&bytes[start..pos]).ok().map(str::to_string)
 }
 
+fn discover_std_symbol_by_suffix(syslib: &Path, needle: &[u8]) -> Option<String> {
+    let entries = fs::read_dir(syslib).ok()?;
+    let std_rlib = entries.flatten().map(|entry| entry.path()).find(|path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(".rlib"))
+    })?;
+    let bytes = fs::read(&std_rlib).ok()?;
+    let pos = bytes.windows(needle.len()).position(|w| w == needle)?;
+    let start = bytes[..pos]
+        .iter()
+        .rposition(|&b| b == 0 || b == b'\n' || b == b' ')
+        .map_or(0, |idx| idx + 1);
+    let end = pos + needle.len() - 1;
+    std::str::from_utf8(&bytes[start..end]).ok().map(str::to_string)
+}
+
 static ALLOC_SHIM_PREFIX_CACHE: std::sync::OnceLock<(PathBuf, Option<String>)> = std::sync::OnceLock::new();
+static CATCH_UNWIND_CLEANUP_CACHE: std::sync::OnceLock<(PathBuf, Option<String>)> = std::sync::OnceLock::new();
+
+fn cached_catch_unwind_cleanup(syslib: &Path) -> Option<String> {
+    if let Some((cached_dir, cached)) = CATCH_UNWIND_CLEANUP_CACHE.get()
+        && *cached_dir == syslib
+    {
+        return cached.clone();
+    }
+    let found = discover_std_symbol_by_suffix(syslib, b"9panicking12catch_unwind7cleanup\0");
+    let _ = CATCH_UNWIND_CLEANUP_CACHE.set((syslib.to_path_buf(), found.clone()));
+    found
+}
 static ALLOC_SHIM_CACHE: std::sync::OnceLock<(PathBuf, Vec<u8>)> = std::sync::OnceLock::new();
 
 fn cached_alloc_shim_prefix(syslib: &Path) -> Option<String> {
@@ -3826,15 +4358,18 @@ fn alloc_shim_object(syslib: &Path) -> Result<Vec<u8>, String> {
             body: Some(builder.finish()),
         });
     }
-    module.datas.push(nanorust_ir::Data {
+    let sig = nanorust_ir::Signature::new(&[], &[]);
+    let mut builder = nanorust_ir::FunctionBuilder::new(&sig);
+    builder.ret(&[]);
+    module.funcs.push(nanorust_ir::Function {
         name: format!("{prefix}35___rust_no_alloc_shim_is_unstable_v2"),
+        sig,
         linkage: nanorust_ir::Linkage::Export,
         visibility: nanorust_ir::Visibility::Default,
-        align: 1,
-        mutable: false,
-        tls: false,
-        section: None,
-        init: Some(nanorust_ir::DataInit::Zeros(1)),
+        target_features: 0,
+        inline: nanorust_ir::InlineHint::None,
+        cold: false,
+        body: Some(builder.finish()),
     });
     let obj = nanorust_front::patch::compile_object(&module)?;
     let _ = ALLOC_SHIM_CACHE.set((syslib.to_path_buf(), obj.clone()));
@@ -4335,6 +4870,15 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
                 nanorust_ir::Signature::new(&[nanorust_ir::Type::I64, nanorust_ir::Type::I64], &[nanorust_ir::Type::Ptr]),
             ),
         );
+        if let Some(cleanup_sym) = cached_catch_unwind_cleanup(&syslib) {
+            panic_symbols.insert(
+                "__std_catch_unwind_cleanup".to_string(),
+                (
+                    cleanup_sym,
+                    nanorust_ir::Signature::new(&[nanorust_ir::Type::Ptr], &[nanorust_ir::Type::Ptr, nanorust_ir::Type::Ptr]),
+                ),
+            );
+        }
     }
     let cold_config = nanorust_front::program::ColdConfig {
         crate_name: crate_name.clone(),

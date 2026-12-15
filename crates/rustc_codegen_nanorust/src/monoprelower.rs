@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nanorust_backend::Precompiled;
-use nanorust_index::IndexVec;
 use nanorust_ir::{
     AbiParam, CallConv, Data, DataId, DataInit, FuncId, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Type, Visibility,
 };
@@ -20,10 +19,10 @@ use crate::module::{FnAttrSummary, ModuleCx};
 
 const MONO_MAGIC: u32 = u32::from_le_bytes(*b"NRMC");
 const MONO_VERSION: u32 = 5;
-const MONO_KEY_DOMAIN: &[u8] = b"NRMPv5";
+const MONO_KEY_DOMAIN: &[u8] = b"NRMPv6";
 const MONO_IR_MAGIC: u32 = u32::from_le_bytes(*b"NRMI");
-const MONO_IR_VERSION: u32 = 3;
-const MONO_IR_DOMAIN: &[u8] = b"NRMIv3";
+const MONO_IR_VERSION: u32 = 4;
+const MONO_IR_DOMAIN: &[u8] = b"NRMIv4";
 pub const MONO_IR_LOCAL_PREFIX: &str = ".Lmi.";
 const MONO_IR_RECORD_BYTES_MAX: usize = 512 * 1024;
 const MONO_IR_DATAS_MAX: usize = 128;
@@ -51,8 +50,7 @@ pub fn ir_store_has_entries(cfg: &MonoConfig) -> bool {
 }
 
 pub fn should_record_ir(module: &Module, func_id: FuncId) -> bool {
-    module
-        .func(func_id)
+    module.funcs[func_id]
         .body
         .as_ref()
         .is_some_and(|body| body.insts.len() >= MONO_IR_MIN_INSTS)
@@ -191,7 +189,7 @@ pub fn crate_info<'tcx>(
     opt: OptLevel,
     shared: Option<&crate::module::SharedQueryCache<'tcx>>,
 ) -> Option<Arc<MonoCrateInfo>> {
-    let opt_speed = opt == OptLevel::Speed;
+    let opt_speed = opt.is_optimized();
     let ir_only = !matches!(tcx.sess.lto(), Lto::No | Lto::ThinLocal) || crate::driver::embed_ir_for_session(tcx);
     let ir_enabled = std::env::var("NANORUST_MONO_IR").as_deref() != Ok("0");
     if ir_only && !ir_enabled {
@@ -261,49 +259,63 @@ pub fn crate_info<'tcx>(
             linked_crate_suffixes.insert(sfx);
         }
     }
-    let crate_defined_exports = if !tcx.dep_graph.is_fully_enabled() {
-        let collect_exports = || {
-            let partitions = tcx.collect_and_partition_mono_items(());
-            let mut exports = FxHashSet::default();
-            for cgu in partitions.codegen_units {
-                for (&item, data) in cgu.items() {
-                    if !matches!(crate::module::map_linkage(data.linkage, data.visibility), Ok((Linkage::Local, _))) {
-                        match item {
-                            rustc_middle::mono::MonoItem::Fn(instance) => {
-                                let name = tcx.symbol_name(instance).name;
-                                if let Some(s) = shared {
-                                    s.symbols.insert(instance, (name, rustc_middle::dep_graph::DepNodeIndex::ZERO));
-                                }
-                                exports.insert(name.to_owned());
+    let crate_defined_exports = if !tcx.dep_graph.is_fully_enabled()
+        && let Some(ref sfx) = local_crate_suffix
+    {
+        let collect_cgu = |cgu: &rustc_middle::mono::CodegenUnit<'tcx>| {
+            let mut local_exports: Vec<&'tcx str> = Vec::new();
+            for (&item, data) in cgu.items() {
+                if !matches!(crate::module::map_linkage(data.linkage, data.visibility), Ok((Linkage::Local, _))) {
+                    match item {
+                        rustc_middle::mono::MonoItem::Fn(instance) => {
+                            let name = tcx.symbol_name(instance).name;
+                            if let Some(s) = shared {
+                                s.symbols.insert(instance, (name, rustc_middle::dep_graph::DepNodeIndex::ZERO));
                             }
-                            rustc_middle::mono::MonoItem::Static(def_id) => {
-                                let inst = Instance::mono(tcx, def_id);
-                                let name = tcx.symbol_name(inst).name;
-                                if let Some(s) = shared {
-                                    s.symbols.insert(inst, (name, rustc_middle::dep_graph::DepNodeIndex::ZERO));
-                                }
-                                exports.insert(name.to_owned());
+                            if name.ends_with(sfx.as_str()) {
+                                local_exports.push(name);
                             }
-                            rustc_middle::mono::MonoItem::GlobalAsm(_) => {}
                         }
+                        rustc_middle::mono::MonoItem::Static(def_id) => {
+                            let inst = Instance::mono(tcx, def_id);
+                            let name = tcx.symbol_name(inst).name;
+                            if let Some(s) = shared {
+                                s.symbols.insert(inst, (name, rustc_middle::dep_graph::DepNodeIndex::ZERO));
+                            }
+                            if name.ends_with(sfx.as_str()) {
+                                local_exports.push(name);
+                            }
+                        }
+                        rustc_middle::mono::MonoItem::GlobalAsm(_) => {}
                     }
-                    if let rustc_middle::mono::MonoItem::Static(def_id) = item {
-                        for &(alias_def_id, alias_linkage, alias_visibility) in &tcx.codegen_fn_attrs(def_id).foreign_item_symbol_aliases {
-                            if !matches!(crate::module::map_linkage(alias_linkage, alias_visibility), Ok((Linkage::Local, _))) {
-                                let inst = Instance::mono(tcx, alias_def_id);
-                                let name = tcx.symbol_name(inst).name;
-                                if let Some(s) = shared {
-                                    s.symbols.insert(inst, (name, rustc_middle::dep_graph::DepNodeIndex::ZERO));
-                                }
-                                exports.insert(name.to_owned());
+                }
+                if let rustc_middle::mono::MonoItem::Static(def_id) = item {
+                    for &(alias_def_id, alias_linkage, alias_visibility) in &tcx.codegen_fn_attrs(def_id).foreign_item_symbol_aliases {
+                        if !matches!(crate::module::map_linkage(alias_linkage, alias_visibility), Ok((Linkage::Local, _))) {
+                            let inst = Instance::mono(tcx, alias_def_id);
+                            let name = tcx.symbol_name(inst).name;
+                            if let Some(s) = shared {
+                                s.symbols.insert(inst, (name, rustc_middle::dep_graph::DepNodeIndex::ZERO));
+                            }
+                            if name.ends_with(sfx.as_str()) {
+                                local_exports.push(name);
                             }
                         }
                     }
                 }
             }
-            exports
+            local_exports
         };
-        Some(collect_exports())
+        let partitions = tcx.collect_and_partition_mono_items(());
+        let per_cgu: Vec<Vec<&'tcx str>> = partitions.codegen_units.iter().map(collect_cgu).collect();
+        let total: usize = per_cgu.iter().map(Vec::len).sum();
+        let mut exports = FxHashSet::with_capacity_and_hasher(total, Default::default());
+        for names in per_cgu {
+            for name in names {
+                exports.insert(name.to_owned());
+            }
+        }
+        Some(exports)
     } else {
         None
     };
@@ -359,12 +371,12 @@ fn hash_def_id<'tcx>(mcx: &ModuleCx<'tcx>, crate_hashes: &FxHashMap<CrateNum, u1
     hi.hash(sink);
     lo.hash(sink);
     let crate_hash = if mcx.incremental {
-        mcx.tcx.crate_hash(def_id.krate).as_u128()
+        mcx.crate_hash_u128(def_id.krate)
     } else {
         crate_hashes
             .get(&def_id.krate)
             .copied()
-            .unwrap_or_else(|| mcx.tcx.crate_hash(def_id.krate).as_u128())
+            .unwrap_or_else(|| mcx.crate_hash_u128(def_id.krate))
     };
     crate_hash.hash(sink);
     Some(())
@@ -399,52 +411,63 @@ fn hash_generic_arg<'tcx>(
     sink: &mut StreamDigest,
     depth: usize,
 ) -> Option<()> {
+    hash_generic_arg_depth(mcx, crate_hashes, arg, sink, depth).map(|_| ())
+}
+
+fn hash_generic_arg_depth<'tcx>(
+    mcx: &ModuleCx<'tcx>,
+    crate_hashes: &FxHashMap<CrateNum, u128>,
+    arg: ty::GenericArg<'tcx>,
+    sink: &mut StreamDigest,
+    depth: usize,
+) -> Option<u8> {
     if depth >= MONO_MAX_DEPTH {
         return None;
     }
     match arg.kind() {
         GenericArgKind::Lifetime(_) => {
             0u8.hash(sink);
-            Some(())
+            Some(0)
         }
         GenericArgKind::Type(ty) => {
             1u8.hash(sink);
-            hash_ty(mcx, crate_hashes, ty, sink, depth + 1)
+            hash_ty_depth(mcx, crate_hashes, ty, sink, depth + 1).map(|d| d.saturating_add(1))
         }
         GenericArgKind::Const(konst) => {
             2u8.hash(sink);
-            hash_const(mcx, crate_hashes, konst, sink, depth + 1)
+            hash_const_depth(mcx, crate_hashes, konst, sink, depth + 1).map(|d| d.saturating_add(1))
         }
     }
 }
 
-fn hash_const<'tcx>(
+fn hash_const_depth<'tcx>(
     mcx: &ModuleCx<'tcx>,
     crate_hashes: &FxHashMap<CrateNum, u128>,
     konst: ty::Const<'tcx>,
     sink: &mut StreamDigest,
     depth: usize,
-) -> Option<()> {
+) -> Option<u8> {
     if depth >= MONO_MAX_DEPTH {
         return None;
     }
     match konst.kind() {
         ConstKind::Value(val) => {
             0u8.hash(sink);
-            hash_ty(mcx, crate_hashes, val.ty, sink, depth + 1)?;
-            hash_valtree(mcx, crate_hashes, val.valtree, sink, depth + 1)
+            let d1 = hash_ty_depth(mcx, crate_hashes, val.ty, sink, depth + 1)?;
+            let d2 = hash_valtree_depth(mcx, crate_hashes, val.valtree, sink, depth + 1)?;
+            Some(d1.max(d2).saturating_add(1))
         }
         _ => None,
     }
 }
 
-fn hash_valtree<'tcx>(
+fn hash_valtree_depth<'tcx>(
     mcx: &ModuleCx<'tcx>,
     crate_hashes: &FxHashMap<CrateNum, u128>,
     tree: ty::ValTree<'tcx>,
     sink: &mut StreamDigest,
     depth: usize,
-) -> Option<()> {
+) -> Option<u8> {
     if depth >= MONO_MAX_DEPTH {
         return None;
     }
@@ -453,15 +476,17 @@ fn hash_valtree<'tcx>(
             0u8.hash(sink);
             scalar.size().bytes().hash(sink);
             scalar.to_bits_unchecked().hash(sink);
-            Some(())
+            Some(0)
         }
         ty::ValTreeKind::Branch(children) => {
             1u8.hash(sink);
             (children.len() as u32).hash(sink);
+            let mut max_d = 0u8;
             for child in children.iter() {
-                hash_const(mcx, crate_hashes, child, sink, depth + 1)?;
+                let d = hash_const_depth(mcx, crate_hashes, child, sink, depth + 1)?;
+                max_d = max_d.max(d.saturating_add(1));
             }
-            Some(())
+            Some(max_d)
         }
     }
 }
@@ -473,122 +498,179 @@ fn hash_ty<'tcx>(
     sink: &mut StreamDigest,
     depth: usize,
 ) -> Option<()> {
+    hash_ty_depth(mcx, crate_hashes, ty, sink, depth).map(|_| ())
+}
+
+fn hash_ty_depth<'tcx>(
+    mcx: &ModuleCx<'tcx>,
+    crate_hashes: &FxHashMap<CrateNum, u128>,
+    ty: Ty<'tcx>,
+    sink: &mut StreamDigest,
+    depth: usize,
+) -> Option<u8> {
     if depth >= MONO_MAX_DEPTH {
         return None;
     }
     match *ty.kind() {
         TyKind::Bool => {
             0u8.hash(sink);
-            Some(())
+            return Some(0);
         }
         TyKind::Char => {
             1u8.hash(sink);
-            Some(())
+            return Some(0);
         }
         TyKind::Int(int_ty) => {
             2u8.hash(sink);
             int_ty.hash(sink);
-            Some(())
+            return Some(0);
         }
         TyKind::Uint(uint_ty) => {
             3u8.hash(sink);
             uint_ty.hash(sink);
-            Some(())
+            return Some(0);
         }
         TyKind::Float(float_ty) => {
             4u8.hash(sink);
             float_ty.hash(sink);
-            Some(())
+            return Some(0);
         }
         TyKind::Str => {
             5u8.hash(sink);
-            Some(())
+            return Some(0);
         }
         TyKind::Never => {
             6u8.hash(sink);
-            Some(())
+            return Some(0);
         }
+        _ => {}
+    }
+    if let Some(cached) = mcx.cached_mono_ty_hash(ty) {
+        let (key, sub_depth) = cached?;
+        if depth + usize::from(sub_depth) >= MONO_MAX_DEPTH {
+            return None;
+        }
+        sink.u64(key[0]);
+        sink.u64(key[1]);
+        return Some(sub_depth);
+    }
+    let mut sub = StreamDigest::new();
+    let computed = hash_ty_composite(mcx, crate_hashes, ty, &mut sub, 0);
+    let stored = computed.map(|sub_depth| (sub.finish_key().0, sub_depth));
+    mcx.store_mono_ty_hash(ty, stored);
+    let (key, sub_depth) = stored?;
+    if depth + usize::from(sub_depth) >= MONO_MAX_DEPTH {
+        return None;
+    }
+    sink.u64(key[0]);
+    sink.u64(key[1]);
+    Some(sub_depth)
+}
+
+fn hash_ty_composite<'tcx>(
+    mcx: &ModuleCx<'tcx>,
+    crate_hashes: &FxHashMap<CrateNum, u128>,
+    ty: Ty<'tcx>,
+    sink: &mut StreamDigest,
+    depth: usize,
+) -> Option<u8> {
+    match *ty.kind() {
         TyKind::Adt(adt, args) => {
             7u8.hash(sink);
             hash_def_id(mcx, crate_hashes, adt.did(), sink)?;
             (args.len() as u32).hash(sink);
+            let mut max_d = 0u8;
             for arg in args.iter() {
-                hash_generic_arg(mcx, crate_hashes, arg, sink, depth + 1)?;
+                let d = hash_generic_arg_depth(mcx, crate_hashes, arg, sink, depth + 1)?;
+                max_d = max_d.max(d.saturating_add(1));
             }
-            Some(())
+            Some(max_d)
         }
         TyKind::Foreign(def_id) => {
             8u8.hash(sink);
-            hash_def_id(mcx, crate_hashes, def_id, sink)
+            hash_def_id(mcx, crate_hashes, def_id, sink)?;
+            Some(0)
         }
         TyKind::Array(elem, len) => {
             9u8.hash(sink);
-            hash_ty(mcx, crate_hashes, elem, sink, depth + 1)?;
-            hash_const(mcx, crate_hashes, len, sink, depth + 1)
+            let d1 = hash_ty_depth(mcx, crate_hashes, elem, sink, depth + 1)?;
+            let d2 = hash_const_depth(mcx, crate_hashes, len, sink, depth + 1)?;
+            Some(d1.max(d2).saturating_add(1))
         }
         TyKind::Slice(elem) => {
             10u8.hash(sink);
-            hash_ty(mcx, crate_hashes, elem, sink, depth + 1)
+            hash_ty_depth(mcx, crate_hashes, elem, sink, depth + 1).map(|d| d.saturating_add(1))
         }
         TyKind::RawPtr(inner, mutbl) => {
             11u8.hash(sink);
             mutbl.hash(sink);
-            hash_ty(mcx, crate_hashes, inner, sink, depth + 1)
+            hash_ty_depth(mcx, crate_hashes, inner, sink, depth + 1).map(|d| d.saturating_add(1))
         }
         TyKind::Ref(_, inner, mutbl) => {
             12u8.hash(sink);
             mutbl.hash(sink);
-            hash_ty(mcx, crate_hashes, inner, sink, depth + 1)
+            hash_ty_depth(mcx, crate_hashes, inner, sink, depth + 1).map(|d| d.saturating_add(1))
         }
         TyKind::Tuple(elems) => {
             13u8.hash(sink);
             (elems.len() as u32).hash(sink);
+            let mut max_d = 0u8;
             for elem in elems.iter() {
-                hash_ty(mcx, crate_hashes, elem, sink, depth + 1)?;
+                let d = hash_ty_depth(mcx, crate_hashes, elem, sink, depth + 1)?;
+                max_d = max_d.max(d.saturating_add(1));
             }
-            Some(())
+            Some(max_d)
         }
         TyKind::FnDef(def_id, args) => {
             14u8.hash(sink);
             hash_def_id(mcx, crate_hashes, def_id, sink)?;
             let args = args.skip_binder();
             (args.len() as u32).hash(sink);
+            let mut max_d = 0u8;
             for arg in args.iter() {
-                hash_generic_arg(mcx, crate_hashes, arg, sink, depth + 1)?;
+                let d = hash_generic_arg_depth(mcx, crate_hashes, arg, sink, depth + 1)?;
+                max_d = max_d.max(d.saturating_add(1));
             }
-            Some(())
+            Some(max_d)
         }
         TyKind::FnPtr(sig_tys, header) => {
             15u8.hash(sink);
             header.hash(sink);
             let inputs_and_output = sig_tys.skip_binder().inputs_and_output;
             (inputs_and_output.len() as u32).hash(sink);
+            let mut max_d = 0u8;
             for elem in inputs_and_output.iter() {
-                hash_ty(mcx, crate_hashes, elem, sink, depth + 1)?;
+                let d = hash_ty_depth(mcx, crate_hashes, elem, sink, depth + 1)?;
+                max_d = max_d.max(d.saturating_add(1));
             }
-            Some(())
+            Some(max_d)
         }
         TyKind::Closure(def_id, args) => {
             16u8.hash(sink);
             hash_def_id(mcx, crate_hashes, def_id, sink)?;
             (args.len() as u32).hash(sink);
+            let mut max_d = 0u8;
             for arg in args.iter() {
-                hash_generic_arg(mcx, crate_hashes, arg, sink, depth + 1)?;
+                let d = hash_generic_arg_depth(mcx, crate_hashes, arg, sink, depth + 1)?;
+                max_d = max_d.max(d.saturating_add(1));
             }
-            Some(())
+            Some(max_d)
         }
         TyKind::Coroutine(def_id, args) => {
             17u8.hash(sink);
             hash_def_id(mcx, crate_hashes, def_id, sink)?;
             (args.len() as u32).hash(sink);
+            let mut max_d = 0u8;
             for arg in args.iter() {
-                hash_generic_arg(mcx, crate_hashes, arg, sink, depth + 1)?;
+                let d = hash_generic_arg_depth(mcx, crate_hashes, arg, sink, depth + 1)?;
+                max_d = max_d.max(d.saturating_add(1));
             }
-            Some(())
+            Some(max_d)
         }
         TyKind::Dynamic(preds, _) => {
             18u8.hash(sink);
             (preds.len() as u32).hash(sink);
+            let mut max_d = 0u8;
             for pred in preds.iter() {
                 match pred.skip_binder() {
                     ty::ExistentialPredicate::Trait(trait_ref) => {
@@ -596,7 +678,8 @@ fn hash_ty<'tcx>(
                         hash_def_id(mcx, crate_hashes, trait_ref.def_id, sink)?;
                         (trait_ref.args.len() as u32).hash(sink);
                         for arg in trait_ref.args.iter() {
-                            hash_generic_arg(mcx, crate_hashes, arg, sink, depth + 1)?;
+                            let d = hash_generic_arg_depth(mcx, crate_hashes, arg, sink, depth + 1)?;
+                            max_d = max_d.max(d.saturating_add(1));
                         }
                     }
                     ty::ExistentialPredicate::Projection(proj) => {
@@ -604,16 +687,19 @@ fn hash_ty<'tcx>(
                         hash_def_id(mcx, crate_hashes, proj.def_id, sink)?;
                         (proj.args.len() as u32).hash(sink);
                         for arg in proj.args.iter() {
-                            hash_generic_arg(mcx, crate_hashes, arg, sink, depth + 1)?;
+                            let d = hash_generic_arg_depth(mcx, crate_hashes, arg, sink, depth + 1)?;
+                            max_d = max_d.max(d.saturating_add(1));
                         }
                         match proj.term.kind() {
                             ty::TermKind::Ty(term_ty) => {
                                 0u8.hash(sink);
-                                hash_ty(mcx, crate_hashes, term_ty, sink, depth + 1)?;
+                                let d = hash_ty_depth(mcx, crate_hashes, term_ty, sink, depth + 1)?;
+                                max_d = max_d.max(d.saturating_add(1));
                             }
                             ty::TermKind::Const(term_const) => {
                                 1u8.hash(sink);
-                                hash_const(mcx, crate_hashes, term_const, sink, depth + 1)?;
+                                let d = hash_const_depth(mcx, crate_hashes, term_const, sink, depth + 1)?;
+                                max_d = max_d.max(d.saturating_add(1));
                             }
                         }
                     }
@@ -623,7 +709,7 @@ fn hash_ty<'tcx>(
                     }
                 }
             }
-            Some(())
+            Some(max_d)
         }
         _ => None,
     }
@@ -1567,9 +1653,9 @@ struct IrEncodeScratch {
     func_map: FxHashMap<FuncId, FuncId>,
     data_map: FxHashMap<DataId, DataId>,
     sig_map: FxHashMap<nanorust_ir::SigId, nanorust_ir::SigId>,
-    mini_funcs: IndexVec<FuncId, FuncId>,
-    mini_datas: IndexVec<DataId, DataId>,
-    mini_sigs: IndexVec<nanorust_ir::SigId, nanorust_ir::SigId>,
+    mini_funcs: Vec<FuncId>,
+    mini_datas: Vec<DataId>,
+    mini_sigs: Vec<nanorust_ir::SigId>,
     func_flags: Vec<u8>,
     data_flags: Vec<u8>,
     encoded_mod: Vec<u8>,
@@ -1589,7 +1675,8 @@ impl<'a, 's> IrExtractCx<'a, 's> {
         if let Some(&mapped) = self.scratch.sig_map.get(&sig) {
             return mapped;
         }
-        let next = self.scratch.mini_sigs.push(sig);
+        let next = nanorust_ir::SigId::new(self.scratch.mini_sigs.len());
+        self.scratch.mini_sigs.push(sig);
         self.scratch.sig_map.insert(sig, next);
         next
     }
@@ -1601,7 +1688,7 @@ impl<'a, 's> IrExtractCx<'a, 's> {
         if let Some(&mapped) = self.scratch.func_map.get(&id) {
             return Some(mapped);
         }
-        let func = self.module.func(id);
+        let func = &self.module.funcs[id];
         if func.name.starts_with('.') || self.precompiled.contains_key(func.name.as_str()) {
             return None;
         }
@@ -1610,7 +1697,8 @@ impl<'a, 's> IrExtractCx<'a, 's> {
         if is_local && inst_flag != REF_FLAG_LOCAL_INST {
             return None;
         }
-        let next = self.scratch.mini_funcs.push(id);
+        let next = FuncId::new(self.scratch.mini_funcs.len());
+        self.scratch.mini_funcs.push(id);
         self.scratch.func_flags.push(inst_flag | if is_local { IR_FLAG_LOCAL } else { 0 });
         self.scratch.func_map.insert(id, next);
         Some(next)
@@ -1623,7 +1711,7 @@ impl<'a, 's> IrExtractCx<'a, 's> {
         if depth >= MONO_LOCAL_DEPTH_MAX || self.scratch.mini_datas.len() >= MONO_IR_DATAS_MAX {
             return None;
         }
-        let data = self.module.data(id);
+        let data = &self.module.datas[id];
         let dflag = match &data.init {
             None => {
                 if data.name.starts_with('.') {
@@ -1651,12 +1739,20 @@ impl<'a, 's> IrExtractCx<'a, 's> {
                 0
             }
         };
-        let next = self.scratch.mini_datas.push(id);
+        let next = DataId::new(self.scratch.mini_datas.len());
+        self.scratch.mini_datas.push(id);
         self.scratch.data_flags.push(dflag);
         self.scratch.data_map.insert(id, next);
         match &data.init {
             Some(DataInit::Bytes { relocs, .. }) => {
                 for reloc in relocs {
+                    let name = match reloc.target {
+                        SymbolRef::Func(fid) => &self.module.func(fid).name,
+                        SymbolRef::Data(did) => &self.module.data(did).name,
+                    };
+                    if classify_ir_symbol(self.local_sfx, name).1 == REF_FLAG_LOCAL_INST {
+                        return None;
+                    }
                     match reloc.target {
                         SymbolRef::Func(fid) => {
                             self.intern_func(fid)?;
@@ -1684,7 +1780,7 @@ fn encode_ir_record(
     local_sfx: Option<&str>,
     scratch: &mut IrEncodeScratch,
 ) -> Option<Vec<u8>> {
-    let func = module.func(func_id);
+    let func = &module.funcs[func_id];
     let body = func.body.as_ref()?;
     if body.insts.len() < MONO_IR_MIN_INSTS {
         return None;
@@ -1750,7 +1846,7 @@ fn encode_ir_record(
     let mut mini = Module::new();
     mini.sigs.reserve(scratch.mini_sigs.len());
     for sig_id in &scratch.mini_sigs {
-        mini.sigs.push(module.sig(*sig_id).clone());
+        mini.sigs.push(module.sigs[*sig_id].clone());
     }
     mini.funcs.reserve(scratch.mini_funcs.len());
     mini.funcs.push(nanorust_ir::Function {
@@ -1764,7 +1860,7 @@ fn encode_ir_record(
         body: Some(body_clone),
     });
     for &fid in scratch.mini_funcs.iter().skip(1) {
-        let f = module.func(fid);
+        let f = &module.funcs[fid];
         let (stored_name, _) = classify_ir_symbol(local_sfx, f.name.as_str());
         mini.funcs.push(nanorust_ir::Function {
             name: stored_name.to_owned(),
@@ -1779,7 +1875,7 @@ fn encode_ir_record(
     }
     mini.datas.reserve(scratch.mini_datas.len());
     for (idx, &did) in scratch.mini_datas.iter().enumerate() {
-        let d = module.data(did);
+        let d = &module.datas[did];
         let init = d.init.as_ref().map(|init| match init {
             DataInit::Zeros(size) => DataInit::Zeros(*size),
             DataInit::Alias(target) => DataInit::Alias(scratch.data_map[target]),
@@ -1948,13 +2044,13 @@ pub fn try_hit_ir(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key
             return Ok(false);
         }
     }
-    let mut sig_map: IndexVec<nanorust_ir::SigId, nanorust_ir::SigId> = IndexVec::with_capacity(mini.sigs.len());
+    let mut sig_map: Vec<nanorust_ir::SigId> = Vec::with_capacity(mini.sigs.len());
     for sig in mini.sigs.raw.drain(..) {
         sig_map.push(mcx.module.add_sig(sig));
     }
     let mut funcs_iter = mini.funcs.into_iter();
     let mut target_fn = funcs_iter.next().expect("checked non-empty");
-    let mut func_map: IndexVec<FuncId, FuncId> = IndexVec::with_capacity(1 + funcs_iter.len());
+    let mut func_map: Vec<FuncId> = Vec::with_capacity(1 + funcs_iter.len());
     func_map.push(func_id);
     for f in funcs_iter {
         let id = if let Some(&SymbolRef::Func(existing)) = mcx.names.get(f.name.as_str()) {
@@ -1970,7 +2066,7 @@ pub fn try_hit_ir(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key
         };
         func_map.push(id);
     }
-    let mut data_map: IndexVec<DataId, DataId> = IndexVec::with_capacity(mini.datas.len());
+    let mut data_map: Vec<DataId> = Vec::with_capacity(mini.datas.len());
     let mut pending_inits: Vec<(DataId, DataInit)> = Vec::new();
     for d in mini.datas.raw.drain(..) {
         let id = if let Some(&SymbolRef::Data(existing)) = mcx.names.get(d.name.as_str()) {
@@ -1988,7 +2084,7 @@ pub fn try_hit_ir(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key
             })?
         };
         if let Some(init) = d.init
-            && mcx.module.data(id).init.is_none()
+            && mcx.module.datas[id].init.is_none()
         {
             pending_inits.push((id, init));
         }
@@ -1999,13 +2095,13 @@ pub fn try_hit_ir(mcx: &mut ModuleCx<'_>, cfg: &MonoConfig, func_id: FuncId, key
             DataInit::Bytes { relocs, .. } => {
                 for reloc in relocs {
                     reloc.target = match reloc.target {
-                        SymbolRef::Func(fid) => SymbolRef::Func(func_map[fid]),
-                        SymbolRef::Data(did) => SymbolRef::Data(data_map[did]),
+                        SymbolRef::Func(fid) => SymbolRef::Func(func_map[fid.index()]),
+                        SymbolRef::Data(did) => SymbolRef::Data(data_map[did.index()]),
                     };
                 }
             }
             DataInit::Alias(target) => {
-                *target = data_map[*target];
+                *target = data_map[target.index()];
             }
             DataInit::Zeros(_) => {}
         }

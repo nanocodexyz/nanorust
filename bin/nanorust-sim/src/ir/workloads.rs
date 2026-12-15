@@ -1272,3 +1272,264 @@ pub fn check_wide_memops(seed: u64, settings: &crate::programs::Settings, stats:
     let _ = std::fs::remove_dir_all(&dir);
     res
 }
+
+pub const BRIF_CHAIN_MODULE: &str = r#"func f0 "any_nonzero_12" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6 = imul.i64 v0, v1
+    v7 = imul.i64 v1, v2
+    v8 = imul.i64 v2, v3
+    v9 = imul.i64 v3, v4
+    v10 = imul.i64 v4, v5
+    v11 = imul.i64 v5, v0
+    v12 = iconst.i64 7
+    v13 = iconst.i64 9
+    brif v0, block12(v12), block1
+block1:
+    brif v1, block12(v12), block2
+block2:
+    brif v2, block12(v12), block3
+block3:
+    brif v3, block12(v12), block4
+block4:
+    brif v4, block12(v12), block5
+block5:
+    brif v5, block12(v12), block6
+block6:
+    brif v6, block12(v12), block7
+block7:
+    brif v7, block12(v12), block8
+block8:
+    brif v8, block12(v12), block9
+block9:
+    brif v9, block12(v12), block10
+block10:
+    brif v10, block12(v12), block11
+block11:
+    brif v11, block12(v12), block13
+block12(v14: i64):
+    return v14
+block13:
+    v15 = iadd.i64 v0, v13
+    return v15
+}
+func f1 "side_entry" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6 = imul.i64 v0, v1
+    v7 = imul.i64 v1, v2
+    v8 = imul.i64 v2, v3
+    v9 = imul.i64 v3, v4
+    v10 = imul.i64 v4, v5
+    v11 = imul.i64 v5, v0
+    v12 = iconst.i64 7
+    v13 = iconst.i64 9
+    v14 = iconst.i64 3
+    v15 = band.i64 v5, v14
+    brif v15, block1, block6
+block1:
+    brif v0, block13(v12), block2
+block2:
+    brif v1, block13(v12), block3
+block3:
+    brif v2, block13(v12), block4
+block4:
+    brif v3, block13(v12), block5
+block5:
+    brif v4, block13(v12), block6
+block6:
+    brif v6, block13(v12), block7
+block7:
+    brif v7, block13(v12), block8
+block8:
+    brif v8, block13(v12), block9
+block9:
+    brif v9, block13(v12), block10
+block10:
+    brif v10, block13(v12), block11
+block11:
+    brif v11, block13(v12), block12
+block12:
+    v16 = iadd.i64 v0, v13
+    return v16
+block13(v17: i64):
+    return v17
+}
+"#;
+
+pub fn check_brif_chains(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(BRIF_CHAIN_MODULE).expect("valid brif chain module");
+    verify_module(&module).expect("brif chain module verifies");
+    let r = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let inputs: [[u128; 6]; 6] = [
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0, 4],
+        [1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 3, 5, 0],
+        [0, r, 0, 0, r >> 7, (r & 0xff) << 2],
+    ];
+    let calls: Vec<(String, Vec<u128>)> = ["any_nonzero_12", "side_entry"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|args| (name.to_string(), args.to_vec())))
+        .collect();
+    let dir = settings.work.join(format!("brif-chains-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            seed,
+            "BrifChainFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+pub const UNSIGNED_REDUCE_MODULE: &str = r#"func f0 "max_u8" export default c (i64, i64) -> (i8) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_max_u.i8x16 v3
+    return v4
+}
+func f1 "min_u8" export default c (i64, i64) -> (i8) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_min_u.i8x16 v3
+    return v4
+}
+func f2 "max_u16" export default c (i64, i64) -> (i16) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_max_u.i16x8 v3
+    return v4
+}
+func f3 "min_u16" export default c (i64, i64) -> (i16) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_min_u.i16x8 v3
+    return v4
+}
+func f4 "max_u32" export default c (i64, i64) -> (i32) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_max_u.i32x4 v3
+    return v4
+}
+func f5 "min_u32" export default c (i64, i64) -> (i32) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_min_u.i32x4 v3
+    return v4
+}
+"#;
+
+pub fn check_unsigned_reduces(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(UNSIGNED_REDUCE_MODULE).expect("valid unsigned reduce module");
+    verify_module(&module).expect("unsigned reduce module verifies");
+    let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let inputs: [[u128; 2]; 4] = [
+        [0x8000_0000_0000_0002, 0x7fff_ffff_0000_0001],
+        [0x0003_0004_0005_0f00, 0x8000_0001_7fff_0002],
+        [0x0101_7f02_80ff_0310, 0x7f7f_0180_0201_7e05],
+        [u128::from(r), u128::from(r.rotate_left(31) | 0x8080_8080_8080_8080)],
+    ];
+    let calls: Vec<(String, Vec<u128>)> = ["max_u8", "min_u8", "max_u16", "min_u16", "max_u32", "min_u32"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|args| (name.to_string(), args.to_vec())))
+        .collect();
+    let dir = settings.work.join(format!("unsigned-reduces-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            seed,
+            "UnsignedReduceFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+pub const SELECT_FLAGS_MODULE: &str = r#"func f0 "select_pair" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = icmp ult v0, v1
+    v5 = select.i64 v4, v2, v3
+    v6 = select.i64 v4, v3, v2
+    v7 = iconst.i64 8
+    v8 = ishl.i64 v6, v7
+    v9 = iadd.i64 v5, v8
+    return v9
+}
+func f1 "select_bool" export default c (i8, i64, i64) -> (i64) {
+block0(v0: i8, v1: i64, v2: i64):
+    v3 = select.i64 v0, v1, v2
+    v4 = select.i64 v0, v2, v1
+    v5 = iconst.i64 8
+    v6 = ishl.i64 v4, v5
+    v7 = iadd.i64 v3, v6
+    return v7
+}
+"#;
+
+pub fn check_select_flags(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(SELECT_FLAGS_MODULE).expect("valid select flags module");
+    verify_module(&module).expect("select flags module verifies");
+    let r = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0xff);
+    let calls: Vec<(String, Vec<u128>)> = vec![
+        ("select_pair".to_string(), vec![1, 2, 0x10, 0x20]),
+        ("select_pair".to_string(), vec![2, 1, 0x10, 0x20]),
+        ("select_pair".to_string(), vec![r, r ^ 1, 0x30, r]),
+        ("select_bool".to_string(), vec![1, 0x10, 0x20]),
+        ("select_bool".to_string(), vec![0, 0x10, 0x20]),
+        ("select_bool".to_string(), vec![r & 1, r, 0x40]),
+    ];
+    let dir = settings.work.join(format!("select-flags-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            seed,
+            "SelectFlagsFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}

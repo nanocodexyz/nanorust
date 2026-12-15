@@ -1686,8 +1686,191 @@ stderr: {}",
         },
     )?;
 
+    let ws_tls_src = dir.join("ws_tls_par.rs");
+    let ws_tls_dir = dir.join("ws_tls_par_objs");
+    std::fs::create_dir_all(&ws_tls_dir).map_err(|e| format!("mkdir ws_tls_par: {e}"))?;
+    let mut tls_code = String::from(
+        "use std::cell::Cell;
+use std::time::Duration;
+thread_local! {
+    static LOCAL_CELL: Cell<u64> = const { Cell::new(0x1234_5678) };
+}
+",
+    );
+    for idx in 0..24usize {
+        tls_code.push_str(&format!(
+            "#[test]
+fn tls_par_{idx:02}() {{
+    std::thread::sleep(Duration::from_micros(60));
+    LOCAL_CELL.with(|c| {{
+        let prev = c.get();
+        c.set(prev.wrapping_add({idx} + 1));
+        assert_eq!(c.get(), prev.wrapping_add({idx} + 1));
+    }});
+}}
+"
+        ));
+    }
+    std::fs::write(&ws_tls_src, tls_code).map_err(|e| format!("write ws_tls_par.rs: {e}"))?;
+    let ws_tls_compile = Command::new(&toolchain.rustc)
+        .current_dir(dir)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "ws_tls_par",
+            "--test",
+            "-C",
+            "prefer-dynamic",
+            "--emit=obj",
+            "-C",
+            "debuginfo=0",
+            "-C",
+            "codegen-units=2",
+            "--out-dir",
+        ])
+        .arg(&ws_tls_dir)
+        .arg(&ws_tls_src)
+        .output()
+        .map_err(|e| format!("rustc ws_tls_par: {e}"))?;
+    if !ws_tls_compile.status.success() {
+        return Err(format!(
+            "rustc ws_tls_par failed: {}",
+            String::from_utf8_lossy(&ws_tls_compile.stderr)
+        ));
+    }
+    let ws_tls_run = Command::new(&exe)
+        .args(["run-tests"])
+        .arg(&ws_tls_dir)
+        .args(["--lib"])
+        .arg(libstd_so)
+        .args(["--test-threads", "8", "--all"])
+        .output()
+        .map_err(|e| format!("run-tests ws_tls_par: {e}"))?;
+    if !ws_tls_run.status.success() {
+        return Err(format!(
+            "run-tests ws_tls_par failed:
+stdout: {}
+stderr: {}",
+            String::from_utf8_lossy(&ws_tls_run.stdout),
+            String::from_utf8_lossy(&ws_tls_run.stderr)
+        ));
+    }
+    let ws_tls_out = String::from_utf8_lossy(&ws_tls_run.stdout);
+    expect(
+        ws_tls_out.contains("test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"),
+        || {
+            format!(
+                "unexpected ws_tls_par run-tests output:
+{ws_tls_out}"
+            )
+        },
+    )?;
+
     Ok(format!(
-        "JIT_REAL_CRATE_OK mcgu_tests=7 ws_tests=7 warm_cli_ms={warm_ms:.2} dep_idx_syms={} dep_idx_cold_ms={idx_cold_ms:.2} dep_idx_warm_ms={idx_warm_ms:.3} worker=ok strict_mode=ok",
+        "JIT_REAL_CRATE_OK mcgu_tests=7 ws_tests=7 warm_cli_ms={warm_ms:.2} dep_idx_syms={} dep_idx_cold_ms={idx_cold_ms:.2} dep_idx_warm_ms={idx_warm_ms:.3} worker=ok tls_par=ok strict_mode=ok",
         idx_warm.stats().indexed_symbols
+    ))
+}
+
+pub fn verify_deep_stack_parallel() -> Result<String, String> {
+    let started = Instant::now();
+    let dir = std::env::temp_dir().join("nanorust-jit-verify-deepstack");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("mkdir deepstack: {e}"))?;
+    let Some(toolchain) = rust_toolchain(&dir) else {
+        let _ = fs::remove_dir_all(&dir);
+        return Ok("JIT_DEEP_STACK_PAR_SKIPPED reason=no_rustc".to_string());
+    };
+    let Some(libstd_so) = toolchain.libstd_so.as_ref() else {
+        let _ = fs::remove_dir_all(&dir);
+        return Ok("JIT_DEEP_STACK_PAR_SKIPPED reason=no_libstd_so".to_string());
+    };
+    let src = dir.join("deep_stack.rs");
+    let objs_dir = dir.join("objs");
+    fs::create_dir_all(&objs_dir).map_err(|e| format!("mkdir deepstack objs: {e}"))?;
+    let mut code = String::from(
+        r#"
+fn recurse_deep(depth: usize, acc: u64) -> u64 {
+    let buf = [acc; 64];
+    if depth == 0 {
+        return buf.iter().copied().fold(0u64, u64::wrapping_add).wrapping_add(acc);
+    }
+    let mid = recurse_deep(depth - 1, acc.wrapping_add(1));
+    let extra = [mid; 32];
+    extra.iter().copied().fold(0u64, u64::wrapping_add).wrapping_add(mid)
+}
+"#,
+    );
+    for idx in 0..16usize {
+        let depth = 80 + idx * 5;
+        code.push_str(&format!(
+            r#"#[test]
+fn deep_stack_worker_{idx:02}() {{
+    let result = recurse_deep({depth}, {idx} as u64 + 1);
+    assert!(result > 0);
+}}
+"#
+        ));
+    }
+    fs::write(&src, code).map_err(|e| format!("write deep_stack.rs: {e}"))?;
+    let compile = Command::new(&toolchain.rustc)
+        .current_dir(&dir)
+        .args([
+            "--edition",
+            "2024",
+            "--crate-name",
+            "deep_stack",
+            "--test",
+            "-C",
+            "prefer-dynamic",
+            "--emit=obj",
+            "-C",
+            "opt-level=0",
+            "-C",
+            "debuginfo=0",
+            "-C",
+            "codegen-units=2",
+            "--out-dir",
+        ])
+        .arg(&objs_dir)
+        .arg(&src)
+        .output()
+        .map_err(|e| format!("rustc deep_stack: {e}"))?;
+    if !compile.status.success() {
+        return Err(format!("rustc deep_stack failed: {}", String::from_utf8_lossy(&compile.stderr)));
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let run = Command::new(&exe)
+        .args(["run-tests"])
+        .arg(&objs_dir)
+        .args(["--lib"])
+        .arg(libstd_so)
+        .args(["--test-threads", "8", "--all"])
+        .output()
+        .map_err(|e| format!("run-tests deep_stack: {e}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "run-tests deep_stack_parallel failed (worker stack overflow?):
+stdout: {}
+stderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    let out = String::from_utf8_lossy(&run.stdout);
+    expect(
+        out.contains("test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"),
+        || {
+            format!(
+                "deep_stack_parallel: expected 16 passed:
+{out}"
+            )
+        },
+    )?;
+    let _ = fs::remove_dir_all(&dir);
+    Ok(format!(
+        "JIT_DEEP_STACK_PAR_OK tests=16 threads=8 total_ms={:.2}",
+        started.elapsed().as_secs_f64() * 1e3
     ))
 }

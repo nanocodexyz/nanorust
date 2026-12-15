@@ -99,7 +99,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         soname: None,
         dynamic_linker: None,
         entry: "_start".to_string(),
-        gc_sections: false,
+        gc_sections: true,
         eh_frame_hdr: false,
         build_id: false,
         bind_now: false,
@@ -268,7 +268,7 @@ pub fn parse(arguments: &[String], files: &dyn Files) -> Result<Options, LinkErr
         }
     }
     options.icf_explicit = icf_explicit;
-    if !icf_explicit && options.gc_sections && (options.optimize > 0 || options.strip_all || options.strip_debug) {
+    if !icf_explicit && options.gc_sections && (options.optimize > 0 || options.strip_all) {
         options.icf = Icf::Safe;
     }
     Ok(options)

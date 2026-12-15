@@ -6,8 +6,8 @@
 // CHECK-NEXT: str [[COUNT]], [sp, #{{0x[0-9a-f]+}}]
 // CHECK-NEXT: cbnz [[COUNT]],
 // CHECK: ret
-// CHECK: ldr [[BASE:x[0-9]+]], [sp]{{$}}
-// CHECK-NEXT: add [[ADDR:x[0-9]+]], [[BASE]], {{x[0-9]+}}, lsl #3
+// CHECK-NOT: ldr x0, [x{{[0-9]+}}, x{{[0-9]+}}, lsl #3]
+// CHECK: add [[ADDR:x[0-9]+]], {{x[0-9]+}}, {{x[0-9]+}}, lsl #3
 // CHECK-NEXT: ldr x0, {{\[}}[[ADDR]]{{\]}}
 // CHECK-NEXT: bl
 

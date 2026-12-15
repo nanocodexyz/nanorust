@@ -6,6 +6,114 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+const ENV_FORK_TESTS: &str = "NANORUST_JIT_FORK_TESTS";
+#[cfg(target_os = "linux")]
+const FORK_DETAIL_BYTES_MAX: usize = 16 * 1024;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0o2000000;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn fork() -> i32;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn _exit(status: i32) -> !;
+}
+
+fn fork_tests_enabled() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var(ENV_FORK_TESTS).is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = ENV_FORK_TESTS;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_all_fd(fd: i32, bytes: &[u8]) {
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let n = unsafe { write(fd, bytes[written..].as_ptr().cast::<std::ffi::c_void>(), bytes.len() - written) };
+        if n > 0 {
+            written += n as usize;
+        } else if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_all_fd(fd: i32, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    let mut buf = [0u8; 512];
+    while out.len() < max_bytes {
+        let want = buf.len().min(max_bytes - out.len());
+        let n = unsafe { read(fd, buf.as_mut_ptr().cast::<std::ffi::c_void>(), want) };
+        if n > 0 {
+            out.extend_from_slice(&buf[..n as usize]);
+        } else if n == 0 {
+            break;
+        } else if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn encode_fork_outcome(outcome: &CallOutcome) -> Vec<u8> {
+    let (tag, msg): (u8, &str) = match outcome {
+        CallOutcome::Ok => (0, ""),
+        CallOutcome::Panicked(message) => (1, message.as_str()),
+        CallOutcome::ReturnedErr(message) => (2, message.as_str()),
+    };
+    let mut cut = msg.len().min(FORK_DETAIL_BYTES_MAX);
+    while cut > 0 && !msg.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let slice = &msg.as_bytes()[..cut];
+    let mut frame = Vec::with_capacity(5 + slice.len());
+    frame.push(tag);
+    frame.extend_from_slice(&(slice.len() as u32).to_le_bytes());
+    frame.extend_from_slice(slice);
+    frame
+}
+
+#[cfg(target_os = "linux")]
+fn decode_fork_outcome(frame: &[u8], wait_status: i32) -> CallOutcome {
+    if frame.len() >= 5 {
+        let tag = frame[0];
+        let len = u32::from_le_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
+        if frame.len() >= 5 + len {
+            let text = String::from_utf8_lossy(&frame[5..5 + len]).into_owned();
+            return match tag {
+                0 => CallOutcome::Ok,
+                1 => CallOutcome::Panicked(text),
+                2 => CallOutcome::ReturnedErr(text),
+                _ => CallOutcome::Panicked(format!("corrupt fork test status tag {tag}")),
+            };
+        }
+    }
+    let term_sig = wait_status & 0x7f;
+    if term_sig != 0 {
+        CallOutcome::Panicked(format!("forked test child terminated by signal {term_sig}"))
+    } else {
+        let exit_code = (wait_status >> 8) & 0xff;
+        CallOutcome::Panicked(format!("forked test child exited without status (code {exit_code})"))
+    }
+}
+
 use nanorust_backend::{OptLevel, Target};
 use nanorust_fncache::{Key, KeyContext, Keyer, SALT_BYTES, StreamDigest, digest};
 use nanorust_index::DenseBitSet;
@@ -3011,10 +3119,9 @@ impl<'a> ElfTestSuite<'a> {
         })
     }
 
-    fn run_one(module: &ElfModule, case: &TestCase, sym_name: &str, abi: TestCallAbi) -> TestOutcome {
-        let started = Instant::now();
+    fn invoke_one(module: &ElfModule, sym_name: &str, abi: TestCallAbi) -> CallOutcome {
         let foreign_eh = module.foreign_std_eh();
-        let outcome = match module.symbol_addr(sym_name) {
+        match module.symbol_addr(sym_name) {
             Some(addr) => match abi {
                 TestCallAbi::Void => {
                     let entry: extern "C-unwind" fn() = unsafe { std::mem::transmute::<usize, extern "C-unwind" fn()>(addr) };
@@ -3029,11 +3136,156 @@ impl<'a> ElfTestSuite<'a> {
                 }
             },
             None => CallOutcome::Panicked(format!("test symbol {} was not loaded", sym_name)),
-        };
+        }
+    }
+
+    fn run_one(module: &ElfModule, case: &TestCase, sym_name: &str, abi: TestCallAbi) -> TestOutcome {
+        let started = Instant::now();
+        let outcome = Self::invoke_one(module, sym_name, abi);
         judge_outcome(case, outcome, started)
     }
 
+    #[cfg(target_os = "linux")]
+    fn spawn_fork_child(module: &ElfModule, sym_name: &str, abi: TestCallAbi) -> Result<(i32, i32), String> {
+        let _ = io::Write::flush(&mut io::stdout());
+        let _ = io::Write::flush(&mut io::stderr());
+        let mut fds = [-1i32; 2];
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            return Err(format!("pipe2 failed: {}", io::Error::last_os_error()));
+        }
+        let pid = unsafe { fork() };
+        if pid < 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                close(fds[0]);
+                close(fds[1]);
+            }
+            return Err(format!("fork failed: {err}"));
+        }
+        if pid == 0 {
+            unsafe {
+                close(fds[0]);
+            }
+            let outcome = Self::invoke_one(module, sym_name, abi);
+            let frame = encode_fork_outcome(&outcome);
+            write_all_fd(fds[1], &frame);
+            unsafe {
+                close(fds[1]);
+                _exit(0);
+            }
+        }
+        unsafe {
+            close(fds[1]);
+        }
+        Ok((pid, fds[0]))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_one_forked(module: &ElfModule, case: &TestCase, sym_name: &str, abi: TestCallAbi) -> TestOutcome {
+        let started = Instant::now();
+        let (pid, read_fd) = match Self::spawn_fork_child(module, sym_name, abi) {
+            Ok(pair) => pair,
+            Err(err) => return judge_outcome(case, CallOutcome::Panicked(err), started),
+        };
+        let frame = read_all_fd(read_fd, 5 + FORK_DETAIL_BYTES_MAX);
+        unsafe {
+            close(read_fd);
+        }
+        let mut status = 0i32;
+        loop {
+            let waited = unsafe { waitpid(pid, &mut status, 0) };
+            if waited == pid {
+                break;
+            }
+            if waited < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        let outcome = decode_fork_outcome(&frame, status);
+        judge_outcome(case, outcome, started)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_parallel_forked(&self, module: &ElfModule, selected: &[usize], threads: usize) -> Vec<TestOutcome> {
+        let max_inflight = threads.max(1).min(selected.len());
+        if max_inflight <= 1 {
+            return selected
+                .iter()
+                .map(|&idx| Self::run_one_forked(module, &self.tests[idx], &self.test_symbols[idx], self.test_abis[idx]))
+                .collect();
+        }
+        struct ActiveChild {
+            pos: usize,
+            idx: usize,
+            pid: i32,
+            read_fd: i32,
+            started: Instant,
+        }
+        let mut results: Vec<Option<TestOutcome>> = vec![None; selected.len()];
+        let mut active: Vec<ActiveChild> = Vec::with_capacity(max_inflight);
+        let mut next_pos = 0usize;
+        while next_pos < selected.len() || !active.is_empty() {
+            while next_pos < selected.len() && active.len() < max_inflight {
+                let pos = next_pos;
+                let idx = selected[pos];
+                next_pos += 1;
+                let started = Instant::now();
+                match Self::spawn_fork_child(module, &self.test_symbols[idx], self.test_abis[idx]) {
+                    Ok((pid, read_fd)) => {
+                        active.push(ActiveChild {
+                            pos,
+                            idx,
+                            pid,
+                            read_fd,
+                            started,
+                        });
+                    }
+                    Err(err) => {
+                        results[pos] = Some(judge_outcome(&self.tests[idx], CallOutcome::Panicked(err), started));
+                    }
+                }
+            }
+            if active.is_empty() {
+                break;
+            }
+            let mut status = 0i32;
+            let waited = loop {
+                let res = unsafe { waitpid(-1, &mut status, 0) };
+                if res < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break res;
+            };
+            if waited <= 0 {
+                for child in active.drain(..) {
+                    let frame = read_all_fd(child.read_fd, 5 + FORK_DETAIL_BYTES_MAX);
+                    unsafe {
+                        close(child.read_fd);
+                    }
+                    let outcome = decode_fork_outcome(&frame, status);
+                    results[child.pos] = Some(judge_outcome(&self.tests[child.idx], outcome, child.started));
+                }
+                break;
+            }
+            if let Some(slot_idx) = active.iter().position(|c| c.pid == waited) {
+                let child = active.swap_remove(slot_idx);
+                let frame = read_all_fd(child.read_fd, 5 + FORK_DETAIL_BYTES_MAX);
+                unsafe {
+                    close(child.read_fd);
+                }
+                let outcome = decode_fork_outcome(&frame, status);
+                results[child.pos] = Some(judge_outcome(&self.tests[child.idx], outcome, child.started));
+            }
+        }
+        results.into_iter().map(|slot| slot.expect("forked outcome populated")).collect()
+    }
+
     pub fn run(&self, module: &ElfModule, idx: usize) -> TestOutcome {
+        #[cfg(target_os = "linux")]
+        if fork_tests_enabled() {
+            return Self::run_one_forked(module, &self.tests[idx], &self.test_symbols[idx], self.test_abis[idx]);
+        }
         Self::run_one(module, &self.tests[idx], &self.test_symbols[idx], self.test_abis[idx])
     }
 
@@ -3041,7 +3293,15 @@ impl<'a> ElfTestSuite<'a> {
         if selected.is_empty() {
             return Vec::new();
         }
-        let worker_count = threads.max(1).min(selected.len());
+        #[cfg(target_os = "linux")]
+        if fork_tests_enabled() {
+            return self.run_parallel_forked(module, selected, threads);
+        }
+        let worker_count = if module.requires_main_thread() {
+            1
+        } else {
+            threads.max(1).min(selected.len())
+        };
         if worker_count <= 1 {
             return selected.iter().map(|&idx| self.run(module, idx)).collect();
         }
@@ -3072,19 +3332,22 @@ impl<'a> ElfTestSuite<'a> {
             for _ in 0..spawn_workers {
                 let cursor = &cursor;
                 let slots = &slots;
-                scope.spawn(move || {
-                    loop {
-                        let pos = cursor.fetch_add(1, Ordering::Relaxed);
-                        if pos >= rem.len() {
-                            break;
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let pos = cursor.fetch_add(1, Ordering::Relaxed);
+                            if pos >= rem.len() {
+                                break;
+                            }
+                            let idx = rem[pos];
+                            let outcome = Self::run_one(module, &tests[idx], &test_symbols[idx], test_abis[idx]);
+                            if let Ok(mut guard) = slots[pos].lock() {
+                                *guard = Some(outcome);
+                            }
                         }
-                        let idx = rem[pos];
-                        let outcome = Self::run_one(module, &tests[idx], &test_symbols[idx], test_abis[idx]);
-                        if let Ok(mut guard) = slots[pos].lock() {
-                            *guard = Some(outcome);
-                        }
-                    }
-                });
+                    })
+                    .expect("spawn test worker");
             }
             loop {
                 let pos = cursor.fetch_add(1, Ordering::Relaxed);

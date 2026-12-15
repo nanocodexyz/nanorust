@@ -1,0 +1,28 @@
+; RUN: %nanorust-ir opt --pass cfg "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; Verify that diamonds with multiple differing phi args are converted to selects.
+
+; CHECK-LABEL: func f0 "multi_select_diamond"
+; CHECK-NOT: brif
+; CHECK: select.i64
+; CHECK: select.i64
+; CHECK: iadd.i64
+; CHECK: return
+func f0 "multi_select_diamond" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+block1:
+    v4 = iconst.i64 10
+    v5 = iconst.i64 20
+    jump block3(v4, v5)
+block2:
+    v6 = iconst.i64 30
+    v7 = iconst.i64 40
+    jump block3(v6, v7)
+block3(v8: i64, v9: i64):
+    v10 = iadd.i64 v8, v9
+    return v10
+}

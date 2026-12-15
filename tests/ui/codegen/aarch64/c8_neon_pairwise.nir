@@ -1,0 +1,54 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s" --check-prefix=LINUX
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.macho.o" | %FileCheck "%s" --check-prefix=DARWIN
+
+; LINUX: file format elf64-littleaarch64
+; LINUX-LABEL: <umaxp_b16>:
+; LINUX: umaxp v{{[0-9]+}}.16b, v{{[0-9]+}}.16b, v{{[0-9]+}}.16b
+; LINUX: ret
+; DARWIN: file format mach-o arm64
+; DARWIN-LABEL: <_umaxp_b16>:
+; DARWIN: umaxp.16b v{{[0-9]+}}, v{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f0 "umaxp_b16" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.umaxp8 v0, v1
+    return v2
+}
+
+; LINUX-LABEL: <smaxp_h8>:
+; LINUX: smaxp v{{[0-9]+}}.8h, v{{[0-9]+}}.8h, v{{[0-9]+}}.8h
+; LINUX: ret
+; DARWIN-LABEL: <_smaxp_h8>:
+; DARWIN: smaxp.8h v{{[0-9]+}}, v{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f1 "smaxp_h8" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.smaxp16 v0, v1
+    return v2
+}
+
+; LINUX-LABEL: <uminp_s4>:
+; LINUX: uminp v{{[0-9]+}}.4s, v{{[0-9]+}}.4s, v{{[0-9]+}}.4s
+; LINUX: ret
+; DARWIN-LABEL: <_uminp_s4>:
+; DARWIN: uminp.4s v{{[0-9]+}}, v{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f2 "uminp_s4" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.uminp32 v0, v1
+    return v2
+}
+
+; LINUX-LABEL: <sminp_b16>:
+; LINUX: sminp v{{[0-9]+}}.16b, v{{[0-9]+}}.16b, v{{[0-9]+}}.16b
+; LINUX: ret
+; DARWIN-LABEL: <_sminp_b16>:
+; DARWIN: sminp.16b v{{[0-9]+}}, v{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f3 "sminp_b16" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.sminp8 v0, v1
+    return v2
+}

@@ -13,4 +13,5 @@ nanorust-fncache = { path = "../fncache" }
 nanorust-index = { path = "../index" }
 nanorust-ir = { path = "../ir" }
 nanorust-object = { path = "../object" }
+nanorust-opt = { path = "../opt" }
 nanorust-sim-core = { path = "../sim-core" }

@@ -1,13 +1,12 @@
 use crate::dedup::{FuncDedupInfo, build_tail_call_stub, deduplicate, rewrite_body_symbols};
 use crate::image::Image;
 use crate::pack::Pack;
-use crate::thin::{CrossCguInput, optimize_cross_cgu};
+use crate::thin::{CrossCguInput, ThinProfile, optimize_cross_cgu_with_profile};
 use crate::{DataTable, FxBuild};
-use nanorust_backend::{BackendError, CodeGenerator, CodeTarget, CompiledFunction, OptLevel, Precompiled};
+use nanorust_backend::{BackendError, CodeGenerator, CodeTarget, CompiledFunction, Precompiled};
 use nanorust_fncache::{
     Decl, FNID_SECTION, FnId, Key, KeyContext, Keyer, RecordStore, decode_view, encode, encode_fnids, link_id, remap_compiled,
 };
-use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     Body, CallConv, Callee, Data, DataId, DataInit, FuncId, Function, InstData, LinkError, Linkage, Module, SigId, Signature, SymbolRef,
 };
@@ -18,8 +17,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DEAD: u32 = u32::MAX;
-const CHUNK_FUNCTIONS: usize = 64;
-const HASH_CHUNK_FUNCS: usize = 128;
+const CHUNK_FUNCTIONS: usize = 32;
 
 #[derive(Debug)]
 pub enum LtoError {
@@ -83,19 +81,19 @@ enum Src {
 struct LocalHashed {
     body_hash: Key,
     refs: Vec<SymbolRef>,
-    addr_taken: DenseBitSet<usize>,
+    addr_taken: Vec<bool>,
 }
 
 struct Final<'a> {
     shell: Module,
-    sigs: IndexVec<FuncId, Signature>,
-    srcs: IndexVec<FuncId, Src>,
-    defined: DenseBitSet<FuncId>,
-    func_of_m: IndexVec<FuncId, u32>,
-    data_of_m: IndexVec<DataId, u32>,
+    sigs: Vec<Signature>,
+    srcs: Vec<Src>,
+    defined: Vec<bool>,
+    func_of_m: Vec<u32>,
+    data_of_m: Vec<u32>,
     local_bodies: Vec<Body>,
     local_hashed: Vec<LocalHashed>,
-    local_sigs: IndexVec<SigId, Signature>,
+    local_sigs: Vec<Signature>,
     image: &'a Image,
 }
 
@@ -106,7 +104,7 @@ pub struct Prepared<'a> {
 }
 
 pub struct Generated {
-    compiled: IndexVec<FuncId, Option<CompiledFunction>>,
+    compiled: Vec<Option<CompiledFunction>>,
     ids: Vec<FnId>,
     image_keys: Vec<Key>,
 }
@@ -132,17 +130,27 @@ pub fn write(prepared: &Prepared<'_>, mut generated: Generated, input: &LtoInput
         generated.ids.sort_by_key(|id| id.func);
         let mut table = Vec::new();
         encode_fnids(shell, &mut generated.ids, &mut table);
-        nanorust_backend::write_object_extra(
+        nanorust_backend::write_object_for_opt(
             shell,
             target,
             &generated.compiled,
             &prepared.precompiled,
             true,
+            input.context.opt,
             &[(FNID_SECTION, &table)],
         )
         .map_err(LtoError::Backend)
     } else {
-        nanorust_backend::write_object_sections(shell, target, &generated.compiled, &prepared.precompiled, true).map_err(LtoError::Backend)
+        nanorust_backend::write_object_for_opt(
+            shell,
+            target,
+            &generated.compiled,
+            &prepared.precompiled,
+            true,
+            input.context.opt,
+            &[],
+        )
+        .map_err(LtoError::Backend)
     }
 }
 
@@ -151,12 +159,12 @@ impl Final<'_> {
     fn to_final(&self, target: SymbolRef) -> SymbolRef {
         match target {
             SymbolRef::Func(func) => {
-                let id = self.func_of_m[func];
+                let id = self.func_of_m[func.index()];
                 assert!(id != DEAD, "live function refers only to live functions");
                 SymbolRef::Func(FuncId(id))
             }
             SymbolRef::Data(data) => {
-                let id = self.data_of_m[data];
+                let id = self.data_of_m[data.index()];
                 assert!(id != DEAD, "live function refers only to live datas");
                 SymbolRef::Data(DataId(id))
             }
@@ -169,10 +177,10 @@ impl Final<'_> {
             SymbolRef::Func(func) => {
                 let function = &self.shell.funcs[func];
                 Decl::Func {
-                    sig: &self.sigs[func],
+                    sig: &self.sigs[func.index()],
                     linkage: function.linkage,
                     visibility: function.visibility,
-                    defined: addr_taken && self.defined.contains(func),
+                    defined: addr_taken && self.defined[func.index()],
                     cold: function.cold,
                 }
             }
@@ -191,19 +199,53 @@ impl Final<'_> {
     }
 }
 
+type FastWorkerScratch = (MiniScratch, Vec<u8>, Vec<SymbolRef>, Vec<u8>, Vec<SymbolRef>);
+static MINI_SCRATCH_POOL: std::sync::Mutex<Vec<FastWorkerScratch>> = std::sync::Mutex::new(Vec::new());
+
+fn take_fast_worker_scratch() -> FastWorkerScratch {
+    if let Ok(mut pool) = MINI_SCRATCH_POOL.lock()
+        && let Some(mut item) = pool.pop()
+    {
+        item.1.clear();
+        item.2.clear();
+        item.3.clear();
+        item.4.clear();
+        return item;
+    }
+    (
+        MiniScratch::new(),
+        Vec::with_capacity(4096),
+        Vec::with_capacity(32),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+fn return_fast_worker_scratch(mut item: FastWorkerScratch) {
+    item.1.clear();
+    item.2.clear();
+    item.3.clear();
+    item.4.clear();
+    if let Ok(mut pool) = MINI_SCRATCH_POOL.lock()
+        && pool.len() < 8
+    {
+        pool.push(item);
+    }
+}
+
 struct MiniScratch {
     mini: Module,
     refs: Vec<SymbolRef>,
-    func_stamp: IndexVec<FuncId, u32>,
-    func_slot: IndexVec<FuncId, FuncId>,
-    data_stamp: IndexVec<DataId, u32>,
-    data_slot: IndexVec<DataId, DataId>,
-    sig_stamp: IndexVec<SigId, u32>,
-    sig_slot: IndexVec<SigId, SigId>,
-    mini_func_stamp: IndexVec<FuncId, u32>,
-    mini_func_pos: IndexVec<FuncId, u32>,
-    mini_data_stamp: IndexVec<DataId, u32>,
-    mini_data_pos: IndexVec<DataId, u32>,
+    func_stamp: Vec<u32>,
+    func_slot: Vec<u32>,
+    data_stamp: Vec<u32>,
+    data_slot: Vec<u32>,
+    sig_stamp: Vec<u32>,
+    sig_slot: Vec<u32>,
+    mini_func_stamp: Vec<u32>,
+    mini_func_pos: Vec<u32>,
+    mini_data_stamp: Vec<u32>,
+    mini_data_pos: Vec<u32>,
     stamp: u32,
 }
 
@@ -212,16 +254,16 @@ impl MiniScratch {
         MiniScratch {
             mini: Module::new(),
             refs: Vec::with_capacity(32),
-            func_stamp: IndexVec::new(),
-            func_slot: IndexVec::new(),
-            data_stamp: IndexVec::new(),
-            data_slot: IndexVec::new(),
-            sig_stamp: IndexVec::new(),
-            sig_slot: IndexVec::new(),
-            mini_func_stamp: IndexVec::new(),
-            mini_func_pos: IndexVec::new(),
-            mini_data_stamp: IndexVec::new(),
-            mini_data_pos: IndexVec::new(),
+            func_stamp: Vec::new(),
+            func_slot: Vec::new(),
+            data_stamp: Vec::new(),
+            data_slot: Vec::new(),
+            sig_stamp: Vec::new(),
+            sig_slot: Vec::new(),
+            mini_func_stamp: Vec::new(),
+            mini_func_pos: Vec::new(),
+            mini_data_stamp: Vec::new(),
+            mini_data_pos: Vec::new(),
             stamp: 0,
         }
     }
@@ -229,24 +271,24 @@ impl MiniScratch {
     fn reset(&mut self, funcs_len: usize, datas_len: usize, sigs_len: usize) {
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
-            self.func_stamp.raw.fill(0);
-            self.data_stamp.raw.fill(0);
-            self.sig_stamp.raw.fill(0);
-            self.mini_func_stamp.raw.fill(0);
-            self.mini_data_stamp.raw.fill(0);
+            self.func_stamp.fill(0);
+            self.data_stamp.fill(0);
+            self.sig_stamp.fill(0);
+            self.mini_func_stamp.fill(0);
+            self.mini_data_stamp.fill(0);
             self.stamp = 1;
         }
         if self.func_stamp.len() < funcs_len {
             self.func_stamp.resize(funcs_len, 0);
-            self.func_slot.resize(funcs_len, FuncId(0));
+            self.func_slot.resize(funcs_len, 0);
         }
         if self.data_stamp.len() < datas_len {
             self.data_stamp.resize(datas_len, 0);
-            self.data_slot.resize(datas_len, DataId(0));
+            self.data_slot.resize(datas_len, 0);
         }
         if self.sig_stamp.len() < sigs_len {
             self.sig_stamp.resize(sigs_len, 0);
-            self.sig_slot.resize(sigs_len, SigId(0));
+            self.sig_slot.resize(sigs_len, 0);
         }
         self.mini.funcs.clear();
         self.mini.datas.clear();
@@ -269,15 +311,15 @@ impl MiniScratch {
         for (pos, &sym) in self.refs.iter().enumerate() {
             match sym {
                 SymbolRef::Func(f) => {
-                    if self.mini_func_stamp[f] != s {
-                        self.mini_func_stamp[f] = s;
-                        self.mini_func_pos[f] = pos as u32;
+                    if self.mini_func_stamp[f.index()] != s {
+                        self.mini_func_stamp[f.index()] = s;
+                        self.mini_func_pos[f.index()] = pos as u32;
                     }
                 }
                 SymbolRef::Data(d) => {
-                    if self.mini_data_stamp[d] != s {
-                        self.mini_data_stamp[d] = s;
-                        self.mini_data_pos[d] = pos as u32;
+                    if self.mini_data_stamp[d.index()] != s {
+                        self.mini_data_stamp[d.index()] = s;
+                        self.mini_data_pos[d.index()] = pos as u32;
                     }
                 }
             }
@@ -289,15 +331,15 @@ impl MiniScratch {
         let s = self.stamp;
         match sym {
             SymbolRef::Func(f) => {
-                if self.mini_func_stamp.get(f).copied() == Some(s) {
-                    Some(self.mini_func_pos[f])
+                if self.mini_func_stamp.get(f.index()).copied() == Some(s) {
+                    Some(self.mini_func_pos[f.index()])
                 } else {
                     None
                 }
             }
             SymbolRef::Data(d) => {
-                if self.mini_data_stamp.get(d).copied() == Some(s) {
-                    Some(self.mini_data_pos[d])
+                if self.mini_data_stamp.get(d.index()).copied() == Some(s) {
+                    Some(self.mini_data_pos[d.index()])
                 } else {
                     None
                 }
@@ -305,45 +347,51 @@ impl MiniScratch {
         }
     }
 
-    fn map_sig(&mut self, source_sigs: &IndexSlice<SigId, Signature>, id: SigId) -> SigId {
-        if self.sig_stamp[id] == self.stamp {
-            return self.sig_slot[id];
+    fn map_sig(&mut self, source_sigs: &[Signature], id: SigId) -> SigId {
+        let idx = id.index();
+        if self.sig_stamp[idx] == self.stamp {
+            return SigId(self.sig_slot[idx]);
         }
-        let next = self.mini.sigs.push(source_sigs[id].clone());
-        self.sig_stamp[id] = self.stamp;
-        self.sig_slot[id] = next;
+        let next = SigId::new(self.mini.sigs.len());
+        self.mini.sigs.push(source_sigs[idx].clone());
+        self.sig_stamp[idx] = self.stamp;
+        self.sig_slot[idx] = next.0;
         next
     }
 
-    fn seed_refs(&mut self, fin: &Final<'_>, self_index: FuncId, final_refs: &[SymbolRef]) {
+    fn seed_refs(&mut self, fin: &Final<'_>, self_index: usize, final_refs: &[SymbolRef]) {
         for &target in final_refs {
             let mini_ref = match target {
-                SymbolRef::Func(func) if func == self_index => {
-                    self.func_stamp[func] = self.stamp;
-                    self.func_slot[func] = FuncId(0);
+                SymbolRef::Func(func) if func.index() == self_index => {
+                    self.func_stamp[self_index] = self.stamp;
+                    self.func_slot[self_index] = 0;
                     SymbolRef::Func(FuncId(0))
                 }
                 SymbolRef::Func(func) => {
-                    if self.func_stamp[func] == self.stamp {
-                        SymbolRef::Func(self.func_slot[func])
+                    let idx = func.index();
+                    if self.func_stamp[idx] == self.stamp {
+                        SymbolRef::Func(FuncId(self.func_slot[idx]))
                     } else {
-                        let callee = &fin.shell.funcs[func];
-                        let next = self.mini.funcs.push(Function {
-                            body: fin.defined.contains(func).then(Body::default),
-                            sig: fin.sigs[func].clone(),
+                        let next = FuncId::new(self.mini.funcs.len());
+                        let callee = &fin.shell.funcs[FuncId::new(idx)];
+                        self.mini.funcs.push(Function {
+                            body: fin.defined[idx].then(Body::default),
+                            sig: fin.sigs[idx].clone(),
                             ..callee.clone()
                         });
-                        self.func_stamp[func] = self.stamp;
-                        self.func_slot[func] = next;
+                        self.func_stamp[idx] = self.stamp;
+                        self.func_slot[idx] = next.0;
                         SymbolRef::Func(next)
                     }
                 }
                 SymbolRef::Data(data) => {
-                    if self.data_stamp[data] == self.stamp {
-                        SymbolRef::Data(self.data_slot[data])
+                    let idx = data.index();
+                    if self.data_stamp[idx] == self.stamp {
+                        SymbolRef::Data(DataId(self.data_slot[idx]))
                     } else {
-                        let src = &fin.shell.datas[data];
-                        let next = self.mini.datas.push(Data {
+                        let next = DataId::new(self.mini.datas.len());
+                        let src = &fin.shell.datas[DataId::new(idx)];
+                        self.mini.datas.push(Data {
                             name: src.name.clone(),
                             linkage: src.linkage,
                             visibility: src.visibility,
@@ -357,8 +405,8 @@ impl MiniScratch {
                                 .filter(|_| !armed(Canary::LtoMiniDropsDataDefinitions))
                                 .map(|_| DataInit::Zeros(0)),
                         });
-                        self.data_stamp[data] = self.stamp;
-                        self.data_slot[data] = next;
+                        self.data_stamp[idx] = self.stamp;
+                        self.data_slot[idx] = next.0;
                         SymbolRef::Data(next)
                     }
                 }
@@ -369,14 +417,16 @@ impl MiniScratch {
 
     #[inline(always)]
     fn lookup_func(&self, final_func: FuncId) -> FuncId {
-        assert!(self.func_stamp[final_func] == self.stamp, "referenced function was seeded");
-        self.func_slot[final_func]
+        let idx = final_func.index();
+        assert!(self.func_stamp[idx] == self.stamp, "referenced function was seeded");
+        FuncId(self.func_slot[idx])
     }
 
     #[inline(always)]
     fn lookup_data(&self, final_data: DataId) -> DataId {
-        assert!(self.data_stamp[final_data] == self.stamp, "referenced data was seeded");
-        self.data_slot[final_data]
+        let idx = final_data.index();
+        assert!(self.data_stamp[idx] == self.stamp, "referenced data was seeded");
+        DataId(self.data_slot[idx])
     }
 }
 
@@ -392,9 +442,9 @@ struct Worker {
     pack_misses: usize,
 }
 
-type Done = (FuncId, Result<(CompiledFunction, Key, Key), LtoError>);
+type Done = (usize, Result<(CompiledFunction, Key, Key), LtoError>);
 
-fn fill_final_refs<'a>(fin: &'a Final<'_>, index: FuncId, out: &mut Vec<SymbolRef>) -> (Key, &'a DenseBitSet<usize>, usize) {
+fn fill_final_refs<'a>(fin: &'a Final<'_>, index: usize, out: &mut Vec<SymbolRef>) -> (Key, &'a [bool]) {
     out.clear();
     match fin.srcs[index] {
         Src::Image(source) => {
@@ -402,13 +452,12 @@ fn fill_final_refs<'a>(fin: &'a Final<'_>, index: FuncId, out: &mut Vec<SymbolRe
             for &target in fin.image.refs_of(source) {
                 out.push(fin.to_final(target));
             }
-            let function = &fin.image.funcs[source];
-            (function.body_hash, &fin.image.ref_addr_taken, function.refs_start as usize)
+            (fin.image.funcs[source].body_hash, fin.image.ref_addr_taken_of(source))
         }
         Src::Local(slot) => {
             let hashed = &fin.local_hashed[slot as usize];
             out.extend_from_slice(&hashed.refs);
-            (hashed.body_hash, &hashed.addr_taken, 0)
+            (hashed.body_hash, &hashed.addr_taken)
         }
         Src::None => unreachable!("worker generates only defined functions"),
     }
@@ -416,7 +465,7 @@ fn fill_final_refs<'a>(fin: &'a Final<'_>, index: FuncId, out: &mut Vec<SymbolRe
 
 struct GenGroup {
     key: Key,
-    primary: FuncId,
+    primary: usize,
     dups_start: u32,
     dups_end: u32,
 }
@@ -428,7 +477,7 @@ impl Worker {
         fin: &Final<'_>,
         input: &LtoInput<'_>,
         group: &GenGroup,
-        dups: &[FuncId],
+        dups: &[usize],
         scratch: &mut Vec<u8>,
         dup_refs: &mut Vec<SymbolRef>,
         done: &mut Vec<Done>,
@@ -563,7 +612,7 @@ impl Worker {
                     }
                 } else {
                     Err(LtoError::Miss {
-                        symbol: fin.shell.funcs[index].name.clone(),
+                        symbol: fin.shell.funcs[FuncId::new(index)].name.clone(),
                     })
                 }
             }
@@ -612,13 +661,13 @@ impl Worker {
         &mut self,
         fin: &Final<'_>,
         input: &LtoInput<'_>,
-        index: FuncId,
+        index: usize,
         slot: usize,
         key: Key,
     ) -> Result<CompiledFunction, LtoError> {
-        input.store.missed(key, &fin.shell.funcs[index].name);
+        input.store.missed(key, &fin.shell.funcs[FuncId::new(index)].name);
         self.mini.reset(fin.shell.funcs.len(), fin.shell.datas.len(), fin.local_sigs.len());
-        let function = &fin.shell.funcs[index];
+        let function = &fin.shell.funcs[FuncId::new(index)];
         self.mini.mini.funcs.push(Function {
             body: None,
             sig: fin.sigs[index].clone(),
@@ -647,21 +696,24 @@ impl Worker {
         &mut self,
         fin: &Final<'_>,
         input: &LtoInput<'_>,
-        index: FuncId,
+        index: usize,
         source: usize,
         upstream: &Module,
         key: Key,
     ) -> Result<CompiledFunction, LtoError> {
-        input.store.missed(key, &fin.shell.funcs[index].name);
+        input.store.missed(key, &fin.shell.funcs[FuncId::new(index)].name);
         self.mini.reset(fin.shell.funcs.len(), fin.shell.datas.len(), upstream.sigs.len());
-        let function = &fin.shell.funcs[index];
+        let function = &fin.shell.funcs[FuncId::new(index)];
         self.mini.mini.funcs.push(Function {
             body: None,
             sig: fin.sigs[index].clone(),
             ..function.clone()
         });
         self.mini.seed_refs(fin, index, &self.refs);
-        let mut body = upstream.funcs.raw[source].body.clone().expect("upstream source has a body");
+        let mut body = upstream.funcs[FuncId::new(source)]
+            .body
+            .clone()
+            .expect("upstream source has a body");
         for &block in &body.layout {
             for &inst_id in &body.blocks[block].insts {
                 match &mut body.insts[inst_id] {
@@ -684,7 +736,7 @@ impl Worker {
                             };
                             *func = self.mini.lookup_func(target);
                         }
-                        Callee::Indirect(sig) => *sig = self.mini.map_sig(&upstream.sigs, *sig),
+                        Callee::Indirect(sig) => *sig = self.mini.map_sig(&upstream.sigs.raw, *sig),
                     },
                     _ => {}
                 }
@@ -778,11 +830,11 @@ fn body_refs(body: &Body, mut on_ref: impl FnMut(SymbolRef)) {
     }
 }
 
-fn remap_body(body: &mut Body, func_map: &IndexSlice<FuncId, FuncId>, data_map: &IndexSlice<DataId, DataId>) {
+fn remap_body(body: &mut Body, func_map: &[FuncId], data_map: &[DataId]) {
     for inst in &mut body.insts {
         match inst {
-            InstData::FuncAddr { func } => *func = func_map[*func],
-            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = data_map[*data],
+            InstData::FuncAddr { func } => *func = func_map[func.index()],
+            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = data_map[data.index()],
             InstData::Call {
                 callee: Callee::Direct(func),
                 ..
@@ -794,23 +846,23 @@ fn remap_body(body: &mut Body, func_map: &IndexSlice<FuncId, FuncId>, data_map: 
             | InstData::Invoke {
                 callee: Callee::Direct(func),
                 ..
-            } => *func = func_map[*func],
+            } => *func = func_map[func.index()],
             _ => {}
         }
     }
 }
 
-fn remap_body_to_final(body: &mut Body, func_of_m: &IndexSlice<FuncId, u32>, data_of_m: &IndexSlice<DataId, u32>) {
+fn remap_body_to_final(body: &mut Body, func_of_m: &[u32], data_of_m: &[u32]) {
     for &block in &body.layout {
         for &inst_id in &body.blocks[block].insts {
             match &mut body.insts[inst_id] {
                 InstData::FuncAddr { func } => {
-                    let id = func_of_m[*func];
+                    let id = func_of_m[func.index()];
                     assert!(id != DEAD, "live body refers only to live functions");
                     *func = FuncId(id);
                 }
                 InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
-                    let id = data_of_m[*data];
+                    let id = data_of_m[data.index()];
                     assert!(id != DEAD, "live body refers only to live datas");
                     *data = DataId(id);
                 }
@@ -826,7 +878,7 @@ fn remap_body_to_final(body: &mut Body, func_of_m: &IndexSlice<FuncId, u32>, dat
                     callee: Callee::Direct(func),
                     ..
                 } => {
-                    let id = func_of_m[*func];
+                    let id = func_of_m[func.index()];
                     assert!(id != DEAD, "live body refers only to live functions");
                     *func = FuncId(id);
                 }
@@ -837,63 +889,96 @@ fn remap_body_to_final(body: &mut Body, func_of_m: &IndexSlice<FuncId, u32>, dat
 }
 
 fn hash_module_targets(
-    funcs: &IndexSlice<FuncId, Function>,
+    funcs: &[Function],
     data_count: usize,
-    sigs: &IndexSlice<SigId, Signature>,
-    targets: &[FuncId],
+    sigs: &[Signature],
+    targets: &[usize],
     context: &KeyContext,
     threads: usize,
 ) -> Vec<LocalHashed> {
     if targets.is_empty() {
         return Vec::new();
     }
-    let chunk_count = targets.len().div_ceil(HASH_CHUNK_FUNCS);
-    if threads <= 1 || chunk_count <= 1 {
+    if threads <= 1 || targets.len() < 16 {
         let mut keyer = Keyer::new();
         let mut out = Vec::with_capacity(targets.len());
         for &index in targets {
-            let body_hash = keyer.body_hash_parts(funcs, data_count, sigs, index, context);
+            let body_hash = keyer.body_hash_parts(funcs, data_count, sigs, FuncId::new(index), context);
             out.push(LocalHashed {
                 body_hash,
                 refs: keyer.refs().to_vec(),
-                addr_taken: keyer.addr_taken().clone(),
+                addr_taken: keyer.addr_taken().to_vec(),
             });
         }
         return out;
     }
-    let next = AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Vec<LocalHashed>>> = (0..chunk_count).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    let mut work: Vec<(usize, u32)> = targets
+        .iter()
+        .enumerate()
+        .map(|(pos, &index)| {
+            let weight = funcs[index]
+                .body
+                .as_ref()
+                .map_or(1, |body| (body.insts.len() + body.blocks.len()).max(1) as u32);
+            (pos, weight)
+        })
+        .collect();
+    work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let heavy_end = work.partition_point(|&(_, w)| w >= 64);
+    let workers = threads.min(work.len());
+    let next_heavy = AtomicUsize::new(0);
+    let next_light = AtomicUsize::new(heavy_end);
+    let work_slice = work.as_slice();
+    let mut ordered: Vec<Option<LocalHashed>> = (0..targets.len()).map(|_| None).collect();
     std::thread::scope(|scope| {
-        let workers = threads.min(chunk_count);
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut keyer = Keyer::new();
-                loop {
-                    let chunk_idx = next.fetch_add(1, Ordering::Relaxed);
-                    if chunk_idx >= chunk_count {
-                        break;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut keyer = Keyer::new();
+                    let mut local: Vec<(usize, LocalHashed)> = Vec::new();
+                    loop {
+                        let (start, stop) = {
+                            let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                            if h < heavy_end {
+                                (h, h + 1)
+                            } else {
+                                let cur = next_light.load(Ordering::Relaxed);
+                                if cur >= work_slice.len() {
+                                    break;
+                                }
+                                let rem = work_slice.len() - cur;
+                                let step = (rem / (workers * 2)).clamp(1, CHUNK_FUNCTIONS);
+                                let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                if s >= work_slice.len() {
+                                    break;
+                                }
+                                (s, (s + step).min(work_slice.len()))
+                            }
+                        };
+                        for &(pos, _) in &work_slice[start..stop] {
+                            let index = targets[pos];
+                            let body_hash = keyer.body_hash_parts(funcs, data_count, sigs, FuncId::new(index), context);
+                            local.push((
+                                pos,
+                                LocalHashed {
+                                    body_hash,
+                                    refs: keyer.refs().to_vec(),
+                                    addr_taken: keyer.addr_taken().to_vec(),
+                                },
+                            ));
+                        }
                     }
-                    let start = chunk_idx * HASH_CHUNK_FUNCS;
-                    let end = (start + HASH_CHUNK_FUNCS).min(targets.len());
-                    let mut local = Vec::with_capacity(end - start);
-                    for &index in &targets[start..end] {
-                        let body_hash = keyer.body_hash_parts(funcs, data_count, sigs, index, context);
-                        local.push(LocalHashed {
-                            body_hash,
-                            refs: keyer.refs().to_vec(),
-                            addr_taken: keyer.addr_taken().clone(),
-                        });
-                    }
-                    *slots[chunk_idx].lock().expect("unique slot") = local;
-                }
-            });
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            for (pos, hashed) in h.join().expect("LTO local hash worker panicked") {
+                ordered[pos] = Some(hashed);
+            }
         }
     });
-    let mut out = Vec::with_capacity(targets.len());
-    for slot in slots {
-        out.extend(slot.into_inner().expect("unique slot"));
-    }
-    out
+    ordered.into_iter().map(|slot| slot.expect("hashed target")).collect()
 }
 
 pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
@@ -907,9 +992,9 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let upstream_count = image.funcs.len();
 
     let mut names = Names::new(image, own.funcs.len() + own.datas.len());
-    let mut funcs: IndexVec<FuncId, Function> = IndexVec::with_capacity(image.funcs.len() + own.funcs.len());
-    let mut srcs: IndexVec<FuncId, Src> = IndexVec::with_capacity(image.funcs.len() + own.funcs.len());
-    let mut is_own_source: IndexVec<FuncId, Option<FuncId>> = IndexVec::with_capacity(image.funcs.len() + own.funcs.len());
+    let mut funcs: Vec<Function> = Vec::with_capacity(image.funcs.len() + own.funcs.len());
+    let mut srcs: Vec<Src> = Vec::with_capacity(image.funcs.len() + own.funcs.len());
+    let mut is_own_source: Vec<Option<usize>> = Vec::with_capacity(image.funcs.len() + own.funcs.len());
 
     for (index, func) in image.funcs.iter().enumerate() {
         if func.linkage == Linkage::Local {
@@ -936,10 +1021,10 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
         }
     }
 
-    let mut own_func_map = IndexVec::with_capacity(own.funcs.len());
-    let mut own_data_map = IndexVec::with_capacity(own.datas.len());
+    let mut own_func_map: Vec<FuncId> = Vec::with_capacity(own.funcs.len());
+    let mut own_data_map: Vec<DataId> = Vec::with_capacity(own.datas.len());
 
-    for (index, function) in own.funcs.iter_enumerated() {
+    for (index, function) in own.funcs.iter().enumerate() {
         let defined = function.body.is_some();
         if function.linkage == Linkage::Local {
             let name = if names.contains(&function.name) {
@@ -947,7 +1032,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             } else {
                 function.name.clone()
             };
-            let id = funcs.next_index();
+            let id = FuncId::new(funcs.len());
             names.insert_owned(name.clone(), SymbolRef::Func(id));
             funcs.push(Function {
                 name,
@@ -959,13 +1044,13 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                 cold: function.cold,
                 body: None,
             });
-            srcs.push(if defined { Src::Local(index.index() as u32) } else { Src::None });
+            srcs.push(if defined { Src::Local(index as u32) } else { Src::None });
             is_own_source.push(if defined { Some(index) } else { None });
             own_func_map.push(id);
             continue;
         }
         let shadowed_local = match names.get(&function.name) {
-            Some(SymbolRef::Func(id)) => id.index() < upstream_count && funcs[id].linkage == Linkage::Local,
+            Some(SymbolRef::Func(id)) => id.index() < upstream_count && funcs[id.index()].linkage == Linkage::Local,
             Some(SymbolRef::Data(_)) | None => false,
         };
         if shadowed_local {
@@ -974,7 +1059,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             };
             let renamed = names.unique_local(&function.name);
             names.insert_owned(renamed.clone(), SymbolRef::Func(id));
-            funcs[id].name = renamed;
+            funcs[id.index()].name = renamed;
             let own_id = FuncId::new(funcs.len());
             names.insert_borrowed(&function.name, SymbolRef::Func(own_id));
             funcs.push(Function {
@@ -987,24 +1072,25 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                 cold: function.cold,
                 body: None,
             });
-            srcs.push(if defined { Src::Local(index.index() as u32) } else { Src::None });
+            srcs.push(if defined { Src::Local(index as u32) } else { Src::None });
             is_own_source.push(if defined { Some(index) } else { None });
             own_func_map.push(own_id);
             continue;
         }
         match names.get(&function.name) {
             Some(SymbolRef::Func(id)) => {
-                match prefer(funcs[id].linkage, function.linkage) {
+                match prefer(funcs[id.index()].linkage, function.linkage) {
                     Some(true) => {
-                        funcs[id].name = function.name.clone();
-                        funcs[id].sig = function.sig.clone();
-                        funcs[id].linkage = function.linkage;
-                        funcs[id].visibility = function.visibility;
-                        funcs[id].target_features = function.target_features;
-                        funcs[id].inline = function.inline;
-                        funcs[id].cold = function.cold;
-                        srcs[id] = if defined { Src::Local(index.index() as u32) } else { Src::None };
-                        is_own_source[id] = if defined { Some(index) } else { None };
+                        let slot = id.index();
+                        funcs[slot].name = function.name.clone();
+                        funcs[slot].sig = function.sig.clone();
+                        funcs[slot].linkage = function.linkage;
+                        funcs[slot].visibility = function.visibility;
+                        funcs[slot].target_features = function.target_features;
+                        funcs[slot].inline = function.inline;
+                        funcs[slot].cold = function.cold;
+                        srcs[slot] = if defined { Src::Local(index as u32) } else { Src::None };
+                        is_own_source[slot] = if defined { Some(index) } else { None };
                     }
                     Some(false) => {}
                     None => {
@@ -1021,7 +1107,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                 }));
             }
             None => {
-                let id = funcs.next_index();
+                let id = FuncId::new(funcs.len());
                 names.insert_borrowed(&function.name, SymbolRef::Func(id));
                 funcs.push(Function {
                     name: function.name.clone(),
@@ -1033,15 +1119,15 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                     cold: function.cold,
                     body: None,
                 });
-                srcs.push(if defined { Src::Local(index.index() as u32) } else { Src::None });
+                srcs.push(if defined { Src::Local(index as u32) } else { Src::None });
                 is_own_source.push(if defined { Some(index) } else { None });
                 own_func_map.push(id);
             }
         }
     }
 
-    let mut own_data_slots: Vec<(usize, DataId)> = Vec::new();
-    for (index, data) in own.datas.iter_enumerated() {
+    let mut own_data_slots: Vec<(usize, usize)> = Vec::new();
+    for (index, data) in own.datas.iter().enumerate() {
         let make_empty = |name: String| Data {
             name,
             linkage: data.linkage,
@@ -1096,19 +1182,19 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     }
 
     for (slot, index) in own_data_slots {
-        let source = &own.datas[index];
+        let source = &own.datas[DataId::new(index)];
         let mut init = source.init.clone();
         match &mut init {
             Some(DataInit::Bytes { relocs, .. }) => {
                 for reloc in relocs.iter_mut() {
                     reloc.target = match reloc.target {
-                        SymbolRef::Func(f) => SymbolRef::Func(own_func_map[f]),
-                        SymbolRef::Data(d) => SymbolRef::Data(own_data_map[d]),
+                        SymbolRef::Func(f) => SymbolRef::Func(own_func_map[f.index()]),
+                        SymbolRef::Data(d) => SymbolRef::Data(own_data_map[d.index()]),
                     };
                 }
             }
             Some(DataInit::Alias(target)) => {
-                *target = own_data_map[*target];
+                *target = own_data_map[target.index()];
             }
             _ => {}
         }
@@ -1120,57 +1206,50 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     }
 
     let mut own_func_ids: Vec<FuncId> = Vec::new();
-    for (slot, own_index) in is_own_source.iter_enumerated() {
+    for (slot, own_index) in is_own_source.iter().enumerate() {
         if let Some(o_idx) = own_index {
-            let mut body = own.funcs[*o_idx].body.clone().expect("own source has a body");
+            let mut body = own.funcs[FuncId::new(*o_idx)].body.clone().expect("own source has a body");
             remap_body(&mut body, &own_func_map, &own_data_map);
             funcs[slot].body = Some(body);
-            own_func_ids.push(slot);
+            own_func_ids.push(FuncId::new(slot));
         }
     }
-    let mut upstream_active = DenseBitSet::new_empty(upstream_count);
-    for (u, src) in srcs.raw[..upstream_count].iter().enumerate() {
-        if matches!(src, Src::Image(_)) {
-            upstream_active.insert(u);
-        }
-    }
+    let upstream_active: Vec<bool> = (0..upstream_count).map(|u| matches!(srcs[u], Src::Image(_))).collect();
 
     let keep_name = |name: &str| input.exported.contains(name) || (input.always_kept)(name);
-    let mut exported_funcs = DenseBitSet::new_empty(funcs.len());
-    let mut exported_datas = DenseBitSet::new_empty(datas.len());
+    let mut exported_funcs = vec![false; funcs.len()];
+    let mut exported_datas = vec![false; datas.len()];
     for &name in input.exported {
         if let Some(target) = names.get(name) {
             match target {
-                SymbolRef::Func(func) => exported_funcs.insert(func),
-                SymbolRef::Data(data) => exported_datas.insert(data.index()),
-            };
+                SymbolRef::Func(func) => exported_funcs[func.index()] = true,
+                SymbolRef::Data(data) => exported_datas[data.index()] = true,
+            }
         }
     }
-    for (index, function) in funcs.iter_enumerated_mut() {
+    for (index, function) in funcs.iter_mut().enumerate() {
         if srcs[index] == Src::None || function.linkage == Linkage::Local {
             continue;
         }
-        let kept = exported_funcs.contains(index)
-            || if index.index() < image.func_kept.domain_size() {
-                image.func_kept.contains(index.index())
-            } else {
-                (input.always_kept)(&function.name)
+        let kept = exported_funcs[index]
+            || match image.func_kept.get(index) {
+                Some(kept) => *kept,
+                None => (input.always_kept)(&function.name),
             };
         if !kept {
             function.linkage = Linkage::Local;
             stats.internalized += 1;
         }
     }
-    for index in 0..datas.len() {
+    for (index, &exported_data) in exported_datas.iter().enumerate().take(datas.len()) {
         let data = datas.get(index);
         if data.init.is_none() || datas.linkage(index) == Linkage::Local || data.section.is_some() {
             continue;
         }
-        let kept = exported_datas.contains(index)
-            || if index < image.data_kept.domain_size() {
-                image.data_kept.contains(index)
-            } else {
-                (input.always_kept)(&data.name)
+        let kept = exported_data
+            || match image.data_kept.get(index) {
+                Some(kept) => *kept,
+                None => (input.always_kept)(&data.name),
             };
         if !kept {
             datas.set_linkage(index, Linkage::Local);
@@ -1179,20 +1258,23 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     }
 
     let mut sigs = own.sigs.clone();
-    if input.context.opt == OptLevel::Speed && !own_func_ids.is_empty() {
-        let (thin_stats, specialized_ids) = optimize_cross_cgu(CrossCguInput {
-            funcs: &mut funcs,
-            datas: &datas,
-            sigs: &mut sigs,
-            own_func_ids: &own_func_ids,
-            upstream_count,
-            upstream_funcs: Some(&image.funcs),
-            summaries: &image.inline_bodies,
-            summary_bodies: &image.inline_body_bytes,
-            summary_sigs: &image.inline_sigs,
-            upstream_active: &upstream_active,
-            threads,
-        });
+    if input.context.opt.is_optimized() && !own_func_ids.is_empty() {
+        let (thin_stats, specialized_ids) = optimize_cross_cgu_with_profile(
+            CrossCguInput {
+                funcs: &mut funcs,
+                datas: &datas,
+                sigs: &mut sigs.raw,
+                own_func_ids: &own_func_ids,
+                upstream_count,
+                upstream_funcs: Some(&image.funcs),
+                summaries: &image.inline_bodies,
+                summary_bodies: &image.inline_body_bytes,
+                summary_sigs: &image.inline_sigs,
+                upstream_active: &upstream_active,
+                threads,
+            },
+            ThinProfile::from_opt(input.context.opt),
+        );
         stats.thin_inlined = thin_stats.inlined;
         stats.thin_devirtualized = thin_stats.devirtualized;
         stats.thin_specialized = thin_stats.specialized;
@@ -1204,25 +1286,26 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let mut precompiled = image.precompiled.clone();
     precompiled.extend(input.own_precompiled.iter().map(|(name, helper)| (name.clone(), helper.clone())));
 
-    let mut live_funcs = DenseBitSet::new_empty(funcs.len());
-    let mut live_datas = DenseBitSet::new_empty(datas.len());
-    let mut pinned_funcs = DenseBitSet::new_empty(funcs.len());
-    let mut pinned_datas = DenseBitSet::new_empty(datas.len());
+    let mut live_funcs = vec![false; funcs.len()];
+    let mut live_datas = vec![false; datas.len()];
+    let mut pinned_funcs = vec![false; funcs.len()];
+    let mut pinned_datas = vec![false; datas.len()];
     let mut work: Vec<SymbolRef> = Vec::with_capacity((funcs.len() / 4).max(64));
 
-    let visit = |target: SymbolRef, live_f: &mut DenseBitSet<usize>, live_d: &mut DenseBitSet<usize>, work: &mut Vec<SymbolRef>| {
-        let newly = match target {
-            SymbolRef::Func(func) => live_f.insert(func.index()),
-            SymbolRef::Data(data) => live_d.insert(data.index()),
+    let visit = |target: SymbolRef, live_f: &mut [bool], live_d: &mut [bool], work: &mut Vec<SymbolRef>| {
+        let live = match target {
+            SymbolRef::Func(func) => &mut live_f[func.index()],
+            SymbolRef::Data(data) => &mut live_d[data.index()],
         };
-        if newly {
+        if !*live {
+            *live = true;
             work.push(target);
         }
     };
 
-    for (index, function) in funcs.iter_enumerated() {
+    for (index, function) in funcs.iter().enumerate() {
         if function.linkage != Linkage::Local && function.linkage != Linkage::Import {
-            visit(SymbolRef::Func(index), &mut live_funcs, &mut live_datas, &mut work);
+            visit(SymbolRef::Func(FuncId::new(index)), &mut live_funcs, &mut live_datas, &mut work);
         }
     }
     for index in 0..datas.len() {
@@ -1236,9 +1319,9 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             && let Some(target) = names.get(name)
         {
             match target {
-                SymbolRef::Func(f) => pinned_funcs.insert(f.index()),
-                SymbolRef::Data(d) => pinned_datas.insert(d.index()),
-            };
+                SymbolRef::Func(f) => pinned_funcs[f.index()] = true,
+                SymbolRef::Data(d) => pinned_datas[d.index()] = true,
+            }
             visit(target, &mut live_funcs, &mut live_datas, &mut work);
         }
     }
@@ -1247,9 +1330,9 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             for reloc in &helper.relocs {
                 if let Some(target) = names.get(&reloc.symbol) {
                     match target {
-                        SymbolRef::Func(f) => pinned_funcs.insert(f.index()),
-                        SymbolRef::Data(d) => pinned_datas.insert(d.index()),
-                    };
+                        SymbolRef::Func(f) => pinned_funcs[f.index()] = true,
+                        SymbolRef::Data(d) => pinned_datas[d.index()] = true,
+                    }
                     visit(target, &mut live_funcs, &mut live_datas, &mut work);
                 }
             }
@@ -1258,14 +1341,14 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
 
     while let Some(item) = work.pop() {
         match item {
-            SymbolRef::Func(func) => match srcs[func] {
+            SymbolRef::Func(func) => match srcs[func.index()] {
                 Src::Image(source) => {
                     for &target in image.refs_of(source as usize) {
                         visit(target, &mut live_funcs, &mut live_datas, &mut work);
                     }
                 }
                 Src::Local(_) => {
-                    let body = funcs[func].body.as_ref().expect("local source has body");
+                    let body = funcs[func.index()].body.as_ref().expect("local source has body");
                     body_refs(body, |target| visit(target, &mut live_funcs, &mut live_datas, &mut work));
                 }
                 Src::None => {}
@@ -1284,24 +1367,22 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
         }
     }
 
-    let mut local_targets: Vec<FuncId> = Vec::new();
-    for index in live_funcs.iter() {
-        let func = FuncId::new(index);
-        if matches!(srcs[func], Src::Local(_)) {
-            local_targets.push(func);
+    let mut local_targets: Vec<usize> = Vec::new();
+    for (index, &live) in live_funcs.iter().enumerate() {
+        if live && matches!(srcs[index], Src::Local(_)) {
+            local_targets.push(index);
         }
     }
-    let mut hashed_locals = hash_module_targets(&funcs, datas.len(), &sigs, &local_targets, input.context, threads);
+    let mut hashed_locals = hash_module_targets(&funcs, datas.len(), &sigs.raw, &local_targets, input.context, threads);
 
-    let mut local_hash_slot = IndexVec::from_elem_n(DEAD, funcs.len());
+    let mut local_hash_slot = vec![DEAD; funcs.len()];
     for (pos, &func_idx) in local_targets.iter().enumerate() {
         local_hash_slot[func_idx] = pos as u32;
     }
 
-    let func_infos: Vec<Option<FuncDedupInfo<'_>>> = funcs
-        .indices()
+    let func_infos: Vec<Option<FuncDedupInfo<'_>>> = (0..funcs.len())
         .map(|idx| {
-            if !live_funcs.contains(idx.index()) {
+            if !live_funcs[idx] {
                 return None;
             }
             match srcs[idx] {
@@ -1309,8 +1390,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                     body_insts: image.funcs[u as usize].body_insts,
                     body_hash: image.funcs[u as usize].body_hash,
                     refs: image.refs_of(u as usize),
-                    addr_taken: &image.ref_addr_taken,
-                    addr_taken_start: image.funcs[u as usize].refs_start as usize,
+                    addr_taken: image.ref_addr_taken_of(u as usize),
                     is_image: true,
                 }),
                 Src::Local(_) => {
@@ -1325,7 +1405,6 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                         body_hash: hashed.body_hash,
                         refs: &hashed.refs,
                         addr_taken: &hashed.addr_taken,
-                        addr_taken_start: 0,
                         is_image: false,
                     })
                 }
@@ -1335,7 +1414,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
         .collect();
 
     let dedup_res = deduplicate(
-        &funcs.raw,
+        &funcs,
         &datas,
         &func_infos,
         &mut live_funcs,
@@ -1348,9 +1427,9 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     stats.dedup_datas = dedup_res.stats.rodata_merged as usize;
 
     if dedup_res.stats.funcs_merged > 0 || dedup_res.stats.rodata_merged > 0 {
-        let mut rehash_targets: Vec<FuncId> = Vec::new();
+        let mut rehash_targets: Vec<usize> = Vec::new();
         for &idx in &local_targets {
-            if !live_funcs.contains(idx.index()) || dedup_res.stub_target[idx].is_some() {
+            if !live_funcs[idx] || dedup_res.stub_target[idx].is_some() {
                 continue;
             }
             let slot = local_hash_slot[idx] as usize;
@@ -1358,8 +1437,8 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             let mut changed = false;
             for &sym in refs.iter() {
                 let mapped = match sym {
-                    SymbolRef::Func(f) => SymbolRef::Func(dedup_res.func_alias[f]),
-                    SymbolRef::Data(d) => SymbolRef::Data(dedup_res.data_alias[d]),
+                    SymbolRef::Func(f) => SymbolRef::Func(dedup_res.func_alias[f.index()]),
+                    SymbolRef::Data(d) => SymbolRef::Data(dedup_res.data_alias[d.index()]),
                 };
                 if mapped != sym {
                     changed = true;
@@ -1371,8 +1450,8 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                 rewrite_body_symbols(body, &dedup_res.func_alias, &dedup_res.data_alias);
                 for sym in refs.iter_mut() {
                     *sym = match *sym {
-                        SymbolRef::Func(f) => SymbolRef::Func(dedup_res.func_alias[f]),
-                        SymbolRef::Data(d) => SymbolRef::Data(dedup_res.data_alias[d]),
+                        SymbolRef::Func(f) => SymbolRef::Func(dedup_res.func_alias[f.index()]),
+                        SymbolRef::Data(d) => SymbolRef::Data(dedup_res.data_alias[d.index()]),
                     };
                 }
                 let collided = if refs.len() <= 16 {
@@ -1396,7 +1475,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                 }
             }
         }
-        for (cand, target) in dedup_res.stub_target.iter_enumerated() {
+        for (cand, target) in dedup_res.stub_target.iter().enumerate() {
             if let Some(rep) = *target {
                 funcs[cand].body = Some(build_tail_call_stub(&funcs[cand].sig, rep));
                 srcs[cand] = Src::Local(0);
@@ -1406,14 +1485,14 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                     hashed_locals.push(LocalHashed {
                         body_hash: Key::from_bytes([0; 16]),
                         refs: Vec::new(),
-                        addr_taken: DenseBitSet::new_empty(0),
+                        addr_taken: Vec::new(),
                     });
                 }
                 rehash_targets.push(cand);
             }
         }
         if !rehash_targets.is_empty() {
-            let rehashed = hash_module_targets(&funcs, datas.len(), &sigs, &rehash_targets, input.context, threads);
+            let rehashed = hash_module_targets(&funcs, datas.len(), &sigs.raw, &rehash_targets, input.context, threads);
             for (&idx, updated) in rehash_targets.iter().zip(rehashed) {
                 hashed_locals[local_hash_slot[idx] as usize] = updated;
             }
@@ -1424,7 +1503,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     finish_prepare(
         funcs,
         datas,
-        final_sigs_table,
+        final_sigs_table.raw,
         srcs,
         live_funcs,
         live_datas,
@@ -1440,15 +1519,15 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
 
 #[allow(clippy::too_many_arguments)]
 fn finish_prepare<'a>(
-    funcs: IndexVec<FuncId, Function>,
+    mut funcs: Vec<Function>,
     mut datas: DataTable<'a>,
-    local_sigs: IndexVec<SigId, Signature>,
-    srcs: IndexVec<FuncId, Src>,
-    live_funcs: DenseBitSet<usize>,
-    live_datas: DenseBitSet<usize>,
-    func_alias: IndexVec<FuncId, FuncId>,
-    data_alias: IndexVec<DataId, DataId>,
-    local_hash_slot: IndexVec<FuncId, u32>,
+    local_sigs: Vec<Signature>,
+    srcs: Vec<Src>,
+    live_funcs: Vec<bool>,
+    live_datas: Vec<bool>,
+    func_alias: Vec<FuncId>,
+    data_alias: Vec<DataId>,
+    local_hash_slot: Vec<u32>,
     mut hashed_locals: Vec<LocalHashed>,
     precompiled: BTreeMap<String, Precompiled>,
     mut stats: FastStats,
@@ -1456,30 +1535,36 @@ fn finish_prepare<'a>(
 ) -> Result<Prepared<'a>, LtoError> {
     let mut live_func_slot = vec![DEAD; funcs.len()];
     let mut live_func_count = 0u32;
-    for index in live_funcs.iter() {
-        live_func_slot[index] = live_func_count;
-        live_func_count += 1;
+    for (index, &live) in live_funcs.iter().enumerate() {
+        if live {
+            live_func_slot[index] = live_func_count;
+            live_func_count += 1;
+        } else {
+            stats.removed_funcs += 1;
+        }
     }
-    stats.removed_funcs += funcs.len() - live_func_count as usize;
-    let mut func_of_m = IndexVec::from_elem_n(DEAD, funcs.len());
-    for (index, canon) in func_alias.iter_enumerated() {
-        let canon = canon.index();
-        if live_funcs.contains(canon) {
+    let mut func_of_m = vec![DEAD; funcs.len()];
+    for index in 0..funcs.len() {
+        let canon = func_alias[index].index();
+        if live_funcs[canon] {
             func_of_m[index] = live_func_slot[canon];
         }
     }
 
     let mut live_data_slot = vec![DEAD; datas.len()];
     let mut live_data_count = 0u32;
-    for index in live_datas.iter() {
-        live_data_slot[index] = live_data_count;
-        live_data_count += 1;
+    for (index, &live) in live_datas.iter().enumerate() {
+        if live {
+            live_data_slot[index] = live_data_count;
+            live_data_count += 1;
+        } else {
+            stats.removed_datas += 1;
+        }
     }
-    stats.removed_datas += datas.len() - live_data_count as usize;
-    let mut data_of_m = IndexVec::from_elem_n(DEAD, datas.len());
-    for (index, canon) in data_alias.iter_enumerated() {
-        let canon = canon.index();
-        if live_datas.contains(canon) {
+    let mut data_of_m = vec![DEAD; datas.len()];
+    for index in 0..datas.len() {
+        let canon = data_alias[index].index();
+        if live_datas[canon] {
             data_of_m[index] = live_data_slot[canon];
         }
     }
@@ -1487,19 +1572,19 @@ fn finish_prepare<'a>(
     let mut shell = Module::new();
     shell.funcs.reserve(live_func_count as usize);
     shell.datas.reserve(live_data_count as usize);
-    let mut final_sigs: IndexVec<FuncId, Signature> = IndexVec::with_capacity(live_func_count as usize);
-    let mut final_srcs: IndexVec<FuncId, Src> = IndexVec::with_capacity(live_func_count as usize);
-    let mut defined = DenseBitSet::new_empty(live_func_count as usize);
+    let mut final_sigs: Vec<Signature> = Vec::with_capacity(live_func_count as usize);
+    let mut final_srcs: Vec<Src> = Vec::with_capacity(live_func_count as usize);
+    let mut defined: Vec<bool> = Vec::with_capacity(live_func_count as usize);
     let mut local_bodies: Vec<Body> = Vec::new();
     let mut local_hashed: Vec<LocalHashed> = Vec::new();
 
     let upstream_count = image.funcs.len();
-    for (index, mut function) in funcs.into_iter_enumerated() {
-        if !live_funcs.contains(index.index()) {
+    for (index, mut function) in funcs.drain(..).enumerate() {
+        if !live_funcs[index] {
             continue;
         }
-        if function.name.is_empty() && index.index() < upstream_count {
-            function.name = image.funcs[index.index()].name.clone();
+        if function.name.is_empty() && index < upstream_count {
+            function.name = image.funcs[index].name.clone();
         }
         let sig = std::mem::replace(
             &mut function.sig,
@@ -1514,7 +1599,7 @@ fn finish_prepare<'a>(
         match srcs[index] {
             Src::Image(u) => {
                 final_srcs.push(Src::Image(u));
-                defined.insert(shell.funcs.next_index());
+                defined.push(true);
             }
             Src::Local(_) => {
                 let slot = local_bodies.len() as u32;
@@ -1527,31 +1612,35 @@ fn finish_prepare<'a>(
                     LocalHashed {
                         body_hash: Key::from_bytes([0; 16]),
                         refs: Vec::new(),
-                        addr_taken: DenseBitSet::new_empty(0),
+                        addr_taken: Vec::new(),
                     },
                 );
                 for sym in &mut hashed.refs {
                     *sym = match *sym {
-                        SymbolRef::Func(f) => SymbolRef::Func(FuncId(func_of_m[f])),
-                        SymbolRef::Data(d) => SymbolRef::Data(DataId(data_of_m[d])),
+                        SymbolRef::Func(f) => SymbolRef::Func(FuncId(func_of_m[f.index()])),
+                        SymbolRef::Data(d) => SymbolRef::Data(DataId(data_of_m[d.index()])),
                     };
                 }
                 local_hashed.push(hashed);
                 final_srcs.push(Src::Local(slot));
-                defined.insert(shell.funcs.next_index());
+                defined.push(true);
             }
             Src::None => {
                 final_srcs.push(Src::None);
+                defined.push(false);
             }
         }
         function.body = None;
         shell.funcs.push(function);
     }
 
-    for index in live_datas.iter() {
+    for (index, &live) in live_datas.iter().enumerate().take(datas.len()) {
+        if !live {
+            continue;
+        }
         let mut data = datas.take_or_clone(index);
         if let Some(DataInit::Alias(target)) = &mut data.init {
-            let id = data_of_m[*target];
+            let id = data_of_m[target.index()];
             assert!(id != DEAD, "live data alias references dead target");
             *target = DataId(id);
         }
@@ -1559,11 +1648,11 @@ fn finish_prepare<'a>(
             for reloc in relocs.iter_mut() {
                 let (id, target) = match reloc.target {
                     SymbolRef::Func(f) => {
-                        let id = func_of_m[f];
+                        let id = func_of_m[f.index()];
                         (id, SymbolRef::Func(FuncId(id)))
                     }
                     SymbolRef::Data(d) => {
-                        let id = data_of_m[d];
+                        let id = data_of_m[d.index()];
                         (id, SymbolRef::Data(DataId(id)))
                     }
                 };
@@ -1593,28 +1682,29 @@ fn finish_prepare<'a>(
     Ok(Prepared { fin, precompiled, stats })
 }
 
-fn group_for_generate(fin: &Final<'_>, threads: usize) -> (Vec<GenGroup>, Vec<FuncId>) {
+fn group_for_generate(fin: &Final<'_>, threads: usize) -> (Vec<GenGroup>, Vec<usize>) {
     let count = fin.shell.funcs.len();
-    let keyed: Vec<(FuncId, Key)> = if threads <= 1 || count <= 256 {
+    let keyed: Vec<(usize, Key)> = if threads <= 1 || count <= 256 {
         let keyer = Keyer::new();
         let mut refs = Vec::new();
         let mut out = Vec::with_capacity(count);
-        for index in fin.defined.iter() {
-            let (body_hash, addr_taken, start) = fill_final_refs(fin, index, &mut refs);
+        for index in 0..count {
+            if !fin.defined[index] {
+                continue;
+            }
+            let (body_hash, addr_taken) = fill_final_refs(fin, index, &mut refs);
             let key = keyer.finish(
                 body_hash,
-                refs.iter()
-                    .enumerate()
-                    .map(|(offset, target)| fin.decl(*target, addr_taken.contains(start + offset))),
+                refs.iter().zip(addr_taken.iter()).map(|(target, taken)| fin.decl(*target, *taken)),
             );
             out.push((index, key));
         }
         out
     } else {
-        let chunk_size = (count / (threads * 4)).max(64);
+        let chunk_size = (count / (threads * 4)).max(16);
         let chunks = count.div_ceil(chunk_size);
         let next = AtomicUsize::new(0);
-        let mut parts: Vec<Option<Vec<(FuncId, Key)>>> = (0..chunks).map(|_| None).collect();
+        let mut parts: Vec<Option<Vec<(usize, Key)>>> = (0..chunks).map(|_| None).collect();
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..threads.min(chunks))
                 .map(|_| {
@@ -1631,16 +1721,13 @@ fn group_for_generate(fin: &Final<'_>, threads: usize) -> (Vec<GenGroup>, Vec<Fu
                             let end = (start + chunk_size).min(count);
                             let mut local = Vec::with_capacity(end - start);
                             for index in start..end {
-                                let index = FuncId::new(index);
-                                if !fin.defined.contains(index) {
+                                if !fin.defined[index] {
                                     continue;
                                 }
-                                let (body_hash, addr_taken, start) = fill_final_refs(fin, index, &mut refs);
+                                let (body_hash, addr_taken) = fill_final_refs(fin, index, &mut refs);
                                 let key = keyer.finish(
                                     body_hash,
-                                    refs.iter()
-                                        .enumerate()
-                                        .map(|(offset, target)| fin.decl(*target, addr_taken.contains(start + offset))),
+                                    refs.iter().zip(addr_taken.iter()).map(|(target, taken)| fin.decl(*target, *taken)),
                                 );
                                 local.push((index, key));
                             }
@@ -1697,7 +1784,7 @@ fn group_for_generate(fin: &Final<'_>, threads: usize) -> (Vec<GenGroup>, Vec<Fu
     }
 
     let mut groups: Vec<GenGroup> = Vec::with_capacity(group_first.len());
-    let mut dups: Vec<FuncId> = Vec::with_capacity(keyed.len().saturating_sub(group_first.len()));
+    let mut dups: Vec<usize> = Vec::with_capacity(keyed.len().saturating_sub(group_first.len()));
     for (gid, &first_pos) in group_first.iter().enumerate() {
         let mut primary = keyed[first_pos].0;
         let d_start = dups.len() as u32;
@@ -1751,45 +1838,77 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     let count = fin.shell.funcs.len();
     let (groups, dups) = group_for_generate(fin, input.threads);
     let group_count = groups.len();
-    let next = AtomicUsize::new(0);
+    let mut work: Vec<(usize, u32)> = groups
+        .iter()
+        .enumerate()
+        .map(|(gid, group)| {
+            let weight = match fin.srcs[group.primary] {
+                Src::Local(local_idx) => {
+                    let body = &fin.local_bodies[local_idx as usize];
+                    ((body.insts.len() + body.blocks.len()).max(1) as u32).saturating_add(64)
+                }
+                Src::Image(img_idx) => u32::from(fin.image.funcs[img_idx as usize].body_insts).max(1),
+                Src::None => 1,
+            };
+            (gid, weight)
+        })
+        .collect();
+    work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let heavy_end = work.partition_point(|&(_, w)| w >= 32);
+    let worker_count = input.threads.clamp(1, group_count.max(1));
+    let next_heavy = AtomicUsize::new(0);
+    let next_light = AtomicUsize::new(heavy_end);
+    let work_slice = work.as_slice();
     let mut parts: Vec<(Vec<Done>, [usize; 5])> = Vec::new();
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..input.threads.clamp(1, group_count.max(1)))
+        let workers: Vec<_> = (0..worker_count)
             .map(|_| {
                 scope.spawn(|| {
+                    let (mini_sc, rec_buf, refs_buf, mut scratch, mut dup_refs) = take_fast_worker_scratch();
                     let mut worker = Worker {
-                        record: Vec::with_capacity(4096),
-                        refs: Vec::with_capacity(32),
+                        record: rec_buf,
+                        refs: refs_buf,
                         generator: None,
-                        mini: MiniScratch::new(),
+                        mini: mini_sc,
                         hits: 0,
                         own_misses: 0,
                         image_misses: 0,
                         pack_hits: 0,
                         pack_misses: 0,
                     };
-                    let mut scratch: Vec<u8> = Vec::new();
-                    let mut dup_refs: Vec<SymbolRef> = Vec::new();
                     let mut done: Vec<Done> = Vec::new();
                     loop {
-                        let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
-                        if start >= group_count {
-                            break;
-                        }
-                        for group in &groups[start..(start + CHUNK_FUNCTIONS).min(group_count)] {
-                            worker.generate_group(fin, input, group, &dups, &mut scratch, &mut dup_refs, &mut done);
+                        let (start, stop) = {
+                            let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                            if h < heavy_end {
+                                (h, h + 1)
+                            } else {
+                                let cur = next_light.load(Ordering::Relaxed);
+                                if cur >= work_slice.len() {
+                                    break;
+                                }
+                                let rem = work_slice.len() - cur;
+                                let step = (rem / (worker_count * 2)).clamp(1, CHUNK_FUNCTIONS);
+                                let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                if s >= work_slice.len() {
+                                    break;
+                                }
+                                (s, (s + step).min(work_slice.len()))
+                            }
+                        };
+                        for &(gid, _) in &work_slice[start..stop] {
+                            worker.generate_group(fin, input, &groups[gid], &dups, &mut scratch, &mut dup_refs, &mut done);
                         }
                     }
-                    (
-                        done,
-                        [
-                            worker.hits,
-                            worker.own_misses,
-                            worker.pack_hits,
-                            worker.pack_misses,
-                            worker.image_misses,
-                        ],
-                    )
+                    let counts = [
+                        worker.hits,
+                        worker.own_misses,
+                        worker.pack_hits,
+                        worker.pack_misses,
+                        worker.image_misses,
+                    ];
+                    return_fast_worker_scratch((worker.mini, worker.record, worker.refs, scratch, dup_refs));
+                    (done, counts)
                 })
             })
             .collect();
@@ -1797,10 +1916,10 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
             parts.push(worker.join().expect("LTO worker panicked"));
         }
     });
-    let mut compiled = IndexVec::from_elem_n(None, count);
+    let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
     let mut ids: Vec<FnId> = Vec::new();
-    let mut image_keys: Vec<Key> = Vec::new();
-    let mut first_error: Option<(FuncId, LtoError)> = None;
+    let mut image_key_entries: Vec<(usize, Key)> = Vec::new();
+    let mut first_error: Option<(usize, LtoError)> = None;
     for (done, [hits, own_misses, pack_hits, pack_misses, image_misses]) in parts {
         stats.image_misses += image_misses;
         stats.hits += hits;
@@ -1812,11 +1931,11 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                 Ok((code, key, link)) => {
                     compiled[index] = Some(code);
                     if matches!(fin.srcs[index], Src::Image(_)) {
-                        image_keys.push(key);
+                        image_key_entries.push((index, key));
                     }
                     if input.identities {
                         ids.push(FnId {
-                            func: index,
+                            func: FuncId::new(index),
                             code: key,
                             link,
                         });
@@ -1833,5 +1952,8 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     if let Some((_, error)) = first_error {
         return Err(error);
     }
+    ids.sort_unstable_by_key(|id| id.func);
+    image_key_entries.sort_unstable_by_key(|(index, _)| *index);
+    let image_keys: Vec<Key> = image_key_entries.into_iter().map(|(_, key)| key).collect();
     Ok(Generated { compiled, ids, image_keys })
 }

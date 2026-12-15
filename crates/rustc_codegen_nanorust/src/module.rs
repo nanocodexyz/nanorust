@@ -1,5 +1,4 @@
 use crate::lower::{R, Unsupported, unsupported};
-use nanorust_index::{GrowableBitSet, IndexSlice, IndexVec};
 use nanorust_ir::{
     AbiParam, Block, CallConv, Data, DataId, FuncId, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value, Visibility,
 };
@@ -102,10 +101,16 @@ thread_local! {
     static QUERY_NANOS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[inline]
 pub fn query<T>(run: impl FnOnce() -> T) -> T {
     if !crate::driver::components() {
         return run();
     }
+    query_timed(run)
+}
+
+#[inline(never)]
+fn query_timed<T>(run: impl FnOnce() -> T) -> T {
     let start = std::time::Instant::now();
     let value = run();
     let spent = start.elapsed().as_nanos() as u64;
@@ -121,6 +126,13 @@ pub fn query_nanos() -> u64 {
 pub enum TodoItem {
     Alloc(AllocId),
     Static(DefId),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SwapCallKind {
+    None,
+    Bytes,
+    Typed,
 }
 
 pub type FieldKey<'tcx> = (Ty<'tcx>, rustc_abi::Layout<'tcx>, usize);
@@ -143,6 +155,7 @@ impl<K: Eq + std::hash::Hash, V> Default for ShardedMap<K, V> {
 }
 
 impl<K: Eq + std::hash::Hash, V: Clone> ShardedMap<K, V> {
+    #[inline]
     fn shard(&self, key: &K) -> usize {
         use std::hash::Hasher;
         let mut h = FxHasher::default();
@@ -150,6 +163,7 @@ impl<K: Eq + std::hash::Hash, V: Clone> ShardedMap<K, V> {
         ((h.finish() >> 48) as usize) & (CACHE_SHARDS - 1)
     }
 
+    #[inline]
     pub fn get(&self, key: &K) -> Option<V> {
         let map = self.shards[self.shard(key)]
             .lock()
@@ -157,6 +171,7 @@ impl<K: Eq + std::hash::Hash, V: Clone> ShardedMap<K, V> {
         map.get(key).cloned()
     }
 
+    #[inline]
     pub fn insert(&self, key: K, value: V) {
         let idx = self.shard(&key);
         let mut map = self.shards[idx].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -274,7 +289,8 @@ fn is_trivially_sized<'tcx>(ty: Ty<'tcx>) -> bool {
         | ty::Closure(..)
         | ty::CoroutineClosure(..)
         | ty::Coroutine(..)
-        | ty::CoroutineWitness(..) => true,
+        | ty::CoroutineWitness(..)
+        | ty::Foreign(..) => true,
         ty::Tuple(fields) => fields.last().is_none_or(|&last| is_trivially_sized(last)),
         ty::Adt(def, _) => def.is_enum() || def.is_union() || (def.is_struct() && def.non_enum_variant().fields.is_empty()),
         _ => false,
@@ -342,6 +358,9 @@ pub struct SharedQueryCache<'tcx> {
     pub fn_ptr_instances: ShardedMap<(DefId, ty::GenericArgs<'tcx>), (Option<Instance<'tcx>>, DepNodeIndex)>,
     pub closure_instances: ShardedMap<(DefId, ty::GenericArgs<'tcx>), (Instance<'tcx>, DepNodeIndex)>,
     pub def_path_hashes: ShardedMap<DefId, (u64, u64)>,
+    pub needs_drop: ShardedMap<Ty<'tcx>, (bool, DepNodeIndex)>,
+    pub type_flags: ShardedMap<Ty<'tcx>, (u8, DepNodeIndex)>,
+    pub has_meta: ShardedMap<Ty<'tcx>, (bool, DepNodeIndex)>,
 }
 
 #[derive(Default)]
@@ -349,43 +368,48 @@ pub struct QueryCache<'tcx> {
     pub dep_epoch: u32,
     pub layouts: LocalCacheMap<Ty<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
     pub fn_abis: LocalCacheMap<Instance<'tcx>, &'tcx FnAbi<'tcx, Ty<'tcx>>>,
-    pub caller_locations: FxHashMap<Span, ConstValue>,
-    pub fn_abi_extra: FxHashMap<(Instance<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
+    pub caller_locations: LocalCacheMap<Span, ConstValue>,
+    pub fn_abi_extra: LocalCacheMap<(Instance<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
     pub fn_ptr_abis: LocalCacheMap<(ty::PolyFnSig<'tcx>, &'tcx ty::List<Ty<'tcx>>), &'tcx FnAbi<'tcx, Ty<'tcx>>>,
-    pub fields: FxHashMap<FieldKey<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
-    pub variants: FxHashMap<VariantKey<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
+    pub fields: LocalCacheMap<FieldKey<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
+    pub variants: LocalCacheMap<VariantKey<'tcx>, rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
     pub symbols: LocalCacheMap<Instance<'tcx>, &'tcx str>,
     pub resolved: LocalCacheMap<(DefId, ty::GenericArgs<'tcx>), Instance<'tcx>>,
     pub drop_glues: LocalCacheMap<Ty<'tcx>, Instance<'tcx>>,
-    pub has_meta: FxHashMap<Ty<'tcx>, bool>,
-    pub vtables: FxHashMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), AllocId>,
+    pub has_meta: LocalCacheMap<Ty<'tcx>, bool>,
+    pub vtables: LocalCacheMap<(Ty<'tcx>, Option<ty::ExistentialTraitRef<'tcx>>), AllocId>,
     pub signatures: FxHashMap<usize, Signature>,
     pub attrs: LocalCacheMap<InstanceKind<'tcx>, FnAttrSummary>,
     pub fn_attrs: LocalCacheMap<DefId, &'tcx CodegenFnAttrs>,
-    pub fn_sig_info: FxHashMap<DefId, (bool, bool, usize)>,
+    pub fn_sig_info: LocalCacheMap<DefId, (bool, bool, usize)>,
     pub instance_mirs: LocalCacheMap<InstanceKind<'tcx>, &'tcx rustc_middle::mir::Body<'tcx>>,
     pub erased_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
-    pub instantiated_tys: FxHashMap<(ty::GenericArgs<'tcx>, Ty<'tcx>), Ty<'tcx>>,
+    pub instantiated_tys: LocalCacheMap<(ty::GenericArgs<'tcx>, Ty<'tcx>), Ty<'tcx>>,
     pub erased_consts: FxHashMap<rustc_middle::mir::Const<'tcx>, rustc_middle::mir::Const<'tcx>>,
-    pub instantiated_consts: FxHashMap<(ty::GenericArgs<'tcx>, rustc_middle::mir::Const<'tcx>), rustc_middle::mir::Const<'tcx>>,
-    pub lang_items: FxHashMap<LangItem, DefId>,
-    pub item_names: FxHashMap<DefId, rustc_span::Symbol>,
-    pub type_flags: FxHashMap<Ty<'tcx>, u8>,
+    pub instantiated_consts: LocalCacheMap<(ty::GenericArgs<'tcx>, rustc_middle::mir::Const<'tcx>), rustc_middle::mir::Const<'tcx>>,
+    pub lang_items: LocalCacheMap<LangItem, DefId>,
+    pub item_names: LocalCacheMap<DefId, rustc_span::Symbol>,
+    pub swap_call_kinds: FxHashMap<DefId, SwapCallKind>,
+    pub type_flags: LocalCacheMap<Ty<'tcx>, u8>,
     pub alloc_names: FxHashMap<AllocId, Option<std::sync::Arc<str>>>,
-    pub discriminants: FxHashMap<(Ty<'tcx>, VariantIdx), Option<u128>>,
-    pub struct_tails: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
-    pub lockstep_tails: FxHashMap<(Ty<'tcx>, Ty<'tcx>), (Ty<'tcx>, Ty<'tcx>)>,
-    pub eval_consts: FxHashMap<rustc_middle::mir::UnevaluatedConst<'tcx>, ConstValue>,
-    pub eval_ty_consts: FxHashMap<(Ty<'tcx>, ty::Const<'tcx>), ConstValue>,
+    pub discriminants: LocalCacheMap<(Ty<'tcx>, VariantIdx), Option<u128>>,
+    pub struct_tails: LocalCacheMap<Ty<'tcx>, Ty<'tcx>>,
+    pub lockstep_tails: LocalCacheMap<(Ty<'tcx>, Ty<'tcx>), (Ty<'tcx>, Ty<'tcx>)>,
+    pub eval_consts: LocalCacheMap<rustc_middle::mir::UnevaluatedConst<'tcx>, ConstValue>,
+    pub eval_ty_consts: LocalCacheMap<(Ty<'tcx>, ty::Const<'tcx>), ConstValue>,
     pub fn_ptr_instances: LocalCacheMap<(DefId, ty::GenericArgs<'tcx>), Option<Instance<'tcx>>>,
     pub closure_instances: LocalCacheMap<(DefId, ty::GenericArgs<'tcx>), Instance<'tcx>>,
-    pub supertrait_slots: FxHashMap<(Ty<'tcx>, Ty<'tcx>), Option<usize>>,
-    pub global_allocs: FxHashMap<AllocId, rustc_middle::mir::interpret::GlobalAlloc<'tcx>>,
-    pub static_inits: FxHashMap<DefId, Option<ConstAllocation<'tcx>>>,
-    pub static_muts: FxHashMap<(DefId, Mutability), bool>,
+    pub supertrait_slots: LocalCacheMap<(Ty<'tcx>, Ty<'tcx>), Option<usize>>,
+    pub global_allocs: LocalCacheMap<AllocId, rustc_middle::mir::interpret::GlobalAlloc<'tcx>>,
+    pub static_inits: LocalCacheMap<DefId, Option<ConstAllocation<'tcx>>>,
+    pub static_muts: LocalCacheMap<(DefId, Mutability), bool>,
     pub def_path_hashes: FxHashMap<DefId, (u64, u64)>,
-    pub needs_tl_shim: FxHashMap<DefId, bool>,
-    pub needs_drop: FxHashMap<Ty<'tcx>, bool>,
+    pub needs_tl_shim: LocalCacheMap<DefId, bool>,
+    pub needs_drop: LocalCacheMap<Ty<'tcx>, bool>,
+    pub validity_reqs: LocalCacheMap<(rustc_middle::ty::layout::ValidityRequirement, Ty<'tcx>), bool>,
+    pub intrinsics: LocalCacheMap<DefId, Option<rustc_middle::ty::IntrinsicDef>>,
+    pub crate_hashes: LocalCacheMap<rustc_hir::def_id::CrateNum, u128>,
+    pub mono_ty_hashes: FxHashMap<Ty<'tcx>, Option<([u64; 2], u8)>>,
     pub caller_location_ty: Option<Ty<'tcx>>,
     pub lower_scratch: LowerScratch<'tcx>,
     pub verify: nanorust_ir::VerifyScratch,
@@ -395,12 +419,12 @@ pub struct QueryCache<'tcx> {
     pub allocs: FxHashMap<AllocId, DataId>,
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
-    pub func_origins: IndexVec<FuncId, Option<FuncOrigin<'tcx>>>,
-    pub data_origins: IndexVec<DataId, Option<DataOrigin>>,
+    pub func_origins: Vec<Option<FuncOrigin<'tcx>>>,
+    pub data_origins: Vec<Option<DataOrigin>>,
     pub sig_ids: FxHashMap<usize, nanorust_ir::SigId>,
-    pub replay_funcs: IndexVec<FuncId, FuncId>,
-    pub replay_datas: IndexVec<DataId, DataId>,
-    pub replay_sigs: IndexVec<nanorust_ir::SigId, nanorust_ir::SigId>,
+    pub replay_funcs: Vec<FuncId>,
+    pub replay_datas: Vec<DataId>,
+    pub replay_sigs: Vec<nanorust_ir::SigId>,
     pub record_func_index: FxHashMap<FuncId, FuncId>,
     pub record_data_index: FxHashMap<DataId, DataId>,
     pub record_sig_index: FxHashMap<nanorust_ir::SigId, nanorust_ir::SigId>,
@@ -420,9 +444,9 @@ pub enum DataOrigin {
 
 pub struct CachedBody<'tcx> {
     body: nanorust_ir::Body,
-    funcs: IndexVec<FuncId, FuncOrigin<'tcx>>,
-    datas: IndexVec<DataId, DataOrigin>,
-    sigs: IndexVec<nanorust_ir::SigId, Signature>,
+    funcs: Vec<FuncOrigin<'tcx>>,
+    datas: Vec<DataOrigin>,
+    sigs: Vec<Signature>,
     dep_node: DepNodeIndex,
 }
 
@@ -471,6 +495,7 @@ impl<'tcx> QueryCache<'tcx> {
         self.instantiated_consts.clear();
         self.lang_items.clear();
         self.item_names.clear();
+        self.swap_call_kinds.clear();
         self.type_flags.clear();
         self.discriminants.clear();
         self.struct_tails.clear();
@@ -517,6 +542,9 @@ impl<'tcx> CachePool<'tcx> {
         let mut base_features = 0u64;
         for feature in tcx.sess.internal_target_features.iter() {
             base_features |= feature_bit(feature.as_str());
+        }
+        if base_features & nanorust_ir::features::CX16 == 0 {
+            base_features |= nanorust_ir::features::NO_CX16;
         }
         let shared = SharedQueryCache {
             prim_layouts: build_prim_layouts(tcx),
@@ -600,26 +628,43 @@ pub struct LowerScratch<'tcx> {
     pub builder: nanorust_ir::FunctionBuilderScratch,
     pub blocks: Vec<Option<Block>>,
     pub extra_trap_blocks: Vec<BasicBlock>,
-    pub reachable: rustc_index::bit_set::GrowableBitSet<BasicBlock>,
-    pub cold: rustc_index::bit_set::GrowableBitSet<BasicBlock>,
-    pub local_used: rustc_index::bit_set::GrowableBitSet<rustc_middle::mir::Local>,
-    pub field_checks: Vec<(rustc_middle::mir::Local, rustc_abi::FieldIdx)>,
+    pub reachable: Vec<bool>,
+    pub cold: Vec<bool>,
+    pub local_used: Vec<bool>,
+    pub field_checks: Vec<(rustc_middle::mir::Local, Option<rustc_abi::VariantIdx>, rustc_abi::FieldIdx)>,
     pub locals: Vec<crate::place::CPlace<'tcx>>,
     pub layouts: Vec<rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>>,
-    pub needs_addr: rustc_index::bit_set::GrowableBitSet<rustc_middle::mir::Local>,
+    pub needs_addr: Vec<bool>,
     pub const_stores: Vec<u32>,
     pub const_operands: Vec<Option<&'tcx rustc_middle::mir::ConstOperand<'tcx>>>,
-    pub const_disqualified: rustc_index::bit_set::GrowableBitSet<rustc_middle::mir::Local>,
+    pub const_disqualified: Vec<bool>,
+    pub ssa_arg_disq: Vec<bool>,
+    pub ssa_args: Vec<Option<crate::place::CValue<'tcx>>>,
     pub entry_params: Vec<Value>,
     pub call_results: Vec<Value>,
     pub pads: Vec<Option<Block>>,
     pub terminate_pads: Vec<((u8, Option<rustc_span::Span>), Block)>,
-    pub empty_cleanup: rustc_index::bit_set::GrowableBitSet<BasicBlock>,
+    pub empty_cleanup: Vec<bool>,
     pub worklist: Vec<BasicBlock>,
+    pub rpo: Vec<BasicBlock>,
+    pub unsealed_preds: Vec<u32>,
+    pub succ_offsets: Vec<u32>,
+    pub succ_data: Vec<BasicBlock>,
+    pub dfs_stack: Vec<(BasicBlock, usize)>,
     pub mono_tys: FxHashMap<Ty<'tcx>, Ty<'tcx>>,
     pub call_args: Vec<Value>,
     pub call_values: Vec<(crate::place::CValue<'tcx>, bool)>,
     pub switch_cases: Vec<(u128, Block)>,
+    pub cleanup_state: Vec<u8>,
+    pub cleanup_path: Vec<usize>,
+    pub shared_ptrs: Vec<Value>,
+    pub fn_meta: Vec<(usize, FuncId, Linkage, Visibility, FnAttrSummary)>,
+    pub naked: Vec<usize>,
+    pub mono_hit_mask: Vec<bool>,
+    pub mono_miss_keys: Vec<Option<(FuncId, nanorust_fncache::Key)>>,
+    pub mono_ir_deferred: Vec<(FuncId, Instance<'tcx>, FnAttrSummary, Linkage, Visibility)>,
+    pub mono_ir_misses: Vec<(FuncId, nanorust_fncache::Key)>,
+    pub slot_plan: crate::lower::SlotPlanScratch,
 }
 
 pub struct ModuleCx<'tcx> {
@@ -632,10 +677,10 @@ pub struct ModuleCx<'tcx> {
     pub allocs: FxHashMap<AllocId, DataId>,
     pub todo: Vec<TodoItem>,
     pub done: FxHashSet<TodoItem>,
-    pub func_origins: IndexVec<FuncId, Option<FuncOrigin<'tcx>>>,
-    pub data_origins: IndexVec<DataId, Option<DataOrigin>>,
+    pub func_origins: Vec<Option<FuncOrigin<'tcx>>>,
+    pub data_origins: Vec<Option<DataOrigin>>,
     pub sig_ids: FxHashMap<usize, nanorust_ir::SigId>,
-    pub shared_funcs: GrowableBitSet<FuncId>,
+    pub shared_funcs: Vec<bool>,
     pub unwind: bool,
     pub fast_debug: bool,
     pub incremental: bool,
@@ -711,6 +756,9 @@ impl<'tcx> ModuleCx<'tcx> {
                 for feature in tcx.sess.internal_target_features.iter() {
                     bits |= feature_bit(feature.as_str());
                 }
+                if bits & nanorust_ir::features::CX16 == 0 {
+                    bits |= nanorust_ir::features::NO_CX16;
+                }
                 bits
             }
         };
@@ -767,7 +815,7 @@ impl<'tcx> ModuleCx<'tcx> {
             func_origins,
             data_origins,
             sig_ids,
-            shared_funcs: GrowableBitSet::new_empty(),
+            shared_funcs: Vec::new(),
             unwind: tcx.sess.panic_strategy().unwinds(),
             fast_debug: tcx.sess.opts.optimize == rustc_session::config::OptLevel::No,
             incremental,
@@ -813,6 +861,9 @@ impl<'tcx> ModuleCx<'tcx> {
         cache.data_origins.clear();
         cache.sig_ids = self.sig_ids;
         cache.sig_ids.clear();
+        if self.incremental {
+            cache.mono_ty_hashes.clear();
+        }
         cache
     }
 
@@ -865,7 +916,7 @@ impl<'tcx> ModuleCx<'tcx> {
     #[inline]
     fn local_query<K, V>(
         &self,
-        local_map: impl for<'a> Fn(&'a mut QueryCache<'tcx>) -> &'a mut FxHashMap<K, V>,
+        local_map: impl for<'a> Fn(&'a mut QueryCache<'tcx>) -> &'a mut LocalCacheMap<K, V>,
         key: K,
         compute: impl FnOnce() -> V,
     ) -> V
@@ -873,17 +924,21 @@ impl<'tcx> ModuleCx<'tcx> {
         K: Eq + std::hash::Hash,
         V: Clone,
     {
-        if let Some(found) = local_map(&mut self.cache.borrow_mut()).get(&key).cloned() {
+        if let Some(found) = local_map(&mut self.cache.borrow_mut()).get(&key, self.dep_epoch, self.tcx, self.incremental) {
             return found;
         }
-        let found = query(compute);
-        local_map(&mut self.cache.borrow_mut()).insert(key, found.clone());
+        let (found, dep) = self.query_dep(compute);
+        local_map(&mut self.cache.borrow_mut()).insert(key, found.clone(), dep, self.dep_epoch);
         found
     }
 
     #[inline]
     pub fn mark_shared_func(&mut self, id: FuncId) {
-        self.shared_funcs.insert(id);
+        let idx = id.index();
+        if idx >= self.shared_funcs.len() {
+            self.shared_funcs.resize(idx + 1, false);
+        }
+        self.shared_funcs[idx] = true;
     }
 
     pub fn caller_location_const(&self, span: Span) -> ConstValue {
@@ -892,12 +947,20 @@ impl<'tcx> ModuleCx<'tcx> {
 
     #[inline]
     pub fn set_func_origin(&mut self, id: FuncId, origin: FuncOrigin<'tcx>) {
-        *self.func_origins.ensure_contains_elem(id, || None) = Some(origin);
+        let idx = id.index();
+        if idx >= self.func_origins.len() {
+            self.func_origins.resize(idx + 1, None);
+        }
+        self.func_origins[idx] = Some(origin);
     }
 
     #[inline]
     pub fn set_data_origin(&mut self, id: DataId, origin: DataOrigin) {
-        *self.data_origins.ensure_contains_elem(id, || None) = Some(origin);
+        let idx = id.index();
+        if idx >= self.data_origins.len() {
+            self.data_origins.resize(idx + 1, None);
+        }
+        self.data_origins[idx] = Some(origin);
     }
 
     #[inline]
@@ -972,7 +1035,7 @@ impl<'tcx> ModuleCx<'tcx> {
         if !cache.shared_instances.contains(&instance) || cache.bodies.get(&instance).is_some() {
             return;
         }
-        let Some(orig_body) = self.module.func(func).body.as_ref() else {
+        let Some(orig_body) = self.module.funcs[func].body.as_ref() else {
             return;
         };
         let mut body = orig_body.clone();
@@ -980,9 +1043,9 @@ impl<'tcx> ModuleCx<'tcx> {
         c.record_func_index.clear();
         c.record_data_index.clear();
         c.record_sig_index.clear();
-        let mut funcs: IndexVec<FuncId, FuncOrigin<'tcx>> = IndexVec::new();
-        let mut datas: IndexVec<DataId, DataOrigin> = IndexVec::new();
-        let mut sigs: IndexVec<nanorust_ir::SigId, Signature> = IndexVec::new();
+        let mut funcs: Vec<FuncOrigin<'tcx>> = Vec::new();
+        let mut datas: Vec<DataOrigin> = Vec::new();
+        let mut sigs: Vec<Signature> = Vec::new();
         let mut ok = true;
         for inst in &mut body.insts {
             match inst {
@@ -1001,8 +1064,9 @@ impl<'tcx> ModuleCx<'tcx> {
                 } => {
                     if let Some(&mapped) = c.record_func_index.get(id) {
                         *id = mapped;
-                    } else if let Some(origin) = self.func_origins.get(*id).and_then(Option::as_ref) {
-                        let mapped = funcs.push(origin.clone());
+                    } else if let Some(origin) = self.func_origins.get(id.index()).and_then(Option::as_ref) {
+                        let mapped = FuncId::new(funcs.len());
+                        funcs.push(origin.clone());
                         c.record_func_index.insert(*id, mapped);
                         *id = mapped;
                     } else {
@@ -1025,7 +1089,8 @@ impl<'tcx> ModuleCx<'tcx> {
                     if let Some(&mapped) = c.record_sig_index.get(sig_id) {
                         *sig_id = mapped;
                     } else {
-                        let mapped = sigs.push(self.module.sig(*sig_id).clone());
+                        let mapped = nanorust_ir::SigId::new(sigs.len());
+                        sigs.push(self.module.sig(*sig_id).clone());
                         c.record_sig_index.insert(*sig_id, mapped);
                         *sig_id = mapped;
                     }
@@ -1033,8 +1098,9 @@ impl<'tcx> ModuleCx<'tcx> {
                 nanorust_ir::InstData::DataAddr { data: id, .. } | nanorust_ir::InstData::TlsAddr { data: id } => {
                     if let Some(&mapped) = c.record_data_index.get(id) {
                         *id = mapped;
-                    } else if let Some(&origin) = self.data_origins.get(*id).and_then(Option::as_ref) {
-                        let mapped = datas.push(origin);
+                    } else if let Some(&origin) = self.data_origins.get(id.index()).and_then(Option::as_ref) {
+                        let mapped = DataId::new(datas.len());
+                        datas.push(origin);
                         c.record_data_index.insert(*id, mapped);
                         *id = mapped;
                     } else {
@@ -1060,6 +1126,7 @@ impl<'tcx> ModuleCx<'tcx> {
         }
     }
 
+    #[inline]
     pub fn fn_abi(&self, instance: Instance<'tcx>) -> &'tcx FnAbi<'tcx, Ty<'tcx>> {
         self.cached_query(
             |c| &mut c.fn_abis,
@@ -1089,6 +1156,7 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn field_layout(&self, layout: rustc_abi::TyAndLayout<'tcx, Ty<'tcx>>, index: usize) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
         match *layout.ty.kind() {
             ty::Tuple(elems) if index < elems.len() => return self.layout_of(elems[index]),
@@ -1175,6 +1243,7 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn layout_of(&self, ty: Ty<'tcx>) -> rustc_abi::TyAndLayout<'tcx, Ty<'tcx>> {
         if let Some(index) = prim_layout_index(ty)
             && let Some(layout) = self.prim_layouts[index]
@@ -1268,6 +1337,7 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn has_metadata(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Bool
@@ -1288,7 +1358,9 @@ impl<'tcx> ModuleCx<'tcx> {
             ty::Str | ty::Slice(_) | ty::Dynamic(..) => return true,
             ty::Foreign(_) => return false,
             ty::Tuple(fields) if fields.last().is_none_or(|&last| is_trivially_sized(last)) => return false,
-            ty::Adt(def, _) if def.is_enum() || def.is_union() => return false,
+            ty::Adt(def, _) if def.is_enum() || def.is_union() || (def.is_struct() && def.non_enum_variant().fields.is_empty()) => {
+                return false;
+            }
             _ => {}
         }
         if let Some(layout) = self.cache.borrow_mut().layouts.get(&ty, self.dep_epoch, self.tcx, self.incremental)
@@ -1296,8 +1368,9 @@ impl<'tcx> ModuleCx<'tcx> {
         {
             return false;
         }
-        self.local_query(
+        self.cached_query(
             |c| &mut c.has_meta,
+            |s| &s.has_meta,
             ty,
             || {
                 let env = ty::TypingEnv::fully_monomorphized();
@@ -1314,6 +1387,7 @@ impl<'tcx> ModuleCx<'tcx> {
         self.local_query(|c| &mut c.vtables, (ty, trait_ref), || self.tcx.vtable_allocation((ty, trait_ref)))
     }
 
+    #[inline]
     pub fn fn_attr_summary(&self, def: InstanceKind<'tcx>) -> FnAttrSummary {
         self.cached_query(
             |c| &mut c.attrs,
@@ -1333,6 +1407,7 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn codegen_fn_attrs(&self, def_id: DefId) -> &'tcx CodegenFnAttrs {
         self.cached_query(|c| &mut c.fn_attrs, |s| &s.fn_attrs, def_id, || self.tcx.codegen_fn_attrs(def_id))
     }
@@ -1352,16 +1427,21 @@ impl<'tcx> ModuleCx<'tcx> {
         )
     }
 
+    #[inline]
     pub fn instance_mir(&self, def: InstanceKind<'tcx>) -> &'tcx rustc_middle::mir::Body<'tcx> {
         self.cached_query(|c| &mut c.instance_mirs, |s| &s.instance_mirs, def, || self.tcx.instance_mir(def))
     }
 
+    #[inline]
     pub fn erase_ty(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
         if !ty.flags().intersects(ERASE_REGION_FLAGS) {
             return ty;
         }
-        if let Some(&found) = self.cache.borrow().erased_tys.get(&ty) {
-            return found;
+        {
+            let cache = self.cache.borrow();
+            if let Some(&found) = cache.erased_tys.get(&ty) {
+                return found;
+            }
         }
         let found = query(|| self.tcx.erase_and_anonymize_regions(ty));
         self.cache.borrow_mut().erased_tys.insert(ty, found);
@@ -1408,6 +1488,34 @@ impl<'tcx> ModuleCx<'tcx> {
         self.local_query(|c| &mut c.item_names, def_id, || self.tcx.item_name(def_id))
     }
 
+    #[inline]
+    pub fn swap_call_kind(&self, def_id: DefId) -> SwapCallKind {
+        if def_id.is_local() {
+            return SwapCallKind::None;
+        }
+        if let Some(&kind) = self.cache.borrow().swap_call_kinds.get(&def_id) {
+            return kind;
+        }
+        let kind = match self.item_name(def_id).as_str() {
+            "swap_nonoverlapping_bytes" | "swap_nonoverlapping" if self.tcx.crate_name(def_id.krate) == rustc_span::sym::core => {
+                let is_core_ptr = self.tcx.opt_parent(def_id).is_some_and(|parent| {
+                    self.item_name(parent).as_str() == "ptr" && self.tcx.opt_parent(parent).is_some_and(|grand| grand.is_crate_root())
+                });
+                if !is_core_ptr {
+                    SwapCallKind::None
+                } else if self.item_name(def_id).as_str() == "swap_nonoverlapping_bytes" {
+                    SwapCallKind::Bytes
+                } else {
+                    SwapCallKind::Typed
+                }
+            }
+            _ => SwapCallKind::None,
+        };
+        self.cache.borrow_mut().swap_call_kinds.insert(def_id, kind);
+        kind
+    }
+
+    #[inline]
     pub fn type_needs_drop(&self, ty: Ty<'tcx>) -> bool {
         match *ty.kind() {
             ty::Bool
@@ -1422,13 +1530,27 @@ impl<'tcx> ModuleCx<'tcx> {
             | ty::Ref(..)
             | ty::Str => false,
             ty::Tuple(fields) if fields.is_empty() => false,
+            ty::Tuple(fields) => {
+                for field in fields.iter() {
+                    if self.type_needs_drop(field) {
+                        return true;
+                    }
+                }
+                false
+            }
             ty::Array(elem, _) | ty::Slice(elem) => self.type_needs_drop(elem),
             _ => {
-                if let Some(&flags) = self.cache.borrow().type_flags.get(&ty) {
+                if let Some(flags) = self
+                    .cache
+                    .borrow_mut()
+                    .type_flags
+                    .get(&ty, self.dep_epoch, self.tcx, self.incremental)
+                {
                     return (flags & 2) != 0;
                 }
-                self.local_query(
+                self.cached_query(
                     |c| &mut c.needs_drop,
+                    |s| &s.needs_drop,
                     ty,
                     || ty.needs_drop(self.tcx, ty::TypingEnv::fully_monomorphized()),
                 )
@@ -1484,6 +1606,33 @@ impl<'tcx> ModuleCx<'tcx> {
         self.local_query(|c| &mut c.needs_tl_shim, def_id, || self.tcx.needs_thread_local_shim(def_id))
     }
 
+    pub fn check_validity_requirement(&self, requirement: rustc_middle::ty::layout::ValidityRequirement, ty: Ty<'tcx>) -> bool {
+        self.local_query(
+            |c| &mut c.validity_reqs,
+            (requirement, ty),
+            || {
+                let input = ty::TypingEnv::fully_monomorphized().as_query_input(ty);
+                self.tcx.check_validity_requirement((requirement, input)).unwrap_or(true)
+            },
+        )
+    }
+
+    pub fn intrinsic_def(&self, def_id: DefId) -> Option<rustc_middle::ty::IntrinsicDef> {
+        self.local_query(|c| &mut c.intrinsics, def_id, || self.tcx.intrinsic(def_id))
+    }
+
+    pub fn crate_hash_u128(&self, krate: rustc_hir::def_id::CrateNum) -> u128 {
+        self.local_query(|c| &mut c.crate_hashes, krate, || self.tcx.crate_hash(krate).as_u128())
+    }
+
+    pub fn cached_mono_ty_hash(&self, ty: Ty<'tcx>) -> Option<Option<([u64; 2], u8)>> {
+        self.cache.borrow().mono_ty_hashes.get(&ty).copied()
+    }
+
+    pub fn store_mono_ty_hash(&self, ty: Ty<'tcx>, value: Option<([u64; 2], u8)>) {
+        self.cache.borrow_mut().mono_ty_hashes.insert(ty, value);
+    }
+
     pub fn type_const_flags(&self, ty: Ty<'tcx>) -> u8 {
         if matches!(
             ty.kind(),
@@ -1502,8 +1651,12 @@ impl<'tcx> ModuleCx<'tcx> {
         {
             return 1;
         }
-        self.local_query(
+        if let ty::Array(elem, _) | ty::Slice(elem) = *ty.kind() {
+            return self.type_const_flags(elem);
+        }
+        self.cached_query(
             |c| &mut c.type_flags,
+            |s| &s.type_flags,
             ty,
             || {
                 let env = ty::TypingEnv::fully_monomorphized();
@@ -1580,24 +1733,37 @@ impl<'tcx> ModuleCx<'tcx> {
         }
     }
 
+    #[inline]
     pub fn eval_const(&self, value: rustc_middle::mir::Const<'tcx>, span: Span) -> Option<ConstValue> {
         match value {
             rustc_middle::mir::Const::Val(v, _) => Some(v),
             rustc_middle::mir::Const::Unevaluated(uv, _) => {
-                if let Some(&cached) = self.cache.borrow().eval_consts.get(&uv) {
+                if let Some(cached) = self
+                    .cache
+                    .borrow_mut()
+                    .eval_consts
+                    .get(&uv, self.dep_epoch, self.tcx, self.incremental)
+                {
                     return Some(cached);
                 }
-                let evaluated = query(|| value.eval(self.tcx, ty::TypingEnv::fully_monomorphized(), span).ok())?;
-                self.cache.borrow_mut().eval_consts.insert(uv, evaluated);
+                let (evaluated, dep) = self.query_dep(|| value.eval(self.tcx, ty::TypingEnv::fully_monomorphized(), span).ok());
+                let evaluated = evaluated?;
+                self.cache.borrow_mut().eval_consts.insert(uv, evaluated, dep, self.dep_epoch);
                 Some(evaluated)
             }
             rustc_middle::mir::Const::Ty(ty, ct) => {
                 let key = (ty, ct);
-                if let Some(&cached) = self.cache.borrow().eval_ty_consts.get(&key) {
+                if let Some(cached) = self
+                    .cache
+                    .borrow_mut()
+                    .eval_ty_consts
+                    .get(&key, self.dep_epoch, self.tcx, self.incremental)
+                {
                     return Some(cached);
                 }
-                let evaluated = query(|| value.eval(self.tcx, ty::TypingEnv::fully_monomorphized(), span).ok())?;
-                self.cache.borrow_mut().eval_ty_consts.insert(key, evaluated);
+                let (evaluated, dep) = self.query_dep(|| value.eval(self.tcx, ty::TypingEnv::fully_monomorphized(), span).ok());
+                let evaluated = evaluated?;
+                self.cache.borrow_mut().eval_ty_consts.insert(key, evaluated, dep, self.dep_epoch);
                 Some(evaluated)
             }
         }
@@ -1709,6 +1875,7 @@ impl<'tcx> ModuleCx<'tcx> {
         Ok(id)
     }
 
+    #[inline]
     pub fn symbol_name_str(&self, instance: Instance<'tcx>) -> &'tcx str {
         self.cached_query(|c| &mut c.symbols, |s| &s.symbols, instance, || self.tcx.symbol_name(instance).name)
     }
@@ -1747,12 +1914,13 @@ impl<'tcx> ModuleCx<'tcx> {
         self.instances.insert(instance, id);
         self.set_func_origin(id, FuncOrigin::Instance(instance));
         if let Some(summary) = summary {
-            let fn_name = self.module.func(id).name.clone();
             let function = &mut self.module.funcs[id];
             function.target_features = self.base_features | summary.features;
             function.inline = summary.inline;
             function.cold = summary.cold;
-            self.record_func_align(&fn_name, summary.align)?;
+            if summary.align != 0 {
+                self.record_func_align(name, summary.align)?;
+            }
         }
         Ok(id)
     }
@@ -1796,14 +1964,32 @@ impl<'tcx> ModuleCx<'tcx> {
                 continue;
             }
             let (linkage, visibility) = map_linkage(alias_linkage, alias_visibility)?;
-            let mut b = nanorust_ir::FunctionBuilder::new(&target_sig);
+            let builder_scratch = std::mem::take(&mut self.lower_scratch.builder);
+            let mut b = nanorust_ir::FunctionBuilder::new_with_scratch(&target_sig, builder_scratch);
             let entry = b.entry_block();
-            let params: Vec<nanorust_ir::Value> = b.block_params(entry).to_vec();
-            let ret_types: Vec<Type> = target_sig.returns.iter().map(|ret| ret.ty).collect();
-            let mut results = Vec::with_capacity(ret_types.len());
-            b.call_with_into(nanorust_ir::Callee::Direct(target_func), &params, &ret_types, &mut results);
-            b.ret(&results);
-            let body = b.finish();
+            self.lower_scratch.entry_params.clear();
+            self.lower_scratch.entry_params.extend_from_slice(b.block_params(entry));
+            let mut ret_types_inline = [Type::I8; 8];
+            let mut ret_types_heap = Vec::new();
+            let ret_types: &[Type] = if target_sig.returns.len() <= 8 {
+                for (slot, ret) in ret_types_inline.iter_mut().zip(&target_sig.returns) {
+                    *slot = ret.ty;
+                }
+                &ret_types_inline[..target_sig.returns.len()]
+            } else {
+                ret_types_heap.extend(target_sig.returns.iter().map(|ret| ret.ty));
+                &ret_types_heap
+            };
+            self.lower_scratch.call_results.clear();
+            b.call_with_into(
+                nanorust_ir::Callee::Direct(target_func),
+                &self.lower_scratch.entry_params,
+                ret_types,
+                &mut self.lower_scratch.call_results,
+            );
+            b.ret(&self.lower_scratch.call_results);
+            let (body, builder_scratch) = b.finish_with_scratch();
+            self.lower_scratch.builder = builder_scratch;
             let alias_id = match self.names.get(alias_name.as_str()).copied() {
                 Some(SymbolRef::Func(id)) => {
                     let function = &mut self.module.funcs[id];
@@ -1911,12 +2097,13 @@ impl<'tcx> ModuleCx<'tcx> {
         let id = self.declare_func_cow(Cow::Borrowed(name), sig, linkage, visibility)?;
         self.instances.insert(instance, id);
         self.set_func_origin(id, FuncOrigin::Instance(instance));
-        let fn_name = self.module.func(id).name.clone();
         let function = &mut self.module.funcs[id];
         function.target_features = self.base_features | summary.features;
         function.inline = summary.inline;
         function.cold = summary.cold;
-        self.record_func_align(&fn_name, summary.align)?;
+        if summary.align != 0 {
+            self.record_func_align(name, summary.align)?;
+        }
         Ok(id)
     }
 
@@ -1971,9 +2158,12 @@ impl<'tcx> ModuleCx<'tcx> {
         self.instances.reserve(items.len());
         self.names.reserve(items.len());
         self.module.funcs.reserve(items.len());
-        let mut naked: Vec<usize> = Vec::new();
+        let mut naked = std::mem::take(&mut self.lower_scratch.naked);
+        naked.clear();
         let mono_cfg = self.mono_prelower.take();
-        let mut fn_meta: Vec<(usize, FuncId, Linkage, Visibility, FnAttrSummary)> = Vec::with_capacity(items.len());
+        let mut fn_meta = std::mem::take(&mut self.lower_scratch.fn_meta);
+        fn_meta.clear();
+        fn_meta.reserve(items.len());
         for (index, (item, data)) in items.iter().enumerate() {
             if let MonoItem::Fn(instance) = item {
                 let mut summary = self.fn_attr_summary(instance.def);
@@ -1997,19 +2187,24 @@ impl<'tcx> ModuleCx<'tcx> {
         static SURVEY: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
         let survey = SURVEY.get_or_init(|| std::env::var_os("NANORUST_SURVEY"));
         let mut first_error: Option<Unsupported> = None;
-        let mut mono_hit_mask = GrowableBitSet::new_empty();
-        let mut mono_miss_keys: Vec<Option<(FuncId, nanorust_fncache::Key)>> = Vec::new();
-        let mut mono_ir_deferred: Vec<(FuncId, Instance<'tcx>, FnAttrSummary, Linkage, Visibility)> = Vec::new();
-        let mut mono_ir_misses: Vec<(FuncId, nanorust_fncache::Key)> = Vec::new();
+        let mut mono_hit_mask = std::mem::take(&mut self.lower_scratch.mono_hit_mask);
+        mono_hit_mask.clear();
+        let mut mono_miss_keys = std::mem::take(&mut self.lower_scratch.mono_miss_keys);
+        mono_miss_keys.clear();
+        let mut mono_ir_deferred = std::mem::take(&mut self.lower_scratch.mono_ir_deferred);
+        mono_ir_deferred.clear();
+        let mut mono_ir_misses = std::mem::take(&mut self.lower_scratch.mono_ir_misses);
+        mono_ir_misses.clear();
         let use_compiled = mono_cfg.as_ref().is_some_and(|cfg| !cfg.crate_info.ir_only);
         let use_ir = mono_cfg
             .as_ref()
             .is_some_and(|cfg| cfg.crate_info.ir_enabled && (cfg.crate_info.opt_speed || cfg.crate_info.ir_only));
         if let Some(cfg) = mono_cfg.as_ref() {
-            mono_hit_mask.ensure(items.len());
+            mono_hit_mask.resize(items.len(), false);
             mono_miss_keys.resize(items.len(), None);
-            let check_compiled = use_compiled && (!cfg.crate_info.opt_speed || crate::monoprelower::ir_store_has_entries(cfg));
-            let check_ir = use_ir && crate::monoprelower::ir_store_has_entries(cfg);
+            let has_entries = crate::monoprelower::ir_store_has_entries(cfg);
+            let check_compiled = use_compiled && has_entries;
+            let check_ir = use_ir && has_entries;
             for &(index, func, linkage, visibility, summary) in &fn_meta {
                 if let MonoItem::Fn(instance) = &items[index].0 {
                     if !check_compiled && !check_ir {
@@ -2022,13 +2217,13 @@ impl<'tcx> ModuleCx<'tcx> {
                     if let Some(key) = crate::monoprelower::mono_key(self, *instance, summary, linkage, visibility, &cfg.crate_info) {
                         if check_compiled && let Some(hit) = crate::monoprelower::try_hit(self, cfg, func, key, cfg.crate_info.opt_speed)? {
                             self.mono_hits.push(hit);
-                            mono_hit_mask.insert(index);
+                            mono_hit_mask[index] = true;
                             continue;
                         }
                         if check_ir {
                             let ir_key = crate::monoprelower::ir_key_from_mono(key);
                             if crate::monoprelower::try_hit_ir(self, cfg, func, ir_key)? {
-                                mono_hit_mask.insert(index);
+                                mono_hit_mask[index] = true;
                                 if use_compiled {
                                     self.mono_misses.push((func, key));
                                 }
@@ -2044,7 +2239,7 @@ impl<'tcx> ModuleCx<'tcx> {
         for (index, (item, data)) in items.iter().enumerate() {
             match item {
                 MonoItem::Fn(instance) => {
-                    if mono_hit_mask.contains(index) {
+                    if !mono_hit_mask.is_empty() && mono_hit_mask[index] {
                         continue;
                     }
                     let lowered = if !naked.is_empty() && naked.binary_search(&index).is_ok() {
@@ -2070,6 +2265,12 @@ impl<'tcx> ModuleCx<'tcx> {
                     let error = Unsupported(format!("{} (in {})", error.0, self.symbol_name(*instance)));
                     let Some(path) = survey else {
                         self.mono_prelower = mono_cfg;
+                        self.lower_scratch.fn_meta = fn_meta;
+                        self.lower_scratch.naked = naked;
+                        self.lower_scratch.mono_hit_mask = mono_hit_mask;
+                        self.lower_scratch.mono_miss_keys = mono_miss_keys;
+                        self.lower_scratch.mono_ir_deferred = mono_ir_deferred;
+                        self.lower_scratch.mono_ir_misses = mono_ir_misses;
                         return Err(error);
                     };
                     survey_record(path, &error.0);
@@ -2084,6 +2285,12 @@ impl<'tcx> ModuleCx<'tcx> {
         }
         self.mono_prelower = mono_cfg;
         if let Some(error) = first_error {
+            self.lower_scratch.fn_meta = fn_meta;
+            self.lower_scratch.naked = naked;
+            self.lower_scratch.mono_hit_mask = mono_hit_mask;
+            self.lower_scratch.mono_miss_keys = mono_miss_keys;
+            self.lower_scratch.mono_ir_deferred = mono_ir_deferred;
+            self.lower_scratch.mono_ir_misses = mono_ir_misses;
             return Err(error);
         }
         for (item, _) in items {
@@ -2102,9 +2309,9 @@ impl<'tcx> ModuleCx<'tcx> {
             && let Some(cfg) = self.mono_prelower.as_ref()
         {
             if !mono_ir_deferred.is_empty() {
-                for (func, instance, summary, linkage, visibility) in mono_ir_deferred {
+                for &(func, instance, summary, linkage, visibility) in &mono_ir_deferred {
                     let record_ir = use_ir && crate::monoprelower::should_record_ir(&self.module, func);
-                    let record_compiled = use_compiled && self.module.func(func).body.is_some();
+                    let record_compiled = use_compiled && self.module.funcs[func].body.is_some();
                     if (record_ir || record_compiled)
                         && let Some(key) = crate::monoprelower::mono_key(self, instance, summary, linkage, visibility, &cfg.crate_info)
                     {
@@ -2121,6 +2328,12 @@ impl<'tcx> ModuleCx<'tcx> {
                 crate::monoprelower::record_ir_misses(self, cfg, &mono_ir_misses);
             }
         }
+        self.lower_scratch.fn_meta = fn_meta;
+        self.lower_scratch.naked = naked;
+        self.lower_scratch.mono_hit_mask = mono_hit_mask;
+        self.lower_scratch.mono_miss_keys = mono_miss_keys;
+        self.lower_scratch.mono_ir_deferred = mono_ir_deferred;
+        self.lower_scratch.mono_ir_misses = mono_ir_misses;
         Ok(())
     }
 
@@ -2129,12 +2342,7 @@ impl<'tcx> ModuleCx<'tcx> {
     }
 }
 
-pub(crate) fn remap_body_ids(
-    body: &mut nanorust_ir::Body,
-    func_map: &IndexSlice<FuncId, FuncId>,
-    data_map: &IndexSlice<DataId, DataId>,
-    sig_map: &IndexSlice<nanorust_ir::SigId, nanorust_ir::SigId>,
-) {
+pub(crate) fn remap_body_ids(body: &mut nanorust_ir::Body, func_map: &[FuncId], data_map: &[DataId], sig_map: &[nanorust_ir::SigId]) {
     for inst in &mut body.insts {
         match inst {
             nanorust_ir::InstData::FuncAddr { func }
@@ -2150,7 +2358,7 @@ pub(crate) fn remap_body_ids(
                 callee: nanorust_ir::Callee::Direct(func),
                 ..
             } => {
-                *func = func_map[*func];
+                *func = func_map[func.index()];
             }
             nanorust_ir::InstData::Call {
                 callee: nanorust_ir::Callee::Indirect(sig),
@@ -2164,10 +2372,10 @@ pub(crate) fn remap_body_ids(
                 callee: nanorust_ir::Callee::Indirect(sig),
                 ..
             } => {
-                *sig = sig_map[*sig];
+                *sig = sig_map[sig.index()];
             }
             nanorust_ir::InstData::DataAddr { data, .. } | nanorust_ir::InstData::TlsAddr { data } => {
-                *data = data_map[*data];
+                *data = data_map[data.index()];
             }
             _ => {}
         }
@@ -2186,19 +2394,20 @@ pub fn feature_bit(name: &str) -> u64 {
     use nanorust_ir::features::*;
     match name {
         "sse3" => SSE3,
-        "ssse3" => SSSE3,
-        "sse4.1" => SSE41,
-        "sse4.2" => SSE42,
+        "ssse3" => SSSE3 | SSE3,
+        "sse4.1" => SSE41 | SSSE3 | SSE3,
+        "sse4.2" => SSE42 | SSE41 | SSSE3 | SSE3,
         "popcnt" => POPCNT,
-        "avx" => AVX,
-        "avx2" => AVX2,
+        "avx" => AVX | SSE42 | SSE41 | SSSE3 | SSE3,
+        "avx2" => AVX2 | AVX | SSE42 | SSE41 | SSSE3 | SSE3,
         "bmi1" => BMI1,
         "bmi2" => BMI2,
         "lzcnt" => LZCNT,
         "sha" => SHA,
         "aes" => AES,
         "pclmulqdq" => PCLMULQDQ,
-        "fma" => FMA,
+        "fma" => FMA | AVX | SSE42 | SSE41 | SSSE3 | SSE3,
+        "cmpxchg16b" | "cx16" => CX16,
         "neon" => NEON,
         "lse" => LSE,
         _ => 0,

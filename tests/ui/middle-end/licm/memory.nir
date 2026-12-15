@@ -2,7 +2,8 @@
 ; RUN: %FileCheck "%s" --input-file="%t.nir"
 
 ; CHECK-LABEL: {{^}}block2(
-; CHECK-NOT: [v1 + 0]
+; CHECK-NOT: load
+; CHECK: store {{v[0-9]+}}, [v1 + 0]
 ; CHECK: brif {{v[0-9]+}}, block2(
 func f0 "f" export default c (i64) -> (i64) {
     ss0 = slot 8 align 8

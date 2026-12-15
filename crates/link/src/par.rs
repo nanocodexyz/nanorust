@@ -1,22 +1,29 @@
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
-const MAX_WORKERS: usize = 128;
-const WORKER_SPIN_ITERS: usize = 96;
-const MAIN_SPIN_ITERS: usize = 96;
+const MAX_WORKERS: usize = 256;
 const INPUT_BYTES_PER_THREAD: u64 = 512 << 10;
+const WORKER_SPIN_ITERS: usize = 192;
+const MAIN_SPIN_ITERS: usize = 192;
 
 static REQUESTED: AtomicUsize = AtomicUsize::new(0);
-static LIMIT: AtomicUsize = AtomicUsize::new(0);
 static AVAIL: OnceLock<usize> = OnceLock::new();
+static POOL: OnceLock<&'static Pool> = OnceLock::new();
+
+fn env_max_threads() -> Option<usize> {
+    std::env::var("NANORUST_MAX_THREADS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&count| count > 0)
+}
 
 fn avail_threads() -> usize {
     *AVAIL.get_or_init(|| {
-        std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .clamp(1, MAX_WORKERS)
+        let hw = std::thread::available_parallelism().map(usize::from).unwrap_or(1);
+        let cap = env_max_threads().unwrap_or(MAX_WORKERS).min(MAX_WORKERS);
+        hw.min(cap).clamp(1, MAX_WORKERS)
     })
 }
 
@@ -26,26 +33,50 @@ pub fn set_threads(count: Option<usize>) {
 
 pub fn limit_to_work(input_bytes: u64) {
     let cap = (input_bytes / INPUT_BYTES_PER_THREAD).max(1) as usize;
-    LIMIT.store(cap.min(MAX_WORKERS), Ordering::Relaxed);
+    let current = REQUESTED.load(Ordering::Relaxed);
+    if current == 0 && cap < avail_threads() {
+        REQUESTED.store(cap, Ordering::Relaxed);
+    }
 }
 
 pub fn threads() -> usize {
     let avail = avail_threads();
-    let requested = REQUESTED.load(Ordering::Relaxed);
-    if requested > 0 {
-        return requested.min(avail).max(1);
+    match REQUESTED.load(Ordering::Relaxed) {
+        0 => avail,
+        requested => requested.min(avail).max(1),
     }
-    let limit = LIMIT.load(Ordering::Relaxed);
-    if limit > 0 {
-        return avail.min(limit).max(1);
-    }
-    avail
 }
 
-#[repr(align(64))]
+fn lpt_order(weights: &[u64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..weights.len()).collect();
+    order.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+    order
+}
+
+struct SendMutPtr<T>(*mut T);
+
+unsafe impl<T: Send> Send for SendMutPtr<T> {}
+unsafe impl<T: Send> Sync for SendMutPtr<T> {}
+
+impl<T> Clone for SendMutPtr<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for SendMutPtr<T> {}
+
+impl<T> SendMutPtr<T> {
+    #[inline]
+    unsafe fn at(self, index: usize) -> *mut T {
+        unsafe { self.0.add(index) }
+    }
+}
+
+#[repr(align(128))]
 struct PaddedAtomicUsize(AtomicUsize);
 
-#[repr(align(64))]
+#[repr(align(128))]
 struct Job {
     func: fn(*const (), usize, usize),
     ctx: *const (),
@@ -57,96 +88,94 @@ struct Job {
 
 unsafe impl Sync for Job {}
 
-#[repr(align(64))]
+#[repr(align(128))]
 struct WorkerSlot {
-    generation: AtomicU64,
     job: AtomicPtr<Job>,
+    generation: AtomicUsize,
     parked: AtomicBool,
     mutex: Mutex<()>,
     wake: Condvar,
 }
 
 struct Pool {
-    slots: Vec<Arc<WorkerSlot>>,
     run_lock: Mutex<()>,
+    slots: Vec<WorkerSlot>,
     pending: PaddedAtomicUsize,
     main_parked: AtomicBool,
     done_mutex: Mutex<()>,
     done_cv: Condvar,
 }
 
-static POOL: OnceLock<Pool> = OnceLock::new();
-
 fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
-        let total = avail_threads();
-        let bg = total.saturating_sub(1);
+        let bg = avail_threads().saturating_sub(1);
         let mut slots = Vec::with_capacity(bg);
         for _ in 0..bg {
-            let slot = Arc::new(WorkerSlot {
-                generation: AtomicU64::new(0),
+            slots.push(WorkerSlot {
                 job: AtomicPtr::new(std::ptr::null_mut()),
+                generation: AtomicUsize::new(0),
                 parked: AtomicBool::new(false),
                 mutex: Mutex::new(()),
                 wake: Condvar::new(),
             });
-            let worker_slot = Arc::clone(&slot);
-            std::thread::Builder::new()
-                .name("nanorust-ld".to_string())
-                .spawn(move || worker_loop(worker_slot))
-                .expect("spawn link worker");
-            slots.push(slot);
         }
-        Pool {
-            slots,
+        let leaked: &'static Pool = Box::leak(Box::new(Pool {
             run_lock: Mutex::new(()),
+            slots,
             pending: PaddedAtomicUsize(AtomicUsize::new(0)),
             main_parked: AtomicBool::new(false),
             done_mutex: Mutex::new(()),
             done_cv: Condvar::new(),
+        }));
+        for index in 0..bg {
+            let _ = std::thread::Builder::new()
+                .name(format!("link-w{index}"))
+                .spawn(move || worker_loop(leaked, index));
         }
+        leaked
     })
 }
 
-fn worker_loop(slot: Arc<WorkerSlot>) {
-    let mut seen = 0u64;
+fn worker_loop(pool: &'static Pool, index: usize) {
+    let slot = &pool.slots[index];
+    let mut seen_gen = 0usize;
     loop {
-        let mut current = slot.generation.load(Ordering::Acquire);
-        if current == seen {
+        let mut cur = slot.generation.load(Ordering::Acquire);
+        if cur == seen_gen {
             for _ in 0..WORKER_SPIN_ITERS {
                 std::hint::spin_loop();
-                current = slot.generation.load(Ordering::Acquire);
-                if current != seen {
+                cur = slot.generation.load(Ordering::Acquire);
+                if cur != seen_gen {
                     break;
                 }
             }
         }
-        while current == seen {
+        while cur == seen_gen {
             slot.parked.store(true, Ordering::SeqCst);
-            current = slot.generation.load(Ordering::SeqCst);
-            if current != seen {
+            cur = slot.generation.load(Ordering::SeqCst);
+            if cur != seen_gen {
                 slot.parked.store(false, Ordering::Relaxed);
                 break;
             }
             let guard = slot.mutex.lock().expect("pool slot lock");
-            current = slot.generation.load(Ordering::Acquire);
-            if current == seen {
-                let _guard = slot.wake.wait(guard).expect("pool slot wait");
+            cur = slot.generation.load(Ordering::Acquire);
+            if cur == seen_gen {
+                drop(slot.wake.wait(guard).expect("pool slot wait"));
             }
             slot.parked.store(false, Ordering::Relaxed);
-            current = slot.generation.load(Ordering::Acquire);
+            cur = slot.generation.load(Ordering::Acquire);
         }
-        seen = current;
-        let ptr = slot.job.load(Ordering::Acquire);
-        if !ptr.is_null() {
-            let job = unsafe { &*ptr };
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain(job))) {
-                let mut guard = job.panic.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none() {
-                    *guard = Some(payload);
+        seen_gen = cur;
+        let job_ptr = slot.job.load(Ordering::Acquire);
+        if !job_ptr.is_null() {
+            let job = unsafe { &*job_ptr };
+            let res = catch_unwind(AssertUnwindSafe(|| drain(job)));
+            if let Err(payload) = res {
+                let mut lock = job.panic.lock().expect("job panic lock");
+                if lock.is_none() {
+                    *lock = Some(payload);
                 }
             }
-            let pool = POOL.get().expect("pool initialized");
             if pool.pending.0.fetch_sub(1, Ordering::SeqCst) == 1 && pool.main_parked.load(Ordering::SeqCst) {
                 let _guard = pool.done_mutex.lock().expect("pool done lock");
                 pool.done_cv.notify_one();
@@ -171,35 +200,29 @@ fn drain(job: &Job) {
     }
 }
 
-struct SendSlice<T>(*mut T);
-unsafe impl<T: Send> Send for SendSlice<T> {}
-unsafe impl<T: Send> Sync for SendSlice<T> {}
-
-impl<T> SendSlice<T> {
-    #[inline]
-    unsafe fn at(&self, index: usize) -> *mut T {
-        unsafe { self.0.add(index) }
-    }
+pub fn map<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    map_limited(count, threads(), f)
 }
 
-pub fn map_limited<T: Send>(count: usize, max_workers: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    if count == 0 {
-        return Vec::new();
-    }
-    let workers = threads().min(max_workers).min(count);
-    if workers <= 1 {
+pub fn map_unit<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    map_work_steal(count, f)
+}
+
+pub fn map_work_steal<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let workers = threads().min(count);
+    if count <= 1 || workers <= 1 {
         return (0..count).map(f).collect();
     }
     let mut out: Vec<MaybeUninit<T>> = Vec::with_capacity(count);
     unsafe {
         out.set_len(count);
     }
-    let ptr = SendSlice(out.as_mut_ptr());
-    let chunk = (count / (workers * 4)).max(1);
-    run_indexed_chunked(workers, count, chunk, |start, end| {
+    let ptr = SendMutPtr(out.as_mut_ptr());
+    run_indexed_chunked(workers, count, 1, |start, end| {
         for index in start..end {
+            let value = f(index);
             unsafe {
-                ptr.at(index).write(MaybeUninit::new(f(index)));
+                (*ptr.at(index)).write(value);
             }
         }
     });
@@ -209,27 +232,51 @@ pub fn map_limited<T: Send>(count: usize, max_workers: usize, f: impl Fn(usize) 
     unsafe { Vec::from_raw_parts(raw, count, cap) }
 }
 
-pub fn map<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    map_limited(count, MAX_WORKERS, f)
+pub fn map_work_steal_lpt<T: Send>(weights: &[u64], f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let count = weights.len();
+    let workers = threads().min(count);
+    if count <= 1 || workers <= 1 {
+        return (0..count).map(f).collect();
+    }
+    if count <= workers {
+        return map_work_steal(count, f);
+    }
+    let order = lpt_order(weights);
+    let mut out: Vec<MaybeUninit<T>> = Vec::with_capacity(count);
+    unsafe {
+        out.set_len(count);
+    }
+    let ptr = SendMutPtr(out.as_mut_ptr());
+    run_indexed_chunked(workers, count, 1, |start, end| {
+        for &index in &order[start..end] {
+            let value = f(index);
+            unsafe {
+                (*ptr.at(index)).write(value);
+            }
+        }
+    });
+    let raw = out.as_mut_ptr() as *mut T;
+    let cap = out.capacity();
+    std::mem::forget(out);
+    unsafe { Vec::from_raw_parts(raw, count, cap) }
 }
 
-pub fn map_unit<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    if count == 0 {
-        return Vec::new();
-    }
-    let workers = threads().min(count);
-    if workers <= 1 {
+pub fn map_limited<T: Send>(count: usize, max_threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let workers = threads().min(max_threads).min(count);
+    if count <= 1 || workers <= 1 {
         return (0..count).map(f).collect();
     }
     let mut out: Vec<MaybeUninit<T>> = Vec::with_capacity(count);
     unsafe {
         out.set_len(count);
     }
-    let ptr = SendSlice(out.as_mut_ptr());
-    run_indexed_chunked(workers, count, 1, |start, end| {
+    let ptr = SendMutPtr(out.as_mut_ptr());
+    let chunk = (count / (workers * 4)).max(1);
+    run_indexed_chunked(workers, count, chunk, |start, end| {
         for index in start..end {
+            let value = f(index);
             unsafe {
-                ptr.at(index).write(MaybeUninit::new(f(index)));
+                (*ptr.at(index)).write(value);
             }
         }
     });
@@ -240,30 +287,12 @@ pub fn map_unit<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> 
 }
 
 pub fn for_each(count: usize, f: impl Fn(usize) + Sync) {
-    if count == 0 {
-        return;
-    }
-    let workers = threads().min(count);
-    if workers <= 1 {
-        for index in 0..count {
-            f(index);
-        }
-        return;
-    }
-    let chunk = (count / (workers * 4)).max(1);
-    run_indexed_chunked(workers, count, chunk, |start, end| {
-        for index in start..end {
-            f(index);
-        }
-    });
+    for_each_limited(count, threads(), f);
 }
 
-pub fn for_each_unit(count: usize, f: impl Fn(usize) + Sync) {
-    if count == 0 {
-        return;
-    }
+pub fn for_each_work_steal(count: usize, f: impl Fn(usize) + Sync) {
     let workers = threads().min(count);
-    if workers <= 1 {
+    if count <= 1 || workers <= 1 {
         for index in 0..count {
             f(index);
         }
@@ -276,21 +305,58 @@ pub fn for_each_unit(count: usize, f: impl Fn(usize) + Sync) {
     });
 }
 
-pub fn for_each_mut<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
-    let count = items.len();
-    if count == 0 {
+pub fn for_each_work_steal_lpt(weights: &[u64], f: impl Fn(usize) + Sync) {
+    let count = weights.len();
+    let workers = threads().min(count);
+    if count <= 1 || workers <= 1 {
+        for index in 0..count {
+            f(index);
+        }
         return;
     }
+    if count <= workers {
+        for_each_work_steal(count, f);
+        return;
+    }
+    let order = lpt_order(weights);
+    run_indexed_chunked(workers, count, 1, |start, end| {
+        for &index in &order[start..end] {
+            f(index);
+        }
+    });
+}
+
+pub fn for_each_limited(count: usize, max_threads: usize, f: impl Fn(usize) + Sync) {
+    let workers = threads().min(max_threads).min(count);
+    if count <= 1 || workers <= 1 {
+        for index in 0..count {
+            f(index);
+        }
+        return;
+    }
+    let chunk = (count / (workers * 4)).max(1);
+    run_indexed_chunked(workers, count, chunk, |start, end| {
+        for index in start..end {
+            f(index);
+        }
+    });
+}
+
+pub fn for_each_mut<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+    for_each_mut_limited(items, threads(), f);
+}
+
+pub fn for_each_mut_work_steal<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+    let count = items.len();
     let workers = threads().min(count);
-    if workers <= 1 {
+    if count <= 1 || workers <= 1 {
         for (index, item) in items.iter_mut().enumerate() {
             f(index, item);
         }
         return;
     }
-    let ptr = SendSlice(items.as_mut_ptr());
-    let chunk = (count / (workers * 4)).max(1);
-    run_indexed_chunked(workers, count, chunk, |start, end| {
+    let ptr = SendMutPtr(items.as_mut_ptr());
+    run_indexed_chunked(workers, count, 1, |start, end| {
         for index in start..end {
             unsafe {
                 f(index, &mut *ptr.at(index));
@@ -299,20 +365,43 @@ pub fn for_each_mut<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) 
     });
 }
 
-pub fn for_each_mut_unit<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+pub fn for_each_mut_work_steal_lpt<T: Send>(items: &mut [T], weights: &[u64], f: impl Fn(usize, &mut T) + Sync) {
     let count = items.len();
-    if count == 0 {
-        return;
-    }
+    assert_eq!(count, weights.len());
     let workers = threads().min(count);
-    if workers <= 1 {
+    if count <= 1 || workers <= 1 {
         for (index, item) in items.iter_mut().enumerate() {
             f(index, item);
         }
         return;
     }
-    let ptr = SendSlice(items.as_mut_ptr());
+    if count <= workers {
+        for_each_mut_work_steal(items, f);
+        return;
+    }
+    let order = lpt_order(weights);
+    let ptr = SendMutPtr(items.as_mut_ptr());
     run_indexed_chunked(workers, count, 1, |start, end| {
+        for &index in &order[start..end] {
+            unsafe {
+                f(index, &mut *ptr.at(index));
+            }
+        }
+    });
+}
+
+pub fn for_each_mut_limited<T: Send>(items: &mut [T], max_threads: usize, f: impl Fn(usize, &mut T) + Sync) {
+    let count = items.len();
+    let workers = threads().min(max_threads).min(count);
+    if count <= 1 || workers <= 1 {
+        for (index, item) in items.iter_mut().enumerate() {
+            f(index, item);
+        }
+        return;
+    }
+    let ptr = SendMutPtr(items.as_mut_ptr());
+    let chunk = (count / (workers * 4)).max(1);
+    run_indexed_chunked(workers, count, chunk, |start, end| {
         for index in start..end {
             unsafe {
                 f(index, &mut *ptr.at(index));
@@ -322,30 +411,25 @@ pub fn for_each_mut_unit<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + S
 }
 
 fn run_indexed_chunked<F: Fn(usize, usize) + Sync>(workers: usize, count: usize, chunk: usize, f: F) {
-    if workers <= 1 {
-        f(0, count);
-        return;
+    fn invoke<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
+        let func = unsafe { &*(ctx as *const F) };
+        func(start, end);
     }
     let pool = pool();
-    let max_units = count.div_ceil(chunk);
-    let active_bg = (workers - 1).min(pool.slots.len()).min(max_units.saturating_sub(1));
+    let Ok(_run_guard) = pool.run_lock.try_lock() else {
+        f(0, count);
+        return;
+    };
+    let active_bg = workers.saturating_sub(1).min(pool.slots.len());
     if active_bg == 0 {
         f(0, count);
         return;
     }
-    let Ok(_guard) = pool.run_lock.try_lock() else {
-        f(0, count);
-        return;
-    };
-    fn trampoline<F: Fn(usize, usize) + Sync>(ctx: *const (), start: usize, end: usize) {
-        let f = unsafe { &*(ctx as *const F) };
-        f(start, end);
-    }
     let job = Job {
-        func: trampoline::<F>,
-        ctx: &f as *const F as *const (),
+        func: invoke::<F>,
+        ctx: (&f as *const F) as *const (),
         count,
-        chunk,
+        chunk: chunk.max(1),
         next: PaddedAtomicUsize(AtomicUsize::new(0)),
         panic: Mutex::new(None),
     };
@@ -359,26 +443,32 @@ fn run_indexed_chunked<F: Fn(usize, usize) + Sync>(workers: usize, count: usize,
             slot.wake.notify_one();
         }
     }
-    let main_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain(&job))).err();
-    let mut spins = 0usize;
+    let main_res = catch_unwind(AssertUnwindSafe(|| drain(&job)));
+    for _ in 0..MAIN_SPIN_ITERS {
+        if pool.pending.0.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        std::hint::spin_loop();
+    }
     while pool.pending.0.load(Ordering::Acquire) != 0 {
-        if spins < MAIN_SPIN_ITERS {
-            std::hint::spin_loop();
-            spins += 1;
-        } else {
-            let mut guard = pool.done_mutex.lock().expect("pool done wait lock");
-            pool.main_parked.store(true, Ordering::SeqCst);
-            while pool.pending.0.load(Ordering::SeqCst) != 0 {
-                guard = pool.done_cv.wait(guard).expect("pool done wait");
-            }
+        pool.main_parked.store(true, Ordering::SeqCst);
+        if pool.pending.0.load(Ordering::SeqCst) == 0 {
             pool.main_parked.store(false, Ordering::Relaxed);
             break;
         }
+        let guard = pool.done_mutex.lock().expect("pool done lock");
+        if pool.pending.0.load(Ordering::Acquire) != 0 {
+            drop(pool.done_cv.wait(guard).expect("pool done wait"));
+        }
+        pool.main_parked.store(false, Ordering::Relaxed);
     }
     for slot in &pool.slots[..active_bg] {
         slot.job.store(std::ptr::null_mut(), Ordering::Relaxed);
     }
-    if let Some(payload) = main_panic.or_else(|| job.panic.into_inner().unwrap_or_else(|e| e.into_inner())) {
-        std::panic::resume_unwind(payload);
+    if let Err(payload) = main_res {
+        resume_unwind(payload);
+    }
+    if let Some(payload) = job.panic.into_inner().expect("job panic") {
+        resume_unwind(payload);
     }
 }

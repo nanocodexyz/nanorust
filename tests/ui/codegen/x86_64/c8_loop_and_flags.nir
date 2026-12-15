@@ -1,0 +1,46 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; Verify that an AND followed by a branch does not emit a redundant test.
+
+; CHECK-LABEL: <and_branch_no_test>:
+; CHECK: testb
+; CHECK-NOT: testl
+; CHECK: jne
+; CHECK: retq
+func f0 "and_branch_no_test" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = band.i64 v0, v1
+    v3 = iconst.i64 0
+    v4 = icmp ne v2, v3
+    brif v4, block1, block2
+block1:
+    v5 = iconst.i64 10
+    return v5
+block2:
+    v6 = iconst.i64 20
+    return v6
+}
+
+; Verify that cmp 0 after a 32-bit sub is redundant when followed by je/jne
+; (flags from sub are correct for E/NE checks).
+
+; CHECK-LABEL: <sub_branch_no_cmp>:
+; CHECK: subl
+; CHECK-NOT: testl
+; CHECK-NOT: cmpl
+; CHECK: je
+; CHECK: retq
+func f1 "sub_branch_no_cmp" export default c (i32, i32) -> (i32) {
+block0(v0: i32, v1: i32):
+    v2 = isub.i32 v0, v1
+    v3 = iconst.i32 0
+    v4 = icmp eq v2, v3
+    brif v4, block1, block2
+block1:
+    v5 = iconst.i32 42
+    return v5
+block2:
+    return v2
+}

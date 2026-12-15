@@ -1,8 +1,8 @@
-use crate::alias::{Loc, LoopMemoryBase, Memory, Root, escapes_with_owners_nc, root_of};
-use crate::cfg::{Cfg, NO_BLOCK};
+use crate::alias::{Loc, LoopMemoryBase, Memory, Root, call_may_unwind, escapes_with_owners_nc_into, root_of};
+use crate::cfg::Cfg;
+use crate::cfgopt::{is_spec_barrier, paths_have_spec_barrier};
 use crate::util::{can_trap, iconst_of, incoming_edges, is_pure, remove_unreachable, set_call};
-use nanorust_index::{DenseBitSet, IndexSlice, IndexVec};
-use nanorust_ir::{Block, Body, DataInit, FuncId, Inst, InstData, MemFlags, Module, StackSlot, Type, Value};
+use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, StackSlot, Type, Value};
 use nanorust_sim_core::{Canary, armed};
 
 pub const LOOP_BLOCKS_MAX: usize = 4096;
@@ -13,52 +13,77 @@ struct Loop {
     blocks: Vec<Block>,
 }
 
-fn find_loops(body: &Body, cfg: &Cfg) -> Vec<Loop> {
-    let mut loops: Vec<Loop> = Vec::new();
-    for header in &cfg.rpo {
-        let latches: Vec<Block> = cfg
-            .preds(*header)
-            .iter()
-            .copied()
-            .filter(|pred| cfg.dominates(*header, *pred))
-            .collect();
-        if latches.is_empty() {
+fn find_loops_into(body: &Body, cfg: &Cfg, loops: &mut Vec<Loop>, loop_count: &mut usize, in_loop: &mut Vec<bool>, work: &mut Vec<Block>) {
+    *loop_count = 0;
+    in_loop.clear();
+    in_loop.resize(body.blocks.len(), false);
+    for &header in &cfg.rpo {
+        work.clear();
+        for &pred in cfg.preds(header) {
+            if cfg.dominates(header, pred) {
+                work.push(pred);
+            }
+        }
+        if work.is_empty() {
             continue;
         }
-        let mut in_loop = DenseBitSet::new_empty(body.blocks.len());
-        in_loop.insert(*header);
-        let mut blocks = vec![*header];
-        let mut work = latches.clone();
+        if *loop_count == loops.len() {
+            loops.push(Loop {
+                header,
+                blocks: Vec::new(),
+            });
+        }
+        let lp = &mut loops[*loop_count];
+        lp.header = header;
+        lp.blocks.clear();
+        in_loop[header.index()] = true;
+        lp.blocks.push(header);
         while let Some(block) = work.pop() {
-            if !in_loop.insert(block) {
+            if in_loop[block.index()] {
                 continue;
             }
-            blocks.push(block);
-            for pred in cfg.preds(block) {
-                if !in_loop.contains(*pred) {
-                    work.push(*pred);
+            in_loop[block.index()] = true;
+            lp.blocks.push(block);
+            for &pred in cfg.preds(block) {
+                if !in_loop[pred.index()] {
+                    work.push(pred);
                 }
             }
         }
-        if blocks.len() <= LOOP_BLOCKS_MAX {
-            loops.push(Loop { header: *header, blocks });
+        for &b in &lp.blocks {
+            in_loop[b.index()] = false;
+        }
+        if lp.blocks.len() <= LOOP_BLOCKS_MAX {
+            *loop_count += 1;
         }
     }
-    loops.sort_by_key(|lp| lp.blocks.len());
+    loops[..*loop_count].sort_by_key(|lp| lp.blocks.len());
+}
+
+fn find_loops(body: &Body, cfg: &Cfg) -> Vec<Loop> {
+    let mut loops = Vec::new();
+    let mut count = 0usize;
+    let mut in_loop = Vec::new();
+    let mut work = Vec::new();
+    find_loops_into(body, cfg, &mut loops, &mut count, &mut in_loop, &mut work);
+    loops.truncate(count);
     loops
 }
 
-fn existing_preheader(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &DenseBitSet<Block>) -> Option<Block> {
-    let outside: Vec<Block> = cfg
-        .preds(lp.header)
-        .iter()
-        .copied()
-        .filter(|pred| !in_loop.contains(*pred))
-        .collect();
-    if outside.len() != 1 || cfg.edges_in[lp.header] as usize != cfg.preds(lp.header).len() {
+fn existing_preheader(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool]) -> Option<Block> {
+    if cfg.edges_in[lp.header] as usize != cfg.preds(lp.header).len() {
         return None;
     }
-    let pred = outside[0];
+    let mut found: Option<Block> = None;
+    for &pred in cfg.preds(lp.header) {
+        if !in_loop[pred.index()] {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(pred);
+        }
+    }
+    let pred = found?;
     let term = body.terminator(pred)?;
     if matches!(body.insts[term], InstData::Jump { .. }) {
         return Some(pred);
@@ -66,12 +91,15 @@ fn existing_preheader(body: &Body, cfg: &Cfg, lp: &Loop, in_loop: &DenseBitSet<B
     None
 }
 
-fn make_preheader(body: &mut Body, lp: &Loop, in_loop: &DenseBitSet<Block>) -> bool {
+fn make_preheader(body: &mut Body, lp: &Loop, in_loop: &[bool]) -> bool {
     if body.blocks[lp.header].catch {
         return false;
     }
     let incoming = incoming_edges(body);
-    let outside_edges: Vec<_> = incoming[lp.header].iter().filter(|edge| !in_loop.contains(edge.from)).collect();
+    let outside_edges: Vec<_> = incoming[lp.header.index()]
+        .iter()
+        .filter(|edge| !in_loop[edge.from.index()])
+        .collect();
     if outside_edges.is_empty() || outside_edges.iter().any(|edge| edge.invoke) {
         return false;
     }
@@ -91,21 +119,18 @@ fn make_preheader(body: &mut Body, lp: &Loop, in_loop: &DenseBitSet<Block>) -> b
     true
 }
 
-pub const INT_LIVE_BUDGET_CALL: usize = 8;
+pub const INT_LIVE_BUDGET_CALL: usize = 10;
 pub const FLOAT_LIVE_BUDGET_CALL: usize = 0;
-pub const INT_LIVE_BUDGET_NOCALL: usize = 12;
+pub const INT_LIVE_BUDGET_NOCALL: usize = 14;
 pub const FLOAT_LIVE_BUDGET_NOCALL: usize = 12;
-pub const CALL_CHEAP_HOIST_CAP: usize = 4;
+pub const CALL_CHEAP_HOIST_CAP: usize = 6;
 
 fn is_trivial_materializable(data: &InstData) -> bool {
-    matches!(
-        data,
-        InstData::Iconst { .. }
-            | InstData::Fconst { .. }
-            | InstData::StackAddr { .. }
-            | InstData::FuncAddr { .. }
-            | InstData::DataAddr { .. }
-    )
+    match data {
+        InstData::Iconst { ty, imm } => *ty != Type::V128 || *imm == 0 || *imm == u128::MAX,
+        InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::FuncAddr { .. } | InstData::DataAddr { .. } => true,
+        _ => false,
+    }
 }
 
 fn is_cheap_alu(data: &InstData) -> bool {
@@ -151,35 +176,120 @@ fn value_is_float_class(ty: Type) -> bool {
     ty.is_float() || ty == Type::V128
 }
 
-fn select_candidates(
+struct SelectScratch {
+    epoch: u32,
+    cand_of_val_gen: Vec<u32>,
+    cand_of_val: Vec<u32>,
+    is_cand_gen: Vec<u32>,
+    is_root: Vec<bool>,
+    outside_uses_gen: Vec<u32>,
+    outside_uses: Vec<u32>,
+    live_in_gen: Vec<u32>,
+    roots: Vec<(u8, usize)>,
+    kept: Vec<bool>,
+    dep_stack: Vec<usize>,
+    cand_arg_uses_gen: Vec<u32>,
+    cand_arg_uses: Vec<u32>,
+    cand_arg_seen_gen: Vec<u32>,
+    cand_arg_seen: Vec<u32>,
+    cone: Vec<usize>,
+    in_cone: Vec<bool>,
+    cone_arg_uses: Vec<(Value, u32)>,
+}
+
+impl SelectScratch {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            cand_of_val_gen: Vec::new(),
+            cand_of_val: Vec::new(),
+            is_cand_gen: Vec::new(),
+            is_root: Vec::new(),
+            outside_uses_gen: Vec::new(),
+            outside_uses: Vec::new(),
+            live_in_gen: Vec::new(),
+            roots: Vec::new(),
+            kept: Vec::new(),
+            dep_stack: Vec::new(),
+            cand_arg_uses_gen: Vec::new(),
+            cand_arg_uses: Vec::new(),
+            cand_arg_seen_gen: Vec::new(),
+            cand_arg_seen: Vec::new(),
+            cone: Vec::new(),
+            in_cone: Vec::new(),
+            cone_arg_uses: Vec::new(),
+        }
+    }
+
+    fn bump(&mut self, nvals: usize, ninsts: usize, count: usize) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.cand_of_val_gen.fill(0);
+            self.is_cand_gen.fill(0);
+            self.outside_uses_gen.fill(0);
+            self.live_in_gen.fill(0);
+            self.cand_arg_uses_gen.fill(0);
+            self.cand_arg_seen_gen.fill(0);
+            self.epoch = 1;
+        }
+        if self.cand_of_val_gen.len() < nvals {
+            self.cand_of_val_gen.resize(nvals, 0);
+            self.cand_of_val.resize(nvals, u32::MAX);
+            self.outside_uses_gen.resize(nvals, 0);
+            self.outside_uses.resize(nvals, 0);
+            self.live_in_gen.resize(nvals, 0);
+            self.cand_arg_uses_gen.resize(nvals, 0);
+            self.cand_arg_uses.resize(nvals, 0);
+            self.cand_arg_seen_gen.resize(nvals, 0);
+            self.cand_arg_seen.resize(nvals, u32::MAX);
+        }
+        if self.is_cand_gen.len() < ninsts {
+            self.is_cand_gen.resize(ninsts, 0);
+        }
+        self.is_root.clear();
+        self.is_root.resize(count, false);
+        self.roots.clear();
+        self.kept.clear();
+        self.kept.resize(count, false);
+        self.dep_stack.clear();
+        self.cone.clear();
+        self.in_cone.clear();
+        self.in_cone.resize(count, false);
+        self.cone_arg_uses.clear();
+        self.epoch
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_candidates_into(
     body: &Body,
     lp: &Loop,
-    in_loop: &DenseBitSet<Block>,
-    defined_in: &IndexSlice<Value, Block>,
+    in_loop: &[bool],
+    defined_in: &[u32],
     has_calls: bool,
     candidates: &[(Block, Inst)],
     trap_deps: &[Option<usize>],
-) -> Vec<(Block, Inst)> {
+    ss: &mut SelectScratch,
+    out: &mut Vec<(Block, Inst)>,
+) {
+    out.clear();
     if candidates.is_empty() {
-        return Vec::new();
+        return;
     }
     if armed(Canary::OptLicm) {
-        return candidates.to_vec();
+        out.extend_from_slice(candidates);
+        return;
     }
     let count = candidates.len();
-    let mut cand_of_val: IndexVec<Value, u32> = IndexVec::from_elem_n(u32::MAX, body.values.len());
+    let ep = ss.bump(body.values.len(), body.insts.len(), count);
     for (idx, (_, inst)) in candidates.iter().enumerate() {
-        for &result in body.inst_results(*inst) {
-            cand_of_val[result] = idx as u32;
+        for result in body.inst_results(*inst) {
+            let vi = result.index();
+            ss.cand_of_val_gen[vi] = ep;
+            ss.cand_of_val[vi] = idx as u32;
         }
+        ss.is_cand_gen[inst.index()] = ep;
     }
-    let mut is_cand_inst = DenseBitSet::new_empty(body.insts.len());
-    for (_, inst) in candidates {
-        is_cand_inst.insert(*inst);
-    }
-    let mut is_root = DenseBitSet::new_empty(count);
-    let mut outside_non_cand_uses: IndexVec<Value, u32> = IndexVec::from_elem_n(0, body.values.len());
-    let mut live_in_seen = DenseBitSet::new_empty(body.values.len());
     let mut live_int = 0usize;
     let mut live_float = 0usize;
     for &param in body.block_params(lp.header) {
@@ -192,21 +302,25 @@ fn select_candidates(
     for block in &lp.blocks {
         let cold = body.blocks[*block].cold;
         for inst in &body.blocks[*block].insts {
-            let non_cand = !is_cand_inst.contains(*inst);
+            let non_cand = ss.is_cand_gen[inst.index()] != ep;
             body.for_each_arg(*inst, |value| {
-                if non_cand {
-                    let c = cand_of_val[value];
-                    if c != u32::MAX {
-                        is_root.insert(c as usize);
-                    }
+                let vi = value.index();
+                if non_cand && ss.cand_of_val_gen[vi] == ep {
+                    ss.is_root[ss.cand_of_val[vi] as usize] = true;
                 }
-                let def_blk = defined_in.get(value).copied().unwrap_or(NO_BLOCK);
-                let outside = def_blk == NO_BLOCK || !in_loop.contains(def_blk);
+                let def_blk = defined_in.get(vi).copied().unwrap_or(u32::MAX);
+                let outside = def_blk == u32::MAX || !in_loop[def_blk as usize];
                 if outside {
                     if non_cand && !cold {
-                        outside_non_cand_uses[value] = outside_non_cand_uses[value].saturating_add(1);
+                        if ss.outside_uses_gen[vi] != ep {
+                            ss.outside_uses_gen[vi] = ep;
+                            ss.outside_uses[vi] = 1;
+                        } else {
+                            ss.outside_uses[vi] = ss.outside_uses[vi].saturating_add(1);
+                        }
                     }
-                    if !cold && live_in_seen.insert(value) {
+                    if !cold && ss.live_in_gen[vi] != ep {
+                        ss.live_in_gen[vi] = ep;
                         let trivial = crate::util::def_data(body, value).is_some_and(|d| is_trivial_materializable(&d));
                         if !trivial {
                             if value_is_float_class(body.value_type(value)) {
@@ -225,57 +339,65 @@ fn select_candidates(
     } else {
         (INT_LIVE_BUDGET_NOCALL, FLOAT_LIVE_BUDGET_NOCALL)
     };
-    let mut roots: Vec<(u8, usize)> = is_root
-        .iter()
-        .map(|idx| (hoist_rank(&body.insts[candidates[idx].1]), idx))
-        .collect();
-    roots.sort_unstable();
-    let mut kept = DenseBitSet::new_empty(count);
-    let mut dep_stack: Vec<usize> = Vec::new();
-    let mut cand_arg_uses: IndexVec<Value, u32> = IndexVec::from_elem_n(0, body.values.len());
-    let mut cand_arg_seen: IndexVec<Value, u32> = IndexVec::from_elem_n(u32::MAX, body.values.len());
+    for idx in 0..count {
+        if ss.is_root[idx] {
+            ss.roots.push((hoist_rank(&body.insts[candidates[idx].1]), idx));
+        }
+    }
+    ss.roots.sort_unstable();
     for (idx, (_, inst)) in candidates.iter().enumerate() {
         let mark = idx as u32;
         body.for_each_arg(*inst, |arg| {
-            if cand_arg_seen[arg] != mark {
-                cand_arg_seen[arg] = mark;
-                cand_arg_uses[arg] = cand_arg_uses[arg].saturating_add(1);
+            let vi = arg.index();
+            if ss.cand_arg_seen_gen[vi] != ep || ss.cand_arg_seen[vi] != mark {
+                ss.cand_arg_seen_gen[vi] = ep;
+                ss.cand_arg_seen[vi] = mark;
+                if ss.cand_arg_uses_gen[vi] != ep {
+                    ss.cand_arg_uses_gen[vi] = ep;
+                    ss.cand_arg_uses[vi] = 1;
+                } else {
+                    ss.cand_arg_uses[vi] = ss.cand_arg_uses[vi].saturating_add(1);
+                }
             }
         });
     }
-    let mut cone: Vec<usize> = Vec::new();
-    let mut in_cone = DenseBitSet::new_empty(count);
-    for (_, root_idx) in roots {
-        if kept.contains(root_idx) {
+    for ri in 0..ss.roots.len() {
+        let root_idx = ss.roots[ri].1;
+        if ss.kept[root_idx] {
             continue;
         }
         let root_data = body.insts[candidates[root_idx].1];
         if is_trivial_materializable(&root_data) {
             continue;
         }
-        cone.clear();
-        dep_stack.clear();
-        dep_stack.push(root_idx);
-        in_cone.insert(root_idx);
-        while let Some(cur) = dep_stack.pop() {
-            cone.push(cur);
+        ss.cone.clear();
+        ss.dep_stack.clear();
+        ss.dep_stack.push(root_idx);
+        ss.in_cone[root_idx] = true;
+        while let Some(cur) = ss.dep_stack.pop() {
+            ss.cone.push(cur);
             if let Some(dep) = trap_deps[cur]
-                && !kept.contains(dep)
-                && in_cone.insert(dep)
+                && !ss.kept[dep]
+                && !ss.in_cone[dep]
             {
-                dep_stack.push(dep);
+                ss.in_cone[dep] = true;
+                ss.dep_stack.push(dep);
             }
             body.for_each_arg(candidates[cur].1, |arg| {
-                let dep = cand_of_val[arg];
-                if dep != u32::MAX && !kept.contains(dep as usize) && in_cone.insert(dep as usize) {
-                    dep_stack.push(dep as usize);
+                let vi = arg.index();
+                if ss.cand_of_val_gen[vi] == ep {
+                    let dep = ss.cand_of_val[vi] as usize;
+                    if !ss.kept[dep] && !ss.in_cone[dep] {
+                        ss.in_cone[dep] = true;
+                        ss.dep_stack.push(dep);
+                    }
                 }
             });
         }
         let mut add_int = 0usize;
         let mut add_float = 0usize;
-        for &c in &cone {
-            if is_root.contains(c) {
+        for &c in &ss.cone {
+            if ss.is_root[c] {
                 for result in body.inst_results(candidates[c].1) {
                     if value_is_float_class(body.value_type(*result)) {
                         add_float += 1;
@@ -287,27 +409,32 @@ fn select_candidates(
         }
         let mut freed_int = 0usize;
         let mut freed_float = 0usize;
-        let mut cone_arg_uses: Vec<(Value, u32)> = Vec::new();
-        for &c in &cone {
+        ss.cone_arg_uses.clear();
+        for &c in &ss.cone {
             let mark = (c as u32) | 0x8000_0000;
             body.for_each_arg(candidates[c].1, |arg| {
-                if cand_arg_seen[arg] == mark {
+                let vi = arg.index();
+                if ss.cand_arg_seen_gen[vi] == ep && ss.cand_arg_seen[vi] == mark {
                     return;
                 }
-                cand_arg_seen[arg] = mark;
-                let def_blk = defined_in.get(arg).copied().unwrap_or(NO_BLOCK);
-                let outside = def_blk == NO_BLOCK || !in_loop.contains(def_blk);
-                if outside && outside_non_cand_uses[arg] == 0 {
-                    if let Some(entry) = cone_arg_uses.iter_mut().find(|(v, _)| *v == arg) {
+                ss.cand_arg_seen_gen[vi] = ep;
+                ss.cand_arg_seen[vi] = mark;
+                let def_blk = defined_in.get(vi).copied().unwrap_or(u32::MAX);
+                let outside = def_blk == u32::MAX || !in_loop[def_blk as usize];
+                let out_uses = if ss.outside_uses_gen[vi] == ep { ss.outside_uses[vi] } else { 0 };
+                if outside && out_uses == 0 {
+                    if let Some(entry) = ss.cone_arg_uses.iter_mut().find(|(v, _)| *v == arg) {
                         entry.1 += 1;
                     } else {
-                        cone_arg_uses.push((arg, 1));
+                        ss.cone_arg_uses.push((arg, 1));
                     }
                 }
             });
         }
-        for &(arg, used_here) in &cone_arg_uses {
-            if cand_arg_uses[arg] == used_here {
+        for &(arg, used_here) in &ss.cone_arg_uses {
+            let vi = arg.index();
+            let cur_uses = if ss.cand_arg_uses_gen[vi] == ep { ss.cand_arg_uses[vi] } else { 0 };
+            if cur_uses == used_here {
                 let trivial = crate::util::def_data(body, arg).is_some_and(|d| is_trivial_materializable(&d));
                 if !trivial {
                     if value_is_float_class(body.value_type(arg)) {
@@ -325,19 +452,24 @@ fn select_candidates(
         let cheap_blocked = has_calls && is_cheap_alu(&root_data) && net_int > 0 && live_int >= CALL_CHEAP_HOIST_CAP;
         let allow = !cheap_blocked && ((net_int <= 0 && net_float <= 0) || (next_int <= int_budget && next_float <= float_budget));
         if allow {
-            for &c in &cone {
-                kept.insert(c);
+            for &c in &ss.cone {
+                ss.kept[c] = true;
             }
-            for &(arg, used_here) in &cone_arg_uses {
-                cand_arg_uses[arg] = cand_arg_uses[arg].saturating_sub(used_here);
+            for &(arg, used_here) in &ss.cone_arg_uses {
+                let vi = arg.index();
+                if ss.cand_arg_uses_gen[vi] == ep {
+                    ss.cand_arg_uses[vi] = ss.cand_arg_uses[vi].saturating_sub(used_here);
+                }
             }
-            for &c in &cone {
+            for &c in &ss.cone {
                 let mark = (c as u32) | 0x4000_0000;
                 body.for_each_arg(candidates[c].1, |arg| {
-                    if cand_arg_seen[arg] != mark {
-                        cand_arg_seen[arg] = mark;
-                        if outside_non_cand_uses[arg] > 0 {
-                            cand_arg_uses[arg] = cand_arg_uses[arg].saturating_sub(1);
+                    let vi = arg.index();
+                    if ss.cand_arg_seen_gen[vi] != ep || ss.cand_arg_seen[vi] != mark {
+                        ss.cand_arg_seen_gen[vi] = ep;
+                        ss.cand_arg_seen[vi] = mark;
+                        if ss.outside_uses_gen[vi] == ep && ss.outside_uses[vi] > 0 && ss.cand_arg_uses_gen[vi] == ep {
+                            ss.cand_arg_uses[vi] = ss.cand_arg_uses[vi].saturating_sub(1);
                         }
                     }
                 });
@@ -345,11 +477,15 @@ fn select_candidates(
             live_int = next_int;
             live_float = next_float;
         }
-        for &c in &cone {
-            in_cone.remove(c);
+        for &c in &ss.cone {
+            ss.in_cone[c] = false;
         }
     }
-    kept.iter().map(|idx| candidates[idx]).collect()
+    for (idx, entry) in candidates.iter().enumerate() {
+        if ss.kept[idx] {
+            out.push(*entry);
+        }
+    }
 }
 
 fn hoistable(body: &Body, data: &InstData) -> bool {
@@ -360,11 +496,11 @@ fn hoistable(body: &Body, data: &InstData) -> bool {
 }
 
 pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
-    run_with_readonly(module, body, noalias, &DenseBitSet::new())
+    run_with_readonly(module, body, noalias, &[])
 }
 
-pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &DenseBitSet<FuncId>) -> bool {
-    run_with_facts(module, body, noalias, readonly, IndexSlice::from_raw(&[]))
+pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
+    run_with_facts(module, body, noalias, &[], readonly, &[])
 }
 
 fn is_rotatable_inst(data: &InstData) -> bool {
@@ -431,16 +567,16 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         if !prefix.iter().all(|&inst| is_rotatable_inst(&body.insts[inst])) {
             continue;
         }
-        let mut in_loop = DenseBitSet::new_empty(body.blocks.len());
+        let mut in_loop = vec![false; body.blocks.len()];
         for &b in &lp.blocks {
-            in_loop.insert(b);
+            in_loop[b.index()] = true;
         }
         let tb = body.block_call(then_dest).block;
         let eb = body.block_call(else_dest).block;
-        if in_loop.contains(tb) == in_loop.contains(eb) {
+        if in_loop[tb.index()] == in_loop[eb.index()] {
             continue;
         }
-        let (body_is_then, body_call, body_block, exit_call, exit_block) = if in_loop.contains(tb) {
+        let (body_is_then, body_call, body_block, exit_call, exit_block) = if in_loop[tb.index()] {
             (true, then_dest, tb, else_dest, eb)
         } else {
             (false, else_dest, eb, then_dest, tb)
@@ -454,7 +590,7 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         {
             continue;
         }
-        let edges = &incoming[header];
+        let edges = &incoming[header.index()];
         let mut outside_count = 0usize;
         let mut latch_edges = Vec::new();
         let mut bad_edge = false;
@@ -463,7 +599,7 @@ fn rotate_one_loop(body: &mut Body) -> bool {
                 bad_edge = true;
                 break;
             }
-            if in_loop.contains(edge.from) {
+            if in_loop[edge.from.index()] {
                 if latch_edges
                     .iter()
                     .any(|&(from, _): &(Block, nanorust_ir::BlockCall)| from == edge.from)
@@ -484,7 +620,7 @@ fn rotate_one_loop(body: &mut Body) -> bool {
                     } => {
                         let ltb = body.block_call(lt).block;
                         let leb = body.block_call(le).block;
-                        if !in_loop.contains(ltb) || !in_loop.contains(leb) {
+                        if !in_loop[ltb.index()] || !in_loop[leb.index()] {
                             bad_edge = true;
                             break;
                         }
@@ -509,12 +645,12 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         for &inst in &prefix_insts {
             header_defs.extend_from_slice(body.inst_results(inst));
         }
-        let mut def_idx: IndexVec<Value, u32> = IndexVec::from_elem_n(u32::MAX, body.values.len());
+        let mut def_idx: Vec<u32> = vec![u32::MAX; body.values.len()];
         for (i, &v) in header_defs.iter().enumerate() {
-            def_idx[v] = i as u32;
+            def_idx[v.index()] = i as u32;
         }
-        let mut used_in_body = DenseBitSet::new_empty(header_defs.len());
-        let mut used_in_exit = DenseBitSet::new_empty(header_defs.len());
+        let mut used_in_body = vec![false; header_defs.len()];
+        let mut used_in_exit = vec![false; header_defs.len()];
         let mut bad_use = false;
         for &b in &body.layout {
             if b == header {
@@ -524,12 +660,12 @@ fn rotate_one_loop(body: &mut Body) -> bool {
             let dom_exit = cfg.dominates(exit_block, b);
             for &inst in &body.blocks[b].insts {
                 body.for_each_arg(inst, |v| {
-                    let di = def_idx[v];
+                    let di = def_idx[v.index()];
                     if di != u32::MAX {
                         if dom_body {
-                            used_in_body.insert(di as usize);
+                            used_in_body[di as usize] = true;
                         } else if dom_exit {
-                            used_in_exit.insert(di as usize);
+                            used_in_exit[di as usize] = true;
                         } else {
                             bad_use = true;
                         }
@@ -546,12 +682,23 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         if bad_use {
             continue;
         }
-        let exit_used_count = used_in_exit.count();
-        let body_used_count = used_in_body.count();
+        let exit_used_count = used_in_exit.iter().filter(|&&u| u).count();
+        let body_used_count = used_in_body.iter().filter(|&&u| u).count();
         if exit_used_count > 0 && (cfg.edges_in[exit_block] != 1 || body.blocks[exit_block].catch) {
             continue;
         }
-        if body_used_count > 16 || body.blocks[exit_block].params.len() + exit_used_count > 16 {
+        let body_scalar_used = header_defs
+            .iter()
+            .enumerate()
+            .filter(|&(i, v)| used_in_body[i] && body.value_type(*v) != Type::V128)
+            .count();
+        let exit_scalar_used = header_defs
+            .iter()
+            .enumerate()
+            .filter(|&(i, v)| used_in_exit[i] && body.value_type(*v) != Type::V128)
+            .count();
+        let exit_total = body.blocks[exit_block].params.len() + exit_used_count;
+        if body_used_count > 28 || body_scalar_used > 16 || exit_total > 28 || exit_scalar_used > 16 {
             continue;
         }
         let mut body_dom_blocks: Vec<Block> = Vec::new();
@@ -573,24 +720,24 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         let mut guard_body_args: Vec<Value> = Vec::with_capacity(body_used_count);
         let mut guard_exit_args: Vec<Value> = orig_exit_args.clone();
         for (di, &v) in header_defs.iter().enumerate() {
-            if used_in_body.contains(di) {
+            if used_in_body[di] {
                 let ty = body.value_type(v);
                 let np = body.append_block_param(body_block, ty);
                 body_pairs.push((v, np));
                 guard_body_args.push(v);
             }
-            if used_in_exit.contains(di) {
+            if used_in_exit[di] {
                 let ty = body.value_type(v);
                 let np = body.append_block_param(exit_block, ty);
                 exit_pairs.push((v, np));
                 guard_exit_args.push(v);
             }
         }
-        let mut body_repl = crate::util::Repl::new(body);
+        let mut body_repl = crate::util::borrow_repl(body);
         for (v, np) in body_pairs {
             body_repl.set(v, np);
         }
-        let mut exit_repl = crate::util::Repl::new(body);
+        let mut exit_repl = crate::util::borrow_repl(body);
         for (v, np) in exit_pairs {
             exit_repl.set(v, np);
         }
@@ -630,34 +777,34 @@ fn rotate_one_loop(body: &mut Body) -> bool {
                 set_call(body, call, tramp, &[]);
                 tramp
             };
-            let mut vmap: IndexVec<Value, Value> = IndexVec::from_fn_n(|v| v, body.values.len());
+            let mut vmap: Vec<Value> = (0..body.values.len()).map(|i| Value(i as u32)).collect();
             for (i, &hp) in header_params.iter().enumerate() {
-                vmap[hp] = back_args[i];
+                vmap[hp.index()] = back_args[i];
             }
             for &inst in &prefix_insts {
                 let mut data = body.insts[inst];
-                Body::map_direct_args(&mut data, |v| vmap[v]);
+                Body::map_direct_args(&mut data, |v| vmap[v.index()]);
                 let rtypes: Vec<Type> = body.inst_results(inst).iter().map(|v| body.value_type(*v)).collect();
                 let old_res: Vec<Value> = body.inst_results(inst).to_vec();
                 let cloned = body.append_inst(dst, data, &rtypes);
                 let new_res: Vec<Value> = body.inst_results(cloned).to_vec();
                 while vmap.len() < body.values.len() {
-                    let next = vmap.next_index();
-                    vmap.push(next);
+                    let idx = vmap.len() as u32;
+                    vmap.push(Value(idx));
                 }
                 for (o, n) in old_res.into_iter().zip(new_res) {
-                    vmap[o] = n;
+                    vmap[o.index()] = n;
                 }
             }
-            let c_cond = vmap[cond];
+            let c_cond = vmap[cond.index()];
             let mut c_body_args: Vec<Value> = Vec::with_capacity(body_used_count);
-            let mut c_exit_args: Vec<Value> = orig_exit_args.iter().map(|&v| vmap[v]).collect();
+            let mut c_exit_args: Vec<Value> = orig_exit_args.iter().map(|v| vmap[v.index()]).collect();
             for (di, &v) in header_defs.iter().enumerate() {
-                if used_in_body.contains(di) {
-                    c_body_args.push(vmap[v]);
+                if used_in_body[di] {
+                    c_body_args.push(vmap[v.index()]);
                 }
-                if used_in_exit.contains(di) {
-                    c_exit_args.push(vmap[v]);
+                if used_in_exit[di] {
+                    c_exit_args.push(vmap[v.index()]);
                 }
             }
             let c_body_call = body.make_block_call(body_block, &c_body_args);
@@ -686,30 +833,45 @@ pub fn run_with_facts(
     module: &Module,
     body: &mut Body,
     noalias: &[Option<u32>],
-    readonly: &DenseBitSet<FuncId>,
-    nocapture: &IndexSlice<FuncId, u64>,
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
 ) -> bool {
+    run_with_facts_outcome(module, body, noalias, nounwind, readonly, nocapture).0
+}
+
+pub(crate) fn run_with_facts_outcome(
+    module: &Module,
+    body: &mut Body,
+    noalias: &[Option<u32>],
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+) -> (bool, bool) {
     remove_unreachable(body);
     let mut changed = false;
+    let mut followup = false;
     for _ in 0..8 {
         if !rotate_one_loop(body) {
             break;
         }
         changed = true;
+        followup = true;
     }
     let max_rounds = if body.blocks.len() > 256 { 4 } else { ROUNDS_MAX };
     for _ in 0..max_rounds {
-        let (round, restart) = round(module, body, noalias, readonly, nocapture);
-        changed |= round;
-        if !restart {
+        let (r_changed, r_restart, r_non_const) = round(module, body, noalias, nounwind, readonly, nocapture);
+        changed |= r_changed;
+        followup |= r_non_const;
+        if !r_restart {
             break;
         }
     }
-    changed
+    (changed, followup)
 }
 
 struct Writes {
-    slot_head: IndexVec<StackSlot, u32>,
+    slot_head: Vec<u32>,
     slot_next: Vec<u32>,
     slot_locs: Vec<Loc>,
     escaped_slot_locs: Vec<Loc>,
@@ -721,14 +883,42 @@ struct Writes {
 }
 
 impl Writes {
+    const fn empty() -> Self {
+        Self {
+            slot_head: Vec::new(),
+            slot_next: Vec::new(),
+            slot_locs: Vec::new(),
+            escaped_slot_locs: Vec::new(),
+            data_locs: Vec::new(),
+            value_locs: Vec::new(),
+            calls: false,
+            hot_calls: false,
+            unknown: false,
+        }
+    }
+
+    fn reset(&mut self, slots: usize) {
+        self.slot_head.clear();
+        self.slot_head.resize(slots, u32::MAX);
+        self.slot_next.clear();
+        self.slot_locs.clear();
+        self.escaped_slot_locs.clear();
+        self.data_locs.clear();
+        self.value_locs.clear();
+        self.calls = false;
+        self.hot_calls = false;
+        self.unknown = false;
+    }
+
     fn push(&mut self, memory: &Memory, loc: Loc) {
         match loc.root {
             Root::Slot(s) => {
+                let si = s as usize;
                 let idx = self.slot_locs.len() as u32;
                 self.slot_locs.push(loc);
-                self.slot_next.push(self.slot_head[s]);
-                self.slot_head[s] = idx;
-                if s.index() < memory.escaped.domain_size() && memory.escaped.contains(s) {
+                self.slot_next.push(self.slot_head[si]);
+                self.slot_head[si] = idx;
+                if memory.escaped.get(si).copied().unwrap_or(false) {
                     self.escaped_slot_locs.push(loc);
                 }
             }
@@ -740,7 +930,7 @@ impl Writes {
     fn may_alias(&self, memory: &Memory, loc: Loc) -> bool {
         match loc.root {
             Root::Slot(s) => {
-                let mut cur = self.slot_head.get(s).copied().unwrap_or(u32::MAX);
+                let mut cur = self.slot_head.get(s as usize).copied().unwrap_or(u32::MAX);
                 while cur != u32::MAX {
                     if memory.may_alias(self.slot_locs[cur as usize], loc) {
                         return true;
@@ -753,8 +943,9 @@ impl Writes {
                 self.data_locs.iter().any(|w| memory.may_alias(*w, loc)) || self.value_locs.iter().any(|w| memory.may_alias(*w, loc))
             }
             Root::Value(v) => {
-                if let Some(s) = memory.slot_of_value(v) {
-                    let mut cur = self.slot_head.get(s).copied().unwrap_or(u32::MAX);
+                let s = memory.slot_of_value(v);
+                if s != crate::alias::NO_OWNER {
+                    let mut cur = self.slot_head.get(s as usize).copied().unwrap_or(u32::MAX);
                     while cur != u32::MAX {
                         if memory.may_alias(self.slot_locs[cur as usize], loc) {
                             return true;
@@ -778,16 +969,17 @@ fn mem_span(body: &Body, pointer: Value, len: Value) -> Loc {
     Loc { root, offset, size }
 }
 
-fn is_readonly_call(module: &Module, readonly: &DenseBitSet<FuncId>, data: InstData) -> bool {
+fn is_readonly_call(module: &Module, readonly: &[bool], data: InstData) -> bool {
     crate::alias::is_readonly_call(module, readonly, data)
 }
 
-fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>], nonnull: &mut DenseBitSet<Value>) {
-    nonnull.clear_to(body.values.len());
+fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>], nonnull: &mut Vec<bool>) {
+    nonnull.clear();
+    nonnull.resize(body.values.len(), false);
     if !body.blocks.is_empty() {
         for (idx, &param) in body.blocks[body.entry()].params.iter().enumerate() {
             if noalias.get(idx).copied().flatten().is_some_and(|b| b > 0) {
-                nonnull.insert(param);
+                nonnull[param.index()] = true;
             }
         }
     }
@@ -811,16 +1003,16 @@ fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>
             if tb != eb && cfg.preds(cur).len() == 1 {
                 if cur == tb {
                     if body.value_type(cond) == Type::Ptr {
-                        nonnull.insert(cond);
+                        nonnull[cond.index()] = true;
                     } else if let Some(InstData::Icmp {
                         cond: nanorust_ir::IntCC::Ne,
                         args: [a, b],
                     }) = crate::util::def_data(body, cond)
                     {
                         if crate::util::iconst_of(body, b) == Some(0) {
-                            nonnull.insert(a);
+                            nonnull[a.index()] = true;
                         } else if crate::util::iconst_of(body, a) == Some(0) {
-                            nonnull.insert(b);
+                            nonnull[b.index()] = true;
                         }
                     }
                 } else if cur == eb
@@ -830,9 +1022,9 @@ fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>
                     }) = crate::util::def_data(body, cond)
                 {
                     if crate::util::iconst_of(body, b) == Some(0) {
-                        nonnull.insert(a);
+                        nonnull[a.index()] = true;
                     } else if crate::util::iconst_of(body, a) == Some(0) {
-                        nonnull.insert(b);
+                        nonnull[b.index()] = true;
                     }
                 }
             }
@@ -841,7 +1033,7 @@ fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>
             match body.insts[inst] {
                 InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. } => {
                     for &r in body.inst_results(inst) {
-                        nonnull.insert(r);
+                        nonnull[r.index()] = true;
                     }
                 }
                 InstData::Load { flags, offset, addr, .. } if !flags.volatile => {
@@ -849,7 +1041,7 @@ fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>
                     if let Root::Value(v) = root
                         && (0..4096).contains(&base)
                     {
-                        nonnull.insert(v);
+                        nonnull[v.index()] = true;
                     }
                 }
                 InstData::Store { flags, offset, args } if !flags.volatile => {
@@ -857,7 +1049,7 @@ fn collect_dom_nonnull(body: &Body, cfg: &Cfg, lp: &Loop, noalias: &[Option<u32>
                     if let Root::Value(v) = root
                         && (0..4096).contains(&base)
                     {
-                        nonnull.insert(v);
+                        nonnull[v.index()] = true;
                     }
                 }
                 _ => {}
@@ -871,7 +1063,7 @@ fn collect_dom_derefs(
     body: &Body,
     cfg: &Cfg,
     lp: &Loop,
-    in_loop: &DenseBitSet<Block>,
+    in_loop: &[bool],
     memory: &Memory,
     noalias: &[Option<u32>],
     derefs: &mut Vec<(Loc, u32)>,
@@ -883,27 +1075,21 @@ fn collect_dom_derefs(
         let Some(parent) = cfg.idom_of(cur) else {
             break;
         };
-        if parent == cur || in_loop.contains(parent) {
+        if parent == cur || in_loop[parent.index()] {
             break;
         }
-        let mut block_barrier = false;
+        if !saw_barrier {
+            let preds = cfg.preds(cur).iter().copied().filter(|b| cur != lp.header || !in_loop[b.index()]);
+            saw_barrier = paths_have_spec_barrier(body, cfg, parent, preds);
+        }
         for &inst in body.blocks[parent].insts.iter().rev() {
             match body.insts[inst] {
-                InstData::Call { .. }
-                | InstData::TailCall { .. }
-                | InstData::Invoke { .. }
-                | InstData::AtomicLoad { .. }
-                | InstData::AtomicStore { .. }
-                | InstData::AtomicRmw { .. }
-                | InstData::AtomicCas { .. }
-                | InstData::Fence { .. } => {
-                    block_barrier = true;
-                }
+                data if is_spec_barrier(data) => saw_barrier = true,
                 InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
                     let (root, base) = root_of(body, addr, i64::from(offset));
                     let stable =
                         matches!(root, Root::Slot(_)) || matches!(root, Root::Value(v) if memory.noalias_param_bytes(v, noalias).is_some());
-                    if (!saw_barrier && !block_barrier) || stable {
+                    if !saw_barrier || stable {
                         derefs.push((
                             Loc {
                                 root,
@@ -918,7 +1104,7 @@ fn collect_dom_derefs(
                     let (root, base) = root_of(body, args[1], i64::from(offset));
                     let stable =
                         matches!(root, Root::Slot(_)) || matches!(root, Root::Value(v) if memory.noalias_param_bytes(v, noalias).is_some());
-                    if (!saw_barrier && !block_barrier) || stable {
+                    if !saw_barrier || stable {
                         derefs.push((
                             Loc {
                                 root,
@@ -935,25 +1121,12 @@ fn collect_dom_derefs(
                 return;
             }
         }
-        if block_barrier {
-            saw_barrier = true;
-        }
         cur = parent;
     }
 }
 
-fn loop_writes(module: &Module, body: &Body, lp: &Loop, memory: &Memory, readonly: &DenseBitSet<FuncId>) -> Writes {
-    let mut writes = Writes {
-        slot_head: IndexVec::from_elem_n(u32::MAX, body.slots.len()),
-        slot_next: Vec::new(),
-        slot_locs: Vec::new(),
-        escaped_slot_locs: Vec::new(),
-        data_locs: Vec::new(),
-        value_locs: Vec::new(),
-        calls: false,
-        hot_calls: false,
-        unknown: false,
-    };
+fn loop_writes_into(module: &Module, body: &Body, lp: &Loop, memory: &Memory, readonly: &[bool], writes: &mut Writes) {
+    writes.reset(body.slots.len());
     for block in &lp.blocks {
         let cold = body.blocks[*block].cold;
         for inst in &body.blocks[*block].insts {
@@ -989,16 +1162,15 @@ fn loop_writes(module: &Module, body: &Body, lp: &Loop, memory: &Memory, readonl
             }
         }
     }
-    writes
 }
 
 struct Hoist<'a> {
     module: &'a Module,
     memory: &'a Memory,
     noalias: &'a [Option<u32>],
-    writes: Writes,
+    writes: &'a Writes,
     dom_derefs: &'a [(Loc, u32)],
-    dom_nonnull: &'a DenseBitSet<Value>,
+    dom_nonnull: &'a [bool],
 }
 
 impl Hoist<'_> {
@@ -1025,9 +1197,9 @@ impl Hoist<'_> {
             }
         }
         let mut dereferenceable = match root {
-            Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot].size),
+            Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[StackSlot::new(slot as usize)].size),
             Root::Data(data) if readonly_data => {
-                let resolved = self.module.resolve_data_alias(data);
+                let resolved = self.module.resolve_data_alias(nanorust_ir::DataId(data));
                 let data_len = match &self.module.datas[resolved].init {
                     Some(DataInit::Zeros(n)) => *n,
                     Some(DataInit::Bytes { bytes, .. }) => bytes.len() as u64,
@@ -1036,8 +1208,7 @@ impl Hoist<'_> {
                 base >= 0 && (base as u64).checked_add(u64::from(ty.bytes())).is_some_and(|end| end <= data_len)
             }
             Root::Value(v) => {
-                v.index() < self.dom_nonnull.domain_size()
-                    && self.dom_nonnull.contains(v)
+                self.dom_nonnull.get(v.index()).copied().unwrap_or(false)
                     && self.memory.noalias_param_bytes(v, self.noalias).is_some_and(|bytes| {
                         base >= 0
                             && (base as u64)
@@ -1092,23 +1263,61 @@ impl Hoist<'_> {
 }
 
 struct LicmScratch {
-    defined_in: IndexVec<Value, Block>,
-    in_loop: DenseBitSet<Block>,
-    hoisted: DenseBitSet<Value>,
+    loops: Vec<Loop>,
+    find_work: Vec<Block>,
+    slot_owner: Vec<u32>,
+    escaped_all: Vec<bool>,
+    escape_blocks: Vec<Vec<Block>>,
+    call_arg_blocks: Vec<Vec<Block>>,
+    mem_base: LoopMemoryBase,
+    loop_mem: Memory,
+    reaches: Vec<bool>,
+    reach_work: Vec<Block>,
+    early_slots: Vec<bool>,
+    defined_in: Vec<u32>,
+    in_loop: Vec<bool>,
+    hoisted: Vec<bool>,
     ordered_blocks: Vec<Block>,
-    dom_nonnull: DenseBitSet<Value>,
+    dom_nonnull: Vec<bool>,
     dom_derefs: Vec<(Loc, u32)>,
+    candidates: Vec<(Block, Inst)>,
+    trap_deps: Vec<Option<usize>>,
+    selected: Vec<(Block, Inst)>,
+    writes: Writes,
+    select: SelectScratch,
+    moved: Vec<Inst>,
+    moved_flag: Vec<bool>,
+    touched: Vec<Block>,
 }
 
 impl LicmScratch {
     const fn new() -> Self {
         Self {
-            defined_in: IndexVec::new(),
-            in_loop: DenseBitSet::new(),
-            hoisted: DenseBitSet::new(),
+            loops: Vec::new(),
+            find_work: Vec::new(),
+            slot_owner: Vec::new(),
+            escaped_all: Vec::new(),
+            escape_blocks: Vec::new(),
+            call_arg_blocks: Vec::new(),
+            mem_base: LoopMemoryBase::empty(),
+            loop_mem: Memory::empty(),
+            reaches: Vec::new(),
+            reach_work: Vec::new(),
+            early_slots: Vec::new(),
+            defined_in: Vec::new(),
+            in_loop: Vec::new(),
+            hoisted: Vec::new(),
             ordered_blocks: Vec::new(),
-            dom_nonnull: DenseBitSet::new(),
+            dom_nonnull: Vec::new(),
             dom_derefs: Vec::new(),
+            candidates: Vec::new(),
+            trap_deps: Vec::new(),
+            selected: Vec::new(),
+            writes: Writes::empty(),
+            select: SelectScratch::new(),
+            moved: Vec::new(),
+            moved_flag: Vec::new(),
+            touched: Vec::new(),
         }
     }
 }
@@ -1121,86 +1330,120 @@ fn round(
     module: &Module,
     body: &mut Body,
     noalias: &[Option<u32>],
-    readonly: &DenseBitSet<FuncId>,
-    nocapture: &IndexSlice<FuncId, u64>,
-) -> (bool, bool) {
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+) -> (bool, bool, bool) {
     let cfg = crate::cfg::borrow_cfg(body);
-    let loops = find_loops(body, &cfg);
-    if loops.is_empty() {
-        return (false, false);
-    }
-    let mut escape_blocks: IndexVec<StackSlot, Vec<Block>> = IndexVec::from_elem_n(Vec::new(), body.slots.len());
-    let mut call_arg_blocks: IndexVec<StackSlot, Vec<Block>> = IndexVec::from_elem_n(Vec::new(), body.slots.len());
-    let (slot_owner, escaped_all) = escapes_with_owners_nc(
-        body,
-        &cfg,
-        nocapture,
-        &mut |slot, block| {
-            let list = &mut escape_blocks[slot];
-            if list.last().copied() != Some(block) {
-                list.push(block);
-            }
-        },
-        &mut |slot, block| {
-            let list = &mut call_arg_blocks[slot];
-            if list.last().copied() != Some(block) {
-                list.push(block);
-            }
-        },
-    );
-    let has_any_escape = !escaped_all.is_empty() || call_arg_blocks.iter().any(|v| !v.is_empty());
-    let mem_base = LoopMemoryBase::new(module, body, &cfg, noalias, slot_owner, has_any_escape);
-
     LICM_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
         let LicmScratch {
+            loops,
+            find_work,
+            slot_owner,
+            escaped_all,
+            escape_blocks,
+            call_arg_blocks,
+            mem_base,
+            loop_mem,
+            reaches,
+            reach_work,
+            early_slots,
             defined_in,
             in_loop,
             hoisted,
             ordered_blocks,
             dom_nonnull,
             dom_derefs,
+            candidates,
+            trap_deps,
+            selected,
+            writes,
+            select,
+            moved,
+            moved_flag,
+            touched,
         } = &mut *sc;
+        let mut loop_count = 0usize;
+        find_loops_into(body, &cfg, loops, &mut loop_count, in_loop, find_work);
+        if loop_count == 0 {
+            return (false, false, false);
+        }
+        let nslots = body.slots.len();
+        if escape_blocks.len() < nslots {
+            escape_blocks.resize_with(nslots, Vec::new);
+            call_arg_blocks.resize_with(nslots, Vec::new);
+        }
+        for i in 0..nslots {
+            escape_blocks[i].clear();
+            call_arg_blocks[i].clear();
+        }
+        escapes_with_owners_nc_into(
+            body,
+            &cfg,
+            nocapture,
+            &mut |slot, block| {
+                let list = &mut escape_blocks[slot as usize];
+                if list.last().copied() != Some(block) {
+                    list.push(block);
+                }
+            },
+            &mut |slot, block| {
+                let list = &mut call_arg_blocks[slot as usize];
+                if list.last().copied() != Some(block) {
+                    list.push(block);
+                }
+            },
+            slot_owner,
+            escaped_all,
+        );
+        let has_any_escape = escaped_all.iter().any(|&e| e) || call_arg_blocks[..nslots].iter().any(|v| !v.is_empty());
+        mem_base.rebuild(module, body, &cfg, noalias, nocapture, slot_owner, has_any_escape);
         defined_in.clear();
-        defined_in.resize(body.values.len(), NO_BLOCK);
+        defined_in.resize(body.values.len(), u32::MAX);
         for block in &body.layout {
-            for &param in &body.blocks[*block].params {
-                defined_in[param] = *block;
+            for param in &body.blocks[*block].params {
+                defined_in[param.index()] = block.0;
             }
             for inst in &body.blocks[*block].insts {
-                for &result in body.inst_results(*inst) {
-                    defined_in[result] = *block;
+                for result in body.inst_results(*inst) {
+                    defined_in[result.index()] = block.0;
                 }
             }
         }
-        in_loop.clear_to(body.blocks.len());
-        hoisted.clear_to(body.values.len());
+        in_loop.clear();
+        in_loop.resize(body.blocks.len(), false);
+        hoisted.clear();
+        hoisted.resize(body.values.len(), false);
         ordered_blocks.clear();
         let mut changed = false;
-        for lp in &loops {
+        let mut non_const = false;
+        for lp in &loops[..loop_count] {
             for block in &lp.blocks {
-                in_loop.insert(*block);
+                in_loop[block.index()] = true;
             }
-            let reaches = blocks_reaching_loop(body, &cfg, lp);
-            let mut early_slots = DenseBitSet::new_empty(escape_blocks.len());
-            for ((slot, esc), carg) in escape_blocks.iter_enumerated().zip(call_arg_blocks.iter()) {
-                if esc.iter().any(|block| reaches.contains(*block)) || carg.iter().any(|block| in_loop.contains(*block)) {
-                    early_slots.insert(slot);
-                }
+            blocks_reaching_loop_into(body, &cfg, lp, reaches, reach_work);
+            early_slots.clear();
+            for i in 0..nslots {
+                let esc = escape_blocks[i].iter().any(|block| reaches[block.index()])
+                    || call_arg_blocks[i].iter().any(|block| in_loop[block.index()]);
+                early_slots.push(esc);
             }
-            let memory = mem_base.for_loop(early_slots, &reaches, body, &cfg, noalias);
+            mem_base.for_loop_into(early_slots, reaches, in_loop, body, &cfg, noalias, nocapture, loop_mem);
+            let memory = &*loop_mem;
             ordered_blocks.clear();
             ordered_blocks.extend_from_slice(&lp.blocks);
-            ordered_blocks.sort_unstable_by_key(|&b| cfg.order[b]);
-            let mut candidates: Vec<(Block, Inst)> = Vec::new();
-            let mut trap_deps: Vec<Option<usize>> = Vec::new();
+            ordered_blocks.sort_unstable_by_key(|b| cfg.order[*b]);
+            candidates.clear();
+            trap_deps.clear();
             collect_dom_nonnull(body, &cfg, lp, noalias, dom_nonnull);
-            collect_dom_derefs(body, &cfg, lp, in_loop, &memory, noalias, dom_derefs);
+            collect_dom_derefs(body, &cfg, lp, in_loop, memory, noalias, dom_derefs);
+            loop_writes_into(module, body, lp, memory, readonly, writes);
             let hoist = Hoist {
                 module,
-                memory: &memory,
+                memory,
                 noalias,
-                writes: loop_writes(module, body, lp, &memory, readonly),
+                writes,
                 dom_derefs,
                 dom_nonnull,
             };
@@ -1223,9 +1466,9 @@ fn round(
                     }
                     let mut invariant = true;
                     body.for_each_arg(*inst, |value| {
-                        let block_of = defined_in.get(value).copied().unwrap_or(NO_BLOCK);
-                        let inside = block_of != NO_BLOCK && in_loop.contains(block_of);
-                        if inside && !(value.index() < hoisted.domain_size() && hoisted.contains(value)) {
+                        let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
+                        let inside = block_of != u32::MAX && in_loop[block_of as usize];
+                        if inside && !hoisted.get(value.index()).copied().unwrap_or(false) {
                             invariant = false;
                         }
                     });
@@ -1243,34 +1486,46 @@ fn round(
                         trap_deps.push(None);
                     }
                     for result in body.inst_results(*inst) {
-                        hoisted.insert(*result);
+                        hoisted[result.index()] = true;
                     }
                     candidates.push((*block, *inst));
                 }
             }
-            for &(_, inst) in &candidates {
+            for &(_, inst) in candidates.iter() {
                 for &result in body.inst_results(inst) {
-                    hoisted.remove(result);
+                    hoisted[result.index()] = false;
                 }
             }
-            let candidates = select_candidates(body, lp, in_loop, defined_in, hoist.writes.hot_calls, &candidates, &trap_deps);
-            if candidates.is_empty() {
+            select_candidates_into(
+                body,
+                lp,
+                in_loop,
+                defined_in,
+                hoist.writes.hot_calls,
+                candidates,
+                trap_deps,
+                select,
+                selected,
+            );
+            if selected.is_empty() {
                 if let Some(pre) = existing_preheader(body, &cfg, lp, in_loop)
                     && (promote(
                         body,
-                        &memory,
+                        &cfg,
+                        memory,
                         lp,
                         in_loop,
-                        pre,
+                        Some(pre),
                         defined_in,
                         noalias,
+                        nounwind,
                         hoist.dom_nonnull,
                         hoist.dom_derefs,
                     ) || forward_loop_loads(
                         module,
                         body,
                         &cfg,
-                        &memory,
+                        memory,
                         lp,
                         in_loop,
                         pre,
@@ -1279,59 +1534,97 @@ fn round(
                         noalias,
                         hoist.dom_nonnull,
                         hoist.dom_derefs,
-                    ) || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
+                    ) || countdown_iv(body, &cfg, lp, in_loop, pre)
+                        || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
                 {
                     for block in &lp.blocks {
-                        in_loop.remove(*block);
+                        in_loop[block.index()] = false;
                     }
-                    return (true, true);
+                    return (true, true, true);
+                }
+                if existing_preheader(body, &cfg, lp, in_loop).is_none()
+                    && promote(
+                        body,
+                        &cfg,
+                        memory,
+                        lp,
+                        in_loop,
+                        None,
+                        defined_in,
+                        noalias,
+                        nounwind,
+                        hoist.dom_nonnull,
+                        hoist.dom_derefs,
+                    )
+                    && make_preheader(body, lp, in_loop)
+                {
+                    for block in &lp.blocks {
+                        in_loop[block.index()] = false;
+                    }
+                    return (true, true, true);
                 }
                 for block in &lp.blocks {
-                    in_loop.remove(*block);
+                    in_loop[block.index()] = false;
                 }
                 continue;
             }
             let Some(pre) = existing_preheader(body, &cfg, lp, in_loop) else {
                 if make_preheader(body, lp, in_loop) {
+                    let any_non_const = selected
+                        .iter()
+                        .any(|&(_, inst)| !matches!(body.insts[inst], InstData::Iconst { .. }));
                     for block in &lp.blocks {
-                        in_loop.remove(*block);
+                        in_loop[block.index()] = false;
                     }
-                    return (true, true);
+                    return (true, true, any_non_const);
                 }
                 for block in &lp.blocks {
-                    in_loop.remove(*block);
+                    in_loop[block.index()] = false;
                 }
                 continue;
             };
-            let moved: Vec<Inst> = candidates.iter().map(|(_, inst)| *inst).collect();
-            let mut moved_flag = DenseBitSet::new_empty(body.insts.len());
-            let mut touched: Vec<Block> = Vec::new();
-            for (block, inst) in &candidates {
-                if moved_flag.insert(*inst) && !touched.contains(block) {
-                    touched.push(*block);
+            moved.clear();
+            moved.extend(selected.iter().map(|(_, inst)| *inst));
+            if moved_flag.len() < body.insts.len() {
+                moved_flag.resize(body.insts.len(), false);
+            }
+            touched.clear();
+            for (block, inst) in selected.iter() {
+                if !moved_flag[inst.index()] {
+                    moved_flag[inst.index()] = true;
+                    if !touched.contains(block) {
+                        touched.push(*block);
+                    }
                 }
-                for result in body.inst_results(*inst).to_vec() {
-                    defined_in[result] = pre;
+                for &result in body.inst_results(*inst) {
+                    defined_in[result.index()] = pre.0;
                 }
             }
-            for block in touched {
-                body.blocks[block].insts.retain(|candidate| !moved_flag.contains(*candidate));
+            for &block in touched.iter() {
+                body.blocks[block].insts.retain(|candidate| !moved_flag[candidate.index()]);
+            }
+            for &(_, inst) in selected.iter() {
+                moved_flag[inst.index()] = false;
+            }
+            if moved.iter().any(|&inst| !matches!(body.insts[inst], InstData::Iconst { .. })) {
+                non_const = true;
             }
             let insts = &mut body.blocks[pre].insts;
             let term = insts.pop().expect("preheader has a terminator");
-            insts.extend(moved);
+            insts.extend(moved.iter().copied());
             insts.push(term);
             changed = true;
             for block in &lp.blocks {
-                in_loop.remove(*block);
+                in_loop[block.index()] = false;
             }
         }
-        (changed, changed)
+        (changed, non_const, non_const)
     })
 }
 
 #[derive(Clone, Copy)]
 struct Access {
+    block: Block,
     inst: Inst,
     addr: Value,
     offset: i32,
@@ -1341,37 +1634,42 @@ struct Access {
     loc: Loc,
 }
 
-fn blocks_reaching_loop(body: &Body, cfg: &Cfg, lp: &Loop) -> DenseBitSet<Block> {
-    let mut reaches = DenseBitSet::new_empty(body.blocks.len());
-    let mut work: Vec<Block> = lp.blocks.clone();
+fn blocks_reaching_loop_into(body: &Body, cfg: &Cfg, lp: &Loop, reaches: &mut Vec<bool>, work: &mut Vec<Block>) {
+    reaches.clear();
+    reaches.resize(body.blocks.len(), false);
+    work.clear();
+    work.extend_from_slice(&lp.blocks);
     while let Some(block) = work.pop() {
-        if !reaches.insert(block) {
+        if reaches[block.index()] {
             continue;
         }
+        reaches[block.index()] = true;
         for &pred in cfg.preds(block) {
-            if !reaches.contains(pred) {
+            if !reaches[pred.index()] {
                 work.push(pred);
             }
         }
     }
-    reaches
 }
 
 #[allow(clippy::too_many_arguments)]
 fn promote(
     body: &mut Body,
+    cfg: &Cfg,
     memory: &Memory,
     lp: &Loop,
-    in_loop: &DenseBitSet<Block>,
-    pre: Block,
-    defined_in: &IndexSlice<Value, Block>,
+    in_loop: &[bool],
+    pre: Option<Block>,
+    defined_in: &[u32],
     noalias: &[Option<u32>],
-    dom_nonnull: &DenseBitSet<Value>,
+    nounwind: &[bool],
+    dom_nonnull: &[bool],
     dom_derefs: &[(Loc, u32)],
 ) -> bool {
     let mut accesses: Vec<Access> = Vec::new();
     let mut memops: Vec<(Loc, Option<Loc>)> = Vec::new();
     let mut has_calls = false;
+    let mut may_unwind = false;
     for block in &lp.blocks {
         for inst in &body.blocks[*block].insts {
             let (addr, offset, ty, flags, store) = match body.insts[*inst] {
@@ -1385,8 +1683,9 @@ fn promote(
                     memops.push((mem_span(body, args[0], args[2]), None));
                     continue;
                 }
-                InstData::Call { .. } | InstData::TailCall { .. } => {
+                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => {
                     has_calls = true;
+                    may_unwind |= call_may_unwind(callee, nounwind);
                     continue;
                 }
                 InstData::Invoke { .. }
@@ -1407,6 +1706,7 @@ fn promote(
                 size: ty.bytes(),
             };
             accesses.push(Access {
+                block: *block,
                 inst: *inst,
                 addr,
                 offset,
@@ -1418,16 +1718,17 @@ fn promote(
         }
     }
 
-    let mut slot_head: IndexVec<StackSlot, u32> = IndexVec::from_elem_n(u32::MAX, body.slots.len());
+    let mut slot_head: Vec<u32> = vec![u32::MAX; body.slots.len()];
     let mut slot_next: Vec<u32> = vec![u32::MAX; accesses.len()];
     let mut escaped_slot_accesses: Vec<usize> = Vec::new();
     let mut other_accesses: Vec<usize> = Vec::new();
     for (idx, access) in accesses.iter().enumerate() {
         match access.loc.root {
             Root::Slot(s) => {
-                slot_next[idx] = slot_head[s];
-                slot_head[s] = idx as u32;
-                if s.index() < memory.escaped.domain_size() && memory.escaped.contains(s) {
+                let si = s as usize;
+                slot_next[idx] = slot_head[si];
+                slot_head[si] = idx as u32;
+                if memory.escaped.get(si).copied().unwrap_or(false) {
                     escaped_slot_accesses.push(idx);
                 }
             }
@@ -1435,12 +1736,15 @@ fn promote(
         }
     }
     let invariant = |value: Value| -> bool {
-        let block_of = defined_in.get(value).copied().unwrap_or(NO_BLOCK);
-        block_of == NO_BLOCK || !in_loop.contains(block_of)
+        let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
+        block_of == u32::MAX || !in_loop[block_of as usize]
     };
-    let mut tested = DenseBitSet::new_empty(accesses.len());
+    let mut tested: Vec<bool> = vec![false; accesses.len()];
     for (cand_idx, candidate) in accesses.iter().enumerate() {
-        if tested.contains(cand_idx) || !invariant(candidate.addr) {
+        if tested[cand_idx] || !invariant(candidate.addr) {
+            continue;
+        }
+        if has_calls && memory.call_observes(candidate.loc, may_unwind) {
             continue;
         }
         let same = |other: &Access| other.loc == candidate.loc && other.ty == candidate.ty;
@@ -1449,19 +1753,19 @@ fn promote(
         let mut aliased = false;
         match candidate.loc.root {
             Root::Slot(slot) => {
-                let size = i64::from(body.slots[slot].size);
+                let size = i64::from(body.slots[StackSlot::new(slot as usize)].size);
                 if candidate.loc.offset < 0 || candidate.loc.offset + i64::from(candidate.ty.bytes()) > size {
                     continue;
                 }
-                if has_calls && memory.escaped.contains(slot) {
+                if !memory.escaped[slot as usize] && candidate.loc.offset == 0 && size == i64::from(candidate.ty.bytes()) {
                     continue;
                 }
-                let mut cur = slot_head[slot];
+                let mut cur = slot_head[slot as usize];
                 while cur != u32::MAX {
                     let i = cur as usize;
                     let other = accesses[i];
                     if same(&other) {
-                        tested.insert(i);
+                        tested[i] = true;
                         has_store |= other.store;
                         group.push(other);
                     } else if memory.may_alias(other.loc, candidate.loc) {
@@ -1477,13 +1781,10 @@ fn promote(
                 }
             }
             Root::Value(v) => {
-                if has_calls && memory.call_clobbers(candidate.loc) {
-                    continue;
-                }
                 for &i in &other_accesses {
                     let other = accesses[i];
                     if same(&other) {
-                        tested.insert(i);
+                        tested[i] = true;
                         has_store |= other.store;
                         group.push(other);
                     } else if memory.may_alias(other.loc, candidate.loc) {
@@ -1493,8 +1794,9 @@ fn promote(
                 if !has_store || aliased {
                     continue;
                 }
-                if let Some(s) = memory.slot_of_value(v) {
-                    let mut cur = slot_head[s];
+                let s = memory.slot_of_value(v);
+                if s != crate::alias::NO_OWNER {
+                    let mut cur = slot_head[s as usize];
                     while cur != u32::MAX {
                         if memory.may_alias(accesses[cur as usize].loc, candidate.loc) {
                             aliased = true;
@@ -1516,8 +1818,7 @@ fn promote(
         }
         let mut needs_dirty = false;
         if let Root::Value(v) = candidate.loc.root {
-            let deref_before = (v.index() < dom_nonnull.domain_size()
-                && dom_nonnull.contains(v)
+            let deref_before = (dom_nonnull.get(v.index()).copied().unwrap_or(false)
                 && memory.noalias_param_bytes(v, noalias).is_some_and(|bytes| {
                     candidate.loc.offset >= 0
                         && (candidate.loc.offset as u64)
@@ -1561,8 +1862,29 @@ fn promote(
             }
             if uncond_header_store {
                 needs_dirty = false;
+            } else if !group.iter().any(|a| !a.store) {
+                let mut dominates_all_latches = false;
+                for a in &group {
+                    if a.store
+                        && cfg
+                            .preds(lp.header)
+                            .iter()
+                            .copied()
+                            .filter(|p| in_loop[p.index()])
+                            .all(|latch| cfg.dominates(a.block, latch))
+                    {
+                        dominates_all_latches = true;
+                        break;
+                    }
+                }
+                if !dominates_all_latches {
+                    continue;
+                }
             }
         }
+        let Some(pre) = pre else {
+            return true;
+        };
         let align_log2 = group.iter().map(|access| access.flags.align_log2).min().expect("non-empty group");
         let outer = MemFlags {
             align_log2,
@@ -1664,7 +1986,7 @@ fn promote(
         for block in &lp.blocks {
             let Some(term) = body.terminator(*block) else { continue };
             crate::cfg::for_each_successor(body, term, |call| {
-                if !in_loop.contains(body.block_calls[call].block) {
+                if !in_loop[body.block_calls[call].block.index()] {
                     exits.push(call);
                 }
             });
@@ -1768,12 +2090,12 @@ fn forward_loop_loads(
     cfg: &Cfg,
     memory: &Memory,
     lp: &Loop,
-    in_loop: &DenseBitSet<Block>,
+    in_loop: &[bool],
     pre: Block,
-    defined_in: &IndexSlice<Value, Block>,
-    readonly: &DenseBitSet<FuncId>,
+    defined_in: &[u32],
+    readonly: &[bool],
     noalias: &[Option<u32>],
-    dom_nonnull: &DenseBitSet<Value>,
+    dom_nonnull: &[bool],
     dom_derefs: &[(Loc, u32)],
 ) -> bool {
     if body.blocks[lp.header].catch || cfg.edges_in[lp.header] != 2 {
@@ -1790,7 +2112,7 @@ fn forward_loop_loads(
     } else {
         return false;
     };
-    if !in_loop.contains(latch) {
+    if !in_loop[latch.index()] {
         return false;
     }
     let pre_term = match body.terminator(pre) {
@@ -1824,27 +2146,32 @@ fn forward_loop_loads(
         return false;
     }
     let mut stores: Vec<(Block, Inst, Loc, Type, Value)> = Vec::new();
+    let mut volatile_locs: Vec<Loc> = Vec::new();
     let mut has_calls = false;
     for &block in &lp.blocks {
         for &inst in &body.blocks[block].insts {
             match body.insts[inst] {
                 InstData::Store { flags, offset, args } => {
-                    if flags.volatile {
-                        return false;
-                    }
                     let ty = body.value_type(args[0]);
                     let (root, base) = root_of(body, args[1], i64::from(offset));
-                    stores.push((
-                        block,
-                        inst,
-                        Loc {
-                            root,
-                            offset: base,
-                            size: ty.bytes(),
-                        },
-                        ty,
-                        args[0],
-                    ));
+                    let loc = Loc {
+                        root,
+                        offset: base,
+                        size: ty.bytes(),
+                    };
+                    if flags.volatile {
+                        volatile_locs.push(loc);
+                        continue;
+                    }
+                    stores.push((block, inst, loc, ty, args[0]));
+                }
+                InstData::Load { ty, flags, offset, addr } if flags.volatile => {
+                    let (root, base) = root_of(body, addr, i64::from(offset));
+                    volatile_locs.push(Loc {
+                        root,
+                        offset: base,
+                        size: ty.bytes(),
+                    });
                 }
                 InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
                     if !is_readonly_call(module, readonly, body.insts[inst]) {
@@ -1859,7 +2186,6 @@ fn forward_loop_loads(
                 | InstData::AtomicRmw { .. }
                 | InstData::AtomicCas { .. }
                 | InstData::Fence { .. } => return false,
-                InstData::Load { flags, .. } if flags.volatile => return false,
                 _ => {}
             }
         }
@@ -1868,8 +2194,8 @@ fn forward_loop_loads(
         return false;
     }
     let invariant = |value: Value| -> bool {
-        let block_of = defined_in.get(value).copied().unwrap_or(NO_BLOCK);
-        block_of == NO_BLOCK || !in_loop.contains(block_of)
+        let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
+        block_of == u32::MAX || !in_loop[block_of as usize]
     };
     let header_insts = body.blocks[lp.header].insts.clone();
     let header_has_mem_write = header_insts.iter().any(|i| {
@@ -1905,10 +2231,11 @@ fn forward_loop_loads(
             {
                 let (root, base) = root_of(body, addr, i64::from(offset));
                 let mut dereferenceable = match root {
-                    Root::Slot(slot) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[slot].size),
+                    Root::Slot(slot) => {
+                        base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots[StackSlot::new(slot as usize)].size)
+                    }
                     Root::Value(v) => {
-                        v.index() < dom_nonnull.domain_size()
-                            && dom_nonnull.contains(v)
+                        dom_nonnull.get(v.index()).copied().unwrap_or(false)
                             && memory.noalias_param_bytes(v, noalias).is_some_and(|bytes| {
                                 base >= 0
                                     && (base as u64)
@@ -1944,6 +2271,9 @@ fn forward_loop_loads(
                     continue;
                 }
                 if has_calls && memory.call_clobbers(loc) {
+                    continue;
+                }
+                if volatile_locs.iter().any(|&vl| memory.may_alias(loc, vl)) {
                     continue;
                 }
                 let mut matched_store: Option<(Block, Inst, Value)> = None;
@@ -2011,7 +2341,7 @@ fn forward_loop_loads(
             .insts
             .retain(|i| !removed.iter().any(|&(b, ri)| b == scan_block && ri == *i));
     }
-    let mut repl = crate::util::Repl::new(body);
+    let mut repl = crate::util::borrow_repl(body);
     for (old_val, phi) in pairs {
         repl.set(old_val, phi);
     }
@@ -2019,7 +2349,199 @@ fn forward_loop_loads(
     true
 }
 
-fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &DenseBitSet<Block>, pre: Block) -> bool {
+fn countdown_iv(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block) -> bool {
+    if body.blocks[lp.header].catch || cfg.edges_in[lp.header] != 2 {
+        return false;
+    }
+    let preds = cfg.preds(lp.header);
+    if preds.len() != 2 {
+        return false;
+    }
+    let latch = if preds[0] == pre {
+        preds[1]
+    } else if preds[1] == pre {
+        preds[0]
+    } else {
+        return false;
+    };
+    if !in_loop[latch.index()] {
+        return false;
+    }
+    let Some(pre_term) = body.terminator(pre) else {
+        return false;
+    };
+    if !matches!(body.insts[pre_term], InstData::Jump { .. }) {
+        return false;
+    }
+    let Some(latch_term) = body.terminator(latch) else {
+        return false;
+    };
+    let InstData::Brif {
+        cond,
+        then_dest,
+        else_dest,
+    } = body.insts[latch_term]
+    else {
+        return false;
+    };
+    let then_blk = body.block_calls[then_dest].block;
+    let else_blk = body.block_calls[else_dest].block;
+    let (continue_on_true, latch_call) = if then_blk == lp.header && !in_loop[else_blk.index()] {
+        (true, then_dest)
+    } else if else_blk == lp.header && !in_loop[then_blk.index()] {
+        (false, else_dest)
+    } else {
+        return false;
+    };
+    let mut pre_call = None;
+    crate::cfg::for_each_successor(body, pre_term, |call| {
+        if body.block_calls[call].block == lp.header {
+            pre_call = Some(call);
+        }
+    });
+    let Some(pre_call) = pre_call else {
+        return false;
+    };
+    let nanorust_ir::ValueDef::Result(cmp_inst, 0) = body.values[cond].def else {
+        return false;
+    };
+    let InstData::Icmp {
+        cond: raw_cc,
+        args: cmp_args,
+    } = body.insts[cmp_inst]
+    else {
+        return false;
+    };
+    let header_params = body.blocks[lp.header].params.clone();
+    let mut pre_args = body.block_call_args(pre_call).to_vec();
+    let latch_args = body.block_call_args(latch_call).to_vec();
+    if header_params.len() != pre_args.len() || header_params.len() != latch_args.len() {
+        return false;
+    }
+    let mut matched = None;
+    for (pi, &iv) in header_params.iter().enumerate() {
+        let ty = body.value_type(iv);
+        if !matches!(ty, Type::I32 | Type::I64) {
+            continue;
+        }
+        let Some(c0_raw) = iconst_of(body, pre_args[pi]) else {
+            continue;
+        };
+        let mask = ty.mask();
+        let c0 = c0_raw & mask;
+        let next = latch_args[pi];
+        let nanorust_ir::ValueDef::Result(next_inst, 0) = body.values[next].def else {
+            continue;
+        };
+        let InstData::Binary {
+            op: nanorust_ir::BinaryOp::Iadd,
+            args: add_args,
+        } = body.insts[next_inst]
+        else {
+            continue;
+        };
+        let one_val = if add_args[0] == iv && iconst_of(body, add_args[1]).is_some_and(|k| (k & mask) == 1) {
+            add_args[1]
+        } else if add_args[1] == iv && iconst_of(body, add_args[0]).is_some_and(|k| (k & mask) == 1) {
+            add_args[0]
+        } else {
+            continue;
+        };
+        let (cc, limit_val) = if cmp_args[0] == next {
+            (raw_cc, cmp_args[1])
+        } else if cmp_args[1] == next {
+            let swapped = match raw_cc {
+                nanorust_ir::IntCC::Eq => nanorust_ir::IntCC::Eq,
+                nanorust_ir::IntCC::Ne => nanorust_ir::IntCC::Ne,
+                nanorust_ir::IntCC::Ult => nanorust_ir::IntCC::Ugt,
+                nanorust_ir::IntCC::Ule => nanorust_ir::IntCC::Uge,
+                nanorust_ir::IntCC::Ugt => nanorust_ir::IntCC::Ult,
+                nanorust_ir::IntCC::Uge => nanorust_ir::IntCC::Ule,
+                nanorust_ir::IntCC::Slt => nanorust_ir::IntCC::Sgt,
+                nanorust_ir::IntCC::Sle => nanorust_ir::IntCC::Sge,
+                nanorust_ir::IntCC::Sgt => nanorust_ir::IntCC::Slt,
+                nanorust_ir::IntCC::Sge => nanorust_ir::IntCC::Sle,
+            };
+            (swapped, cmp_args[0])
+        } else {
+            continue;
+        };
+        let Some(limit_raw) = iconst_of(body, limit_val) else {
+            continue;
+        };
+        let limit = limit_raw & mask;
+        if c0 >= limit {
+            continue;
+        }
+        let trips = limit - c0;
+        let cond_ok = if continue_on_true {
+            matches!(cc, nanorust_ir::IntCC::Ult | nanorust_ir::IntCC::Ne)
+                || (cc == nanorust_ir::IntCC::Slt && limit < (1u128 << (ty.bits() - 1)))
+        } else {
+            matches!(cc, nanorust_ir::IntCC::Uge | nanorust_ir::IntCC::Eq)
+                || (cc == nanorust_ir::IntCC::Sge && limit < (1u128 << (ty.bits() - 1)))
+        };
+        if !cond_ok || trips == 0 {
+            continue;
+        }
+        matched = Some((pi, iv, ty, next, next_inst, one_val, trips));
+        break;
+    }
+    let Some((pi, iv, ty, next, next_inst, one_val, trips)) = matched else {
+        return false;
+    };
+    let mut iv_uses = 0u32;
+    let mut next_uses = 0u32;
+    let mut cond_uses = 0u32;
+    for &b in &body.layout {
+        for &inst in &body.blocks[b].insts {
+            body.for_each_arg(inst, |v| {
+                if v == iv {
+                    iv_uses += 1;
+                }
+                if v == next {
+                    next_uses += 1;
+                }
+                if v == cond {
+                    cond_uses += 1;
+                }
+            });
+        }
+    }
+    if iv_uses != 1 || next_uses != 2 || cond_uses != 1 {
+        return false;
+    }
+    let term = body.blocks[pre].insts.pop().expect("preheader terminator");
+    let init_inst = body.append_inst(pre, InstData::Iconst { ty, imm: trips }, &[ty]);
+    let new_init = body.inst_results(init_inst)[0];
+    let zero_inst = body.append_inst(pre, InstData::Iconst { ty, imm: 0 }, &[ty]);
+    let zero_val = body.inst_results(zero_inst)[0];
+    body.blocks[pre].insts.push(term);
+    pre_args[pi] = new_init;
+    set_call(body, pre_call, lp.header, &pre_args);
+    body.insts[next_inst] = InstData::Binary {
+        op: nanorust_ir::BinaryOp::Isub,
+        args: [iv, one_val],
+    };
+    body.insts[cmp_inst] = InstData::Icmp {
+        cond: if continue_on_true {
+            nanorust_ir::IntCC::Ne
+        } else {
+            nanorust_ir::IntCC::Eq
+        },
+        args: [next, zero_val],
+    };
+    if let Some(cmp_pos) = body.blocks[latch].insts.iter().position(|&i| i == cmp_inst)
+        && let Some(next_pos) = body.blocks[latch].insts.iter().position(|&i| i == next_inst)
+        && next_pos + 1 < cmp_pos
+    {
+        body.blocks[latch].insts.remove(next_pos);
+        body.blocks[latch].insts.insert(cmp_pos - 1, next_inst);
+    }
+    true
+}
+
+fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block) -> bool {
     if body.blocks[lp.header].catch || cfg.edges_in[lp.header] != 2 || body.blocks[lp.header].params.len() >= 12 {
         return false;
     }
@@ -2034,7 +2556,7 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &DenseBit
     } else {
         return false;
     };
-    if !in_loop.contains(latch) {
+    if !in_loop[latch.index()] {
         return false;
     }
     let Some(pre_term) = body.terminator(pre) else {
@@ -2227,7 +2749,7 @@ fn strength_reduce_ivs(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &DenseBit
     }
     set_call(body, pre_call, lp.header, &pre_args);
     set_call(body, latch_call, lp.header, &latch_args);
-    let mut repl = crate::util::Repl::new(body);
+    let mut repl = crate::util::borrow_repl(body);
     let mut removed: Vec<Inst> = Vec::with_capacity(matched_insts.len());
     for &(block, inst, tid) in &matched_insts {
         let old = body.inst_results(inst)[0];

@@ -4214,6 +4214,8 @@ pub struct Table {
     pub stencils: Vec<Stencil>,
     index: KeyIndex,
     encoder: Encoder,
+    probe_encoder: Encoder,
+    disp_holes: Vec<Hole>,
     frame: Gpr,
 }
 
@@ -4226,11 +4228,13 @@ impl Default for Table {
 impl Table {
     pub fn new() -> Table {
         Table {
-            bytes: Vec::new(),
-            holes: Vec::new(),
-            stencils: Vec::new(),
+            bytes: Vec::with_capacity(4096),
+            holes: Vec::with_capacity(512),
+            stencils: Vec::with_capacity(256),
             index: KeyIndex::new(),
             encoder: Encoder::new(),
+            probe_encoder: Encoder::new(),
+            disp_holes: Vec::new(),
             frame: Gpr::Rbp,
         }
     }
@@ -4274,7 +4278,7 @@ impl Table {
         let other_code = other.start as usize..other.start as usize + other.len as usize;
         let narrow_code = narrow.start as usize..narrow.start as usize + narrow.len as usize;
         let mut found = [0usize; 4];
-        let mut disp_holes = Vec::new();
+        self.disp_holes.clear();
         let mut viable = narrow.len == other.len && narrow.len as usize + 3 * holes_wide == wide.len as usize;
         if viable {
             for (at, (x, y)) in self.bytes[narrow_code].iter().zip(&self.bytes[other_code]).enumerate() {
@@ -4284,7 +4288,7 @@ impl Table {
                 match (0..4).find(|&k| i32::from(*x) == DISP8_SENTINELS[0][k] && i32::from(*y) == DISP8_SENTINELS[1][k]) {
                     Some(k) => {
                         found[k] += 1;
-                        disp_holes.push(Hole {
+                        self.disp_holes.push(Hole {
                             at: at as u16,
                             kind: HoleKind::Disp8(k as u8),
                         });
@@ -4298,15 +4302,17 @@ impl Table {
             self.holes.truncate(holes_mark);
             return wide;
         }
-        let narrow_holes = self.holes[narrow.holes_start as usize..narrow.holes_start as usize + narrow.holes_len as usize].to_vec();
-        let narrow_bytes = self.bytes[narrow.start as usize..narrow.start as usize + narrow.len as usize].to_vec();
-        self.bytes.truncate(bytes_mark);
-        self.holes.truncate(holes_mark);
-        let start = self.bytes.len() as u32;
-        let holes_start = self.holes.len() as u32;
-        self.bytes.extend_from_slice(&narrow_bytes);
-        self.holes.extend_from_slice(&narrow_holes);
-        self.holes.extend_from_slice(&disp_holes);
+        let narrow_start = narrow.start as usize;
+        let narrow_len = narrow.len as usize;
+        self.bytes.copy_within(narrow_start..narrow_start + narrow_len, bytes_mark);
+        self.bytes.truncate(bytes_mark + narrow_len);
+        let nh_start = narrow.holes_start as usize;
+        let nh_len = narrow.holes_len as usize;
+        self.holes.copy_within(nh_start..nh_start + nh_len, holes_mark);
+        self.holes.truncate(holes_mark + nh_len);
+        let start = bytes_mark as u32;
+        let holes_start = holes_mark as u32;
+        self.holes.extend_from_slice(&self.disp_holes);
         Stencil {
             start,
             len: narrow.len,
@@ -4669,7 +4675,7 @@ impl Table {
         ) || (matches!(shape, Shape::StoreSlotImm | Shape::StoreImm) && b == 0)
             || (matches!(shape, Shape::HomeCmpReg | Shape::HomeCmp32) && b == 12)
         {
-            let mut probe = Encoder::new();
+            self.probe_encoder.clear();
             let mut other = match shape {
                 Shape::ShiftImm => shift_imm(a, b, SHIFT_PROBES[1]),
                 Shape::VectorShiftImm => crate::stencil_vec::vector_shift_imm_insts(a, b, SHIFT_PROBES[1]),
@@ -4690,35 +4696,52 @@ impl Table {
                 other.remove(0);
             }
             for inst in &other {
-                probe.emit(inst);
+                self.probe_encoder.emit(inst);
             }
-            probe.finish().expect("stencils are small");
-            let differs: Vec<usize> = (0..probe.bytes.len())
-                .filter(|&at| probe.bytes[at] != self.encoder.bytes[at])
-                .collect();
+            self.probe_encoder.finish().expect("stencils are small");
+            let mut diff_count = 0usize;
+            let mut diff_first = 0usize;
+            for at in 0..self.probe_encoder.bytes.len() {
+                if self.probe_encoder.bytes[at] != self.encoder.bytes[at] {
+                    if diff_count == 0 {
+                        diff_first = at;
+                    }
+                    diff_count += 1;
+                }
+            }
             assert!(
-                differs.len() == 1 && probe.bytes.len() == self.encoder.bytes.len(),
+                diff_count == 1 && self.probe_encoder.bytes.len() == self.encoder.bytes.len(),
                 "shift amount is one byte"
             );
-            imm8 = Some(differs[0]);
+            imm8 = Some(diff_first);
         } else if matches!(shape, Shape::StoreSlotImm | Shape::StoreImm) && b == 1 {
-            let mut probe = Encoder::new();
+            self.probe_encoder.clear();
             let mut other = store_imm_insts(shape, a, b, IMM16_PROBES[1]);
             if variant & IN_RAX != 0 {
                 other.remove(0);
             }
             for inst in &other {
-                probe.emit(inst);
+                self.probe_encoder.emit(inst);
             }
-            probe.finish().expect("stencils are small");
-            let differs: Vec<usize> = (0..probe.bytes.len())
-                .filter(|&at| probe.bytes[at] != self.encoder.bytes[at])
-                .collect();
+            self.probe_encoder.finish().expect("stencils are small");
+            let mut diff_count = 0usize;
+            let mut diff_first = 0usize;
+            let mut diff_second = 0usize;
+            for at in 0..self.probe_encoder.bytes.len() {
+                if self.probe_encoder.bytes[at] != self.encoder.bytes[at] {
+                    if diff_count == 0 {
+                        diff_first = at;
+                    } else if diff_count == 1 {
+                        diff_second = at;
+                    }
+                    diff_count += 1;
+                }
+            }
             assert!(
-                differs.len() == 2 && differs[1] == differs[0] + 1 && probe.bytes.len() == self.encoder.bytes.len(),
+                diff_count == 2 && diff_second == diff_first + 1 && self.probe_encoder.bytes.len() == self.encoder.bytes.len(),
                 "imm16 is two contiguous bytes"
             );
-            imm16 = Some(differs[0]);
+            imm16 = Some(diff_first);
         }
         let code = &self.encoder.bytes;
         let start = self.bytes.len() as u32;

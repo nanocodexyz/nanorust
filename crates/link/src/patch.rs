@@ -31,6 +31,66 @@ const PATCH_ALWAYS_BYTES: u64 = 32 << 20;
 const OPCODE_JUMP: u8 = 0xe9;
 const UNPLACED: u64 = u64::MAX;
 
+const EM_AARCH64: u16 = 183;
+const R_AARCH64_NONE: u32 = 0;
+const R_AARCH64_ABS64: u32 = 257;
+const R_AARCH64_PREL32: u32 = 261;
+const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
+const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
+const R_AARCH64_LDST8_ABS_LO12_NC: u32 = 278;
+const R_AARCH64_JUMP26: u32 = 282;
+const R_AARCH64_CALL26: u32 = 283;
+const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284;
+const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285;
+const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
+const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
+const R_AARCH64_ADR_GOT_PAGE: u32 = 311;
+const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312;
+const R_AARCH64_GLOB_DAT: u32 = 1025;
+const R_AARCH64_RELATIVE: u32 = 1027;
+const AARCH64_BRANCH_BYTES: u64 = 4;
+const AARCH64_LONG_TRAMPOLINE_BYTES: u64 = 12;
+const AARCH64_BRANCH_RANGE_BYTES: i64 = 1 << 27;
+const AARCH64_ADRP_PAGE_RANGE: i64 = 1 << 20;
+
+const MH_MAGIC_64: u32 = 0xfeed_facf;
+const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+const MH_EXECUTE: u32 = 2;
+const MACHO_HEADER_BYTES: usize = 32;
+const MACHO_SEGMENT_64_BYTES: usize = 72;
+const MACHO_SECTION_64_BYTES: usize = 80;
+const MACHO_LINKEDIT_DATA_BYTES: usize = 16;
+const MACHO_NLIST_64_BYTES: usize = 16;
+const MACHO_PAGE_BYTES: u64 = 0x4000;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_SYMTAB: u32 = 0x02;
+const LC_DYSYMTAB: u32 = 0x0b;
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+const LC_DYLD_INFO: u32 = 0x22;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_FUNCTION_STARTS: u32 = 0x26;
+const LC_DATA_IN_CODE: u32 = 0x29;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+const VM_PROT_READ: u32 = 1;
+const VM_PROT_WRITE: u32 = 2;
+const VM_PROT_EXEC: u32 = 4;
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
+const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
+const CSSLOT_CODEDIRECTORY: u32 = 0;
+const CS_CD_VERSION: u32 = 0x0002_0400;
+const CS_ADHOC: u32 = 0x0000_0002;
+const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
+const CS_HASH_SIZE_SHA256: u8 = 32;
+const CS_HASHTYPE_SHA256: u8 = 2;
+const CS_PAGE_SHIFT: u8 = 12;
+const CS_PAGE_BYTES: usize = 1 << CS_PAGE_SHIFT;
+const CS_SUPERBLOB_HEADER_BYTES: usize = 20;
+const CS_CD_HEADER_BYTES: usize = 88;
+const CS_SIGN_ALIGN_BYTES: u64 = 16;
+
 #[derive(Clone, Copy)]
 enum Resolved {
     Address(u64),
@@ -72,8 +132,220 @@ struct Site<'b> {
     writable: bool,
 }
 
+fn patch_relocation_bytes(machine: u16, kind: u32) -> usize {
+    if machine == EM_AARCH64 {
+        match kind {
+            R_AARCH64_ABS64 => 8,
+            R_AARCH64_NONE => 0,
+            _ => 4,
+        }
+    } else {
+        relocation_bytes(kind)
+    }
+}
+
+fn encode_aarch64_trampoline(at: u64, target: u64) -> Option<([u8; 12], usize)> {
+    if at & 3 != 0 || target & 3 != 0 {
+        return None;
+    }
+    let delta = (target as i64).wrapping_sub(at as i64);
+    let mut out = [0u8; 12];
+    if (-AARCH64_BRANCH_RANGE_BYTES..AARCH64_BRANCH_RANGE_BYTES).contains(&delta) {
+        let insn = 0x1400_0000u32 | (((delta >> 2) as u32) & 0x03ff_ffff);
+        put_u32(&mut out, 0, insn);
+        return Some((out, AARCH64_BRANCH_BYTES as usize));
+    }
+    let page_delta = ((target as i64) & !0xfff).wrapping_sub((at as i64) & !0xfff);
+    let imm21 = page_delta >> 12;
+    if !(-AARCH64_ADRP_PAGE_RANGE..AARCH64_ADRP_PAGE_RANGE).contains(&imm21) {
+        return None;
+    }
+    let immlo = ((imm21 as u32) & 0x3) << 29;
+    let immhi = (((imm21 as u32) >> 2) & 0x7_ffff) << 5;
+    let adrp = 0x9000_0000u32 | immlo | immhi | 16;
+    let lo12 = (target as u32) & 0xfff;
+    let add = 0x9100_0000u32 | (lo12 << 10) | (16 << 5) | 16;
+    let br = 0xd61f_0200u32;
+    put_u32(&mut out, 0, adrp);
+    put_u32(&mut out, 4, add);
+    put_u32(&mut out, 8, br);
+    Some((out, AARCH64_LONG_TRAMPOLINE_BYTES as usize))
+}
+
+fn patch_aarch64_reloc(kind: u32, bytes: &mut [u8], at: usize, place: u64, target: u64, addend: i64) -> Option<()> {
+    let value = (target as i64).wrapping_add(addend);
+    match kind {
+        R_AARCH64_NONE => Some(()),
+        R_AARCH64_ABS64 => {
+            if at.checked_add(8).is_none_or(|end| end > bytes.len()) {
+                return None;
+            }
+            put_u64(bytes, at, value as u64);
+            Some(())
+        }
+        R_AARCH64_PREL32 => {
+            if at.checked_add(4).is_none_or(|end| end > bytes.len()) {
+                return None;
+            }
+            write_i32(bytes, at, value.wrapping_sub(place as i64))
+        }
+        R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
+            if at.checked_add(4).is_none_or(|end| end > bytes.len()) {
+                return None;
+            }
+            let delta = value.wrapping_sub(place as i64);
+            if delta & 3 != 0 || !(-AARCH64_BRANCH_RANGE_BYTES..AARCH64_BRANCH_RANGE_BYTES).contains(&delta) {
+                return None;
+            }
+            let insn = elf::u32_at(bytes, at);
+            let patched = (insn & 0xfc00_0000) | (((delta >> 2) as u32) & 0x03ff_ffff);
+            put_u32(bytes, at, patched);
+            Some(())
+        }
+        R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_ADR_GOT_PAGE => {
+            if at.checked_add(4).is_none_or(|end| end > bytes.len()) {
+                return None;
+            }
+            let page_delta = (value & !0xfff).wrapping_sub((place as i64) & !0xfff);
+            let imm21 = page_delta >> 12;
+            if !(-AARCH64_ADRP_PAGE_RANGE..AARCH64_ADRP_PAGE_RANGE).contains(&imm21) {
+                return None;
+            }
+            let insn = elf::u32_at(bytes, at);
+            let immlo = ((imm21 as u32) & 0x3) << 29;
+            let immhi = (((imm21 as u32) >> 2) & 0x7_ffff) << 5;
+            let patched = (insn & 0x9f00_001f) | immlo | immhi;
+            put_u32(bytes, at, patched);
+            Some(())
+        }
+        R_AARCH64_ADD_ABS_LO12_NC | R_AARCH64_LDST8_ABS_LO12_NC => {
+            if at.checked_add(4).is_none_or(|end| end > bytes.len()) {
+                return None;
+            }
+            let imm12 = ((value as u64) & 0xfff) as u32;
+            let insn = elf::u32_at(bytes, at);
+            put_u32(bytes, at, (insn & !0x003f_fc00) | (imm12 << 10));
+            Some(())
+        }
+        R_AARCH64_LDST16_ABS_LO12_NC => {
+            if at.checked_add(4).is_none_or(|end| end > bytes.len()) || (value & 1) != 0 {
+                return None;
+            }
+            let imm12 = (((value as u64) & 0xfff) >> 1) as u32;
+            let insn = elf::u32_at(bytes, at);
+            put_u32(bytes, at, (insn & !0x003f_fc00) | (imm12 << 10));
+            Some(())
+        }
+        R_AARCH64_LDST32_ABS_LO12_NC => {
+            if at.checked_add(4).is_none_or(|end| end > bytes.len()) || (value & 3) != 0 {
+                return None;
+            }
+            let imm12 = (((value as u64) & 0xfff) >> 2) as u32;
+            let insn = elf::u32_at(bytes, at);
+            put_u32(bytes, at, (insn & !0x003f_fc00) | (imm12 << 10));
+            Some(())
+        }
+        R_AARCH64_LDST64_ABS_LO12_NC | R_AARCH64_LD64_GOT_LO12_NC => {
+            if at.checked_add(4).is_none_or(|end| end > bytes.len()) || (value & 7) != 0 {
+                return None;
+            }
+            let imm12 = (((value as u64) & 0xfff) >> 3) as u32;
+            let insn = elf::u32_at(bytes, at);
+            put_u32(bytes, at, (insn & !0x003f_fc00) | (imm12 << 10));
+            Some(())
+        }
+        R_AARCH64_LDST128_ABS_LO12_NC => {
+            if at.checked_add(4).is_none_or(|end| end > bytes.len()) || (value & 15) != 0 {
+                return None;
+            }
+            let imm12 = (((value as u64) & 0xfff) >> 4) as u32;
+            let insn = elf::u32_at(bytes, at);
+            put_u32(bytes, at, (insn & !0x003f_fc00) | (imm12 << 10));
+            Some(())
+        }
+        _ => None,
+    }
+}
+
 impl Patcher<'_, '_> {
+    fn apply_aarch64(&self, kind: u32, addend: i64, site: Site, target: Target, plan: &mut Dynamics) -> Option<()> {
+        let (resolved, record) = target;
+        let Site {
+            bytes,
+            at,
+            place,
+            writable,
+        } = site;
+        let s = match resolved {
+            Resolved::Address(value) | Resolved::Absolute(value) => value,
+            Resolved::Shared { plt, .. } => plt,
+            Resolved::Zero => 0,
+        };
+        let shared = matches!(resolved, Resolved::Shared { .. });
+        match kind {
+            R_AARCH64_NONE => Some(()),
+            R_AARCH64_ABS64 => match resolved {
+                Resolved::Address(_) => {
+                    if !writable {
+                        return None;
+                    }
+                    let val = (s as i64).wrapping_add(addend);
+                    plan.0.push((place, R_AARCH64_RELATIVE as u64, val));
+                    put_u64(bytes, at, val as u64);
+                    Some(())
+                }
+                Resolved::Shared { dynsym, .. } => {
+                    if !writable || dynsym == state::NONE {
+                        return None;
+                    }
+                    plan.1.push((place, ((dynsym as u64) << 32) | R_AARCH64_ABS64 as u64, addend));
+                    put_u64(bytes, at, 0);
+                    Some(())
+                }
+                _ => patch_aarch64_reloc(kind, bytes, at, place, s, addend),
+            },
+            R_AARCH64_CALL26 | R_AARCH64_JUMP26 => {
+                let target_addr = if shared && s == 0 {
+                    let Resolved::Shared { dynsym, .. } = resolved else {
+                        return None;
+                    };
+                    if dynsym == state::NONE {
+                        return None;
+                    }
+                    self.plt_or_new(record?, dynsym)?
+                } else {
+                    s
+                };
+                patch_aarch64_reloc(kind, bytes, at, place, target_addr, addend)
+            }
+            R_AARCH64_ADR_GOT_PAGE | R_AARCH64_LD64_GOT_LO12_NC => {
+                let got = match record {
+                    Some(rec) => self.got_or_new(rec, resolved)?,
+                    None => match resolved {
+                        Resolved::Address(addr) => self.got_for_address(addr)?,
+                        Resolved::Absolute(val) => self.got_for_const(1, val, Resolved::Absolute(val))?,
+                        Resolved::Zero => self.got_for_const(2, 0, Resolved::Zero)?,
+                        Resolved::Shared { .. } => return None,
+                    },
+                };
+                patch_aarch64_reloc(kind, bytes, at, place, got as u64, addend)
+            }
+            R_AARCH64_PREL32
+            | R_AARCH64_ADR_PREL_PG_HI21
+            | R_AARCH64_ADD_ABS_LO12_NC
+            | R_AARCH64_LDST8_ABS_LO12_NC
+            | R_AARCH64_LDST16_ABS_LO12_NC
+            | R_AARCH64_LDST32_ABS_LO12_NC
+            | R_AARCH64_LDST64_ABS_LO12_NC
+            | R_AARCH64_LDST128_ABS_LO12_NC => patch_aarch64_reloc(kind, bytes, at, place, s, addend),
+            _ => None,
+        }
+    }
+
     fn apply(&self, kind: u32, addend: i64, site: Site, target: Target, plan: &mut Dynamics) -> Option<()> {
+        if self.machine == EM_AARCH64 {
+            return self.apply_aarch64(kind, addend, site, target, plan);
+        }
         let (resolved, record) = target;
         let Site {
             bytes,
@@ -231,6 +503,7 @@ impl Patcher<'_, '_> {
 struct Patcher<'s, 'a> {
     state: &'s State<'a>,
     header: Header,
+    machine: u16,
     got_used: std::cell::Cell<u32>,
     assigned: std::cell::RefCell<FastMap<(u64, u64), u32>>,
     new_slots: std::cell::RefCell<Vec<(u32, Resolved, u64)>>,
@@ -781,13 +1054,13 @@ impl<'s, 'a> Patcher<'s, 'a> {
         let table = object.relocations(section);
         let writable = header.flags & elf::SHF_WRITE != 0;
         let rela_count = table.len() / elf::RELA_BYTES;
-        let can_relax_tls = !self.header.is_shared();
+        let can_relax_tls = !self.header.is_shared() && self.machine == elf::EM_X86_64;
         let mut index = 0;
         while index < rela_count {
             let rela = elf::rela_at(table, index);
             if rela
                 .offset
-                .checked_add(relocation_bytes(rela.kind) as u64)
+                .checked_add(patch_relocation_bytes(self.machine, rela.kind) as u64)
                 .is_none_or(|end| end > header.size)
             {
                 return Err(format!("{}: relocation outside its section", entry.path));
@@ -912,7 +1185,8 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 for index in item.relocation_first..item.relocation_end {
                     let rela = elf::rela_at(table, index as usize);
                     let delta = (rela.offset - item.input as u64) as usize;
-                    if rela.symbol >= object.symbol_count() || delta + relocation_bytes(rela.kind) > item.size as usize {
+                    if rela.symbol >= object.symbol_count() || delta + patch_relocation_bytes(self.machine, rela.kind) > item.size as usize
+                    {
                         return Err(format!("{}: malformed .eh_frame relocation", entry.path));
                     }
                     let target = self.resolve(changed, definitions, cache, owner, rela.symbol)?;
@@ -942,6 +1216,15 @@ impl<'s, 'a> Patcher<'s, 'a> {
     }
 
     fn trampoline(&self, at: u64, slot: u64, target: u64, name: &[u8], patch: &mut Patch) -> Result<(), String> {
+        if self.machine == EM_AARCH64 {
+            let (bytes, len) = encode_aarch64_trampoline(at, target).ok_or("AArch64 trampoline out of range")?;
+            if slot < len as u64 {
+                return Err(format!("{} is too small for a trampoline", String::from_utf8_lossy(name)));
+            }
+            patch.push_write(at, &bytes[..len]);
+            patch.trampolines.push(at);
+            return Ok(());
+        }
         if slot < TRAMPOLINE_BYTES {
             return Err(format!("{} is too small for a trampoline", String::from_utf8_lossy(name)));
         }
@@ -996,7 +1279,12 @@ impl<'s, 'a> Patcher<'s, 'a> {
                         .state
                         .address_by_hash(state::symbol_key(name, b""), state::symbol_check(name, b""))
                 {
-                    self.trampoline(address, TRAMPOLINE_BYTES, target, name, patch)?;
+                    let fallback_slot = if self.machine == EM_AARCH64 {
+                        AARCH64_LONG_TRAMPOLINE_BYTES
+                    } else {
+                        TRAMPOLINE_BYTES
+                    };
+                    self.trampoline(address, fallback_slot, target, name, patch)?;
                     if symtab != state::NONE {
                         patch.symtab_updates.push((symtab, target, sym.size));
                     }
@@ -1021,7 +1309,12 @@ impl<'s, 'a> Patcher<'s, 'a> {
                                 patch.symtab_updates.push((record.symtab, target, sym.size));
                             }
                         } else if let Some((_, address, _, symtab)) = self.state.address_by_hash(hash, check) {
-                            self.trampoline(address, TRAMPOLINE_BYTES, target, name, patch)?;
+                            let fallback_slot = if self.machine == EM_AARCH64 {
+                                AARCH64_LONG_TRAMPOLINE_BYTES
+                            } else {
+                                TRAMPOLINE_BYTES
+                            };
+                            self.trampoline(address, fallback_slot, target, name, patch)?;
                             if symtab != state::NONE {
                                 patch.symtab_updates.push((symtab, target, sym.size));
                             }
@@ -1131,26 +1424,46 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
     }
     patcher.trampolines(changed, &mut patch)?;
     patcher.header.grow_text[2] = patcher.text_used.get();
+    let is_aarch64 = patcher.machine == EM_AARCH64;
     for (stub_addr, got_addr) in patcher.new_plts.borrow().iter().copied() {
-        let disp = got_addr as i64 - (stub_addr as i64 + 6);
-        if !fits_i32(disp) {
-            return Err("synthetic PLT stub displacement out of range".to_string());
+        if is_aarch64 {
+            let page_delta = ((got_addr as i64) & !0xfff).wrapping_sub((stub_addr as i64) & !0xfff);
+            let imm21 = page_delta >> 12;
+            if !(-AARCH64_ADRP_PAGE_RANGE..AARCH64_ADRP_PAGE_RANGE).contains(&imm21) || got_addr & 7 != 0 {
+                return Err("synthetic AArch64 PLT stub displacement out of range".to_string());
+            }
+            let immlo = ((imm21 as u32) & 0x3) << 29;
+            let immhi = (((imm21 as u32) >> 2) & 0x7_ffff) << 5;
+            let lo12 = (got_addr as u32) & 0xfff;
+            let mut stub = [0u8; PLT_STUB_BYTES as usize];
+            put_u32(&mut stub, 0, 0x9000_0000u32 | immlo | immhi | 16);
+            put_u32(&mut stub, 4, 0xf940_0000u32 | ((lo12 >> 3) << 10) | (16 << 5) | 17);
+            put_u32(&mut stub, 8, 0x9100_0000u32 | (lo12 << 10) | (16 << 5) | 16);
+            put_u32(&mut stub, 12, 0xd61f_0220u32);
+            patch.push_write(stub_addr, &stub);
+        } else {
+            let disp = got_addr as i64 - (stub_addr as i64 + 6);
+            if !fits_i32(disp) {
+                return Err("synthetic PLT stub displacement out of range".to_string());
+            }
+            let mut stub = [0xccu8; PLT_STUB_BYTES as usize];
+            stub[0] = 0xff;
+            stub[1] = 0x25;
+            put_u32(&mut stub, 2, disp as i32 as u32);
+            patch.push_write(stub_addr, &stub);
         }
-        let mut stub = [0xccu8; PLT_STUB_BYTES as usize];
-        stub[0] = 0xff;
-        stub[1] = 0x25;
-        put_u32(&mut stub, 2, disp as i32 as u32);
-        patch.push_write(stub_addr, &stub);
     }
+    let rel_kind = if is_aarch64 { R_AARCH64_RELATIVE } else { R_X86_64_RELATIVE };
+    let glob_dat_kind = if is_aarch64 { R_AARCH64_GLOB_DAT } else { R_X86_64_GLOB_DAT };
     for (slot, resolved, offset) in patcher.new_slots.borrow().iter().copied() {
         let at = patcher.header.got_start + slot as u64 * GOT_ENTRY_BYTES;
         let value = match resolved {
             Resolved::Address(value) => {
-                patch.dynamics.0.push((at, R_X86_64_RELATIVE as u64, value as i64));
+                patch.dynamics.0.push((at, rel_kind as u64, value as i64));
                 value
             }
             Resolved::Shared { dynsym, .. } => {
-                patch.dynamics.1.push((at, ((dynsym as u64) << 32) | R_X86_64_GLOB_DAT as u64, 0));
+                patch.dynamics.1.push((at, ((dynsym as u64) << 32) | glob_dat_kind as u64, 0));
                 0
             }
             Resolved::Absolute(value) => value,
@@ -1408,6 +1721,7 @@ pub fn try_patch(
     let mut patcher = Patcher {
         state: &old,
         header: old.header,
+        machine: elf::EM_X86_64,
         got_used: std::cell::Cell::new(old.header.got_slots),
         assigned: std::cell::RefCell::new(FastMap::default()),
         new_slots: std::cell::RefCell::new(Vec::new()),
@@ -1473,6 +1787,9 @@ pub fn try_patch(
         for entry in parsed_entries {
             entries.push(entry?);
         }
+        if let Some(first) = entries.first() {
+            patcher.machine = first.object.machine;
+        }
         mark("patch_parse");
         let mut patch = build(&mut patcher, &mut entries).map_err(|why| format!("{why} ({} objects changed)", changed.len()))?;
         mark("patch_build");
@@ -1536,6 +1853,7 @@ pub fn patch_delta(image: &mut [u8], state_bytes: &[u8], delta_object: &[u8]) ->
     let mut patcher = Patcher {
         state: &old,
         header: old.header,
+        machine: parsed.machine,
         got_used: std::cell::Cell::new(old.header.got_slots),
         assigned: std::cell::RefCell::new(FastMap::default()),
         new_slots: std::cell::RefCell::new(Vec::new()),
@@ -1581,4 +1899,776 @@ pub fn patch_delta(image: &mut [u8], state_bytes: &[u8], delta_object: &[u8]) ->
         trampolines,
         state_edits,
     })
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+const SHA256_IV: [u32; 8] = [
+    0x6a09_e667,
+    0xbb67_ae85,
+    0x3c6e_f372,
+    0xa54f_f53a,
+    0x510e_527f,
+    0x9b05_688c,
+    0x1f83_d9ab,
+    0x5be0_cd19,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, slot) in w.iter_mut().enumerate().take(16) {
+        let at = i * 4;
+        *slot = u32::from_be_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut state = SHA256_IV;
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    for block in blocks {
+        sha256_compress(&mut state, block);
+    }
+    let bit_len = (bytes.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..rest.len()].copy_from_slice(rest);
+    tail[rest.len()] = 0x80;
+    let total = if rest.len() + 9 <= 64 { 64 } else { 128 };
+    tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
+    let first: &[u8; 64] = tail[..64].try_into().expect("sixty-four bytes");
+    sha256_compress(&mut state, first);
+    if total == 128 {
+        let second: &[u8; 64] = tail[64..128].try_into().expect("sixty-four bytes");
+        sha256_compress(&mut state, second);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn put_be_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_be_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn be_u32_at(bytes: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn be_u64_at(bytes: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}
+
+fn macho_name16(bytes: &[u8]) -> &[u8] {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+fn write_name16(dst: &mut [u8], name: &[u8]) {
+    assert_eq!(dst.len(), 16);
+    dst.fill(0);
+    let len = name.len().min(16);
+    dst[..len].copy_from_slice(&name[..len]);
+}
+
+#[derive(Clone, Copy)]
+struct MachoSegment {
+    cmd_offset: usize,
+    vmaddr: u64,
+    fileoff: u64,
+    filesize: u64,
+    is_text: bool,
+    is_linkedit: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MachoCmdInfo {
+    cmd: u32,
+    offset: usize,
+    size: usize,
+}
+
+struct ParsedMacho {
+    filetype: u32,
+    ncmds: u32,
+    sizeofcmds: u32,
+    cmds: Vec<MachoCmdInfo>,
+    segments: Vec<MachoSegment>,
+    first_section_fileoff: u64,
+    symtab_cmd: Option<usize>,
+    code_sig_cmd: Option<usize>,
+}
+
+fn parse_macho_arm64(bytes: &[u8]) -> Result<ParsedMacho, String> {
+    if bytes.len() < MACHO_HEADER_BYTES {
+        return Err("Mach-O image shorter than header".to_string());
+    }
+    let magic = elf::u32_at(bytes, 0);
+    if magic != MH_MAGIC_64 {
+        return Err(format!("expected 64-bit Mach-O magic, got {magic:#x}"));
+    }
+    let cputype = elf::u32_at(bytes, 4);
+    if cputype != CPU_TYPE_ARM64 {
+        return Err(format!("expected arm64 Mach-O cputype, got {cputype:#x}"));
+    }
+    let filetype = elf::u32_at(bytes, 12);
+    let ncmds = elf::u32_at(bytes, 16);
+    let sizeofcmds = elf::u32_at(bytes, 20);
+    let cmds_end = MACHO_HEADER_BYTES
+        .checked_add(sizeofcmds as usize)
+        .filter(|&end| end <= bytes.len())
+        .ok_or("Mach-O load commands exceed image bounds")?;
+    let mut cmds = Vec::with_capacity(ncmds as usize);
+    let mut segments = Vec::new();
+    let mut first_section_fileoff = u64::MAX;
+    let mut symtab_cmd = None;
+    let mut code_sig_cmd = None;
+    let mut cursor = MACHO_HEADER_BYTES;
+    for _ in 0..ncmds {
+        if cursor + 8 > cmds_end {
+            return Err("truncated Mach-O load command header".to_string());
+        }
+        let cmd = elf::u32_at(bytes, cursor);
+        let cmdsize = elf::u32_at(bytes, cursor + 4) as usize;
+        if cmdsize < 8 || cursor + cmdsize > cmds_end {
+            return Err("invalid Mach-O load command size".to_string());
+        }
+        cmds.push(MachoCmdInfo {
+            cmd,
+            offset: cursor,
+            size: cmdsize,
+        });
+        match cmd {
+            LC_SEGMENT_64 => {
+                if cmdsize < MACHO_SEGMENT_64_BYTES {
+                    return Err("truncated LC_SEGMENT_64".to_string());
+                }
+                let segname = macho_name16(&bytes[cursor + 8..cursor + 24]);
+                let vmaddr = elf::u64_at(bytes, cursor + 24);
+                let fileoff = elf::u64_at(bytes, cursor + 40);
+                let filesize = elf::u64_at(bytes, cursor + 48);
+                let nsects = elf::u32_at(bytes, cursor + 64) as usize;
+                if MACHO_SEGMENT_64_BYTES + nsects.saturating_mul(MACHO_SECTION_64_BYTES) > cmdsize {
+                    return Err("LC_SEGMENT_64 section count exceeds cmdsize".to_string());
+                }
+                for s in 0..nsects {
+                    let s_off = cursor + MACHO_SEGMENT_64_BYTES + s * MACHO_SECTION_64_BYTES;
+                    let sect_fileoff = elf::u32_at(bytes, s_off + 48) as u64;
+                    if sect_fileoff != 0 && sect_fileoff < first_section_fileoff {
+                        first_section_fileoff = sect_fileoff;
+                    }
+                }
+                segments.push(MachoSegment {
+                    cmd_offset: cursor,
+                    vmaddr,
+                    fileoff,
+                    filesize,
+                    is_text: segname == b"__TEXT",
+                    is_linkedit: segname == b"__LINKEDIT",
+                });
+            }
+            LC_SYMTAB => {
+                if cmdsize < 24 {
+                    return Err("truncated LC_SYMTAB".to_string());
+                }
+                symtab_cmd = Some(cursor);
+            }
+            LC_CODE_SIGNATURE => {
+                if cmdsize < MACHO_LINKEDIT_DATA_BYTES {
+                    return Err("truncated LC_CODE_SIGNATURE".to_string());
+                }
+                code_sig_cmd = Some(cursor);
+            }
+            _ => {}
+        }
+        cursor += cmdsize;
+    }
+    Ok(ParsedMacho {
+        filetype,
+        ncmds,
+        sizeofcmds,
+        cmds,
+        segments,
+        first_section_fileoff,
+        symtab_cmd,
+        code_sig_cmd,
+    })
+}
+
+fn find_macho_symbol_vmaddr(bytes: &[u8], symtab_cmd: usize, name: &str) -> Result<u64, String> {
+    let symoff = elf::u32_at(bytes, symtab_cmd + 8) as usize;
+    let nsyms = elf::u32_at(bytes, symtab_cmd + 12) as usize;
+    let stroff = elf::u32_at(bytes, symtab_cmd + 16) as usize;
+    let strsize = elf::u32_at(bytes, symtab_cmd + 20) as usize;
+    let sym_end = symoff
+        .checked_add(nsyms.saturating_mul(MACHO_NLIST_64_BYTES))
+        .filter(|&e| e <= bytes.len())
+        .ok_or("Mach-O symtab out of bounds")?;
+    let str_end = stroff
+        .checked_add(strsize)
+        .filter(|&e| e <= bytes.len())
+        .ok_or("Mach-O strtab out of bounds")?;
+    let symtab = &bytes[symoff..sym_end];
+    let strtab = &bytes[stroff..str_end];
+    let target = name.as_bytes();
+    let prefixed = if name.starts_with('_') { None } else { Some(format!("_{name}")) };
+    for i in 0..nsyms {
+        let at = i * MACHO_NLIST_64_BYTES;
+        let strx = elf::u32_at(symtab, at) as usize;
+        let n_type = symtab[at + 4];
+        if (n_type & 0x0e) != 0x0e {
+            continue;
+        }
+        let Some(sym_name) = elf::cstr(strtab, strx) else {
+            continue;
+        };
+        if sym_name == target || prefixed.as_deref().is_some_and(|p| sym_name == p.as_bytes()) {
+            return Ok(elf::u64_at(symtab, at + 8));
+        }
+    }
+    Err(format!("symbol {name} not found in Mach-O symtab"))
+}
+
+struct MachoPatchSegmentSpec<'a> {
+    segname: &'a [u8],
+    sectname: &'a [u8],
+    vmaddr: u64,
+    fileoff: u64,
+    size_bytes: u64,
+    prot: u32,
+    sect_flags: u32,
+    align_log2: u32,
+}
+
+fn build_macho_patch_segment_cmd(spec: &MachoPatchSegmentSpec<'_>) -> Vec<u8> {
+    let cmdsize = (MACHO_SEGMENT_64_BYTES + MACHO_SECTION_64_BYTES) as u32;
+    let mut buf = vec![0u8; cmdsize as usize];
+    put_u32(&mut buf, 0, LC_SEGMENT_64);
+    put_u32(&mut buf, 4, cmdsize);
+    write_name16(&mut buf[8..24], spec.segname);
+    put_u64(&mut buf, 24, spec.vmaddr);
+    put_u64(&mut buf, 32, spec.size_bytes);
+    put_u64(&mut buf, 40, spec.fileoff);
+    put_u64(&mut buf, 48, spec.size_bytes);
+    put_u32(&mut buf, 56, spec.prot);
+    put_u32(&mut buf, 60, spec.prot);
+    put_u32(&mut buf, 64, 1);
+    put_u32(&mut buf, 68, 0);
+    let s = MACHO_SEGMENT_64_BYTES;
+    write_name16(&mut buf[s..s + 16], spec.sectname);
+    write_name16(&mut buf[s + 16..s + 32], spec.segname);
+    put_u64(&mut buf, s + 32, spec.vmaddr);
+    put_u64(&mut buf, s + 40, spec.size_bytes);
+    put_u32(&mut buf, s + 48, spec.fileoff as u32);
+    put_u32(&mut buf, s + 52, spec.align_log2);
+    put_u32(&mut buf, s + 56, 0);
+    put_u32(&mut buf, s + 60, 0);
+    put_u32(&mut buf, s + 64, spec.sect_flags);
+    buf
+}
+
+fn shift_u32_field(buf: &mut [u8], at: usize, min_off: u64, delta: u64) -> Result<(), String> {
+    let val = elf::u32_at(buf, at) as u64;
+    if val != 0 && val >= min_off {
+        let shifted = val.checked_add(delta).ok_or("Mach-O load command offset overflow")?;
+        let narrow = u32::try_from(shifted).map_err(|_| "Mach-O load command offset exceeds u32".to_string())?;
+        put_u32(buf, at, narrow);
+    }
+    Ok(())
+}
+
+fn sign_macho_adhoc(image: &mut Vec<u8>, ident: &str) -> Result<usize, String> {
+    let parsed = parse_macho_arm64(image)?;
+    let linkedit = parsed
+        .segments
+        .iter()
+        .copied()
+        .find(|seg| seg.is_linkedit)
+        .ok_or("Mach-O missing __LINKEDIT segment")?;
+    let text_seg = parsed
+        .segments
+        .iter()
+        .copied()
+        .find(|seg| seg.is_text)
+        .ok_or("Mach-O missing __TEXT segment")?;
+    let pre_sig_end = if let Some(sig_cmd) = parsed.code_sig_cmd {
+        let old_off = elf::u32_at(image, sig_cmd + 8) as u64;
+        let old_size = elf::u32_at(image, sig_cmd + 12) as u64;
+        if old_off >= linkedit.fileoff && old_off + old_size == linkedit.fileoff + linkedit.filesize {
+            old_off as usize
+        } else {
+            (linkedit.fileoff + linkedit.filesize) as usize
+        }
+    } else {
+        (linkedit.fileoff + linkedit.filesize) as usize
+    };
+    if pre_sig_end > image.len() {
+        return Err("__LINKEDIT exceeds Mach-O image length".to_string());
+    }
+    image.truncate(pre_sig_end);
+
+    let sig_cmd_offset = match parsed.code_sig_cmd {
+        Some(at) => at,
+        None => {
+            let insert_at = MACHO_HEADER_BYTES + parsed.sizeofcmds as usize;
+            let needed_end = insert_at + MACHO_LINKEDIT_DATA_BYTES;
+            if needed_end as u64 > parsed.first_section_fileoff || needed_end > image.len() {
+                return Err("insufficient Mach-O header padding for LC_CODE_SIGNATURE".to_string());
+            }
+            put_u32(image, insert_at, LC_CODE_SIGNATURE);
+            put_u32(image, insert_at + 4, MACHO_LINKEDIT_DATA_BYTES as u32);
+            put_u32(image, 16, parsed.ncmds + 1);
+            put_u32(image, 20, parsed.sizeofcmds + MACHO_LINKEDIT_DATA_BYTES as u32);
+            insert_at
+        }
+    };
+
+    let code_limit = align_up(image.len() as u64, CS_SIGN_ALIGN_BYTES) as usize;
+    image.resize(code_limit, 0);
+
+    let ident_bytes = ident.as_bytes();
+    let ident_offset = CS_CD_HEADER_BYTES;
+    let hash_offset = ident_offset + ident_bytes.len() + 1;
+    let n_code_slots = code_limit.div_ceil(CS_PAGE_BYTES);
+    let cd_len = hash_offset + n_code_slots * (CS_HASH_SIZE_SHA256 as usize);
+    let superblob_len = CS_SUPERBLOB_HEADER_BYTES + cd_len;
+
+    let sig_off_u32 = u32::try_from(code_limit).map_err(|_| "signature offset exceeds u32".to_string())?;
+    let sig_len_u32 = u32::try_from(superblob_len).map_err(|_| "signature length exceeds u32".to_string())?;
+    put_u32(image, sig_cmd_offset + 8, sig_off_u32);
+    put_u32(image, sig_cmd_offset + 12, sig_len_u32);
+
+    let new_linkedit_filesize = (code_limit as u64 + superblob_len as u64) - linkedit.fileoff;
+    let new_linkedit_vmsize = align_up(new_linkedit_filesize, MACHO_PAGE_BYTES);
+    put_u64(image, linkedit.cmd_offset + 32, new_linkedit_vmsize);
+    put_u64(image, linkedit.cmd_offset + 48, new_linkedit_filesize);
+
+    let mut sig = Vec::with_capacity(superblob_len);
+    put_be_u32(&mut sig, CSMAGIC_EMBEDDED_SIGNATURE);
+    put_be_u32(&mut sig, sig_len_u32);
+    put_be_u32(&mut sig, 1);
+    put_be_u32(&mut sig, CSSLOT_CODEDIRECTORY);
+    put_be_u32(&mut sig, CS_SUPERBLOB_HEADER_BYTES as u32);
+    assert_eq!(sig.len(), CS_SUPERBLOB_HEADER_BYTES);
+
+    put_be_u32(&mut sig, CSMAGIC_CODEDIRECTORY);
+    put_be_u32(&mut sig, cd_len as u32);
+    put_be_u32(&mut sig, CS_CD_VERSION);
+    put_be_u32(&mut sig, CS_ADHOC);
+    put_be_u32(&mut sig, hash_offset as u32);
+    put_be_u32(&mut sig, ident_offset as u32);
+    put_be_u32(&mut sig, 0);
+    put_be_u32(&mut sig, n_code_slots as u32);
+    put_be_u32(&mut sig, sig_off_u32);
+    sig.push(CS_HASH_SIZE_SHA256);
+    sig.push(CS_HASHTYPE_SHA256);
+    sig.push(0);
+    sig.push(CS_PAGE_SHIFT);
+    put_be_u32(&mut sig, 0);
+    put_be_u32(&mut sig, 0);
+    put_be_u32(&mut sig, 0);
+    put_be_u32(&mut sig, 0);
+    put_be_u64(&mut sig, 0);
+    put_be_u64(&mut sig, text_seg.fileoff);
+    put_be_u64(&mut sig, text_seg.filesize);
+    put_be_u64(&mut sig, if parsed.filetype == MH_EXECUTE { CS_EXECSEG_MAIN_BINARY } else { 0 });
+    assert_eq!(sig.len(), CS_SUPERBLOB_HEADER_BYTES + CS_CD_HEADER_BYTES);
+
+    sig.extend_from_slice(ident_bytes);
+    sig.push(0);
+    assert_eq!(sig.len(), CS_SUPERBLOB_HEADER_BYTES + hash_offset);
+
+    for slot in 0..n_code_slots {
+        let start = slot * CS_PAGE_BYTES;
+        let end = (start + CS_PAGE_BYTES).min(code_limit);
+        let digest = sha256(&image[start..end]);
+        sig.extend_from_slice(&digest);
+    }
+    assert_eq!(sig.len(), superblob_len);
+    image.extend_from_slice(&sig);
+    Ok(n_code_slots)
+}
+
+fn verify_macho_adhoc(image: &[u8]) -> Result<usize, String> {
+    let parsed = parse_macho_arm64(image)?;
+    let sig_cmd = parsed.code_sig_cmd.ok_or("Mach-O missing LC_CODE_SIGNATURE")?;
+    let dataoff = elf::u32_at(image, sig_cmd + 8) as usize;
+    let datasize = elf::u32_at(image, sig_cmd + 12) as usize;
+    let sig_end = dataoff
+        .checked_add(datasize)
+        .filter(|&e| e <= image.len())
+        .ok_or("LC_CODE_SIGNATURE out of bounds")?;
+    let blob = &image[dataoff..sig_end];
+    if blob.len() < CS_SUPERBLOB_HEADER_BYTES {
+        return Err("truncated CS_SuperBlob".to_string());
+    }
+    if be_u32_at(blob, 0) != CSMAGIC_EMBEDDED_SIGNATURE {
+        return Err("bad CS_SuperBlob magic".to_string());
+    }
+    if be_u32_at(blob, 4) as usize != blob.len() {
+        return Err("CS_SuperBlob length mismatch".to_string());
+    }
+    let count = be_u32_at(blob, 8) as usize;
+    if count < 1 || 12 + count * 8 > blob.len() {
+        return Err("invalid CS_SuperBlob index count".to_string());
+    }
+    let mut cd_offset = None;
+    for i in 0..count {
+        let idx_at = 12 + i * 8;
+        if be_u32_at(blob, idx_at) == CSSLOT_CODEDIRECTORY {
+            cd_offset = Some(be_u32_at(blob, idx_at + 4) as usize);
+            break;
+        }
+    }
+    let cd_off = cd_offset.ok_or("CS_SuperBlob missing CodeDirectory slot")?;
+    if cd_off + CS_CD_HEADER_BYTES > blob.len() {
+        return Err("truncated CS_CodeDirectory".to_string());
+    }
+    let cd = &blob[cd_off..];
+    if be_u32_at(cd, 0) != CSMAGIC_CODEDIRECTORY {
+        return Err("bad CS_CodeDirectory magic".to_string());
+    }
+    let cd_len = be_u32_at(cd, 4) as usize;
+    if cd_len > cd.len() || cd_len < CS_CD_HEADER_BYTES {
+        return Err("invalid CS_CodeDirectory length".to_string());
+    }
+    let flags = be_u32_at(cd, 12);
+    if flags & CS_ADHOC == 0 {
+        return Err("CS_CodeDirectory missing CS_ADHOC flag".to_string());
+    }
+    let hash_offset = be_u32_at(cd, 16) as usize;
+    let n_code_slots = be_u32_at(cd, 28) as usize;
+    let code_limit = be_u32_at(cd, 32) as usize;
+    let hash_size = cd[36];
+    let hash_type = cd[37];
+    let page_shift = cd[39];
+    if hash_size != CS_HASH_SIZE_SHA256 || hash_type != CS_HASHTYPE_SHA256 || page_shift != CS_PAGE_SHIFT {
+        return Err("unexpected CodeDirectory hash or page parameters".to_string());
+    }
+    if code_limit != dataoff {
+        return Err("CodeDirectory codeLimit does not match signature offset".to_string());
+    }
+    let expected_slots = code_limit.div_ceil(CS_PAGE_BYTES);
+    if n_code_slots != expected_slots {
+        return Err("CodeDirectory slot count mismatch".to_string());
+    }
+    let slots_end = hash_offset
+        .checked_add(n_code_slots.saturating_mul(CS_HASH_SIZE_SHA256 as usize))
+        .filter(|&e| e <= cd_len)
+        .ok_or("CodeDirectory code slots out of bounds")?;
+    let _ = slots_end;
+    let _exec_flags = be_u64_at(cd, 80);
+    for slot in 0..n_code_slots {
+        let start = slot * CS_PAGE_BYTES;
+        let end = (start + CS_PAGE_BYTES).min(code_limit);
+        let expected = sha256(&image[start..end]);
+        let stored_at = hash_offset + slot * (CS_HASH_SIZE_SHA256 as usize);
+        if &cd[stored_at..stored_at + 32] != expected.as_slice() {
+            return Err(format!("CodeDirectory SHA-256 mismatch on page {slot}"));
+        }
+    }
+    Ok(n_code_slots)
+}
+
+pub fn splice_macho_arm64(image: &[u8], symbol_name: &str, patch_text: &[u8], patch_data: &[u8], ident: &str) -> Result<Vec<u8>, String> {
+    if patch_text.is_empty() {
+        return Err("patch_text must not be empty".to_string());
+    }
+    let parsed = parse_macho_arm64(image)?;
+    let linkedit = parsed
+        .segments
+        .iter()
+        .copied()
+        .find(|seg| seg.is_linkedit)
+        .ok_or("Mach-O missing __LINKEDIT segment")?;
+    let symtab_cmd = parsed.symtab_cmd.ok_or("Mach-O missing LC_SYMTAB")?;
+    let old_sym_vmaddr = find_macho_symbol_vmaddr(image, symtab_cmd, symbol_name)?;
+    let sym_seg = parsed
+        .segments
+        .iter()
+        .copied()
+        .find(|seg| old_sym_vmaddr >= seg.vmaddr && old_sym_vmaddr < seg.vmaddr.saturating_add(seg.filesize))
+        .ok_or("patched symbol does not fall inside a file-backed Mach-O segment")?;
+    let old_sym_fileoff = (sym_seg.fileoff + (old_sym_vmaddr - sym_seg.vmaddr)) as usize;
+
+    let patch_text_aligned = align_up(patch_text.len() as u64, MACHO_PAGE_BYTES);
+    let patch_data_aligned = if patch_data.is_empty() {
+        0
+    } else {
+        align_up(patch_data.len() as u64, MACHO_PAGE_BYTES)
+    };
+    let total_patch_bytes = patch_text_aligned + patch_data_aligned;
+    let new_seg_cmds_count = if patch_data_aligned > 0 { 2usize } else { 1usize };
+    let need_sig_cmd = parsed.code_sig_cmd.is_none();
+    let added_cmd_bytes =
+        new_seg_cmds_count * (MACHO_SEGMENT_64_BYTES + MACHO_SECTION_64_BYTES) + if need_sig_cmd { MACHO_LINKEDIT_DATA_BYTES } else { 0 };
+    let new_cmds_end = MACHO_HEADER_BYTES + parsed.sizeofcmds as usize + added_cmd_bytes;
+    if new_cmds_end as u64 > parsed.first_section_fileoff || linkedit.fileoff as usize > image.len() {
+        return Err("insufficient Mach-O header padding for spliced segments".to_string());
+    }
+
+    let old_linkedit_end = (linkedit.fileoff + linkedit.filesize) as usize;
+    if old_linkedit_end > image.len() {
+        return Err("__LINKEDIT exceeds Mach-O image length".to_string());
+    }
+    let old_linkedit_payload_end = if let Some(sig_cmd) = parsed.code_sig_cmd {
+        let sig_off = elf::u32_at(image, sig_cmd + 8) as usize;
+        let sig_size = elf::u32_at(image, sig_cmd + 12) as usize;
+        if sig_off >= linkedit.fileoff as usize && sig_off + sig_size == old_linkedit_end {
+            sig_off
+        } else {
+            old_linkedit_end
+        }
+    } else {
+        old_linkedit_end
+    };
+    let linkedit_payload = &image[linkedit.fileoff as usize..old_linkedit_payload_end];
+
+    let patch_text_vmaddr = align_up(linkedit.vmaddr, MACHO_PAGE_BYTES);
+    let patch_text_fileoff = linkedit.fileoff;
+    let patch_data_vmaddr = patch_text_vmaddr + patch_text_aligned;
+    let patch_data_fileoff = patch_text_fileoff + patch_text_aligned;
+    let new_linkedit_vmaddr = align_up(patch_data_vmaddr + patch_data_aligned, MACHO_PAGE_BYTES);
+    let new_linkedit_fileoff = linkedit.fileoff + total_patch_bytes;
+
+    let text_seg_cmd = build_macho_patch_segment_cmd(&MachoPatchSegmentSpec {
+        segname: b"__TEXT_PATCH",
+        sectname: b"__text",
+        vmaddr: patch_text_vmaddr,
+        fileoff: patch_text_fileoff,
+        size_bytes: patch_text_aligned,
+        prot: VM_PROT_READ | VM_PROT_EXEC,
+        sect_flags: S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+        align_log2: 2,
+    });
+    let data_seg_cmd = (patch_data_aligned > 0).then(|| {
+        build_macho_patch_segment_cmd(&MachoPatchSegmentSpec {
+            segname: b"__DATA_PATCH",
+            sectname: b"__data",
+            vmaddr: patch_data_vmaddr,
+            fileoff: patch_data_fileoff,
+            size_bytes: patch_data_aligned,
+            prot: VM_PROT_READ | VM_PROT_WRITE,
+            sect_flags: 0,
+            align_log2: 3,
+        })
+    });
+
+    let mut new_cmds = Vec::with_capacity(parsed.sizeofcmds as usize + added_cmd_bytes);
+    let mut new_ncmds = parsed.ncmds + new_seg_cmds_count as u32;
+    let old_le_off = linkedit.fileoff;
+    for info in &parsed.cmds {
+        if info.offset == linkedit.cmd_offset {
+            new_cmds.extend_from_slice(&text_seg_cmd);
+            if let Some(ref data_cmd) = data_seg_cmd {
+                new_cmds.extend_from_slice(data_cmd);
+            }
+        }
+        let mut cmd_buf = image[info.offset..info.offset + info.size].to_vec();
+        match info.cmd {
+            LC_SEGMENT_64 if info.offset == linkedit.cmd_offset => {
+                put_u64(&mut cmd_buf, 24, new_linkedit_vmaddr);
+                put_u64(&mut cmd_buf, 32, align_up(linkedit_payload.len() as u64, MACHO_PAGE_BYTES));
+                put_u64(&mut cmd_buf, 40, new_linkedit_fileoff);
+                put_u64(&mut cmd_buf, 48, linkedit_payload.len() as u64);
+            }
+            LC_SYMTAB => {
+                shift_u32_field(&mut cmd_buf, 8, old_le_off, total_patch_bytes)?;
+                shift_u32_field(&mut cmd_buf, 16, old_le_off, total_patch_bytes)?;
+            }
+            LC_DYSYMTAB => {
+                for field in [32, 40, 48, 56, 64, 72] {
+                    if field + 4 <= cmd_buf.len() {
+                        shift_u32_field(&mut cmd_buf, field, old_le_off, total_patch_bytes)?;
+                    }
+                }
+            }
+            LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+                for field in [8, 16, 24, 32, 40] {
+                    if field + 4 <= cmd_buf.len() {
+                        shift_u32_field(&mut cmd_buf, field, old_le_off, total_patch_bytes)?;
+                    }
+                }
+            }
+            LC_FUNCTION_STARTS | LC_DATA_IN_CODE | LC_DYLD_EXPORTS_TRIE | LC_DYLD_CHAINED_FIXUPS | LC_CODE_SIGNATURE => {
+                shift_u32_field(&mut cmd_buf, 8, old_le_off, total_patch_bytes)?;
+            }
+            _ => {}
+        }
+        new_cmds.extend_from_slice(&cmd_buf);
+    }
+    if need_sig_cmd {
+        let mut sig_cmd = [0u8; MACHO_LINKEDIT_DATA_BYTES];
+        put_u32(&mut sig_cmd, 0, LC_CODE_SIGNATURE);
+        put_u32(&mut sig_cmd, 4, MACHO_LINKEDIT_DATA_BYTES as u32);
+        new_cmds.extend_from_slice(&sig_cmd);
+        new_ncmds += 1;
+    }
+    assert_eq!(new_cmds.len(), parsed.sizeofcmds as usize + added_cmd_bytes);
+
+    let mut out = Vec::with_capacity(linkedit.fileoff as usize + total_patch_bytes as usize + linkedit_payload.len() + 4096);
+    out.extend_from_slice(&image[..linkedit.fileoff as usize]);
+    put_u32(&mut out, 16, new_ncmds);
+    put_u32(&mut out, 20, new_cmds.len() as u32);
+    out[MACHO_HEADER_BYTES..MACHO_HEADER_BYTES + new_cmds.len()].copy_from_slice(&new_cmds);
+
+    let (tramp_bytes, tramp_len) =
+        encode_aarch64_trampoline(old_sym_vmaddr, patch_text_vmaddr).ok_or("Mach-O arm64 trampoline out of range")?;
+    let seg_file_end = (sym_seg.fileoff + sym_seg.filesize) as usize;
+    if old_sym_fileoff + tramp_len > seg_file_end || old_sym_fileoff + tramp_len > out.len() {
+        return Err("Mach-O arm64 trampoline falls outside symbol segment".to_string());
+    }
+    out[old_sym_fileoff..old_sym_fileoff + tramp_len].copy_from_slice(&tramp_bytes[..tramp_len]);
+
+    out.extend_from_slice(patch_text);
+    out.resize((patch_text_fileoff + patch_text_aligned) as usize, 0);
+    if patch_data_aligned > 0 {
+        out.extend_from_slice(patch_data);
+        out.resize((patch_data_fileoff + patch_data_aligned) as usize, 0);
+    }
+    assert_eq!(out.len(), new_linkedit_fileoff as usize);
+    out.extend_from_slice(linkedit_payload);
+
+    sign_macho_adhoc(&mut out, ident)?;
+    Ok(out)
+}
+
+impl DeltaPatch {
+    pub fn encode_aarch64_trampoline(at: u64, target: u64) -> Option<([u8; 12], usize)> {
+        encode_aarch64_trampoline(at, target)
+    }
+
+    pub fn patch_aarch64_reloc(kind: u32, bytes: &mut [u8], at: usize, place: u64, target: u64, addend: i64) -> Option<()> {
+        patch_aarch64_reloc(kind, bytes, at, place, target, addend)
+    }
+
+    pub fn splice_macho_arm64(
+        image: &[u8],
+        symbol_name: &str,
+        patch_text: &[u8],
+        patch_data: &[u8],
+        ident: &str,
+    ) -> Result<Vec<u8>, String> {
+        splice_macho_arm64(image, symbol_name, patch_text, patch_data, ident)
+    }
+
+    pub fn sign_macho_adhoc(image: &mut Vec<u8>, ident: &str) -> Result<usize, String> {
+        sign_macho_adhoc(image, ident)
+    }
+
+    pub fn verify_macho_adhoc(image: &[u8]) -> Result<usize, String> {
+        verify_macho_adhoc(image)
+    }
+
+    pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+        sha256(bytes)
+    }
 }

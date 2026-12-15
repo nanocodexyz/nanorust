@@ -65,6 +65,22 @@ impl Lower<'_> {
                 });
             }
             UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Ftrunc | UnaryOp::Nearest => {
+                if self.features & nanorust_ir::features::SSE41 != 0 {
+                    let mode = match op {
+                        UnaryOp::Nearest => 0x08,
+                        UnaryOp::Floor => 0x09,
+                        UnaryOp::Ceil => 0x0a,
+                        UnaryOp::Ftrunc => 0x0b,
+                        _ => unreachable!(),
+                    };
+                    self.push(MInst::FloatRound {
+                        precision,
+                        dst: virt(dst),
+                        src: virt(src),
+                        mode,
+                    });
+                    return Ok(());
+                }
                 let name = Lower::float_libcall_name(op, ty);
                 self.call_extern(name, &[], &[src], &[], &[dst]);
             }

@@ -1,28 +1,52 @@
-use nanorust_index::{DenseBitSet, IndexVec};
+use nanorust_index::DenseBitSet;
 use nanorust_ir::{Block, BlockCall, Body, Inst, InstData, IntCC, Type, Value, ValueDef};
 
 pub const REPL_CHAIN_MAX: usize = 1 << 20;
 
 pub struct Repl {
-    map: IndexVec<Value, Value>,
+    stamp: Vec<u32>,
+    vals: Vec<Value>,
+    epoch: u32,
     capacity: usize,
     pub changed: bool,
 }
 
 impl Repl {
+    pub const fn empty() -> Repl {
+        Repl {
+            stamp: Vec::new(),
+            vals: Vec::new(),
+            epoch: 1,
+            capacity: 0,
+            changed: false,
+        }
+    }
+
     pub fn new(body: &Body) -> Repl {
         Repl {
-            map: IndexVec::new(),
+            stamp: Vec::new(),
+            vals: Vec::new(),
+            epoch: 1,
             capacity: body.values.len(),
             changed: false,
         }
     }
 
+    pub fn reset(&mut self, body: &Body) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+        self.capacity = body.values.len();
+        self.changed = false;
+    }
+
     #[inline(always)]
     pub fn get(&self, mut value: Value) -> Value {
         let mut steps: usize = 0;
-        while value.index() < self.map.len() && self.map[value] != value {
-            value = self.map[value];
+        while value.index() < self.stamp.len() && self.stamp[value.index()] == self.epoch {
+            value = self.vals[value.index()];
             steps += 1;
             assert!(steps <= REPL_CHAIN_MAX, "replacement cycle");
         }
@@ -32,19 +56,23 @@ impl Repl {
     pub fn set(&mut self, from: Value, to: Value) {
         let to = self.get(to);
         assert!(from != to, "value replaced by itself");
-        if from.index() >= self.map.len() {
-            let start = self.map.len();
-            let end = self.capacity.max(from.index() + 1);
-            self.map.extend((start..end).map(Value::new));
+        let idx = from.index();
+        if idx >= self.stamp.len() {
+            let end = self.capacity.max(idx + 1);
+            self.stamp.resize(end, 0);
+            self.vals.resize(end, Value(0));
         }
-        assert!(self.map[from] == from, "value replaced twice");
-        self.map[from] = to;
+        assert!(self.stamp[idx] != self.epoch, "value replaced twice");
+        self.stamp[idx] = self.epoch;
+        self.vals[idx] = to;
         self.changed = true;
     }
 
     pub fn unset(&mut self, from: Value) {
-        if from.index() < self.map.len() {
-            self.map[from] = from;
+        if let Some(stamp) = self.stamp.get_mut(from.index())
+            && *stamp == self.epoch
+        {
+            *stamp = 0;
         }
     }
 
@@ -203,15 +231,6 @@ pub fn set_call(body: &mut Body, call: BlockCall, block: Block, args: &[Value]) 
     body.block_calls[call] = nanorust_ir::BlockCallData { block, args: list };
 }
 
-pub fn remove_block(body: &mut Body, block: Block) {
-    let data = &mut body.blocks[block];
-    for value in data.params.drain(..) {
-        body.values[value].def = ValueDef::Unused;
-    }
-    data.insts.clear();
-    body.layout.retain(|candidate| *candidate != block);
-}
-
 pub fn remove_params(body: &mut Body, block: Block, keep: &DenseBitSet<usize>) {
     let params = std::mem::take(&mut body.blocks[block].params);
     assert!(params.len() == keep.domain_size(), "one flag per parameter");
@@ -227,6 +246,7 @@ pub fn remove_params(body: &mut Body, block: Block, keep: &DenseBitSet<usize>) {
     body.blocks[block].params = kept;
 }
 
+#[derive(Clone, Copy)]
 pub struct Edge {
     pub from: Block,
     pub call: BlockCall,
@@ -236,7 +256,64 @@ pub struct Edge {
 
 pub struct Incoming {
     start: Vec<u32>,
+    fill: Vec<u32>,
     edges: Vec<Edge>,
+}
+
+impl Incoming {
+    pub fn new() -> Self {
+        Self {
+            start: Vec::new(),
+            fill: Vec::new(),
+            edges: Vec::new(),
+        }
+    }
+
+    pub fn rebuild(&mut self, body: &Body) {
+        let count = body.blocks.len();
+        self.start.clear();
+        self.start.resize(count + 1, 0);
+        for block in &body.layout {
+            let Some(term) = body.terminator(*block) else { continue };
+            crate::cfg::for_each_successor(body, term, |call| {
+                self.start[body.block_calls[call].block.index() + 1] += 1;
+            });
+        }
+        for block in 0..count {
+            self.start[block + 1] += self.start[block];
+        }
+        self.fill.clear();
+        self.fill.extend_from_slice(&self.start);
+        self.edges.clear();
+        self.edges.resize(
+            self.start[count] as usize,
+            Edge {
+                from: Block(0),
+                call: BlockCall(0),
+                cleanup: false,
+                invoke: false,
+            },
+        );
+        for block in &body.layout {
+            let Some(term) = body.terminator(*block) else { continue };
+            let cleanup_call = match body.insts[term] {
+                InstData::Invoke { cleanup, .. } => Some(cleanup),
+                _ => None,
+            };
+            let invoke = cleanup_call.is_some();
+            crate::cfg::for_each_successor(body, term, |call| {
+                let target = body.block_calls[call].block.index();
+                let pos = self.fill[target] as usize;
+                self.edges[pos] = Edge {
+                    from: *block,
+                    call,
+                    cleanup: cleanup_call == Some(call),
+                    invoke,
+                };
+                self.fill[target] += 1;
+            });
+        }
+    }
 }
 
 impl std::ops::Index<Block> for Incoming {
@@ -248,75 +325,148 @@ impl std::ops::Index<Block> for Incoming {
     }
 }
 
-pub fn incoming_edges(body: &Body) -> Incoming {
-    let count = body.blocks.len();
-    let mut start = vec![0u32; count + 1];
-    for block in &body.layout {
-        let Some(term) = body.terminator(*block) else { continue };
-        crate::cfg::for_each_successor(body, term, |call| start[body.block_calls[call].block.index() + 1] += 1);
+pub struct PooledIncoming {
+    incoming: Option<Incoming>,
+}
+
+impl std::ops::Deref for PooledIncoming {
+    type Target = Incoming;
+
+    fn deref(&self) -> &Incoming {
+        self.incoming.as_ref().expect("pooled incoming")
     }
-    for block in 0..count {
-        start[block + 1] += start[block];
+}
+
+impl std::ops::Index<usize> for PooledIncoming {
+    type Output = [Edge];
+
+    fn index(&self, block: usize) -> &[Edge] {
+        &self.incoming.as_ref().expect("pooled incoming")[Block::new(block)]
     }
-    let mut fill = start.clone();
-    let mut edges: Vec<Edge> = (0..start[count])
-        .map(|_| Edge {
-            from: Block(0),
-            call: BlockCall(0),
-            cleanup: false,
-            invoke: false,
-        })
-        .collect();
-    for block in &body.layout {
-        let Some(term) = body.terminator(*block) else { continue };
-        let cleanup_call = match body.insts[term] {
-            InstData::Invoke { cleanup, .. } => Some(cleanup),
-            _ => None,
-        };
-        let invoke = cleanup_call.is_some();
-        crate::cfg::for_each_successor(body, term, |call| {
-            let target = body.block_calls[call].block.index();
-            edges[fill[target] as usize] = Edge {
-                from: *block,
-                call,
-                cleanup: cleanup_call == Some(call),
-                invoke,
-            };
-            fill[target] += 1;
-        });
+}
+
+impl Drop for PooledIncoming {
+    fn drop(&mut self) {
+        if let Some(incoming) = self.incoming.take() {
+            INCOMING_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 4 {
+                    pool.push(incoming);
+                }
+            });
+        }
     }
-    Incoming { start, edges }
+}
+
+struct UnreachScratch {
+    seen: Vec<u32>,
+    epoch: u32,
+    stack: Vec<Block>,
+}
+
+impl UnreachScratch {
+    const fn new() -> Self {
+        Self {
+            seen: Vec::new(),
+            epoch: 0,
+            stack: Vec::new(),
+        }
+    }
+}
+
+pub struct PooledRepl {
+    repl: Option<Repl>,
+}
+
+impl std::ops::Deref for PooledRepl {
+    type Target = Repl;
+    fn deref(&self) -> &Repl {
+        self.repl.as_ref().expect("pooled repl")
+    }
+}
+
+impl std::ops::DerefMut for PooledRepl {
+    fn deref_mut(&mut self) -> &mut Repl {
+        self.repl.as_mut().expect("pooled repl")
+    }
+}
+
+impl Drop for PooledRepl {
+    fn drop(&mut self) {
+        if let Some(repl) = self.repl.take() {
+            let _ = REPL_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 4 {
+                    pool.push(repl);
+                }
+            });
+        }
+    }
+}
+
+pub fn borrow_repl(body: &Body) -> PooledRepl {
+    let mut repl = REPL_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(Repl::empty);
+    repl.reset(body);
+    PooledRepl { repl: Some(repl) }
+}
+
+thread_local! {
+    static INCOMING_POOL: std::cell::RefCell<Vec<Incoming>> = const { std::cell::RefCell::new(Vec::new()) };
+    static UNREACH_SCRATCH: std::cell::RefCell<UnreachScratch> = const { std::cell::RefCell::new(UnreachScratch::new()) };
+    static REPL_POOL: std::cell::RefCell<Vec<Repl>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub fn incoming_edges(body: &Body) -> PooledIncoming {
+    let mut incoming = INCOMING_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(Incoming::new);
+    incoming.rebuild(body);
+    PooledIncoming { incoming: Some(incoming) }
 }
 
 pub fn remove_unreachable(body: &mut Body) -> bool {
-    let mut seen = DenseBitSet::new_empty(body.blocks.len());
-    let mut stack = vec![body.entry()];
-    seen.insert(body.entry());
-    while let Some(block) = stack.pop() {
-        crate::cfg::for_each_successor_block(body, block, |succ| {
-            if seen.insert(succ) {
-                stack.push(succ);
-            }
-        });
-    }
-    if body.layout.iter().all(|block| seen.contains(*block)) {
+    if body.layout.len() <= 1 {
         return false;
     }
-    let layout = std::mem::take(&mut body.layout);
-    let mut kept = Vec::with_capacity(layout.len());
-    for block in layout {
-        if seen.contains(block) {
-            kept.push(block);
-            continue;
+    UNREACH_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let n = body.blocks.len();
+        if sc.seen.len() < n {
+            sc.seen.resize(n, 0);
         }
-        let data = &mut body.blocks[block];
-        for value in data.params.drain(..) {
-            body.values[value].def = ValueDef::Unused;
+        sc.epoch = sc.epoch.wrapping_add(1);
+        if sc.epoch == 0 {
+            sc.seen.fill(0);
+            sc.epoch = 1;
         }
-        data.insts.clear();
-    }
-    body.layout = kept;
-    true
+        let epoch = sc.epoch;
+        sc.stack.clear();
+        let entry = body.entry();
+        sc.seen[entry.index()] = epoch;
+        sc.stack.push(entry);
+        while let Some(block) = sc.stack.pop() {
+            crate::cfg::for_each_successor_block(body, block, |succ| {
+                let idx = succ.index();
+                if sc.seen[idx] != epoch {
+                    sc.seen[idx] = epoch;
+                    sc.stack.push(succ);
+                }
+            });
+        }
+        if body.layout.iter().all(|block| sc.seen[block.index()] == epoch) {
+            return false;
+        }
+        for &block in &body.layout {
+            if sc.seen[block.index()] != epoch {
+                let data = &mut body.blocks[block];
+                for value in data.params.drain(..) {
+                    body.values[value].def = ValueDef::Unused;
+                }
+                data.insts.clear();
+            }
+        }
+        let seen = &sc.seen;
+        body.layout.retain(|block| seen[block.index()] == epoch);
+        true
+    })
 }
 
 pub fn placed_insts(body: &Body) -> usize {

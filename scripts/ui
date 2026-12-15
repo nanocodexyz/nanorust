@@ -29,7 +29,7 @@ def main():
 
     command = [
         cargo, "build", "--release", "--locked", "--message-format=json-render-diagnostics",
-        "-p", "nanorust-ir-cli", "-p", "rustc_codegen_nanorust",
+        "-p", "nanorust-ir-cli", "-p", "rustc_codegen_nanorust", "-p", "nanorust",
     ]
     messages = subprocess.check_output(command, cwd=ROOT, text=True)
     artifacts = {}
@@ -38,14 +38,16 @@ def main():
         if message["reason"] != "compiler-artifact":
             continue
         target = message["target"]["name"]
+        if target == "nanorust" and message["executable"]:
+            artifacts["driver"] = message["executable"]
         if target == "nanorust-ir" and message["executable"]:
             artifacts["ir"] = message["executable"]
         if target == "rustc_codegen_nanorust":
             for path in message["filenames"]:
                 if Path(path).suffix in (".so", ".dylib", ".dll"):
                     artifacts["backend"] = path
-    if artifacts.keys() != {"ir", "backend"}:
-        sys.exit("scripts/ui: Cargo did not report the nanorust-ir executable and rustc backend")
+    if artifacts.keys() != {"ir", "backend", "driver"}:
+        sys.exit("scripts/ui: Cargo did not report the driver, nanorust-ir executable and rustc backend")
 
     with TemporaryDirectory(prefix="nanorust-ui-") as temp:
         params = dict(artifacts, rustc=rustc, filecheck=filecheck, objdump=objdump, exec_root=temp)

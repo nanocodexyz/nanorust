@@ -13,14 +13,15 @@ const FRONTIER_CHUNK: usize = 32;
 
 pub fn classify(linker: &mut Linker) {
     let initial = if linker.options.gc_sections { STATE_DEAD } else { STATE_LIVE };
-    crate::par::for_each_mut_unit(&mut linker.objects, |_, object| {
+    let weights: Vec<u64> = linker.objects.iter().map(|object| object.sections.len() as u64).collect();
+    crate::par::for_each_mut_work_steal_lpt(&mut linker.objects, &weights, |_, object| {
         for index in 0..object.sections.len() {
             if object.state[index] == STATE_DISCARDED {
                 continue;
             }
             let section = object.sections[index];
             if section.flags & elf::SHF_ALLOC == 0 {
-                object.state[index] = if object.name_is(index as u32, b".rustc") {
+                object.state[index] = if linker.options.shared && object.name_is(index as u32, b".rustc") {
                     STATE_LIVE
                 } else {
                     STATE_IGNORED
@@ -255,7 +256,8 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
     let wanted = wanted_bounds(shared);
     let wanted_ref = wanted.as_slice();
     let obj_count = shared.objects.len();
-    let per_object = crate::par::map_unit(obj_count, |object_index| {
+    let root_weights: Vec<u64> = shared.objects.iter().map(|object| object.sections.len() as u64).collect();
+    let per_object = crate::par::map_work_steal_lpt(&root_weights, |object_index| {
         let object = &shared.objects[object_index];
         let mut roots = Vec::new();
         let mut names = Vec::new();
@@ -365,7 +367,8 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
     {
         let base_ref: &[u32] = &base;
         let visited_ref: &[AtomicU64] = &visited;
-        crate::par::for_each_unit(obj_count, |object_index| {
+        let scan_weights: Vec<u64> = shared.objects.iter().map(|object| object.sections.len() as u64).collect();
+        crate::par::for_each_work_steal_lpt(&scan_weights, |object_index| {
             let object = &shared.objects[object_index];
             let obj_base = base_ref[object_index] as usize;
             let len = object.sections.len();
@@ -514,7 +517,8 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
         std::mem::forget(visited);
         unsafe { Vec::from_raw_parts(ptr, len, cap) }
     };
-    crate::par::for_each_mut_unit(&mut linker.objects, |object_index, object| {
+    let mark_weights: Vec<u64> = linker.objects.iter().map(|object| object.sections.len() as u64).collect();
+    crate::par::for_each_mut_work_steal_lpt(&mut linker.objects, &mark_weights, |object_index, object| {
         let obj_base = base[object_index] as usize;
         for (index, state) in object.state.iter_mut().enumerate() {
             if *state == STATE_DEAD {

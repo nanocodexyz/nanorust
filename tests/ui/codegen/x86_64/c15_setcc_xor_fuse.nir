@@ -1,0 +1,46 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; Verify peephole_minst fuses icmp -> setcc -> xor $1 / and $1 -> test -> jcc
+; into a direct inverted/preserved conditional jump without setcc or xor/and.
+
+; CHECK-LABEL: <icmp_xor1_brif>:
+; CHECK: cmpl
+; CHECK-NOT: sete
+; CHECK-NOT: setne
+; CHECK-NOT: xor
+; CHECK: je
+; CHECK: retq
+func f0 "icmp_xor1_brif" export default c (i32, i32) -> (i32) {
+block0(v0: i32, v1: i32):
+    v2 = icmp eq v0, v1
+    v3 = iconst.i8 1
+    v4 = bxor.i8 v2, v3
+    brif v4, block1, block2
+block1:
+    v5 = iconst.i32 11
+    return v5
+block2:
+    v6 = iconst.i32 22
+    return v6
+}
+
+; CHECK-LABEL: <icmp_and1_brif>:
+; CHECK: cmpl
+; CHECK-NOT: setb
+; CHECK-NOT: and
+; CHECK: jb
+; CHECK: retq
+func f1 "icmp_and1_brif" export default c (i32, i32) -> (i32) {
+block0(v0: i32, v1: i32):
+    v2 = icmp ult v0, v1
+    v3 = iconst.i8 1
+    v4 = band.i8 v2, v3
+    brif v4, block1, block2
+block1:
+    v5 = iconst.i32 33
+    return v5
+block2:
+    v6 = iconst.i32 44
+    return v6
+}

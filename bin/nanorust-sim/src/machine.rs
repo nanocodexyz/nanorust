@@ -29,6 +29,7 @@ pub struct Tools {
     pub llvm_mc: Option<PathBuf>,
     pub readelf: Option<PathBuf>,
     pub llvm_readobj: Option<PathBuf>,
+    pub bitwuzla: Option<PathBuf>,
 }
 
 fn runs(program: &Path, argument: &str) -> bool {
@@ -41,7 +42,7 @@ fn runs(program: &Path, argument: &str) -> bool {
 }
 
 impl Tools {
-    pub fn discover(llvm_mc: Option<PathBuf>, rustc: &Path) -> Tools {
+    pub fn discover(llvm_mc: Option<PathBuf>, bitwuzla: Option<PathBuf>, rustc: &Path) -> Tools {
         let llvm_mc = llvm_mc.or_else(|| {
             LLVM_MC_NAMES
                 .iter()
@@ -52,12 +53,18 @@ impl Tools {
         let sysroot = rustc.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
         let readobj = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-readobj");
         let llvm_readobj = Some(readobj).filter(|candidate| runs(candidate, "--version"));
+        let bitwuzla = find_bitwuzla(bitwuzla);
         Tools {
             llvm_mc,
             readelf,
             llvm_readobj,
+            bitwuzla,
         }
     }
+}
+
+pub fn find_bitwuzla(configured: Option<PathBuf>) -> Option<PathBuf> {
+    configured.or_else(|| Some(PathBuf::from(crate::smt::BITWUZLA_NAME)).filter(|candidate| runs(candidate, "--version")))
 }
 
 fn violation(check: Check, kind: &str, seed: u64, detail: String) -> Violation {
@@ -70,7 +77,7 @@ fn violation(check: Check, kind: &str, seed: u64, detail: String) -> Violation {
     }
 }
 
-fn with_input(program: &Path, arguments: &[&str], input: &str) -> Result<(String, String, bool), String> {
+pub fn with_input(program: &Path, arguments: &[&str], input: &str) -> Result<(String, String, bool), String> {
     let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::piped())
@@ -355,7 +362,7 @@ block0(v0: i64):
     let compiled = nanorust_backend::generate_functions_threads(&module, Target::Aarch64Linux, nanorust_backend::OptLevel::None, 1)
         .map_err(|error| violation(Check::Objects, "Aarch64Codegen", seed, format!("{error}")))?;
 
-    let alias_code = &compiled[nanorust_ir::FuncId(1)]
+    let alias_code = &compiled[1]
         .as_ref()
         .ok_or_else(|| violation(Check::Objects, "Aarch64MissingAliasFn", seed, "missing a64_pair_alias".to_string()))?
         .code;
@@ -377,7 +384,7 @@ block0(v0: i64):
         }
     }
 
-    let cold_code = &compiled[nanorust_ir::FuncId(2)]
+    let cold_code = &compiled[2]
         .as_ref()
         .ok_or_else(|| violation(Check::Objects, "Aarch64MissingColdFn", seed, "missing a64_cold_outline".to_string()))?
         .code;
@@ -431,7 +438,7 @@ block3(v8: i64):
     let diamond_compiled =
         nanorust_backend::generate_functions_threads(&diamond, Target::Aarch64Linux, nanorust_backend::OptLevel::None, 1)
             .map_err(|error| violation(Check::Objects, "Aarch64DiamondCodegen", seed, format!("{error}")))?;
-    let diamond_code = &diamond_compiled[nanorust_ir::FuncId(0)]
+    let diamond_code = &diamond_compiled[0]
         .as_ref()
         .ok_or_else(|| violation(Check::Objects, "Aarch64MissingDiamondFn", seed, "missing diamond".to_string()))?
         .code;
@@ -469,6 +476,8 @@ block0:
                 nanorust_backend::OptLevel::None => "o0",
                 nanorust_backend::OptLevel::Template => "tmpl",
                 nanorust_backend::OptLevel::Speed => "o2",
+                nanorust_backend::OptLevel::Size => "os",
+                nanorust_backend::OptLevel::SizeMin => "oz",
             };
             for (tag, current) in [("stress", &module), ("empty", &empty_module)] {
                 let obj = nanorust_backend::compile_module(current, target, opt).map_err(|error| {
@@ -559,7 +568,7 @@ block3:
         for opt in [nanorust_backend::OptLevel::None, nanorust_backend::OptLevel::Speed] {
             let compiled = nanorust_backend::generate_functions_threads(&module, target, opt, 1)
                 .map_err(|error| violation(Check::Objects, "Aarch64V128CycleCodegen", seed, format!("{error}")))?;
-            let code = &compiled[nanorust_ir::FuncId(1)]
+            let code = &compiled[1]
                 .as_ref()
                 .ok_or_else(|| {
                     violation(

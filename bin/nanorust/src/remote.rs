@@ -3,6 +3,9 @@ use crate::sha256::{Digest, digest};
 
 pub const OBJECT_BYTES_MAX: u64 = 1 << 31;
 pub const PREFIX: &str = "/v1/";
+pub const HEALTHZ_PATH: &str = "/healthz";
+pub const ENV_TOKEN: &str = "NANORUST_REMOTE_TOKEN";
+pub const ENV_TOKEN_FILE: &str = "NANORUST_REMOTE_TOKEN_FILE";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Object {
@@ -31,26 +34,33 @@ pub fn path_of(object: &Object) -> String {
     }
 }
 
+pub fn is_canonical_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn digest_in(fan: &str, hex: &str) -> Option<Digest> {
-    let digest = Digest::from_hex(hex)?;
-    (digest.hex() == hex && fan.len() == 2 && hex.starts_with(fan)).then_some(digest)
+    if fan.len() != 2 || !is_canonical_hex(hex) || !hex.starts_with(fan) {
+        return None;
+    }
+    Digest::from_hex(hex)
 }
 
 pub fn parse_path(path: &str) -> Option<Object> {
     let rest = path.strip_prefix(PREFIX)?;
-    let parts: Vec<&str> = rest.split('/').collect();
-    let object = match parts.as_slice() {
-        ["blobs", fan, hex] => Object::Blob(digest_in(fan, hex)?),
-        ["actions", fan, hex] => Object::Action(digest_in(fan, hex)?),
-        ["incremental", fan, hex] => Object::Incremental(digest_in(fan, hex)?),
-        ["manifests", fan, hex, ""] => Object::Manifests(digest_in(fan, hex)?),
-        ["manifests", fan, hex, manifest] => Object::Manifest(
-            digest_in(fan, hex)?,
-            Digest::from_hex(manifest).filter(|digest| digest.hex() == *manifest)?,
-        ),
-        _ => return None,
-    };
-    (path_of(&object) == path).then_some(object)
+    let mut parts = rest.split('/');
+    let kind = parts.next()?;
+    let fan = parts.next()?;
+    let hex = parts.next()?;
+    match (kind, parts.next(), parts.next()) {
+        ("blobs", None, None) => Some(Object::Blob(digest_in(fan, hex)?)),
+        ("actions", None, None) => Some(Object::Action(digest_in(fan, hex)?)),
+        ("incremental", None, None) => Some(Object::Incremental(digest_in(fan, hex)?)),
+        ("manifests", Some(""), None) => Some(Object::Manifests(digest_in(fan, hex)?)),
+        ("manifests", Some(manifest), None) if is_canonical_hex(manifest) => {
+            Some(Object::Manifest(digest_in(fan, hex)?, Digest::from_hex(manifest)?))
+        }
+        _ => None,
+    }
 }
 
 pub fn check_upload(object: &Object, bytes: &[u8]) -> Result<(), String> {
@@ -95,4 +105,41 @@ pub fn parse_list(text: &str) -> Vec<Digest> {
     out.sort();
     out.dedup();
     out
+}
+
+pub fn parse_token(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub fn parse_token_list(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn parse_token_csv(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
 }

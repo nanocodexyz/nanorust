@@ -20,7 +20,6 @@ pub struct Settings {
     pub keep: bool,
     pub reduce: bool,
     pub reduce_budget: usize,
-    pub forge_strict: bool,
     pub crates_optimize: Option<bool>,
     pub driver: PathBuf,
 }
@@ -37,13 +36,6 @@ fn violation(kind: &str, seed: u64, detail: String) -> Violation {
 
 pub fn first_lines(text: &str, count: usize) -> String {
     text.lines().take(count).collect::<Vec<_>>().join("\n")
-}
-
-fn first_line_with_error(text: &str) -> String {
-    text.lines()
-        .find(|line| line.contains("error"))
-        .unwrap_or_else(|| text.lines().next().unwrap_or(""))
-        .to_string()
 }
 
 fn describe(outcome: &Outcome) -> String {
@@ -254,14 +246,6 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
                     format!("{} did not finish compiling", config.name()),
                 ));
             }
-            Err(CompileError::Failed(detail)) if config.backend == Backend::Forge && !settings.forge_strict => {
-                stats.notes.push(format!(
-                    "forge note seed={seed} {} failed to compile: {}",
-                    config.name(),
-                    first_line_with_error(&detail)
-                ));
-                continue;
-            }
             Err(CompileError::Failed(detail)) => {
                 let mut found = violation("CompilerFailed", seed, format!("{}: {}", config.name(), first_lines(&detail, 12)));
                 found.reproducer = Some(reduced_or_original(
@@ -285,15 +269,6 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
                 .run(&binary, timeout * RETRY_TIMEOUT_FACTOR)
                 .map_err(|error| violation("Harness", seed, error))?;
         }
-        if actual != expected && config.backend == Backend::Forge && !settings.forge_strict {
-            stats.notes.push(format!(
-                "forge note seed={seed} {} disagrees with {}: {}",
-                config.name(),
-                Config::REFERENCE.name(),
-                difference(&expected, &actual)
-            ));
-            continue;
-        }
         if actual != expected {
             let mut found = violation(
                 "Mismatch",
@@ -305,9 +280,6 @@ fn check_program(seed: u64, settings: &Settings, dir: &Path, program: &Program, 
                     difference(&expected, &actual)
                 ),
             );
-            if config.backend == Backend::Forge {
-                found.kind = "ForgeMismatch".to_string();
-            }
             found.reproducer = Some(reduced_or_original(settings, dir, program, Wanted::Mismatch(config), &mut found));
             return Err(found);
         }

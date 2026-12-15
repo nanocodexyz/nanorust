@@ -978,6 +978,10 @@ impl Encoder {
     }
 
     #[inline(always)]
+    pub fn is_bound(&self, label: Label) -> bool {
+        self.labels[label].is_some()
+    }
+
     pub fn bind(&mut self, label: Label) {
         let slot = &mut self.labels[label];
         assert!(slot.is_none());

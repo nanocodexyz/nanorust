@@ -1,8 +1,9 @@
 use crate::programs::Settings;
 use crate::{Stats, Violation};
-use nanorust_front::program::{build, parse_file};
+use nanorust_front::program::{ColdConfig, build, build_crate_with_deps, parse_file};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
-use nanorust_sim_core::{Check, Prng};
+use nanorust_ir::FuncId;
+use nanorust_sim_core::{Canary, Check, Prng, armed};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::process::Command;
@@ -1028,7 +1029,7 @@ impl Host for SimHost {
             self.panic = Some(format!("{file}:{line}:{col}:\n{}", panic_message(name, args)));
             return Err(Trap::Exit { code: 101 });
         }
-        if name == "crate::out" {
+        if name == "crate::out" || name.ends_with("::out") || name.ends_with("__out") {
             self.stdout.extend_from_slice(format!("{}\n", args[0] as u64).as_bytes());
             return Ok(vec![]);
         }
@@ -1386,33 +1387,16 @@ front: exit {ours_code} stdout {ours_stdout:?}"
             stats,
         )?;
     }
-    let empty = BTreeMap::new();
-    for opt in [
-        nanorust_backend::OptLevel::None,
-        nanorust_backend::OptLevel::Template,
-        nanorust_backend::OptLevel::Speed,
-    ] {
-        let o1 = nanorust_backend::compile_module_threads(&program.module, nanorust_backend::Target::X86_64Linux, opt, &empty, 1)
-            .map_err(|e| violation("FrontRichCodegen1", seed, format!("{opt:?}: {e}"), &source))?;
-        let o4 = nanorust_backend::compile_module_threads(&program.module, nanorust_backend::Target::X86_64Linux, opt, &empty, 4)
-            .map_err(|e| violation("FrontRichCodegen4", seed, format!("{opt:?}: {e}"), &source))?;
-        if o1 != o4 {
-            return Err(violation(
-                "FrontRichCodegenDeterminism",
-                seed,
-                format!("{opt:?}: 1-thread ({} bytes) != 4-thread ({} bytes)", o1.len(), o4.len()),
-                &source,
-            ));
-        }
-    }
+    verify_parallel_object_determinism(seed, &program.module, &source)?;
     Ok(())
 }
 
 pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Violation> {
     let source = generate(seed);
     let dir = settings.work.join(format!("front-{seed}"));
-    let result =
-        check_source(seed, settings, &dir, &source, stats).and_then(|()| check_rich_cold(seed, settings, &dir.join("rich"), stats));
+    let result = check_source(seed, settings, &dir, &source, stats)
+        .and_then(|()| check_rich_cold(seed, settings, &dir.join("rich"), stats))
+        .and_then(|()| check_cold_front_multi_fn(seed, settings, &dir.join("cold_multi"), stats));
     if !settings.keep {
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1631,5 +1615,200 @@ fn check_source(seed: u64, settings: &Settings, dir: &std::path::Path, source: &
             source,
         ));
     }
+    verify_parallel_object_determinism(seed, &program.module, source)?;
+    Ok(())
+}
+
+fn plant_front_parallel_order_drift(module: &mut nanorust_ir::Module) {
+    let mut defined_indices: Vec<usize> = module
+        .funcs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.body.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    if defined_indices.len() >= 2 {
+        let a = defined_indices.remove(0);
+        let b = defined_indices.remove(0);
+        let tmp_name = module.funcs[FuncId::new(a)].name.clone();
+        module.funcs[FuncId::new(a)].name = module.funcs[FuncId::new(b)].name.clone();
+        module.funcs[FuncId::new(b)].name = tmp_name;
+    }
+}
+
+fn verify_parallel_object_determinism(seed: u64, module: &nanorust_ir::Module, source: &str) -> Result<(), Violation> {
+    let empty = BTreeMap::new();
+    for opt in [
+        nanorust_backend::OptLevel::None,
+        nanorust_backend::OptLevel::Template,
+        nanorust_backend::OptLevel::Speed,
+    ] {
+        let o1 = nanorust_backend::compile_module_threads(module, nanorust_backend::Target::X86_64Linux, opt, &empty, 1)
+            .map_err(|e| violation("FrontCodegen1", seed, format!("{opt:?}: {e}"), source))?;
+        let mut mod4 = module.clone();
+        if armed(Canary::FrontParallelOrderDrift) {
+            plant_front_parallel_order_drift(&mut mod4);
+        }
+        let o4 = nanorust_backend::compile_module_threads(&mod4, nanorust_backend::Target::X86_64Linux, opt, &empty, 4)
+            .map_err(|e| violation("FrontCodegen4", seed, format!("{opt:?}: {e}"), source))?;
+        if o1 != o4 {
+            return Err(violation(
+                "FrontParallelOrderDrift",
+                seed,
+                format!("{opt:?}: 1-thread ({} bytes) != 4-thread ({} bytes)", o1.len(), o4.len()),
+                source,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn generate_cold_front_multi_fn_program(seed: u64) -> String {
+    let mut rng = Prng::new(seed ^ 0xc01d_f407_1001_5e3d);
+    let helper_count = 6 + rng.index(5);
+    let mut out = String::new();
+    out.push_str("#![allow(unused, dead_code, non_snake_case)]\n");
+    out.push_str("fn out(x: u64) {\n    println!(\"{}\", x);\n}\n\n");
+    out.push_str("struct State {\n    a: u64,\n    b: u64,\n    c: u64,\n}\n\n");
+    out.push_str("enum Step {\n    Add(u64),\n    Xor(u64),\n    Mix(u64, u64),\n}\n\n");
+    out.push_str("fn apply_step(s: State, st: Step) -> State {\n");
+    out.push_str("    match st {\n");
+    out.push_str("        Step::Add(v) => State { a: (s.a & 0xffff_ffff) + (v & 0xffff_ffff), b: s.b ^ v, c: s.c + 1 },\n");
+    out.push_str("        Step::Xor(v) => State { a: s.a ^ v, b: (s.b & 0xffff_ffff) + (v & 0xffff), c: s.c + 2 },\n");
+    out.push_str(
+        "        Step::Mix(x, y) => State { a: (s.a ^ x) & 0xffff_ffff, b: ((s.b & 0xffff_ffff) + (y & 0xffff)) ^ x, c: s.c + 3 },\n",
+    );
+    out.push_str("    }\n}\n\n");
+    for idx in 0..helper_count {
+        let m = rng.between(3, 61);
+        let k = rng.between(11, 251);
+        let rounds = rng.between(2, 6);
+        let _ = writeln!(out, "fn worker_{idx}(x: u64, y: u64) -> u64 {{");
+        let _ = writeln!(out, "    let mut acc = (x & 0xffff_ffff) ^ {k};");
+        let _ = writeln!(out, "    let mut i = 0u64;");
+        let _ = writeln!(out, "    while i < {rounds} {{");
+        if idx > 0 && rng.chance(600) {
+            let prev = idx - 1;
+            let _ = writeln!(out, "        let prev_val = worker_{prev}(acc & 0xffff, y ^ i);");
+            let _ = writeln!(out, "        acc = ((acc & 0xffff_ffff) + (prev_val & 0xffff) * {m}) ^ (i << 2);");
+        } else {
+            let _ = writeln!(
+                out,
+                "        acc = ((acc & 0xffff_ffff) + ((y & 0xffff) + i) * {m}) ^ ((i + 1) << 3);"
+            );
+        }
+        let _ = writeln!(out, "        i += 1;");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "    acc");
+        let _ = writeln!(out, "}}\n");
+    }
+    let s0 = rng.between(1, 500);
+    let s1 = rng.between(1, 500);
+    out.push_str("fn run() {\n");
+    let _ = writeln!(out, "    let mut st = State {{ a: {s0}, b: {s1}, c: 0 }};");
+    for idx in 0..helper_count {
+        let v = rng.between(7, 999);
+        let _ = writeln!(out, "    let r{idx} = worker_{idx}(st.a, st.b ^ {v});");
+        let _ = writeln!(out, "    out(r{idx});");
+        match idx % 3 {
+            0 => {
+                let _ = writeln!(out, "    st = apply_step(st, Step::Add(r{idx}));");
+            }
+            1 => {
+                let _ = writeln!(out, "    st = apply_step(st, Step::Xor(r{idx}));");
+            }
+            _ => {
+                let _ = writeln!(out, "    st = apply_step(st, Step::Mix(r{idx}, {v}));");
+            }
+        }
+    }
+    out.push_str("    out(st.a ^ st.b ^ st.c);\n");
+    out.push_str("}\n\nfn main() {\n    run();\n}\n");
+    out
+}
+
+fn check_cold_front_multi_fn(seed: u64, settings: &Settings, dir: &std::path::Path, stats: &mut Stats) -> Result<(), Violation> {
+    let source = generate_cold_front_multi_fn_program(seed);
+    std::fs::create_dir_all(dir).map_err(|error| violation("ColdMultiHarness", seed, error.to_string(), &source))?;
+    let src_path = dir.join("cold_multi.rs");
+    let bin_path = dir.join("cold_multi");
+    std::fs::write(&src_path, &source).map_err(|error| violation("ColdMultiIo", seed, error.to_string(), &source))?;
+    let compile = Command::new(&settings.toolchain.rustc)
+        .args(["--edition", "2024", "-C", "overflow-checks=on", "-C", "debug-assertions=on", "-o"])
+        .arg(&bin_path)
+        .arg(&src_path)
+        .output()
+        .map_err(|error| violation("ColdMultiRustc", seed, error.to_string(), &source))?;
+    if !compile.status.success() {
+        return Err(violation(
+            "ColdMultiGeneratorBug",
+            seed,
+            String::from_utf8_lossy(&compile.stderr).into_owned(),
+            &source,
+        ));
+    }
+    let reference = Command::new(&bin_path)
+        .output()
+        .map_err(|error| violation("ColdMultiRun", seed, error.to_string(), &source))?;
+    stats.runs += 1;
+    let theirs_stdout = String::from_utf8_lossy(&reference.stdout).into_owned();
+    let theirs_stderr = String::from_utf8_lossy(&reference.stderr).into_owned();
+    let theirs_code = reference.status.code().unwrap_or(-1);
+    let theirs_panic = theirs_stderr.lines().position(|line| line.contains("panicked at ")).map(|index| {
+        let lines: Vec<&str> = theirs_stderr.lines().collect();
+        let at = lines[index].split("panicked at ").nth(1).unwrap_or("");
+        format!("{at}\n{}", lines.get(index + 1).unwrap_or(&""))
+    });
+
+    let parsed = parse_file("cold_multi.rs", source.clone()).map_err(|error| violation("ColdMultiParse", seed, error, &source))?;
+    let mut load = |_: &str, _: &str, _: &str| None;
+    let config = ColdConfig {
+        crate_name: "cold_dst".to_string(),
+        overflow_checks: true,
+        ..ColdConfig::default()
+    };
+    let cold = build_crate_with_deps(parsed, &mut load, Vec::new(), config)
+        .map_err(|error| violation("ColdMultiBuild", seed, format!("{error:?}"), &source))?;
+    for (name, error) in &cold.refused {
+        if !name.ends_with("::out") && name != "out" && !name.ends_with("::main") && name != "main" {
+            return Err(violation("ColdMultiRefused", seed, format!("{name}: {error:?}"), &source));
+        }
+    }
+    if let Err(errors) = nanorust_ir::verify_module(&cold.module) {
+        return Err(violation("ColdMultiVerify", seed, format!("{errors:?}"), &source));
+    }
+    let run_symbol = cold
+        .module
+        .funcs
+        .iter()
+        .find(|f| f.body.is_some() && (f.name == "crate::run" || f.name.ends_with("::run") || f.name.ends_with("__run")))
+        .map(|f| f.name.clone())
+        .ok_or_else(|| violation("ColdMultiMissingRun", seed, "cold module missing run symbol".to_string(), &source))?;
+
+    let host = SimHost {
+        stdout: Vec::new(),
+        panic: None,
+    };
+    let mut interp = Interp::new(&cold.module, host, FUEL_INSTRUCTIONS)
+        .map_err(|trap| violation("ColdMultiInterp", seed, format!("{trap:?}"), &source))?;
+    let ours_code = match interp.call_by_name(&run_symbol, &[]) {
+        Ok(_) => 0,
+        Err(Trap::Exit { code }) => code,
+        Err(trap) => return Err(violation("ColdMultiTrap", seed, format!("{trap:?}"), &source)),
+    };
+    let ours_stdout = String::from_utf8_lossy(&interp.host.stdout).into_owned();
+    let ours_panic = interp.host.panic.clone();
+    if ours_stdout != theirs_stdout || ours_code != theirs_code || ours_panic != theirs_panic {
+        return Err(violation(
+            "ColdMultiMismatch",
+            seed,
+            format!(
+                "rustc exit={theirs_code} panic={theirs_panic:?} stdout={theirs_stdout:?}\ncold-front exit={ours_code} panic={ours_panic:?} stdout={ours_stdout:?}"
+            ),
+            &source,
+        ));
+    }
+    verify_parallel_object_determinism(seed, &cold.module, &source)?;
+    stats.programs += 1;
     Ok(())
 }

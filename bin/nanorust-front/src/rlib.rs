@@ -1,15 +1,16 @@
-use std::collections::BTreeSet;
-
+#[inline]
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
     let slice = bytes.get(off..off + 2)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
+#[inline]
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
     let slice = bytes.get(off..off + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+#[inline]
 fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
     let slice = bytes.get(off..off + 8)?;
     Some(u64::from_le_bytes([
@@ -17,28 +18,31 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
     ]))
 }
 
-fn read_cstr(bytes: &[u8], off: usize) -> Option<&str> {
+#[inline]
+fn read_cstr_bytes(bytes: &[u8], off: usize) -> Option<&[u8]> {
     let rest = bytes.get(off..)?;
     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
-    std::str::from_utf8(&rest[..end]).ok()
+    let slice = &rest[..end];
+    std::str::from_utf8(slice).ok()?;
+    Some(slice)
 }
 
-fn extract_elf64_symbols(bytes: &[u8]) -> Vec<String> {
-    let mut out = BTreeSet::new();
+fn extract_elf64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out: Vec<&[u8]> = Vec::new();
     if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
-        return Vec::new();
+        return out;
     }
     let Some(shoff) = read_u64_le(bytes, 40) else {
-        return Vec::new();
+        return out;
     };
     let Some(shentsize) = read_u16_le(bytes, 58) else {
-        return Vec::new();
+        return out;
     };
     let Some(shnum) = read_u16_le(bytes, 60) else {
-        return Vec::new();
+        return out;
     };
     if shoff == 0 || shentsize < 64 || shnum == 0 {
-        return Vec::new();
+        return out;
     }
     let shoff = shoff as usize;
     let shentsize = shentsize as usize;
@@ -79,6 +83,7 @@ fn extract_elf64_symbols(bytes: &[u8]) -> Vec<String> {
             continue;
         };
         let count = sym_size / entsize;
+        out.reserve(count);
         for s in 0..count {
             let off = sym_off + s * entsize;
             let Some(st_name) = read_u32_le(bytes, off).map(|v| v as usize) else {
@@ -94,23 +99,25 @@ fn extract_elf64_symbols(bytes: &[u8]) -> Vec<String> {
             if st_name == 0 || st_shndx == 0 || (bind != 1 && bind != 2) {
                 continue;
             }
-            if let Some(name) = read_cstr(strtab, st_name)
+            if let Some(name) = read_cstr_bytes(strtab, st_name)
                 && !name.is_empty()
             {
-                out.insert(name.to_string());
+                out.push(name);
             }
         }
     }
-    out.into_iter().collect()
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
-fn extract_macho64_symbols(bytes: &[u8]) -> Vec<String> {
-    let mut out = BTreeSet::new();
+fn extract_macho64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out: Vec<&[u8]> = Vec::new();
     if bytes.len() < 32 || read_u32_le(bytes, 0) != Some(0xfeed_facf) {
-        return Vec::new();
+        return out;
     }
     let Some(ncmds) = read_u32_le(bytes, 16) else {
-        return Vec::new();
+        return out;
     };
     let mut off = 32usize;
     for _ in 0..ncmds {
@@ -137,6 +144,7 @@ fn extract_macho64_symbols(bytes: &[u8]) -> Vec<String> {
                 break;
             };
             if let Some(strtab) = bytes.get(stroff..stroff.saturating_add(strsize)) {
+                out.reserve(nsyms);
                 for s in 0..nsyms {
                     let ent = symoff + s * 16;
                     let Some(n_strx) = read_u32_le(bytes, ent).map(|v| v as usize) else {
@@ -152,27 +160,37 @@ fn extract_macho64_symbols(bytes: &[u8]) -> Vec<String> {
                         && !is_stab
                         && kind != 0
                         && n_strx != 0
-                        && let Some(name) = read_cstr(strtab, n_strx)
+                        && let Some(name) = read_cstr_bytes(strtab, n_strx)
                         && !name.is_empty()
                     {
-                        out.insert(name.to_string());
+                        out.push(name);
                     }
                 }
             }
         }
         off = off.saturating_add(cmdsize);
     }
-    out.into_iter().collect()
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
-pub fn extract_defined_symbols(obj_bytes: &[u8]) -> Vec<String> {
+fn extract_defined_symbol_slices(obj_bytes: &[u8]) -> Vec<&[u8]> {
     if obj_bytes.starts_with(b"\x7fELF") {
-        extract_elf64_symbols(obj_bytes)
+        extract_elf64_symbol_slices(obj_bytes)
     } else if read_u32_le(obj_bytes, 0) == Some(0xfeed_facf) {
-        extract_macho64_symbols(obj_bytes)
+        extract_macho64_symbol_slices(obj_bytes)
     } else {
         Vec::new()
     }
+}
+
+#[allow(dead_code)]
+pub fn extract_defined_symbols(obj_bytes: &[u8]) -> Vec<String> {
+    extract_defined_symbol_slices(obj_bytes)
+        .into_iter()
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
 }
 
 fn write_ar_header(out: &mut Vec<u8>, name: &str, mode: &str, size: usize) {
@@ -186,8 +204,20 @@ fn write_ar_header(out: &mut Vec<u8>, name: &str, mode: &str, size: usize) {
     let mode_bytes = mode.as_bytes();
     let m = mode_bytes.len().min(8);
     hdr[40..40 + m].copy_from_slice(&mode_bytes[..m]);
-    let size_str = format!("{size}");
-    let sb = size_str.as_bytes();
+    let mut num = [0u8; 20];
+    let mut pos = num.len();
+    let mut v = size;
+    if v == 0 {
+        pos -= 1;
+        num[pos] = b'0';
+    } else {
+        while v > 0 {
+            pos -= 1;
+            num[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    let sb = &num[pos..];
     assert!(sb.len() <= 10);
     hdr[48..48 + sb.len()].copy_from_slice(sb);
     hdr[58] = b'`';
@@ -210,8 +240,8 @@ fn sanitize_member_stem(crate_name: &str) -> String {
     stem
 }
 
-pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
-    let symbols = extract_defined_symbols(obj_bytes);
+fn build_rlib_prefix(crate_name: &str, obj_bytes: &[u8], out: &mut Vec<u8>) -> usize {
+    let symbols = extract_defined_symbol_slices(obj_bytes);
     let member_filename = format!("{}.o", sanitize_member_stem(crate_name));
     let long_name = member_filename.len() + 1 > 16;
     let ext_body = if long_name {
@@ -228,24 +258,25 @@ pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
     let symtab_total = 60 + symtab_body_len + (symtab_body_len & 1);
     let obj_member_offset = 8 + symtab_total + ext_total;
     assert!(u32::try_from(obj_member_offset).is_ok());
-    let total_cap = obj_member_offset + 60 + obj_bytes.len() + 2;
-    let mut out = Vec::with_capacity(total_cap);
+    let prefix_len = obj_member_offset + 60;
+    out.clear();
+    out.reserve(prefix_len);
     out.extend_from_slice(b"!<arch>\n");
-    write_ar_header(&mut out, "/", "0", symtab_body_len);
+    write_ar_header(out, "/", "0", symtab_body_len);
     out.extend_from_slice(&(symbols.len() as u32).to_be_bytes());
     let off_be = (obj_member_offset as u32).to_be_bytes();
     for _ in 0..symbols.len() {
         out.extend_from_slice(&off_be);
     }
     for sym in &symbols {
-        out.extend_from_slice(sym.as_bytes());
+        out.extend_from_slice(sym);
         out.push(0);
     }
     if symtab_body_len & 1 == 1 {
         out.push(b'\n');
     }
     if long_name {
-        write_ar_header(&mut out, "//", "0", ext_body.len());
+        write_ar_header(out, "//", "0", ext_body.len());
         out.extend_from_slice(&ext_body);
         if ext_body.len() & 1 == 1 {
             out.push(b'\n');
@@ -257,10 +288,35 @@ pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
     } else {
         format!("{member_filename}/")
     };
-    write_ar_header(&mut out, &obj_header_name, "100644", obj_bytes.len());
+    write_ar_header(out, &obj_header_name, "100644", obj_bytes.len());
+    prefix_len + obj_bytes.len() + (obj_bytes.len() & 1)
+}
+
+pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let total = build_rlib_prefix(crate_name, obj_bytes, &mut out);
+    out.reserve(total - out.len());
     out.extend_from_slice(obj_bytes);
     if obj_bytes.len() & 1 == 1 {
         out.push(b'\n');
     }
     out
+}
+
+pub fn write_rlib_to_file(path: &std::path::Path, crate_name: &str, obj_bytes: &[u8]) -> std::io::Result<usize> {
+    use std::io::Write;
+    let mut prefix = Vec::new();
+    let total = build_rlib_prefix(crate_name, obj_bytes, &mut prefix);
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(&prefix)?;
+    file.write_all(obj_bytes)?;
+    if obj_bytes.len() & 1 == 1 {
+        file.write_all(b"\n")?;
+    }
+    Ok(total)
+}
+
+pub fn measure_rlib_bytes(crate_name: &str, obj_bytes: &[u8]) -> usize {
+    let mut prefix = Vec::new();
+    build_rlib_prefix(crate_name, obj_bytes, &mut prefix)
 }

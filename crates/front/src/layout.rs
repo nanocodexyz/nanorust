@@ -2,13 +2,18 @@ use crate::ty::{K, Ty, Tys};
 use crate::world::{Encoding, Layout, NONE, Pass, Prim, Repr, Scalar, World};
 use crate::{R, unsupported};
 
-pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
-    let ty = if world.tys.has_alias_or_opaque(ty) {
-        world.normalize_deep(ty)
+pub fn layout(world: &mut World, orig_ty: Ty) -> R<u32> {
+    if let Some(id) = world.layout_id(orig_ty) {
+        return Ok(id);
+    }
+    let ty = if world.tys.has_alias_or_opaque(orig_ty) {
+        world.normalize_deep(orig_ty)
     } else {
-        ty
+        orig_ty
     };
-    if let Some(id) = world.layout_id(ty) {
+    if ty != orig_ty
+        && let Some(id) = world.layout_id(ty)
+    {
         return Ok(id);
     }
     if world.exported && !exact_without_export(world, ty) {
@@ -23,6 +28,7 @@ pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
         }
     } else if !world.ext.layout_recs.is_empty()
         && !exact_without_export(world, ty)
+        && !cannot_be_in_upstream_export(world, ty)
         && let Some(id) = crate::import::lookup_layout(world, ty)
     {
         return Ok(id);
@@ -34,16 +40,49 @@ pub fn layout(world: &mut World, ty: Ty) -> R<u32> {
     Ok(id)
 }
 
+#[inline]
+fn is_local_adt(world: &World, ty: Ty) -> bool {
+    world.tys.kind(ty) == K::Adt && !world.ext.def_src.contains_key(&world.tys.a(ty))
+}
+
+#[inline]
+fn cannot_be_in_upstream_export(world: &World, ty: Ty) -> bool {
+    match world.tys.kind(ty) {
+        K::Adt => {
+            if !world.ext.def_src.contains_key(&world.tys.a(ty)) {
+                return true;
+            }
+            world
+                .tys
+                .args_of(ty)
+                .iter()
+                .any(|&a| world.tys.kind(a) == K::Closure || is_local_adt(world, a))
+        }
+        K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array => {
+            let inner = world.tys.inner(ty);
+            world.tys.kind(inner) == K::Closure || is_local_adt(world, inner)
+        }
+        K::Tuple => {
+            let args = world.tys.args_of(ty);
+            if args.iter().any(|&a| world.tys.kind(a) == K::Closure || is_local_adt(world, a)) {
+                return true;
+            }
+            args.iter().all(|&a| world.tys.kind(a).is_scalar_prim())
+        }
+        _ => false,
+    }
+}
+
 fn exact_without_export(world: &World, ty: Ty) -> bool {
     let kind = world.tys.kind(ty);
     match kind {
         K::Ref | K::RefMut | K::Ptr | K::PtrMut => {
             let pointee = world.tys.inner(ty);
-            !matches!(world.tys.kind(pointee), K::Dyn | K::Foreign | K::Adt)
+            !matches!(world.tys.kind(pointee), K::Foreign | K::Adt)
         }
         K::Tuple => world.tys.args_of(ty).is_empty(),
         K::Array => exact_without_export(world, world.tys.inner(ty)),
-        K::FnDef | K::FnPtr | K::Closure | K::Never | K::Str | K::Slice => true,
+        K::FnDef | K::FnPtr | K::Closure | K::Never | K::Str | K::Slice | K::Dyn => true,
         _ => kind.is_scalar_prim(),
     }
 }
@@ -90,16 +129,24 @@ fn is_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
                     let Some(last_field) = world.def_fields[def as usize].last().map(|f| f.ty) else {
                         return false;
                     };
-                    let args = world.tys.args_of(ty).to_vec();
-                    let last_ty = world.subst_ty(last_field, &args);
+                    let args = world.tys.args_small(ty);
+                    let last_ty = if args.is_empty() {
+                        last_field
+                    } else {
+                        world.subst_ty(last_field, &args)
+                    };
                     is_unsized(world, last_ty, depth + 1)
                 }
                 crate::world::DefKind::Opaque => {
                     let Some(&concrete) = world.opaque_concrete.get(&def) else {
                         return false;
                     };
-                    let args = world.tys.args_of(ty).to_vec();
-                    let sub = world.subst_ty(concrete, &args);
+                    let args = world.tys.args_small(ty);
+                    let sub = if args.is_empty() {
+                        concrete
+                    } else {
+                        world.subst_ty(concrete, &args)
+                    };
                     is_unsized(world, sub, depth + 1)
                 }
                 _ => false,
@@ -135,16 +182,24 @@ fn is_dyn_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
                     let Some(last_field) = world.def_fields[def as usize].last().map(|f| f.ty) else {
                         return false;
                     };
-                    let args = world.tys.args_of(ty).to_vec();
-                    let last_ty = world.subst_ty(last_field, &args);
+                    let args = world.tys.args_small(ty);
+                    let last_ty = if args.is_empty() {
+                        last_field
+                    } else {
+                        world.subst_ty(last_field, &args)
+                    };
                     is_dyn_unsized(world, last_ty, depth + 1)
                 }
                 crate::world::DefKind::Opaque => {
                     let Some(&concrete) = world.opaque_concrete.get(&def) else {
                         return false;
                     };
-                    let args = world.tys.args_of(ty).to_vec();
-                    let sub = world.subst_ty(concrete, &args);
+                    let args = world.tys.args_small(ty);
+                    let sub = if args.is_empty() {
+                        concrete
+                    } else {
+                        world.subst_ty(concrete, &args)
+                    };
                     is_dyn_unsized(world, sub, depth + 1)
                 }
                 _ => false,
@@ -245,21 +300,25 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             }
         }
         K::Tuple => {
-            let elems = world.tys.args_of(ty).to_vec();
+            let elems = world.tys.args_small(ty);
             univariant(world, &elems, NONE, 0)?
         }
         K::Closure => {
             let id = world.tys.a(ty) as usize;
             let args = world.tys.args_small(ty);
-            let raw_fields: Vec<Ty> = world.closures[id].captures.iter().map(|c| c.ty).collect();
-            let fields: Vec<Ty> = raw_fields.into_iter().map(|t| world.subst_ty(t, &args)).collect();
+            let mut fields: Vec<Ty> = world.closures[id].captures.iter().map(|c| c.ty).collect();
+            if !args.is_empty() {
+                for f in &mut fields {
+                    *f = world.subst_ty(*f, &args);
+                }
+            }
             univariant(world, &fields, NONE, 0)?
         }
         K::Adt => {
             let def = world.tys.a(ty);
             let args = world.tys.args_small(ty);
             if world.ext.def_src.contains_key(&def) && !world.load_adt(def) {
-                let path = world.path(def);
+                let path = world.path_small(def);
                 if path == "std::env::SplitPaths" || path.starts_with("std::sys::env::") {
                     return Ok(Layout {
                         size: 24,
@@ -279,15 +338,51 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             }
             match world.kind(def) {
                 crate::world::DefKind::Struct => {
-                    let fields: Vec<Ty> = world.def_fields[def as usize].iter().map(|field| field.ty).collect::<Vec<_>>();
-                    let fields: Vec<Ty> = fields.into_iter().map(|field| world.subst_ty(field, &args)).collect();
-                    univariant(world, &fields, NONE, 0)?
+                    let n = world.def_fields[def as usize].len();
+                    if n <= 16 {
+                        let mut stack = [Ty::NONE; 16];
+                        for (i, field) in world.def_fields[def as usize].iter().enumerate() {
+                            stack[i] = field.ty;
+                        }
+                        if !args.is_empty() {
+                            for slot in &mut stack[..n] {
+                                *slot = world.subst_ty(*slot, &args);
+                            }
+                        }
+                        univariant(world, &stack[..n], NONE, 0)?
+                    } else {
+                        let mut fields: Vec<Ty> = world.def_fields[def as usize].iter().map(|field| field.ty).collect();
+                        if !args.is_empty() {
+                            for field in &mut fields {
+                                *field = world.subst_ty(*field, &args);
+                            }
+                        }
+                        univariant(world, &fields, NONE, 0)?
+                    }
                 }
                 crate::world::DefKind::Enum => enum_layout(world, def, &args)?,
                 crate::world::DefKind::Union => {
-                    let fields: Vec<Ty> = world.def_fields[def as usize].iter().map(|field| field.ty).collect::<Vec<_>>();
-                    let fields: Vec<Ty> = fields.into_iter().map(|field| world.subst_ty(field, &args)).collect();
-                    union_layout(world, &fields)?
+                    let n = world.def_fields[def as usize].len();
+                    if n <= 16 {
+                        let mut stack = [Ty::NONE; 16];
+                        for (i, field) in world.def_fields[def as usize].iter().enumerate() {
+                            stack[i] = field.ty;
+                        }
+                        if !args.is_empty() {
+                            for slot in &mut stack[..n] {
+                                *slot = world.subst_ty(*slot, &args);
+                            }
+                        }
+                        union_layout(world, &stack[..n])?
+                    } else {
+                        let mut fields: Vec<Ty> = world.def_fields[def as usize].iter().map(|field| field.ty).collect();
+                        if !args.is_empty() {
+                            for field in &mut fields {
+                                *field = world.subst_ty(*field, &args);
+                            }
+                        }
+                        union_layout(world, &fields)?
+                    }
                 }
                 crate::world::DefKind::Opaque => {
                     if let Some(&concrete) = world.opaque_concrete.get(&def) {
@@ -419,25 +514,94 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
     })
 }
 
+#[inline(always)]
 fn align_to(value: u64, align: u32) -> u64 {
     let align = align as u64;
-    value.div_ceil(align) * align
+    if align.is_power_of_two() {
+        (value + align - 1) & !(align - 1)
+    } else {
+        value.div_ceil(align) * align
+    }
 }
 
 fn univariant(world: &mut World, fields: &[Ty], variant: u32, prefix: u64) -> R<Layout> {
-    let mut ids = Vec::with_capacity(fields.len());
-    for field in fields {
-        ids.push(layout(world, *field)?);
+    let n = fields.len();
+    if n == 0 {
+        return Ok(Layout {
+            size: prefix,
+            align: 1,
+            repr: Repr::Memory,
+            offsets: Vec::new(),
+            variant,
+            tag: None,
+            variants: Vec::new(),
+            flags: None,
+        });
     }
-    let mut order: Vec<usize> = (0..fields.len()).collect();
+    if n == 1 {
+        let id = layout(world, fields[0])?;
+        let f = &world.layouts[id as usize];
+        let f_align = f.align;
+        let f_size = f.size;
+        let f_repr = f.repr;
+        let off = align_to(prefix, f_align);
+        let size = align_to(off + f_size, f_align);
+        let repr = if f_repr == Repr::Uninhabited {
+            Repr::Uninhabited
+        } else if f_repr == Repr::Unsized {
+            Repr::Unsized
+        } else if prefix == 0
+            && f_size != 0
+            && let Repr::Scalar(scalar) = f_repr
+            && f_size == size
+        {
+            Repr::Scalar(scalar)
+        } else {
+            Repr::Memory
+        };
+        return Ok(Layout {
+            size,
+            align: f_align,
+            repr,
+            offsets: vec![off],
+            variant,
+            tag: None,
+            variants: Vec::new(),
+            flags: None,
+        });
+    }
+    let mut ids_stack = [0u32; 16];
+    let mut ids_heap = Vec::new();
+    let ids: &mut [u32] = if n <= 16 {
+        &mut ids_stack[..n]
+    } else {
+        ids_heap.resize(n, 0);
+        &mut ids_heap
+    };
+    for (slot, &field) in ids.iter_mut().zip(fields.iter()) {
+        *slot = layout(world, field)?;
+    }
+    let has_unsized = world.layouts[ids[n - 1] as usize].repr == Repr::Unsized;
+    let mut order_stack = [0usize; 16];
+    let mut order_heap = Vec::new();
+    let order: &mut [usize] = if n <= 16 {
+        &mut order_stack[..n]
+    } else {
+        order_heap.resize(n, 0);
+        &mut order_heap
+    };
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+    }
     if prefix == 0 {
-        order.sort_by_key(|index| std::cmp::Reverse(world.layouts[ids[*index] as usize].align));
+        let sort_len = if has_unsized && n > 1 { n - 1 } else { n };
+        order[..sort_len].sort_by_key(|index| std::cmp::Reverse(world.layouts[ids[*index] as usize].align));
     }
-    let mut offsets = vec![0u64; fields.len()];
+    let mut offsets = vec![0u64; n];
     let mut offset = prefix;
     let mut align = 1u32;
     let mut uninhabited = false;
-    for index in order {
+    for &index in order.iter() {
         let field = &world.layouts[ids[index] as usize];
         offset = align_to(offset, field.align);
         offsets[index] = offset;
@@ -446,22 +610,31 @@ fn univariant(world: &mut World, fields: &[Ty], variant: u32, prefix: u64) -> R<
         uninhabited |= field.repr == Repr::Uninhabited;
     }
     let size = align_to(offset, align);
-    let non_zst: Vec<usize> = (0..fields.len())
-        .filter(|index| world.layouts[ids[*index] as usize].size != 0)
-        .collect();
+    let mut nz_count = 0usize;
+    let mut nz = [0usize; 2];
+    for (index, &id) in ids.iter().enumerate() {
+        if world.layouts[id as usize].size != 0 {
+            if nz_count < 2 {
+                nz[nz_count] = index;
+            }
+            nz_count += 1;
+        }
+    }
     let repr = if uninhabited {
         Repr::Uninhabited
+    } else if has_unsized {
+        Repr::Unsized
     } else if prefix == 0
-        && non_zst.len() == 1
-        && let Repr::Scalar(scalar) = world.layouts[ids[non_zst[0]] as usize].repr
-        && world.layouts[ids[non_zst[0]] as usize].size == size
+        && nz_count == 1
+        && let Repr::Scalar(scalar) = world.layouts[ids[nz[0]] as usize].repr
+        && world.layouts[ids[nz[0]] as usize].size == size
     {
         Repr::Scalar(scalar)
-    } else if prefix == 0 && non_zst.len() == 2 {
-        let (first, second) = if offsets[non_zst[0]] <= offsets[non_zst[1]] {
-            (non_zst[0], non_zst[1])
+    } else if prefix == 0 && nz_count == 2 {
+        let (first, second) = if offsets[nz[0]] <= offsets[nz[1]] {
+            (nz[0], nz[1])
         } else {
-            (non_zst[1], non_zst[0])
+            (nz[1], nz[0])
         };
         match (world.layouts[ids[first] as usize].repr, world.layouts[ids[second] as usize].repr) {
             (Repr::Scalar(a), Repr::Scalar(b))
@@ -521,7 +694,16 @@ fn union_layout(world: &mut World, fields: &[Ty]) -> R<Layout> {
 }
 
 fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
-    let variants = world.def_variants[def as usize].clone();
+    let vlen = world.def_variants[def as usize].len();
+    let mut vstack = [0u32; 32];
+    let vheap;
+    let variants: &[u32] = if vlen <= 32 {
+        vstack[..vlen].copy_from_slice(&world.def_variants[def as usize]);
+        &vstack[..vlen]
+    } else {
+        vheap = world.def_variants[def as usize].clone();
+        &vheap
+    };
     if variants.is_empty() {
         return Ok(Layout {
             size: 0,
@@ -534,9 +716,20 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
             flags: None,
         });
     }
-    let discrs: Vec<i128> = variants.iter().map(|variant| world.def_discr[*variant as usize] as i128).collect();
-    let (min, max) = (*discrs.iter().min().expect("discr"), *discrs.iter().max().expect("discr"));
-    let (prim, signed) = if min < 0 {
+    let mut min = i128::MAX;
+    let mut max = i128::MIN;
+    for &variant in variants {
+        let d = world.def_discr[variant as usize] as i128;
+        if d < min {
+            min = d;
+        }
+        if d > max {
+            max = d;
+        }
+    }
+    let (prim, signed) = if let Some(&(rprim, rsigned)) = world.def_repr.get(&def) {
+        (rprim, rsigned)
+    } else if min < 0 {
         if min >= i8::MIN as i128 && max <= i8::MAX as i128 {
             (Prim::I8, true)
         } else if min >= i16::MIN as i128 && max <= i16::MAX as i128 {
@@ -569,13 +762,33 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
     let tag_bytes = prim.bytes() as u64;
     let mut size = tag_bytes;
     let mut align = prim.bytes();
-    let mut ids = Vec::new();
+    let mut ids = Vec::with_capacity(variants.len());
+    let mut fields_buf: Vec<Ty> = Vec::new();
     let mut all_empty = true;
-    for (index, variant) in variants.iter().enumerate() {
-        let fields: Vec<Ty> = world.def_fields[*variant as usize].iter().map(|field| field.ty).collect();
-        let fields: Vec<Ty> = fields.into_iter().map(|field| world.subst_ty(field, args)).collect();
-        all_empty &= fields.is_empty();
-        let variant_layout = univariant(world, &fields, index as u32, tag_bytes)?;
+    for (index, &variant) in variants.iter().enumerate() {
+        let raw_fields = &world.def_fields[variant as usize];
+        let variant_layout = if raw_fields.is_empty() {
+            Layout {
+                size: tag_bytes,
+                align: 1,
+                repr: Repr::Memory,
+                offsets: Vec::new(),
+                variant: index as u32,
+                tag: None,
+                variants: Vec::new(),
+                flags: None,
+            }
+        } else {
+            all_empty = false;
+            fields_buf.clear();
+            fields_buf.extend(raw_fields.iter().map(|field| field.ty));
+            if !args.is_empty() {
+                for field in &mut fields_buf {
+                    *field = world.subst_ty(*field, args);
+                }
+            }
+            univariant(world, &fields_buf, index as u32, tag_bytes)?
+        };
         size = size.max(variant_layout.size);
         align = align.max(variant_layout.align);
         let id = world.layouts.len() as u32;

@@ -184,6 +184,16 @@ impl Compiler {
         Ok(())
     }
 
+    pub fn compile_into_borrowed<R>(
+        &mut self,
+        module: &Module,
+        func: FuncId,
+        f: impl FnOnce(&[u8], &[CodeReloc], &[(u32, Cfi)]) -> R,
+    ) -> Result<R> {
+        self.compile_into(module, func)?;
+        Ok(f(&self.encoder.bytes, &self.reloc_buf, &self.cfi))
+    }
+
     pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Result<CompiledCode> {
         self.compile_into(module, func)?;
         Ok(CompiledCode {

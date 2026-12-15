@@ -11,6 +11,7 @@ mod incremental;
 mod lease;
 mod mirror;
 mod native;
+mod native_build;
 mod neutral;
 mod noop;
 mod runfast;
@@ -32,20 +33,29 @@ const USAGE: &str = "usage: nanorust <command> [args]
       --no-rustc         panic loudly if any crate cannot compile without rustc
       --trace-rustc      print one line for every crate that still required rustc
       --jit              with test, run cached test objects through sibling nanorust-jit
-  setup [--source DIR]   build the backend and install it into ~/.nanorust
+      --native           compile and link workspace natively via nanorust-front and nanorust-ld with zero cargo and zero rustc
+      --standalone       compile and link statically with zero cargo, zero rustc, zero gcc, and zero sysroot
+  bootstrap [--verify] [--jobs N] [--out-dir DIR]
+                         compile workspace natively and verify T=1 == T=N / multi-stage SHA-256 fixed point
+  setup [--source DIR] [--shim [DIR]] [--shim-only [DIR]]
+                         build the backend and install it into ~/.nanorust (and optional PATH shims)
   doctor                 check the toolchain, backend and store
   verify [--timeout S] [--bisect] test|run [args...]
                          build and run with LLVM and with nanorust, compare results;
                          --bisect narrows a disagreement to one nanorust crate
   store stats            what the store holds and how builds used it
-  store gc [--max-size SIZE]
+  store gc [--max-size SIZE] [--background]
                          evict the least recently used results (default 20G)
   store verify [--repair]
                          rehash every blob and check every record
   store serve [--listen ADDR] [--read-only] [--max-size SIZE] [--upstream URL[,URL...]]
+              [--token TOK] [--write-token TOK] [--write-tokens-file PATH]
+              [--read-token TOK] [--read-tokens-file PATH] [--quarantine-dir DIR]
                          serve this store over HTTP to other machines' NANORUST_REMOTE;
                          with --upstream, also fill misses from (and forward uploads to) those servers
   store push             upload the local store's entries the NANORUST_REMOTE server lacks
+  store warm [--push] [--release] [--all-targets] [--locked] [--json] [--manifest-path PATH]...
+                         build manifest(s) into the local store and optionally push entries to NANORUST_REMOTE
 environment:
   NANORUST_HOME          state directory (default ~/.nanorust)
   NANORUST_STORE         store directory (default $NANORUST_HOME/store)
@@ -54,6 +64,8 @@ environment:
   NANORUST_REMOTE        http://host:port of a 'nanorust store serve' (a comma list shards the cache): read on a local miss,
                          written after each compile (NANORUST_REMOTE_PUSH=0 to only read)
   NANORUST_REMOTE_TOKEN  bearer token the server requires, when it was started with one
+  NANORUST_REMOTE_TOKEN_FILE
+                         file containing a rotating bearer token (used when NANORUST_REMOTE_TOKEN is unset)
   NANORUST_NODE_TIER=0   reach NANORUST_REMOTE directly instead of through the per-node cache daemon
   NANORUST_NODE_DIR      per-node daemon directory (default ~/.nanorust/node), shared by every NANORUST_HOME
   NANORUST_NODE_IDLE_SECONDS
@@ -67,6 +79,8 @@ environment:
                          neither seed rustc's incremental state from the store nor snapshot it
   NANORUST_STORE_MAX_SIZE
                          size the background store gc keeps the store under (default 20G)
+  NANORUST_STORE_COMPRESS=0
+                         disable LZ4 compression for store blobs
   NANORUST_LINKER=default
                          link with rustc's default linker instead of nanorust-ld (or mold)
   NANORUST_LINKER=mold   link with ld.mold instead of the nanorust-ld beside this driver
@@ -76,6 +90,15 @@ environment:
   NANORUST_NO_RUSTC=1    panic loudly whenever a crate cannot compile without rustc
   NANORUST_TRACE_RUSTC=1 print one line for every crate that still required rustc
   NANORUST_TEST_JIT=1    run tests through sibling nanorust-jit without cargo or linker
+  NANORUST_NATIVE=1      compile and link natively via nanorust-front and nanorust-ld with zero cargo and zero rustc
+  NANORUST_STANDALONE=1  compile and link statically with zero cargo, zero rustc, zero gcc, and zero sysroot
+  NANORUST_TELEMETRY_JSON
+                         append one JSON summary line per driver invocation to this file
+  NANORUST_TELEMETRY=1   print one compact telemetry line per driver invocation to stderr
+  NANORUST_RESPECT_FOREIGN_WRAPPER=1
+                         pass through to cargo when another RUSTC_WRAPPER is already set
+  NANORUST_ENV_PASSTHROUGH
+                         comma-separated extra env var names preserved by cargo-nanorust
   NANORUST_DEBUG=1       print one line per crate";
 
 fn main() {
@@ -104,12 +127,6 @@ fn main() {
 }
 
 fn run(args: &[String]) -> i32 {
-    let invoked_as_rustdoc = std::env::args_os()
-        .next()
-        .is_some_and(|argv0| std::path::Path::new(&argv0).file_name().is_some_and(|name| name == "rustdoc"));
-    if invoked_as_rustdoc && let Ok(rustdoc) = std::env::var("NANORUST_RUSTDOC") {
-        return wrapper::run_rustdoc(&rustdoc, args);
-    }
     let invoked = std::env::args_os()
         .next()
         .and_then(|argv0| {
@@ -118,6 +135,11 @@ fn run(args: &[String]) -> i32 {
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_default();
+    if invoked == "rustdoc"
+        && let Ok(rustdoc) = std::env::var("NANORUST_RUSTDOC")
+    {
+        return wrapper::run_rustdoc(&rustdoc, args);
+    }
     if invoked == "nanorust-cc" || invoked == "nanorust-c++" {
         return native::cc(&invoked, args);
     }
@@ -150,6 +172,22 @@ fn run(args: &[String]) -> i32 {
         return 1;
     }
     match args.first().map(String::as_str) {
+        Some("__run-build-script") if args.len() >= 3 => return buildscript::run(&args[1], &args[2], &args[3..]),
+        Some("__push") => return mirror::run_push(&args[1..]),
+        Some("__node-serve") => return daemon::run_daemon(&args[1..]),
+        Some("__native-cc") => return native::run_cc(&args[1..]),
+        Some("__native-ar") => return native::run_ar(&args[1..]),
+        Some("__record-script") if args.len() >= 3 => return buildscript::run_deferred(&args[1], &args[2], &args[3..]),
+        Some("__incremental-snapshot") => return incremental::run_snapshot(&args[1..]),
+        Some("__store-bg-gc") => return storecmd::run_bg_gc(&args[1..]),
+        Some("__record") => return wrapper::run_record(&args[1..]),
+        _ => {}
+    }
+    let shim_active = std::env::var("NANORUST_SHIM_ACTIVE").is_ok_and(|value| value == "1") || invoked == "cargo";
+    if shim_active {
+        return driver::cargo(args);
+    }
+    match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             if args.is_empty() { 2 } else { 0 }
@@ -158,18 +196,11 @@ fn run(args: &[String]) -> i32 {
             println!("nanorust {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        Some("__run-build-script") if args.len() >= 3 => buildscript::run(&args[1], &args[2], &args[3..]),
-        Some("__push") => mirror::run_push(&args[1..]),
-        Some("__node-serve") => daemon::run_daemon(&args[1..]),
-        Some("__native-cc") => native::run_cc(&args[1..]),
-        Some("__native-ar") => native::run_ar(&args[1..]),
-        Some("__record-script") if args.len() >= 3 => buildscript::run_deferred(&args[1], &args[2], &args[3..]),
-        Some("__incremental-snapshot") => incremental::run_snapshot(&args[1..]),
-        Some("__record") => wrapper::run_record(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),
         Some("verify") => verify::run(&args[1..]),
+        Some("bootstrap") => native_build::run_bootstrap(&args[1..]),
         Some(_) => driver::cargo(args),
     }
 }

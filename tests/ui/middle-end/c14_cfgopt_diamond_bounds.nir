@@ -1,0 +1,51 @@
+; RUN: %nanorust-ir opt --pass cfg "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; Verify that if-conversion rejects wide diamonds with many speculative instructions.
+; A diamond where each arm has 3 pure ALU ops and 2 differing phis should NOT
+; be flattened: the serial cmov chain plus register pressure hurts OoO execution.
+
+; CHECK-LABEL: func f0 "wide_diamond_reject"
+; CHECK: brif
+; CHECK: block1
+; CHECK: block2
+func f0 "wide_diamond_reject" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+block1:
+    v4 = iadd.i64 v0, v1
+    v5 = isub.i64 v4, v0
+    v6 = bxor.i64 v5, v1
+    jump block3(v6, v5)
+block2:
+    v7 = isub.i64 v1, v0
+    v8 = iadd.i64 v7, v1
+    v9 = band.i64 v8, v0
+    jump block3(v9, v8)
+block3(v10: i64, v11: i64):
+    v12 = iadd.i64 v10, v11
+    return v12
+}
+
+; Verify that a small diamond (each arm has 1 inst) IS flattened to selects.
+
+; CHECK-LABEL: func f1 "small_diamond_accept"
+; CHECK-NOT: brif
+; CHECK: select.i64
+; CHECK: return
+func f1 "small_diamond_accept" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+block1:
+    v4 = iadd.i64 v0, v1
+    jump block3(v4)
+block2:
+    v5 = isub.i64 v1, v0
+    jump block3(v5)
+block3(v6: i64):
+    return v6
+}

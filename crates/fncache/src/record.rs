@@ -3,6 +3,7 @@ use nanorust_backend::{CodeReloc, CodeTarget, CompiledFunction, FUNCTION_ALIGN_B
 use nanorust_ir::SymbolRef;
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::{Action, CallSite, Cfi};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
 
@@ -13,6 +14,18 @@ const HEADER_BYTES: usize = 4 * 10 + 16;
 const NONE_U32: u32 = u32::MAX;
 const TAG_REF: u8 = 0;
 const TAG_EXTERN: u8 = 1;
+pub const LZ4_FRAME_MAGIC: [u8; 4] = *b"NRLZ";
+const LZ4_HEADER_BYTES: usize = 12;
+const LZ4_COMPRESS_MIN_BYTES: usize = 256;
+const LZ4_RATIO_NUM: u64 = 92;
+const LZ4_RATIO_DEN: u64 = 100;
+const LZ4_HASH_LOG: usize = 12;
+const LZ4_HASH_ENTRIES: usize = 1 << LZ4_HASH_LOG;
+const LZ4_MIN_MATCH: usize = 4;
+const LZ4_LAST_LITERALS: usize = 5;
+const LZ4_MFLIMIT: usize = 12;
+const LZ4_ACCEL_SHIFT: u32 = 6;
+const LZ4_HASH_PRIME: u32 = 2_654_435_761;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RecordError {
@@ -201,6 +214,7 @@ impl RemapScratch {
 
 thread_local! {
     static REMAP_SCRATCH: RefCell<RemapScratch> = const { RefCell::new(RemapScratch::new()) };
+    static LZ4_ENCODE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline(always)]
@@ -361,7 +375,250 @@ pub fn encode(key: Key, compiled: &CompiledFunction, ref_index: impl Fn(SymbolRe
     header[48..52].copy_from_slice(&personality.1.to_le_bytes());
     header[52..56].copy_from_slice(&(ext_len as u32).to_le_bytes());
     out[0..HEADER_BYTES].copy_from_slice(&header);
+    if out.len() >= LZ4_COMPRESS_MIN_BYTES {
+        LZ4_ENCODE_SCRATCH.with(|cell| {
+            let mut framed = cell.borrow_mut();
+            lz4_compress_frame_into(out, &mut framed);
+            if (framed.len() as u64).saturating_mul(LZ4_RATIO_DEN) < (out.len() as u64).saturating_mul(LZ4_RATIO_NUM) {
+                out.clear();
+                out.extend_from_slice(&framed);
+            }
+        });
+    }
     true
+}
+
+#[inline(always)]
+fn lz4_u32(input: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]])
+}
+
+#[inline(always)]
+fn lz4_u64(input: &[u8], pos: usize) -> u64 {
+    u64::from_le_bytes([
+        input[pos],
+        input[pos + 1],
+        input[pos + 2],
+        input[pos + 3],
+        input[pos + 4],
+        input[pos + 5],
+        input[pos + 6],
+        input[pos + 7],
+    ])
+}
+
+#[inline(always)]
+fn lz4_hash4(val: u32) -> usize {
+    (val.wrapping_mul(LZ4_HASH_PRIME) >> (32 - LZ4_HASH_LOG)) as usize
+}
+
+#[inline(always)]
+fn lz4_push_len(out: &mut Vec<u8>, mut len: usize) {
+    while len >= 255 {
+        out.push(255);
+        len -= 255;
+    }
+    out.push(len as u8);
+}
+
+#[inline(always)]
+fn lz4_extend_match(input: &[u8], mut a: usize, mut b: usize, limit: usize) -> usize {
+    let start = b;
+    while b + 8 <= limit {
+        let diff = lz4_u64(input, a) ^ lz4_u64(input, b);
+        if diff != 0 {
+            return (b - start) + (diff.trailing_zeros() as usize >> 3);
+        }
+        a += 8;
+        b += 8;
+    }
+    while b < limit && input[a] == input[b] {
+        a += 1;
+        b += 1;
+    }
+    b - start
+}
+
+fn lz4_compress_frame_into(input: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let want = LZ4_HEADER_BYTES + input.len() + (input.len() / 255) + 16;
+    if out.capacity() < want {
+        out.reserve(want - out.len());
+    }
+    out.extend_from_slice(&LZ4_FRAME_MAGIC);
+    out.extend_from_slice(&(input.len() as u64).to_le_bytes());
+    if input.len() < LZ4_MFLIMIT {
+        if !input.is_empty() {
+            let lit_len = input.len();
+            if lit_len >= 15 {
+                out.push(0xf0);
+                lz4_push_len(out, lit_len - 15);
+            } else {
+                out.push((lit_len as u8) << 4);
+            }
+            out.extend_from_slice(input);
+        }
+        return;
+    }
+    let mflimit = input.len() - LZ4_MFLIMIT;
+    let matchlimit = input.len() - LZ4_LAST_LITERALS;
+    let mut table = [0u16; LZ4_HASH_ENTRIES];
+    table[lz4_hash4(lz4_u32(input, 0))] = 0;
+    let mut anchor = 0usize;
+    let mut ip = 1usize;
+    while ip <= mflimit {
+        let mut search_miss = 1usize << LZ4_ACCEL_SHIFT;
+        let mut cand = 0usize;
+        let mut matched = false;
+        loop {
+            let val = lz4_u32(input, ip);
+            let h = lz4_hash4(val);
+            let prev = table[h];
+            table[h] = ip as u16;
+            let dist = (ip as u16).wrapping_sub(prev) as usize;
+            if dist > 0 && dist <= ip && lz4_u32(input, ip - dist) == val {
+                cand = ip - dist;
+                matched = true;
+                break;
+            }
+            let step = search_miss >> LZ4_ACCEL_SHIFT;
+            search_miss += 1;
+            ip += step;
+            if ip > mflimit {
+                break;
+            }
+        }
+        if !matched {
+            break;
+        }
+        while ip > anchor && cand > 0 && input[ip - 1] == input[cand - 1] {
+            ip -= 1;
+            cand -= 1;
+        }
+        let offset = ip - cand;
+        let lit_len = ip - anchor;
+        let match_extra = lz4_extend_match(input, cand + LZ4_MIN_MATCH, ip + LZ4_MIN_MATCH, matchlimit);
+        let match_len = match_extra + LZ4_MIN_MATCH;
+        out.push(((lit_len.min(15) as u8) << 4) | (match_extra.min(15) as u8));
+        if lit_len >= 15 {
+            lz4_push_len(out, lit_len - 15);
+        }
+        out.extend_from_slice(&input[anchor..ip]);
+        out.extend_from_slice(&(offset as u16).to_le_bytes());
+        if match_extra >= 15 {
+            lz4_push_len(out, match_extra - 15);
+        }
+        ip += match_len;
+        anchor = ip;
+        if ip > mflimit {
+            break;
+        }
+        let back = ip - 2;
+        table[lz4_hash4(lz4_u32(input, back))] = back as u16;
+    }
+    let tail = &input[anchor..];
+    if !tail.is_empty() {
+        if tail.len() >= 15 {
+            out.push(0xf0);
+            lz4_push_len(out, tail.len() - 15);
+        } else {
+            out.push((tail.len() as u8) << 4);
+        }
+        out.extend_from_slice(tail);
+    }
+}
+
+fn lz4_decompress_frame(frame: &[u8]) -> Result<Vec<u8>, RecordError> {
+    if frame.len() < LZ4_HEADER_BYTES {
+        return Err(RecordError::Truncated);
+    }
+    if frame[..4] != LZ4_FRAME_MAGIC {
+        return Err(RecordError::Field("lz4 magic"));
+    }
+    let expected_u64 = u64::from_le_bytes(frame[4..12].try_into().expect("eight bytes"));
+    let expected = usize::try_from(expected_u64).map_err(|_| RecordError::Field("lz4 length"))?;
+    if expected > RECORD_BYTES_MAX {
+        return Err(RecordError::Field("lz4 length"));
+    }
+    let input = &frame[LZ4_HEADER_BYTES..];
+    let cap = expected.min(input.len().saturating_mul(256).saturating_add(256));
+    let mut out = Vec::with_capacity(cap);
+    let mut ip = 0usize;
+    while ip < input.len() {
+        let token = input[ip];
+        ip += 1;
+        let mut lit_len = usize::from(token >> 4);
+        if lit_len == 15 {
+            loop {
+                if ip >= input.len() {
+                    return Err(RecordError::Truncated);
+                }
+                let add = usize::from(input[ip]);
+                ip += 1;
+                lit_len = lit_len.checked_add(add).ok_or(RecordError::Field("lz4 lit"))?;
+                if add != 255 {
+                    break;
+                }
+            }
+        }
+        let lit_end = ip.checked_add(lit_len).ok_or(RecordError::Truncated)?;
+        if lit_end > input.len() {
+            return Err(RecordError::Truncated);
+        }
+        if out.len().checked_add(lit_len).is_none_or(|total| total > expected) {
+            return Err(RecordError::Field("lz4 overflow"));
+        }
+        out.extend_from_slice(&input[ip..lit_end]);
+        ip = lit_end;
+        if ip == input.len() {
+            break;
+        }
+        if ip + 2 > input.len() {
+            return Err(RecordError::Truncated);
+        }
+        let offset = usize::from(u16::from_le_bytes([input[ip], input[ip + 1]]));
+        ip += 2;
+        if offset == 0 || offset > out.len() {
+            return Err(RecordError::Field("lz4 offset"));
+        }
+        let mut match_len = usize::from(token & 0x0f) + LZ4_MIN_MATCH;
+        if (token & 0x0f) == 15 {
+            loop {
+                if ip >= input.len() {
+                    return Err(RecordError::Truncated);
+                }
+                let add = usize::from(input[ip]);
+                ip += 1;
+                match_len = match_len.checked_add(add).ok_or(RecordError::Field("lz4 match"))?;
+                if add != 255 {
+                    break;
+                }
+            }
+        }
+        if out.len().checked_add(match_len).is_none_or(|total| total > expected) {
+            return Err(RecordError::Field("lz4 overflow"));
+        }
+        let match_start = out.len() - offset;
+        if offset >= match_len {
+            out.extend_from_within(match_start..match_start + match_len);
+        } else if offset == 1 {
+            let byte = out[match_start];
+            out.resize(out.len() + match_len, byte);
+        } else {
+            let mut rem = match_len;
+            let mut avail = offset;
+            while rem > 0 {
+                let chunk = rem.min(avail);
+                out.extend_from_within(match_start..match_start + chunk);
+                rem -= chunk;
+                avail += chunk;
+            }
+        }
+    }
+    if out.len() != expected {
+        return Err(RecordError::Field("lz4 length mismatch"));
+    }
+    Ok(out)
 }
 
 pub fn remap_compiled(source: &CompiledFunction, src_refs: &[SymbolRef], dst_refs: &[SymbolRef]) -> Option<CompiledFunction> {
@@ -464,18 +721,59 @@ impl<'a> Cursor<'a> {
     }
 }
 
+struct ExternSpans {
+    inline: [(usize, usize); INLINE_EXTERNS],
+    len: usize,
+    overflow: Vec<(usize, usize)>,
+}
+
+impl ExternSpans {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            inline: [(0, 0); INLINE_EXTERNS],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, span: (usize, usize)) {
+        if self.len < INLINE_EXTERNS {
+            self.inline[self.len] = span;
+        } else {
+            self.overflow.push(span);
+        }
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> Option<(usize, usize)> {
+        if index < self.len {
+            if index < INLINE_EXTERNS {
+                Some(self.inline[index])
+            } else {
+                Some(self.overflow[index - INLINE_EXTERNS])
+            }
+        } else {
+            None
+        }
+    }
+}
+
 pub struct RecordView<'a> {
-    pub code: &'a [u8],
+    backing: Cow<'a, [u8]>,
+    code_end: usize,
+    relocs_end: usize,
+    cfi_end: usize,
+    externs_at: usize,
     pub align: u64,
     pub reloc_count: usize,
     pub cfi_count: usize,
     pub site_count: usize,
-    relocs_raw: &'a [u8],
-    cfi_raw: &'a [u8],
-    sites_raw: &'a [u8],
     personality_tag: u32,
     personality_target: u32,
-    externs: ExternBuf<'a>,
+    externs: ExternSpans,
 }
 
 #[inline(always)]
@@ -483,7 +781,13 @@ fn read_u32_at(slice: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([slice[at], slice[at + 1], slice[at + 2], slice[at + 3]])
 }
 
-pub fn decode_view<'a>(key: Key, bytes: &'a [u8]) -> Result<RecordView<'a>, RecordError> {
+pub fn decode_view<'a>(key: Key, input: &'a [u8]) -> Result<RecordView<'a>, RecordError> {
+    let backing: Cow<'a, [u8]> = if input.len() >= 4 && input[..4] == LZ4_FRAME_MAGIC {
+        Cow::Owned(lz4_decompress_frame(input)?)
+    } else {
+        Cow::Borrowed(input)
+    };
+    let bytes: &[u8] = backing.as_ref();
     if bytes.len() > RECORD_BYTES_MAX {
         return Err(RecordError::Field("length"));
     }
@@ -529,13 +833,15 @@ pub fn decode_view<'a>(key: Key, bytes: &'a [u8]) -> Result<RecordView<'a>, Reco
         return Err(RecordError::Truncated);
     }
 
-    let mut externs = ExternBuf::new();
+    let mut externs = ExternSpans::new();
     if extern_count > 0 {
         let mut ext_cursor = Cursor { bytes, at: externs_at };
         for _ in 0..extern_count {
             let len = ext_cursor.count(1)?;
-            let name = std::str::from_utf8(ext_cursor.take(len)?).map_err(|_| RecordError::Field("extern name"))?;
-            externs.push(name);
+            let start = ext_cursor.at;
+            let raw = ext_cursor.take(len)?;
+            let _ = std::str::from_utf8(raw).map_err(|_| RecordError::Field("extern name"))?;
+            externs.push((start, start + len));
         }
         if ext_cursor.at != bytes.len() {
             return Err(RecordError::Field("trailing bytes"));
@@ -545,14 +851,15 @@ pub fn decode_view<'a>(key: Key, bytes: &'a [u8]) -> Result<RecordView<'a>, Reco
     }
 
     Ok(RecordView {
-        code: &bytes[HEADER_BYTES..code_end],
+        backing,
+        code_end,
+        relocs_end,
+        cfi_end,
+        externs_at,
         align,
         reloc_count,
         cfi_count,
         site_count,
-        relocs_raw: &bytes[code_end..relocs_end],
-        cfi_raw: &bytes[relocs_end..cfi_end],
-        sites_raw: &bytes[cfi_end..externs_at],
         personality_tag,
         personality_target,
         externs,
@@ -560,6 +867,11 @@ pub fn decode_view<'a>(key: Key, bytes: &'a [u8]) -> Result<RecordView<'a>, Reco
 }
 
 impl<'a> RecordView<'a> {
+    #[inline(always)]
+    pub fn code(&self) -> &[u8] {
+        &self.backing[HEADER_BYTES..self.code_end]
+    }
+
     #[inline(always)]
     fn resolve_target(&self, refs: &[SymbolRef], tag: u8, target: u32) -> Result<CodeTarget, RecordError> {
         match tag {
@@ -570,6 +882,7 @@ impl<'a> RecordView<'a> {
             TAG_EXTERN => self
                 .externs
                 .get(target as usize)
+                .and_then(|(start, end)| std::str::from_utf8(&self.backing[start..end]).ok())
                 .map(|name| CodeTarget::Extern(name.to_string()))
                 .ok_or(RecordError::Field("extern")),
             _ => Err(RecordError::Field("target tag")),
@@ -578,7 +891,7 @@ impl<'a> RecordView<'a> {
 
     pub fn materialize(&self, refs: &[SymbolRef]) -> Result<CompiledFunction, RecordError> {
         let mut dst = CompiledFunction {
-            code: Vec::with_capacity(self.code.len()),
+            code: Vec::with_capacity(self.code().len()),
             align: self.align,
             relocs: Vec::with_capacity(self.reloc_count),
             cfi: Vec::with_capacity(self.cfi_count),
@@ -590,13 +903,14 @@ impl<'a> RecordView<'a> {
     }
 
     pub fn materialize_into(&self, refs: &[SymbolRef], dst: &mut CompiledFunction) -> Result<(), RecordError> {
+        let code = self.code();
         dst.code.clear();
-        dst.code.extend_from_slice(self.code);
+        dst.code.extend_from_slice(code);
         dst.align = self.align;
         dst.relocs.clear();
         dst.relocs.reserve(self.reloc_count);
-        let code_len = self.code.len();
-        for chunk in self.relocs_raw.as_chunks::<18>().0 {
+        let code_len = code.len();
+        for chunk in self.backing[self.code_end..self.relocs_end].as_chunks::<18>().0 {
             let offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let kind = *RelocKind::ALL.get(chunk[4] as usize).ok_or(RecordError::Field("reloc kind"))?;
             let tag = chunk[5];
@@ -616,7 +930,7 @@ impl<'a> RecordView<'a> {
         }
         dst.cfi.clear();
         dst.cfi.reserve(self.cfi_count);
-        for chunk in self.cfi_raw.as_chunks::<15>().0 {
+        for chunk in self.backing[self.relocs_end..self.cfi_end].as_chunks::<15>().0 {
             let offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let tag = chunk[4];
             let register = u16::from_le_bytes([chunk[5], chunk[6]]);
@@ -626,7 +940,7 @@ impl<'a> RecordView<'a> {
         }
         dst.call_sites.clear();
         dst.call_sites.reserve(self.site_count);
-        for chunk in self.sites_raw.as_chunks::<13>().0 {
+        for chunk in self.backing[self.cfi_end..self.externs_at].as_chunks::<13>().0 {
             let start = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let length = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             let landing = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);

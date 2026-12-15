@@ -6,6 +6,7 @@ mod compact;
 mod cond;
 mod dce;
 mod dse;
+mod escape;
 mod fill;
 mod fold;
 mod gvn;
@@ -19,13 +20,58 @@ mod unroll;
 mod util;
 mod vecopt;
 
-use nanorust_index::{DenseBitSet, GrowableBitSet, IndexSlice, IndexVec};
+use nanorust_index::IndexVec;
 use nanorust_ir::{Block, Body, FuncId, Module, ParamKind};
 use nanorust_sim_core::{Canary, armed};
 
 pub const LATE_ROUNDS_MAX: u32 = 2;
 pub const SIMPLIFY_INSTS_MAX: usize = 256;
 pub const SIMPLIFY_ROUNDS: usize = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub enum OptProfile {
+    #[default]
+    Speed,
+    Size,
+    SizeMin,
+}
+
+impl OptProfile {
+    pub const fn is_size(self) -> bool {
+        !matches!(self, Self::Speed)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ExternalFacts {
+    pub readonly: Vec<bool>,
+    pub nounwind: Vec<bool>,
+    pub nocapture: Vec<u64>,
+}
+
+pub fn compute_readonly(module: &Module) -> Vec<bool> {
+    alias::compute_readonly(module)
+}
+
+pub fn compute_readonly_with_external(module: &Module, ext_readonly: &[bool]) -> Vec<bool> {
+    alias::compute_readonly_with_external(module, ext_readonly)
+}
+
+pub fn compute_nounwind(module: &Module) -> Vec<bool> {
+    inline::compute_nounwind(module)
+}
+
+pub fn compute_nounwind_with_external(module: &Module, ext_nounwind: &[bool]) -> Vec<bool> {
+    inline::compute_nounwind_with_external(module, ext_nounwind)
+}
+
+pub fn compute_nocapture(module: &Module) -> Vec<u64> {
+    alias::compute_nocapture(module)
+}
+
+pub fn compute_nocapture_with_external(module: &Module, ext_nocapture: &[u64]) -> Vec<u64> {
+    alias::compute_nocapture_with_external(module, ext_nocapture)
+}
 
 pub fn preopt_name_flags(name: &str) -> u8 {
     let mut flags = 0u8;
@@ -60,6 +106,7 @@ pub enum Pass {
     Unroll,
     Thread,
     Fill,
+    Escape,
     Compact,
     Cluster,
 }
@@ -77,6 +124,7 @@ impl Pass {
         Pass::Unroll,
         Pass::Thread,
         Pass::Fill,
+        Pass::Escape,
         Pass::Compact,
         Pass::Cluster,
     ];
@@ -94,6 +142,7 @@ impl Pass {
             Pass::Unroll => "unroll",
             Pass::Thread => "thread",
             Pass::Fill => "fill",
+            Pass::Escape => "escape",
             Pass::Compact => "compact",
             Pass::Cluster => "cluster",
         }
@@ -116,18 +165,23 @@ impl Observer for Quiet {
     fn after(&mut self, _pass: Pass, _changed: bool) {}
 }
 
+pub fn noalias_params_into(module: &Module, func: FuncId, out: &mut Vec<Option<u32>>) {
+    out.clear();
+    out.extend(module.func(func).sig.params.iter().map(|param| match param.kind {
+        ParamKind::NoAlias { bytes } => Some(bytes),
+        ParamKind::Sret => Some(0),
+        _ => None,
+    }));
+}
+
 pub fn noalias_params(module: &Module, func: FuncId) -> Vec<Option<u32>> {
-    module
-        .func(func)
-        .sig
-        .params
-        .iter()
-        .map(|param| match param.kind {
-            ParamKind::NoAlias { bytes } => Some(bytes),
-            ParamKind::Sret => Some(0),
-            _ => None,
-        })
-        .collect()
+    let mut out = Vec::with_capacity(module.func(func).sig.params.len());
+    noalias_params_into(module, func, &mut out);
+    out
+}
+
+thread_local! {
+    static NOALIAS_SCRATCH: std::cell::RefCell<Vec<Option<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn sret_param_of(module: &Module, func: FuncId, body: &Body) -> Option<nanorust_ir::Value> {
@@ -148,11 +202,12 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: 
         Pass::Cfg => cfgopt::run_with_facts(module, body, noalias),
         Pass::Sroa => sroa::run(body),
         Pass::Gvn => gvn::run(module, body, noalias),
-        Pass::Cond => cond::run(body),
+        Pass::Cond => cond::run_with_noalias(body, noalias),
         Pass::Licm => licm::run(module, body, noalias),
-        Pass::Unroll => unroll::run(body),
+        Pass::Unroll => unroll::run_with_module(module, body),
         Pass::Thread => cfgopt::thread_pass(body),
         Pass::Fill => fill::run(body),
+        Pass::Escape => escape::run(module, body, &[]),
         Pass::Compact => compact::run(body),
         Pass::Cluster => cluster::run(body),
         Pass::Inline => false,
@@ -165,13 +220,24 @@ pub fn run_pass(module: &mut Module, pass: Pass) {
         inline::run(module, &mut |_, _, _, _| {});
         return;
     }
-    for func in module.funcs.indices() {
-        let Some(mut body) = module.funcs[func].body.take() else {
+    let escape_nc = if pass == Pass::Escape {
+        escape::compute_escape_nocapture(module, &[])
+    } else {
+        escape::EscapeNocapture::default()
+    };
+    let mut noalias = Vec::new();
+    for index in 0..module.funcs.len() {
+        let Some(mut body) = module.funcs[FuncId::new(index)].body.take() else {
             continue;
         };
-        let noalias = noalias_params(module, func);
-        run_function_pass(module, &mut body, pass, &noalias);
-        module.funcs[func].body = Some(body);
+        noalias_params_into(module, FuncId::new(index), &mut noalias);
+        if pass == Pass::Escape {
+            body.resolve_aliases();
+            escape::run_with_facts(module, &mut body, &escape_nc);
+        } else {
+            run_function_pass(module, &mut body, pass, &noalias);
+        }
+        module.funcs[FuncId::new(index)].body = Some(body);
     }
 }
 
@@ -243,41 +309,47 @@ fn step_facts(
     pass: Pass,
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
-    readonly: &DenseBitSet<FuncId>,
-    nocapture: &IndexSlice<FuncId, u64>,
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
 ) -> bool {
     if !gate_allows(pass) {
         return false;
     }
     observer.before(pass);
     let changed = match pass {
-        Pass::Gvn => gvn::run_with_readonly(module, body, noalias, readonly),
-        Pass::Licm => licm::run_with_facts(module, body, noalias, readonly, nocapture),
+        Pass::Gvn => gvn::run_with_facts(module, body, noalias, readonly, nocapture),
+        Pass::Licm => licm::run_with_facts(module, body, noalias, nounwind, readonly, nocapture),
+        Pass::Escape => escape::run(module, body, nocapture),
         _ => run_function_pass(module, body, pass, noalias),
     };
     observer.after(pass, changed);
     changed
 }
 
-fn step_ro(
-    module: &Module,
-    body: &mut Body,
-    pass: Pass,
-    observer: &mut dyn Observer,
-    noalias: &[Option<u32>],
-    readonly: &DenseBitSet<FuncId>,
-) -> bool {
-    step_facts(module, body, pass, observer, noalias, readonly, IndexSlice::from_raw(&[]))
+fn step_escape(module: &Module, body: &mut Body, observer: &mut dyn Observer, escape_nc: &escape::EscapeNocapture) -> bool {
+    if !gate_allows(Pass::Escape) {
+        return false;
+    }
+    observer.before(Pass::Escape);
+    let changed = escape::run_with_facts(module, body, escape_nc);
+    observer.after(Pass::Escape, changed);
+    changed
+}
+
+fn step_ro(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
+    step_facts(module, body, pass, observer, noalias, &[], readonly, &[])
 }
 
 fn step(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>]) -> bool {
-    step_ro(module, body, pass, observer, noalias, &DenseBitSet::new())
+    step_ro(module, body, pass, observer, noalias, &[])
 }
 
 fn branchy(body: &Body) -> bool {
     body.layout.len() > 1
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simplify(
     module: &Module,
     func: FuncId,
@@ -285,18 +357,35 @@ fn simplify(
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
-    nounwind: &GrowableBitSet<FuncId>,
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+    escape_nc: &escape::EscapeNocapture,
+    cold_funcs: &[bool],
+    profile: OptProfile,
 ) {
-    early(module, func, body, observer, noalias, resume, nounwind);
-    if module.func(func).cold || crate::util::placed_insts(body) > SIMPLIFY_INSTS_MAX {
+    early(
+        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
+    );
+    if profile.is_size() || module.func(func).cold || crate::util::placed_insts(body) > SIMPLIFY_INSTS_MAX {
         return;
+    }
+    if !armed(Canary::SimplifyUnrollsByteLoop)
+        && has_cycle(body)
+        && memcmp::run_byte_loops(module, body, noalias, memcmp::BYTE_LOOP_MAX_BYTES)
+    {
+        early(
+            module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
+        );
     }
     if !armed(Canary::SimplifySkipsUnroll) && has_cycle(body) && gate_allows(Pass::Unroll) {
         observer.before(Pass::Unroll);
         let unrolled = unroll::run_full(body, unroll::EARLY_UNROLLED_INSTS_MAX);
         observer.after(Pass::Unroll, unrolled);
         if unrolled {
-            early(module, func, body, observer, noalias, resume, nounwind);
+            early(
+                module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
+            );
         }
     }
     if !branchy(body) {
@@ -321,6 +410,7 @@ fn simplify(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn early(
     module: &Module,
     func: FuncId,
@@ -328,44 +418,61 @@ fn early(
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
-    nounwind: &GrowableBitSet<FuncId>,
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+    escape_nc: &escape::EscapeNocapture,
+    cold_funcs: &[bool],
+    profile: OptProfile,
 ) {
     if inline::is_stub(body) {
         return;
     }
     let mut any_changed = false;
     if branchy(body) {
-        cfgopt::mark_cold(module, body);
-        any_changed |= step(module, body, Pass::Cfg, observer, noalias);
+        cfgopt::mark_cold_with_flags(module, body, cold_funcs);
+        any_changed |= if profile.is_size() {
+            cfgopt::run_for_size(module, body, noalias)
+        } else {
+            step(module, body, Pass::Cfg, observer, noalias)
+        };
     }
     let mut dirty = cfgopt::tco(module, func, body);
     dirty |= step(module, body, Pass::Fold, observer, noalias);
-    let sret = sret_param_of(module, func, body);
-    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, IndexSlice::from_raw(&[])) {
-        dirty = true;
-        step(module, body, Pass::Fold, observer, noalias);
-    }
-    let sroa_changed = step(module, body, Pass::Sroa, observer, noalias);
-    if sroa_changed {
-        dirty = true;
-        step(module, body, Pass::Fold, observer, noalias);
-    }
-    let gvn_changed = step(module, body, Pass::Gvn, observer, noalias);
+    let sroa_changed = if !body.slots.is_empty() {
+        let sret = sret_param_of(module, func, body);
+        if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, nocapture) {
+            dirty = true;
+            step(module, body, Pass::Fold, observer, noalias);
+        }
+        let sc = step(module, body, Pass::Sroa, observer, noalias);
+        if sc {
+            dirty = true;
+            step(module, body, Pass::Fold, observer, noalias);
+        }
+        sc
+    } else {
+        false
+    };
+    let gvn_changed = step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
     if gvn_changed {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    let memcmp_changed = memcmp::run(module, body);
+    let memcmp_changed = memcmp::run(module, body, profile);
     if memcmp_changed {
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, IndexSlice::from_raw(&[])) {
+    if !body.slots.is_empty()
+        && (sroa_changed || gvn_changed || memcmp_changed)
+        && sroa::forward_slot_copies(module, body, noalias, nocapture)
+    {
         dirty = true;
-        step(module, body, Pass::Gvn, observer, noalias);
+        step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
         step(module, body, Pass::Fold, observer, noalias);
     }
-    dirty |= dse::run(module, body, noalias, nounwind);
+    dirty |= dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
     dirty |= step(module, body, Pass::Dce, observer, noalias);
     if inline::simplify_invokes(body, resume, nounwind) {
         dirty = true;
@@ -376,11 +483,78 @@ fn early(
         step(module, body, Pass::Fold, observer, noalias);
         step(module, body, Pass::Dce, observer, noalias);
     }
+    if !body.slots.is_empty() && sroa::coalesce_large_copy_slots(module, func, body) {
+        dirty = true;
+        step(module, body, Pass::Fold, observer, noalias);
+        step(module, body, Pass::Dce, observer, noalias);
+    }
     if dirty && branchy(body) && (!module.func(func).cold || body.blocks.len() <= 64) {
-        cfgopt::mark_cold(module, body);
-        if step(module, body, Pass::Cfg, observer, noalias) && !armed(Canary::EarlyCfgSkipsFold) {
+        cfgopt::mark_cold_with_flags(module, body, cold_funcs);
+        let cfg_changed = if profile.is_size() {
+            cfgopt::run_for_size(module, body, noalias)
+        } else {
+            step(module, body, Pass::Cfg, observer, noalias)
+        };
+        if cfg_changed && !armed(Canary::EarlyCfgSkipsFold) {
             step(module, body, Pass::Fold, observer, noalias);
         }
+    }
+    if branchy(body) && escape_nc.has_alloc_call_fast(module, body) && (!module.func(func).cold || body.blocks.len() <= 64) {
+        for _ in 0..8 {
+            if !step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
+                break;
+            }
+            step(module, body, Pass::Fold, observer, noalias);
+            if !branchy(body) {
+                break;
+            }
+            let cfg_changed = if profile.is_size() {
+                cfgopt::run_for_size(module, body, noalias)
+            } else {
+                step(module, body, Pass::Cfg, observer, noalias)
+            };
+            if !cfg_changed {
+                break;
+            }
+            dirty = true;
+        }
+    }
+    if step_escape(module, body, observer, escape_nc) {
+        dirty = true;
+        if branchy(body) {
+            if profile.is_size() {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step(module, body, Pass::Cfg, observer, noalias);
+            }
+        }
+        step(module, body, Pass::Sroa, observer, noalias);
+        step(module, body, Pass::Fold, observer, noalias);
+        if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
+            step(module, body, Pass::Fold, observer, noalias);
+        }
+        dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+        step(module, body, Pass::Dce, observer, noalias);
+        if branchy(body) {
+            if profile.is_size() {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step(module, body, Pass::Cfg, observer, noalias);
+            }
+        }
+    }
+    if branchy(body) && !module.func(func).cold && body.blocks.len() <= 192 && step(module, body, Pass::Cond, observer, noalias) {
+        dirty = true;
+        let _ = memcmp::run(module, body, profile);
+        step(module, body, Pass::Fold, observer, noalias);
+        if branchy(body) {
+            if profile.is_size() {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step(module, body, Pass::Cfg, observer, noalias);
+            }
+        }
+        step(module, body, Pass::Dce, observer, noalias);
     }
     if branchy(body) && cfgopt::sink_to_cold(body) {
         dirty = true;
@@ -472,21 +646,36 @@ fn late(
     observer: &mut dyn Observer,
     noalias: &[Option<u32>],
     resume: Option<FuncId>,
-    nounwind: &GrowableBitSet<FuncId>,
-    readonly: &DenseBitSet<FuncId>,
-    nocapture: &IndexSlice<FuncId, u64>,
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+    escape_nc: &escape::EscapeNocapture,
+    cold_funcs: &[bool],
+    profile: OptProfile,
 ) {
     if inline::is_stub(body) {
         return;
     }
+    let size_opt = profile.is_size();
     if !branchy(body) {
-        let mut single_changed = sroa::forward_slot_copies(module, body, noalias, nocapture);
+        let mut single_changed = !body.slots.is_empty() && sroa::forward_slot_copies(module, body, noalias, nocapture);
+        if step_escape(module, body, observer, escape_nc) {
+            single_changed = true;
+            if !body.slots.is_empty() {
+                step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
+            }
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+        }
+        if !body.slots.is_empty() && step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            single_changed = true;
+        }
         if single_changed {
-            dse::run(module, body, noalias, nounwind);
+            dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
-        if slotcolor::run(body, nocapture) {
-            if dse::run(module, body, noalias, nounwind) {
+        if body.slots.len() >= 2 && slotcolor::run(body, nocapture) {
+            if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
                 step_ro(module, body, Pass::Dce, observer, noalias, readonly);
             }
             single_changed = true;
@@ -499,6 +688,9 @@ fn late(
     }
     let is_cold = module.func(func).cold;
     let mut changed = step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+    if changed && memcmp::run(module, body, profile) {
+        step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+    }
     let mut cyc = has_cycle(body);
     let mut ran_thread_cleanup = false;
     let mut loop_changed = false;
@@ -506,50 +698,158 @@ fn late(
         changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
     }
     if !is_cold {
+        let byte_loop_max = if size_opt { 32 } else { memcmp::BYTE_LOOP_MAX_BYTES };
         if cyc {
-            changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
-            for _ in 0..3 {
-                if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
-                    break;
-                }
-                early(module, func, body, observer, noalias, resume, nounwind);
-                step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            let bl1 = memcmp::run_byte_loops(module, body, noalias, byte_loop_max);
+            if bl1 {
                 changed = true;
+                loop_changed = true;
                 cyc = has_cycle(body);
+            }
+            if cyc {
+                if bl1 && memcmp::run_byte_loops(module, body, noalias, byte_loop_max) {
+                    changed = true;
+                    loop_changed = true;
+                }
+                changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
+            }
+            {
+                let unroll_rounds = if size_opt { 1 } else { 3 };
+                for _ in 0..unroll_rounds {
+                    if !cyc || !gate_allows(Pass::Unroll) {
+                        break;
+                    }
+                    observer.before(Pass::Unroll);
+                    let u = unroll::run_fixed(body);
+                    observer.after(Pass::Unroll, u);
+                    if !u {
+                        break;
+                    }
+                    early(
+                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
+                    );
+                    step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+                    changed = true;
+                    cyc = has_cycle(body);
+                }
             }
         }
         let thread_limit = if cyc { 2048 } else { 512 };
-        if body.blocks.len() <= thread_limit && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
+        let threaded = if body.blocks.len() <= thread_limit {
+            if size_opt {
+                cfgopt::thread_pass_for_size(body)
+            } else {
+                step_ro(module, body, Pass::Thread, observer, noalias, readonly)
+            }
+        } else {
+            false
+        };
+        if threaded {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
-            step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            if step_ro(module, body, Pass::Cond, observer, noalias, readonly) && memcmp::run(module, body, profile) {
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            }
             changed = true;
             ran_thread_cleanup = true;
             cyc = has_cycle(body);
         }
+        if cfgopt::fold_unreachable_branches(body) {
+            changed = true;
+            if size_opt {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+            }
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            cyc = has_cycle(body);
+        }
+        if branchy(body) && escape_nc.has_alloc_call_fast(module, body) && (!is_cold || body.blocks.len() <= 64) {
+            for _ in 0..8 {
+                if !step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
+                    break;
+                }
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+                if !branchy(body) {
+                    break;
+                }
+                let cfg_changed = if size_opt {
+                    cfgopt::run_for_size(module, body, noalias)
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly)
+                };
+                if !cfg_changed {
+                    break;
+                }
+                changed = true;
+            }
+            cyc = has_cycle(body);
+        }
+        if step_escape(module, body, observer, escape_nc) {
+            changed = true;
+            if branchy(body) {
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
+            }
+            step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            }
+            dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            if branchy(body) {
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
+            }
+            cyc = has_cycle(body);
+        }
         if cyc {
-            if step_ro(module, body, Pass::Fill, observer, noalias, readonly) {
+            if memcmp::run_byte_loops(module, body, noalias, byte_loop_max) {
+                changed = true;
+                loop_changed = true;
+                cyc = has_cycle(body);
+            }
+            if cyc && step_ro(module, body, Pass::Fill, observer, noalias, readonly) {
                 changed = true;
                 loop_changed = true;
             }
-            if vecopt::run(body) {
-                changed = true;
-                loop_changed = true;
+            if changed && !size_opt && step_ro(module, body, Pass::Cfg, observer, noalias, readonly) {
+                step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+                cyc = has_cycle(body);
             }
             let mut loop_xformed = false;
-            if vecopt::vectorize_loops(body) {
-                loop_xformed = true;
+            if vecopt::run_with_noalias(body, noalias) {
                 changed = true;
                 loop_changed = true;
             }
+            if cyc && !size_opt {
+                let (v_changed, v_block_unroll) = vecopt::vectorize_loops_with_module(module, func, body, noalias);
+                if v_changed {
+                    if v_block_unroll {
+                        loop_xformed = true;
+                    }
+                    changed = true;
+                    loop_changed = true;
+                }
+            }
             if !loop_xformed {
-                for _ in 0..3 {
+                let unroll_rounds = if size_opt { 1 } else { 3 };
+                for _ in 0..unroll_rounds {
                     if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
                         break;
                     }
-                    early(module, func, body, observer, noalias, resume, nounwind);
+                    early(
+                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
+                    );
                     step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                     loop_xformed = true;
                     changed = true;
@@ -557,88 +857,166 @@ fn late(
                     cyc = has_cycle(body);
                 }
             }
-            let hoisted = step_facts(module, body, Pass::Licm, observer, noalias, readonly, nocapture);
-            if hoisted {
+            let (licm_changed, hoisted) = if gate_allows(Pass::Licm) {
+                observer.before(Pass::Licm);
+                let (c, f) = licm::run_with_facts_outcome(module, body, noalias, nounwind, readonly, nocapture);
+                observer.after(Pass::Licm, c);
+                (c, f)
+            } else {
+                (false, false)
+            };
+            if licm_changed {
                 changed = true;
+            }
+            if hoisted {
                 loop_changed = true;
                 step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-                step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+                step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
                 step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                 changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
-                if vecopt::run(body) {
+                if vecopt::run_with_noalias(body, noalias) {
                     changed = true;
                 }
-                if !loop_xformed && vecopt::vectorize_loops(body) {
-                    loop_xformed = true;
-                    changed = true;
+                if !size_opt {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                    step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+                    if !loop_xformed {
+                        let (v_changed, v_block_unroll) = vecopt::vectorize_loops_with_module(module, func, body, noalias);
+                        if v_changed {
+                            if v_block_unroll {
+                                loop_xformed = true;
+                            }
+                            changed = true;
+                        }
+                    }
                 }
                 if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
-                    early(module, func, body, observer, noalias, resume, nounwind);
+                    early(
+                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
+                    );
                     step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                     changed = true;
                 }
             }
         }
     }
+    if cfgopt::fold_unreachable_branches(body) {
+        changed = true;
+    }
     let sret_val = sret_param_of(module, func, body);
     let fwd_changed = if !changed && !body.slots.is_empty() {
         sroa::forward_slot_copies(module, body, noalias, nocapture)
             | sroa::elide_sret_copies(module, body, sret_val)
             | sroa::elide_slot_sret_copies(module, func, body)
+            | sroa::coalesce_large_copy_slots(module, func, body)
     } else {
         false
     };
     if changed || fwd_changed {
         if !ran_thread_cleanup || loop_changed || fwd_changed {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            if step_ro(module, body, Pass::Gvn, observer, noalias, readonly) {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
         }
-        if sroa::forward_slot_copies(module, body, noalias, nocapture)
-            | sroa::elide_sret_copies(module, body, sret_val)
-            | sroa::elide_slot_sret_copies(module, func, body)
+        if !body.slots.is_empty()
+            && (sroa::forward_slot_copies(module, body, noalias, nocapture)
+                | sroa::elide_sret_copies(module, body, sret_val)
+                | sroa::elide_slot_sret_copies(module, func, body)
+                | sroa::coalesce_large_copy_slots(module, func, body))
         {
             sroa::forward_slot_copies(module, body, noalias, nocapture);
         }
-        dse::run(module, body, noalias, nounwind);
+        dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         if loop_changed && body.blocks.len() <= 1024 && step_ro(module, body, Pass::Thread, observer, noalias, readonly) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-            step_ro(module, body, Pass::Gvn, observer, noalias, readonly);
+            step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
             if step_ro(module, body, Pass::Cond, observer, noalias, readonly) {
+                let _ = memcmp::run(module, body, profile);
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
-        if step_ro(module, body, Pass::Cfg, observer, noalias, readonly) {
-            if step_ro(module, body, Pass::Gvn, observer, noalias, readonly)
+        let _ = cfgopt::fold_unreachable_branches(body);
+        let cfg_changed = if size_opt {
+            cfgopt::run_for_size(module, body, noalias)
+        } else {
+            step_ro(module, body, Pass::Cfg, observer, noalias, readonly)
+        };
+        if cfg_changed {
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture)
                 | step_ro(module, body, Pass::Fold, observer, noalias, readonly)
             {
-                step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
+        if !is_cold && !size_opt && has_cycle(body) && unroll::run_fixed(body) {
+            early(
+                module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
+            );
+            step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+            dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+        }
+        if step_escape(module, body, observer, escape_nc) {
+            if branchy(body) {
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
+            }
+            step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            }
+            dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            if branchy(body) {
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
+            }
+        }
         if branchy(body) {
-            cfgopt::mark_cold(module, body);
+            cfgopt::mark_cold_with_flags(module, body, cold_funcs);
             cfgopt::sink_to_cold(body);
         }
         cfgopt::repair_invoke_normal_edges(body);
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
     }
     let mut post_changed = false;
-    if slotcolor::run(body, nocapture) {
-        if dse::run(module, body, noalias, nounwind) {
+    if body.slots.len() >= 2 && slotcolor::run(body, nocapture) {
+        if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
         post_changed = true;
     }
-    if branchy(body) && cfgopt::sink_compares(body) {
-        post_changed = true;
-    }
-    if branchy(body) && cfgopt::sink_constants(body) {
-        post_changed = true;
+    if branchy(body) {
+        cfgopt::mark_cold_with_flags(module, body, cold_funcs);
+        if cfgopt::split_brif_logic(body) {
+            post_changed = true;
+        }
+        if cfgopt::sink_to_succ(body) {
+            post_changed = true;
+        }
+        if cfgopt::sink_compares(body) {
+            post_changed = true;
+        }
+        if cfgopt::sink_constants(body) {
+            post_changed = true;
+        }
     }
     if post_changed {
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
@@ -647,7 +1025,16 @@ fn late(
 }
 
 pub fn optimize(module: &mut Module) {
-    optimize_observed(module, &mut Quiet);
+    optimize_observed_with_profile(module, OptProfile::Speed, &mut Quiet);
+}
+
+pub fn optimize_with_profile(module: &mut Module, profile: OptProfile) {
+    optimize_observed_with_profile(module, profile, &mut Quiet);
+}
+
+pub fn optimize_module_for_size(module: &mut Module, min: bool) {
+    let profile = if min { OptProfile::SizeMin } else { OptProfile::Size };
+    optimize_observed_with_profile(module, profile, &mut Quiet);
 }
 
 fn resolve_all(module: &mut Module) {
@@ -658,40 +1045,129 @@ fn resolve_all(module: &mut Module) {
     }
 }
 
+fn resolve_all_threads(module: &mut Module, threads: usize) {
+    let count = module.funcs.len();
+    if threads <= 1 || count < 512 {
+        resolve_all(module);
+        return;
+    }
+    let chunk = (count / (threads * 4)).clamp(16, 128);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next;
+    let ptr = module.funcs.raw.as_mut_ptr() as usize;
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(count.div_ceil(chunk)) {
+            scope.spawn(move || {
+                loop {
+                    let start = next_ref.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                    if start >= count {
+                        break;
+                    }
+                    let end = (start + chunk).min(count);
+                    for idx in start..end {
+                        let func = unsafe { &mut *(ptr as *mut nanorust_ir::Function).add(idx) };
+                        if let Some(body) = &mut func.body {
+                            body.resolve_aliases();
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 pub const PARALLEL_CHUNK_FUNCTIONS: usize = 16;
 
 pub fn optimize_threads(module: &mut Module, threads: usize) {
-    optimize_threads_marked(module, threads, &mut || {});
+    optimize_threads_marked_with_profile(module, threads, OptProfile::Speed, &mut || {});
+}
+
+pub fn optimize_threads_with_profile(module: &mut Module, threads: usize, profile: OptProfile) {
+    optimize_threads_marked_with_profile(module, threads, profile, &mut || {});
 }
 
 pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline: &mut dyn FnMut()) {
+    optimize_threads_marked_with_profile(module, threads, OptProfile::Speed, after_inline);
+}
+
+pub fn optimize_threads_marked_with_profile(module: &mut Module, threads: usize, profile: OptProfile, after_inline: &mut dyn FnMut()) {
+    optimize_threads_marked_with_profile_and_facts(module, threads, profile, &ExternalFacts::default(), after_inline);
+}
+
+pub fn optimize_threads_marked_with_profile_and_facts(
+    module: &mut Module,
+    threads: usize,
+    profile: OptProfile,
+    facts: &ExternalFacts,
+    after_inline: &mut dyn FnMut(),
+) {
     assert!(threads >= 1);
     if threads == 1 {
-        return optimize(module);
+        return optimize_observed_with_profile_and_facts(module, profile, facts, &mut Quiet);
     }
-    resolve_all(module);
-    inline::dedup_local_funcs(module, true);
+    resolve_all_threads(module, threads);
+    inline::strip_noop_calls(module);
+    inline::dedup_local_funcs_threads(module, true, threads);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run_parallel(
+    let ext_readonly: &[bool] = &facts.readonly;
+    let ext_nocapture: &[u64] = &facts.nocapture;
+    let (cold_funcs, early_escape_nc) = if module.funcs.len() >= 512 {
+        std::thread::scope(|scope| {
+            let shared: &Module = module;
+            let esc_handle = scope.spawn(|| escape::compute_escape_nocapture(shared, ext_nocapture));
+            let cold = cfgopt::compute_cold_funcs(shared);
+            let esc = esc_handle.join().expect("early escape thread");
+            (cold, esc)
+        })
+    } else {
+        (
+            cfgopt::compute_cold_funcs(module),
+            escape::compute_escape_nocapture(module, ext_nocapture),
+        )
+    };
+    let cold_ref: &[bool] = &cold_funcs;
+    let early_escape_ref: &escape::EscapeNocapture = &early_escape_nc;
+    inline::run_parallel_with_profile_and_facts(
         module,
         threads,
-        &|module: &Module, func: FuncId, body: &mut Body, nounwind: &GrowableBitSet<FuncId>| {
-            let noalias = noalias_params(module, func);
-            enter(&module.func(func).name);
-            simplify(module, func, body, &mut Quiet, &noalias, resume, nounwind);
+        profile,
+        &facts.nounwind,
+        cold_ref,
+        &|module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
+            NOALIAS_SCRATCH.with(|cell| {
+                let mut noalias = cell.borrow_mut();
+                noalias_params_into(module, func, &mut noalias);
+                enter(&module.func(func).name);
+                simplify(
+                    module,
+                    func,
+                    body,
+                    &mut Quiet,
+                    &noalias,
+                    resume,
+                    nounwind,
+                    ext_readonly,
+                    ext_nocapture,
+                    early_escape_ref,
+                    cold_ref,
+                    profile,
+                );
+            });
         },
     );
     ipcp::run(module);
     inline::strip_noop_calls(module);
-    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
+    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep_threads(module, &facts.nounwind, threads);
     inline::strip_dead_locals(module);
-    let (late_readonly, late_nocapture) = std::thread::scope(|scope| {
+    let (late_readonly, late_nocapture, late_escape_nc) = std::thread::scope(|scope| {
         let shared: &Module = module;
-        let nc_handle = scope.spawn(|| alias::compute_nocapture(shared));
-        let ro = alias::compute_readonly(shared);
+        let nc_handle = scope.spawn(|| alias::compute_nocapture_with_external(shared, ext_nocapture));
+        let esc_handle = scope.spawn(|| escape::compute_escape_nocapture(shared, ext_nocapture));
+        let ro = alias::compute_readonly_with_external(shared, ext_readonly);
         let nc = nc_handle.join().expect("nocapture thread");
-        (ro, nc)
+        let esc = esc_handle.join().expect("escape nocapture thread");
+        (ro, nc, esc)
     });
     after_inline();
     let mut work: Vec<(FuncId, u32)> = Vec::new();
@@ -710,11 +1186,12 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
     let sync_cells = SyncCells(cells);
     {
         let shared: &Module = module;
-        let nounwind_ref: &GrowableBitSet<FuncId> = &late_nounwind;
-        let readonly_ref: &DenseBitSet<FuncId> = &late_readonly;
-        let nocapture_ref: &IndexSlice<FuncId, u64> = &late_nocapture;
+        let nounwind_ref: &[bool] = &late_nounwind;
+        let readonly_ref: &[bool] = &late_readonly;
+        let nocapture_ref: &[u64] = &late_nocapture;
+        let escape_nc_ref: &escape::EscapeNocapture = &late_escape_nc;
         let work_slice: &[(FuncId, u32)] = &work;
-        let heavy_end = work_slice.partition_point(|&(_, w)| w >= 64);
+        let heavy_end = work_slice.partition_point(|&(_, w)| w >= 32);
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
         let next_light = std::sync::atomic::AtomicUsize::new(heavy_end);
         let cells_ref = &sync_cells;
@@ -722,6 +1199,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
+                    let mut noalias = Vec::new();
                     loop {
                         let pos = next_heavy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if pos >= heavy_end {
@@ -729,7 +1207,7 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                         }
                         let func = work_slice[pos].0;
                         let body = unsafe { (&mut *cells_ref.0[func].get()).as_mut().expect("defined body") };
-                        let noalias = noalias_params(shared, func);
+                        noalias_params_into(shared, func, &mut noalias);
                         enter(&shared.func(func).name);
                         late(
                             shared,
@@ -741,17 +1219,26 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                             nounwind_ref,
                             readonly_ref,
                             nocapture_ref,
+                            escape_nc_ref,
+                            cold_ref,
+                            profile,
                         );
                     }
                     loop {
-                        let pos = next_light.fetch_add(PARALLEL_CHUNK_FUNCTIONS, std::sync::atomic::Ordering::Relaxed);
+                        let cur = next_light.load(std::sync::atomic::Ordering::Relaxed);
+                        if cur >= work_slice.len() {
+                            break;
+                        }
+                        let rem = work_slice.len() - cur;
+                        let step = (rem / (workers * 2)).clamp(1, PARALLEL_CHUNK_FUNCTIONS);
+                        let pos = next_light.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
                         if pos >= work_slice.len() {
                             break;
                         }
-                        let end = (pos + PARALLEL_CHUNK_FUNCTIONS).min(work_slice.len());
+                        let end = (pos + step).min(work_slice.len());
                         for &(func, _) in &work_slice[pos..end] {
                             let body = unsafe { (&mut *cells_ref.0[func].get()).as_mut().expect("defined body") };
-                            let noalias = noalias_params(shared, func);
+                            noalias_params_into(shared, func, &mut noalias);
                             enter(&shared.func(func).name);
                             late(
                                 shared,
@@ -763,6 +1250,9 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
                                 nounwind_ref,
                                 readonly_ref,
                                 nocapture_ref,
+                                escape_nc_ref,
+                                cold_ref,
+                                profile,
                             );
                         }
                     }
@@ -774,35 +1264,75 @@ pub fn optimize_threads_marked(module: &mut Module, threads: usize, after_inline
         function.body = cell.into_inner();
     }
     inline::strip_noop_calls(module);
-    inline::lower_nounwind_invokes(module);
-    inline::dedup_local_funcs(module, false);
+    inline::lower_nounwind_invokes_with_external_threads(module, &facts.nounwind, threads);
+    inline::dedup_local_funcs_threads(module, false, threads);
     inline::strip_dead_locals(module);
 }
 
 pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
+    optimize_observed_with_profile(module, OptProfile::Speed, observer);
+}
+
+pub fn optimize_observed_with_profile(module: &mut Module, profile: OptProfile, observer: &mut dyn Observer) {
+    optimize_observed_with_profile_and_facts(module, profile, &ExternalFacts::default(), observer);
+}
+
+pub fn optimize_observed_with_profile_and_facts(
+    module: &mut Module,
+    profile: OptProfile,
+    facts: &ExternalFacts,
+    observer: &mut dyn Observer,
+) {
     resolve_all(module);
+    inline::strip_noop_calls(module);
     inline::dedup_local_funcs(module, true);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
-    inline::run(module, &mut |module: &Module,
-                              func: FuncId,
-                              body: &mut Body,
-                              nounwind: &GrowableBitSet<FuncId>| {
-        let noalias = noalias_params(module, func);
-        enter(&module.func(func).name);
-        simplify(module, func, body, observer, &noalias, resume, nounwind);
-    });
+    let ext_readonly: &[bool] = &facts.readonly;
+    let ext_nocapture: &[u64] = &facts.nocapture;
+    let cold_funcs = cfgopt::compute_cold_funcs(module);
+    let early_escape_nc = escape::compute_escape_nocapture(module, ext_nocapture);
+    inline::run_with_profile_and_facts(
+        module,
+        profile,
+        &facts.nounwind,
+        &cold_funcs,
+        &mut |module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
+            NOALIAS_SCRATCH.with(|cell| {
+                let mut noalias = cell.borrow_mut();
+                noalias_params_into(module, func, &mut noalias);
+                enter(&module.func(func).name);
+                simplify(
+                    module,
+                    func,
+                    body,
+                    observer,
+                    &noalias,
+                    resume,
+                    nounwind,
+                    ext_readonly,
+                    ext_nocapture,
+                    &early_escape_nc,
+                    &cold_funcs,
+                    profile,
+                );
+            });
+        },
+    );
     ipcp::run(module);
     inline::strip_noop_calls(module);
-    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module);
+    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module, &facts.nounwind);
     inline::strip_dead_locals(module);
-    let late_readonly = alias::compute_readonly(module);
-    let late_nocapture = alias::compute_nocapture(module);
-    for func in module.funcs.indices() {
+    let late_readonly = alias::compute_readonly_with_external(module, ext_readonly);
+    let late_nocapture = alias::compute_nocapture_with_external(module, ext_nocapture);
+    let late_escape_nc = escape::compute_escape_nocapture(module, ext_nocapture);
+    let mut noalias = Vec::new();
+    for index in 0..module.funcs.len() {
+        let func = FuncId::new(index);
         let Some(mut body) = module.funcs[func].body.take() else {
             continue;
         };
-        let noalias = noalias_params(module, func);
+        noalias_params_into(module, func, &mut noalias);
         enter(&module.funcs[func].name);
         late(
             module,
@@ -814,11 +1344,14 @@ pub fn optimize_observed(module: &mut Module, observer: &mut dyn Observer) {
             &late_nounwind,
             &late_readonly,
             &late_nocapture,
+            &late_escape_nc,
+            &cold_funcs,
+            profile,
         );
         module.funcs[func].body = Some(body);
     }
     inline::strip_noop_calls(module);
-    inline::lower_nounwind_invokes(module);
+    inline::lower_nounwind_invokes_with_external(module, &facts.nounwind);
     inline::dedup_local_funcs(module, false);
     inline::strip_dead_locals(module);
 }

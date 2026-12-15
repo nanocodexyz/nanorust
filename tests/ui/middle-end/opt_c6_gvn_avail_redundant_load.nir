@@ -1,0 +1,18 @@
+; RUN: %nanorust-ir opt --pass gvn "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; Verify that GVN eliminates a redundant load after a store to the same
+; location, exploiting the expanded availability tracking.
+
+; CHECK-LABEL: func f0 "redundant_reload"
+; CHECK: store v1, [v0 + 0]
+; CHECK-NOT: load.i64 [v0 + 0]
+; CHECK: iadd.i64
+; CHECK: return
+func f0 "redundant_reload" export default c (ptr noalias(16), i64) -> (i64) {
+block0(v0: ptr, v1: i64):
+    store v1, [v0 + 0] align 8
+    v2 = load.i64 [v0 + 0] align 8
+    v3 = iadd.i64 v2, v1
+    return v3
+}

@@ -1,17 +1,32 @@
 use crate::function::{MachFunction, MachInst, Operand, OperandKind};
 use crate::moves::{Location, Move, resolve_parallel_lazy};
 use crate::reg::{PREG_COUNT, PReg, PRegSet, REG_CLASSES, Reg, RegClass, VReg};
-use nanorust_index::{DenseBitSet, Idx, IndexVec};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 pub const POSITION_NONE: u32 = u32::MAX;
 const SLOT_HELD_NONE: u32 = u32::MAX;
-pub const VREG_NONE: VReg = VReg(u32::MAX);
+pub const VREG_NONE: u32 = u32::MAX;
+pub const REMAT_SLOT_BASE: u32 = 0x8000_0000;
+const INST_NONE: u32 = u32::MAX;
 pub const HOT_BASE_WEIGHT: u64 = 16;
-pub const LOOP_DEPTH_WEIGHTED_MAX: u32 = 8;
-pub const LOOP_USE_WEIGHT: u64 = 10;
+pub const LOOP_DEPTH_WEIGHTED_MAX: u32 = 7;
+pub const LOOP_USE_WEIGHT: u64 = 16;
 pub const SPILL_WEIGHT_SCALE: u64 = 1 << 16;
+const LOOP_SPAN_DENOM_CAP: u64 = 256;
+const DYN_HINT_MAX_HOPS: u8 = 3;
+const DYN_HINT_QUEUE_CAP: usize = 32;
+const SCRATCH_POOL_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+#[inline(always)]
+pub fn is_remat_slot(slot: u32) -> Option<u32> {
+    if slot >= REMAT_SLOT_BASE {
+        Some(slot & !REMAT_SLOT_BASE)
+    } else {
+        None
+    }
+}
 
 #[inline(always)]
 fn spill_span_denom(length: u64) -> u64 {
@@ -20,14 +35,6 @@ fn spill_span_denom(length: u64) -> u64 {
 
 #[inline(always)]
 fn resize_dirty<T: Copy>(vec: &mut Vec<T>, len: usize, fill: T) {
-    if vec.len() < len {
-        vec.resize(len, fill);
-    } else {
-        vec.truncate(len);
-    }
-}
-
-fn resize_dirty_indexed<I: Idx, T: Copy>(vec: &mut IndexVec<I, T>, len: usize, fill: T) {
     if vec.len() < len {
         vec.resize(len, fill);
     } else {
@@ -54,7 +61,7 @@ fn advance_range_ge(slice: &[(u32, u32)], mut scan: usize, from: u32) -> usize {
 }
 
 #[inline(always)]
-fn advance_union_ge(slice: &[(u32, u32, VReg)], mut scan: usize, from: u32) -> usize {
+fn advance_union_ge(slice: &[(u32, u32, u32)], mut scan: usize, from: u32) -> usize {
     let len = slice.len();
     if scan < len && slice[scan].1 < from {
         scan += 1;
@@ -88,11 +95,11 @@ fn advance_point_ge(slice: &[(u32, u32)], mut scan: usize, from: u32) -> usize {
     }
     scan
 }
-pub const SPILL_SPAN_BIAS: u64 = 16;
+pub const SPILL_SPAN_BIAS: u64 = 10;
 pub const SPILL_SPAN_CAP: u64 = 65536;
 
 pub const COLD_PROPAGATE_PASSES_MAX: usize = 8;
-pub const HINT_PROPAGATE_PASSES: usize = 3;
+pub const HINT_PROPAGATE_PASSES: usize = 4;
 
 #[derive(Clone, Debug)]
 pub struct MachineEnv {
@@ -119,11 +126,17 @@ pub struct Allocation {
     pub operand_starts: Vec<u32>,
     pub operand_pregs: Vec<PReg>,
     pub edits: Vec<Edit>,
+    pub remat_defs: Vec<u32>,
     pub spill_slots: u32,
     pub used: PRegSet,
 }
 
 impl Allocation {
+    #[inline]
+    pub fn is_remat_dead(&self, inst: u32) -> bool {
+        !self.remat_defs.is_empty() && self.remat_defs.binary_search(&inst).is_ok()
+    }
+
     #[inline(always)]
     pub fn inst_pregs(&self, inst: u32) -> &[PReg] {
         let start = self.operand_starts[inst as usize] as usize;
@@ -152,7 +165,7 @@ enum Home {
     Spilled { slot: u32 },
 }
 
-const OWNER_TINY: VReg = VReg(u32::MAX - 1);
+const OWNER_TINY: u32 = u32::MAX - 1;
 const PREG_NONE: u8 = u8::MAX;
 const DEF_BLOCK_NONE: u32 = u32::MAX;
 const DEF_BLOCK_MULTI: u32 = u32::MAX - 1;
@@ -180,11 +193,11 @@ impl VRegTrack {
 
 #[derive(Clone, Copy)]
 struct VRegHint {
-    vreg: VReg,
+    vreg: u32,
     vreg_weight: u32,
-    param: VReg,
+    param: u32,
     param_weight: u32,
-    entry: VReg,
+    entry: u32,
     entry_weight: u32,
     preg_weight: u32,
     preg: u8,
@@ -208,7 +221,173 @@ impl VRegHint {
     }
 }
 
-pub struct Allocator {
+#[derive(Clone, Copy)]
+struct BlockInfo {
+    loop_weight: u64,
+    dfs_stamp: u32,
+    loop_depth: u16,
+    cold: bool,
+    pad_safe: u8,
+}
+
+impl BlockInfo {
+    const EMPTY: BlockInfo = BlockInfo {
+        loop_weight: HOT_BASE_WEIGHT,
+        dfs_stamp: 0,
+        loop_depth: 0,
+        cold: false,
+        pad_safe: 0,
+    };
+}
+
+const UNION_INLINE_CAP: usize = 8;
+const SCRATCH_POOL_CAP_MAX: usize = 4;
+
+struct UnionBuf {
+    inline: [(u32, u32, u32); UNION_INLINE_CAP],
+    len: u32,
+    on_heap: bool,
+    heap: Vec<(u32, u32, u32)>,
+}
+
+impl UnionBuf {
+    const fn new() -> UnionBuf {
+        UnionBuf {
+            inline: [(0, 0, 0); UNION_INLINE_CAP],
+            len: 0,
+            on_heap: false,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[(u32, u32, u32)] {
+        if self.on_heap {
+            self.heap.as_slice()
+        } else {
+            &self.inline[..self.len as usize]
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.on_heap = false;
+        self.heap.clear();
+    }
+
+    #[inline(always)]
+    fn spill_to_heap(&mut self, extra: usize) {
+        if !self.on_heap {
+            let cur = self.len as usize;
+            self.heap.clear();
+            let target = (cur + extra).max(UNION_INLINE_CAP * 2);
+            if self.heap.capacity() < target {
+                self.heap.reserve(target);
+            }
+            self.heap.extend_from_slice(&self.inline[..cur]);
+            self.on_heap = true;
+        }
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, extra: usize) {
+        if self.on_heap {
+            self.heap.reserve(extra);
+        } else if (self.len as usize) + extra > UNION_INLINE_CAP {
+            self.spill_to_heap(extra);
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, item: (u32, u32, u32)) {
+        if !self.on_heap && (self.len as usize) < UNION_INLINE_CAP {
+            self.inline[self.len as usize] = item;
+            self.len += 1;
+        } else {
+            self.spill_to_heap(1);
+            self.heap.push(item);
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, at: usize, item: (u32, u32, u32)) {
+        if !self.on_heap && (self.len as usize) < UNION_INLINE_CAP {
+            let cur = self.len as usize;
+            self.inline.copy_within(at..cur, at + 1);
+            self.inline[at] = item;
+            self.len += 1;
+        } else {
+            self.spill_to_heap(1);
+            self.heap.insert(at, item);
+        }
+    }
+
+    #[inline(always)]
+    fn drain_prefix(&mut self, n: usize) {
+        if self.on_heap {
+            self.heap.drain(..n);
+        } else {
+            let cur = self.len as usize;
+            self.inline.copy_within(n..cur, 0);
+            self.len = (cur - n) as u32;
+        }
+    }
+
+    #[inline(always)]
+    fn resize_zero(&mut self, new_len: usize) {
+        if !self.on_heap && new_len <= UNION_INLINE_CAP {
+            let cur = self.len as usize;
+            if new_len > cur {
+                self.inline[cur..new_len].fill((0, 0, 0));
+            }
+            self.len = new_len as u32;
+        } else {
+            let cur = if self.on_heap { self.heap.len() } else { self.len as usize };
+            self.spill_to_heap(new_len.saturating_sub(cur));
+            self.heap.resize(new_len, (0, 0, 0));
+        }
+    }
+
+    #[inline(always)]
+    fn truncate(&mut self, new_len: usize) {
+        if self.on_heap {
+            self.heap.truncate(new_len);
+        } else if new_len < self.len as usize {
+            self.len = new_len as u32;
+        }
+    }
+}
+
+impl std::ops::Deref for UnionBuf {
+    type Target = [(u32, u32, u32)];
+
+    #[inline(always)]
+    fn deref(&self) -> &[(u32, u32, u32)] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for UnionBuf {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [(u32, u32, u32)] {
+        if self.on_heap {
+            self.heap.as_mut_slice()
+        } else {
+            &mut self.inline[..self.len as usize]
+        }
+    }
+}
+
+#[inline(always)]
+fn ensure_cap<T>(v: &mut Vec<T>, need: usize, floor: usize) {
+    if v.capacity() < need {
+        let target = need.max(floor);
+        v.reserve(target - v.len());
+    }
+}
+
+pub struct RegallocScratch {
     operands: Vec<Operand>,
     operand_inst: Vec<u32>,
     operand_starts: Vec<u32>,
@@ -216,22 +395,25 @@ pub struct Allocator {
     physical: Vec<(u32, u32)>,
     clobber_insts: Vec<(u32, PRegSet)>,
     copy_insts: Vec<(Reg, Reg, u32)>,
-    multi_vregs: Vec<VReg>,
-    multi_range_vregs: Vec<VReg>,
-    hint_dirty: Vec<VReg>,
+    multi_vregs: Vec<u32>,
+    multi_range_vregs: Vec<u32>,
+    hint_dirty: Vec<u32>,
+    primed: bool,
     multi_block: bool,
     preds_built: bool,
     all_single_range: bool,
     has_hints: bool,
+    has_any_remat: bool,
+    has_loop_depths: bool,
     inst_block: Vec<u32>,
-    block_entry: Vec<u32>,
-    block_end: Vec<u32>,
+    block_pos: Vec<(u32, u32)>,
+    block_marks: Vec<[u32; 4]>,
+    block_info: Vec<BlockInfo>,
     preds_start: Vec<u32>,
     preds: Vec<u32>,
     has_backward_edge: bool,
-    start: IndexVec<VReg, u32>,
-    end: IndexVec<VReg, u32>,
-    track: IndexVec<VReg, VRegTrack>,
+    span: Vec<(u32, u32)>,
+    track: Vec<VRegTrack>,
     exposed: Vec<(u32, u32)>,
     any_multi_def: bool,
     def_blocks: Vec<(u32, u32)>,
@@ -239,63 +421,49 @@ pub struct Allocator {
     group: Vec<u32>,
     def_group_start: Vec<u32>,
     def_group: Vec<u32>,
-    block_mark: Vec<u32>,
-    block_out_mark: Vec<u32>,
-    block_def_mark: Vec<u32>,
     liveness_stamp: u32,
     vreg_live_in: Vec<u32>,
     worklist: Vec<u32>,
-    bit_use: Vec<u64>,
-    bit_def: Vec<u64>,
-    bit_live_in: Vec<u64>,
-    bit_live_out: Vec<u64>,
-    bit_occ: Vec<u64>,
-    bit4_use: Vec<[u64; 4]>,
-    bit4_def: Vec<[u64; 4]>,
-    bit4_live_in: Vec<[u64; 4]>,
-    bit4_live_out: Vec<[u64; 4]>,
-    bit4_occ: Vec<[u64; 4]>,
-    bit8_use: Vec<[u64; 8]>,
-    bit8_def: Vec<[u64; 8]>,
-    bit8_live_in: Vec<[u64; 8]>,
-    bit8_live_out: Vec<[u64; 8]>,
-    bit8_occ: Vec<[u64; 8]>,
+    bit_slab: Vec<u64>,
     chunk_closed: Vec<(u8, u32, u32)>,
     chunk_midx: Vec<u32>,
-    save_runs: Vec<(u32, u32, VReg, u32, u32)>,
+    save_runs: Vec<(u32, u32, u32, u32, u32)>,
     save_sub_runs: Vec<u32>,
     refs_start: Vec<u32>,
     refs: Vec<u32>,
-    vreg_has_mod: IndexVec<VReg, u8>,
+    vreg_has_mod: Vec<u8>,
     refs_built: bool,
     weights_built: bool,
-    hint_gen: IndexVec<VReg, u32>,
+    hint_gen: Vec<u32>,
     hint_epoch: u32,
     preg_vregs_built: bool,
     preg_vregs_start: [u32; PREG_COUNT + 1],
-    preg_vregs: Vec<(u32, u32, VReg)>,
-    fixed: Box<[Vec<(u32, u32)>; PREG_COUNT]>,
-    clobber_points: Box<[Vec<(u32, u32)>; PREG_COUNT]>,
+    preg_vregs: Vec<(u32, u32, u32)>,
+    fixed_raw: Vec<(u8, u32, u32)>,
+    fixed_data: Vec<(u32, u32)>,
+    fixed_span: [(u32, u32); PREG_COUNT],
+    clobber_raw: Vec<(u8, u32, u32)>,
+    clobber_data: Vec<(u32, u32)>,
+    clobber_span: [(u32, u32); PREG_COUNT],
     call_clobber_set: PRegSet,
     call_clobbers: Vec<(u32, u32)>,
     invoke_pads: Vec<(u32, u32, u32)>,
-    pad_safe: Vec<u8>,
     pad_safe_built: bool,
     non_uniform_pad: bool,
     vreg_reload_pads: Vec<u32>,
-    vreg_dedicated_slots: Vec<(VReg, u32)>,
+    vreg_dedicated_slots: Vec<(u32, u32)>,
     edit_sort_keys: Vec<(u64, u32)>,
     edit_sort_buf: Vec<Edit>,
     call_clobber_end: u32,
     call_clobber_cursor: usize,
     next_call_pos: u32,
     current_crosses_call: bool,
-    vreg_hot_call: IndexVec<VReg, u8>,
-    vreg_hot_call_dirty: Vec<VReg>,
+    vreg_hot_call: Vec<u8>,
+    vreg_hot_call_dirty: Vec<u32>,
     any_cold_block: bool,
     uniform_weights: bool,
     use_weight_built: bool,
-    last_tiny_preg: IndexVec<VReg, u8>,
+    last_tiny_preg: Vec<u8>,
     check_future: bool,
     order_sets: [PRegSet; REG_CLASSES.len()],
     allocatable_mask: u64,
@@ -305,36 +473,35 @@ pub struct Allocator {
     saved_order_len: [usize; REG_CLASSES.len()],
     saved_order_clobbers: PRegSet,
     saved_order_sets: [PRegSet; REG_CLASSES.len()],
-    call_saves: Vec<(VReg, u32)>,
-    use_weight: IndexVec<VReg, u64>,
+    call_saves: Vec<(u32, u32)>,
+    use_weight: Vec<u64>,
     fixed_open: [(u32, u32); PREG_COUNT],
-    hints: IndexVec<VReg, VRegHint>,
-    avoid_vreg: IndexVec<VReg, VReg>,
-    avoid_dirty: Vec<VReg>,
+    hints: Vec<VRegHint>,
+    avoid_vreg: Vec<u32>,
+    avoid_dirty: Vec<u32>,
     has_avoid_hints: bool,
-    dyn_hint: IndexVec<VReg, u8>,
-    dyn_hint_weight: IndexVec<VReg, u32>,
-    dyn_hint_dirty: Vec<VReg>,
-    hint_reserve_vreg: [VReg; PREG_COUNT],
+    dyn_hint: Vec<(u8, u32)>,
+    dyn_hint_dirty: Vec<u32>,
+    hint_reserve_vreg: [u32; PREG_COUNT],
     hint_reserve_from: [u32; PREG_COUNT],
     hint_reserve_to: [u32; PREG_COUNT],
     hint_reserve_mask: u64,
-    copy_edges: Vec<(VReg, VReg, u32)>,
-    block_cold: DenseBitSet<usize>,
-    dfs_state: Vec<u8>,
+    copy_edges: Vec<(u32, u32, u32)>,
+    copy_adj_start: Vec<u32>,
+    copy_adj: Vec<(u32, u32)>,
+    has_copy_adj: bool,
+    dfs_epoch: u32,
     dfs_stack: Vec<(u32, usize)>,
     back_edges: Vec<(u32, u32)>,
-    loop_depth: Vec<u32>,
-    loop_seen: Vec<u32>,
     loop_stamp: u32,
     loop_queue: Vec<u32>,
-    homes: IndexVec<VReg, Home>,
-    regular: Vec<(u32, VReg)>,
+    homes: Vec<Home>,
+    regular: Vec<(u32, u32)>,
     tiny: BinaryHeap<Reverse<(u32, u32, u32)>>,
-    union: Box<[Vec<(u32, u32, VReg)>; PREG_COUNT]>,
+    union: [UnionBuf; PREG_COUNT],
     union_touched: PRegSet,
     active_end: [u32; PREG_COUNT],
-    active_owner: [VReg; PREG_COUNT],
+    active_owner: [u32; PREG_COUNT],
     next_busy_from: [u32; PREG_COUNT],
     union_end: [u32; PREG_COUNT],
     fixed_end: [u32; PREG_COUNT],
@@ -345,13 +512,13 @@ pub struct Allocator {
     fixed_touched: PRegSet,
     clobber_touched: PRegSet,
     now: u32,
-    victims: Vec<VReg>,
-    best_victims: Vec<VReg>,
+    victims: Vec<u32>,
+    best_victims: Vec<u32>,
     occurrences: Vec<(u32, u32, u32, u32)>,
     occurrence_start: Vec<u32>,
     occurrence_list: Vec<(u32, u32, u32)>,
     ranges: Vec<(u32, u32)>,
-    range_span: IndexVec<VReg, (u32, u32)>,
+    range_span: Vec<(u32, u32)>,
     cur_start: usize,
     cur_end: usize,
     cur_tiny: [(u32, u32); 1],
@@ -364,17 +531,30 @@ pub struct Allocator {
     verify_successors: Vec<u32>,
     targets: Vec<u32>,
     slot_ends: Vec<(RegClass, u32)>,
-
-    save_slot_ends: Vec<(RegClass, u32, u32)>,
+    slot_extra_ivs: Vec<(u32, u32, u32)>,
+    remat_def: Vec<u32>,
+    remat_dirty: Vec<u32>,
+    vreg_max_depth: Vec<u8>,
     edge_pending: Vec<Move>,
-    loop_weight: Vec<u64>,
-    weight: IndexVec<VReg, u64>,
+    edge_remat_stamp: Vec<u32>,
+    edge_remat_epoch: u32,
+    weight: Vec<u64>,
     edge_out: Vec<Move>,
+    compact_used: Vec<u8>,
+    compact_raw: Vec<(u32, u32, u32)>,
+    compact_slot_ivs: Vec<(u32, u32)>,
+    compact_slot_span: Vec<(u32, u32)>,
+    compact_order: Vec<(u32, u32, u32)>,
+    compact_remap: Vec<u32>,
+    compact_color_class: Vec<RegClass>,
+    compact_color_ivs: Vec<(u32, u32)>,
+    compact_color_span: Vec<(u32, u32)>,
+    compact_merge_buf: Vec<(u32, u32)>,
 }
 
-impl Default for Allocator {
-    fn default() -> Allocator {
-        Allocator {
+impl Default for RegallocScratch {
+    fn default() -> RegallocScratch {
+        RegallocScratch {
             operands: Vec::new(),
             operand_inst: Vec::new(),
             operand_starts: Vec::new(),
@@ -385,19 +565,22 @@ impl Default for Allocator {
             multi_vregs: Vec::new(),
             multi_range_vregs: Vec::new(),
             hint_dirty: Vec::new(),
+            primed: false,
             multi_block: false,
             preds_built: false,
             all_single_range: true,
             has_hints: false,
+            has_any_remat: false,
+            has_loop_depths: false,
             inst_block: Vec::new(),
-            block_entry: Vec::new(),
-            block_end: Vec::new(),
+            block_pos: Vec::new(),
+            block_marks: Vec::new(),
+            block_info: Vec::new(),
             preds_start: Vec::new(),
             preds: Vec::new(),
             has_backward_edge: false,
-            start: IndexVec::new(),
-            end: IndexVec::new(),
-            track: IndexVec::new(),
+            span: Vec::new(),
+            track: Vec::new(),
             exposed: Vec::new(),
             any_multi_def: false,
             def_blocks: Vec::new(),
@@ -405,47 +588,33 @@ impl Default for Allocator {
             group: Vec::new(),
             def_group_start: Vec::new(),
             def_group: Vec::new(),
-            block_mark: Vec::new(),
-            block_out_mark: Vec::new(),
-            block_def_mark: Vec::new(),
             liveness_stamp: 0,
             vreg_live_in: Vec::new(),
             worklist: Vec::new(),
-            bit_use: Vec::new(),
-            bit_def: Vec::new(),
-            bit_live_in: Vec::new(),
-            bit_live_out: Vec::new(),
-            bit_occ: Vec::new(),
-            bit4_use: Vec::new(),
-            bit4_def: Vec::new(),
-            bit4_live_in: Vec::new(),
-            bit4_live_out: Vec::new(),
-            bit4_occ: Vec::new(),
-            bit8_use: Vec::new(),
-            bit8_def: Vec::new(),
-            bit8_live_in: Vec::new(),
-            bit8_live_out: Vec::new(),
-            bit8_occ: Vec::new(),
+            bit_slab: Vec::new(),
             chunk_closed: Vec::new(),
             chunk_midx: Vec::new(),
             save_runs: Vec::new(),
             save_sub_runs: Vec::new(),
             refs_start: Vec::new(),
             refs: Vec::new(),
-            vreg_has_mod: IndexVec::new(),
+            vreg_has_mod: Vec::new(),
             refs_built: false,
             weights_built: false,
-            hint_gen: IndexVec::new(),
+            hint_gen: Vec::new(),
             hint_epoch: 0,
             preg_vregs_built: false,
             preg_vregs_start: [0; PREG_COUNT + 1],
             preg_vregs: Vec::new(),
-            fixed: Box::new([const { Vec::new() }; PREG_COUNT]),
-            clobber_points: Box::new([const { Vec::new() }; PREG_COUNT]),
+            fixed_raw: Vec::new(),
+            fixed_data: Vec::new(),
+            fixed_span: [(0, 0); PREG_COUNT],
+            clobber_raw: Vec::new(),
+            clobber_data: Vec::new(),
+            clobber_span: [(0, 0); PREG_COUNT],
             call_clobber_set: PRegSet::EMPTY,
             call_clobbers: Vec::new(),
             invoke_pads: Vec::new(),
-            pad_safe: Vec::new(),
             pad_safe_built: false,
             non_uniform_pad: false,
             vreg_reload_pads: Vec::new(),
@@ -456,12 +625,12 @@ impl Default for Allocator {
             call_clobber_cursor: 0,
             next_call_pos: u32::MAX,
             current_crosses_call: false,
-            vreg_hot_call: IndexVec::new(),
+            vreg_hot_call: Vec::new(),
             vreg_hot_call_dirty: Vec::new(),
             any_cold_block: false,
             uniform_weights: true,
             use_weight_built: false,
-            last_tiny_preg: IndexVec::new(),
+            last_tiny_preg: Vec::new(),
             check_future: true,
             order_sets: [PRegSet::EMPTY; REG_CLASSES.len()],
             allocatable_mask: 0,
@@ -472,32 +641,32 @@ impl Default for Allocator {
             saved_order_clobbers: PRegSet::EMPTY,
             saved_order_sets: [PRegSet::EMPTY; REG_CLASSES.len()],
             call_saves: Vec::new(),
-            use_weight: IndexVec::new(),
+            use_weight: Vec::new(),
             fixed_open: [(POSITION_NONE, 0); PREG_COUNT],
-            hints: IndexVec::new(),
-            avoid_vreg: IndexVec::new(),
+            hints: Vec::new(),
+            avoid_vreg: Vec::new(),
             avoid_dirty: Vec::new(),
             has_avoid_hints: false,
-            dyn_hint: IndexVec::new(),
-            dyn_hint_weight: IndexVec::new(),
+            dyn_hint: Vec::new(),
             dyn_hint_dirty: Vec::new(),
             hint_reserve_vreg: [VREG_NONE; PREG_COUNT],
             hint_reserve_from: [POSITION_NONE; PREG_COUNT],
             hint_reserve_to: [0; PREG_COUNT],
             hint_reserve_mask: 0,
             copy_edges: Vec::new(),
-            block_cold: DenseBitSet::new_empty(0),
-            dfs_state: Vec::new(),
+            copy_adj_start: Vec::new(),
+            copy_adj: Vec::new(),
+            has_copy_adj: false,
+
+            dfs_epoch: 0,
             dfs_stack: Vec::new(),
             back_edges: Vec::new(),
-            loop_depth: Vec::new(),
-            loop_seen: Vec::new(),
             loop_stamp: 0,
             loop_queue: Vec::new(),
-            homes: IndexVec::new(),
+            homes: Vec::new(),
             regular: Vec::new(),
             tiny: BinaryHeap::new(),
-            union: Box::new([const { Vec::new() }; PREG_COUNT]),
+            union: [const { UnionBuf::new() }; PREG_COUNT],
             union_touched: PRegSet::EMPTY,
             active_end: [0; PREG_COUNT],
             active_owner: [VREG_NONE; PREG_COUNT],
@@ -517,7 +686,7 @@ impl Default for Allocator {
             occurrence_start: Vec::new(),
             occurrence_list: Vec::new(),
             ranges: Vec::new(),
-            range_span: IndexVec::new(),
+            range_span: Vec::new(),
             cur_start: 0,
             cur_end: 0,
             cur_tiny: [(0, 0)],
@@ -530,13 +699,112 @@ impl Default for Allocator {
             verify_successors: Vec::new(),
             targets: Vec::new(),
             slot_ends: Vec::new(),
-
-            save_slot_ends: Vec::new(),
+            slot_extra_ivs: Vec::new(),
+            remat_def: Vec::new(),
+            remat_dirty: Vec::new(),
+            vreg_max_depth: Vec::new(),
             edge_pending: Vec::new(),
-            loop_weight: Vec::new(),
-            weight: IndexVec::new(),
+            edge_remat_stamp: Vec::new(),
+            edge_remat_epoch: 0,
+            weight: Vec::new(),
             edge_out: Vec::new(),
+            compact_used: Vec::new(),
+            compact_raw: Vec::new(),
+            compact_slot_ivs: Vec::new(),
+            compact_slot_span: Vec::new(),
+            compact_order: Vec::new(),
+            compact_remap: Vec::new(),
+            compact_color_class: Vec::new(),
+            compact_color_ivs: Vec::new(),
+            compact_color_span: Vec::new(),
+            compact_merge_buf: Vec::new(),
         }
+    }
+}
+
+impl RegallocScratch {
+    pub fn new() -> RegallocScratch {
+        RegallocScratch::default()
+    }
+
+    fn approx_bytes(&self) -> usize {
+        self.operands.capacity() * std::mem::size_of::<Operand>()
+            + self.span.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.homes.capacity() * std::mem::size_of::<Home>()
+            + self.track.capacity() * std::mem::size_of::<VRegTrack>()
+            + self.hints.capacity() * std::mem::size_of::<VRegHint>()
+            + self.block_info.capacity() * std::mem::size_of::<BlockInfo>()
+            + self.bit_slab.capacity() * std::mem::size_of::<u64>()
+            + self.ranges.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.fixed_data.capacity() * std::mem::size_of::<(u32, u32)>()
+            + self.clobber_data.capacity() * std::mem::size_of::<(u32, u32)>()
+    }
+}
+
+thread_local! {
+    #[allow(clippy::vec_box)]
+    static REGALLOC_SCRATCH_POOL: RefCell<Vec<Box<RegallocScratch>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub struct Allocator {
+    scratch: Option<Box<RegallocScratch>>,
+}
+
+impl Default for Allocator {
+    fn default() -> Allocator {
+        Allocator::new()
+    }
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take()
+            && scratch.approx_bytes() <= SCRATCH_POOL_MAX_BYTES
+        {
+            let _ = REGALLOC_SCRATCH_POOL.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    if pool.len() < SCRATCH_POOL_CAP_MAX {
+                        pool.push(scratch);
+                    } else if let Some(min_pos) = pool
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, item)| item.approx_bytes())
+                        .map(|(idx, _)| idx)
+                        && scratch.approx_bytes() > pool[min_pos].approx_bytes()
+                    {
+                        pool[min_pos] = scratch;
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl Allocator {
+    pub fn new() -> Allocator {
+        let scratch = REGALLOC_SCRATCH_POOL
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Box::new(RegallocScratch::new()));
+        Allocator { scratch: Some(scratch) }
+    }
+
+    pub fn interval(&self, vreg: crate::reg::VReg) -> (u32, u32) {
+        self.scratch.as_ref().expect("regalloc scratch present").interval(vreg)
+    }
+
+    pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
+        self.scratch.as_mut().expect("regalloc scratch present").allocate(func, env, out);
+    }
+
+    pub fn allocate_with_scratch<I: MachInst>(
+        func: &MachFunction<I>,
+        env: &MachineEnv,
+        out: &mut Allocation,
+        scratch: &mut RegallocScratch,
+    ) {
+        scratch.allocate(func, env, out);
     }
 }
 
@@ -547,11 +815,6 @@ fn use_position(inst: u32, block: u32) -> u32 {
 
 #[inline(always)]
 fn reset<T: Clone>(vector: &mut Vec<T>, len: usize, value: T) {
-    vector.clear();
-    vector.resize(len, value);
-}
-
-fn reset_indexed<I: Idx, T: Clone>(vector: &mut IndexVec<I, T>, len: usize, value: T) {
     vector.clear();
     vector.resize(len, value);
 }
@@ -574,11 +837,7 @@ fn group_by_first(pairs: &[(u32, u32)], key_count: usize, starts: &mut Vec<u32>,
     }
 }
 
-impl Allocator {
-    pub fn new() -> Allocator {
-        Allocator::default()
-    }
-
+impl RegallocScratch {
     #[inline(always)]
     fn inst_block_of(&self, inst: u32) -> u32 {
         if self.multi_block { self.inst_block[inst as usize] } else { 0 }
@@ -589,13 +848,25 @@ impl Allocator {
         if self.uniform_weights {
             HOT_BASE_WEIGHT
         } else {
-            self.loop_weight[block]
+            self.block_info[block].loop_weight
         }
     }
 
     #[inline(always)]
     fn is_inst_cold(&self, inst: u32) -> bool {
-        self.any_cold_block && self.block_cold.contains(self.inst_block_of(inst) as usize)
+        self.any_cold_block && self.block_info[self.inst_block_of(inst) as usize].cold
+    }
+
+    #[inline(always)]
+    fn fixed_slice(&self, idx: usize) -> &[(u32, u32)] {
+        let (s, e) = self.fixed_span[idx];
+        &self.fixed_data[s as usize..e as usize]
+    }
+
+    #[inline(always)]
+    fn clobber_slice(&self, idx: usize) -> &[(u32, u32)] {
+        let (s, e) = self.clobber_span[idx];
+        &self.clobber_data[s as usize..e as usize]
     }
 
     #[inline(always)]
@@ -608,11 +879,68 @@ impl Allocator {
     }
 
     pub fn interval(&self, vreg: crate::reg::VReg) -> (u32, u32) {
-        (self.start[vreg], self.end[vreg])
+        self.span[vreg.index()]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prime(&mut self) {
+        self.primed = true;
+        ensure_cap(&mut self.operands, 256, 256);
+        ensure_cap(&mut self.operand_starts, 128, 128);
+        ensure_cap(&mut self.physical, 32, 32);
+        ensure_cap(&mut self.clobber_insts, 16, 16);
+        ensure_cap(&mut self.copy_insts, 64, 64);
+        ensure_cap(&mut self.multi_vregs, 64, 64);
+        ensure_cap(&mut self.multi_range_vregs, 32, 32);
+        ensure_cap(&mut self.hint_dirty, 64, 64);
+        ensure_cap(&mut self.inst_block, 128, 128);
+        ensure_cap(&mut self.block_pos, 32, 32);
+        ensure_cap(&mut self.block_marks, 32, 32);
+        ensure_cap(&mut self.block_info, 32, 32);
+        ensure_cap(&mut self.preds_start, 32, 32);
+        ensure_cap(&mut self.preds, 64, 64);
+        ensure_cap(&mut self.span, 128, 128);
+        ensure_cap(&mut self.track, 128, 128);
+        ensure_cap(&mut self.exposed, 64, 64);
+        ensure_cap(&mut self.group_start, 64, 64);
+        ensure_cap(&mut self.group, 64, 64);
+        ensure_cap(&mut self.vreg_live_in, 32, 32);
+        ensure_cap(&mut self.worklist, 32, 32);
+        ensure_cap(&mut self.bit_slab, 256, 256);
+        ensure_cap(&mut self.chunk_closed, 64, 64);
+        ensure_cap(&mut self.chunk_midx, 64, 64);
+        ensure_cap(&mut self.hint_gen, 128, 128);
+        ensure_cap(&mut self.fixed_raw, 32, 32);
+        ensure_cap(&mut self.fixed_data, 32, 32);
+        ensure_cap(&mut self.call_clobbers, 16, 16);
+        ensure_cap(&mut self.hints, 128, 128);
+        ensure_cap(&mut self.dyn_hint, 128, 128);
+        ensure_cap(&mut self.dyn_hint_dirty, 64, 64);
+        ensure_cap(&mut self.copy_edges, 64, 64);
+        ensure_cap(&mut self.dfs_stack, 32, 32);
+        ensure_cap(&mut self.back_edges, 16, 16);
+        ensure_cap(&mut self.loop_queue, 32, 32);
+        ensure_cap(&mut self.homes, 128, 128);
+        ensure_cap(&mut self.regular, 128, 128);
+        ensure_cap(&mut self.occurrences, 64, 64);
+        ensure_cap(&mut self.occurrence_start, 64, 64);
+        ensure_cap(&mut self.occurrence_list, 64, 64);
+        ensure_cap(&mut self.ranges, 64, 64);
+        ensure_cap(&mut self.range_span, 128, 128);
+        ensure_cap(&mut self.cursor, 64, 64);
+        ensure_cap(&mut self.pairs, 64, 64);
+        ensure_cap(&mut self.remat_def, 128, 128);
+        ensure_cap(&mut self.remat_dirty, 32, 32);
+        ensure_cap(&mut self.edge_pending, 16, 16);
+        ensure_cap(&mut self.edge_out, 16, 16);
     }
 
     pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
-        assert!(func.vreg_classes.len() < OWNER_TINY.index());
+        if !self.primed {
+            self.prime();
+        }
+        assert!(func.vreg_classes.len() < OWNER_TINY as usize);
         #[cfg(debug_assertions)]
         func.verify_edges_with(&mut self.verify_targets, &mut self.verify_successors);
         for class in REG_CLASSES {
@@ -635,8 +963,10 @@ impl Allocator {
         }
         self.allocatable_mask = self.order_sets[0].0 | self.order_sets[1].0;
         out.edits.clear();
+        out.remat_defs.clear();
         out.spill_slots = 0;
         out.used = PRegSet::EMPTY;
+        self.slot_extra_ivs.clear();
         self.refs_built = false;
         self.weights_built = false;
         self.use_weight_built = false;
@@ -663,15 +993,19 @@ impl Allocator {
             self.uniform_weights = true;
             self.any_cold_block = false;
             self.use_weight_built = false;
-            reset(&mut self.loop_weight, 1, HOT_BASE_WEIGHT);
-            self.block_cold.clear_to(1);
+            if self.block_info.is_empty() {
+                self.block_info.push(BlockInfo::EMPTY);
+            }
+            self.block_info[0].loop_weight = HOT_BASE_WEIGHT;
+            self.block_info[0].cold = false;
+            self.has_loop_depths = false;
             if !self.call_clobbers.is_empty() {
                 let vreg_count = func.vreg_classes.len();
                 if self.vreg_hot_call.len() < vreg_count {
                     self.vreg_hot_call.resize(vreg_count, 0);
                 }
                 for &v in &self.vreg_hot_call_dirty {
-                    self.vreg_hot_call[v] = 0;
+                    self.vreg_hot_call[v as usize] = 0;
                 }
                 self.vreg_hot_call_dirty.clear();
             }
@@ -685,6 +1019,13 @@ impl Allocator {
         std::mem::swap(&mut out.operand_starts, &mut self.operand_starts);
         if self.multi_block && !func.edge_args.is_empty() {
             self.edge_moves(func, env, out);
+        }
+        if !out.remat_defs.is_empty() {
+            out.remat_defs.sort_unstable();
+            out.remat_defs.dedup();
+        }
+        if out.spill_slots > 1 {
+            self.compact_spill_slots(func, out);
         }
         if out.edits.len() > 1 && !out.edits.is_sorted_by_key(|edit| (edit.inst, edit.after, edit.stage)) {
             self.sort_edits(&mut out.edits);
@@ -721,7 +1062,7 @@ impl Allocator {
                 let before = self.operands.len();
                 out.operand_starts.push(out.operand_pregs.len() as u32);
                 machine.collect_operands(&mut self.operands);
-                used_mask |= machine.saved_clobbers().0;
+                used_mask |= machine.clobbers().0;
                 for &operand in &self.operands[before..] {
                     match operand.reg {
                         Reg::Physical(preg) => {
@@ -739,10 +1080,7 @@ impl Allocator {
 
     fn clear_dyn_hints(&mut self) {
         for &dirty in &self.dyn_hint_dirty {
-            self.dyn_hint[dirty] = PREG_NONE;
-            if dirty.index() < self.dyn_hint_weight.len() {
-                self.dyn_hint_weight[dirty] = 0;
-            }
+            self.dyn_hint[dirty as usize] = (PREG_NONE, 0);
         }
         self.dyn_hint_dirty.clear();
     }
@@ -757,20 +1095,21 @@ impl Allocator {
             return false;
         }
         let vreg_count = func.vreg_classes.len();
-        reset_indexed(&mut self.homes, vreg_count, Home::Unassigned);
+        ensure_cap(&mut self.homes, vreg_count, 128);
+        reset(&mut self.homes, vreg_count, Home::Unassigned);
         let has_edge_args = self.multi_block && !func.edge_args.is_empty();
         let has_cold = self.multi_block && !func.cold.is_empty();
         let has_copies = !self.copy_insts.is_empty() || has_edge_args;
         if has_copies {
             if self.dyn_hint.len() < vreg_count {
-                self.dyn_hint.resize(vreg_count, PREG_NONE);
+                self.dyn_hint.resize(vreg_count, (PREG_NONE, 0));
             }
             self.clear_dyn_hints();
             if self.hints.len() < vreg_count {
                 self.hints.resize(vreg_count, VRegHint::EMPTY);
             }
             for &v in &self.hint_dirty {
-                self.hints[v] = VRegHint::EMPTY;
+                self.hints[v as usize] = VRegHint::EMPTY;
             }
             self.hint_dirty.clear();
             let allocatable = self.allocatable_mask;
@@ -782,63 +1121,67 @@ impl Allocator {
                         if (allocatable & (1u64 << src.index())) == 0 {
                             continue;
                         }
-                        let h = &mut self.hints[dst];
+                        let d = dst.index();
+                        let h = &mut self.hints[d];
                         let was_empty = h.is_empty();
                         if h.preg == PREG_NONE {
                             h.preg = src.index() as u8;
                             h.preg_weight = HOT_BASE_WEIGHT as u32;
                             any_preg = true;
                             if was_empty {
-                                self.hint_dirty.push(dst);
+                                self.hint_dirty.push(dst.0);
                             }
-                        } else if self.dyn_hint[dst] == PREG_NONE && h.preg != src.index() as u8 {
-                            self.dyn_hint[dst] = src.index() as u8;
-                            self.dyn_hint_dirty.push(dst);
+                        } else if self.dyn_hint[d].0 == PREG_NONE && h.preg != src.index() as u8 {
+                            self.dyn_hint[d].0 = src.index() as u8;
+                            self.dyn_hint_dirty.push(dst.0);
                         }
                     }
                     (Reg::Physical(dst), Reg::Virtual(src)) => {
                         if (allocatable & (1u64 << dst.index())) == 0 {
                             continue;
                         }
-                        let h = &mut self.hints[src];
+                        let s = src.index();
+                        let h = &mut self.hints[s];
                         let was_empty = h.is_empty();
                         if h.preg == PREG_NONE {
                             h.preg = dst.index() as u8;
                             h.preg_weight = HOT_BASE_WEIGHT as u32;
                             any_preg = true;
                             if was_empty {
-                                self.hint_dirty.push(src);
+                                self.hint_dirty.push(src.0);
                             }
-                        } else if self.dyn_hint[src] == PREG_NONE && h.preg != dst.index() as u8 {
-                            self.dyn_hint[src] = dst.index() as u8;
-                            self.dyn_hint_dirty.push(src);
+                        } else if self.dyn_hint[s].0 == PREG_NONE && h.preg != dst.index() as u8 {
+                            self.dyn_hint[s].0 = dst.index() as u8;
+                            self.dyn_hint_dirty.push(src.0);
                         }
                     }
                     (Reg::Virtual(dst), Reg::Virtual(src)) => {
                         if dst == src {
                             continue;
                         }
-                        if func.vreg_classes[dst] != func.vreg_classes[src] {
+                        let d = dst.index();
+                        let s = src.index();
+                        if func.vreg_classes[VReg(d as u32)] != func.vreg_classes[VReg(s as u32)] {
                             continue;
                         }
-                        if self.start[dst] <= self.end[src] && self.start[src] <= self.end[dst] {
+                        if self.span[d].0 <= self.span[s].1 && self.span[s].0 <= self.span[d].1 {
                             continue;
                         }
                         any_vv = true;
-                        let hs = &mut self.hints[src];
+                        let hs = &mut self.hints[s];
                         let was_empty = hs.is_empty();
                         if hs.vreg == VREG_NONE {
-                            hs.vreg = dst;
+                            hs.vreg = dst.0;
                             if was_empty {
-                                self.hint_dirty.push(src);
+                                self.hint_dirty.push(src.0);
                             }
                         }
-                        let hd = &mut self.hints[dst];
+                        let hd = &mut self.hints[d];
                         let d_empty = hd.is_empty();
                         if hd.param == VREG_NONE {
-                            hd.param = src;
+                            hd.param = src.0;
                             if d_empty {
-                                self.hint_dirty.push(dst);
+                                self.hint_dirty.push(dst.0);
                             }
                         }
                     }
@@ -858,36 +1201,34 @@ impl Allocator {
                                 continue;
                             }
                             for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
-                                if param == arg
-                                    || self.start[*param] == POSITION_NONE
-                                    || self.start[*arg] == POSITION_NONE
-                                    || func.vreg_classes[*param] != func.vreg_classes[*arg]
+                                let p = param.index();
+                                let a = arg.index();
+                                if p == a
+                                    || self.span[p].0 == POSITION_NONE
+                                    || self.span[a].0 == POSITION_NONE
+                                    || func.vreg_classes[VReg(p as u32)] != func.vreg_classes[VReg(a as u32)]
                                 {
                                     continue;
                                 }
-                                if self.start[*param] <= self.end[*arg] && self.start[*arg] <= self.end[*param] {
+                                if self.span[p].0 <= self.span[a].1 && self.span[a].0 <= self.span[p].1 {
                                     continue;
                                 }
-                                let (first, second) = if self.start[*arg] <= self.start[*param] {
-                                    (arg, param)
-                                } else {
-                                    (param, arg)
-                                };
+                                let (first, second) = if self.span[a].0 <= self.span[p].0 { (a, p) } else { (p, a) };
                                 any_vv = true;
-                                let hf = &mut self.hints[*first];
+                                let hf = &mut self.hints[first];
                                 let f_empty = hf.is_empty();
                                 if hf.vreg == VREG_NONE || back_only {
-                                    hf.vreg = *second;
+                                    hf.vreg = second as u32;
                                     if f_empty {
-                                        self.hint_dirty.push(*first);
+                                        self.hint_dirty.push(first as u32);
                                     }
                                 }
-                                let hs = &mut self.hints[*second];
+                                let hs = &mut self.hints[second];
                                 let s_empty = hs.is_empty();
                                 if hs.param == VREG_NONE || back_only {
-                                    hs.param = *first;
+                                    hs.param = first as u32;
                                     if s_empty {
-                                        self.hint_dirty.push(*second);
+                                        self.hint_dirty.push(second as u32);
                                     }
                                 }
                             }
@@ -901,20 +1242,22 @@ impl Allocator {
                         if dst == src {
                             continue;
                         }
-                        if func.vreg_classes[dst] != func.vreg_classes[src] {
+                        let d = dst.index();
+                        let s = src.index();
+                        if func.vreg_classes[VReg(d as u32)] != func.vreg_classes[VReg(s as u32)] {
                             continue;
                         }
-                        if self.start[dst] <= self.end[src] && self.start[src] <= self.end[dst] {
+                        if self.span[d].0 <= self.span[s].1 && self.span[s].0 <= self.span[d].1 {
                             continue;
                         }
-                        let pd = self.hints[dst].preg;
-                        if pd != PREG_NONE && self.hints[src].preg == PREG_NONE {
+                        let pd = self.hints[d].preg;
+                        if pd != PREG_NONE && self.hints[s].preg == PREG_NONE {
                             let p_idx = pd as usize;
-                            let sf = self.start[src];
-                            let st = self.end[src];
+                            let sf = self.span[s].0;
+                            let st = self.span[s].1;
                             let blocked =
                                 (self.fixed_end[p_idx] >= sf && {
-                                    let list = self.fixed[p_idx].as_slice();
+                                    let list = self.fixed_slice(p_idx);
                                     let at = list.partition_point(|e| e.1 < sf);
                                     at < list.len() && list[at].0 <= st
                                 }) || (self.call_clobber_set.contains(PReg::from_index(p_idx)) && self.call_clobber_end >= sf && {
@@ -922,12 +1265,12 @@ impl Allocator {
                                     at < self.call_clobbers.len() && self.call_clobbers[at].0 <= st
                                 });
                             if !blocked {
-                                let hs = &mut self.hints[src];
+                                let hs = &mut self.hints[s];
                                 let was_empty = hs.is_empty();
                                 hs.preg = pd;
                                 hs.preg_weight = HOT_BASE_WEIGHT as u32;
                                 if was_empty {
-                                    self.hint_dirty.push(src);
+                                    self.hint_dirty.push(src.0);
                                 }
                             }
                         }
@@ -938,20 +1281,22 @@ impl Allocator {
                         if dst == src {
                             continue;
                         }
-                        if func.vreg_classes[dst] != func.vreg_classes[src] {
+                        let d = dst.index();
+                        let s = src.index();
+                        if func.vreg_classes[VReg(d as u32)] != func.vreg_classes[VReg(s as u32)] {
                             continue;
                         }
-                        if self.start[dst] <= self.end[src] && self.start[src] <= self.end[dst] {
+                        if self.span[d].0 <= self.span[s].1 && self.span[s].0 <= self.span[d].1 {
                             continue;
                         }
-                        let ps = self.hints[src].preg;
-                        if ps != PREG_NONE && self.hints[dst].preg == PREG_NONE {
+                        let ps = self.hints[s].preg;
+                        if ps != PREG_NONE && self.hints[d].preg == PREG_NONE {
                             let p_idx = ps as usize;
-                            let df = self.start[dst];
-                            let dt = self.end[dst];
+                            let df = self.span[d].0;
+                            let dt = self.span[d].1;
                             let blocked =
                                 (self.fixed_end[p_idx] >= df && {
-                                    let list = self.fixed[p_idx].as_slice();
+                                    let list = self.fixed_slice(p_idx);
                                     let at = list.partition_point(|e| e.1 < df);
                                     at < list.len() && list[at].0 <= dt
                                 }) || (self.call_clobber_set.contains(PReg::from_index(p_idx)) && self.call_clobber_end >= df && {
@@ -959,12 +1304,12 @@ impl Allocator {
                                     at < self.call_clobbers.len() && self.call_clobbers[at].0 <= dt
                                 });
                             if !blocked {
-                                let hd = &mut self.hints[dst];
+                                let hd = &mut self.hints[d];
                                 let was_empty = hd.is_empty();
                                 hd.preg = ps;
                                 hd.preg_weight = HOT_BASE_WEIGHT as u32;
                                 if was_empty {
-                                    self.hint_dirty.push(dst);
+                                    self.hint_dirty.push(dst.0);
                                 }
                             }
                         }
@@ -975,14 +1320,14 @@ impl Allocator {
         self.regular.clear();
         let mut sorted = true;
         let mut prev_s = 0u32;
-        for vreg in func.vreg_classes.indices() {
-            let s = self.start[vreg];
+        for vreg in 0..vreg_count {
+            let s = self.span[vreg].0;
             if s != POSITION_NONE {
                 if s < prev_s {
                     sorted = false;
                 }
                 prev_s = s;
-                self.regular.push((s, vreg));
+                self.regular.push((s, vreg as u32));
             }
         }
         if !sorted {
@@ -1012,8 +1357,9 @@ impl Allocator {
         let mut used_mask = out.used.0;
         for index in 0..self.regular.len() {
             let (from, vreg) = self.regular[index];
-            let to = self.end[vreg];
-            let class = func.vreg_classes[vreg];
+            let v_idx = vreg as usize;
+            let to = self.span[v_idx].1;
+            let class = func.vreg_classes[VReg(v_idx as u32)];
             let ci = class.index();
             let crosses_call = if has_calls {
                 while call_cur < call_len && self.call_clobbers[call_cur].0 < from {
@@ -1032,30 +1378,30 @@ impl Allocator {
             let mut chosen = None;
             let mut partner_calls = false;
             if has_copies {
-                let h = self.hints[vreg];
-                if has_calls
-                    && !crosses_call
-                    && h.vreg != VREG_NONE
-                    && call_cur < call_len
-                    && self.call_clobbers[call_cur].0 <= self.end[h.vreg]
-                    && self.start[h.vreg] <= self.call_clobbers[call_len - 1].0
-                {
-                    let mut pc = call_cur;
-                    while pc < call_len && self.call_clobbers[pc].0 < self.start[h.vreg] {
-                        pc += 1;
+                let h = self.hints[v_idx];
+                if has_calls && !crosses_call && h.vreg != VREG_NONE {
+                    let pt = h.vreg as usize;
+                    if call_cur < call_len
+                        && self.call_clobbers[call_cur].0 <= self.span[pt].1
+                        && self.span[pt].0 <= self.call_clobbers[call_len - 1].0
+                    {
+                        let mut pc = call_cur;
+                        while pc < call_len && self.call_clobbers[pc].0 < self.span[pt].0 {
+                            pc += 1;
+                        }
+                        partner_calls = pc < call_len && self.call_clobbers[pc].0 <= self.span[pt].1;
                     }
-                    partner_calls = pc < call_len && self.call_clobbers[pc].0 <= self.end[h.vreg];
                 }
                 let hp = h.preg;
                 let hsrc = if h.param != VREG_NONE {
-                    match self.homes[h.param] {
+                    match self.homes[h.param as usize] {
                         Home::Reg(preg) => preg.index() as u8,
                         _ => PREG_NONE,
                     }
                 } else {
                     PREG_NONE
                 };
-                let hd = self.dyn_hint[vreg];
+                let hd = self.dyn_hint[v_idx].0;
                 let cands = [hp, hsrc, hd];
                 for p_u8 in cands {
                     if p_u8 == PREG_NONE {
@@ -1073,7 +1419,7 @@ impl Allocator {
                         continue;
                     }
                     if has_fixed && self.fixed_end[p_idx] >= from {
-                        let list = self.fixed[p_idx].as_slice();
+                        let list = self.fixed_slice(p_idx);
                         let mut c = fixed_cur[p_idx] as usize;
                         while c < list.len() && list[c].1 < from {
                             c += 1;
@@ -1095,7 +1441,7 @@ impl Allocator {
                         continue;
                     }
                     if has_fixed && self.fixed_end[p_idx] >= from {
-                        let list = self.fixed[p_idx].as_slice();
+                        let list = self.fixed_slice(p_idx);
                         let mut c = fixed_cur[p_idx] as usize;
                         while c < list.len() && list[c].1 < from {
                             c += 1;
@@ -1115,9 +1461,9 @@ impl Allocator {
                 } else {
                     &env.order[ci]
                 };
-                let partner_vreg = if has_copies { self.hints[vreg].vreg } else { VREG_NONE };
+                let partner_vreg = if has_copies { self.hints[v_idx].vreg } else { VREG_NONE };
                 let (pf, pt) = if partner_vreg != VREG_NONE {
-                    (self.start[partner_vreg], self.end[partner_vreg])
+                    (self.span[partner_vreg as usize].0, self.span[partner_vreg as usize].1)
                 } else {
                     (POSITION_NONE, 0)
                 };
@@ -1128,7 +1474,7 @@ impl Allocator {
                         continue;
                     }
                     if has_fixed && self.fixed_end[p_idx] >= from {
-                        let list = self.fixed[p_idx].as_slice();
+                        let list = self.fixed_slice(p_idx);
                         let mut c = fixed_cur[p_idx] as usize;
                         while c < list.len() && list[c].1 < from {
                             c += 1;
@@ -1143,7 +1489,7 @@ impl Allocator {
                             first_free = Some(preg);
                         }
                         if has_fixed && self.fixed_end[p_idx] >= pf {
-                            let list = self.fixed[p_idx].as_slice();
+                            let list = self.fixed_slice(p_idx);
                             let at = list.partition_point(|e| e.1 < pf);
                             if at < list.len() && list[at].0 <= pt {
                                 continue;
@@ -1163,30 +1509,27 @@ impl Allocator {
                 }
                 return false;
             };
-            self.homes[vreg] = Home::Reg(preg);
+            self.homes[v_idx] = Home::Reg(preg);
             active_end[preg.index()] = to;
             used_mask |= 1u64 << preg.index();
             if has_copies {
-                let target = self.hints[vreg].vreg;
-                if target != VREG_NONE && self.dyn_hint[target] == PREG_NONE {
-                    self.dyn_hint[target] = preg.index() as u8;
+                let target = self.hints[v_idx].vreg;
+                if target != VREG_NONE && self.dyn_hint[target as usize].0 == PREG_NONE {
+                    self.dyn_hint[target as usize].0 = preg.index() as u8;
                     self.dyn_hint_dirty.push(target);
                 }
             }
         }
         out.used.0 = used_mask;
         out.operand_pregs.clear();
-        out.operand_pregs.reserve(self.operands.len());
-        for operand in &self.operands {
-            let preg = match operand.reg {
-                Reg::Physical(preg) => preg,
-                Reg::Virtual(vreg) => match self.homes[vreg] {
-                    Home::Reg(preg) => preg,
-                    Home::Unassigned | Home::Spilled { .. } => unreachable!(),
-                },
-            };
-            out.operand_pregs.push(preg);
-        }
+        let homes = &self.homes;
+        out.operand_pregs.extend(self.operands.iter().map(|operand| match operand.reg {
+            Reg::Physical(preg) => preg,
+            Reg::Virtual(vreg) => match homes[vreg.index()] {
+                Home::Reg(preg) => preg,
+                Home::Unassigned | Home::Spilled { .. } => unreachable!(),
+            },
+        }));
         if has_copies {
             self.clear_dyn_hints();
         }
@@ -1208,35 +1551,40 @@ impl Allocator {
         let allocatable = self.allocatable_mask;
         let mut phys_used = 0u64;
         self.operands.clear();
-        if self.operands.capacity() < inst_count.saturating_mul(3) {
-            self.operands.reserve(inst_count.saturating_mul(3));
-        }
+        ensure_cap(&mut self.operands, inst_count.saturating_mul(3), 256);
         self.operand_starts.clear();
-        if self.operand_starts.capacity() < inst_count + 1 {
-            self.operand_starts.reserve(inst_count + 1);
-        }
+        ensure_cap(&mut self.operand_starts, inst_count + 1, 128);
         self.physical.clear();
         self.clobber_insts.clear();
         self.copy_insts.clear();
-        self.block_entry.clear();
-        self.block_end.clear();
-        reset_indexed(&mut self.start, vreg_count, POSITION_NONE);
-        resize_dirty_indexed(&mut self.end, vreg_count, 0);
+        self.block_pos.clear();
+        ensure_cap(&mut self.span, vreg_count, 128);
+        reset(&mut self.span, vreg_count, (POSITION_NONE, 0));
+        if self.has_any_remat {
+            for &v in &self.remat_dirty {
+                self.remat_def[v as usize] = INST_NONE;
+            }
+            self.remat_dirty.clear();
+            self.has_any_remat = false;
+        }
+        if self.remat_def.len() < vreg_count {
+            self.remat_def.resize(vreg_count, INST_NONE);
+        }
         let ignore_clobbers = nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorIgnoresClobbers);
         if !self.multi_block {
             if let Some(block) = func.blocks.first() {
-                self.block_entry.push(0);
-                self.block_end.push(use_position(block.insts_end - 1, 0) + 1);
+                self.block_pos.push((0, use_position(block.insts_end - 1, 0) + 1));
                 for param in func.block_params(0) {
-                    if self.start[*param] == POSITION_NONE {
-                        self.start[*param] = 1;
-                        self.end[*param] = 1;
+                    let idx = param.index();
+                    let sp = &mut self.span[idx];
+                    if sp.0 == POSITION_NONE {
+                        *sp = (1, 1);
                     } else {
-                        if 1 < self.start[*param] {
-                            self.start[*param] = 1;
+                        if 1 < sp.0 {
+                            sp.0 = 1;
                         }
-                        if 1 > self.end[*param] {
-                            self.end[*param] = 1;
+                        if 1 > sp.1 {
+                            sp.1 = 1;
                         }
                     }
                 }
@@ -1247,6 +1595,7 @@ impl Allocator {
                     let before = self.operands.len();
                     self.operand_starts.push(before as u32);
                     machine.collect_operands(&mut self.operands);
+                    let remat_cand = machine.is_rematerializable() && self.operands.len() - before == 1;
                     if !ignore_clobbers {
                         let clobbers = machine.clobbers();
                         if !clobbers.is_empty() {
@@ -1266,16 +1615,29 @@ impl Allocator {
                         };
                         match operand.reg {
                             Reg::Virtual(vreg) => {
-                                assert!(vreg.index() < vreg_count, "operand names a missing vreg");
-                                if self.start[vreg] == POSITION_NONE {
-                                    self.start[vreg] = from;
-                                    self.end[vreg] = to;
-                                } else {
-                                    if from < self.start[vreg] {
-                                        self.start[vreg] = from;
+                                let idx = vreg.index();
+                                assert!(idx < vreg_count, "operand names a missing vreg");
+                                let sp = &mut self.span[idx];
+                                let first_seen = sp.0 == POSITION_NONE;
+                                if operand.kind == OperandKind::Def {
+                                    if remat_cand && first_seen {
+                                        self.remat_def[idx] = inst;
+                                        self.remat_dirty.push(vreg.0);
+                                        self.has_any_remat = true;
+                                    } else if self.has_any_remat && self.remat_def[idx] != INST_NONE {
+                                        self.remat_def[idx] = INST_NONE;
                                     }
-                                    if to > self.end[vreg] {
-                                        self.end[vreg] = to;
+                                } else if operand.kind == OperandKind::Mod && self.has_any_remat && self.remat_def[idx] != INST_NONE {
+                                    self.remat_def[idx] = INST_NONE;
+                                }
+                                if first_seen {
+                                    *sp = (from, to);
+                                } else {
+                                    if from < sp.0 {
+                                        sp.0 = from;
+                                    }
+                                    if to > sp.1 {
+                                        sp.1 = to;
                                     }
                                 }
                             }
@@ -1310,10 +1672,15 @@ impl Allocator {
         for (block_index, block) in func.blocks.iter().enumerate() {
             let block_index = block_index as u32;
             let entry = 2 * (block.insts_start + block_index);
-            self.block_entry.push(entry);
-            self.block_end.push(use_position(block.insts_end - 1, block_index) + 1);
+            self.block_pos.push((entry, use_position(block.insts_end - 1, block_index) + 1));
             for param in func.block_params(block_index) {
-                self.record_multi_operand(*param, block_index, entry + 1, entry + 1, OperandKind::Def);
+                if self.has_any_remat {
+                    let pidx = param.index();
+                    if self.remat_def[pidx] != INST_NONE {
+                        self.remat_def[pidx] = INST_NONE;
+                    }
+                }
+                self.record_multi_operand(param.0, block_index, entry + 1, entry + 1, OperandKind::Def);
             }
             let start_inst = block.insts_start as usize;
             let end_inst = block.insts_end as usize;
@@ -1324,6 +1691,7 @@ impl Allocator {
                 let before = self.operands.len();
                 self.operand_starts.push(before as u32);
                 machine.collect_operands(&mut self.operands);
+                let remat_cand = machine.is_rematerializable() && self.operands.len() - before == 1;
                 if !ignore_clobbers {
                     let clobbers = machine.clobbers();
                     if !clobbers.is_empty() {
@@ -1352,8 +1720,21 @@ impl Allocator {
                             continue;
                         }
                     };
-                    assert!(vreg.index() < vreg_count, "operand names a missing vreg");
-                    self.record_multi_operand(vreg, block_index, from, to, operand.kind);
+                    let vidx = vreg.index();
+                    assert!(vidx < vreg_count, "operand names a missing vreg");
+                    if operand.kind == OperandKind::Def {
+                        let never_defined = self.span[vidx].0 == POSITION_NONE || self.track[vidx].def_block == DEF_BLOCK_NONE;
+                        if remat_cand && never_defined {
+                            self.remat_def[vidx] = inst;
+                            self.remat_dirty.push(vreg.0);
+                            self.has_any_remat = true;
+                        } else if self.has_any_remat && self.remat_def[vidx] != INST_NONE {
+                            self.remat_def[vidx] = INST_NONE;
+                        }
+                    } else if operand.kind == OperandKind::Mod && self.has_any_remat && self.remat_def[vidx] != INST_NONE {
+                        self.remat_def[vidx] = INST_NONE;
+                    }
+                    self.record_multi_operand(vreg.0, block_index, from, to, operand.kind);
                 }
             }
             let terminator_use = use_position(block.insts_end - 1, block_index);
@@ -1362,7 +1743,7 @@ impl Allocator {
                     self.has_backward_edge = true;
                 }
                 for arg in func.edge_args_of(edge) {
-                    self.record_multi_operand(*arg, block_index, terminator_use, terminator_use, OperandKind::Use);
+                    self.record_multi_operand(arg.0, block_index, terminator_use, terminator_use, OperandKind::Use);
                 }
             }
         }
@@ -1372,11 +1753,12 @@ impl Allocator {
     }
 
     #[inline(always)]
-    fn record_multi_operand(&mut self, vreg: VReg, block: u32, from: u32, to: u32, kind: OperandKind) {
-        let tr = &mut self.track[vreg];
-        if self.start[vreg] == POSITION_NONE {
-            self.start[vreg] = from;
-            self.end[vreg] = to;
+    fn record_multi_operand(&mut self, vreg: u32, block: u32, from: u32, to: u32, kind: OperandKind) {
+        let idx = vreg as usize;
+        let sp = &mut self.span[idx];
+        let tr = &mut self.track[idx];
+        if sp.0 == POSITION_NONE {
+            *sp = (from, to);
             tr.home_block = block;
             tr.last_occur_idx = u32::MAX;
             tr.multi_idx = u32::MAX;
@@ -1405,11 +1787,11 @@ impl Allocator {
             return;
         }
         if tr.home_block == block {
-            if from < self.start[vreg] {
-                self.start[vreg] = from;
+            if from < sp.0 {
+                sp.0 = from;
             }
-            if to > self.end[vreg] {
-                self.end[vreg] = to;
+            if to > sp.1 {
+                sp.1 = to;
             }
             if kind == OperandKind::Use && tr.defined_stamp == block + 1 {
                 return;
@@ -1424,7 +1806,7 @@ impl Allocator {
                 tr.multi_idx
             };
             if tr.last_occur_idx == u32::MAX {
-                self.occurrences.push((midx, tr.home_block, self.start[vreg], self.end[vreg]));
+                self.occurrences.push((midx, tr.home_block, sp.0, sp.1));
                 tr.last_occur_idx = self.occurrences.len() as u32;
                 self.occurrences.push((midx, block, from, to));
             } else {
@@ -1442,11 +1824,11 @@ impl Allocator {
                     self.occurrences.push((midx, block, from, to));
                 }
             }
-            if from < self.start[vreg] {
-                self.start[vreg] = from;
+            if from < sp.0 {
+                sp.0 = from;
             }
-            if to > self.end[vreg] {
-                self.end[vreg] = to;
+            if to > sp.1 {
+                sp.1 = to;
             }
         }
         let stamp = block + 1;
@@ -1468,11 +1850,11 @@ impl Allocator {
                 tr.def_block = block;
             } else if tr.def_block != block {
                 if tr.def_block != DEF_BLOCK_MULTI {
-                    self.def_blocks.push((vreg.0, tr.def_block));
+                    self.def_blocks.push((vreg, tr.def_block));
                     tr.def_block = DEF_BLOCK_MULTI;
                     self.any_multi_def = true;
                 }
-                self.def_blocks.push((vreg.0, block));
+                self.def_blocks.push((vreg, block));
             }
         }
     }
@@ -1548,7 +1930,7 @@ impl Allocator {
             let mut write = 0usize;
             for read in 0..def_blocks.len() {
                 let (vreg, block) = def_blocks[read];
-                let midx = self.track[VReg(vreg)].multi_idx;
+                let midx = self.track[vreg as usize].multi_idx;
                 if midx != u32::MAX {
                     def_blocks[write] = (midx, block);
                     write += 1;
@@ -1566,26 +1948,22 @@ impl Allocator {
         }
 
         if has_exposed {
-            if self.block_mark.len() < block_count {
-                self.block_mark.resize(block_count, 0);
-            }
-            if self.block_out_mark.len() < block_count {
-                self.block_out_mark.resize(block_count, 0);
-            }
-            if any_multi && self.block_def_mark.len() < block_count {
-                self.block_def_mark.resize(block_count, 0);
+            if self.block_marks.len() < block_count {
+                self.block_marks.resize(block_count, [0; 4]);
             }
             if self.liveness_stamp > u32::MAX - (multi_count as u32).saturating_add(4) {
-                self.block_mark.fill(0);
-                self.block_out_mark.fill(0);
-                self.block_def_mark.fill(0);
+                for m in &mut self.block_marks[..block_count] {
+                    m[0] = 0;
+                    m[1] = 0;
+                    m[2] = 0;
+                }
                 self.liveness_stamp = 0;
             }
         }
 
         self.ranges.clear();
         for &dirty in &self.multi_range_vregs {
-            self.range_span[dirty] = (0, 0);
+            self.range_span[dirty as usize] = (0, 0);
         }
         self.multi_range_vregs.clear();
         if self.range_span.len() < vreg_count {
@@ -1596,16 +1974,10 @@ impl Allocator {
         let multi_vregs = std::mem::take(&mut self.multi_vregs);
 
         if !back_edges_dropped && has_exposed && multi_count >= 16 && block_count >= 4 {
-            if self.bit_use.len() < block_count {
-                self.bit_use.resize(block_count, 0);
-                self.bit_def.resize(block_count, 0);
-                self.bit_live_in.resize(block_count, 0);
-                self.bit_live_out.resize(block_count, 0);
-                self.bit_occ.resize(block_count, 0);
-            }
             self.chunk_midx.clear();
-            for (midx, &vreg) in multi_vregs.iter().enumerate() {
-                if self.start[vreg] == POSITION_NONE {
+            for (midx, &vreg_u32) in multi_vregs.iter().enumerate() {
+                let vreg = vreg_u32 as usize;
+                if self.span[vreg].0 == POSITION_NONE {
                     continue;
                 }
                 let first = self.group_start[midx] as usize;
@@ -1636,8 +2008,8 @@ impl Allocator {
                 }
                 if self.ranges.len() == range_base {
                     if cur_from != POSITION_NONE {
-                        self.start[vreg] = cur_from;
-                        self.end[vreg] = cur_to;
+                        self.span[vreg].0 = cur_from;
+                        self.span[vreg].1 = cur_to;
                     }
                 } else {
                     if cur_from != POSITION_NONE {
@@ -1645,48 +2017,52 @@ impl Allocator {
                     }
                     let first_range = self.ranges[range_base];
                     let last_range = *self.ranges.last().expect("vreg has a range");
-                    self.start[vreg] = first_range.0;
-                    self.end[vreg] = last_range.1;
+                    self.span[vreg].0 = first_range.0;
+                    self.span[vreg].1 = last_range.1;
                     self.range_span[vreg] = (range_base as u32, (self.ranges.len() - range_base) as u32);
-                    self.multi_range_vregs.push(vreg);
+                    self.multi_range_vregs.push(vreg_u32);
                     has_multi_range = true;
                 }
             }
             let exposed_count = self.chunk_midx.len();
             if exposed_count > 256 {
-                if self.bit8_use.len() < block_count {
-                    self.bit8_use.resize(block_count, [0; 8]);
-                    self.bit8_def.resize(block_count, [0; 8]);
-                    self.bit8_live_in.resize(block_count, [0; 8]);
-                    self.bit8_live_out.resize(block_count, [0; 8]);
-                    self.bit8_occ.resize(block_count, [0; 8]);
+                let mut bit_slab = std::mem::take(&mut self.bit_slab);
+                let total_u64 = 5 * block_count * 8;
+                if bit_slab.len() < total_u64 {
+                    bit_slab.resize(total_u64, 0);
                 }
+                let (chunks, _) = bit_slab[..total_u64].as_chunks_mut::<8>();
+                let (bit8_use, rest) = chunks.split_at_mut(block_count);
+                let (bit8_def, rest) = rest.split_at_mut(block_count);
+                let (bit8_live_in, rest) = rest.split_at_mut(block_count);
+                let (bit8_live_out, bit8_occ) = rest.split_at_mut(block_count);
                 let acyclic = !self.has_backward_edge;
                 let mut chunk_start = 0usize;
                 while chunk_start < exposed_count {
                     let chunk_len = (exposed_count - chunk_start).min(512);
                     let words = chunk_len.div_ceil(64);
-                    self.bit8_use[..block_count].fill([0; 8]);
-                    self.bit8_def[..block_count].fill([0; 8]);
+                    bit8_use[..block_count].fill([0; 8]);
+                    bit8_def[..block_count].fill([0; 8]);
                     if !acyclic {
-                        self.bit8_live_in[..block_count].fill([0; 8]);
+                        bit8_live_in[..block_count].fill([0; 8]);
                     }
-                    self.bit8_occ[..block_count].fill([0; 8]);
+                    bit8_occ[..block_count].fill([0; 8]);
                     let mut occ_cur = [0usize; 512];
                     let mut single_occ = [(0u32, 0u32, 0u32); 512];
-                    let mut chunk_vregs = [VReg(0); 512];
+                    let mut chunk_vregs = [0u32; 512];
                     let mut max_exposed_block = 0usize;
                     for k in 0..chunk_len {
                         let midx = self.chunk_midx[chunk_start + k] as usize;
-                        let vreg = multi_vregs[midx];
-                        chunk_vregs[k] = vreg;
+                        let vreg_u32 = multi_vregs[midx];
+                        chunk_vregs[k] = vreg_u32;
+                        let vreg = vreg_u32 as usize;
                         let w = k >> 6;
                         let bit = 1u64 << (k & 63);
                         let first = self.group_start[midx] as usize;
                         let last = self.group_start[midx + 1] as usize;
-                        for index in first..last {
-                            let blk = self.group[index] as usize;
-                            self.bit8_use[blk][w] |= bit;
+                        for &blk_u32 in &self.group[first..last] {
+                            let blk = blk_u32 as usize;
+                            bit8_use[blk][w] |= bit;
                             if blk > max_exposed_block {
                                 max_exposed_block = blk;
                             }
@@ -1696,10 +2072,10 @@ impl Allocator {
                             let d_first = self.def_group_start[midx] as usize;
                             let d_last = self.def_group_start[midx + 1] as usize;
                             for index in d_first..d_last {
-                                self.bit8_def[self.def_group[index] as usize][w] |= bit;
+                                bit8_def[self.def_group[index] as usize][w] |= bit;
                             }
                         } else if single_def != DEF_BLOCK_NONE {
-                            self.bit8_def[single_def as usize][w] |= bit;
+                            bit8_def[single_def as usize][w] |= bit;
                         }
                         let (occ_first, occ_last) = if has_occurrences {
                             (self.occurrence_start[midx] as usize, self.occurrence_start[midx + 1] as usize)
@@ -1709,29 +2085,29 @@ impl Allocator {
                         if occ_first < occ_last {
                             occ_cur[k] = occ_first;
                             for index in occ_first..occ_last {
-                                self.bit8_occ[self.occurrence_list[index].0 as usize][w] |= bit;
+                                bit8_occ[self.occurrence_list[index].0 as usize][w] |= bit;
                             }
                         } else if self.track[vreg].home_block != u32::MAX {
                             let hb = self.track[vreg].home_block;
                             occ_cur[k] = usize::MAX;
-                            single_occ[k] = (hb, self.start[vreg], self.end[vreg]);
-                            self.bit8_occ[hb as usize][w] |= bit;
+                            single_occ[k] = (hb, self.span[vreg].0, self.span[vreg].1);
+                            bit8_occ[hb as usize][w] |= bit;
                         }
                     }
                     if acyclic {
                         let sweep = (max_exposed_block + 1).min(block_count);
                         if sweep < block_count {
-                            self.bit8_live_in[sweep..block_count].fill([0; 8]);
-                            self.bit8_live_out[sweep..block_count].fill([0; 8]);
+                            bit8_live_in[sweep..block_count].fill([0; 8]);
+                            bit8_live_out[sweep..block_count].fill([0; 8]);
                         }
                         for b in (0..sweep).rev() {
                             let edges = func.block_edges(b as u32);
                             let out = match edges.len() {
                                 0 => [0u64; 8],
-                                1 => self.bit8_live_in[edges[0].block as usize],
+                                1 => bit8_live_in[edges[0].block as usize],
                                 2 => {
-                                    let s0 = self.bit8_live_in[edges[0].block as usize];
-                                    let s1 = self.bit8_live_in[edges[1].block as usize];
+                                    let s0 = bit8_live_in[edges[0].block as usize];
+                                    let s1 = bit8_live_in[edges[1].block as usize];
                                     [
                                         s0[0] | s1[0],
                                         s0[1] | s1[1],
@@ -1746,7 +2122,7 @@ impl Allocator {
                                 _ => {
                                     let mut o = [0u64; 8];
                                     for edge in edges {
-                                        let s = self.bit8_live_in[edge.block as usize];
+                                        let s = bit8_live_in[edge.block as usize];
                                         for i in 0..8 {
                                             o[i] |= s[i];
                                         }
@@ -1754,14 +2130,14 @@ impl Allocator {
                                     o
                                 }
                             };
-                            self.bit8_live_out[b] = out;
-                            let u = self.bit8_use[b];
-                            let d = self.bit8_def[b];
+                            bit8_live_out[b] = out;
+                            let u = bit8_use[b];
+                            let d = bit8_def[b];
                             let mut ni = [0u64; 8];
                             for i in 0..8 {
                                 ni[i] = u[i] | (out[i] & !d[i]);
                             }
-                            self.bit8_live_in[b] = ni;
+                            bit8_live_in[b] = ni;
                         }
                     } else {
                         for _ in 0..=block_count {
@@ -1770,10 +2146,10 @@ impl Allocator {
                                 let edges = func.block_edges(b as u32);
                                 let out = match edges.len() {
                                     0 => [0u64; 8],
-                                    1 => self.bit8_live_in[edges[0].block as usize],
+                                    1 => bit8_live_in[edges[0].block as usize],
                                     2 => {
-                                        let s0 = self.bit8_live_in[edges[0].block as usize];
-                                        let s1 = self.bit8_live_in[edges[1].block as usize];
+                                        let s0 = bit8_live_in[edges[0].block as usize];
+                                        let s1 = bit8_live_in[edges[1].block as usize];
                                         [
                                             s0[0] | s1[0],
                                             s0[1] | s1[1],
@@ -1788,7 +2164,7 @@ impl Allocator {
                                     _ => {
                                         let mut o = [0u64; 8];
                                         for edge in edges {
-                                            let s = self.bit8_live_in[edge.block as usize];
+                                            let s = bit8_live_in[edge.block as usize];
                                             for i in 0..8 {
                                                 o[i] |= s[i];
                                             }
@@ -1796,15 +2172,15 @@ impl Allocator {
                                         o
                                     }
                                 };
-                                self.bit8_live_out[b] = out;
-                                let u = self.bit8_use[b];
-                                let d = self.bit8_def[b];
+                                bit8_live_out[b] = out;
+                                let u = bit8_use[b];
+                                let d = bit8_def[b];
                                 let mut new_in = [0u64; 8];
                                 for i in 0..8 {
                                     new_in[i] = u[i] | (out[i] & !d[i]);
                                 }
-                                if new_in != self.bit8_live_in[b] {
-                                    self.bit8_live_in[b] = new_in;
+                                if new_in != bit8_live_in[b] {
+                                    bit8_live_in[b] = new_in;
                                     changed = true;
                                 }
                             }
@@ -1813,7 +2189,7 @@ impl Allocator {
                             }
                         }
                     }
-                    assert!(self.bit8_live_in[0] == [0; 8], "vreg is used without a definition on some path");
+                    assert!(bit8_live_in[0] == [0; 8], "vreg is used without a definition on some path");
                     for w in 0..words {
                         let w_base = w * 64;
                         let w_len = (chunk_len - w_base).min(64);
@@ -1823,15 +2199,15 @@ impl Allocator {
                         let mut chunk_counts = [0u32; 64];
                         let mut single_range_val = [(0u32, 0u32); 64];
                         for b in 0..block_count {
-                            let li = self.bit8_live_in[b][w];
-                            let lo = self.bit8_live_out[b][w];
-                            let occ = self.bit8_occ[b][w];
+                            let li = bit8_live_in[b][w];
+                            let lo = bit8_live_out[b][w];
+                            let occ = bit8_occ[b][w];
                             if (li | lo | occ | open_mask) == 0 {
                                 continue;
                             }
                             let closing = open_mask & !li;
                             if closing != 0 {
-                                let prev_end = self.block_end[b - 1];
+                                let prev_end = self.block_pos[b - 1].1;
                                 let mut m = closing;
                                 while m != 0 {
                                     let k = m.trailing_zeros() as usize;
@@ -1875,7 +2251,7 @@ impl Allocator {
                                             self.occurrence_list[idx].2
                                         }
                                     } else {
-                                        self.block_entry[b]
+                                        self.block_pos[b].0
                                     };
                                     let r = (open_from[k], to);
                                     if chunk_counts[k] == 0 {
@@ -1905,7 +2281,7 @@ impl Allocator {
                                 } else {
                                     (POSITION_NONE, 0)
                                 };
-                                let from = if (li >> k) & 1 != 0 { self.block_entry[b] } else { o_from };
+                                let from = if (li >> k) & 1 != 0 { self.block_pos[b].0 } else { o_from };
                                 if (lo >> k) & 1 != 0 {
                                     open_from[k] = from;
                                     open_mask |= 1u64 << k;
@@ -1925,7 +2301,7 @@ impl Allocator {
                             }
                         }
                         if open_mask != 0 {
-                            let last_end = self.block_end[block_count - 1];
+                            let last_end = self.block_pos[block_count - 1].1;
                             while open_mask != 0 {
                                 let k = open_mask.trailing_zeros() as usize;
                                 open_mask &= open_mask - 1;
@@ -1946,10 +2322,11 @@ impl Allocator {
                         let range_base = self.ranges.len();
                         for k in 0..w_len {
                             let c = chunk_counts[k];
-                            let vreg = chunk_vregs[w_base + k];
+                            let vreg_u32 = chunk_vregs[w_base + k];
+                            let vreg = vreg_u32 as usize;
                             if c == 1 {
-                                self.start[vreg] = single_range_val[k].0;
-                                self.end[vreg] = single_range_val[k].1;
+                                self.span[vreg].0 = single_range_val[k].0;
+                                self.span[vreg].1 = single_range_val[k].1;
                             } else if c > 1 {
                                 offsets[k] = range_base + total_multi;
                                 total_multi += c as usize;
@@ -1972,14 +2349,15 @@ impl Allocator {
                             }
                             for k in 0..w_len {
                                 if chunk_counts[k] > 1 {
-                                    let vreg = chunk_vregs[w_base + k];
+                                    let vreg_u32 = chunk_vregs[w_base + k];
+                                    let vreg = vreg_u32 as usize;
                                     let base = offsets[k];
                                     let len = cursors[k] - base;
-                                    self.start[vreg] = self.ranges[base].0;
-                                    self.end[vreg] = self.ranges[base + len - 1].1;
+                                    self.span[vreg].0 = self.ranges[base].0;
+                                    self.span[vreg].1 = self.ranges[base + len - 1].1;
                                     if len > 1 {
                                         self.range_span[vreg] = (base as u32, len as u32);
-                                        self.multi_range_vregs.push(vreg);
+                                        self.multi_range_vregs.push(vreg_u32);
                                         has_multi_range = true;
                                     }
                                 }
@@ -1988,44 +2366,49 @@ impl Allocator {
                     }
                     chunk_start += chunk_len;
                 }
+                self.bit_slab = bit_slab;
                 self.multi_vregs = multi_vregs;
                 self.all_single_range = !has_multi_range;
                 return;
             }
             if exposed_count > 64 {
-                if self.bit4_use.len() < block_count {
-                    self.bit4_use.resize(block_count, [0; 4]);
-                    self.bit4_def.resize(block_count, [0; 4]);
-                    self.bit4_live_in.resize(block_count, [0; 4]);
-                    self.bit4_live_out.resize(block_count, [0; 4]);
-                    self.bit4_occ.resize(block_count, [0; 4]);
+                let mut bit_slab = std::mem::take(&mut self.bit_slab);
+                let total_u64 = 5 * block_count * 4;
+                if bit_slab.len() < total_u64 {
+                    bit_slab.resize(total_u64, 0);
                 }
+                let (chunks, _) = bit_slab[..total_u64].as_chunks_mut::<4>();
+                let (bit4_use, rest) = chunks.split_at_mut(block_count);
+                let (bit4_def, rest) = rest.split_at_mut(block_count);
+                let (bit4_live_in, rest) = rest.split_at_mut(block_count);
+                let (bit4_live_out, bit4_occ) = rest.split_at_mut(block_count);
                 let acyclic = !self.has_backward_edge;
                 let mut chunk_start = 0usize;
                 while chunk_start < exposed_count {
                     let chunk_len = (exposed_count - chunk_start).min(256);
                     let words = chunk_len.div_ceil(64);
-                    self.bit4_use[..block_count].fill([0; 4]);
-                    self.bit4_def[..block_count].fill([0; 4]);
+                    bit4_use[..block_count].fill([0; 4]);
+                    bit4_def[..block_count].fill([0; 4]);
                     if !acyclic {
-                        self.bit4_live_in[..block_count].fill([0; 4]);
+                        bit4_live_in[..block_count].fill([0; 4]);
                     }
-                    self.bit4_occ[..block_count].fill([0; 4]);
+                    bit4_occ[..block_count].fill([0; 4]);
                     let mut occ_cur = [0usize; 256];
                     let mut single_occ = [(0u32, 0u32, 0u32); 256];
-                    let mut chunk_vregs = [VReg(0); 256];
+                    let mut chunk_vregs = [0u32; 256];
                     let mut max_exposed_block = 0usize;
                     for k in 0..chunk_len {
                         let midx = self.chunk_midx[chunk_start + k] as usize;
-                        let vreg = multi_vregs[midx];
-                        chunk_vregs[k] = vreg;
+                        let vreg_u32 = multi_vregs[midx];
+                        chunk_vregs[k] = vreg_u32;
+                        let vreg = vreg_u32 as usize;
                         let w = k >> 6;
                         let bit = 1u64 << (k & 63);
                         let first = self.group_start[midx] as usize;
                         let last = self.group_start[midx + 1] as usize;
-                        for index in first..last {
-                            let blk = self.group[index] as usize;
-                            self.bit4_use[blk][w] |= bit;
+                        for &blk_u32 in &self.group[first..last] {
+                            let blk = blk_u32 as usize;
+                            bit4_use[blk][w] |= bit;
                             if blk > max_exposed_block {
                                 max_exposed_block = blk;
                             }
@@ -2035,10 +2418,10 @@ impl Allocator {
                             let d_first = self.def_group_start[midx] as usize;
                             let d_last = self.def_group_start[midx + 1] as usize;
                             for index in d_first..d_last {
-                                self.bit4_def[self.def_group[index] as usize][w] |= bit;
+                                bit4_def[self.def_group[index] as usize][w] |= bit;
                             }
                         } else if single_def != DEF_BLOCK_NONE {
-                            self.bit4_def[single_def as usize][w] |= bit;
+                            bit4_def[single_def as usize][w] |= bit;
                         }
                         let (occ_first, occ_last) = if has_occurrences {
                             (self.occurrence_start[midx] as usize, self.occurrence_start[midx + 1] as usize)
@@ -2048,35 +2431,35 @@ impl Allocator {
                         if occ_first < occ_last {
                             occ_cur[k] = occ_first;
                             for index in occ_first..occ_last {
-                                self.bit4_occ[self.occurrence_list[index].0 as usize][w] |= bit;
+                                bit4_occ[self.occurrence_list[index].0 as usize][w] |= bit;
                             }
                         } else if self.track[vreg].home_block != u32::MAX {
                             let hb = self.track[vreg].home_block;
                             occ_cur[k] = usize::MAX;
-                            single_occ[k] = (hb, self.start[vreg], self.end[vreg]);
-                            self.bit4_occ[hb as usize][w] |= bit;
+                            single_occ[k] = (hb, self.span[vreg].0, self.span[vreg].1);
+                            bit4_occ[hb as usize][w] |= bit;
                         }
                     }
                     if acyclic {
                         let sweep = (max_exposed_block + 1).min(block_count);
                         if sweep < block_count {
-                            self.bit4_live_in[sweep..block_count].fill([0; 4]);
-                            self.bit4_live_out[sweep..block_count].fill([0; 4]);
+                            bit4_live_in[sweep..block_count].fill([0; 4]);
+                            bit4_live_out[sweep..block_count].fill([0; 4]);
                         }
                         for b in (0..sweep).rev() {
                             let edges = func.block_edges(b as u32);
                             let out = match edges.len() {
                                 0 => [0u64; 4],
-                                1 => self.bit4_live_in[edges[0].block as usize],
+                                1 => bit4_live_in[edges[0].block as usize],
                                 2 => {
-                                    let s0 = self.bit4_live_in[edges[0].block as usize];
-                                    let s1 = self.bit4_live_in[edges[1].block as usize];
+                                    let s0 = bit4_live_in[edges[0].block as usize];
+                                    let s1 = bit4_live_in[edges[1].block as usize];
                                     [s0[0] | s1[0], s0[1] | s1[1], s0[2] | s1[2], s0[3] | s1[3]]
                                 }
                                 _ => {
                                     let mut o = [0u64; 4];
                                     for edge in edges {
-                                        let s = self.bit4_live_in[edge.block as usize];
+                                        let s = bit4_live_in[edge.block as usize];
                                         o[0] |= s[0];
                                         o[1] |= s[1];
                                         o[2] |= s[2];
@@ -2085,10 +2468,10 @@ impl Allocator {
                                     o
                                 }
                             };
-                            self.bit4_live_out[b] = out;
-                            let u = self.bit4_use[b];
-                            let d = self.bit4_def[b];
-                            self.bit4_live_in[b] = [
+                            bit4_live_out[b] = out;
+                            let u = bit4_use[b];
+                            let d = bit4_def[b];
+                            bit4_live_in[b] = [
                                 u[0] | (out[0] & !d[0]),
                                 u[1] | (out[1] & !d[1]),
                                 u[2] | (out[2] & !d[2]),
@@ -2102,16 +2485,16 @@ impl Allocator {
                                 let edges = func.block_edges(b as u32);
                                 let out = match edges.len() {
                                     0 => [0u64; 4],
-                                    1 => self.bit4_live_in[edges[0].block as usize],
+                                    1 => bit4_live_in[edges[0].block as usize],
                                     2 => {
-                                        let s0 = self.bit4_live_in[edges[0].block as usize];
-                                        let s1 = self.bit4_live_in[edges[1].block as usize];
+                                        let s0 = bit4_live_in[edges[0].block as usize];
+                                        let s1 = bit4_live_in[edges[1].block as usize];
                                         [s0[0] | s1[0], s0[1] | s1[1], s0[2] | s1[2], s0[3] | s1[3]]
                                     }
                                     _ => {
                                         let mut o = [0u64; 4];
                                         for edge in edges {
-                                            let s = self.bit4_live_in[edge.block as usize];
+                                            let s = bit4_live_in[edge.block as usize];
                                             o[0] |= s[0];
                                             o[1] |= s[1];
                                             o[2] |= s[2];
@@ -2120,17 +2503,17 @@ impl Allocator {
                                         o
                                     }
                                 };
-                                self.bit4_live_out[b] = out;
-                                let u = self.bit4_use[b];
-                                let d = self.bit4_def[b];
+                                bit4_live_out[b] = out;
+                                let u = bit4_use[b];
+                                let d = bit4_def[b];
                                 let new_in = [
                                     u[0] | (out[0] & !d[0]),
                                     u[1] | (out[1] & !d[1]),
                                     u[2] | (out[2] & !d[2]),
                                     u[3] | (out[3] & !d[3]),
                                 ];
-                                if new_in != self.bit4_live_in[b] {
-                                    self.bit4_live_in[b] = new_in;
+                                if new_in != bit4_live_in[b] {
+                                    bit4_live_in[b] = new_in;
                                     changed = true;
                                 }
                             }
@@ -2139,7 +2522,7 @@ impl Allocator {
                             }
                         }
                     }
-                    assert!(self.bit4_live_in[0] == [0; 4], "vreg is used without a definition on some path");
+                    assert!(bit4_live_in[0] == [0; 4], "vreg is used without a definition on some path");
                     for w in 0..words {
                         let w_base = w * 64;
                         let w_len = (chunk_len - w_base).min(64);
@@ -2149,15 +2532,15 @@ impl Allocator {
                         let mut chunk_counts = [0u32; 64];
                         let mut single_range_val = [(0u32, 0u32); 64];
                         for b in 0..block_count {
-                            let li = self.bit4_live_in[b][w];
-                            let lo = self.bit4_live_out[b][w];
-                            let occ = self.bit4_occ[b][w];
+                            let li = bit4_live_in[b][w];
+                            let lo = bit4_live_out[b][w];
+                            let occ = bit4_occ[b][w];
                             if (li | lo | occ | open_mask) == 0 {
                                 continue;
                             }
                             let closing = open_mask & !li;
                             if closing != 0 {
-                                let prev_end = self.block_end[b - 1];
+                                let prev_end = self.block_pos[b - 1].1;
                                 let mut m = closing;
                                 while m != 0 {
                                     let k = m.trailing_zeros() as usize;
@@ -2201,7 +2584,7 @@ impl Allocator {
                                             self.occurrence_list[idx].2
                                         }
                                     } else {
-                                        self.block_entry[b]
+                                        self.block_pos[b].0
                                     };
                                     let r = (open_from[k], to);
                                     if chunk_counts[k] == 0 {
@@ -2231,7 +2614,7 @@ impl Allocator {
                                 } else {
                                     (POSITION_NONE, 0)
                                 };
-                                let from = if (li >> k) & 1 != 0 { self.block_entry[b] } else { o_from };
+                                let from = if (li >> k) & 1 != 0 { self.block_pos[b].0 } else { o_from };
                                 if (lo >> k) & 1 != 0 {
                                     open_from[k] = from;
                                     open_mask |= 1u64 << k;
@@ -2251,7 +2634,7 @@ impl Allocator {
                             }
                         }
                         if open_mask != 0 {
-                            let last_end = self.block_end[block_count - 1];
+                            let last_end = self.block_pos[block_count - 1].1;
                             while open_mask != 0 {
                                 let k = open_mask.trailing_zeros() as usize;
                                 open_mask &= open_mask - 1;
@@ -2272,10 +2655,11 @@ impl Allocator {
                         let range_base = self.ranges.len();
                         for k in 0..w_len {
                             let c = chunk_counts[k];
-                            let vreg = chunk_vregs[w_base + k];
+                            let vreg_u32 = chunk_vregs[w_base + k];
+                            let vreg = vreg_u32 as usize;
                             if c == 1 {
-                                self.start[vreg] = single_range_val[k].0;
-                                self.end[vreg] = single_range_val[k].1;
+                                self.span[vreg].0 = single_range_val[k].0;
+                                self.span[vreg].1 = single_range_val[k].1;
                             } else if c > 1 {
                                 offsets[k] = range_base + total_multi;
                                 total_multi += c as usize;
@@ -2298,14 +2682,15 @@ impl Allocator {
                             }
                             for k in 0..w_len {
                                 if chunk_counts[k] > 1 {
-                                    let vreg = chunk_vregs[w_base + k];
+                                    let vreg_u32 = chunk_vregs[w_base + k];
+                                    let vreg = vreg_u32 as usize;
                                     let base = offsets[k];
                                     let len = cursors[k] - base;
-                                    self.start[vreg] = self.ranges[base].0;
-                                    self.end[vreg] = self.ranges[base + len - 1].1;
+                                    self.span[vreg].0 = self.ranges[base].0;
+                                    self.span[vreg].1 = self.ranges[base + len - 1].1;
                                     if len > 1 {
                                         self.range_span[vreg] = (base as u32, len as u32);
-                                        self.multi_range_vregs.push(vreg);
+                                        self.multi_range_vregs.push(vreg_u32);
                                         has_multi_range = true;
                                     }
                                 }
@@ -2314,33 +2699,44 @@ impl Allocator {
                     }
                     chunk_start += chunk_len;
                 }
+                self.bit_slab = bit_slab;
                 self.multi_vregs = multi_vregs;
                 self.all_single_range = !has_multi_range;
                 return;
             }
+            let mut bit_slab = std::mem::take(&mut self.bit_slab);
+            let total_u64 = 5 * block_count;
+            if bit_slab.len() < total_u64 {
+                bit_slab.resize(total_u64, 0);
+            }
+            let (bit_use, rest) = bit_slab[..total_u64].split_at_mut(block_count);
+            let (bit_def, rest) = rest.split_at_mut(block_count);
+            let (bit_live_in, rest) = rest.split_at_mut(block_count);
+            let (bit_live_out, bit_occ) = rest.split_at_mut(block_count);
             let mut chunk_start = 0usize;
             while chunk_start < exposed_count {
                 let chunk_len = (exposed_count - chunk_start).min(64);
-                self.bit_use[..block_count].fill(0);
-                self.bit_def[..block_count].fill(0);
+                bit_use[..block_count].fill(0);
+                bit_def[..block_count].fill(0);
                 if self.has_backward_edge {
-                    self.bit_live_in[..block_count].fill(0);
+                    bit_live_in[..block_count].fill(0);
                 }
-                self.bit_occ[..block_count].fill(0);
+                bit_occ[..block_count].fill(0);
                 let mut occ_cur = [0usize; 64];
                 let mut single_occ = [(0u32, 0u32, 0u32); 64];
-                let mut chunk_vregs = [VReg(0); 64];
+                let mut chunk_vregs = [0u32; 64];
                 let mut max_exposed_block = 0usize;
                 for k in 0..chunk_len {
                     let midx = self.chunk_midx[chunk_start + k] as usize;
-                    let vreg = multi_vregs[midx];
-                    chunk_vregs[k] = vreg;
+                    let vreg_u32 = multi_vregs[midx];
+                    chunk_vregs[k] = vreg_u32;
+                    let vreg = vreg_u32 as usize;
                     let bit = 1u64 << k;
                     let first = self.group_start[midx] as usize;
                     let last = self.group_start[midx + 1] as usize;
-                    for index in first..last {
-                        let blk = self.group[index] as usize;
-                        self.bit_use[blk] |= bit;
+                    for &blk_u32 in &self.group[first..last] {
+                        let blk = blk_u32 as usize;
+                        bit_use[blk] |= bit;
                         if blk > max_exposed_block {
                             max_exposed_block = blk;
                         }
@@ -2350,10 +2746,10 @@ impl Allocator {
                         let d_first = self.def_group_start[midx] as usize;
                         let d_last = self.def_group_start[midx + 1] as usize;
                         for index in d_first..d_last {
-                            self.bit_def[self.def_group[index] as usize] |= bit;
+                            bit_def[self.def_group[index] as usize] |= bit;
                         }
                     } else if single_def != DEF_BLOCK_NONE {
-                        self.bit_def[single_def as usize] |= bit;
+                        bit_def[single_def as usize] |= bit;
                     }
                     let (occ_first, occ_last) = if has_occurrences {
                         (self.occurrence_start[midx] as usize, self.occurrence_start[midx + 1] as usize)
@@ -2363,37 +2759,37 @@ impl Allocator {
                     if occ_first < occ_last {
                         occ_cur[k] = occ_first;
                         for index in occ_first..occ_last {
-                            self.bit_occ[self.occurrence_list[index].0 as usize] |= bit;
+                            bit_occ[self.occurrence_list[index].0 as usize] |= bit;
                         }
                     } else if self.track[vreg].home_block != u32::MAX {
                         let hb = self.track[vreg].home_block;
                         occ_cur[k] = usize::MAX;
-                        single_occ[k] = (hb, self.start[vreg], self.end[vreg]);
-                        self.bit_occ[hb as usize] |= bit;
+                        single_occ[k] = (hb, self.span[vreg].0, self.span[vreg].1);
+                        bit_occ[hb as usize] |= bit;
                     }
                 }
                 if !self.has_backward_edge {
                     let sweep = (max_exposed_block + 1).min(block_count);
                     if sweep < block_count {
-                        self.bit_live_in[sweep..block_count].fill(0);
-                        self.bit_live_out[sweep..block_count].fill(0);
+                        bit_live_in[sweep..block_count].fill(0);
+                        bit_live_out[sweep..block_count].fill(0);
                     }
                     for b in (0..sweep).rev() {
                         let edges = func.block_edges(b as u32);
                         let out = match edges.len() {
                             0 => 0u64,
-                            1 => self.bit_live_in[edges[0].block as usize],
-                            2 => self.bit_live_in[edges[0].block as usize] | self.bit_live_in[edges[1].block as usize],
+                            1 => bit_live_in[edges[0].block as usize],
+                            2 => bit_live_in[edges[0].block as usize] | bit_live_in[edges[1].block as usize],
                             _ => {
                                 let mut o = 0u64;
                                 for edge in edges {
-                                    o |= self.bit_live_in[edge.block as usize];
+                                    o |= bit_live_in[edge.block as usize];
                                 }
                                 o
                             }
                         };
-                        self.bit_live_out[b] = out;
-                        self.bit_live_in[b] = self.bit_use[b] | (out & !self.bit_def[b]);
+                        bit_live_out[b] = out;
+                        bit_live_in[b] = bit_use[b] | (out & !bit_def[b]);
                     }
                 } else {
                     for _ in 0..=block_count {
@@ -2402,20 +2798,20 @@ impl Allocator {
                             let edges = func.block_edges(b as u32);
                             let out = match edges.len() {
                                 0 => 0u64,
-                                1 => self.bit_live_in[edges[0].block as usize],
-                                2 => self.bit_live_in[edges[0].block as usize] | self.bit_live_in[edges[1].block as usize],
+                                1 => bit_live_in[edges[0].block as usize],
+                                2 => bit_live_in[edges[0].block as usize] | bit_live_in[edges[1].block as usize],
                                 _ => {
                                     let mut o = 0u64;
                                     for edge in edges {
-                                        o |= self.bit_live_in[edge.block as usize];
+                                        o |= bit_live_in[edge.block as usize];
                                     }
                                     o
                                 }
                             };
-                            self.bit_live_out[b] = out;
-                            let new_in = self.bit_use[b] | (out & !self.bit_def[b]);
-                            if new_in != self.bit_live_in[b] {
-                                self.bit_live_in[b] = new_in;
+                            bit_live_out[b] = out;
+                            let new_in = bit_use[b] | (out & !bit_def[b]);
+                            if new_in != bit_live_in[b] {
+                                bit_live_in[b] = new_in;
                                 changed = true;
                             }
                         }
@@ -2424,22 +2820,22 @@ impl Allocator {
                         }
                     }
                 }
-                assert!(self.bit_live_in[0] == 0, "vreg is used without a definition on some path");
+                assert!(bit_live_in[0] == 0, "vreg is used without a definition on some path");
                 self.chunk_closed.clear();
                 let mut open_mask = 0u64;
                 let mut open_from = [0u32; 64];
                 let mut chunk_counts = [0u32; 64];
                 let mut single_range_val = [(0u32, 0u32); 64];
                 for b in 0..block_count {
-                    let li = self.bit_live_in[b];
-                    let lo = self.bit_live_out[b];
-                    let occ = self.bit_occ[b];
+                    let li = bit_live_in[b];
+                    let lo = bit_live_out[b];
+                    let occ = bit_occ[b];
                     if (li | lo | occ | open_mask) == 0 {
                         continue;
                     }
                     let closing = open_mask & !li;
                     if closing != 0 {
-                        let prev_end = self.block_end[b - 1];
+                        let prev_end = self.block_pos[b - 1].1;
                         let mut m = closing;
                         while m != 0 {
                             let k = m.trailing_zeros() as usize;
@@ -2481,7 +2877,7 @@ impl Allocator {
                                     self.occurrence_list[idx].2
                                 }
                             } else {
-                                self.block_entry[b]
+                                self.block_pos[b].0
                             };
                             let r = (open_from[k], to);
                             if chunk_counts[k] == 0 {
@@ -2510,7 +2906,7 @@ impl Allocator {
                         } else {
                             (POSITION_NONE, 0)
                         };
-                        let from = if (li >> k) & 1 != 0 { self.block_entry[b] } else { o_from };
+                        let from = if (li >> k) & 1 != 0 { self.block_pos[b].0 } else { o_from };
                         if (lo >> k) & 1 != 0 {
                             open_from[k] = from;
                             open_mask |= 1u64 << k;
@@ -2530,7 +2926,7 @@ impl Allocator {
                     }
                 }
                 if open_mask != 0 {
-                    let last_end = self.block_end[block_count - 1];
+                    let last_end = self.block_pos[block_count - 1].1;
                     while open_mask != 0 {
                         let k = open_mask.trailing_zeros() as usize;
                         open_mask &= open_mask - 1;
@@ -2551,10 +2947,11 @@ impl Allocator {
                 let range_base = self.ranges.len();
                 for k in 0..chunk_len {
                     let c = chunk_counts[k];
-                    let vreg = chunk_vregs[k];
+                    let vreg_u32 = chunk_vregs[k];
+                    let vreg = vreg_u32 as usize;
                     if c == 1 {
-                        self.start[vreg] = single_range_val[k].0;
-                        self.end[vreg] = single_range_val[k].1;
+                        self.span[vreg].0 = single_range_val[k].0;
+                        self.span[vreg].1 = single_range_val[k].1;
                     } else if c > 1 {
                         offsets[k] = range_base + total_multi;
                         total_multi += c as usize;
@@ -2577,14 +2974,15 @@ impl Allocator {
                     }
                     for k in 0..chunk_len {
                         if chunk_counts[k] > 1 {
-                            let vreg = chunk_vregs[k];
+                            let vreg_u32 = chunk_vregs[k];
+                            let vreg = vreg_u32 as usize;
                             let base = offsets[k];
                             let len = cursors[k] - base;
-                            self.start[vreg] = self.ranges[base].0;
-                            self.end[vreg] = self.ranges[base + len - 1].1;
+                            self.span[vreg].0 = self.ranges[base].0;
+                            self.span[vreg].1 = self.ranges[base + len - 1].1;
                             if len > 1 {
                                 self.range_span[vreg] = (base as u32, len as u32);
-                                self.multi_range_vregs.push(vreg);
+                                self.multi_range_vregs.push(vreg_u32);
                                 has_multi_range = true;
                             }
                         }
@@ -2592,6 +2990,7 @@ impl Allocator {
                 }
                 chunk_start += chunk_len;
             }
+            self.bit_slab = bit_slab;
             self.multi_vregs = multi_vregs;
             self.all_single_range = !has_multi_range;
             return;
@@ -2600,8 +2999,9 @@ impl Allocator {
         if has_exposed {
             self.ensure_preds(func);
         }
-        for (midx, &vreg) in multi_vregs.iter().enumerate() {
-            if self.start[vreg] == POSITION_NONE {
+        for (midx, &vreg_u32) in multi_vregs.iter().enumerate() {
+            let vreg = vreg_u32 as usize;
+            if self.span[vreg].0 == POSITION_NONE {
                 continue;
             }
             let range_base = self.ranges.len();
@@ -2632,8 +3032,8 @@ impl Allocator {
                 }
                 if self.ranges.len() == range_base {
                     if cur_from != POSITION_NONE {
-                        self.start[vreg] = cur_from;
-                        self.end[vreg] = cur_to;
+                        self.span[vreg].0 = cur_from;
+                        self.span[vreg].1 = cur_to;
                     }
                 } else {
                     if cur_from != POSITION_NONE {
@@ -2641,10 +3041,10 @@ impl Allocator {
                     }
                     let first_range = self.ranges[range_base];
                     let last_range = *self.ranges.last().expect("vreg has a range");
-                    self.start[vreg] = first_range.0;
-                    self.end[vreg] = last_range.1;
+                    self.span[vreg].0 = first_range.0;
+                    self.span[vreg].1 = last_range.1;
                     self.range_span[vreg] = (range_base as u32, (self.ranges.len() - range_base) as u32);
-                    self.multi_range_vregs.push(vreg);
+                    self.multi_range_vregs.push(vreg_u32);
                     has_multi_range = true;
                 }
                 continue;
@@ -2658,35 +3058,35 @@ impl Allocator {
                 let d_first = self.def_group_start[midx] as usize;
                 let d_last = self.def_group_start[midx + 1] as usize;
                 for index in d_first..d_last {
-                    self.block_def_mark[self.def_group[index] as usize] = stamp;
+                    self.block_marks[self.def_group[index] as usize][2] = stamp;
                 }
             }
             self.worklist.clear();
             self.vreg_live_in.clear();
             for index in first..last {
                 let block = self.group[index];
-                if self.block_mark[block as usize] != stamp {
-                    self.block_mark[block as usize] = stamp;
+                if self.block_marks[block as usize][0] != stamp {
+                    self.block_marks[block as usize][0] = stamp;
                     self.worklist.push(block);
                 }
             }
             while let Some(block) = self.worklist.pop() {
-                assert!(block != 0, "vreg v{} is used without a definition on some path", vreg.0);
+                assert!(block != 0, "vreg v{vreg} is used without a definition on some path");
                 self.vreg_live_in.push(block);
                 let preds_first = self.preds_start[block as usize] as usize;
                 let preds_last = self.preds_start[block as usize + 1] as usize;
                 for index in preds_first..preds_last {
                     let pred = self.preds[index];
                     if !(back_edges_dropped && pred >= block) {
-                        self.block_out_mark[pred as usize] = stamp;
+                        self.block_marks[pred as usize][1] = stamp;
                     }
                     let defined_here = if multi_def {
-                        self.block_def_mark[pred as usize] == stamp
+                        self.block_marks[pred as usize][2] == stamp
                     } else {
                         pred == single_def
                     };
-                    if !defined_here && self.block_mark[pred as usize] != stamp {
-                        self.block_mark[pred as usize] = stamp;
+                    if !defined_here && self.block_marks[pred as usize][0] != stamp {
+                        self.block_marks[pred as usize][0] = stamp;
                         self.worklist.push(pred);
                     }
                 }
@@ -2706,7 +3106,7 @@ impl Allocator {
             } else {
                 (0, 0)
             };
-            let single_occ = [(self.track[vreg].home_block, self.start[vreg], self.end[vreg])];
+            let single_occ = [(self.track[vreg].home_block, self.span[vreg].0, self.span[vreg].1)];
             let occ: &[(u32, u32, u32)] = if occ_first < occ_last {
                 &self.occurrence_list[occ_first..occ_last]
             } else if self.track[vreg].home_block != u32::MAX {
@@ -2734,9 +3134,9 @@ impl Allocator {
                 } else {
                     (POSITION_NONE, 0)
                 };
-                let live_out = self.block_out_mark[block as usize] == stamp;
-                let from = if is_live_in { self.block_entry[block as usize] } else { first_o };
-                let to = if live_out { self.block_end[block as usize] } else { last_o };
+                let live_out = self.block_marks[block as usize][1] == stamp;
+                let from = if is_live_in { self.block_pos[block as usize].0 } else { first_o };
+                let to = if live_out { self.block_pos[block as usize].1 } else { last_o };
                 assert!(from != POSITION_NONE && from <= to, "every live block produces a non-empty range");
                 if cur_from == POSITION_NONE {
                     cur_from = from;
@@ -2753,8 +3153,8 @@ impl Allocator {
             }
             if self.ranges.len() == range_base {
                 if cur_from != POSITION_NONE {
-                    self.start[vreg] = cur_from;
-                    self.end[vreg] = cur_to;
+                    self.span[vreg].0 = cur_from;
+                    self.span[vreg].1 = cur_to;
                 }
             } else {
                 if cur_from != POSITION_NONE {
@@ -2762,10 +3162,10 @@ impl Allocator {
                 }
                 let first_range = self.ranges[range_base];
                 let last_range = *self.ranges.last().expect("vreg has a range");
-                self.start[vreg] = first_range.0;
-                self.end[vreg] = last_range.1;
+                self.span[vreg].0 = first_range.0;
+                self.span[vreg].1 = last_range.1;
                 self.range_span[vreg] = (range_base as u32, (self.ranges.len() - range_base) as u32);
-                self.multi_range_vregs.push(vreg);
+                self.multi_range_vregs.push(vreg_u32);
                 has_multi_range = true;
             }
         }
@@ -2774,14 +3174,14 @@ impl Allocator {
     }
 
     #[inline(always)]
-    fn vreg_ranges(&self, vreg: VReg) -> std::ops::Range<usize> {
-        let (base, len) = self.range_span[vreg];
+    fn vreg_ranges(&self, vreg: u32) -> std::ops::Range<usize> {
+        let (base, len) = self.range_span[vreg as usize];
         base as usize..(base + len) as usize
     }
 
     #[inline(always)]
-    fn vreg_is_single(&self, vreg: VReg) -> bool {
-        self.all_single_range || self.range_span[vreg].1 == 0
+    fn vreg_is_single(&self, vreg: u32) -> bool {
+        self.all_single_range || self.range_span[vreg as usize].1 == 0
     }
 
     fn build_refs<I: MachInst>(&mut self, func: &MachFunction<I>) {
@@ -2794,7 +3194,7 @@ impl Allocator {
         reset(&mut self.refs_start, vreg_count + 1, 0);
         let track_mod = !self.use_weight_built;
         if track_mod {
-            reset_indexed(&mut self.vreg_has_mod, vreg_count, 0);
+            reset(&mut self.vreg_has_mod, vreg_count, 0);
         }
         let inst_count = func.insts.len();
         for inst in 0..inst_count {
@@ -2804,9 +3204,10 @@ impl Allocator {
             for operand in &self.operands[s..e] {
                 self.operand_inst.push(inst_u32);
                 if let Reg::Virtual(vreg) = operand.reg {
-                    self.refs_start[vreg.index() + 1] += 1;
+                    let idx = vreg.index();
+                    self.refs_start[idx + 1] += 1;
                     if track_mod && operand.kind == OperandKind::Mod {
-                        self.vreg_has_mod[vreg] = 1;
+                        self.vreg_has_mod[idx] = 1;
                     }
                 }
             }
@@ -2834,23 +3235,31 @@ impl Allocator {
         }
         let vreg_count = func.vreg_classes.len();
         self.ensure_use_weight(func);
-        resize_dirty_indexed(&mut self.weight, vreg_count, 0);
-        for vreg in func.vreg_classes.indices() {
-            if self.start[vreg] == POSITION_NONE {
+        resize_dirty(&mut self.weight, vreg_count, 0);
+        for vreg in 0..vreg_count {
+            if self.span[vreg].0 == POSITION_NONE {
                 self.weight[vreg] = 0;
                 continue;
             }
             let uses = self.use_weight[vreg];
-            let length: u64 = if self.vreg_is_single(vreg) {
-                u64::from(self.end[vreg] - self.start[vreg]) + 1
+            let length: u64 = if self.vreg_is_single(vreg as u32) {
+                u64::from(self.span[vreg].1 - self.span[vreg].0) + 1
             } else {
-                self.ranges[self.vreg_ranges(vreg)]
+                self.ranges[self.vreg_ranges(vreg as u32)]
                     .iter()
                     .map(|(from, to)| u64::from(to - from) + 1)
                     .sum()
             };
-            let denom = spill_span_denom(length);
-            let w = uses.saturating_mul(SPILL_WEIGHT_SCALE) / denom;
+            let eff_len = if self.vreg_max_depth[vreg] > 0 {
+                length.min(LOOP_SPAN_DENOM_CAP)
+            } else {
+                length
+            };
+            let denom = spill_span_denom(eff_len);
+            let mut w = uses.saturating_mul(SPILL_WEIGHT_SCALE) / denom;
+            if self.remat_def[vreg] != INST_NONE {
+                w /= 3;
+            }
             self.weight[vreg] = if uses > 0 { w.max(1) } else { 0 };
         }
         self.weights_built = true;
@@ -2860,7 +3269,7 @@ impl Allocator {
         if !self.refs_built {
             self.build_refs(func);
             reset(&mut self.operand_pregs, self.operands.len(), PREG_NONE);
-            reset_indexed(&mut self.last_tiny_preg, func.vreg_classes.len(), PREG_NONE);
+            reset(&mut self.last_tiny_preg, func.vreg_classes.len(), PREG_NONE);
             if !self.weights_built {
                 self.ensure_weights(func);
             }
@@ -2876,32 +3285,46 @@ impl Allocator {
         let vreg_count = func.vreg_classes.len();
         let has_edges = func.blocks.len() > 1 && (!func.params.is_empty() || !func.edge_args.is_empty());
         let track_mod = !self.refs_built;
-        reset_indexed(&mut self.use_weight, vreg_count, 0);
+        reset(&mut self.use_weight, vreg_count, 0);
+        reset(&mut self.vreg_max_depth, vreg_count, 0);
         if track_mod {
-            reset_indexed(&mut self.vreg_has_mod, vreg_count, 0);
+            reset(&mut self.vreg_has_mod, vreg_count, 0);
         }
         for (block_index, block) in func.blocks.iter().enumerate() {
             let bw = self.block_weight(block_index);
+            let bdepth = if self.multi_block && self.has_loop_depths && !self.block_info[block_index].cold {
+                self.block_info[block_index].loop_depth.min(u16::from(u8::MAX)) as u8
+            } else {
+                0
+            };
             let op_start = self.operand_starts[block.insts_start as usize] as usize;
             let op_end = self.operand_starts[block.insts_end as usize] as usize;
             for operand in &self.operands[op_start..op_end] {
                 if let Reg::Virtual(vreg) = operand.reg {
+                    let idx = vreg.index();
                     let add = if operand.kind == OperandKind::Mod {
                         if track_mod {
-                            self.vreg_has_mod[vreg] = 1;
+                            self.vreg_has_mod[idx] = 1;
                         }
                         bw.saturating_mul(2)
                     } else {
                         bw
                     };
-                    let slot = &mut self.use_weight[vreg];
+                    let slot = &mut self.use_weight[idx];
                     *slot = slot.saturating_add(add);
+                    if bdepth > self.vreg_max_depth[idx] {
+                        self.vreg_max_depth[idx] = bdepth;
+                    }
                 }
             }
             if has_edges {
                 for param in func.block_params(block_index as u32) {
-                    let slot = &mut self.use_weight[*param];
+                    let idx = param.index();
+                    let slot = &mut self.use_weight[idx];
                     *slot = slot.saturating_add(bw);
+                    if bdepth > self.vreg_max_depth[idx] {
+                        self.vreg_max_depth[idx] = bdepth;
+                    }
                 }
                 for edge in func.block_edges(block_index as u32) {
                     let ew = if edge.block <= block_index as u32 {
@@ -2910,8 +3333,12 @@ impl Allocator {
                         bw.min(self.block_weight(edge.block as usize))
                     };
                     for arg in func.edge_args_of(edge) {
-                        let slot = &mut self.use_weight[*arg];
+                        let idx = arg.index();
+                        let slot = &mut self.use_weight[idx];
                         *slot = slot.saturating_add(ew);
+                        if bdepth > self.vreg_max_depth[idx] {
+                            self.vreg_max_depth[idx] = bdepth;
+                        }
                     }
                 }
             }
@@ -3026,10 +3453,10 @@ impl Allocator {
     }
 
     #[inline(always)]
-    fn vreg_contains_pos(&self, vreg: VReg, pos: u32) -> bool {
+    fn vreg_contains_pos(&self, vreg: u32, pos: u32) -> bool {
         if self.vreg_is_single(vreg) {
-            let s = self.start[vreg];
-            return s != POSITION_NONE && s <= pos && pos <= self.end[vreg];
+            let s = self.span[vreg as usize].0;
+            return s != POSITION_NONE && s <= pos && pos <= self.span[vreg as usize].1;
         }
         let ranges = &self.ranges[self.vreg_ranges(vreg)];
         let at = ranges.partition_point(|r| r.1 < pos);
@@ -3039,16 +3466,20 @@ impl Allocator {
     fn build_fixed<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
         for preg in self.fixed_touched.iter() {
             let idx = preg.index();
-            self.fixed[idx].clear();
+            self.fixed_span[idx] = (0, 0);
             self.fixed_end[idx] = 0;
             self.next_busy_from[idx] = u32::MAX;
         }
         for preg in self.clobber_touched.iter() {
             let idx = preg.index();
-            self.clobber_points[idx].clear();
+            self.clobber_span[idx] = (0, 0);
             self.clobber_end[idx] = 0;
             self.next_busy_from[idx] = u32::MAX;
         }
+        self.fixed_raw.clear();
+        self.fixed_data.clear();
+        self.clobber_raw.clear();
+        self.clobber_data.clear();
         self.fixed_touched = PRegSet::EMPTY;
         self.clobber_touched = PRegSet::EMPTY;
         self.call_clobber_set = PRegSet::EMPTY;
@@ -3075,7 +3506,7 @@ impl Allocator {
                 open = PRegSet::EMPTY;
                 open_block = block;
             }
-            let entry = self.block_entry[block as usize];
+            let entry = self.block_pos[block as usize].0;
             out.used.insert(preg);
             open.insert(preg);
             let use_pos = use_position(inst, block);
@@ -3095,7 +3526,8 @@ impl Allocator {
             }
             if operand.kind != OperandKind::Use {
                 if operand.kind == OperandKind::Def && self.fixed_open[slot].0 != POSITION_NONE {
-                    self.fixed[slot].push(self.fixed_open[slot]);
+                    let range = self.fixed_open[slot];
+                    self.fixed_raw.push((slot as u8, range.0, range.1));
                     self.fixed_touched.insert(preg);
                 }
                 if operand.kind == OperandKind::Def || self.fixed_open[slot].0 == POSITION_NONE {
@@ -3121,10 +3553,10 @@ impl Allocator {
                 }
                 let has_targets = !targets.is_empty();
                 let hard_fixed = has_targets && is_term;
-                out.used.0 |= func.insts[inst as usize].saved_clobbers().0;
                 if !hard_fixed && clobbers.0.count_ones() >= 4 {
                     if self.call_clobber_set.is_empty() {
                         self.call_clobber_set = clobbers;
+                        out.used.0 |= clobbers.0;
                     }
                     if clobbers == self.call_clobber_set {
                         self.call_clobbers.push((def_at, inst));
@@ -3136,13 +3568,14 @@ impl Allocator {
                         continue;
                     }
                 }
+                out.used.0 |= clobbers.0;
                 let relevant = PRegSet(clobbers.0 & self.allocatable_mask);
                 for preg in relevant.iter() {
                     if !has_targets {
-                        self.clobber_points[preg.index()].push((def_at, inst));
+                        self.clobber_raw.push((preg.index() as u8, def_at, inst));
                         self.clobber_touched.insert(preg);
                     } else {
-                        self.fixed[preg.index()].push((def_at, def_at));
+                        self.fixed_raw.push((preg.index() as u8, def_at, def_at));
                         self.fixed_touched.insert(preg);
                         non_uniform_pad = true;
                     }
@@ -3152,33 +3585,88 @@ impl Allocator {
             self.non_uniform_pad = non_uniform_pad;
             self.targets = targets;
         }
-        for preg in self.fixed_touched.iter() {
-            let ranges = &mut self.fixed[preg.index()];
-            if ranges.len() == 1 {
-                self.fixed_end[preg.index()] = ranges[0].1;
-                continue;
-            }
-            if !ranges.is_sorted() {
-                ranges.sort_unstable();
-            }
-            let mut merged = 0usize;
-            for index in 0..ranges.len() {
-                let range = ranges[index];
-                if merged > 0 && range.0 <= ranges[merged - 1].1 {
-                    if range.1 > ranges[merged - 1].1 {
-                        ranges[merged - 1].1 = range.1;
+        if !self.fixed_raw.is_empty() {
+            let raw_len = self.fixed_raw.len();
+            if raw_len == self.fixed_touched.0.count_ones() as usize {
+                resize_dirty(&mut self.fixed_data, raw_len, (0, 0));
+                for (i, &(p, from, to)) in self.fixed_raw.iter().enumerate() {
+                    let idx = p as usize;
+                    self.fixed_data[i] = (from, to);
+                    self.fixed_span[idx] = (i as u32, i as u32 + 1);
+                    self.fixed_end[idx] = to;
+                }
+            } else {
+                let mut counts = [0u32; PREG_COUNT];
+                for &(p, _, _) in &self.fixed_raw {
+                    counts[p as usize] += 1;
+                }
+                let mut cursor = [0u32; PREG_COUNT];
+                let mut total = 0u32;
+                for preg in self.fixed_touched.iter() {
+                    let idx = preg.index();
+                    cursor[idx] = total;
+                    self.fixed_span[idx] = (total, total + counts[idx]);
+                    total += counts[idx];
+                }
+                resize_dirty(&mut self.fixed_data, total as usize, (0, 0));
+                for &(p, from, to) in &self.fixed_raw {
+                    let at = &mut cursor[p as usize];
+                    self.fixed_data[*at as usize] = (from, to);
+                    *at += 1;
+                }
+                for preg in self.fixed_touched.iter() {
+                    let idx = preg.index();
+                    let (s, e) = self.fixed_span[idx];
+                    let ranges = &mut self.fixed_data[s as usize..e as usize];
+                    if ranges.len() == 1 {
+                        self.fixed_end[idx] = ranges[0].1;
+                        continue;
                     }
-                } else {
-                    ranges[merged] = range;
-                    merged += 1;
+                    if !ranges.is_sorted() {
+                        ranges.sort_unstable();
+                    }
+                    let mut merged = 0usize;
+                    for index in 0..ranges.len() {
+                        let range = ranges[index];
+                        if merged > 0 && range.0 <= ranges[merged - 1].1 {
+                            if range.1 > ranges[merged - 1].1 {
+                                ranges[merged - 1].1 = range.1;
+                            }
+                        } else {
+                            ranges[merged] = range;
+                            merged += 1;
+                        }
+                    }
+                    self.fixed_span[idx] = (s, s + merged as u32);
+                    self.fixed_end[idx] = if merged > 0 { ranges[merged - 1].1 } else { 0 };
                 }
             }
-            ranges.truncate(merged);
-            self.fixed_end[preg.index()] = ranges.last().map_or(0, |r| r.1);
         }
-        for preg in self.clobber_touched.iter() {
-            if let Some(last) = self.clobber_points[preg.index()].last() {
-                self.clobber_end[preg.index()] = last.0;
+        if !self.clobber_raw.is_empty() {
+            let mut counts = [0u32; PREG_COUNT];
+            for &(p, _, _) in &self.clobber_raw {
+                counts[p as usize] += 1;
+            }
+            let mut cursor = [0u32; PREG_COUNT];
+            let mut total = 0u32;
+            for preg in self.clobber_touched.iter() {
+                let idx = preg.index();
+                cursor[idx] = total;
+                self.clobber_span[idx] = (total, total + counts[idx]);
+                total += counts[idx];
+            }
+            resize_dirty(&mut self.clobber_data, total as usize, (0, 0));
+            for &(p, def_at, inst) in &self.clobber_raw {
+                let at = &mut cursor[p as usize];
+                self.clobber_data[*at as usize] = (def_at, inst);
+                *at += 1;
+            }
+            for preg in self.clobber_touched.iter() {
+                let idx = preg.index();
+                let (s, e) = self.clobber_span[idx];
+                if e > s {
+                    self.clobber_end[idx] = self.clobber_data[e as usize - 1].0;
+                }
             }
         }
     }
@@ -3187,7 +3675,8 @@ impl Allocator {
         for preg in open.iter() {
             let slot = preg.index();
             if self.fixed_open[slot].0 != POSITION_NONE {
-                self.fixed[slot].push(self.fixed_open[slot]);
+                let range = self.fixed_open[slot];
+                self.fixed_raw.push((slot as u8, range.0, range.1));
                 self.fixed_touched.insert(preg);
                 self.fixed_open[slot] = (POSITION_NONE, 0);
             }
@@ -3198,24 +3687,21 @@ impl Allocator {
         let block_count = func.blocks.len();
         self.any_cold_block = false;
         self.uniform_weights = false;
+        self.has_loop_depths = false;
         if !self.multi_block {
             self.uniform_weights = true;
-            if self.loop_weight.len() < 2 {
-                self.loop_weight.resize(2, HOT_BASE_WEIGHT);
+            if self.block_info.is_empty() {
+                self.block_info.push(BlockInfo::EMPTY);
             }
-            self.loop_weight[0] = HOT_BASE_WEIGHT;
-            if self.block_cold.domain_size() == 0 {
-                self.block_cold.clear_to(1);
-            } else {
-                self.block_cold.remove(0);
-            }
+            self.block_info[0].loop_weight = HOT_BASE_WEIGHT;
+            self.block_info[0].cold = false;
             if !self.call_clobbers.is_empty() {
                 let n = func.vreg_classes.len();
                 if self.vreg_hot_call.len() < n {
                     self.vreg_hot_call.resize(n, 0);
                 }
                 for &v in &self.vreg_hot_call_dirty {
-                    self.vreg_hot_call[v] = 0;
+                    self.vreg_hot_call[v as usize] = 0;
                 }
                 self.vreg_hot_call_dirty.clear();
             }
@@ -3230,29 +3716,38 @@ impl Allocator {
                     self.vreg_hot_call.resize(n, 0);
                 }
                 for &v in &self.vreg_hot_call_dirty {
-                    self.vreg_hot_call[v] = 0;
+                    self.vreg_hot_call[v as usize] = 0;
                 }
                 self.vreg_hot_call_dirty.clear();
             }
             return;
         }
-        reset(&mut self.loop_weight, block_count + 1, 1);
-        self.block_cold.clear_to(block_count);
-        if any_cold {
-            self.block_cold.union(&func.cold);
+        if self.block_info.len() < block_count {
+            self.block_info.resize(block_count, BlockInfo::EMPTY);
         }
-        self.block_cold.remove(0);
+        if any_cold {
+            for (block, slot) in self.block_info[..block_count].iter_mut().enumerate() {
+                slot.cold = func.cold.contains(block);
+                slot.loop_depth = 0;
+            }
+        } else {
+            for slot in &mut self.block_info[..block_count] {
+                slot.cold = false;
+                slot.loop_depth = 0;
+            }
+        }
+        self.block_info[0].cold = false;
         if any_cold {
             self.any_cold_block = true;
             for _ in 0..COLD_PROPAGATE_PASSES_MAX {
                 let mut changed = false;
                 for block in (1..block_count).rev() {
-                    if self.block_cold.contains(block) {
+                    if self.block_info[block].cold {
                         continue;
                     }
                     let edges = func.block_edges(block as u32);
-                    if !edges.is_empty() && edges.iter().all(|edge| self.block_cold.contains(edge.block as usize)) {
-                        self.block_cold.insert(block);
+                    if !edges.is_empty() && edges.iter().all(|edge| self.block_info[edge.block as usize].cold) {
+                        self.block_info[block].cold = true;
                         changed = true;
                     }
                 }
@@ -3262,11 +3757,19 @@ impl Allocator {
             }
         }
         if self.has_backward_edge {
-            reset(&mut self.loop_depth, block_count, 0);
-            reset(&mut self.dfs_state, block_count, 0);
+            self.has_loop_depths = true;
+            if self.dfs_epoch > u32::MAX - 4 {
+                for b in &mut self.block_info[..block_count] {
+                    b.dfs_stamp = 0;
+                }
+                self.dfs_epoch = 0;
+            }
+            let dfs_active = self.dfs_epoch + 1;
+            let dfs_done = dfs_active + 1;
+            self.dfs_epoch = dfs_done;
             self.dfs_stack.clear();
             self.back_edges.clear();
-            self.dfs_state[0] = 1;
+            self.block_info[0].dfs_stamp = dfs_active;
             self.dfs_stack.push((0, 0));
             while let Some((block, edge_idx)) = self.dfs_stack.last_mut() {
                 let b = *block;
@@ -3274,26 +3777,27 @@ impl Allocator {
                 if *edge_idx < edges.len() {
                     let target = edges[*edge_idx].block;
                     *edge_idx += 1;
-                    match self.dfs_state[target as usize] {
-                        0 => {
-                            self.dfs_state[target as usize] = 1;
-                            self.dfs_stack.push((target, 0));
-                        }
-                        1 => self.back_edges.push((b, target)),
-                        _ => {}
+                    let st = self.block_info[target as usize].dfs_stamp;
+                    if st < dfs_active {
+                        self.block_info[target as usize].dfs_stamp = dfs_active;
+                        self.dfs_stack.push((target, 0));
+                    } else if st == dfs_active {
+                        self.back_edges.push((b, target));
                     }
                 } else {
-                    self.dfs_state[b as usize] = 2;
+                    self.block_info[b as usize].dfs_stamp = dfs_done;
                     self.dfs_stack.pop();
                 }
             }
             if !self.back_edges.is_empty() {
                 self.ensure_preds(func);
-                if self.loop_seen.len() < block_count {
-                    self.loop_seen.resize(block_count, 0);
+                if self.block_marks.len() < block_count {
+                    self.block_marks.resize(block_count, [0; 4]);
                 }
                 if self.loop_stamp > u32::MAX - (self.back_edges.len() as u32).saturating_add(4) {
-                    self.loop_seen.fill(0);
+                    for m in &mut self.block_marks[..block_count] {
+                        m[3] = 0;
+                    }
                     self.loop_stamp = 0;
                 }
                 if self.back_edges.len() > 1 {
@@ -3306,7 +3810,7 @@ impl Allocator {
                     while group_end < self.back_edges.len() && self.back_edges[group_end].1 == header {
                         group_end += 1;
                     }
-                    if self.block_cold.contains(header as usize) {
+                    if self.block_info[header as usize].cold {
                         index = group_end;
                         continue;
                     }
@@ -3316,17 +3820,17 @@ impl Allocator {
                     let mut any_hot = false;
                     for edge_i in index..group_end {
                         let latch = self.back_edges[edge_i].0;
-                        if self.block_cold.contains(latch as usize) {
+                        if self.block_info[latch as usize].cold {
                             continue;
                         }
                         if !any_hot {
                             any_hot = true;
-                            self.loop_seen[header as usize] = stamp;
-                            self.loop_depth[header as usize] = self.loop_depth[header as usize].saturating_add(1);
+                            self.block_marks[header as usize][3] = stamp;
+                            self.block_info[header as usize].loop_depth = self.block_info[header as usize].loop_depth.saturating_add(1);
                         }
-                        if latch != header && self.loop_seen[latch as usize] != stamp {
-                            self.loop_seen[latch as usize] = stamp;
-                            self.loop_depth[latch as usize] = self.loop_depth[latch as usize].saturating_add(1);
+                        if latch != header && self.block_marks[latch as usize][3] != stamp {
+                            self.block_marks[latch as usize][3] = stamp;
+                            self.block_info[latch as usize].loop_depth = self.block_info[latch as usize].loop_depth.saturating_add(1);
                             self.loop_queue.push(latch);
                         }
                     }
@@ -3339,13 +3843,10 @@ impl Allocator {
                         for pred_idx in start..end {
                             let pred = self.preds[pred_idx];
                             let pi = pred as usize;
-                            if (pi != 0 || header == 0)
-                                && self.dfs_state[pi] == 2
-                                && !self.block_cold.contains(pi)
-                                && self.loop_seen[pi] != stamp
-                            {
-                                self.loop_seen[pi] = stamp;
-                                self.loop_depth[pi] = self.loop_depth[pi].saturating_add(1);
+                            let bi = &mut self.block_info[pi];
+                            if (pi != 0 || header == 0) && bi.dfs_stamp == dfs_done && !bi.cold && self.block_marks[pi][3] != stamp {
+                                self.block_marks[pi][3] = stamp;
+                                bi.loop_depth = bi.loop_depth.saturating_add(1);
                                 self.loop_queue.push(pred);
                             }
                         }
@@ -3353,22 +3854,91 @@ impl Allocator {
                     index = group_end;
                 }
             }
-            for block in 0..block_count {
-                if self.block_cold.contains(block) {
-                    self.loop_weight[block] = 1;
+            for bi in &mut self.block_info[..block_count] {
+                if bi.cold {
+                    bi.loop_weight = 1;
                 } else {
-                    let depth = self.loop_depth[block].min(LOOP_DEPTH_WEIGHTED_MAX);
+                    let depth = u32::from(bi.loop_depth).min(LOOP_DEPTH_WEIGHTED_MAX);
                     let base = if depth > 0 {
-                        HOT_BASE_WEIGHT.saturating_mul(4)
+                        HOT_BASE_WEIGHT.saturating_mul(6)
                     } else {
                         HOT_BASE_WEIGHT
                     };
-                    self.loop_weight[block] = base.saturating_mul(LOOP_USE_WEIGHT.pow(depth));
+                    bi.loop_weight = base << (4 * depth);
+                }
+            }
+            if !self.call_clobbers.is_empty() && self.preds_built {
+                if self.block_marks.len() < block_count {
+                    self.block_marks.resize(block_count, [0; 4]);
+                }
+                if self.liveness_stamp >= u32::MAX - 4 {
+                    for m in &mut self.block_marks[..block_count] {
+                        m[0] = 0;
+                        m[1] = 0;
+                        m[2] = 0;
+                    }
+                    self.liveness_stamp = 0;
+                }
+                self.liveness_stamp += 1;
+                let call_stamp = self.liveness_stamp;
+                for &(_, call_inst) in &self.call_clobbers {
+                    let b = self.inst_block[call_inst as usize] as usize;
+                    self.block_marks[b][2] = call_stamp;
+                }
+                self.loop_stamp = self.loop_stamp.wrapping_add(1);
+                if self.loop_stamp == 0 {
+                    for m in &mut self.block_marks[..block_count] {
+                        m[3] = 0;
+                    }
+                    self.loop_stamp = 1;
+                }
+                let disc_stamp = self.loop_stamp;
+                for &(_, call_inst) in &self.call_clobbers {
+                    let b = self.inst_block[call_inst as usize] as usize;
+                    if self.block_marks[b][3] == disc_stamp {
+                        continue;
+                    }
+                    self.block_marks[b][3] = disc_stamp;
+                    let bi = self.block_info[b];
+                    if bi.cold || bi.loop_depth == 0 {
+                        continue;
+                    }
+                    let ps = self.preds_start[b] as usize;
+                    let pe = self.preds_start[b + 1] as usize;
+                    if pe - ps != 1 {
+                        continue;
+                    }
+                    let pred = self.preds[ps];
+                    if pred as usize == b {
+                        continue;
+                    }
+                    let pred_edges = func.block_edges(pred);
+                    let b_edges = func.block_edges(b as u32);
+                    if pred_edges.len() == 2 && b_edges.len() == 1 {
+                        let merge = b_edges[0].block;
+                        let other = if pred_edges[0].block == b as u32 {
+                            pred_edges[1].block
+                        } else if pred_edges[1].block == b as u32 {
+                            pred_edges[0].block
+                        } else {
+                            continue;
+                        };
+                        if other == b as u32 || self.block_marks[other as usize][2] == call_stamp {
+                            continue;
+                        }
+                        let is_side_arm = other == merge || {
+                            let oe = func.block_edges(other);
+                            oe.len() == 1 && oe[0].block == merge
+                        };
+                        if is_side_arm {
+                            self.block_info[b].loop_weight = (bi.loop_weight / 4).max(HOT_BASE_WEIGHT);
+                        }
+                    }
                 }
             }
         } else {
-            for block in 0..block_count {
-                self.loop_weight[block] = if self.block_cold.contains(block) { 1 } else { HOT_BASE_WEIGHT };
+            for bi in &mut self.block_info[..block_count] {
+                bi.loop_weight = if bi.cold { 1 } else { HOT_BASE_WEIGHT };
             }
         }
         if !self.call_clobbers.is_empty() {
@@ -3377,7 +3947,7 @@ impl Allocator {
                 self.vreg_hot_call.resize(n, 0);
             }
             for &v in &self.vreg_hot_call_dirty {
-                self.vreg_hot_call[v] = 0;
+                self.vreg_hot_call[v as usize] = 0;
             }
             self.vreg_hot_call_dirty.clear();
         }
@@ -3385,18 +3955,21 @@ impl Allocator {
 
     fn build_hints<I: MachInst>(&mut self, func: &MachFunction<I>) {
         for &dirty in &self.avoid_dirty {
-            self.avoid_vreg[dirty] = VREG_NONE;
+            self.avoid_vreg[dirty as usize] = VREG_NONE;
         }
         self.avoid_dirty.clear();
         self.has_avoid_hints = false;
+
+        self.has_copy_adj = false;
         if self.copy_insts.is_empty() && (!self.multi_block || func.edge_args.is_empty()) {
             self.has_hints = false;
             return;
         }
         self.has_hints = true;
+        let mut has_multi_in_phi = false;
         let vreg_count = func.vreg_classes.len();
         for &dirty in &self.hint_dirty {
-            self.hints[dirty] = VRegHint::EMPTY;
+            self.hints[dirty as usize] = VRegHint::EMPTY;
         }
         self.hint_dirty.clear();
         if self.hints.len() < vreg_count {
@@ -3404,14 +3977,19 @@ impl Allocator {
         }
         self.copy_edges.clear();
         let mut any_hint_preg = false;
-        for &(dst, src, block) in &self.copy_insts {
+        let has_calls = !self.call_clobbers.is_empty();
+        for index in 0..self.copy_insts.len() {
+            let (dst, src, block) = self.copy_insts[index];
             let w = self.block_weight(block as usize).min(u32::MAX as u64) as u32;
             match (dst, src) {
                 (Reg::Virtual(dst), Reg::Physical(src)) => {
                     if (self.allocatable_mask & (1u64 << src.index())) == 0 {
                         continue;
                     }
-                    let h = &mut self.hints[dst];
+                    if has_calls && self.call_clobber_set.contains(src) && self.vreg_crosses_hot_call_cached(dst.0) {
+                        continue;
+                    }
+                    let h = &mut self.hints[dst.index()];
                     let was_empty = h.is_empty();
                     let p = src.index() as u8;
                     if h.preg == p {
@@ -3422,14 +4000,17 @@ impl Allocator {
                         any_hint_preg = true;
                     }
                     if was_empty && !h.is_empty() {
-                        self.hint_dirty.push(dst);
+                        self.hint_dirty.push(dst.0);
                     }
                 }
                 (Reg::Physical(dst), Reg::Virtual(src)) => {
                     if (self.allocatable_mask & (1u64 << dst.index())) == 0 {
                         continue;
                     }
-                    let h = &mut self.hints[src];
+                    if has_calls && self.call_clobber_set.contains(dst) && self.vreg_crosses_hot_call_cached(src.0) {
+                        continue;
+                    }
+                    let h = &mut self.hints[src.index()];
                     let was_empty = h.is_empty();
                     let p = dst.index() as u8;
                     if h.preg == p {
@@ -3440,38 +4021,40 @@ impl Allocator {
                         any_hint_preg = true;
                     }
                     if was_empty && !h.is_empty() {
-                        self.hint_dirty.push(src);
+                        self.hint_dirty.push(src.0);
                     }
                 }
                 (Reg::Virtual(dst), Reg::Virtual(src)) => {
                     if dst == src {
                         continue;
                     }
-                    if self.vreg_is_single(dst)
-                        && self.vreg_is_single(src)
-                        && self.start[dst] <= self.end[src]
-                        && self.start[src] <= self.end[dst]
+                    let d_idx = dst.index();
+                    let s_idx = src.index();
+                    if self.vreg_is_single(dst.0)
+                        && self.vreg_is_single(src.0)
+                        && self.span[d_idx].0 <= self.span[s_idx].1
+                        && self.span[s_idx].0 <= self.span[d_idx].1
                     {
                         continue;
                     }
-                    self.copy_edges.push((dst, src, w));
-                    let hd = &mut self.hints[dst];
+                    self.copy_edges.push((dst.0, src.0, w));
+                    let hd = &mut self.hints[dst.index()];
                     let d_empty = hd.is_empty();
                     if w > hd.vreg_weight {
-                        hd.vreg = src;
+                        hd.vreg = src.0;
                         hd.vreg_weight = w;
                     }
                     if d_empty && !hd.is_empty() {
-                        self.hint_dirty.push(dst);
+                        self.hint_dirty.push(dst.0);
                     }
-                    let hs = &mut self.hints[src];
+                    let hs = &mut self.hints[src.index()];
                     let s_empty = hs.is_empty();
                     if w > hs.param_weight {
-                        hs.param = dst;
+                        hs.param = dst.0;
                         hs.param_weight = w;
                     }
                     if s_empty && !hs.is_empty() {
-                        self.hint_dirty.push(src);
+                        self.hint_dirty.push(src.0);
                     }
                 }
                 (Reg::Physical(_), Reg::Physical(_)) => {}
@@ -3487,7 +4070,7 @@ impl Allocator {
                     }
                     let w = if edge.block <= block { base.saturating_mul(4) } else { base };
                     let args = func.edge_args_of(edge);
-                    if edge.block <= block && params.len() >= 2 && params.len() <= 16 {
+                    if edge.block <= block && params.len() >= 2 && params.len() <= 32 {
                         for i in 0..params.len() {
                             let param = params[i];
                             let arg = args[i];
@@ -3499,10 +4082,10 @@ impl Allocator {
                                     if self.avoid_vreg.len() < vreg_count {
                                         self.avoid_vreg.resize(vreg_count, VREG_NONE);
                                     }
-                                    let slot = &mut self.avoid_vreg[arg];
+                                    let slot = &mut self.avoid_vreg[arg.index()];
                                     if *slot == VREG_NONE {
-                                        *slot = params[j];
-                                        self.avoid_dirty.push(arg);
+                                        *slot = params[j].0;
+                                        self.avoid_dirty.push(arg.0);
                                         self.has_avoid_hints = true;
                                     }
                                     break;
@@ -3514,35 +4097,45 @@ impl Allocator {
                         if param == arg {
                             continue;
                         }
-                        if self.vreg_is_single(*param)
-                            && self.vreg_is_single(*arg)
-                            && self.start[*param] <= self.end[*arg]
-                            && self.start[*arg] <= self.end[*param]
+                        let p_idx = param.index();
+                        let a_idx = arg.index();
+                        if self.vreg_is_single(param.0)
+                            && self.vreg_is_single(arg.0)
+                            && self.span[p_idx].0 <= self.span[a_idx].1
+                            && self.span[a_idx].0 <= self.span[p_idx].1
                         {
                             continue;
                         }
-                        self.copy_edges.push((*param, *arg, w));
-                        let hp = &mut self.hints[*param];
+                        self.copy_edges.push((param.0, arg.0, w));
+                        let hp = &mut self.hints[param.index()];
                         let p_empty = hp.is_empty();
+                        if self.has_backward_edge
+                            && hp.vreg != VREG_NONE
+                            && hp.vreg != arg.0
+                            && w >= hp.vreg_weight / 2
+                            && hp.vreg_weight >= w / 2
+                        {
+                            has_multi_in_phi = true;
+                        }
                         if w > hp.vreg_weight {
-                            hp.vreg = *arg;
+                            hp.vreg = arg.0;
                             hp.vreg_weight = w;
                         }
                         if edge.block > block && base > hp.entry_weight {
-                            hp.entry = *arg;
+                            hp.entry = arg.0;
                             hp.entry_weight = base;
                         }
                         if p_empty && !hp.is_empty() {
-                            self.hint_dirty.push(*param);
+                            self.hint_dirty.push(param.0);
                         }
-                        let ha = &mut self.hints[*arg];
+                        let ha = &mut self.hints[arg.index()];
                         let a_empty = ha.is_empty();
                         if w > ha.param_weight {
-                            ha.param = *param;
+                            ha.param = param.0;
                             ha.param_weight = w;
                         }
                         if a_empty && !ha.is_empty() {
-                            self.hint_dirty.push(*arg);
+                            self.hint_dirty.push(arg.0);
                         }
                     }
                 }
@@ -3553,7 +4146,7 @@ impl Allocator {
                 self.hint_gen.resize(vreg_count, 0);
             }
             if self.hint_epoch > u32::MAX - (HINT_PROPAGATE_PASSES as u32 + 4) {
-                self.hint_gen.raw.fill(0);
+                self.hint_gen.fill(0);
                 self.hint_epoch = 0;
             }
             let base_epoch = self.hint_epoch + 1;
@@ -3565,44 +4158,44 @@ impl Allocator {
                 let check_gen = pass > 0;
                 for index in 0..self.copy_edges.len() {
                     let (a, b, w) = self.copy_edges[index];
-                    let a_active = !check_gen || self.hint_gen[a] == prev_gen;
-                    let b_active = !check_gen || self.hint_gen[b] == prev_gen;
+                    let a_active = !check_gen || self.hint_gen[a as usize] == prev_gen;
+                    let b_active = !check_gen || self.hint_gen[b as usize] == prev_gen;
                     if !a_active && !b_active {
                         continue;
                     }
-                    let pa = self.hints[a].preg;
+                    let pa = self.hints[a as usize].preg;
                     if a_active && pa != PREG_NONE {
-                        let pw = self.hints[a].preg_weight.min(w);
-                        if pw > self.hints[b].preg_weight
-                            && self.start[b] != POSITION_NONE
+                        let pw = self.hints[a as usize].preg_weight.min(w);
+                        if pw > self.hints[b as usize].preg_weight
+                            && self.span[b as usize].0 != POSITION_NONE
                             && self.vreg_accepts_preg_cached(b, PReg::from_index(pa as usize))
                         {
-                            let hb = &mut self.hints[b];
+                            let hb = &mut self.hints[b as usize];
                             let was_empty = hb.is_empty();
                             hb.preg = pa;
                             hb.preg_weight = pw;
                             if was_empty {
                                 self.hint_dirty.push(b);
                             }
-                            self.hint_gen[b] = cur_gen;
+                            self.hint_gen[b as usize] = cur_gen;
                             changed = true;
                         }
                     }
-                    let pb = self.hints[b].preg;
+                    let pb = self.hints[b as usize].preg;
                     if b_active && pb != PREG_NONE {
-                        let pw = self.hints[b].preg_weight.min(w);
-                        if pw > self.hints[a].preg_weight
-                            && self.start[a] != POSITION_NONE
+                        let pw = self.hints[b as usize].preg_weight.min(w);
+                        if pw > self.hints[a as usize].preg_weight
+                            && self.span[a as usize].0 != POSITION_NONE
                             && self.vreg_accepts_preg_cached(a, PReg::from_index(pb as usize))
                         {
-                            let ha = &mut self.hints[a];
+                            let ha = &mut self.hints[a as usize];
                             let was_empty = ha.is_empty();
                             ha.preg = pb;
                             ha.preg_weight = pw;
                             if was_empty {
                                 self.hint_dirty.push(a);
                             }
-                            self.hint_gen[a] = cur_gen;
+                            self.hint_gen[a as usize] = cur_gen;
                             changed = true;
                         }
                     }
@@ -3612,18 +4205,41 @@ impl Allocator {
                 }
             }
         }
+        if has_multi_in_phi && !self.copy_edges.is_empty() {
+            reset(&mut self.copy_adj_start, vreg_count + 1, 0);
+            for &(a, b, _) in &self.copy_edges {
+                self.copy_adj_start[a as usize + 1] += 1;
+                self.copy_adj_start[b as usize + 1] += 1;
+            }
+            for i in 0..vreg_count {
+                self.copy_adj_start[i + 1] += self.copy_adj_start[i];
+            }
+            let total = self.copy_adj_start[vreg_count] as usize;
+            resize_dirty(&mut self.copy_adj, total, (0, 0));
+            self.cursor.clear();
+            self.cursor.extend_from_slice(&self.copy_adj_start[..vreg_count]);
+            for &(a, b, w) in &self.copy_edges {
+                let ia = &mut self.cursor[a as usize];
+                self.copy_adj[*ia as usize] = (b, w);
+                *ia += 1;
+                let ib = &mut self.cursor[b as usize];
+                self.copy_adj[*ib as usize] = (a, w);
+                *ib += 1;
+            }
+            self.has_copy_adj = true;
+        }
     }
 
-    fn vreg_accepts_preg_no_calls(&self, vreg: VReg, preg: PReg) -> bool {
+    fn vreg_accepts_preg_no_calls(&self, vreg: u32, preg: PReg) -> bool {
         let p_idx = preg.index();
         if self.vreg_is_single(vreg) {
-            let from = self.start[vreg];
+            let from = self.span[vreg as usize].0;
             if from == POSITION_NONE {
                 return false;
             }
-            let to = self.end[vreg];
+            let to = self.span[vreg as usize].1;
             if self.fixed_end[p_idx] >= from {
-                let fixed = &self.fixed[p_idx];
+                let fixed = self.fixed_slice(p_idx);
                 let mut c = (self.fixed_cursor[p_idx] as usize).min(fixed.len());
                 if c > 0 && fixed[c - 1].1 >= from {
                     c = 0;
@@ -3634,7 +4250,7 @@ impl Allocator {
                 }
             }
             if self.clobber_end[p_idx] >= from {
-                let clobbers = &self.clobber_points[p_idx];
+                let clobbers = self.clobber_slice(p_idx);
                 let mut c = (self.clobber_cursor[p_idx] as usize).min(clobbers.len());
                 if c > 0 && clobbers[c - 1].0 >= from {
                     c = 0;
@@ -3655,7 +4271,7 @@ impl Allocator {
             return false;
         }
         if self.fixed_end[p_idx] >= ranges[0].0 {
-            let fixed = &self.fixed[p_idx];
+            let fixed = self.fixed_slice(p_idx);
             let fixed_end = self.fixed_end[p_idx];
             let mut at = 0usize;
             for &(from, to) in ranges {
@@ -3671,7 +4287,7 @@ impl Allocator {
             }
         }
         if self.clobber_end[p_idx] >= ranges[0].0 {
-            let clobbers = &self.clobber_points[p_idx];
+            let clobbers = self.clobber_slice(p_idx);
             let clobber_end = self.clobber_end[p_idx];
             let mut at = 0usize;
             for &(from, to) in ranges {
@@ -3693,9 +4309,9 @@ impl Allocator {
         true
     }
 
-    fn vreg_accepts_preg_cached(&mut self, vreg: VReg, preg: PReg) -> bool {
+    fn vreg_accepts_preg_cached(&mut self, vreg: u32, preg: PReg) -> bool {
         let p_idx = preg.index();
-        let v_start = self.start[vreg];
+        let v_start = self.span[vreg as usize].0;
         if self.fixed_end[p_idx] < v_start
             && self.clobber_end[p_idx] < v_start
             && (!self.call_clobber_set.contains(preg) || self.call_clobbers.last().is_none_or(|last| last.0 < v_start))
@@ -3706,13 +4322,13 @@ impl Allocator {
             return false;
         }
         if self.vreg_is_single(vreg) {
-            let from = self.start[vreg];
+            let from = self.span[vreg as usize].0;
             if from == POSITION_NONE {
                 return false;
             }
-            let to = self.end[vreg];
+            let to = self.span[vreg as usize].1;
             if self.fixed_end[p_idx] >= from {
-                let fixed = &self.fixed[p_idx];
+                let fixed = self.fixed_slice(p_idx);
                 let mut c = (self.fixed_cursor[p_idx] as usize).min(fixed.len());
                 if c > 0 && fixed[c - 1].1 >= from {
                     c = 0;
@@ -3723,7 +4339,7 @@ impl Allocator {
                 }
             }
             if self.clobber_end[p_idx] >= from {
-                let clobbers = &self.clobber_points[p_idx];
+                let clobbers = self.clobber_slice(p_idx);
                 let mut c = (self.clobber_cursor[p_idx] as usize).min(clobbers.len());
                 if c > 0 && clobbers[c - 1].0 >= from {
                     c = 0;
@@ -3744,7 +4360,7 @@ impl Allocator {
             return false;
         }
         if self.fixed_end[p_idx] >= ranges[0].0 {
-            let fixed = &self.fixed[p_idx];
+            let fixed = self.fixed_slice(p_idx);
             let fixed_end = self.fixed_end[p_idx];
             let mut at = 0usize;
             for &(from, to) in ranges {
@@ -3760,7 +4376,7 @@ impl Allocator {
             }
         }
         if self.clobber_end[p_idx] >= ranges[0].0 {
-            let clobbers = &self.clobber_points[p_idx];
+            let clobbers = self.clobber_slice(p_idx);
             let clobber_end = self.clobber_end[p_idx];
             let mut at = 0usize;
             for &(from, to) in ranges {
@@ -3782,22 +4398,22 @@ impl Allocator {
         true
     }
 
-    fn vreg_call_state(&mut self, vreg: VReg) -> u8 {
+    fn vreg_call_state(&mut self, vreg: u32) -> u8 {
         if self.call_clobbers.is_empty() {
             return 1;
         }
-        let cached = self.vreg_hot_call[vreg];
+        let cached = self.vreg_hot_call[vreg as usize];
         if cached != 0 {
             return cached;
         }
-        let single_buf = [(self.start[vreg], self.end[vreg])];
+        let single_buf = [(self.span[vreg as usize].0, self.span[vreg as usize].1)];
         let ranges: &[(u32, u32)] = if self.vreg_is_single(vreg) {
             if single_buf[0].0 == POSITION_NONE { &[] } else { &single_buf }
         } else {
             &self.ranges[self.vreg_ranges(vreg)]
         };
         if ranges.is_empty() || self.call_clobber_end < ranges[0].0 {
-            self.vreg_hot_call[vreg] = 1;
+            self.vreg_hot_call[vreg as usize] = 1;
             self.vreg_hot_call_dirty.push(vreg);
             return 1;
         }
@@ -3828,7 +4444,7 @@ impl Allocator {
             }
             if !self.any_cold_block {
                 if at < tail.len() && tail[at].0 <= to {
-                    self.vreg_hot_call[vreg] = 2;
+                    self.vreg_hot_call[vreg as usize] = 2;
                     self.vreg_hot_call_dirty.push(vreg);
                     return 2;
                 }
@@ -3836,7 +4452,7 @@ impl Allocator {
                 while at < tail.len() && tail[at].0 <= to {
                     let (pos, inst) = tail[at];
                     if pos == from || pos == to || !self.is_inst_cold(inst) {
-                        self.vreg_hot_call[vreg] = 2;
+                        self.vreg_hot_call[vreg as usize] = 2;
                         self.vreg_hot_call_dirty.push(vreg);
                         return 2;
                     }
@@ -3846,27 +4462,27 @@ impl Allocator {
             }
         }
         let state = if any_cold { 3 } else { 1 };
-        self.vreg_hot_call[vreg] = state;
+        self.vreg_hot_call[vreg as usize] = state;
         self.vreg_hot_call_dirty.push(vreg);
         state
     }
 
-    fn vreg_crosses_hot_call_cached(&mut self, vreg: VReg) -> bool {
+    fn vreg_crosses_hot_call_cached(&mut self, vreg: u32) -> bool {
         self.vreg_call_state(vreg) == 2
     }
 
     #[inline(always)]
-    fn vreg_crosses_any_call_cached(&mut self, vreg: VReg) -> bool {
+    fn vreg_crosses_any_call_cached(&mut self, vreg: u32) -> bool {
         if self.call_clobbers.is_empty() {
             return false;
         }
-        let cached = self.vreg_hot_call[vreg];
+        let cached = self.vreg_hot_call[vreg as usize];
         if cached != 0 {
             return cached >= 2;
         }
         if self.vreg_is_single(vreg) {
-            let f = self.start[vreg];
-            if f == POSITION_NONE || (f >= self.now && self.end[vreg] < self.next_call_pos) {
+            let f = self.span[vreg as usize].0;
+            if f == POSITION_NONE || (f >= self.now && self.span[vreg as usize].1 < self.next_call_pos) {
                 return false;
             }
         }
@@ -3874,9 +4490,9 @@ impl Allocator {
     }
 
     #[inline]
-    fn vreg_union_conflict(&self, vreg: VReg, preg: PReg) -> bool {
+    fn vreg_union_conflict(&self, vreg: u32, preg: PReg) -> bool {
         let idx = preg.index();
-        let v_start = self.start[vreg];
+        let v_start = self.span[vreg as usize].0;
         if v_start == POSITION_NONE {
             return false;
         }
@@ -3895,7 +4511,7 @@ impl Allocator {
         let tail = &list[c..];
         if self.vreg_is_single(vreg) {
             let at = advance_union_ge(tail, 0, v_start);
-            return at < tail.len() && tail[at].0 <= self.end[vreg];
+            return at < tail.len() && tail[at].0 <= self.span[vreg as usize].1;
         }
         let ranges = &self.ranges[self.vreg_ranges(vreg)];
         let mut at = 0usize;
@@ -3931,7 +4547,7 @@ impl Allocator {
         if fixed_end < first_from {
             return false;
         }
-        let fixed = &self.fixed[idx];
+        let fixed = self.fixed_slice(idx);
         let mut scan = self.fixed_cursor[idx] as usize;
         if scan > fixed.len() || (scan > 0 && fixed[scan - 1].1 >= first_from) {
             scan = 0;
@@ -3960,7 +4576,7 @@ impl Allocator {
         if clobber_end < first_from {
             return false;
         }
-        let points = &self.clobber_points[idx];
+        let points = self.clobber_slice(idx);
         let mut scan = self.clobber_cursor[idx] as usize;
         if scan > points.len() || (scan > 0 && points[scan - 1].0 >= first_from) {
             scan = 0;
@@ -4007,7 +4623,7 @@ impl Allocator {
         false
     }
 
-    fn union_insert_tail(&mut self, preg: PReg, owner: VReg, ranges: std::ops::Range<usize>) {
+    fn union_insert_tail(&mut self, preg: PReg, owner: u32, ranges: std::ops::Range<usize>) {
         let p_idx = preg.index();
         let list = &mut self.union[p_idx];
         let mut cur = self.union_cursor[p_idx] as usize;
@@ -4016,7 +4632,7 @@ impl Allocator {
             cur = 0;
             self.union_end[p_idx] = 0;
         } else if cur >= 64 && cur * 2 >= list.len() {
-            list.drain(..cur);
+            list.drain_prefix(cur);
             cur = 0;
         }
         let add_slice = &self.ranges[ranges];
@@ -4070,7 +4686,7 @@ impl Allocator {
             if first_at < cur {
                 cur = first_at;
             }
-            list.resize(old_len + k, (0, 0, VReg(0)));
+            list.resize_zero(old_len + k);
             let mut r_old = old_len;
             let mut r_new = k;
             let mut w = old_len + k;
@@ -4136,14 +4752,14 @@ impl Allocator {
     fn refresh_next_busy(&mut self, idx: usize) {
         let mut next = u32::MAX;
         if !self.clobber_touched.is_empty() && self.clobber_end[idx] > 0 {
-            let points = self.clobber_points[idx].as_slice();
+            let points = self.clobber_slice(idx);
             let c = self.clobber_cursor[idx] as usize;
             if c < points.len() && points[c].0 < next {
                 next = points[c].0;
             }
         }
         if !self.fixed_touched.is_empty() && self.fixed_end[idx] > 0 {
-            let fixed = self.fixed[idx].as_slice();
+            let fixed = self.fixed_slice(idx);
             let c = self.fixed_cursor[idx] as usize;
             if c < fixed.len() && fixed[c].0 < next {
                 next = fixed[c].0;
@@ -4188,7 +4804,8 @@ impl Allocator {
     fn free_for_single_slow(&mut self, idx: usize, from: u32, to: u32) -> bool {
         if self.union_end[idx] < from && self.clobber_end[idx] < from {
             if self.fixed_end[idx] >= from {
-                let list = self.fixed[idx].as_slice();
+                let (fs, fe) = self.fixed_span[idx];
+                let list = &self.fixed_data[fs as usize..fe as usize];
                 let mut c = self.fixed_cursor[idx] as usize;
                 if c < list.len() && list[c].1 < from {
                     c += 1;
@@ -4211,7 +4828,8 @@ impl Allocator {
         }
         let mut advanced = false;
         if self.clobber_end[idx] >= from {
-            let points = self.clobber_points[idx].as_slice();
+            let (cs, ce) = self.clobber_span[idx];
+            let points = &self.clobber_data[cs as usize..ce as usize];
             let mut c = self.clobber_cursor[idx] as usize;
             if c < points.len() && points[c].0 < from {
                 c += 1;
@@ -4259,7 +4877,8 @@ impl Allocator {
             }
         }
         if self.fixed_end[idx] >= from {
-            let list = self.fixed[idx].as_slice();
+            let (fs, fe) = self.fixed_span[idx];
+            let list = &self.fixed_data[fs as usize..fe as usize];
             let mut c = self.fixed_cursor[idx] as usize;
             if c < list.len() && list[c].1 < from {
                 c += 1;
@@ -4295,7 +4914,8 @@ impl Allocator {
         let mut advanced = false;
         let mut conflict = false;
         if self.clobber_end[idx] >= first_from {
-            let points = self.clobber_points[idx].as_slice();
+            let (cs, ce) = self.clobber_span[idx];
+            let points = &self.clobber_data[cs as usize..ce as usize];
             let old_c = self.clobber_cursor[idx] as usize;
             let mut c = old_c;
             if c < points.len() && points[c].0 < first_from {
@@ -4392,7 +5012,8 @@ impl Allocator {
             }
         }
         if !conflict && self.fixed_end[idx] >= first_from {
-            let fixed = self.fixed[idx].as_slice();
+            let (fs, fe) = self.fixed_span[idx];
+            let fixed = &self.fixed_data[fs as usize..fe as usize];
             let old_c = self.fixed_cursor[idx] as usize;
             let mut c = old_c;
             if c < fixed.len() && fixed[c].1 < first_from {
@@ -4450,7 +5071,12 @@ impl Allocator {
             return;
         }
         self.pad_safe_built = true;
-        reset(&mut self.pad_safe, func.blocks.len(), 0);
+        if self.block_info.len() < func.blocks.len() {
+            self.block_info.resize(func.blocks.len(), BlockInfo::EMPTY);
+        }
+        for b in &mut self.block_info[..func.blocks.len()] {
+            b.pad_safe = 0;
+        }
         if self.non_uniform_pad {
             return;
         }
@@ -4458,7 +5084,7 @@ impl Allocator {
         let mut targets = std::mem::take(&mut self.targets);
         for i in 0..self.invoke_pads.len() {
             let pad = self.invoke_pads[i].1;
-            if self.pad_safe[pad as usize] != 0 {
+            if self.block_info[pad as usize].pad_safe != 0 {
                 continue;
             }
             let pad_block = &func.blocks[pad as usize];
@@ -4499,7 +5125,7 @@ impl Allocator {
                 }
             }
             if safe {
-                self.pad_safe[pad as usize] = 1;
+                self.block_info[pad as usize].pad_safe = 1;
             }
         }
         self.targets = targets;
@@ -4514,13 +5140,13 @@ impl Allocator {
                 break;
             }
             i += 1;
-            if !self.current_contains(self.block_entry[pad as usize]) {
+            if !self.current_contains(self.block_pos[pad as usize].0) {
                 continue;
             }
             if !self.pad_safe_built {
                 self.ensure_pad_safe(func);
             }
-            if self.pad_safe[pad as usize] == 0 {
+            if self.block_info[pad as usize].pad_safe == 0 {
                 return None;
             }
             if self.invoke_pads.len() > 1 {
@@ -4597,8 +5223,7 @@ impl Allocator {
         let idx = preg.index();
         let mut cost = if self.call_clobber_set.contains(preg) { call_cost? } else { 0 };
         if self.clobber_end[idx] >= self.current_slice()[0].0 {
-            cost = cost
-                .saturating_add(self.points_save_cost_no_invokes(self.clobber_points[idx].as_slice(), self.clobber_cursor[idx] as usize)?);
+            cost = cost.saturating_add(self.points_save_cost_no_invokes(self.clobber_slice(idx), self.clobber_cursor[idx] as usize)?);
         }
         Some(cost)
     }
@@ -4617,10 +5242,10 @@ impl Allocator {
         let first_from = self.current_slice()[0].0;
         let cur_len = self.current_slice().len();
         let p_idx = preg.index();
-        if self.clobber_points[p_idx].last().is_some_and(|last| last.0 >= first_from) {
+        if self.clobber_slice(p_idx).last().is_some_and(|last| last.0 >= first_from) {
             for ci in 0..cur_len {
                 let (from, to) = self.current_slice()[ci];
-                let points = self.clobber_points[p_idx].as_slice();
+                let points = self.clobber_slice(p_idx);
                 let mut at = points.partition_point(|point| point.0 < from);
                 while at < points.len() && points[at].0 <= to {
                     let (position, inst) = points[at];
@@ -4650,13 +5275,13 @@ impl Allocator {
                                 break;
                             }
                             i += 1;
-                            if !self.current_contains(self.block_entry[pad as usize]) {
+                            if !self.current_contains(self.block_pos[pad as usize].0) {
                                 continue;
                             }
                             if !self.pad_safe_built {
                                 self.ensure_pad_safe(func);
                             }
-                            if self.pad_safe[pad as usize] == 0 || !self.block_cold.contains(pad as usize) {
+                            if self.block_info[pad as usize].pad_safe == 0 || !self.block_info[pad as usize].cold {
                                 return false;
                             }
                             if self.invoke_pads.len() > 1 {
@@ -4676,7 +5301,7 @@ impl Allocator {
         found
     }
 
-    fn record_saves(&mut self, vreg: VReg, preg: PReg) {
+    fn record_saves(&mut self, vreg: u32, preg: PReg) {
         let single = self.cur_is_tiny || self.all_single_range;
         let len = if single { 1 } else { self.cur_end - self.cur_start };
         let p_idx = preg.index();
@@ -4688,7 +5313,8 @@ impl Allocator {
                 self.ranges[self.cur_start + offset]
             };
             if self.clobber_end[p_idx] >= from {
-                let points = &self.clobber_points[p_idx];
+                let (cs, ce) = self.clobber_span[p_idx];
+                let points = &self.clobber_data[cs as usize..ce as usize];
                 let mut at = points.partition_point(|point| point.0 < from);
                 while at < points.len() && points[at].0 <= to {
                     self.call_saves.push((vreg, points[at].1));
@@ -4719,7 +5345,7 @@ impl Allocator {
                     evictable = false;
                     break;
                 }
-                cost = cost.saturating_add(self.weight[owner]);
+                cost = cost.saturating_add(self.weight[owner as usize]);
             }
             if evictable && best.is_none_or(|(lowest, _)| cost < lowest) {
                 best = Some((cost, preg));
@@ -4749,31 +5375,28 @@ impl Allocator {
 
     fn scan<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
         let vreg_count = func.vreg_classes.len();
-        reset_indexed(&mut self.homes, vreg_count, Home::Unassigned);
+        ensure_cap(&mut self.homes, vreg_count, 128);
+        reset(&mut self.homes, vreg_count, Home::Unassigned);
         if self.has_hints {
             if self.dyn_hint.len() < vreg_count {
-                self.dyn_hint.resize(vreg_count, PREG_NONE);
-            }
-            if self.dyn_hint_weight.len() < vreg_count {
-                self.dyn_hint_weight.resize(vreg_count, 0);
+                self.dyn_hint.resize(vreg_count, (PREG_NONE, 0));
             }
             for &v in &self.dyn_hint_dirty {
-                self.dyn_hint[v] = PREG_NONE;
-                self.dyn_hint_weight[v] = 0;
+                self.dyn_hint[v as usize] = (PREG_NONE, 0);
             }
             self.dyn_hint_dirty.clear();
         }
         self.regular.clear();
         let mut sorted = true;
         let mut prev_s = 0u32;
-        for vreg in func.vreg_classes.indices() {
-            let s = self.start[vreg];
+        for vreg in 0..vreg_count {
+            let s = self.span[vreg].0;
             if s != POSITION_NONE {
                 if s < prev_s {
                     sorted = false;
                 }
                 prev_s = s;
-                self.regular.push((s, vreg));
+                self.regular.push((s, vreg as u32));
             }
         }
         if !sorted {
@@ -4865,16 +5488,16 @@ impl Allocator {
         }
     }
 
-    fn hinted(&self, vreg: VReg, class: RegClass) -> ([Option<PReg>; 4], Option<PReg>) {
+    fn hinted(&self, vreg: u32, class: RegClass) -> ([Option<PReg>; 4], Option<(PReg, u32)>) {
         let mut out = [None; 4];
-        let h = self.hints[vreg];
+        let h = self.hints[vreg as usize];
         if h.preg != PREG_NONE {
             let preg = PReg::from_index(h.preg as usize);
             if preg.class() == class {
                 out[0] = Some(preg);
             }
         }
-        let mut dyn_fallback: Option<PReg> = None;
+        let mut dyn_fallback: Option<(PReg, u32)> = None;
         let mut dyn_best_weight: u32 = 0;
         let entry_other = if self.multi_block { h.entry } else { VREG_NONE };
         for (slot, other, w) in [
@@ -4883,17 +5506,21 @@ impl Allocator {
             (3usize, entry_other, h.entry_weight),
         ] {
             if other != VREG_NONE {
-                match self.homes[other] {
+                match self.homes[other as usize] {
                     Home::Reg(preg) if preg.class() == class => {
                         out[slot] = Some(preg);
                     }
                     Home::Unassigned if w > dyn_best_weight => {
-                        let dh = self.dyn_hint[other];
-                        let p_byte = if dh != PREG_NONE { dh } else { self.hints[other].preg };
+                        let (dh, dh_w) = self.dyn_hint[other as usize];
+                        let (p_byte, pw) = if dh != PREG_NONE {
+                            (dh, w.min(dh_w))
+                        } else {
+                            (self.hints[other as usize].preg, w.min(self.hints[other as usize].preg_weight))
+                        };
                         if p_byte != PREG_NONE {
                             let preg = PReg::from_index(p_byte as usize);
                             if preg.class() == class {
-                                dyn_fallback = Some(preg);
+                                dyn_fallback = Some((preg, pw));
                                 dyn_best_weight = w;
                             }
                         }
@@ -4902,13 +5529,11 @@ impl Allocator {
                 }
             }
         }
-        if dyn_fallback.is_none() {
-            let self_dh = self.dyn_hint[vreg];
-            if self_dh != PREG_NONE {
-                let preg = PReg::from_index(self_dh as usize);
-                if preg.class() == class {
-                    dyn_fallback = Some(preg);
-                }
+        let (self_dh, self_dh_w) = self.dyn_hint[vreg as usize];
+        if self_dh != PREG_NONE && (dyn_fallback.is_none() || self_dh_w > dyn_best_weight) {
+            let preg = PReg::from_index(self_dh as usize);
+            if preg.class() == class {
+                dyn_fallback = Some((preg, self_dh_w));
             }
         }
         if out[1].is_some() || out[2].is_some() {
@@ -4973,9 +5598,9 @@ impl Allocator {
         self.current_crosses_call = false;
     }
 
-    fn allocate_regular<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation, vreg: VReg, from: u32) {
-        let to = self.end[vreg];
-        let class = func.vreg_classes[vreg];
+    fn allocate_regular<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation, vreg: u32, from: u32) {
+        let to = self.span[vreg as usize].1;
+        let class = func.vreg_classes[VReg(vreg)];
         let order = &env.order[class.index()];
         let order_set = self.order_sets[class.index()];
         let first_to = if self.vreg_is_single(vreg) {
@@ -4995,10 +5620,10 @@ impl Allocator {
             self.update_current_crosses_call(from, first_to);
         }
         let mut hints = [None; 4];
-        let mut partner: Option<VReg> = None;
+        let mut partner: Option<u32> = None;
         let mut partner_weight = 0u32;
-        if self.has_hints && !self.hints[vreg].is_empty() {
-            let h = self.hints[vreg];
+        if self.has_hints && !self.hints[vreg as usize].is_empty() {
+            let h = self.hints[vreg as usize];
             let pure_preg = h.param == VREG_NONE && h.vreg == VREG_NONE && h.entry == VREG_NONE;
             if pure_preg {
                 if h.preg != PREG_NONE {
@@ -5011,7 +5636,7 @@ impl Allocator {
                         hints[0] = Some(preg);
                     }
                 }
-                let self_dh = self.dyn_hint[vreg];
+                let self_dh = self.dyn_hint[vreg as usize].0;
                 if self_dh != PREG_NONE {
                     let preg = PReg::from_index(self_dh as usize);
                     if preg.class() == class && order_set.contains(preg) && self.free_for(preg) {
@@ -5021,7 +5646,7 @@ impl Allocator {
                 }
                 if self.any_cold_block && hints[0].is_some() {
                     self.ensure_use_weight(func);
-                    let own_uses = self.use_weight[vreg];
+                    let own_uses = self.use_weight[vreg as usize];
                     if own_uses >= HOT_BASE_WEIGHT * 2
                         && let Some(preg) = hints[0]
                         && !self.union_conflict(preg)
@@ -5038,12 +5663,12 @@ impl Allocator {
             } else {
                 let p = h.param;
                 let v = h.vreg;
-                let pw = if p != VREG_NONE && self.homes[p] == Home::Unassigned && self.start[p] != POSITION_NONE {
+                let pw = if p != VREG_NONE && self.homes[p as usize] == Home::Unassigned && self.span[p as usize].0 != POSITION_NONE {
                     h.param_weight
                 } else {
                     0
                 };
-                let vw = if v != VREG_NONE && self.homes[v] == Home::Unassigned && self.start[v] != POSITION_NONE {
+                let vw = if v != VREG_NONE && self.homes[v as usize] == Home::Unassigned && self.span[v as usize].0 != POSITION_NONE {
                     h.vreg_weight
                 } else {
                     0
@@ -5083,16 +5708,34 @@ impl Allocator {
                     self.assign(vreg, preg, first_to);
                     return;
                 }
-                if let Some(preg) = dyn_fallback
+                if let Some((preg, fb_weight)) = dyn_fallback
                     && order_set.contains(preg)
                     && self.free_for(preg)
                 {
-                    self.assign(vreg, preg, first_to);
-                    return;
+                    let mut accept = true;
+                    if partner_weight >= fb_weight.saturating_mul(4)
+                        && let Some(part) = partner
+                    {
+                        let part_hot = if self.any_cold_block {
+                            self.vreg_crosses_hot_call_cached(part)
+                        } else {
+                            self.vreg_crosses_any_call_cached(part)
+                        };
+                        if (part_hot && self.call_clobber_set.contains(preg))
+                            || self.vreg_union_conflict(part, preg)
+                            || !self.vreg_accepts_preg_no_calls(part, preg)
+                        {
+                            accept = false;
+                        }
+                    }
+                    if accept {
+                        self.assign(vreg, preg, first_to);
+                        return;
+                    }
                 }
                 if self.any_cold_block && hints.iter().any(Option::is_some) {
                     self.ensure_use_weight(func);
-                    let own_uses = self.use_weight[vreg];
+                    let own_uses = self.use_weight[vreg as usize];
                     if own_uses >= HOT_BASE_WEIGHT * 2 {
                         for preg in hints.into_iter().flatten() {
                             if order_set.contains(preg)
@@ -5112,9 +5755,9 @@ impl Allocator {
             }
         }
         let avoid_preg = if self.has_avoid_hints {
-            let av = self.avoid_vreg[vreg];
+            let av = self.avoid_vreg[vreg as usize];
             if av != VREG_NONE {
-                match self.homes[av] {
+                match self.homes[av as usize] {
                     Home::Reg(p) if p.class() == class => Some(p),
                     _ => None,
                 }
@@ -5136,8 +5779,8 @@ impl Allocator {
                 self.vreg_crosses_any_call_cached(partner)
             };
             let partner_single = self.vreg_is_single(partner);
-            let partner_from = self.start[partner];
-            let partner_to = self.end[partner];
+            let partner_from = self.span[partner as usize].0;
+            let partner_to = self.span[partner as usize].1;
             let partner_after_cur = partner_single && partner_from != POSITION_NONE && partner_from >= from;
             let mut first_free: Option<PReg> = None;
             if skip_clobbered {
@@ -5400,8 +6043,9 @@ impl Allocator {
             }
         }
         self.ensure_weights(func);
-        let own_uses = self.use_weight[vreg];
-        let own_weight = self.weight[vreg];
+        let own_uses = self.use_weight[vreg as usize];
+        let own_weight = self.weight[vreg as usize];
+        let own_depth = self.vreg_max_depth[vreg as usize];
         let own_len = if self.vreg_is_single(vreg) {
             u64::from(to - from) + 1
         } else {
@@ -5422,7 +6066,7 @@ impl Allocator {
             let limit = best_evict.map_or(own_weight, |(lowest, _, _, _, _)| lowest.saturating_add(1));
             if self.active_end[p_idx] >= from {
                 let owner = self.active_owner[p_idx];
-                if owner == OWNER_TINY || (owner != VREG_NONE && self.weight[owner] >= limit) {
+                if owner == OWNER_TINY || (owner != VREG_NONE && self.weight[owner as usize] >= limit) {
                     continue;
                 }
             }
@@ -5516,13 +6160,18 @@ impl Allocator {
                     evictable = false;
                     break;
                 }
-                cost = cost.saturating_add(self.weight[owner]);
-                raw_cost = raw_cost.saturating_add(self.use_weight[owner]);
+                cost = cost.saturating_add(self.weight[owner as usize]);
+                let oidx = owner as usize;
+                if self.vreg_max_depth[oidx] > own_depth && self.remat_def[oidx] == INST_NONE && self.use_weight[oidx] > own_uses {
+                    evictable = false;
+                    break;
+                }
+                raw_cost = raw_cost.saturating_add(self.use_weight[oidx]);
                 if cost >= limit {
                     evictable = false;
                     break;
                 }
-                if check_mod && self.vreg_has_mod[owner] != 0 {
+                if check_mod && self.vreg_has_mod[owner as usize] != 0 {
                     if !self.refs_built {
                         self.ensure_refs(func);
                     }
@@ -5565,67 +6214,119 @@ impl Allocator {
     }
 
     #[inline(always)]
-    fn preg_hint_reserved(&self, idx: usize, vreg: VReg, from: u32, to: u32) -> bool {
+    fn preg_hint_reserved(&self, idx: usize, vreg: u32, from: u32, to: u32) -> bool {
         if (self.hint_reserve_mask & (1u64 << idx)) == 0 {
             return false;
         }
         let owner = self.hint_reserve_vreg[idx];
         owner != VREG_NONE
             && owner != vreg
-            && self.homes[owner] == Home::Unassigned
+            && self.homes[owner as usize] == Home::Unassigned
             && from <= self.hint_reserve_to[idx]
             && self.hint_reserve_from[idx] <= to
     }
 
     #[inline(always)]
-    fn reserve_hint_partner(&mut self, idx: usize, partner: VReg, weight: u32) {
-        let partner_from = self.start[partner];
-        if self.homes[partner] == Home::Unassigned
+    fn reserve_hint_partner(&mut self, idx: usize, partner: u32, weight: u32) {
+        let partner_idx = partner as usize;
+        let partner_from = self.span[partner_idx].0;
+        if self.homes[partner_idx] == Home::Unassigned
             && partner_from != POSITION_NONE
             && partner_from > self.now
             && weight >= (HOT_BASE_WEIGHT as u32).saturating_mul(4)
         {
             self.hint_reserve_vreg[idx] = partner;
             self.hint_reserve_from[idx] = partner_from;
-            self.hint_reserve_to[idx] = self.end[partner];
+            self.hint_reserve_to[idx] = self.span[partner_idx].1;
             self.hint_reserve_mask |= 1u64 << idx;
         }
     }
 
     #[inline(always)]
-    fn assign(&mut self, vreg: VReg, preg: PReg, to: u32) {
-        assert!(self.homes[vreg] == Home::Unassigned);
-        self.homes[vreg] = Home::Reg(preg);
+    fn assign(&mut self, vreg: u32, preg: PReg, to: u32) {
+        assert!(self.homes[vreg as usize] == Home::Unassigned);
+        self.homes[vreg as usize] = Home::Reg(preg);
         let idx = preg.index();
         if self.hint_reserve_vreg[idx] == vreg {
             self.hint_reserve_vreg[idx] = VREG_NONE;
             self.hint_reserve_mask &= !(1u64 << idx);
         }
         if self.has_hints {
-            let h = self.hints[vreg];
             let p_idx = idx as u8;
-            if h.param != VREG_NONE && h.param_weight > self.dyn_hint_weight[h.param] {
-                if self.dyn_hint[h.param] == PREG_NONE {
+            let h = self.hints[vreg as usize];
+            if h.param != VREG_NONE && h.param_weight > self.dyn_hint[h.param as usize].1 {
+                if self.dyn_hint[h.param as usize].0 == PREG_NONE {
                     self.dyn_hint_dirty.push(h.param);
                 }
-                self.dyn_hint[h.param] = p_idx;
-                self.dyn_hint_weight[h.param] = h.param_weight;
+                self.dyn_hint[h.param as usize] = (p_idx, h.param_weight);
                 self.reserve_hint_partner(idx, h.param, h.param_weight);
             }
-            if h.vreg != VREG_NONE && h.vreg_weight > self.dyn_hint_weight[h.vreg] {
-                if self.dyn_hint[h.vreg] == PREG_NONE {
+            if h.vreg != VREG_NONE && h.vreg_weight > self.dyn_hint[h.vreg as usize].1 {
+                if self.dyn_hint[h.vreg as usize].0 == PREG_NONE {
                     self.dyn_hint_dirty.push(h.vreg);
                 }
-                self.dyn_hint[h.vreg] = p_idx;
-                self.dyn_hint_weight[h.vreg] = h.vreg_weight;
+                self.dyn_hint[h.vreg as usize] = (p_idx, h.vreg_weight);
                 self.reserve_hint_partner(idx, h.vreg, h.vreg_weight);
             }
-            if h.entry != VREG_NONE && h.entry_weight > self.dyn_hint_weight[h.entry] {
-                if self.dyn_hint[h.entry] == PREG_NONE {
+            if h.entry != VREG_NONE && h.entry_weight > self.dyn_hint[h.entry as usize].1 {
+                if self.dyn_hint[h.entry as usize].0 == PREG_NONE {
                     self.dyn_hint_dirty.push(h.entry);
                 }
-                self.dyn_hint[h.entry] = p_idx;
-                self.dyn_hint_weight[h.entry] = h.entry_weight;
+                self.dyn_hint[h.entry as usize] = (p_idx, h.entry_weight);
+            }
+            if self.has_copy_adj {
+                let adj_s = self.copy_adj_start[vreg as usize] as usize;
+                let adj_e = self.copy_adj_start[vreg as usize + 1] as usize;
+                if adj_s < adj_e {
+                    let v_single = self.vreg_is_single(vreg);
+                    let (v_from, v_to) = self.span[vreg as usize];
+                    let check_call = !self.call_clobbers.is_empty() && self.call_clobber_set.contains(preg);
+                    let mut queue = [(0u32, 0u32, 0u8); DYN_HINT_QUEUE_CAP];
+                    queue[0] = (vreg, u32::MAX, 0);
+                    let mut q_head = 0usize;
+                    let mut q_tail = 1usize;
+                    while q_head < q_tail {
+                        let (cur, cur_w, hop) = queue[q_head];
+                        q_head += 1;
+                        let ns = self.copy_adj_start[cur as usize] as usize;
+                        let ne = self.copy_adj_start[cur as usize + 1] as usize;
+                        for edge_i in ns..ne {
+                            let (nb, edge_w) = self.copy_adj[edge_i];
+                            if nb == vreg || self.homes[nb as usize] != Home::Unassigned {
+                                continue;
+                            }
+                            let next_w = cur_w.min(edge_w).saturating_sub(u32::from(hop));
+                            let (nb_from, nb_to) = self.span[nb as usize];
+                            if nb_from == POSITION_NONE {
+                                continue;
+                            }
+                            if v_single && self.vreg_is_single(nb) && v_from <= nb_to && nb_from <= v_to {
+                                continue;
+                            }
+                            if check_call && self.vreg_crosses_hot_call_cached(nb) {
+                                continue;
+                            }
+                            if (self.fixed_end[idx] >= nb_from || self.clobber_end[idx] >= nb_from)
+                                && !self.vreg_accepts_preg_no_calls(nb, preg)
+                            {
+                                continue;
+                            }
+                            let updated = if next_w > self.dyn_hint[nb as usize].1 {
+                                if self.dyn_hint[nb as usize].0 == PREG_NONE {
+                                    self.dyn_hint_dirty.push(nb);
+                                }
+                                self.dyn_hint[nb as usize] = (p_idx, next_w);
+                                true
+                            } else {
+                                hop == 0 && self.dyn_hint[nb as usize] == (p_idx, next_w)
+                            };
+                            if updated && hop + 1 < DYN_HINT_MAX_HOPS && q_tail < DYN_HINT_QUEUE_CAP {
+                                queue[q_tail] = (nb, next_w, hop + 1);
+                                q_tail += 1;
+                            }
+                        }
+                    }
+                }
             }
         }
         self.union_touched.insert(preg);
@@ -5636,12 +6337,12 @@ impl Allocator {
         }
     }
 
-    fn straddles(&self, vreg: VReg, now: u32) -> bool {
-        if (now & 1) == 0 || self.vreg_has_mod[vreg] == 0 {
+    fn straddles(&self, vreg: u32, now: u32) -> bool {
+        if (now & 1) == 0 || self.vreg_has_mod[vreg as usize] == 0 {
             return false;
         }
-        let first = self.refs_start[vreg.index()] as usize;
-        let last = self.refs_start[vreg.index() + 1] as usize;
+        let first = self.refs_start[vreg as usize] as usize;
+        let last = self.refs_start[vreg as usize + 1] as usize;
         let count = last - first;
         if count > 8 {
             let at = self.refs[first..last].partition_point(|&op_idx| self.operand_positions(op_idx as usize).1 < now);
@@ -5660,30 +6361,24 @@ impl Allocator {
         false
     }
 
-    fn spill_slot(&mut self, class: RegClass, from: u32, to: u32, out: &mut Allocation) -> u32 {
-        for (index, entry) in self.slot_ends.iter_mut().enumerate() {
-            if entry.0 == class && entry.1 < from {
-                entry.1 = to;
-                return index as u32;
-            }
-        }
+    fn spill_slot(&mut self, class: RegClass, _from: u32, to: u32, out: &mut Allocation) -> u32 {
         self.slot_ends.push((class, to));
         out.spill_slots = self.slot_ends.len() as u32;
         self.slot_ends.len() as u32 - 1
     }
 
-    fn spill<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation, vreg: VReg, now: u32) {
+    fn spill<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation, vreg: u32, now: u32) {
         if !self.refs_built {
             self.ensure_refs(func);
         }
-        let class = func.vreg_classes[vreg];
-        let held = match self.homes[vreg] {
+        let class = func.vreg_classes[VReg(vreg)];
+        let held = match self.homes[vreg as usize] {
             Home::Reg(preg) => Some(preg),
             Home::Unassigned => None,
             Home::Spilled { .. } => unreachable!("a vreg is spilled once"),
         };
         if let Some(preg) = held {
-            self.last_tiny_preg[vreg] = preg.index() as u8;
+            self.last_tiny_preg[vreg as usize] = preg.index() as u8;
             let p_idx = preg.index();
             if self.active_owner[p_idx] == vreg {
                 self.active_end[p_idx] = 0;
@@ -5709,12 +6404,22 @@ impl Allocator {
                 self.refresh_next_busy(p_idx);
             }
         }
-        let slot = self.spill_slot(class, self.start[vreg], self.end[vreg], out);
-        self.homes[vreg] = Home::Spilled { slot };
-        let first = self.refs_start[vreg.index()] as usize;
-        let last = self.refs_start[vreg.index() + 1] as usize;
+        let remat = self.remat_def[vreg as usize];
+        let slot = if remat != INST_NONE {
+            out.remat_defs.push(remat);
+            REMAT_SLOT_BASE | remat
+        } else {
+            self.spill_slot(class, self.span[vreg as usize].0, self.span[vreg as usize].1, out)
+        };
+        self.homes[vreg as usize] = Home::Spilled { slot };
+        let first = self.refs_start[vreg as usize] as usize;
+        let last = self.refs_start[vreg as usize + 1] as usize;
         for index in first..last {
             let operand = self.refs[index];
+            if remat != INST_NONE && self.operands[operand as usize].kind == OperandKind::Def {
+                self.operand_pregs[operand as usize] = if class == RegClass::Int { 0 } else { 16 };
+                continue;
+            }
             let (from, to) = self.operand_positions(operand as usize);
             if from < now {
                 assert!(to < now, "victims never straddle the split position");
@@ -5775,7 +6480,7 @@ impl Allocator {
             unreachable!("tiny intervals belong to vregs");
         };
         let class = func.vreg_classes[vreg];
-        let Home::Spilled { slot } = self.homes[vreg] else {
+        let Home::Spilled { slot } = self.homes[vreg.index()] else {
             unreachable!("tiny intervals belong to spilled vregs");
         };
         let order = &env.order[class.index()];
@@ -5813,7 +6518,7 @@ impl Allocator {
             };
             let other_preg = match other {
                 Some(Reg::Physical(p)) => Some(p),
-                Some(Reg::Virtual(u)) => match self.homes[u] {
+                Some(Reg::Virtual(u)) => match self.homes[u.index()] {
                     Home::Reg(p) => Some(p),
                     Home::Spilled { .. } => {
                         let s = self.operand_starts[inst as usize] as usize;
@@ -5847,7 +6552,7 @@ impl Allocator {
                 }
                 match op.reg {
                     Reg::Physical(p) => def_mask.insert(p),
-                    Reg::Virtual(u) => match self.homes[u] {
+                    Reg::Virtual(u) => match self.homes[u.index()] {
                         Home::Reg(p) => def_mask.insert(p),
                         Home::Spilled { .. } => {
                             let placed = self.operand_pregs[op_idx];
@@ -5861,7 +6566,7 @@ impl Allocator {
             }
         }
         if chosen.is_none() && kind == OperandKind::Use {
-            let last_p = self.last_tiny_preg[vreg];
+            let last_p = self.last_tiny_preg[vreg.index()];
             if last_p != PREG_NONE {
                 let preg = PReg::from_index(last_p as usize);
                 if preg.class() == class && order_set.contains(preg) && self.free_for(preg) {
@@ -5870,7 +6575,7 @@ impl Allocator {
             }
         }
         if chosen.is_none() && self.has_hints {
-            let hint = self.hints[vreg].preg;
+            let hint = self.hints[vreg.index()].preg;
             if hint != PREG_NONE {
                 let preg = PReg::from_index(hint as usize);
                 if preg.class() == class
@@ -5927,7 +6632,7 @@ impl Allocator {
             chosen = Some(preg);
         }
         let preg = chosen.expect("chosen");
-        self.last_tiny_preg[vreg] = if kind == OperandKind::Use && def_mask.contains(preg) {
+        self.last_tiny_preg[vreg.index()] = if kind == OperandKind::Use && def_mask.contains(preg) {
             PREG_NONE
         } else {
             preg.index() as u8
@@ -5945,7 +6650,7 @@ impl Allocator {
         let mut write = 0usize;
         for read in 0..saves.len() {
             let (vreg, inst) = saves[read];
-            if matches!(self.homes[vreg], Home::Reg(_)) {
+            if matches!(self.homes[vreg as usize], Home::Reg(_)) {
                 saves[write] = (vreg, inst);
                 write += 1;
             }
@@ -5968,7 +6673,7 @@ impl Allocator {
                         let mut ip = self.invoke_pads.partition_point(|e| e.0 < pos);
                         while ip < self.invoke_pads.len() && self.invoke_pads[ip].0 == pos {
                             let pad = self.invoke_pads[ip].1;
-                            if self.vreg_contains_pos(vreg, self.block_entry[pad as usize]) && !self.vreg_reload_pads.contains(&pad) {
+                            if self.vreg_contains_pos(vreg, self.block_pos[pad as usize].0) && !self.vreg_reload_pads.contains(&pad) {
                                 self.vreg_reload_pads.push(pad);
                             }
                             ip += 1;
@@ -5976,12 +6681,27 @@ impl Allocator {
                         si += 1;
                     }
                     if !self.vreg_reload_pads.is_empty()
-                        && let Home::Reg(preg) = self.homes[vreg]
+                        && let Home::Reg(preg) = self.homes[vreg as usize]
                     {
-                        let class = func.vreg_classes[vreg];
-                        let slot = out.spill_slots;
-                        out.spill_slots += 1;
-                        self.slot_ends.push((class, POSITION_NONE));
+                        let class = func.vreg_classes[VReg(vreg)];
+                        let remat = self.remat_def[vreg as usize];
+                        let slot = if remat != INST_NONE {
+                            REMAT_SLOT_BASE | remat
+                        } else {
+                            let s = out.spill_slots;
+                            out.spill_slots += 1;
+                            self.slot_ends.push((class, POSITION_NONE));
+                            if self.vreg_is_single(vreg) {
+                                self.slot_extra_ivs
+                                    .push((s, self.span[vreg as usize].0, self.span[vreg as usize].1));
+                            } else {
+                                let range = self.vreg_ranges(vreg);
+                                for &(a, b) in &self.ranges[range] {
+                                    self.slot_extra_ivs.push((s, a, b));
+                                }
+                            }
+                            s
+                        };
                         self.vreg_dedicated_slots.push((vreg, slot));
                         if !skip_restore {
                             for &pad in &self.vreg_reload_pads {
@@ -5998,8 +6718,6 @@ impl Allocator {
                     }
                 }
             }
-            let mut runs = std::mem::take(&mut self.save_slot_ends);
-            runs.clear();
             let mut runs_buf = std::mem::take(&mut self.save_runs);
             runs_buf.clear();
             let mut sub_runs = std::mem::take(&mut self.save_sub_runs);
@@ -6020,8 +6738,8 @@ impl Allocator {
                         if !self.refs_built {
                             self.ensure_refs(func);
                         }
-                        let ref_first = self.refs_start[vreg.index()] as usize;
-                        let ref_last = self.refs_start[vreg.index() + 1] as usize;
+                        let ref_first = self.refs_start[vreg as usize] as usize;
+                        let ref_last = self.refs_start[vreg as usize + 1] as usize;
                         let at = self.refs[ref_first..ref_last].partition_point(|&op_idx| self.operand_inst[op_idx as usize] <= cur_last);
                         if at >= ref_last - ref_first || self.operand_inst[self.refs[ref_first + at] as usize] > next_inst {
                             mode = 1;
@@ -6064,10 +6782,10 @@ impl Allocator {
             }
             runs_buf.sort_unstable();
             for &(first_inst, last_inst, vreg, sub_start, sub_end) in &runs_buf {
-                let Home::Reg(preg) = self.homes[vreg] else {
+                let Home::Reg(preg) = self.homes[vreg as usize] else {
                     continue;
                 };
-                let class = func.vreg_classes[vreg];
+                let class = func.vreg_classes[VReg(vreg)];
                 let from_pos = use_position(first_inst, self.inst_block_of(first_inst)) + 1;
                 let to_pos = use_position(last_inst, self.inst_block_of(last_inst)) + 1;
                 let dedicated = if self.vreg_dedicated_slots.is_empty() {
@@ -6075,30 +6793,29 @@ impl Allocator {
                 } else {
                     self.vreg_dedicated_slots.iter().find(|&&(v, _)| v == vreg).map(|&(_, s)| s)
                 };
-                let slot = if let Some(s) = dedicated {
+                let remat = self.remat_def[vreg as usize];
+                let slot = if remat != INST_NONE {
+                    REMAT_SLOT_BASE | remat
+                } else if let Some(s) = dedicated {
+                    self.slot_extra_ivs.push((s, from_pos, to_pos));
                     s
-                } else if let Some(entry) = runs.iter_mut().find(|e| e.0 == class && e.1 < from_pos) {
-                    entry.1 = to_pos;
-                    entry.2
-                } else if let Some((idx, entry)) = self.slot_ends.iter_mut().enumerate().find(|(_, e)| e.0 == class && e.1 < from_pos) {
-                    entry.1 = POSITION_NONE;
-                    runs.push((class, to_pos, idx as u32));
-                    idx as u32
                 } else {
                     let s = out.spill_slots;
                     out.spill_slots += 1;
                     self.slot_ends.push((class, POSITION_NONE));
-                    runs.push((class, to_pos, s));
+                    self.slot_extra_ivs.push((s, from_pos, to_pos));
                     s
                 };
-                out.edits.push(Edit {
-                    inst: first_inst,
-                    after: false,
-                    stage: EDIT_STAGE_CALL_SAVE,
-                    class,
-                    from: Location::Reg(preg),
-                    to: Location::Slot(slot),
-                });
+                if remat == INST_NONE {
+                    out.edits.push(Edit {
+                        inst: first_inst,
+                        after: false,
+                        stage: EDIT_STAGE_CALL_SAVE,
+                        class,
+                        from: Location::Reg(preg),
+                        to: Location::Slot(slot),
+                    });
+                }
                 if !skip_restore {
                     for &restore_inst in &sub_runs[sub_start as usize..sub_end as usize] {
                         out.edits.push(Edit {
@@ -6116,7 +6833,6 @@ impl Allocator {
             sub_runs.clear();
             self.save_runs = runs_buf;
             self.save_sub_runs = sub_runs;
-            self.save_slot_ends = runs;
         }
         saves.clear();
         self.call_saves = saves;
@@ -6124,46 +6840,50 @@ impl Allocator {
 
     fn finish_operands<I: MachInst>(&mut self, _func: &MachFunction<I>, out: &mut Allocation) {
         out.operand_pregs.clear();
-        out.operand_pregs.reserve(self.operands.len());
-        let mut used_mask = out.used.0;
+        let homes = &self.homes;
         if !self.refs_built {
-            for operand in &self.operands {
+            out.operand_pregs.extend(self.operands.iter().map(|operand| match operand.reg {
+                Reg::Physical(preg) => preg,
+                Reg::Virtual(vreg) => match homes[vreg.index()] {
+                    Home::Reg(preg) => preg,
+                    _ => unreachable!("every referenced vreg is allocated"),
+                },
+            }));
+            out.used.0 |= self.union_touched.0;
+            return;
+        }
+        let mut used_mask = out.used.0;
+        {
+            let op_pregs = &self.operand_pregs;
+            out.operand_pregs.extend(self.operands.iter().enumerate().map(|(index, operand)| {
                 let preg = match operand.reg {
                     Reg::Physical(preg) => preg,
-                    Reg::Virtual(vreg) => match self.homes[vreg] {
-                        Home::Reg(preg) => preg,
-                        _ => unreachable!("every referenced vreg is allocated"),
-                    },
-                };
-                used_mask |= 1u64 << preg.index();
-                out.operand_pregs.push(preg);
-            }
-        } else {
-            for (index, operand) in self.operands.iter().enumerate() {
-                let preg = match operand.reg {
-                    Reg::Physical(preg) => preg,
-                    Reg::Virtual(vreg) => match self.homes[vreg] {
+                    Reg::Virtual(vreg) => match homes[vreg.index()] {
                         Home::Reg(preg) => {
-                            assert!(self.operand_pregs[index] == PREG_NONE);
+                            assert!(op_pregs[index] == PREG_NONE);
                             preg
                         }
-                        Home::Spilled { .. } => {
-                            let placed = self.operand_pregs[index];
+                        Home::Spilled { slot } => {
+                            let placed = op_pregs[index];
                             assert!(placed != PREG_NONE, "every spilled operand got a register");
-                            PReg::from_index(placed as usize)
+                            let preg = PReg::from_index(placed as usize);
+                            if is_remat_slot(slot).is_some() && operand.kind == OperandKind::Def {
+                                return preg;
+                            }
+                            preg
                         }
                         Home::Unassigned => unreachable!("every referenced vreg is allocated"),
                     },
                 };
                 used_mask |= 1u64 << preg.index();
-                out.operand_pregs.push(preg);
-            }
+                preg
+            }));
         }
         out.used.0 = used_mask;
     }
 
-    fn location(&self, vreg: VReg) -> Location {
-        match self.homes[vreg] {
+    fn location(&self, vreg: u32) -> Location {
+        match self.homes[vreg as usize] {
             Home::Reg(preg) => Location::Reg(preg),
             Home::Spilled { slot } => Location::Slot(slot),
             Home::Unassigned => unreachable!("edge values are allocated"),
@@ -6176,7 +6896,7 @@ impl Allocator {
         }
         self.preg_vregs_start = [0; PREG_COUNT + 1];
         for &(_, vreg) in &self.regular {
-            if let Home::Reg(preg) = self.homes[vreg] {
+            if let Home::Reg(preg) = self.homes[vreg as usize] {
                 self.preg_vregs_start[preg.index() + 1] += 1;
             }
         }
@@ -6185,13 +6905,13 @@ impl Allocator {
         }
         let total = self.preg_vregs_start[PREG_COUNT] as usize;
         self.preg_vregs.clear();
-        self.preg_vregs.resize(total, (0, 0, VReg(0)));
+        self.preg_vregs.resize(total, (0, 0, 0));
         let mut cur = self.preg_vregs_start;
         for &(s, vreg) in &self.regular {
-            if let Home::Reg(preg) = self.homes[vreg] {
+            if let Home::Reg(preg) = self.homes[vreg as usize] {
                 let p = preg.index();
                 let pos = cur[p] as usize;
-                self.preg_vregs[pos] = (s, self.end[vreg], vreg);
+                self.preg_vregs[pos] = (s, self.span[vreg as usize].1, vreg);
                 cur[p] += 1;
             }
         }
@@ -6200,7 +6920,7 @@ impl Allocator {
 
     fn preg_free_at(&self, preg: PReg, from: u32, to: u32, target_entry: u32) -> bool {
         let p_idx = preg.index();
-        let fixed = &self.fixed[p_idx];
+        let fixed = self.fixed_slice(p_idx);
         let at = fixed.partition_point(|range| range.1 < from);
         if at < fixed.len() && fixed[at].0 <= to {
             return false;
@@ -6230,7 +6950,68 @@ impl Allocator {
         true
     }
 
+    fn mark_edge_remats<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) -> bool {
+        if !self.has_any_remat {
+            return false;
+        }
+        let vreg_count = func.vreg_classes.len();
+        if self.edge_remat_stamp.len() < vreg_count {
+            self.edge_remat_stamp.resize(vreg_count, 0);
+        }
+        if self.edge_remat_epoch > u32::MAX - 4 {
+            self.edge_remat_stamp.fill(0);
+            self.edge_remat_epoch = 0;
+        }
+        let cand_stamp = self.edge_remat_epoch + 1;
+        let blocked_stamp = cand_stamp + 1;
+        self.edge_remat_epoch = blocked_stamp;
+        let mut any = false;
+        for block_index in 0..func.blocks.len() {
+            let edges = func.block_edges(block_index as u32);
+            for edge in edges {
+                let params = func.block_params(edge.block);
+                for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
+                    let a = arg.index();
+                    if self.edge_remat_stamp[a] == blocked_stamp {
+                        continue;
+                    }
+                    let param_home = self.homes[param.index()];
+                    let eligible = edges.len() == 1
+                        && self.remat_def[a] != INST_NONE
+                        && matches!(self.homes[a], Home::Reg(_))
+                        && (param_home == Home::Unassigned || self.location(param.0) != self.location(arg.0));
+                    if !eligible {
+                        self.edge_remat_stamp[a] = blocked_stamp;
+                    } else if param_home != Home::Unassigned {
+                        self.edge_remat_stamp[a] = cand_stamp;
+                        any = true;
+                    }
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+        for operand in &self.operands {
+            if let Reg::Virtual(vreg) = operand.reg
+                && operand.kind != OperandKind::Def
+            {
+                self.edge_remat_stamp[vreg.index()] = blocked_stamp;
+            }
+        }
+        let mut kept = false;
+        for &vreg_u32 in &self.remat_dirty {
+            let vreg = vreg_u32 as usize;
+            if self.edge_remat_stamp[vreg] == cand_stamp {
+                out.remat_defs.push(self.remat_def[vreg]);
+                kept = true;
+            }
+        }
+        kept
+    }
+
     fn edge_moves<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
+        let edge_remats = self.mark_edge_remats(func, out);
         for (block_index, block) in func.blocks.iter().enumerate() {
             let edges = func.block_edges(block_index as u32);
             if edges.len() != 1 {
@@ -6249,11 +7030,15 @@ impl Allocator {
                         continue;
                     }
                     assert!(func.vreg_classes[*arg] == class, "edge argument class matches its parameter");
-                    if self.homes[*param] == Home::Unassigned {
+                    if self.homes[param.index()] == Home::Unassigned {
                         continue;
                     }
-                    let from = self.location(*arg);
-                    let to = self.location(*param);
+                    let from = if edge_remats && self.edge_remat_stamp[arg.index()] == self.edge_remat_epoch - 1 {
+                        Location::Slot(REMAT_SLOT_BASE | self.remat_def[arg.index()])
+                    } else {
+                        self.location(arg.0)
+                    };
+                    let to = self.location(param.0);
                     if from != to {
                         self.edge_pending.push(Move { from, to });
                     }
@@ -6292,8 +7077,8 @@ impl Allocator {
                         None => {
                             self.ensure_preg_vregs();
                             let from = use_position(terminator, block_index as u32);
-                            let to = self.block_end[block_index];
-                            let target_entry = self.block_entry[edge.block as usize];
+                            let to = self.block_pos[block_index].1;
+                            let target_entry = self.block_pos[edge.block as usize].0;
                             let term_pregs = out.inst_pregs(terminator);
                             let usable = |preg: PReg| -> bool {
                                 !term_pregs.contains(&preg) && !forbidden.contains(preg) && self.preg_free_at(preg, from, to, target_entry)
@@ -6312,7 +7097,12 @@ impl Allocator {
                 if let Some(scratch) = used_scratch {
                     match scratch {
                         Location::Reg(preg) => out.used.insert(preg),
-                        Location::Slot(slot) if slot == out.spill_slots => out.spill_slots += 1,
+                        Location::Slot(slot) if slot == out.spill_slots => {
+                            out.spill_slots += 1;
+                            self.slot_ends.push((class, POSITION_NONE));
+                            self.slot_extra_ivs
+                                .push((slot, use_position(terminator, block_index as u32), self.block_pos[block_index].1));
+                        }
                         Location::Slot(_) => {}
                     }
                 }
@@ -6331,6 +7121,220 @@ impl Allocator {
             }
         }
     }
+
+    fn compact_spill_slots<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
+        let old_count = out.spill_slots as usize;
+        if old_count <= 1 {
+            return;
+        }
+        self.compact_used.clear();
+        self.compact_used.resize(old_count, 0);
+        self.compact_raw.clear();
+        for edit in &out.edits {
+            let block = self.inst_block_of(edit.inst);
+            let pos = use_position(edit.inst, block) + u32::from(edit.after);
+            if let Location::Slot(s) = edit.from
+                && is_remat_slot(s).is_none()
+            {
+                let si = s as usize;
+                self.compact_used[si] = 1;
+                self.compact_raw.push((s, pos, pos));
+            }
+            if let Location::Slot(s) = edit.to
+                && is_remat_slot(s).is_none()
+            {
+                let si = s as usize;
+                self.compact_used[si] = 1;
+                self.compact_raw.push((s, pos, pos));
+            }
+        }
+        for vreg in 0..func.vreg_classes.len() {
+            if let Home::Spilled { slot } = self.homes[vreg]
+                && is_remat_slot(slot).is_none()
+            {
+                let si = slot as usize;
+                if self.compact_used[si] == 0 {
+                    continue;
+                }
+                if self.vreg_is_single(vreg as u32) {
+                    if self.span[vreg].0 != POSITION_NONE {
+                        self.compact_raw.push((slot, self.span[vreg].0, self.span[vreg].1));
+                    }
+                } else {
+                    let range = self.vreg_ranges(vreg as u32);
+                    for &(a, b) in &self.ranges[range] {
+                        self.compact_raw.push((slot, a, b));
+                    }
+                }
+            }
+        }
+        if self.multi_block && !func.edge_args.is_empty() {
+            for (block_index, block) in func.blocks.iter().enumerate() {
+                let term = block.insts_end - 1;
+                let term_use = use_position(term, block_index as u32);
+                let term_end = self.block_pos[block_index].1;
+                for edge in func.block_edges(block_index as u32) {
+                    for (param, arg) in func.block_params(edge.block).iter().zip(func.edge_args_of(edge)) {
+                        if let Home::Spilled { slot } = self.homes[param.index()]
+                            && is_remat_slot(slot).is_none()
+                            && self.compact_used[slot as usize] != 0
+                        {
+                            self.compact_raw.push((slot, term_use, term_end));
+                        }
+                        if let Home::Spilled { slot } = self.homes[arg.index()]
+                            && is_remat_slot(slot).is_none()
+                            && self.compact_used[slot as usize] != 0
+                        {
+                            self.compact_raw.push((slot, term_use, term_end));
+                        }
+                    }
+                }
+            }
+        }
+        for &(slot, a, b) in &self.slot_extra_ivs {
+            let si = slot as usize;
+            if si < old_count && self.compact_used[si] != 0 {
+                self.compact_raw.push((slot, a, b));
+            }
+        }
+        self.compact_raw.sort_unstable();
+        self.compact_slot_ivs.clear();
+        self.compact_slot_span.clear();
+        self.compact_slot_span.resize(old_count, (0, 0));
+        self.compact_order.clear();
+        let raw_len = self.compact_raw.len();
+        let mut idx = 0usize;
+        while idx < raw_len {
+            let si = self.compact_raw[idx].0 as usize;
+            let start_pos = self.compact_slot_ivs.len() as u32;
+            let mut cur_a = self.compact_raw[idx].1;
+            let mut cur_b = self.compact_raw[idx].2;
+            let first = cur_a;
+            let mut span = 0u32;
+            idx += 1;
+            while idx < raw_len && self.compact_raw[idx].0 as usize == si {
+                let a = self.compact_raw[idx].1;
+                let b = self.compact_raw[idx].2;
+                if a <= cur_b.saturating_add(1) {
+                    if b > cur_b {
+                        cur_b = b;
+                    }
+                } else {
+                    self.compact_slot_ivs.push((cur_a, cur_b));
+                    span = span.saturating_add(cur_b.saturating_sub(cur_a).saturating_add(1));
+                    cur_a = a;
+                    cur_b = b;
+                }
+                idx += 1;
+            }
+            self.compact_slot_ivs.push((cur_a, cur_b));
+            span = span.saturating_add(cur_b.saturating_sub(cur_a).saturating_add(1));
+            let end_pos = self.compact_slot_ivs.len() as u32;
+            self.compact_slot_span[si] = (start_pos, end_pos);
+            self.compact_order.push((first, u32::MAX - span, si as u32));
+        }
+        self.compact_order.sort_unstable();
+        self.compact_remap.clear();
+        self.compact_remap.resize(old_count, 0);
+        self.compact_color_class.clear();
+        self.compact_color_ivs.clear();
+        self.compact_color_span.clear();
+        let mut color_count = 0usize;
+        for oi in 0..self.compact_order.len() {
+            let si = self.compact_order[oi].2 as usize;
+            let class = self.slot_ends[si].0;
+            let (ivs_start, ivs_end) = self.compact_slot_span[si];
+            let ivs = &self.compact_slot_ivs[ivs_start as usize..ivs_end as usize];
+            let mut chosen = None;
+            for ci in 0..color_count {
+                let (cs, ce) = self.compact_color_span[ci];
+                if self.compact_color_class[ci] == class
+                    && !sorted_intervals_overlap(&self.compact_color_ivs[cs as usize..ce as usize], ivs)
+                {
+                    chosen = Some(ci);
+                    break;
+                }
+            }
+            let ci = if let Some(ci) = chosen {
+                let (cs, ce) = self.compact_color_span[ci];
+                self.compact_merge_buf.clear();
+                merge_sorted_intervals(&self.compact_color_ivs[cs as usize..ce as usize], ivs, &mut self.compact_merge_buf);
+                let new_start = self.compact_color_ivs.len() as u32;
+                self.compact_color_ivs.extend_from_slice(&self.compact_merge_buf);
+                let new_end = self.compact_color_ivs.len() as u32;
+                self.compact_color_span[ci] = (new_start, new_end);
+                ci
+            } else {
+                let ci = color_count;
+                color_count += 1;
+                self.compact_color_class.push(class);
+                let new_start = self.compact_color_ivs.len() as u32;
+                self.compact_color_ivs.extend_from_slice(ivs);
+                let new_end = self.compact_color_ivs.len() as u32;
+                self.compact_color_span.push((new_start, new_end));
+                ci
+            };
+            self.compact_remap[si] = ci as u32;
+        }
+        for edit in &mut out.edits {
+            if let Location::Slot(s) = edit.from
+                && is_remat_slot(s).is_none()
+            {
+                edit.from = Location::Slot(self.compact_remap[s as usize]);
+            }
+            if let Location::Slot(s) = edit.to
+                && is_remat_slot(s).is_none()
+            {
+                edit.to = Location::Slot(self.compact_remap[s as usize]);
+            }
+        }
+        out.spill_slots = color_count as u32;
+    }
+}
+
+fn merge_sorted_intervals(a: &[(u32, u32)], b: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut push_merged = |iv: (u32, u32)| {
+        if let Some(last) = out.last_mut()
+            && iv.0 <= last.1.saturating_add(1)
+        {
+            if iv.1 > last.1 {
+                last.1 = iv.1;
+            }
+            return;
+        }
+        out.push(iv);
+    };
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            push_merged(a[i]);
+            i += 1;
+        } else {
+            push_merged(b[j]);
+            j += 1;
+        }
+    }
+    while i < a.len() {
+        push_merged(a[i]);
+        i += 1;
+    }
+    while j < b.len() {
+        push_merged(b[j]);
+        j += 1;
+    }
+}
+fn sorted_intervals_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a[i].1 < b[j].0 {
+            i += 1;
+        } else if b[j].1 < a[i].0 {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 fn track_held_slot(holds: &mut [u32; PREG_COUNT], edit: &Edit) {

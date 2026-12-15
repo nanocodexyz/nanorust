@@ -559,6 +559,7 @@ struct Emitter {
     block_start: IndexVec<Block, u32>,
     block_end: IndexVec<Block, u32>,
     live_list: Vec<(u32, Value)>,
+    call_sites_buf: Vec<CallSite>,
     fast_leaf: fast_x86::FastLeafState,
 }
 
@@ -696,6 +697,7 @@ impl Emitter {
             block_start: IndexVec::new(),
             block_end: IndexVec::new(),
             live_list: Vec::new(),
+            call_sites_buf: Vec::new(),
             fast_leaf: fast_x86::FastLeafState::new(),
         }
     }
@@ -3681,6 +3683,9 @@ impl Function<'_> {
             }
             InstData::Trap | InstData::Unreachable => e.put(Shape::Trap, 0, 0, [0; 4], 0, None),
             InstData::AtomicLoad { ty: Type::I128, addr, .. } => {
+                if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+                    return unsupported("wide atomic without cx16");
+                }
                 e.put(Shape::WideAtomicLoad, 0, 0, [self.v(addr), 0, result, 0], 0, None);
             }
             InstData::AtomicLoad { ty, addr, .. } => {
@@ -3688,6 +3693,9 @@ impl Function<'_> {
                 e.put(Shape::Load, 1, w, [self.v(addr), 0, result, 0], 0, None);
             }
             InstData::AtomicStore { args, .. } if self.ty(args[0]) == Type::I128 => {
+                if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+                    return unsupported("wide atomic without cx16");
+                }
                 e.put(Shape::WideAtomicStore, 0, 0, [self.v(args[1]), self.v(args[0]), 0, 0], 0, None);
             }
             InstData::AtomicStore { args, .. } => {
@@ -3697,6 +3705,9 @@ impl Function<'_> {
             InstData::AtomicRmw {
                 ty: Type::I128, op, args, ..
             } => {
+                if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+                    return unsupported("wide atomic without cx16");
+                }
                 e.put(
                     Shape::WideAtomicRmw,
                     rmw_op_index(op),
@@ -3724,6 +3735,9 @@ impl Function<'_> {
                 }
             }
             InstData::AtomicCas { ty: Type::I128, args, .. } => {
+                if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+                    return unsupported("wide atomic without cx16");
+                }
                 e.put(
                     Shape::WideAtomicCas,
                     0,
@@ -3932,11 +3946,31 @@ pub fn prewarm_hot_stencils() {
     stencil::prewarm_hot_stencils();
 }
 
+const STANDARD_CFI: [(u32, Cfi); 3] = [
+    (1, Cfi::DefCfaOffset(16)),
+    (
+        1,
+        Cfi::Offset {
+            register: DWARF_RBP,
+            cfa_offset: -16,
+        },
+    ),
+    (4, Cfi::DefCfaRegister(DWARF_RBP)),
+];
+
+#[inline(always)]
+fn ensure_cap<T>(v: &mut Vec<T>, need: usize, floor: usize) {
+    if v.capacity() < need {
+        let target = need.max(floor);
+        v.reserve(target - v.len());
+    }
+}
+
 pub fn compile_function(module: &Module, func: FuncId) -> Result<CompiledCode> {
     EMITTER.with(|emitter| {
         let mut e = emitter.borrow_mut();
         compile_into_emitter(&mut e, module, func)?;
-        Ok(finish_compiled(&e, module, func))
+        Ok(finish_compiled(&mut e, module, func))
     })
 }
 
@@ -3944,7 +3978,7 @@ pub fn compile_function_debug(module: &Module, func: FuncId) -> Result<CompiledC
     EMITTER.with(|emitter| {
         let mut e = emitter.borrow_mut();
         compile_into_emitter_debug(&mut e, module, func)?;
-        Ok(finish_compiled(&e, module, func))
+        Ok(finish_compiled(&mut e, module, func))
     })
 }
 
@@ -3961,8 +3995,26 @@ pub fn compile_function_with<R>(
         } else {
             compile_into_emitter(&mut e, module, func)?;
         }
-        let (cfi, call_sites, personality) = finish_metadata(&e, module, func);
-        Ok(f(&e.code, &e.relocs, cfi, call_sites, personality))
+        let (cfi, personality) = fill_metadata(&mut e, module, func);
+        Ok(f(&e.code, &e.relocs, cfi.to_vec(), e.call_sites_buf.clone(), personality))
+    })
+}
+
+pub fn compile_function_borrowed_meta<R>(
+    module: &Module,
+    func: FuncId,
+    debug: bool,
+    f: impl FnOnce(&[u8], &[CodeReloc], &[(u32, Cfi)], &[CallSite], Option<RelocTarget>) -> R,
+) -> Result<R> {
+    EMITTER.with(|emitter| {
+        let mut e = emitter.borrow_mut();
+        if debug {
+            compile_into_emitter_debug(&mut e, module, func)?;
+        } else {
+            compile_into_emitter(&mut e, module, func)?;
+        }
+        let (cfi, personality) = fill_metadata(&mut e, module, func);
+        Ok(f(&e.code, &e.relocs, cfi, &e.call_sites_buf, personality))
     })
 }
 
@@ -3974,56 +4026,40 @@ pub fn compile_function_borrowed<R>(module: &Module, func: FuncId, f: impl FnOnc
     })
 }
 
-fn finish_metadata(e: &Emitter, module: &Module, func: FuncId) -> (Vec<(u32, Cfi)>, Vec<CallSite>, Option<RelocTarget>) {
+fn fill_metadata(e: &mut Emitter, module: &Module, func: FuncId) -> (&'static [(u32, Cfi)], Option<RelocTarget>) {
     let body = module.func(func).body.as_ref().expect("checked body");
-    let cfi = if e.frameless {
-        Vec::new()
-    } else {
-        vec![
-            (1, Cfi::DefCfaOffset(16)),
-            (
-                1,
-                Cfi::Offset {
-                    register: DWARF_RBP,
-                    cfa_offset: -16,
-                },
-            ),
-            (4, Cfi::DefCfaRegister(DWARF_RBP)),
-        ]
-    };
+    let cfi: &'static [(u32, Cfi)] = if e.frameless { &[] } else { &STANDARD_CFI };
     let landing = !e.pads.is_empty();
-    let call_sites = if landing {
-        e.calls
-            .iter()
-            .map(|&(start, end, pad)| {
-                let (landing_pad, action) = if pad == u32::MAX {
-                    (None, Action::Cleanup)
-                } else {
-                    let (offset, call) = e.pads[pad as usize];
-                    let catch = body.blocks[body.block_call(call).block].catch;
-                    (Some(offset), if catch { Action::CatchAll } else { Action::Cleanup })
-                };
-                CallSite {
-                    start,
-                    length: end - start,
-                    landing_pad,
-                    action,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    (cfi, call_sites, landing.then_some(RelocTarget::Extern(PERSONALITY)))
+    e.call_sites_buf.clear();
+    if landing {
+        ensure_cap(&mut e.call_sites_buf, e.calls.len(), 32);
+        for &(start, end, pad) in &e.calls {
+            let (landing_pad, action) = if pad == u32::MAX {
+                (None, Action::Cleanup)
+            } else {
+                let (offset, call) = e.pads[pad as usize];
+                let catch = body.blocks[body.block_call(call).block].catch;
+                (Some(offset), if catch { Action::CatchAll } else { Action::Cleanup })
+            };
+            e.call_sites_buf.push(CallSite {
+                start,
+                length: end - start,
+                landing_pad,
+                action,
+            });
+        }
+    }
+    (cfi, landing.then_some(RelocTarget::Extern(PERSONALITY)))
 }
 
-fn finish_compiled(e: &Emitter, module: &Module, func: FuncId) -> CompiledCode {
-    let (cfi, call_sites, personality) = finish_metadata(e, module, func);
+fn finish_compiled(e: &mut Emitter, module: &Module, func: FuncId) -> CompiledCode {
+    let (cfi, personality) = fill_metadata(e, module, func);
     CompiledCode {
+        align: nanorust_x86_64::compile::FUNCTION_ALIGN_BYTES,
         code: e.code.clone(),
         relocs: e.relocs.clone(),
-        cfi,
-        call_sites,
+        cfi: cfi.to_vec(),
+        call_sites: e.call_sites_buf.clone(),
         personality,
     }
 }
@@ -4072,28 +4108,39 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     }
     let serial = e.serial;
     if e.defs.len() < value_count {
+        let cap = value_count.max(128);
+        ensure_cap(&mut e.defs.raw, value_count, cap);
+        ensure_cap(&mut e.def_stamps.raw, value_count, cap);
+        ensure_cap(&mut e.stored.raw, value_count, cap);
         e.defs.resize(value_count, Def::None);
         e.def_stamps.resize(value_count, 0);
         e.stored.resize(value_count, 0);
     }
     if e.born.len() < value_count {
+        ensure_cap(&mut e.born.raw, value_count, 128);
         e.born.resize(value_count, u32::MAX);
     }
     if e.last.len() < value_count {
+        ensure_cap(&mut e.last.raw, value_count, 128);
         e.last.resize(value_count, 0);
     }
     if e.def_pos.len() < value_count {
+        ensure_cap(&mut e.def_pos.raw, value_count, 128);
         e.def_pos.resize(value_count, u32::MAX);
     }
     if e.def_block.len() < value_count {
+        ensure_cap(&mut e.def_block.raw, value_count, 128);
         e.def_block.resize(value_count, u32::MAX);
     }
     if e.last_use_blk.len() < value_count {
+        ensure_cap(&mut e.last_use_blk.raw, value_count, 128);
         e.last_use_blk.resize(value_count, u32::MAX);
     }
     if e.may_mat.len() < value_count {
+        ensure_cap(&mut e.may_mat.raw, value_count, 128);
         e.may_mat.resize(value_count, 0);
     }
+    ensure_cap(&mut e.code, inst_count.saturating_mul(16) + 64, 1024);
     e.born.raw[..value_count].fill(u32::MAX);
     e.last.raw[..value_count].fill(0);
     e.def_pos.raw[..value_count].fill(u32::MAX);
@@ -4125,6 +4172,27 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     e.order.clear();
     e.back_edges.clear();
     e.live_list.clear();
+    for block in &body.layout {
+        let bi = block.index();
+        for &inst in &body.blocks[Block::new(bi)].insts {
+            let inst_data = body.insts[inst];
+            let def = match inst_data {
+                InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
+                InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
+                InstData::StackAddr { slot: stack, offset } if body.slots[stack].align <= 16 => {
+                    let idx = e.stacks.len() as i32;
+                    e.stacks.push((body.inst_results(inst)[0], stack, offset));
+                    Def::Stack(idx)
+                }
+                _ => Def::None,
+            };
+            if def != Def::None {
+                let ri = body.inst_results(inst)[0].index();
+                e.defs[Value::new(ri)] = def;
+                e.def_stamps[Value::new(ri)] = serial;
+            }
+        }
+    }
     let mut pos = 1u32;
     for block in &body.layout {
         let bi = block.index();
@@ -4157,46 +4225,44 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             }
             calls |= inst_needs_call(inst_data, body);
             let results = body.inst_results(inst);
-            let def = match inst_data {
-                InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
-                InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
-                InstData::StackAddr { slot: stack, offset } if body.slots[stack].align <= 16 => {
-                    let idx = e.stacks.len() as i32;
-                    e.stacks.push((results[0], stack, offset));
-                    Def::Stack(idx)
-                }
-                InstData::Binary {
-                    op: BinaryOp::Iadd,
-                    args: [a, b],
-                } if matches!(body.value_type(results[0]), Type::Ptr | Type::I64) => {
-                    let ra = if has_alias { body.resolve(a) } else { a };
-                    let rb = if has_alias { body.resolve(b) } else { b };
-                    let da = if e.def_stamps[ra] == serial { e.defs[ra] } else { Def::None };
-                    let db = if e.def_stamps[rb] == serial { e.defs[rb] } else { Def::None };
-                    let folded = match (da, db) {
-                        (Def::Stack(idx), Def::Const(c)) | (Def::Const(c), Def::Stack(idx))
-                            if (-0x1000_0000..=0x1000_0000).contains(&c) =>
-                        {
-                            let (_, sidx, off1) = e.stacks[idx as usize];
-                            off1.checked_add(c as i32).filter(|s| s.abs() <= 0x1000_0000).map(|sum| (sidx, sum))
-                        }
-                        _ => None,
-                    };
-                    if let Some((sidx, sum)) = folded {
-                        let idx = e.stacks.len() as i32;
-                        e.stacks.push((results[0], sidx, sum));
-                        Def::Stack(idx)
-                    } else {
-                        Def::None
+            let is_deferred = if let Some(&res) = results.first()
+                && e.def_stamps[res] == serial
+            {
+                true
+            } else if let InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            } = inst_data
+                && matches!(body.value_type(results[0]), Type::Ptr | Type::I64)
+            {
+                let ra = if has_alias { body.resolve(a) } else { a };
+                let rb = if has_alias { body.resolve(b) } else { b };
+                let da = if e.def_stamps[ra] == serial { e.defs[ra] } else { Def::None };
+                let db = if e.def_stamps[rb] == serial { e.defs[rb] } else { Def::None };
+                let folded = match (da, db) {
+                    (Def::Stack(idx), Def::Const(c)) | (Def::Const(c), Def::Stack(idx)) if (-0x1000_0000..=0x1000_0000).contains(&c) => {
+                        let (_, sidx, off1) = e.stacks[idx as usize];
+                        off1.checked_add(c as i32).filter(|s| s.abs() <= 0x1000_0000).map(|sum| (sidx, sum))
                     }
+                    _ => None,
+                };
+                if let Some((sidx, sum)) = folded {
+                    let ri = results[0].index();
+                    let idx = e.stacks.len() as i32;
+                    e.stacks.push((results[0], sidx, sum));
+                    e.defs[Value::new(ri)] = Def::Stack(idx);
+                    e.def_stamps[Value::new(ri)] = serial;
+                    true
+                } else {
+                    false
                 }
-                _ => Def::None,
+            } else {
+                false
             };
-            if def != Def::None {
-                e.defs[results[0]] = def;
-                e.def_stamps[results[0]] = serial;
-                e.def_block[results[0]] = bi_u32;
-                e.def_pos[results[0]] = pos;
+            if is_deferred {
+                let ri = results[0].index();
+                e.def_block[Value::new(ri)] = bi_u32;
+                e.def_pos[Value::new(ri)] = pos;
                 e.order.push(results[0]);
             } else {
                 body.for_each_arg(inst, |value| {
@@ -4679,7 +4745,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     e.pinned_params = [None; 2];
     e.pinned_params_mask = 0;
     let precomputed_bytes = (f.frame.bytes + 8 * outgoing_words as u64).div_ceil(16) * 16;
-    if precomputed_bytes > FRAME_BYTES_MAX {
+    if precomputed_bytes > FRAME_BYTES_MAX || u64::from(outgoing_align) > STACK_PROBE_PAGE_BYTES {
         e.slots = f.slots;
         e.stack_slots = f.frame.slots;
         return unsupported("frame too large");
@@ -4715,6 +4781,13 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             }
             Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, dst, 0], 0, None),
             Loc::Vector(x) => e.put(Shape::VecStore, x, 0, [0, 0, dst, 0], 0, None),
+            Loc::Stack(_) | Loc::StackPair(_) | Loc::StackVector(_) | Loc::ByVal { .. } => {}
+        }
+    }
+    for (param, loc) in params.iter().zip(&locs) {
+        let dst = f.slot(*param);
+        match *loc {
+            Loc::Int(_) | Loc::IntPair(_, _) | Loc::Float(_) | Loc::Vector(_) => {}
             Loc::Stack(k) => e.copy(incoming + 8 * k as i32, dst),
             Loc::StackPair(k) | Loc::StackVector(k) => e.copy128(incoming + 8 * k as i32, dst),
             Loc::ByVal { offset, .. } => {
@@ -6022,7 +6095,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.pinned_params = [None; 2];
     e.pinned_params_mask = 0;
     let precomputed_bytes = (f.frame.bytes + 8 * outgoing_words as u64).div_ceil(16) * 16;
-    if precomputed_bytes > FRAME_BYTES_MAX {
+    if precomputed_bytes > FRAME_BYTES_MAX || u64::from(outgoing_align) > STACK_PROBE_PAGE_BYTES {
         e.slots = f.slots;
         e.stack_slots = f.frame.slots;
         return unsupported("frame too large");
@@ -6069,6 +6142,13 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             }
             Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, dst, 0], 0, None),
             Loc::Vector(x) => e.put(Shape::VecStore, x, 0, [0, 0, dst, 0], 0, None),
+            Loc::Stack(_) | Loc::StackPair(_) | Loc::StackVector(_) | Loc::ByVal { .. } => {}
+        }
+    }
+    for (param, loc) in params.iter().zip(&locs) {
+        let dst = f.slot(*param);
+        match *loc {
+            Loc::Int(_) | Loc::IntPair(_, _) | Loc::Float(_) | Loc::Vector(_) => {}
             Loc::Stack(k) => e.copy(incoming + 8 * k as i32, dst),
             Loc::StackPair(k) | Loc::StackVector(k) => {
                 e.copy128(incoming + 8 * k as i32, dst);

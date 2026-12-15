@@ -1,0 +1,143 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "_RNvCsc4aNUjb6LIV_7___rustc12___rust_alloc" import default c (i64, i64) -> (ptr)
+func f1 "_RNvCsc4aNUjb6LIV_7___rustc14___rust_dealloc" import default c (ptr, i64, i64) -> ()
+func f2 "escape_sink" import default c (ptr) -> ()
+
+func f3 "sum_vec_ref" local default c (ptr) -> (i64) inline_never {
+block0(v0: ptr):
+    v1 = iconst.ptr 1
+    v2 = iconst.i64 0
+    v3 = load.ptr [v0 + 8] align 8
+    v4 = load.i64 [v0 + 16] align 8
+    v5 = bitcast.ptr v4
+    v6 = iadd.ptr v3, v5
+    v7 = icmp eq v3, v6
+    brif v7, block1(v2), block2(v3, v2)
+block1(v8: i64):
+    return v8
+block2(v9: ptr, v10: i64):
+    v11 = iadd.ptr v9, v1
+    v12 = load.i8 [v9 + 0] align 1
+    v13 = zext.i64 v12
+    v14 = iadd.i64 v13, v10
+    v15 = icmp eq v11, v6
+    brif v15, block1(v14), block2(v11, v14)
+}
+
+func f4 "leaking_vec_ref" local default c (ptr) -> () inline_never {
+block0(v0: ptr):
+    v1 = load.ptr [v0 + 8] align 8
+    call f2(v1)
+    return
+}
+
+; CHECK-LABEL: func f5 "promote_vec_passed_by_ref"
+; CHECK-NOT: call f0(
+; CHECK-NOT: call f1(
+; CHECK: call f3(
+; CHECK: return
+func f5 "promote_vec_passed_by_ref" export default c (i8) -> (i64) {
+    ss0 = slot 24 align 8
+block0(v0: i8):
+    v1 = iconst.i64 16
+    v2 = iconst.i64 1
+    v3 = iconst.i64 2
+    v4 = stack_addr ss0 + 0
+    v5 = call f0(v1, v2)
+    brif v5, block1, block2
+block1:
+    store v1, [v4 + 0] align 8
+    store v5, [v4 + 8] align 8
+    store v3, [v4 + 16] align 8
+    store v0, [v5 + 0] align 1
+    store v0, [v5 + 1] align 1
+    v6 = call f3(v4)
+    call f1(v5, v1, v2)
+    return v6
+block2:
+    trap
+}
+
+; CHECK-LABEL: func f6 "promote_conditional_cap_dealloc"
+; CHECK-NOT: call f0(
+; CHECK-NOT: call f1(
+; CHECK: return
+func f6 "promote_conditional_cap_dealloc" export default c (i8, i64) -> (i64) {
+    ss0 = slot 24 align 8
+block0(v0: i8, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 64
+    v4 = iconst.i64 8
+    v5 = iconst.ptr 8
+    v6 = stack_addr ss0 + 0
+    brif v0, block1, block2
+block1:
+    v7 = call f0(v3, v4)
+    brif v7, block3, block6
+block3:
+    store v1, [v7 + 0] align 8
+    store v3, [v6 + 0] align 8
+    store v7, [v6 + 8] align 8
+    jump block4(v1)
+block2:
+    store v2, [v6 + 0] align 8
+    store v5, [v6 + 8] align 8
+    jump block4(v2)
+block4(v8: i64):
+    v9 = load.i64 [v6 + 0] align 8
+    v10 = load.ptr [v6 + 8] align 8
+    v11 = icmp ne v9, v2
+    brif v11, block5, block7
+block5:
+    call f1(v10, v9, v4)
+    jump block7
+block7:
+    return v8
+block6:
+    trap
+}
+
+; CHECK-LABEL: func f7 "promote_8192_byte_alloc"
+; CHECK-NOT: call f0(
+; CHECK-NOT: call f1(
+; CHECK: return
+func f7 "promote_8192_byte_alloc" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 8192
+    v2 = iconst.i64 8
+    v3 = call f0(v1, v2)
+    brif v3, block1, block2
+block1:
+    store v0, [v3 + 0] align 8
+    v4 = load.i64 [v3 + 0] align 8
+    call f1(v3, v1, v2)
+    return v4
+block2:
+    trap
+}
+
+; CHECK-LABEL: func f8 "keep_escaping_vec_ref"
+; CHECK: call f0(
+; CHECK: call f4(
+; CHECK: call f1(
+; CHECK: return
+func f8 "keep_escaping_vec_ref" export default c (i8) -> () {
+    ss0 = slot 24 align 8
+block0(v0: i8):
+    v1 = iconst.i64 16
+    v2 = iconst.i64 1
+    v3 = stack_addr ss0 + 0
+    v4 = call f0(v1, v2)
+    brif v4, block1, block2
+block1:
+    store v1, [v3 + 0] align 8
+    store v4, [v3 + 8] align 8
+    store v0, [v4 + 0] align 1
+    call f4(v3)
+    call f1(v4, v1, v2)
+    return
+block2:
+    trap
+}

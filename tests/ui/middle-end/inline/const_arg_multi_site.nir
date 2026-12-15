@@ -1,0 +1,75 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; Verify that an inline_hint callee called many times with different constant
+; arguments (like sha512 round helpers) gets inlined at each site, so the
+; constant arguments can fold away branches inside the callee.
+
+; CHECK-LABEL: func f0 "sha_caller"
+; CHECK-NOT: call f1
+; CHECK: return
+func f0 "sha_caller" export default c (ptr noalias(16)) -> () {
+    ss0 = slot 16 align 8
+block0(v0: ptr):
+    v1 = stack_addr ss0 + 0
+    v2 = load.i64 [v0 + 0] align 8
+    v3 = load.i64 [v0 + 8] align 8
+    store v2, [v1 + 0] align 8
+    store v3, [v1 + 8] align 8
+    v10 = iconst.i64 1
+    v11 = iconst.i64 5
+    call f1(v1, v10, v11)
+    v12 = iconst.i64 2
+    v13 = iconst.i64 10
+    call f1(v1, v12, v13)
+    v14 = iconst.i64 3
+    v15 = iconst.i64 15
+    call f1(v1, v14, v15)
+    v16 = iconst.i64 4
+    v17 = iconst.i64 20
+    call f1(v1, v16, v17)
+    v18 = iconst.i64 5
+    v19 = iconst.i64 25
+    call f1(v1, v18, v19)
+    v20 = iconst.i64 6
+    v21 = iconst.i64 30
+    call f1(v1, v20, v21)
+    v22 = iconst.i64 7
+    v23 = iconst.i64 35
+    call f1(v1, v22, v23)
+    v24 = iconst.i64 8
+    v25 = iconst.i64 45
+    call f1(v1, v24, v25)
+    v26 = iconst.i64 9
+    v27 = iconst.i64 50
+    call f1(v1, v26, v27)
+    v28 = iconst.i64 10
+    v29 = iconst.i64 55
+    call f1(v1, v28, v29)
+    v30 = load.i64 [v1 + 0] align 8
+    v31 = load.i64 [v1 + 8] align 8
+    store v30, [v0 + 0] align 8
+    store v31, [v0 + 8] align 8
+    return
+}
+
+func f1 "round_helper" local default c (ptr, i64, i64) -> () inline {
+block0(v0: ptr, v1: i64, v2: i64):
+    v3 = iconst.i64 40
+    v4 = icmp ult v2, v3
+    brif v4, block1, block2
+block1:
+    v5 = ishl.i64 v1, v2
+    v6 = load.i64 [v0 + 0] align 8
+    v7 = bxor.i64 v6, v5
+    store v7, [v0 + 0] align 8
+    return
+block2:
+    v8 = iconst.i64 40
+    v9 = isub.i64 v2, v8
+    v10 = ushr.i64 v1, v9
+    v11 = load.i64 [v0 + 8] align 8
+    v12 = bxor.i64 v11, v10
+    store v12, [v0 + 8] align 8
+    return
+}

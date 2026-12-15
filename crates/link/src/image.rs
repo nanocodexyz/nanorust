@@ -5,7 +5,6 @@ use crate::input::STATE_LIVE;
 use crate::merge::MergeTable;
 use crate::resolve::{EXPORT, Linker, STRONG_REF, State};
 use crate::{FastMap, LinkError, state};
-use nanorust_index::DenseBitSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const R_X86_64_NONE: u32 = 0;
@@ -205,7 +204,7 @@ pub struct Image<'l, 'a> {
     shstrtab_offset: u64,
     symtab: SymbolTable,
     growth: Growth,
-    command_line: DenseBitSet<usize>,
+    command_line: Vec<bool>,
     section_headers_offset: u64,
     synthetic_values: FastMap<u32, u64>,
     got_addr: u64,
@@ -446,7 +445,7 @@ impl<'l, 'a> Image<'l, 'a> {
             shstrtab_offset: 0,
             symtab: SymbolTable::default(),
             growth: Growth::default(),
-            command_line: DenseBitSet::new_empty(0),
+            command_line: Vec::new(),
             section_headers_offset: 0,
             synthetic_values: FastMap::default(),
             got_addr: 0,
@@ -472,23 +471,43 @@ impl<'l, 'a> Image<'l, 'a> {
         }
     }
 
+    fn direct_has_size_marker(&self) -> bool {
+        for object in &self.linker.objects {
+            if self.linker.is_member(object.file) {
+                continue;
+            }
+            for index in 1..object.sections.len() {
+                if object.sections[index].flags & elf::SHF_ALLOC == 0 && object.name_is(index as u32, b".nanorust.opt.size") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn build(
         mut self,
         output: &mut dyn crate::OutputFile,
         mark: &mut dyn FnMut(&'static str),
         fingerprint: u64,
     ) -> Result<(u64, Vec<u8>), LinkError> {
+        let size_opt = self.direct_has_size_marker();
         let incremental = output.wants_incremental()
             && !self.linker.options.strip_all
-            && !self.linker.options.strip_debug
             && self.linker.options.optimize == 0
+            && !size_opt
             && self.linker.options.icf == crate::args::Icf::None;
         let (icf_mode, dedup_lsdas, skip_direct) = if incremental && self.linker.options.gc_sections && !self.linker.options.icf_explicit {
             (crate::args::Icf::Safe, true, true)
+        } else if (size_opt || (!incremental && self.linker.options.icf == crate::args::Icf::None))
+            && self.linker.options.gc_sections
+            && !self.linker.options.icf_explicit
+        {
+            (crate::args::Icf::Safe, true, false)
         } else {
             (self.linker.options.icf, !incremental && self.linker.options.gc_sections, false)
         };
-        self.merge = MergeTable::build(self.linker);
+        self.merge = MergeTable::build(self.linker, incremental);
         mark("merge");
         self.icf = icf::fold(self.linker, self.frames, icf_mode, dedup_lsdas, skip_direct, &self.merge);
         mark("icf");
@@ -505,9 +524,11 @@ impl<'l, 'a> Image<'l, 'a> {
         {
             mark("allocate");
             if incremental && crate::par::threads() > 1 {
+                let builder = self.state_serial(fingerprint);
+                mark("state_prep");
                 let image: &Image = &self;
                 let (written, state) = std::thread::scope(|scope| {
-                    let handle = scope.spawn(|| image.state_serial(fingerprint).finish());
+                    let handle = scope.spawn(move || builder.finish());
                     let written = image.write_stream(sink, mark);
                     (written, handle.join().expect("the state thread finishes"))
                 });
@@ -527,9 +548,11 @@ impl<'l, 'a> Image<'l, 'a> {
             assert_eq!(out.len() as u64, bytes);
             mark("allocate");
             if incremental && crate::par::threads() > 1 {
+                let builder = self.state_serial(fingerprint);
+                mark("state_prep");
                 let image: &Image = &self;
                 let (written, state) = std::thread::scope(|scope| {
-                    let handle = scope.spawn(|| image.state_serial(fingerprint).finish());
+                    let handle = scope.spawn(move || builder.finish());
                     let written = image.write(out, mark);
                     (written, handle.join().expect("the state thread finishes"))
                 });
@@ -1028,7 +1051,8 @@ impl<'l, 'a> Image<'l, 'a> {
             fdes: u64,
         }
         let linker = self.linker;
-        let summaries: Vec<FrameSummary> = crate::par::map_unit(self.frames.len(), |frame_index| {
+        let summary_weights: Vec<u64> = self.frames.iter().map(|frame| frame.records.len() as u64).collect();
+        let summaries: Vec<FrameSummary> = crate::par::map_work_steal_lpt(&summary_weights, |frame_index| {
             let frame = &self.frames[frame_index];
             let file = &linker.objects[frame.object as usize];
             let data = file.data(frame.section);
@@ -1133,7 +1157,8 @@ impl<'l, 'a> Image<'l, 'a> {
             return Err(LinkError::Overflow(".eh_frame larger than 4 GiB".to_string()));
         }
         let mut work: Vec<(&mut EhFrame, FramePlan)> = self.frames.iter_mut().zip(frame_plans).collect();
-        crate::par::for_each_mut(&mut work, |_, (frame, plan)| {
+        let frame_weights: Vec<u64> = work.iter().map(|(frame, _)| frame.records.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut work, &frame_weights, |_, (frame, plan)| {
             let mut cursor = plan.base;
             let mut cie_pos = 0usize;
             for (record_index, record) in frame.records.iter_mut().enumerate() {
@@ -1185,11 +1210,12 @@ impl<'l, 'a> Image<'l, 'a> {
             frames_of[frame.object as usize].push(index as u32);
         }
         let shared: &Image = self;
-        let results = crate::par::map_unit(linker.objects.len(), |object_index| {
+        let scan_weights: Vec<u64> = linker.objects.iter().map(|object| object.bytes.len() as u64).collect();
+        let results = crate::par::map_work_steal_lpt(&scan_weights, |object_index| {
             shared.scan_object(object_index, &frames_of[object_index], &global_targets)
         });
-        let mut seen_import = DenseBitSet::new_empty(symbol_count);
-        let mut seen_plt = DenseBitSet::new_empty(symbol_count);
+        let mut seen_import = vec![false; symbol_count];
+        let mut seen_plt = vec![false; symbol_count];
         let mut undefined: Vec<String> = Vec::new();
         let mut any_saw_tls_ld = false;
         let mut any_unrelaxed_tls_ld = false;
@@ -1200,12 +1226,14 @@ impl<'l, 'a> Image<'l, 'a> {
             any_unrelaxed_tls_ld |= out.unrelaxed_tls_ld;
             skipped_tls_ld.extend(out.tls_ld_skipped);
             for &id in &out.imports {
-                if seen_import.insert(id) {
+                if !seen_import[id as usize] {
+                    seen_import[id as usize] = true;
                     self.import(id);
                 }
             }
             for &id in &out.plt {
-                if seen_plt.insert(id) {
+                if !seen_plt[id as usize] {
+                    seen_plt[id as usize] = true;
                     self.plt_index.insert(id, self.plt.len() as u32);
                     self.plt.push(id);
                 }
@@ -1231,12 +1259,14 @@ impl<'l, 'a> Image<'l, 'a> {
                 self.scan_rela(obj, next_rela, data, writable, &global_targets, &mut fallback)?;
             }
             for &id in &fallback.imports {
-                if seen_import.insert(id) {
+                if !seen_import[id as usize] {
+                    seen_import[id as usize] = true;
                     self.import(id);
                 }
             }
             for &id in &fallback.plt {
-                if seen_plt.insert(id) {
+                if !seen_plt[id as usize] {
+                    seen_plt[id as usize] = true;
                     self.plt_index.insert(id, self.plt.len() as u32);
                     self.plt.push(id);
                 }
@@ -1413,7 +1443,8 @@ impl<'l, 'a> Image<'l, 'a> {
         self.sec_base = sec_base;
         self.addresses = vec![u64::MAX; total_sections];
         self.out_index = vec![u32::MAX; total_sections];
-        let rows = crate::par::map_unit(linker.objects.len(), |object_index| {
+        let row_weights: Vec<u64> = linker.objects.iter().map(|object| object.sections.len() as u64).collect();
+        let rows = crate::par::map_work_steal_lpt(&row_weights, |object_index| {
             let object = &linker.objects[object_index];
             let mut groups: Vec<SectionGroup<'a>> = Vec::new();
             let mut last = usize::MAX;
@@ -1457,10 +1488,12 @@ impl<'l, 'a> Image<'l, 'a> {
         } else {
             Vec::new()
         };
-        let mut member_counts: Vec<usize> = Vec::new();
-        let mut placements: Vec<Vec<(u32, usize)>> = Vec::with_capacity(rows.len());
+        let total_groups: usize = rows.iter().map(Vec::len).sum();
+        let mut member_counts: Vec<usize> = Vec::with_capacity(64);
+        let mut place_offsets: Vec<usize> = Vec::with_capacity(rows.len() + 1);
+        let mut placements: Vec<(u32, usize)> = Vec::with_capacity(total_groups);
         for groups in &rows {
-            let mut obj_places = Vec::with_capacity(groups.len());
+            place_offsets.push(placements.len());
             for group in groups {
                 let index = match by_name.get(group.name) {
                     Some(&index) => index,
@@ -1493,10 +1526,10 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
                 let at = member_counts[index as usize];
                 member_counts[index as usize] = at + group.sections.len();
-                obj_places.push((index, at));
+                placements.push((index, at));
             }
-            placements.push(obj_places);
         }
+        place_offsets.push(placements.len());
         for (out, &count) in self.outputs.iter_mut().zip(member_counts.iter()) {
             out.members.resize(count, (0u32, 0u32));
         }
@@ -1504,7 +1537,7 @@ impl<'l, 'a> Image<'l, 'a> {
         crate::par::for_each(rows.len(), |object_index| {
             let obj = object_index as u32;
             let groups = &rows[object_index];
-            let places = &placements[object_index];
+            let places = &placements[place_offsets[object_index]..place_offsets[object_index + 1]];
             for (group, &(out_idx, at)) in groups.iter().zip(places.iter()) {
                 let dst = (out_ptrs[out_idx as usize] as *mut (u32, u32)).wrapping_add(at);
                 for (i, &section) in group.sections.iter().enumerate() {
@@ -1675,7 +1708,7 @@ impl<'l, 'a> Image<'l, 'a> {
 
     fn mark_command_line(&mut self) {
         let linker = self.linker;
-        let mut command_line = DenseBitSet::new_empty(linker.objects.len());
+        let mut command_line = vec![false; linker.objects.len()];
         let mut object_of_source: FastMap<u32, u32> = FastMap::default();
         for (index, object) in linker.objects.iter().enumerate() {
             object_of_source.insert(object.file, index as u32);
@@ -1684,7 +1717,7 @@ impl<'l, 'a> Image<'l, 'a> {
             if input.kind == state::INPUT_OBJECT
                 && let Some(&object) = object_of_source.get(&input.source)
             {
-                command_line.insert(object as usize);
+                command_line[object as usize] = true;
             }
         }
         self.command_line = command_line;
@@ -1700,7 +1733,7 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut fde_bytes = vec![0u64; linker.objects.len()];
         for frame in self.frames.iter() {
             let obj = frame.object as usize;
-            if self.command_line.contains(obj) {
+            if self.command_line[obj] {
                 let bytes: u64 = frame
                     .records
                     .iter()
@@ -1712,8 +1745,10 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let (mut text, mut rodata, mut data, mut fdes) = (0u64, 0u64, 0u64, 0u64);
         let mut totals = [0u64; 3];
-        for index in self.command_line.iter() {
-            let object = &linker.objects[index];
+        for (index, object) in linker.objects.iter().enumerate() {
+            if !self.command_line[index] {
+                continue;
+            }
             let (mut object_text, mut object_rodata, mut object_data) = (0u64, 0u64, 0u64);
             for (section, header) in object.sections.iter().enumerate() {
                 if object.state[section] != STATE_LIVE || header.flags & elf::SHF_TLS != 0 {
@@ -1836,33 +1871,58 @@ impl<'l, 'a> Image<'l, 'a> {
     fn place_members(&mut self) {
         let linker = self.linker;
         let icf = &self.icf;
-        for out in &mut self.outputs {
-            if out.synthetic == Synthetic::None
-                && matches!(out.name, b".rodata" | b".data.rel.ro" | b".bss" | b".tbss")
-                && out.members.len() > 1
-            {
+        let command_line = &self.command_line;
+        crate::par::for_each_mut(&mut self.outputs, |_, out| {
+            if out.synthetic != Synthetic::None || out.members.len() <= 1 {
+                return;
+            }
+            if out.name == b".text" {
+                out.members.sort_by_key(|&(obj, sec)| {
+                    let is_cmd = command_line.get(obj as usize).copied().unwrap_or(false);
+                    let name = linker.objects[obj as usize].section_name(sec);
+                    text_section_tier(is_cmd, name)
+                });
+            } else if matches!(out.name, b".rodata" | b".data.rel.ro" | b".bss" | b".tbss") {
                 out.members.sort_by(|&(obj_a, sec_a), &(obj_b, sec_b)| {
                     let align_a = icf.section_align(obj_a, sec_a, linker.objects[obj_a as usize].sections[sec_a as usize].align);
                     let align_b = icf.section_align(obj_b, sec_b, linker.objects[obj_b as usize].sections[sec_b as usize].align);
                     align_b.cmp(&align_a)
                 });
             }
-        }
+        });
         let outputs = &self.outputs;
         let track_slots = !self.section_slots.is_empty();
-        let planned: Vec<(u64, Vec<u64>, Vec<u64>)> = crate::par::map_unit(outputs.len(), |out_index| {
+        let plan_weights: Vec<u64> = outputs.iter().map(|out| out.members.len() as u64).collect();
+        let planned: Vec<(u64, u64, Vec<u64>, Vec<u64>)> = crate::par::map_work_steal_lpt(&plan_weights, |out_index| {
             let out = &outputs[out_index];
             if out.synthetic != Synthetic::None {
-                return (out.size, Vec::new(), Vec::new());
+                return (out.size, out.align, Vec::new(), Vec::new());
             }
+            let is_text = out.name == b".text";
             let mut cursor = 0u64;
+            let mut max_align = out.align;
             let mut starts = Vec::with_capacity(out.members.len());
             for &(object, section) in &out.members {
-                let header = linker.objects[object as usize].sections[section as usize];
-                let align = icf.section_align(object, section, header.align);
+                let obj = &linker.objects[object as usize];
+                let header = obj.sections[section as usize];
+                let mut align = icf.section_align(object, section, header.align);
+                if is_text && header.size >= 16 {
+                    let name = obj.section_name(section);
+                    if name.starts_with(b".text.") {
+                        let is_cmd = command_line.get(object as usize).copied().unwrap_or(false);
+                        if text_section_tier(is_cmd, name) <= 1 {
+                            align = align.max(32);
+                        }
+                    }
+                }
+                max_align = max_align.max(align);
                 cursor = align_up(cursor, align);
                 starts.push(cursor);
-                let step = if header.flags & elf::SHF_EXECINSTR != 0 && header.size > 0 && header.size < 5 {
+                let step = if header.flags & elf::SHF_EXECINSTR != 0
+                    && header.size > 0
+                    && header.size < 5
+                    && !matches!(out.name, b".init" | b".fini")
+                {
                     5
                 } else {
                     header.size
@@ -1885,11 +1945,12 @@ impl<'l, 'a> Image<'l, 'a> {
             } else {
                 Vec::new()
             };
-            (cursor, starts, slots)
+            (cursor, max_align, starts, slots)
         });
-        for (out_index, (size, _, _)) in planned.iter().enumerate() {
+        for (out_index, (size, max_align, _, _)) in planned.iter().enumerate() {
             if self.outputs[out_index].synthetic == Synthetic::None {
                 self.outputs[out_index].size = *size;
+                self.outputs[out_index].align = self.outputs[out_index].align.max(*max_align);
             }
         }
         if track_slots {
@@ -1915,8 +1976,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 let (out_u32, start, end) = scatter_chunks[ci];
                 let oi = out_u32 as usize;
                 let members = &outputs_ref[oi].members[start..end];
-                let starts = &planned[oi].1[start..end];
-                let slots = &planned[oi].2[start..end];
+                let starts = &planned[oi].2[start..end];
+                let slots = &planned[oi].3[start..end];
                 let addrs = addr_ptr as *const std::sync::atomic::AtomicU64;
                 let outs = out_ptr as *const AtomicU32;
                 for ((&(object, section), &addr), &slot) in members.iter().zip(starts.iter()).zip(slots.iter()) {
@@ -1951,7 +2012,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 let (out_u32, start, end) = scatter_chunks[ci];
                 let oi = out_u32 as usize;
                 let members = &outputs_ref[oi].members[start..end];
-                let starts = &planned[oi].1[start..end];
+                let starts = &planned[oi].2[start..end];
                 let addrs = addr_ptr as *const std::sync::atomic::AtomicU64;
                 let outs = out_ptr as *const AtomicU32;
                 for (&(object, section), &addr) in members.iter().zip(starts.iter()) {
@@ -2181,7 +2242,8 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let strip_anon = true;
         let discard_local_temp = self.linker.options.discard_locals || self.linker.options.strip_debug;
-        let mapped = crate::par::map_unit(units.len(), |index| {
+        let unit_weights: Vec<u64> = units.iter().map(|unit| (unit.end - unit.start) as u64).collect();
+        let mapped = crate::par::map_work_steal_lpt(&unit_weights, |index| {
             let unit = &units[index];
             let object = unit.object;
             let file = &self.linker.objects[object as usize];
@@ -2220,19 +2282,27 @@ impl<'l, 'a> Image<'l, 'a> {
                         continue;
                     }
                     let unexported = all_syms[id as usize].flags & EXPORT == 0 && !self.linker.options.export_dynamic;
-                    if (vis == elf::STV_HIDDEN
-                        || vis == elf::STV_INTERNAL
-                        || (unexported && (self.growth.text == 0 || self.linker.is_member(file.file))))
-                        && sym.kind() != elf::STT_FUNC
-                        && strip_anon
-                    {
+                    let hidden_or_internal = vis == elf::STV_HIDDEN || vis == elf::STV_INTERNAL;
+                    let priv_scope = hidden_or_internal || (unexported && (self.growth.text == 0 || self.linker.is_member(file.file)));
+                    if priv_scope && self.growth.text == 0 && unexported && sym.kind() != elf::STT_FUNC {
+                        continue;
+                    }
+                    if priv_scope && sym.kind() != elf::STT_FUNC && strip_anon {
                         let name = file.symbol_name(&sym);
                         if name.starts_with(b"anon.")
                             || name.starts_with(b"str.")
                             || name.starts_with(b"alloc_")
+                            || name.starts_with(b"const.")
+                            || name.starts_with(b"local.")
                             || name.starts_with(b"__nanorust_alloc.")
                             || name.starts_with(b"__nanorust_lsda.")
                             || name.starts_with(b"__nanorust_asm_anchor.")
+                            || name.starts_with(b"__unnamed_")
+                            || name.starts_with(b"switch.table.")
+                            || name.starts_with(b"type_id.")
+                            || name.starts_with(b"_MergedGlobals")
+                            || name.starts_with(b"__const.")
+                            || name.starts_with(b"ref.tmp")
                         {
                             continue;
                         }
@@ -2248,6 +2318,9 @@ impl<'l, 'a> Image<'l, 'a> {
                     }
                     let kind = symtab[at + 4] & 0xf;
                     if !matches!(kind, elf::STT_NOTYPE | elf::STT_OBJECT | elf::STT_FUNC | elf::STT_TLS) {
+                        continue;
+                    }
+                    if kind != elf::STT_FUNC && self.growth.text == 0 {
                         continue;
                     }
                     let raw = elf::u16_at(symtab, at + 6) as u32;
@@ -2286,8 +2359,14 @@ impl<'l, 'a> Image<'l, 'a> {
                             || name.starts_with(b"str.")
                             || name.starts_with(b"alloc_")
                             || name.starts_with(b"__unnamed_")
+                            || name.starts_with(b"const.")
+                            || name.starts_with(b"local.")
                             || name.starts_with(b"switch.table.")
-                            || name.starts_with(b"DW.ref."))
+                            || name.starts_with(b"DW.ref.")
+                            || name.starts_with(b"type_id.")
+                            || name.starts_with(b"_MergedGlobals")
+                            || name.starts_with(b"__const.")
+                            || name.starts_with(b"ref.tmp"))
                     {
                         continue;
                     }
@@ -2302,7 +2381,7 @@ impl<'l, 'a> Image<'l, 'a> {
             per_unit.push(count);
             listed.push(symbols);
         }
-        let tail_compress = true;
+        let tail_compress = self.growth.text == 0;
         let (strings_pool, name_offsets, name_bases) = build_strtab_pool(self.linker, &units, &listed, tail_compress);
         (units, per_unit, listed, strings_pool, name_offsets, name_bases)
     }
@@ -2361,7 +2440,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 jobs.push((index, mine));
             }
         }
-        crate::par::for_each_mut(&mut jobs, |_, (index, entries)| {
+        let job_weights: Vec<u64> = jobs.iter().map(|(_, entries)| entries.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut jobs, &job_weights, |_, (index, entries)| {
             let base = table.name_bases[*index];
             let syms = &table.listed[*index];
             let offsets = &table.name_offsets[base..base + syms.len()];
@@ -2592,14 +2672,14 @@ impl<'l, 'a> Image<'l, 'a> {
 
 const WRITE_JOB_BYTES: u64 = 128 << 10;
 const GROWTH_ALIGN_BYTES: u64 = 4096;
-const GROWTH_FACTOR: u64 = 4;
-const GROWTH_TOTAL_DIVISOR: u64 = 8;
-const GROWTH_TEXT_MIN_BYTES: u64 = 128 << 10;
-const GROWTH_RODATA_MIN_BYTES: u64 = 64 << 10;
-const GROWTH_DATA_MIN_BYTES: u64 = 64 << 10;
-const GROWTH_TEXT_MAX_BYTES: u64 = 16 << 20;
-const GROWTH_RODATA_MAX_BYTES: u64 = 8 << 20;
-const GROWTH_DATA_MAX_BYTES: u64 = 4 << 20;
+const GROWTH_FACTOR: u64 = 1;
+const GROWTH_TOTAL_DIVISOR: u64 = 64;
+const GROWTH_TEXT_MIN_BYTES: u64 = 64 << 10;
+const GROWTH_RODATA_MIN_BYTES: u64 = 32 << 10;
+const GROWTH_DATA_MIN_BYTES: u64 = 32 << 10;
+const GROWTH_TEXT_MAX_BYTES: u64 = 2 << 20;
+const GROWTH_RODATA_MAX_BYTES: u64 = 1 << 20;
+const GROWTH_DATA_MAX_BYTES: u64 = 512 << 10;
 const GROWTH_FDES_MIN: u64 = 256;
 const GROWTH_FDES_MAX: u64 = 4096;
 const GROWTH_RELAS_MIN: u64 = 256;
@@ -2852,10 +2932,14 @@ pub(crate) fn tls_ld_relaxation(data: &[u8], rela: elf::Rela, next: Option<elf::
         return TlsLdRelax::None;
     }
     let at = rela.offset as usize;
-    if at >= 3 && at + 9 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
-        if data[at + 4] == 0xe8 && next.offset == rela.offset + 5 && is_direct_call_rela(next.kind) {
-            return TlsLdRelax::Le12;
-        }
+    if at >= 3
+        && at + 9 <= data.len()
+        && data[at - 3..at] == [0x48, 0x8d, 0x3d]
+        && data[at + 4] == 0xe8
+        && next.offset == rela.offset + 5
+        && is_direct_call_rela(next.kind)
+    {
+        return TlsLdRelax::Le12;
     }
     if at >= 3 && at + 10 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
         let call = &data[at + 4..at + 6];
@@ -2865,15 +2949,23 @@ pub(crate) fn tls_ld_relaxation(data: &[u8], rela: elf::Rela, next: Option<elf::
             return TlsLdRelax::Le13;
         }
     }
-    if at >= 3 && at + 12 <= data.len() && data[at - 3..at] == [0x48, 0x8d, 0x3d] {
-        if data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8] && next.offset == rela.offset + 8 && is_direct_call_rela(next.kind) {
-            return TlsLdRelax::Le15;
-        }
+    if at >= 3
+        && at + 12 <= data.len()
+        && data[at - 3..at] == [0x48, 0x8d, 0x3d]
+        && data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8]
+        && next.offset == rela.offset + 8
+        && is_direct_call_rela(next.kind)
+    {
+        return TlsLdRelax::Le15;
     }
-    if at >= 4 && at + 12 <= data.len() && data[at - 4..at] == [0x66, 0x48, 0x8d, 0x3d] {
-        if data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8] && next.offset == rela.offset + 8 && is_direct_call_rela(next.kind) {
-            return TlsLdRelax::Le16;
-        }
+    if at >= 4
+        && at + 12 <= data.len()
+        && data[at - 4..at] == [0x66, 0x48, 0x8d, 0x3d]
+        && data[at + 4..at + 8] == [0x66, 0x66, 0x48, 0xe8]
+        && next.offset == rela.offset + 8
+        && is_direct_call_rela(next.kind)
+    {
+        return TlsLdRelax::Le16;
     }
     TlsLdRelax::None
 }
@@ -3541,7 +3633,13 @@ impl<'l, 'a> Image<'l, 'a> {
 
     fn write_sections(&self, out: &mut [u8]) -> Result<Vec<Dynamics>, LinkError> {
         let linker = self.linker;
-        let mut jobs: Vec<WriteJob> = Vec::new();
+        let est_bytes: u64 = self
+            .outputs
+            .iter()
+            .filter(|o| o.synthetic == Synthetic::None && o.kind != elf::SHT_NOBITS)
+            .map(|o| o.size)
+            .sum();
+        let mut jobs: Vec<WriteJob> = Vec::with_capacity(((est_bytes / WRITE_JOB_BYTES) as usize + self.outputs.len()).max(16));
         for (out_idx, output) in self.outputs.iter().enumerate() {
             if output.synthetic != Synthetic::None {
                 continue;
@@ -3606,7 +3704,8 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let mut results: Vec<Result<Dynamics, LinkError>> = (0..slices.len()).map(|_| Ok(Dynamics::default())).collect();
         let mut work: Vec<WriteWork> = slices.into_iter().zip(results.iter_mut()).collect();
-        crate::par::for_each_mut_unit(&mut work, |_, ((bytes, job), result)| {
+        let work_weights: Vec<u64> = work.iter().map(|((_, job), _)| job.end - job.start).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut work, &work_weights, |_, ((bytes, job), result)| {
             let mut local = Dynamics::default();
             match job.kind {
                 WriteJobKind::Range {
@@ -3686,7 +3785,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 result: Ok((Vec::new(), Dynamics::default())),
             });
         }
-        crate::par::for_each_mut_unit(&mut jobs, |_, job| {
+        let eh_weights: Vec<u64> = jobs.iter().map(|job| job.bytes.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut jobs, &eh_weights, |_, job| {
             job.result = self.write_frame(job.frame, job.start, job.bytes, eh_address);
         });
         for job in jobs {
@@ -3764,7 +3864,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     result: Ok(Dynamics::default()),
                 });
             }
-            crate::par::for_each_mut(&mut jobs, |_, job| {
+            crate::par::for_each_mut_work_steal(&mut jobs, |_, job| {
                 let mut local = Dynamics::default();
                 for key in job.keys {
                     let slot = slot_of(key);
@@ -4088,7 +4188,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 sym_jobs.push((&chunk.symbolic, mine));
             }
             rel_jobs.extend(sym_jobs);
-            crate::par::for_each_mut(&mut rel_jobs, |_, (entries, bytes)| {
+            let rel_weights: Vec<u64> = rel_jobs.iter().map(|(entries, _)| entries.len() as u64).collect();
+            crate::par::for_each_mut_work_steal_lpt(&mut rel_jobs, &rel_weights, |_, (entries, bytes)| {
                 for (entry, slot) in entries.iter().zip(bytes.as_chunks_mut::<{ elf::RELA_BYTES }>().0.iter_mut()) {
                     put_u64(slot, 0, entry.offset);
                     put_u64(slot, 8, entry.info);
@@ -4248,17 +4349,19 @@ impl<'l, 'a> Image<'l, 'a> {
         }
     }
 
-    fn chunk_layout(&self) -> (DenseBitSet<usize>, DenseBitSet<usize>) {
+    fn chunk_layout(&self) -> (Vec<bool>, Vec<bool>) {
         let num_chunks = (self.file_bytes as usize).div_ceil(DIGEST_CHUNK_BYTES);
-        let mut is_mixed = DenseBitSet::new_empty(num_chunks);
-        let mut has_data = DenseBitSet::new_empty(num_chunks);
-        let mark = |flags: &mut DenseBitSet<usize>, start: u64, len: u64| {
+        let mut is_mixed = vec![false; num_chunks];
+        let mut has_data = vec![false; num_chunks];
+        let mark = |flags: &mut [bool], start: u64, len: u64| {
             if len == 0 {
                 return;
             }
             let c0 = (start / DIGEST_CHUNK_BYTES as u64) as usize;
             let c1 = ((start + len - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
-            flags.insert_range(c0..=c1);
+            for flag in &mut flags[c0..=c1] {
+                *flag = true;
+            }
         };
         mark(&mut is_mixed, 0, (elf::EHDR_BYTES + self.segments.len() * elf::PHDR_BYTES) as u64);
         for out in &self.outputs {
@@ -4311,9 +4414,9 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut mixed_spans_def: Vec<(usize, usize)> = Vec::new();
         let mut idx = 0;
         while idx < num_chunks {
-            if is_mixed.contains(idx) {
+            if is_mixed[idx] {
                 let start = idx;
-                while idx < num_chunks && is_mixed.contains(idx) {
+                while idx < num_chunks && is_mixed[idx] {
                     idx += 1;
                 }
                 mixed_spans_def.push((start, idx));
@@ -4341,7 +4444,7 @@ impl<'l, 'a> Image<'l, 'a> {
             let out_c0 = (output.address / DIGEST_CHUNK_BYTES as u64) as usize;
             let out_c1 = ((output.address + output.size - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
             let mut span_cursor = 0usize;
-            for (c, ranges) in pure_ranges.iter_mut().enumerate().take(out_c1 + 1).skip(out_c0) {
+            for c in out_c0..=out_c1 {
                 let c_start = c as u64 * DIGEST_CHUNK_BYTES as u64;
                 let c_end = (c_start + DIGEST_CHUNK_BYTES as u64).min(self.file_bytes);
                 let lo = output.members.partition_point(|&(object, section)| {
@@ -4354,8 +4457,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 if lo >= hi {
                     continue;
                 }
-                if !is_mixed.contains(c) {
-                    ranges.push((out_idx, lo, hi));
+                if !is_mixed[c] {
+                    pure_ranges[c].push((out_idx, lo, hi));
                     for &member_idx in &[lo, hi - 1] {
                         let (object, section) = output.members[member_idx];
                         let file = &linker.objects[object as usize];
@@ -4369,7 +4472,7 @@ impl<'l, 'a> Image<'l, 'a> {
                         let mc1 = ((end - 1) / DIGEST_CHUNK_BYTES as u64) as usize;
                         if mc0 != mc1 && !file.relocations(section).is_empty() {
                             straddler_map.entry((object, section)).or_insert_with(|| {
-                                let any_mixed = (mc0..=mc1).any(|cc| is_mixed.contains(cc));
+                                let any_mixed = (mc0..=mc1).any(|cc| is_mixed[cc]);
                                 let si = straddlers.len();
                                 straddlers.push((object, section, any_mixed));
                                 si
@@ -4391,7 +4494,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     if mc0 < c {
                         continue;
                     }
-                    let any_pure = (mc0..=mc1).any(|cc| !is_mixed.contains(cc));
+                    let any_pure = (mc0..=mc1).any(|cc| !is_mixed[cc]);
                     if mc0 != mc1 && any_pure && !file.relocations(section).is_empty() {
                         straddler_map.entry((object, section)).or_insert_with(|| {
                             let si = straddlers.len();
@@ -4443,7 +4546,11 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut straddler_dynamics: Vec<(u64, Dynamics)> = Vec::with_capacity(straddlers.len());
         if !straddlers.is_empty() {
             type StraddlerBuilt = Result<(u64, Vec<u8>, Dynamics), LinkError>;
-            let built: Vec<StraddlerBuilt> = crate::par::map(straddlers.len(), |si| {
+            let straddler_weights: Vec<u64> = straddlers
+                .iter()
+                .map(|&(object, section, _)| linker.objects[object as usize].sections[section as usize].size)
+                .collect();
+            let built: Vec<StraddlerBuilt> = crate::par::map_work_steal_lpt(&straddler_weights, |si| {
                 let (object, section, _) = straddlers[si];
                 let header = linker.objects[object as usize].sections[section as usize];
                 let start = self.sec_addr(object, section);
@@ -4474,9 +4581,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
             }
         }
-        let pure_chunks: Vec<usize> = has_data
-            .iter()
-            .filter(|&c| !is_mixed.contains(c) && !pure_ranges[c].is_empty())
+        let pure_chunks: Vec<usize> = (0..num_chunks)
+            .filter(|&c| !is_mixed[c] && has_data[c] && !pure_ranges[c].is_empty())
             .collect();
         let mut parts: Vec<[u8; BUILD_ID_BYTES]> = if want_build_id {
             vec![[0u8; BUILD_ID_BYTES]; num_chunks]
@@ -4486,7 +4592,7 @@ impl<'l, 'a> Image<'l, 'a> {
         if want_build_id {
             let zero = zero_chunk_digest();
             for c in 0..num_chunks {
-                if !is_mixed.contains(c) && (!has_data.contains(c) || pure_ranges[c].is_empty()) {
+                if !is_mixed[c] && (!has_data[c] || pure_ranges[c].is_empty()) {
                     parts[c] = zero;
                 }
             }
@@ -4495,7 +4601,11 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut pure_results: Vec<PureChunkResult> = (0..pure_chunks.len())
             .map(|_| Ok((0, Dynamics::default(), [0; BUILD_ID_BYTES])))
             .collect();
-        crate::par::for_each_mut_unit(&mut pure_results, |idx, slot| {
+        let pure_weights: Vec<u64> = pure_chunks
+            .iter()
+            .map(|&c| pure_ranges[c].iter().map(|r| (r.2 - r.1) as u64).sum::<u64>().max(1))
+            .collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut pure_results, &pure_weights, |idx, slot| {
             let c = pure_chunks[idx];
             let chunk_start = c as u64 * DIGEST_CHUNK_BYTES as u64;
             let chunk_end = (chunk_start + DIGEST_CHUNK_BYTES as u64).min(self.file_bytes);
@@ -4600,7 +4710,8 @@ impl<'l, 'a> Image<'l, 'a> {
         type MixedJobResult = Result<(u64, Dynamics), LinkError>;
         let mut mixed_results: Vec<MixedJobResult> = (0..mixed_slices.len()).map(|_| Ok((0, Dynamics::default()))).collect();
         let mut work: Vec<_> = mixed_slices.into_iter().zip(mixed_results.iter_mut()).collect();
-        crate::par::for_each_mut_unit(&mut work, |_, ((bytes, job), result)| {
+        let mixed_weights: Vec<u64> = work.iter().map(|((_, job), _)| job.end - job.start).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut work, &mixed_weights, |_, ((bytes, job), result)| {
             let mut local = Dynamics::default();
             if let WriteJobKind::Members(members) = &job.kind {
                 for &(object, section) in members {
@@ -4668,7 +4779,7 @@ impl<'l, 'a> Image<'l, 'a> {
             }
             let note_lo = note + NOTE_HEADER_BYTES as u64;
             let note_hi = note_lo + BUILD_ID_BYTES as u64;
-            let mixed_results: Vec<Result<[u8; BUILD_ID_BYTES], LinkError>> = crate::par::map_unit(mixed_chunk_list.len(), |i| {
+            let mixed_results: Vec<Result<[u8; BUILD_ID_BYTES], LinkError>> = crate::par::map_work_steal(mixed_chunk_list.len(), |i| {
                 let (_, s_idx, pos, end) = mixed_chunk_list[i];
                 let span = &spans.0[s_idx];
                 let slice = &span.bytes[pos..end];
@@ -4731,8 +4842,8 @@ impl<'l, 'a> Image<'l, 'a> {
             out[at + 12..at + 16].copy_from_slice(b"GNU\0");
             let (is_mixed, has_data) = self.chunk_layout();
             let zero = zero_chunk_digest();
-            parts = crate::par::map(out.len().div_ceil(DIGEST_CHUNK_BYTES), |index| {
-                if !is_mixed.contains(index) && !has_data.contains(index) {
+            parts = crate::par::map_work_steal(out.len().div_ceil(DIGEST_CHUNK_BYTES), |index| {
+                if !is_mixed[index] && !has_data[index] {
                     zero
                 } else {
                     digest(digest_chunk(out, index))
@@ -4807,7 +4918,7 @@ impl<'l, 'a> Image<'l, 'a> {
 
     pub fn state_serial(&self, fingerprint: u64) -> state::Builder {
         let linker = self.linker;
-        let mut command_line = DenseBitSet::new_empty(linker.objects.len());
+        let mut command_line = vec![false; linker.objects.len()];
         let mut object_of_source: FastMap<u32, u32> = FastMap::default();
         for (index, object) in linker.objects.iter().enumerate() {
             object_of_source.insert(object.file, index as u32);
@@ -4816,7 +4927,7 @@ impl<'l, 'a> Image<'l, 'a> {
             if input.kind == state::INPUT_OBJECT
                 && let Some(&object) = object_of_source.get(&input.source)
             {
-                command_line.insert(object as usize);
+                command_line[object as usize] = true;
             }
         }
         let identities: Vec<state::Identity> = crate::par::map_limited(linker.resolved.len(), 8, |index| {
@@ -4851,7 +4962,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 let syms = &self.symtab.listed[unit_idx];
                 if unit.globals {
                     let file = &linker.objects[unit.object as usize];
-                    let is_cmd = command_line.contains(unit.object as usize);
+                    let is_cmd = command_line[unit.object as usize];
                     let entry_map = if is_cmd {
                         Some(cmd_symtab.entry(unit.object).or_default())
                     } else {
@@ -4871,7 +4982,7 @@ impl<'l, 'a> Image<'l, 'a> {
                         }
                     }
                 } else {
-                    if command_line.contains(unit.object as usize) {
+                    if command_line[unit.object as usize] {
                         let map = cmd_symtab.entry(unit.object).or_default();
                         for &sym_idx in syms {
                             let out_idx = local_cursor;
@@ -4935,12 +5046,12 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut all_placed: Vec<state::Placed> = Vec::new();
         let mut groups: Vec<u64> = Vec::new();
         let mut functions: Vec<state::FunctionRecord> = Vec::new();
-        let mut wanted = DenseBitSet::new_empty(linker.symbols.len());
+        let mut wanted = vec![false; linker.symbols.len()];
         for &id in &self.imports {
-            wanted.insert(id as usize);
+            wanted[id as usize] = true;
         }
         for &id in &self.exports {
-            wanted.insert(id as usize);
+            wanted[id as usize] = true;
         }
         let mut per_object = per_object.into_iter();
         for (input, (identity, hash)) in linker.resolved.iter().zip(hashes) {
@@ -4956,7 +5067,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 let file = &linker.objects[object as usize];
                 for &id in &file.globals {
                     if id != u32::MAX {
-                        wanted.insert(id as usize);
+                        wanted[id as usize] = true;
                     }
                 }
                 let (placed, object_groups, object_functions) = per_object.next().expect("one record per command-line object");
@@ -5005,7 +5116,7 @@ impl<'l, 'a> Image<'l, 'a> {
             let mut local_syms = Vec::new();
             let mut local_addrs = Vec::new();
             for id in start..end {
-                if !wanted.contains(id) {
+                if !wanted[id] {
                     let symbol = &linker.symbols[id];
                     let gk = self.global_kinds[id];
                     let placed = gk == GK_SECTION || gk == GK_SYNTHETIC;
@@ -5147,7 +5258,7 @@ impl<'l, 'a> Image<'l, 'a> {
     }
 }
 
-const STRTAB_SHARDS: usize = 64;
+const STRTAB_SHARDS: usize = 256;
 const STRTAB_TAIL_BUCKETS: usize = 256;
 
 fn strtab_hash(bytes: &[u8]) -> u64 {
@@ -5372,10 +5483,10 @@ fn build_strtab_pool<'a>(
         return (pool_bytes, name_offsets, unit_bases);
     }
     let workers = crate::par::threads().max(1);
-    let target_chunks = (workers * 2).min(units.len()).max(1);
+    let target_chunks = (workers * 4).min(units.len()).max(1);
     let step = units.len().div_ceil(target_chunks).max(1);
     let chunks = units.len().div_ceil(step);
-    let chunk_data: Vec<([u32; STRTAB_SHARDS], Vec<ShardInput<'a>>)> = crate::par::map_unit(chunks, |chunk| {
+    let chunk_data: Vec<([u32; STRTAB_SHARDS], Vec<ShardInput<'a>>)> = crate::par::map_work_steal(chunks, |chunk| {
         let start = (chunk * step).min(units.len());
         let end = (start + step).min(units.len());
         let mut raw: Vec<ShardInput<'a>> = Vec::new();
@@ -5394,7 +5505,7 @@ fn build_strtab_pool<'a>(
                     continue;
                 }
                 let hash = strtab_hash(bytes);
-                counts[(hash >> 58) as usize] += 1;
+                counts[(hash >> 56) as usize] += 1;
                 raw.push(ShardInput {
                     flat_pos: (base + pos) as u32,
                     hash,
@@ -5415,7 +5526,7 @@ fn build_strtab_pool<'a>(
         };
         let mut flat = vec![dummy; raw.len()];
         for entry in raw {
-            let s = (entry.hash >> 58) as usize;
+            let s = (entry.hash >> 56) as usize;
             let at = offsets[s];
             offsets[s] = at + 1;
             flat[at] = entry;
@@ -5432,7 +5543,10 @@ fn build_strtab_pool<'a>(
         }
         chunk_starts.push(st);
     }
-    let sharded: Vec<ShardOut<'a>> = crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
+    let shard_weights: Vec<u64> = (0..STRTAB_SHARDS)
+        .map(|s| chunk_data.iter().map(|(c, _)| c[s] as u64).sum())
+        .collect();
+    let sharded: Vec<ShardOut<'a>> = crate::par::map_work_steal_lpt(&shard_weights, |shard_idx| {
         let count: usize = chunk_data.iter().map(|(c, _)| c[shard_idx] as usize).sum();
         let mut index = StrtabIndex::with_capacity(count / 2);
         let mut hashes: Vec<u64> = Vec::with_capacity(count / 2);
@@ -5454,7 +5568,7 @@ fn build_strtab_pool<'a>(
     drop(chunk_data);
     let mut shard_offsets: Vec<Vec<u32>> = sharded.iter().map(|s| vec![0u32; s.uniques.len()]).collect();
     let pool_bytes = if tail_compress {
-        let shard_hist: Vec<[u32; STRTAB_TAIL_BUCKETS]> = crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
+        let shard_hist: Vec<[u32; STRTAB_TAIL_BUCKETS]> = crate::par::map_work_steal(STRTAB_SHARDS, |shard_idx| {
             let mut counts = [0u32; STRTAB_TAIL_BUCKETS];
             for &bytes in &sharded[shard_idx].uniques {
                 counts[bytes[bytes.len() - 1] as usize] += 1;
@@ -5480,7 +5594,7 @@ fn build_strtab_pool<'a>(
         };
         let mut flat_tails = vec![dummy; cursor];
         let flat_ptr = flat_tails.as_mut_ptr() as usize;
-        crate::par::for_each(STRTAB_SHARDS, |shard_idx| {
+        crate::par::for_each_work_steal(STRTAB_SHARDS, |shard_idx| {
             let mut local_off = shard_bucket_off[shard_idx];
             let base_ptr = flat_ptr as *mut TailItem<'a>;
             for (local_id, &bytes) in sharded[shard_idx].uniques.iter().enumerate() {
@@ -5501,7 +5615,11 @@ fn build_strtab_pool<'a>(
             .filter(|&b| bucket_starts[b] < bucket_starts[b + 1])
             .collect();
         let flat_ptr_mut = flat_tails.as_mut_ptr() as usize;
-        let built: Vec<TailBucket> = crate::par::map_unit(non_empty.len(), |idx| {
+        let bucket_weights: Vec<u64> = non_empty
+            .iter()
+            .map(|&b| (bucket_starts[b + 1] - bucket_starts[b]) as u64)
+            .collect();
+        let built: Vec<TailBucket> = crate::par::map_work_steal_lpt(&bucket_weights, |idx| {
             let b = non_empty[idx];
             let s0 = bucket_starts[b];
             let s1 = bucket_starts[b + 1];
@@ -5562,12 +5680,14 @@ fn build_strtab_pool<'a>(
                     slabs.push((idx, mine));
                 }
             }
-            crate::par::for_each_mut(&mut slabs, |_, (idx, dst)| {
+            let slab_weights: Vec<u64> = slabs.iter().map(|(_, dst)| dst.len() as u64).collect();
+            crate::par::for_each_mut_work_steal_lpt(&mut slabs, &slab_weights, |_, (idx, dst)| {
                 dst.copy_from_slice(&built[*idx].bytes);
             });
         }
         let offsets_ptr = shard_offsets.as_mut_ptr() as usize;
-        crate::par::for_each(built.len(), |idx| {
+        let place_weights: Vec<u64> = built.iter().map(|bucket| bucket.placements.len() as u64).collect();
+        crate::par::for_each_work_steal_lpt(&place_weights, |idx| {
             let base = bucket_bases[idx];
             let rows = offsets_ptr as *const Vec<u32>;
             for &(shard, local_id, off) in &built[idx].placements {
@@ -5580,7 +5700,7 @@ fn build_strtab_pool<'a>(
         });
         pool
     } else {
-        let shard_sizes: Vec<usize> = crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
+        let shard_sizes: Vec<usize> = crate::par::map_work_steal(STRTAB_SHARDS, |shard_idx| {
             sharded[shard_idx].uniques.iter().map(|b| b.len() + 1).sum()
         });
         let mut bases = [0u32; STRTAB_SHARDS];
@@ -5602,7 +5722,8 @@ fn build_strtab_pool<'a>(
             slabs.push((shard_idx, head, table.as_mut_slice()));
             rest = tail;
         }
-        crate::par::for_each_mut(&mut slabs, |_, (shard_idx, out, table)| {
+        let slab_weights: Vec<u64> = slabs.iter().map(|(_, out, _)| out.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut slabs, &slab_weights, |_, (shard_idx, out, table)| {
             let base = bases[*shard_idx];
             let mut at = 0usize;
             for (local_id, &bytes) in sharded[*shard_idx].uniques.iter().enumerate() {
@@ -5626,7 +5747,8 @@ fn build_strtab_pool<'a>(
         let cap = raw.capacity();
         std::mem::forget(raw);
         let atomic_offsets: Vec<AtomicU32> = unsafe { Vec::from_raw_parts(ptr, total_listed, cap) };
-        crate::par::for_each(STRTAB_SHARDS, |shard_idx| {
+        let ref_weights: Vec<u64> = sharded.iter().map(|shard| shard.refs.len() as u64).collect();
+        crate::par::for_each_work_steal_lpt(&ref_weights, |shard_idx| {
             let table = &shard_offsets[shard_idx];
             for &(flat_pos, uid) in &sharded[shard_idx].refs {
                 atomic_offsets[flat_pos as usize].store(table[uid as usize], Ordering::Relaxed);
@@ -5647,6 +5769,106 @@ fn build_strtab_pool<'a>(
         raw
     };
     (pool_bytes, name_offsets, unit_bases)
+}
+
+#[inline]
+fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last_start = hay.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        if hay[i] == first && &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn is_cold_text_section(name: &[u8]) -> bool {
+    if name.starts_with(b".text.unlikely") || name.starts_with(b".text.cold") {
+        return true;
+    }
+    let Some(sym) = name.strip_prefix(b".text.") else {
+        return false;
+    };
+    if bytes_contains(sym, b"panic")
+        && (bytes_contains(sym, b"panicking")
+            || bytes_contains(sym, b"panic_fmt")
+            || bytes_contains(sym, b"panic_bounds")
+            || bytes_contains(sym, b"panic_str")
+            || bytes_contains(sym, b"panic_explicit")
+            || bytes_contains(sym, b"panic_nounwind")
+            || bytes_contains(sym, b"panic_cold")
+            || bytes_contains(sym, b"panic_const")
+            || bytes_contains(sym, b"panic_unwind")
+            || bytes_contains(sym, b"panic_count")
+            || bytes_contains(sym, b"panic_in_cleanup")
+            || bytes_contains(sym, b"begin_panic")
+            || bytes_contains(sym, b"rust_panic")
+            || bytes_contains(sym, b"handle_rt_panic")
+            || bytes_contains(sym, b"start_panic")
+            || bytes_contains(sym, b"drop_panic"))
+    {
+        return true;
+    }
+    if bytes_contains(sym, b"unwind")
+        || bytes_contains(sym, b"_Unwind_")
+        || bytes_contains(sym, b"eh_personality")
+        || bytes_contains(sym, b"backtrace")
+        || bytes_contains(sym, b"Backtrace")
+        || bytes_contains(sym, b"5gimli")
+    {
+        return true;
+    }
+    if bytes_contains(sym, b"fail")
+        && (bytes_contains(sym, b"assert_failed")
+            || bytes_contains(sym, b"assert_matches_failed")
+            || bytes_contains(sym, b"slice_index_")
+            || bytes_contains(sym, b"slice_start_index_")
+            || bytes_contains(sym, b"slice_end_index_")
+            || bytes_contains(sym, b"slice_error_fail")
+            || bytes_contains(sym, b"unwrap_failed")
+            || bytes_contains(sym, b"expect_failed"))
+    {
+        return true;
+    }
+    if bytes_contains(sym, b"capacity_overflow")
+        || bytes_contains(sym, b"handle_alloc_error")
+        || bytes_contains(sym, b"rust_oom")
+        || bytes_contains(sym, b"alloc_error_hook")
+        || bytes_contains(sym, b"expect_err")
+        || bytes_contains(sym, b"unwrap_err")
+    {
+        return true;
+    }
+    if bytes_contains(sym, b"3fmt")
+        && (bytes_contains(sym, b"3fmt5Debug")
+            || bytes_contains(sym, b"3fmt7Display")
+            || bytes_contains(sym, b"3fmt9Formatter")
+            || bytes_contains(sym, b"3fmt5Write")
+            || bytes_contains(sym, b"4core3fmt")
+            || bytes_contains(sym, b"default_write_fmt")
+            || bytes_contains(sym, b"FormatStringPayload"))
+    {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn text_section_tier(is_cmdline: bool, name: &[u8]) -> u8 {
+    if name.starts_with(b".text.hot") || name.starts_with(b".text.likely") {
+        return 0;
+    }
+    if is_cold_text_section(name) {
+        return 3;
+    }
+    if is_cmdline { 1 } else { 2 }
 }
 
 fn sort_fdes(fdes: &mut Vec<(u64, u64)>) {
@@ -5680,7 +5902,8 @@ fn sort_fdes(fdes: &mut Vec<(u64, u64)>) {
         let b = (((entry.0 - min_pc) >> shift) as usize).min(255);
         buckets[b].push(entry);
     }
-    crate::par::for_each_mut_unit(&mut buckets, |_, bucket| {
+    let fde_weights: Vec<u64> = buckets.iter().map(|bucket| bucket.len() as u64).collect();
+    crate::par::for_each_mut_work_steal_lpt(&mut buckets, &fde_weights, |_, bucket| {
         bucket.sort_unstable();
     });
     for bucket in buckets {
@@ -5708,7 +5931,8 @@ fn write_spans_parallel(sink: &dyn crate::OutputSink, spans: &[MixedSpan]) -> Re
         }
         return Ok(());
     }
-    let results: Vec<Result<(), LinkError>> = crate::par::map_unit(slices.len(), |idx| {
+    let slice_weights: Vec<u64> = slices.iter().map(|(_, bytes)| bytes.len() as u64).collect();
+    let results: Vec<Result<(), LinkError>> = crate::par::map_work_steal_lpt(&slice_weights, |idx| {
         let (start, bytes) = slices[idx];
         sink.write_at(start, bytes).map_err(LinkError::Output)
     });

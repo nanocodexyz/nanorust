@@ -134,6 +134,12 @@ pub enum Op3 {
     Fdiv,
     Fmax,
     Fmin,
+    Fmaxnm,
+    Fminnm,
+    Fmaxp,
+    Fminp,
+    Fmaxnmp,
+    Fminnmp,
     Fcmeq,
     Fcmge,
     Fcmgt,
@@ -146,9 +152,39 @@ pub enum Op3 {
     Smull,
     Umull,
     Tbl,
+    Umaxp,
+    Smaxp,
+    Uminp,
+    Sminp,
+    Uabd,
+    Sabd,
+    Uhadd,
+    Shadd,
+    Sqdmulh,
+    Faddp,
+    Fabd,
+    Fmulx,
+    Frecps,
+    Frsqrts,
+    Facge,
+    Facgt,
+    FmulxScalar,
+    FrecpsScalar,
+    FrsqrtsScalar,
+    Sqshl,
+    Uqshl,
+    Srshl,
+    Urshl,
+    Sqrshl,
+    Uqrshl,
+    Shsub,
+    Uhsub,
+    Sqdmull,
+    Raddhn,
+    Rsubhn,
 }
 
-pub const OPS3: [Op3; 46] = [
+pub const OPS3: [Op3; 82] = [
     Op3::Add,
     Op3::Sub,
     Op3::Mul,
@@ -183,6 +219,12 @@ pub const OPS3: [Op3; 46] = [
     Op3::Fdiv,
     Op3::Fmax,
     Op3::Fmin,
+    Op3::Fmaxnm,
+    Op3::Fminnm,
+    Op3::Fmaxp,
+    Op3::Fminp,
+    Op3::Fmaxnmp,
+    Op3::Fminnmp,
     Op3::Fcmeq,
     Op3::Fcmge,
     Op3::Fcmgt,
@@ -195,14 +237,46 @@ pub const OPS3: [Op3; 46] = [
     Op3::Smull,
     Op3::Umull,
     Op3::Tbl,
+    Op3::Umaxp,
+    Op3::Smaxp,
+    Op3::Uminp,
+    Op3::Sminp,
+    Op3::Uabd,
+    Op3::Sabd,
+    Op3::Uhadd,
+    Op3::Shadd,
+    Op3::Sqdmulh,
+    Op3::Faddp,
+    Op3::Fabd,
+    Op3::Fmulx,
+    Op3::Frecps,
+    Op3::Frsqrts,
+    Op3::Facge,
+    Op3::Facgt,
+    Op3::FmulxScalar,
+    Op3::FrecpsScalar,
+    Op3::FrsqrtsScalar,
+    Op3::Sqshl,
+    Op3::Uqshl,
+    Op3::Srshl,
+    Op3::Urshl,
+    Op3::Sqrshl,
+    Op3::Uqrshl,
+    Op3::Shsub,
+    Op3::Uhsub,
+    Op3::Sqdmull,
+    Op3::Raddhn,
+    Op3::Rsubhn,
 ];
 
 enum Class3 {
     Same { u: u32, opcode: u32 },
     Logic { u: u32, size: u32 },
     Float { u: u32, high: u32, opcode: u32 },
+    ScalarFloat { high: u32, opcode: u32 },
     Permute { opcode: u32 },
-    Long { u: u32 },
+    Long { u: u32, opcode: u32 },
+    Narrow { opcode: u32 },
     Table,
 }
 
@@ -243,6 +317,12 @@ impl Op3 {
             Op3::Fdiv => "fdiv",
             Op3::Fmax => "fmax",
             Op3::Fmin => "fmin",
+            Op3::Fmaxnm => "fmaxnm",
+            Op3::Fminnm => "fminnm",
+            Op3::Fmaxp => "fmaxp",
+            Op3::Fminp => "fminp",
+            Op3::Fmaxnmp => "fmaxnmp",
+            Op3::Fminnmp => "fminnmp",
             Op3::Fcmeq => "fcmeq",
             Op3::Fcmge => "fcmge",
             Op3::Fcmgt => "fcmgt",
@@ -255,6 +335,33 @@ impl Op3 {
             Op3::Smull => "smull",
             Op3::Umull => "umull",
             Op3::Tbl => "tbl",
+            Op3::Umaxp => "umaxp",
+            Op3::Smaxp => "smaxp",
+            Op3::Uminp => "uminp",
+            Op3::Sminp => "sminp",
+            Op3::Uabd => "uabd",
+            Op3::Sabd => "sabd",
+            Op3::Uhadd => "uhadd",
+            Op3::Shadd => "shadd",
+            Op3::Sqdmulh => "sqdmulh",
+            Op3::Faddp => "faddp",
+            Op3::Fabd => "fabd",
+            Op3::Fmulx | Op3::FmulxScalar => "fmulx",
+            Op3::Frecps | Op3::FrecpsScalar => "frecps",
+            Op3::Frsqrts | Op3::FrsqrtsScalar => "frsqrts",
+            Op3::Facge => "facge",
+            Op3::Facgt => "facgt",
+            Op3::Sqshl => "sqshl",
+            Op3::Uqshl => "uqshl",
+            Op3::Srshl => "srshl",
+            Op3::Urshl => "urshl",
+            Op3::Sqrshl => "sqrshl",
+            Op3::Uqrshl => "uqrshl",
+            Op3::Shsub => "shsub",
+            Op3::Uhsub => "uhsub",
+            Op3::Sqdmull => "sqdmull",
+            Op3::Raddhn => "raddhn",
+            Op3::Rsubhn => "rsubhn",
         }
     }
 
@@ -297,6 +404,12 @@ impl Op3 {
             Op3::Fdiv => float(1, 0, 0b11111),
             Op3::Fmax => float(0, 0, 0b11110),
             Op3::Fmin => float(0, 1, 0b11110),
+            Op3::Fmaxnm => float(0, 0, 0b11000),
+            Op3::Fminnm => float(0, 1, 0b11000),
+            Op3::Fmaxp => float(1, 0, 0b11110),
+            Op3::Fminp => float(1, 1, 0b11110),
+            Op3::Fmaxnmp => float(1, 0, 0b11000),
+            Op3::Fminnmp => float(1, 1, 0b11000),
             Op3::Fcmeq => float(0, 0, 0b11100),
             Op3::Fcmge => float(1, 0, 0b11100),
             Op3::Fcmgt => float(1, 1, 0b11100),
@@ -306,25 +419,78 @@ impl Op3 {
             Op3::Uzp2 => Class3::Permute { opcode: 0b101 },
             Op3::Trn2 => Class3::Permute { opcode: 0b110 },
             Op3::Zip2 => Class3::Permute { opcode: 0b111 },
-            Op3::Smull => Class3::Long { u: 0 },
-            Op3::Umull => Class3::Long { u: 1 },
+            Op3::Smull => Class3::Long { u: 0, opcode: 0b1100 },
+            Op3::Umull => Class3::Long { u: 1, opcode: 0b1100 },
+            Op3::Sqdmull => Class3::Long { u: 0, opcode: 0b1101 },
+            Op3::Raddhn => Class3::Narrow { opcode: 0b0100 },
+            Op3::Rsubhn => Class3::Narrow { opcode: 0b0110 },
             Op3::Tbl => Class3::Table,
+            Op3::Umaxp => same(1, 0b10100),
+            Op3::Smaxp => same(0, 0b10100),
+            Op3::Uminp => same(1, 0b10101),
+            Op3::Sminp => same(0, 0b10101),
+            Op3::Uabd => same(1, 0b01110),
+            Op3::Sabd => same(0, 0b01110),
+            Op3::Uhadd => same(1, 0b00000),
+            Op3::Shadd => same(0, 0b00000),
+            Op3::Sqdmulh => same(0, 0b10110),
+            Op3::Faddp => float(1, 0, 0b11010),
+            Op3::Fabd => float(1, 1, 0b11010),
+            Op3::Fmulx => float(0, 0, 0b11011),
+            Op3::Frecps => float(0, 0, 0b11111),
+            Op3::Frsqrts => float(0, 1, 0b11111),
+            Op3::Facge => float(1, 0, 0b11101),
+            Op3::Facgt => float(1, 1, 0b11101),
+            Op3::FmulxScalar => Class3::ScalarFloat { high: 0, opcode: 0b11011 },
+            Op3::FrecpsScalar => Class3::ScalarFloat { high: 0, opcode: 0b11111 },
+            Op3::FrsqrtsScalar => Class3::ScalarFloat { high: 1, opcode: 0b11111 },
+            Op3::Sqshl => same(0, 0b01001),
+            Op3::Uqshl => same(1, 0b01001),
+            Op3::Srshl => same(0, 0b01010),
+            Op3::Urshl => same(1, 0b01010),
+            Op3::Sqrshl => same(0, 0b01011),
+            Op3::Uqrshl => same(1, 0b01011),
+            Op3::Shsub => same(0, 0b00100),
+            Op3::Uhsub => same(1, 0b00100),
         }
     }
 
     pub fn arrangements(self) -> &'static [Arr] {
         const NO_D: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
+        const HS_ONLY: [Arr; 4] = [Arr::H4, Arr::H8, Arr::S2, Arr::S4];
         const BYTES: [Arr; 2] = [Arr::B8, Arr::B16];
         const FLOATS: [Arr; 3] = [Arr::S2, Arr::S4, Arr::D2];
+        const SCALAR_FLOATS: [Arr; 2] = [Arr::S2, Arr::D2];
         match self.class() {
             Class3::Same { .. } => match self {
-                Op3::Mul | Op3::Smax | Op3::Smin | Op3::Umax | Op3::Umin | Op3::Urhadd => &NO_D,
+                Op3::Mul
+                | Op3::Smax
+                | Op3::Smin
+                | Op3::Umax
+                | Op3::Umin
+                | Op3::Urhadd
+                | Op3::Umaxp
+                | Op3::Smaxp
+                | Op3::Uminp
+                | Op3::Sminp
+                | Op3::Uabd
+                | Op3::Sabd
+                | Op3::Uhadd
+                | Op3::Shadd
+                | Op3::Shsub
+                | Op3::Uhsub => &NO_D,
+                Op3::Sqdmulh => &HS_ONLY,
                 _ => &ARRANGEMENTS,
             },
             Class3::Logic { .. } | Class3::Table => &BYTES,
             Class3::Float { .. } => &FLOATS,
+            Class3::ScalarFloat { .. } => &SCALAR_FLOATS,
             Class3::Permute { .. } => &ARRANGEMENTS,
-            Class3::Long { .. } => &NO_D,
+            Class3::Long { .. } => match self {
+                Op3::Sqdmull => &HS_ONLY,
+                _ => &NO_D,
+            },
+            Class3::Narrow { .. } => &NO_D,
         }
     }
 
@@ -333,17 +499,21 @@ impl Op3 {
         let regs = (vr(rm, "second source")? << 16) | (vr(rn, "first source")? << 5) | vr(rd, "destination")?;
         let size = arr.elem.size() << 22;
         Ok(regs
-            | arr.q()
             | match self.class() {
-                Class3::Same { u, opcode } => 0x0e20_0400 | (u << 29) | size | (opcode << 11),
-                Class3::Logic { u, size } => 0x0e20_1c00 | (u << 29) | (size << 22),
+                Class3::Same { u, opcode } => arr.q() | 0x0e20_0400 | (u << 29) | size | (opcode << 11),
+                Class3::Logic { u, size } => arr.q() | 0x0e20_1c00 | (u << 29) | (size << 22),
                 Class3::Float { u, high, opcode } => {
                     let sz = u32::from(arr.elem == Elem::D);
-                    0x0e20_0400 | (u << 29) | (high << 23) | (sz << 22) | (opcode << 11)
+                    arr.q() | 0x0e20_0400 | (u << 29) | (high << 23) | (sz << 22) | (opcode << 11)
                 }
-                Class3::Permute { opcode } => 0x0e00_0800 | size | (opcode << 12),
-                Class3::Long { u } => 0x0e20_c000 | (u << 29) | size,
-                Class3::Table => 0x0e00_0000,
+                Class3::ScalarFloat { high, opcode } => {
+                    let sz = u32::from(arr.elem == Elem::D);
+                    0x5e20_0400 | (high << 23) | (sz << 22) | (opcode << 11)
+                }
+                Class3::Permute { opcode } => arr.q() | 0x0e00_0800 | size | (opcode << 12),
+                Class3::Long { u, opcode } => arr.q() | 0x0e20_0000 | (u << 29) | size | (opcode << 12),
+                Class3::Narrow { opcode } => arr.q() | 0x2e20_0000 | size | (opcode << 12),
+                Class3::Table => arr.q() | 0x0e00_0000,
             })
     }
 
@@ -354,6 +524,21 @@ impl Op3 {
             Class3::Long { .. } => {
                 let suffix = if arr.q { "2" } else { "" };
                 format!("{}{suffix} {d}.{}, {n}.{a}, {m}.{a}", self.name(), arr.wide().name())
+            }
+            Class3::Narrow { .. } => {
+                let suffix = if arr.q { "2" } else { "" };
+                let w = arr.wide().name();
+                format!("{}{suffix} {d}.{a}, {n}.{w}, {m}.{w}", self.name())
+            }
+            Class3::ScalarFloat { .. } => {
+                let p = if arr.elem == Elem::D { 'd' } else { 's' };
+                format!(
+                    "{} {}, {}, {}",
+                    self.name(),
+                    rd.vector_name(p),
+                    rn.vector_name(p),
+                    rm.vector_name(p)
+                )
             }
             Class3::Table => format!("tbl {d}.{a}, {{ {n}.16b }}, {m}.{a}"),
             _ => format!("{} {d}.{a}, {n}.{a}, {m}.{a}", self.name()),
@@ -371,13 +556,48 @@ pub enum Op2 {
     Sqxtun,
     Addv,
     AddpScalar,
-    Smaxv,
-    Sminv,
     Umaxv,
+    Smaxv,
     Uminv,
+    Sminv,
+    Uaddlv,
+    Saddlv,
+    Rbit,
+    Clz,
+    Uqxtn,
+    Fsqrt,
+    Uaddlp,
+    Saddlp,
+    Fmaxnmv,
+    Fminnmv,
+    Fmaxv,
+    Fminv,
+    Frintn,
+    Fcvtns,
+    Fcvtnu,
+    Fcvtps,
+    Fcvtpu,
+    Fcvtms,
+    Fcvtmu,
+    Fcvtzs,
+    Fcvtzu,
+    Fcvtas,
+    Fcvtau,
+    Frecpe,
+    Frsqrte,
+    FrecpeScalar,
+    FrsqrteScalar,
+    Ushll0,
+    Sshll0,
+    FaddpScalar,
+    Frinti,
+    Sqabs,
+    Sqneg,
+    Cls,
+    Fcvtxn,
 }
 
-pub const OPS2: [Op2; 12] = [
+pub const OPS2: [Op2; 47] = [
     Op2::Not,
     Op2::Neg,
     Op2::CmltZero,
@@ -386,24 +606,88 @@ pub const OPS2: [Op2; 12] = [
     Op2::Sqxtun,
     Op2::Addv,
     Op2::AddpScalar,
-    Op2::Smaxv,
-    Op2::Sminv,
     Op2::Umaxv,
+    Op2::Smaxv,
     Op2::Uminv,
+    Op2::Sminv,
+    Op2::Uaddlv,
+    Op2::Saddlv,
+    Op2::Rbit,
+    Op2::Clz,
+    Op2::Uqxtn,
+    Op2::Fsqrt,
+    Op2::Uaddlp,
+    Op2::Saddlp,
+    Op2::Fmaxnmv,
+    Op2::Fminnmv,
+    Op2::Fmaxv,
+    Op2::Fminv,
+    Op2::Frintn,
+    Op2::Fcvtns,
+    Op2::Fcvtnu,
+    Op2::Fcvtps,
+    Op2::Fcvtpu,
+    Op2::Fcvtms,
+    Op2::Fcvtmu,
+    Op2::Fcvtzs,
+    Op2::Fcvtzu,
+    Op2::Fcvtas,
+    Op2::Fcvtau,
+    Op2::Frecpe,
+    Op2::Frsqrte,
+    Op2::FrecpeScalar,
+    Op2::FrsqrteScalar,
+    Op2::Ushll0,
+    Op2::Sshll0,
+    Op2::FaddpScalar,
+    Op2::Frinti,
+    Op2::Sqabs,
+    Op2::Sqneg,
+    Op2::Cls,
+    Op2::Fcvtxn,
 ];
 
 impl Op2 {
     pub fn arrangements(self) -> &'static [Arr] {
         const NARROW: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
         const ACROSS: [Arr; 5] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S4];
+        const ACROSS_NO_B8: [Arr; 4] = [Arr::B16, Arr::H4, Arr::H8, Arr::S4];
         const BYTES: [Arr; 2] = [Arr::B8, Arr::B16];
         const PAIR: [Arr; 1] = [Arr::D2];
+        const NO_D: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
+        const FLOATS: [Arr; 3] = [Arr::S2, Arr::S4, Arr::D2];
+        const SCALAR_FLOATS: [Arr; 2] = [Arr::S2, Arr::D2];
+        const F32X4: [Arr; 1] = [Arr::S4];
+        const WIDEN: [Arr; 3] = [Arr::B8, Arr::H4, Arr::S2];
+        const F32X2: [Arr; 1] = [Arr::S2];
         match self {
-            Op2::Not => &BYTES,
-            Op2::Neg | Op2::CmltZero => &ARRANGEMENTS,
-            Op2::Xtn | Op2::Sqxtn | Op2::Sqxtun => &NARROW,
-            Op2::Addv | Op2::Smaxv | Op2::Sminv | Op2::Umaxv | Op2::Uminv => &ACROSS,
+            Op2::Not | Op2::Rbit => &BYTES,
+            Op2::Neg | Op2::CmltZero | Op2::Sqabs | Op2::Sqneg => &ARRANGEMENTS,
+            Op2::Xtn | Op2::Sqxtn | Op2::Sqxtun | Op2::Uqxtn => &NARROW,
+            Op2::Addv => &ACROSS,
             Op2::AddpScalar => &PAIR,
+            Op2::Umaxv | Op2::Smaxv | Op2::Uminv | Op2::Sminv => &ACROSS_NO_B8,
+            Op2::Uaddlv | Op2::Saddlv => &ACROSS,
+            Op2::Clz | Op2::Cls | Op2::Uaddlp | Op2::Saddlp => &NO_D,
+            Op2::Fcvtxn => &F32X2,
+            Op2::Fsqrt
+            | Op2::Frintn
+            | Op2::Frinti
+            | Op2::Fcvtns
+            | Op2::Fcvtnu
+            | Op2::Fcvtps
+            | Op2::Fcvtpu
+            | Op2::Fcvtms
+            | Op2::Fcvtmu
+            | Op2::Fcvtzs
+            | Op2::Fcvtzu
+            | Op2::Fcvtas
+            | Op2::Fcvtau
+            | Op2::Frecpe
+            | Op2::Frsqrte => &FLOATS,
+            Op2::FrecpeScalar | Op2::FrsqrteScalar | Op2::FaddpScalar => &SCALAR_FLOATS,
+            Op2::Ushll0 | Op2::Sshll0 => &WIDEN,
+            Op2::Fmaxnmv | Op2::Fminnmv | Op2::Fmaxv | Op2::Fminv => &F32X4,
         }
     }
 
@@ -420,12 +704,64 @@ impl Op2 {
                 Op2::Xtn => arr.q() | size | misc(0, 0b10010),
                 Op2::Sqxtn => arr.q() | size | misc(0, 0b10100),
                 Op2::Sqxtun => arr.q() | size | misc(1, 0b10010),
+                Op2::Uqxtn => arr.q() | size | misc(1, 0b10100),
                 Op2::Addv => arr.q() | size | 0x0e31_b800,
                 Op2::AddpScalar => 0x5ef1_b800,
-                Op2::Smaxv => arr.q() | size | 0x0e30_a800,
-                Op2::Sminv => arr.q() | size | 0x0e31_a800,
                 Op2::Umaxv => arr.q() | size | 0x2e30_a800,
+                Op2::Smaxv => arr.q() | size | 0x0e30_a800,
                 Op2::Uminv => arr.q() | size | 0x2e31_a800,
+                Op2::Sminv => arr.q() | size | 0x0e31_a800,
+                Op2::Uaddlv => arr.q() | size | 0x2e30_3800,
+                Op2::Saddlv => arr.q() | size | 0x0e30_3800,
+                Op2::Rbit => arr.q() | misc(1, 0b00101) | (1 << 22),
+                Op2::Clz => arr.q() | size | misc(1, 0b00100),
+                Op2::Fsqrt => {
+                    let sz = u32::from(arr.elem == Elem::D);
+                    arr.q() | (1 << 29) | (sz << 22) | 0x0ea1_f800
+                }
+                Op2::Uaddlp => arr.q() | size | 0x2e20_2800,
+                Op2::Saddlp => arr.q() | size | 0x0e20_2800,
+                Op2::Fmaxnmv => 0x6e30_c800,
+                Op2::Fminnmv => 0x6eb0_c800,
+                Op2::Fmaxv => 0x6e30_f800,
+                Op2::Fminv => 0x6eb0_f800,
+                Op2::Frintn => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0e21_8800,
+                Op2::Fcvtns => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0e21_a800,
+                Op2::Fcvtnu => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2e21_a800,
+                Op2::Fcvtps => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0ea1_a800,
+                Op2::Fcvtpu => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2ea1_a800,
+                Op2::Fcvtms => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0e21_b800,
+                Op2::Fcvtmu => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2e21_b800,
+                Op2::Fcvtzs => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0ea1_b800,
+                Op2::Fcvtzu => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2ea1_b800,
+                Op2::Fcvtas => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0e21_c800,
+                Op2::Fcvtau => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2e21_c800,
+                Op2::Frecpe => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0ea1_d800,
+                Op2::Frsqrte => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2ea1_d800,
+                Op2::FrecpeScalar => (u32::from(arr.elem == Elem::D) << 22) | 0x5ea1_d800,
+                Op2::FrsqrteScalar => (u32::from(arr.elem == Elem::D) << 22) | 0x7ea1_d800,
+                Op2::Ushll0 => {
+                    let immh = match arr.elem {
+                        Elem::B => 1u32,
+                        Elem::H => 2u32,
+                        _ => 4u32,
+                    };
+                    0x2f00_a400 | (immh << 19)
+                }
+                Op2::Sshll0 => {
+                    let immh = match arr.elem {
+                        Elem::B => 1u32,
+                        Elem::H => 2u32,
+                        _ => 4u32,
+                    };
+                    0x0f00_a400 | (immh << 19)
+                }
+                Op2::FaddpScalar => (u32::from(arr.elem == Elem::D) << 22) | 0x7e30_d800,
+                Op2::Frinti => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2ea1_9800,
+                Op2::Sqabs => arr.q() | size | misc(0, 0b00111),
+                Op2::Sqneg => arr.q() | size | misc(1, 0b00111),
+                Op2::Cls => arr.q() | size | misc(0, 0b00100),
+                Op2::Fcvtxn => 0x2e61_6800,
             })
     }
 
@@ -443,12 +779,82 @@ impl Op2 {
             Op2::Xtn => narrow("xtn"),
             Op2::Sqxtn => narrow("sqxtn"),
             Op2::Sqxtun => narrow("sqxtun"),
+            Op2::Uqxtn => narrow("uqxtn"),
             Op2::Addv => format!("addv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
-            Op2::Smaxv => format!("smaxv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
-            Op2::Sminv => format!("sminv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
-            Op2::Umaxv => format!("umaxv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
-            Op2::Uminv => format!("uminv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
             Op2::AddpScalar => format!("addp {}, {n}.2d", rd.vector_name('d')),
+            Op2::Umaxv => format!("umaxv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Smaxv => format!("smaxv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Uminv => format!("uminv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Sminv => format!("sminv {}, {n}.{a}", rd.vector_name(arr.elem.name())),
+            Op2::Uaddlv => {
+                let dest_elem = match arr.elem {
+                    Elem::B => Elem::H,
+                    Elem::H => Elem::S,
+                    _ => Elem::D,
+                };
+                format!("uaddlv {}, {n}.{a}", rd.vector_name(dest_elem.name()))
+            }
+            Op2::Saddlv => {
+                let dest_elem = match arr.elem {
+                    Elem::B => Elem::H,
+                    Elem::H => Elem::S,
+                    _ => Elem::D,
+                };
+                format!("saddlv {}, {n}.{a}", rd.vector_name(dest_elem.name()))
+            }
+            Op2::Rbit => format!("rbit {d}.{a}, {n}.{a}"),
+            Op2::Clz => format!("clz {d}.{a}, {n}.{a}"),
+            Op2::Fsqrt => format!("fsqrt {d}.{a}, {n}.{a}"),
+            Op2::Uaddlp => {
+                let dst = Arr {
+                    elem: arr.wide().elem,
+                    q: arr.q,
+                };
+                format!("uaddlp {d}.{}, {n}.{a}", dst.name())
+            }
+            Op2::Saddlp => {
+                let dst = Arr {
+                    elem: arr.wide().elem,
+                    q: arr.q,
+                };
+                format!("saddlp {d}.{}, {n}.{a}", dst.name())
+            }
+            Op2::Fmaxnmv => format!("fmaxnmv {}, {n}.4s", rd.vector_name('s')),
+            Op2::Fminnmv => format!("fminnmv {}, {n}.4s", rd.vector_name('s')),
+            Op2::Fmaxv => format!("fmaxv {}, {n}.4s", rd.vector_name('s')),
+            Op2::Fminv => format!("fminv {}, {n}.4s", rd.vector_name('s')),
+            Op2::Frintn => format!("frintn {d}.{a}, {n}.{a}"),
+            Op2::Fcvtns => format!("fcvtns {d}.{a}, {n}.{a}"),
+            Op2::Fcvtnu => format!("fcvtnu {d}.{a}, {n}.{a}"),
+            Op2::Fcvtps => format!("fcvtps {d}.{a}, {n}.{a}"),
+            Op2::Fcvtpu => format!("fcvtpu {d}.{a}, {n}.{a}"),
+            Op2::Fcvtms => format!("fcvtms {d}.{a}, {n}.{a}"),
+            Op2::Fcvtmu => format!("fcvtmu {d}.{a}, {n}.{a}"),
+            Op2::Fcvtzs => format!("fcvtzs {d}.{a}, {n}.{a}"),
+            Op2::Fcvtzu => format!("fcvtzu {d}.{a}, {n}.{a}"),
+            Op2::Fcvtas => format!("fcvtas {d}.{a}, {n}.{a}"),
+            Op2::Fcvtau => format!("fcvtau {d}.{a}, {n}.{a}"),
+            Op2::Frecpe => format!("frecpe {d}.{a}, {n}.{a}"),
+            Op2::Frsqrte => format!("frsqrte {d}.{a}, {n}.{a}"),
+            Op2::FrecpeScalar => {
+                let p = if arr.elem == Elem::D { 'd' } else { 's' };
+                format!("frecpe {}, {}", rd.vector_name(p), rn.vector_name(p))
+            }
+            Op2::FrsqrteScalar => {
+                let p = if arr.elem == Elem::D { 'd' } else { 's' };
+                format!("frsqrte {}, {}", rd.vector_name(p), rn.vector_name(p))
+            }
+            Op2::Ushll0 => format!("ushll {d}.{}, {n}.{a}, #0", arr.wide().name()),
+            Op2::Sshll0 => format!("sshll {d}.{}, {n}.{a}, #0", arr.wide().name()),
+            Op2::FaddpScalar => {
+                let p = if arr.elem == Elem::D { 'd' } else { 's' };
+                format!("faddp {}, {n}.{a}", rd.vector_name(p))
+            }
+            Op2::Frinti => format!("frinti {d}.{a}, {n}.{a}"),
+            Op2::Sqabs => format!("sqabs {d}.{a}, {n}.{a}"),
+            Op2::Sqneg => format!("sqneg {d}.{a}, {n}.{a}"),
+            Op2::Cls => format!("cls {d}.{a}, {n}.{a}"),
+            Op2::Fcvtxn => format!("fcvtxn {d}.2s, {n}.2d"),
         }
     }
 }
@@ -458,6 +864,15 @@ pub enum ShiftOp {
     Shl,
     Ushr,
     Sshr,
+    Rshrn,
+    FcvtzsFixed,
+    FcvtzuFixed,
+    ScvtfFixed,
+    UcvtfFixed,
+    FcvtzsFixedScalar,
+    FcvtzuFixedScalar,
+    ScvtfFixedScalar,
+    UcvtfFixedScalar,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -590,6 +1005,39 @@ pub enum Neon {
         rn: Reg,
         rm: Reg,
     },
+    Fmla {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Mlal {
+        unsigned: bool,
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Shrn {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        amount: u8,
+    },
+    Sli {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        amount: u8,
+    },
+    Table {
+        len: u8,
+        tbx: bool,
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -666,14 +1114,47 @@ impl Neon {
                 arr.not_1d()?;
                 let bits = arr.elem.bits();
                 let amount = u32::from(amount);
-                let (immhb, u, opcode) = match op {
-                    ShiftOp::Shl if amount < bits => (bits + amount, 0, 0b01010),
-                    ShiftOp::Ushr | ShiftOp::Sshr if amount != 0 && amount <= bits => {
-                        (2 * bits - amount, u32::from(op == ShiftOp::Ushr), 0)
+                let regs = (vr(rn, "source")? << 5) | vr(rd, "destination")?;
+                match op {
+                    ShiftOp::Shl if amount < bits => {
+                        let immhb = bits + amount;
+                        Ok(0x0f00_0400 | arr.q() | (immhb << 16) | (0b01010 << 11) | regs)
                     }
-                    _ => return out_of_range("vector shift", amount),
-                };
-                Ok(0x0f00_0400 | arr.q() | (u << 29) | (immhb << 16) | (opcode << 11) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+                    ShiftOp::Ushr | ShiftOp::Sshr if amount != 0 && amount <= bits => {
+                        let immhb = 2 * bits - amount;
+                        let u = u32::from(op == ShiftOp::Ushr);
+                        Ok(0x0f00_0400 | arr.q() | (u << 29) | (immhb << 16) | regs)
+                    }
+                    ShiftOp::Rshrn if matches!(arr, Arr::B8 | Arr::H4 | Arr::S2) && amount != 0 && amount <= bits => {
+                        let immhb = 2 * bits - amount;
+                        Ok(0x0f00_8c00 | (immhb << 16) | regs)
+                    }
+                    ShiftOp::FcvtzsFixed | ShiftOp::FcvtzuFixed | ShiftOp::ScvtfFixed | ShiftOp::UcvtfFixed
+                        if matches!(arr, Arr::S2 | Arr::S4 | Arr::D2) && amount != 0 && amount <= bits =>
+                    {
+                        let immhb = 2 * bits - amount;
+                        let base = match op {
+                            ShiftOp::FcvtzsFixed => 0x0f00_fc00u32,
+                            ShiftOp::FcvtzuFixed => 0x2f00_fc00u32,
+                            ShiftOp::ScvtfFixed => 0x0f00_e400u32,
+                            _ => 0x2f00_e400u32,
+                        };
+                        Ok(base | arr.q() | (immhb << 16) | regs)
+                    }
+                    ShiftOp::FcvtzsFixedScalar | ShiftOp::FcvtzuFixedScalar | ShiftOp::ScvtfFixedScalar | ShiftOp::UcvtfFixedScalar
+                        if matches!(arr, Arr::S2 | Arr::D2) && amount != 0 && amount <= bits =>
+                    {
+                        let immhb = 2 * bits - amount;
+                        let base = match op {
+                            ShiftOp::FcvtzsFixedScalar => 0x5f00_fc00u32,
+                            ShiftOp::FcvtzuFixedScalar => 0x7f00_fc00u32,
+                            ShiftOp::ScvtfFixedScalar => 0x5f00_e400u32,
+                            _ => 0x7f00_e400u32,
+                        };
+                        Ok(base | (immhb << 16) | regs)
+                    }
+                    _ => out_of_range("vector shift", amount),
+                }
             }
             Neon::Ext { rd, rn, rm, index } => {
                 if index >= 16 {
@@ -813,6 +1294,60 @@ impl Neon {
                 let imm8 = u32::from(imm8);
                 Ok(0x4f00_e400 | ((imm8 >> 5) << 16) | ((imm8 & 31) << 5) | vr(rd, "destination")?)
             }
+            Neon::Fmla { arr, rd, rn, rm } => {
+                let sz = u32::from(arr.elem == Elem::D);
+                Ok(arr.q()
+                    | (sz << 22)
+                    | 0x0e20_cc00
+                    | (vr(rm, "second source")? << 16)
+                    | (vr(rn, "first source")? << 5)
+                    | vr(rd, "destination")?)
+            }
+            Neon::Mlal { unsigned, arr, rd, rn, rm } => {
+                arr.not_1d()?;
+                let u = u32::from(unsigned);
+                let size = arr.elem.size() << 22;
+                Ok((u << 29)
+                    | arr.q()
+                    | size
+                    | 0x0e20_8000
+                    | (vr(rm, "second source")? << 16)
+                    | (vr(rn, "first source")? << 5)
+                    | vr(rd, "destination")?)
+            }
+            Neon::Shrn { arr, rd, rn, amount } => {
+                arr.not_1d()?;
+                let bits = arr.elem.bits();
+                let amount = u32::from(amount);
+                if amount == 0 || amount > bits {
+                    return out_of_range("shrn shift", amount);
+                }
+                let immhb = 2 * bits - amount;
+                Ok(0x0f00_8400 | arr.q() | (immhb << 16) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Sli { arr, rd, rn, amount } => {
+                arr.not_1d()?;
+                let bits = arr.elem.bits();
+                let amount = u32::from(amount);
+                if amount >= bits {
+                    return out_of_range("sli shift", amount);
+                }
+                let immhb = bits + amount;
+                Ok(0x2f00_5400 | arr.q() | (immhb << 16) | (vr(rn, "source")? << 5) | vr(rd, "destination")?)
+            }
+            Neon::Table { len, tbx, arr, rd, rn, rm } => {
+                arr.check(matches!(arr, Arr::B8 | Arr::B16), "table arrangement")?;
+                if !(1..=4).contains(&len) {
+                    return out_of_range("table length", u32::from(len));
+                }
+                Ok(0x0e00_0000
+                    | arr.q()
+                    | (vr(rm, "index")? << 16)
+                    | (u32::from(len - 1) << 13)
+                    | (u32::from(tbx) << 12)
+                    | (vr(rn, "table")? << 5)
+                    | vr(rd, "destination")?)
+            }
         }
     }
 
@@ -820,15 +1355,39 @@ impl Neon {
         match self {
             Neon::Op3 { op, arr, rd, rn, rm } => op.text(arr, rd, rn, rm),
             Neon::Op2 { op, arr, rd, rn } => op.text(arr, rd, rn),
-            Neon::Shift { op, arr, rd, rn, amount } => {
-                let name = match op {
-                    ShiftOp::Shl => "shl",
-                    ShiftOp::Ushr => "ushr",
-                    ShiftOp::Sshr => "sshr",
-                };
-                let a = arr.name();
-                format!("{name} {}.{a}, {}.{a}, #{amount}", rd.vector_name('v'), rn.vector_name('v'))
-            }
+            Neon::Shift { op, arr, rd, rn, amount } => match op {
+                ShiftOp::Rshrn => format!(
+                    "rshrn {}.{}, {}.{}, #{amount}",
+                    rd.vector_name('v'),
+                    arr.name(),
+                    rn.vector_name('v'),
+                    arr.wide().name()
+                ),
+                ShiftOp::FcvtzsFixedScalar | ShiftOp::FcvtzuFixedScalar | ShiftOp::ScvtfFixedScalar | ShiftOp::UcvtfFixedScalar => {
+                    let name = match op {
+                        ShiftOp::FcvtzsFixedScalar => "fcvtzs",
+                        ShiftOp::FcvtzuFixedScalar => "fcvtzu",
+                        ShiftOp::ScvtfFixedScalar => "scvtf",
+                        _ => "ucvtf",
+                    };
+                    let p = if arr.elem == Elem::D { 'd' } else { 's' };
+                    format!("{name} {}, {}, #{amount}", rd.vector_name(p), rn.vector_name(p))
+                }
+                _ => {
+                    let name = match op {
+                        ShiftOp::Shl => "shl",
+                        ShiftOp::Ushr => "ushr",
+                        ShiftOp::Sshr => "sshr",
+                        ShiftOp::FcvtzsFixed => "fcvtzs",
+                        ShiftOp::FcvtzuFixed => "fcvtzu",
+                        ShiftOp::ScvtfFixed => "scvtf",
+                        ShiftOp::UcvtfFixed => "ucvtf",
+                        _ => unreachable!(),
+                    };
+                    let a = arr.name();
+                    format!("{name} {}.{a}, {}.{a}, #{amount}", rd.vector_name('v'), rn.vector_name('v'))
+                }
+            },
             Neon::Ext { rd, rn, rm, index } => format!(
                 "ext {}.16b, {}.16b, {}.16b, #{index}",
                 rd.vector_name('v'),
@@ -983,6 +1542,55 @@ impl Neon {
                 format!("movi {}.2d, #{value:#x}", rd.vector_name('v'))
             }
             Neon::MoviB { rd, imm8 } => format!("movi {}.16b, #{imm8:#x}", rd.vector_name('v')),
+            Neon::Fmla { arr, rd, rn, rm } => {
+                let a = arr.name();
+                format!(
+                    "fmla {}.{a}, {}.{a}, {}.{a}",
+                    rd.vector_name('v'),
+                    rn.vector_name('v'),
+                    rm.vector_name('v')
+                )
+            }
+            Neon::Mlal { unsigned, arr, rd, rn, rm } => {
+                let name = if unsigned { "umlal" } else { "smlal" };
+                let suffix = if arr.q { "2" } else { "" };
+                let wide = arr.wide().name();
+                let a = arr.name();
+                format!(
+                    "{name}{suffix} {}.{wide}, {}.{a}, {}.{a}",
+                    rd.vector_name('v'),
+                    rn.vector_name('v'),
+                    rm.vector_name('v')
+                )
+            }
+            Neon::Shrn { arr, rd, rn, amount } => {
+                let suffix = if arr.q { "2" } else { "" };
+                format!(
+                    "shrn{suffix} {}.{}, {}.{}, #{amount}",
+                    rd.vector_name('v'),
+                    arr.name(),
+                    rn.vector_name('v'),
+                    arr.wide().name()
+                )
+            }
+            Neon::Sli { arr, rd, rn, amount } => {
+                let a = arr.name();
+                format!("sli {}.{a}, {}.{a}, #{amount}", rd.vector_name('v'), rn.vector_name('v'))
+            }
+            Neon::Table { len, tbx, arr, rd, rn, rm } => {
+                let name = if tbx { "tbx" } else { "tbl" };
+                let a = arr.name();
+                let base = rn.number();
+                let mut regs = String::new();
+                for k in 0..len {
+                    if k > 0 {
+                        regs.push_str(", ");
+                    }
+                    let r = Reg::v((base + k) & 31);
+                    regs.push_str(&format!("{}.16b", r.vector_name('v')));
+                }
+                format!("{name} {}.{a}, {{ {regs} }}, {}.{a}", rd.vector_name('v'), rm.vector_name('v'))
+            }
         }
     }
 
@@ -1102,6 +1710,39 @@ impl Neon {
                 rn: g(rn),
                 rm: g(rm),
             },
+            Neon::Fmla { arr, rd, rn, rm } => Neon::Fmla {
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
+            Neon::Mlal { unsigned, arr, rd, rn, rm } => Neon::Mlal {
+                unsigned,
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
+            Neon::Shrn { arr, rd, rn, amount } => Neon::Shrn {
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                amount,
+            },
+            Neon::Sli { arr, rd, rn, amount } => Neon::Sli {
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                amount,
+            },
+            Neon::Table { len, tbx, arr, rd, rn, rm } => Neon::Table {
+                len,
+                tbx,
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
         }
     }
 
@@ -1110,7 +1751,7 @@ impl Neon {
         let g = |rng: &mut Rng| if rng.chance(1, 8) { Reg::ZR } else { Reg::x(rng.below(31) as u8) };
         let elem = |rng: &mut Rng| rng.pick(&[Elem::B, Elem::H, Elem::S, Elem::D]);
         let lanes = |rng: &mut Rng, elem: Elem| rng.below(u64::from(elem.lanes())) as u8;
-        match rng.below(14) {
+        match rng.below(15) {
             10 => match rng.below(8) {
                 0 => Neon::Aes {
                     op: rng.pick(&[AesOp::Aese, AesOp::Aesd, AesOp::Aesmc, AesOp::Aesimc]),
@@ -1170,6 +1811,14 @@ impl Neon {
                     rm: v(rng),
                 },
             },
+            14 => Neon::Table {
+                len: (1 + rng.below(4)) as u8,
+                tbx: rng.chance(1, 2),
+                arr: rng.pick(&[Arr::B8, Arr::B16]),
+                rd: v(rng),
+                rn: v(rng),
+                rm: v(rng),
+            },
             11 => Neon::Crc32 {
                 bytes: rng.pick(&[1u8, 2, 4, 8]),
                 castagnoli: rng.chance(1, 2),
@@ -1199,8 +1848,30 @@ impl Neon {
                 }
             }
             3 => {
-                let op = rng.pick(&[ShiftOp::Shl, ShiftOp::Ushr, ShiftOp::Sshr]);
-                let arr = rng.pick(&ARRANGEMENTS);
+                let op = rng.pick(&[
+                    ShiftOp::Shl,
+                    ShiftOp::Ushr,
+                    ShiftOp::Sshr,
+                    ShiftOp::Rshrn,
+                    ShiftOp::FcvtzsFixed,
+                    ShiftOp::FcvtzuFixed,
+                    ShiftOp::ScvtfFixed,
+                    ShiftOp::UcvtfFixed,
+                    ShiftOp::FcvtzsFixedScalar,
+                    ShiftOp::FcvtzuFixedScalar,
+                    ShiftOp::ScvtfFixedScalar,
+                    ShiftOp::UcvtfFixedScalar,
+                ]);
+                let arr = match op {
+                    ShiftOp::Rshrn => rng.pick(&[Arr::B8, Arr::H4, Arr::S2]),
+                    ShiftOp::FcvtzsFixed | ShiftOp::FcvtzuFixed | ShiftOp::ScvtfFixed | ShiftOp::UcvtfFixed => {
+                        rng.pick(&[Arr::S2, Arr::S4, Arr::D2])
+                    }
+                    ShiftOp::FcvtzsFixedScalar | ShiftOp::FcvtzuFixedScalar | ShiftOp::ScvtfFixedScalar | ShiftOp::UcvtfFixedScalar => {
+                        rng.pick(&[Arr::S2, Arr::D2])
+                    }
+                    _ => rng.pick(&ARRANGEMENTS),
+                };
                 let bits = u64::from(arr.elem.bits());
                 let amount = if op == ShiftOp::Shl { rng.below(bits) } else { 1 + rng.below(bits) } as u8;
                 Neon::Shift {

@@ -347,13 +347,18 @@ fn load_objects_inner<'a>(
         slots: FastMap::default(),
         stubs: FastMap::default(),
     };
-    for (index, (name, bytes)) in objects.iter().enumerate() {
+    let weights: Vec<u64> = objects.iter().map(|(_, bytes)| bytes.len() as u64).collect();
+    let parsed: Vec<Result<Object<'a>, LinkError>> = crate::par::map_work_steal_lpt(&weights, |index| {
+        let (name, bytes) = &objects[index];
         let object = Object::parse(index as u32, bytes).map_err(|what| malformed(name, what))?;
         if object.machine != elf::EM_X86_64 {
             return Err(LinkError::Unsupported(format!("{name} is not an x86-64 object")));
         }
-        loader.objects.push(object);
-        loader.names.push(name.to_string());
+        Ok(object)
+    });
+    for (index, item) in parsed.into_iter().enumerate() {
+        loader.objects.push(item?);
+        loader.names.push(objects[index].0.to_string());
     }
     let discarded = loader.discard_groups();
     loader.define(&discarded)?;

@@ -1,7 +1,6 @@
 use crate::thin::{RetInfo, ThinSummary};
 use nanorust_backend::{ObjectRelocKind, Precompiled, PrecompiledReloc, PrecompiledSymbol};
 use nanorust_fncache::Key;
-use nanorust_index::{DenseBitSet, IndexSlice};
 use nanorust_ir::{
     AbiParam, ArmOp, AtomicOrdering, BinaryOp, Block, BlockCall, BlockCallData, BlockData, Body, CallConv, Callee, CastOp, Data, DataId,
     DataInit, FloatCC, FuncId, Inst, InstData, IntCC, JumpTable, JumpTableData, Kernel, Lanes, Linkage, MemFlags, OverflowOp, ParamKind,
@@ -39,9 +38,18 @@ impl Writer {
     pub fn uv(&mut self, value: u64) {
         if value < 0x80 {
             self.bytes.push(value as u8);
-        } else {
-            self.uv_slow(value);
+            return;
         }
+        if value < 0x4000 {
+            self.bytes.extend_from_slice(&[(value as u8) | 0x80, (value >> 7) as u8]);
+            return;
+        }
+        if value < 0x20_0000 {
+            self.bytes
+                .extend_from_slice(&[(value as u8) | 0x80, ((value >> 7) as u8) | 0x80, (value >> 14) as u8]);
+            return;
+        }
+        self.uv_slow(value);
     }
 
     #[cold]
@@ -79,15 +87,19 @@ impl Writer {
         self.bytes.extend_from_slice(data);
     }
 
-    pub fn bitset_bools(&mut self, flags: &DenseBitSet<usize>) {
-        self.uv(flags.domain_size() as u64);
-        let packed_len = flags.domain_size().div_ceil(8);
-        let end = self.bytes.len() + packed_len;
-        self.bytes.reserve(flags.words().len() * 8);
-        for word in flags.words() {
-            self.bytes.extend_from_slice(&word.to_le_bytes());
+    pub fn bitset_bools(&mut self, flags: &[bool]) {
+        self.uv(flags.len() as u64);
+        let packed_len = flags.len().div_ceil(8);
+        self.bytes.reserve(packed_len);
+        for chunk in flags.chunks(8) {
+            let mut byte = 0u8;
+            for (bit, &flag) in chunk.iter().enumerate() {
+                if flag {
+                    byte |= 1u8 << bit;
+                }
+            }
+            self.bytes.push(byte);
         }
-        self.bytes.truncate(end);
     }
 
     pub fn key(&mut self, key: Key) {
@@ -225,9 +237,11 @@ impl Writer {
     }
 
     pub fn thin_summary(&mut self, summary: &ThinSummary) {
-        self.uv32(summary.func.0);
+        self.uv32(summary.func);
         self.uv32(summary.cost);
         self.u8(summary.flags);
+        self.u8(summary.attrs);
+        self.uv(summary.nocapture_mask);
         self.uv(summary.const_param_mask);
         self.uv(summary.unused_param_mask);
         match summary.ret_info {
@@ -267,7 +281,7 @@ impl Writer {
         self.uv32(list.len);
     }
 
-    fn callee_remapped(&mut self, callee: Callee, sig_remap: Option<&IndexSlice<SigId, u32>>) {
+    fn callee_remapped(&mut self, callee: Callee, sig_remap: Option<&[u32]>) {
         match callee {
             Callee::Direct(func) => {
                 self.u8(0);
@@ -276,7 +290,7 @@ impl Writer {
             Callee::Indirect(sig) => {
                 self.u8(1);
                 let id = match sig_remap {
-                    Some(remap) => remap[sig],
+                    Some(remap) => remap[sig.index()],
                     None => sig.0,
                 };
                 self.uv32(id);
@@ -289,7 +303,7 @@ impl Writer {
         self.u8((flags.align_log2 & 0x7f) | (u8::from(flags.volatile) << 7));
     }
 
-    fn inst(&mut self, inst: &InstData, sig_remap: Option<&IndexSlice<SigId, u32>>) {
+    fn inst(&mut self, inst: &InstData, sig_remap: Option<&[u32]>) {
         match *inst {
             InstData::Iconst { ty, imm } => {
                 self.u8(0);
@@ -545,7 +559,7 @@ impl Writer {
         }
     }
 
-    pub fn body_with_sig_remap(&mut self, body: &Body, sig_remap: Option<&IndexSlice<SigId, u32>>) {
+    pub fn body_with_sig_remap(&mut self, body: &Body, sig_remap: Option<&[u32]>) {
         self.uv(body.values.len() as u64);
         for value in &body.values {
             self.uv(value.ty as u64);
@@ -718,16 +732,14 @@ impl<'a> Reader<'a> {
             .map_err(|_| "LTO image invalid UTF-8".to_string())
     }
 
-    pub fn bitset_bools(&mut self) -> Result<DenseBitSet<usize>, String> {
+    pub fn bitset_bools(&mut self) -> Result<Vec<bool>, String> {
         let len = self.uv()? as usize;
         let packed_len = len.div_ceil(8);
         let packed = self.slice(packed_len)?;
-        let mut out = DenseBitSet::new_empty(len);
+        let mut out = Vec::with_capacity(len);
         for index in 0..len {
             let byte = packed[index >> 3];
-            if (byte & (1u8 << (index & 7))) != 0 {
-                out.insert(index);
-            }
+            out.push((byte & (1u8 << (index & 7))) != 0);
         }
         Ok(out)
     }
@@ -891,9 +903,11 @@ impl<'a> Reader<'a> {
     }
 
     pub fn thin_summary(&mut self) -> Result<ThinSummary, String> {
-        let func = FuncId(self.uv32()?);
+        let func = self.uv32()?;
         let cost = self.uv32()?;
         let flags = self.u8()?;
+        let attrs = self.u8()?;
+        let nocapture_mask = self.uv()?;
         let const_param_mask = self.uv()?;
         let unused_param_mask = self.uv()?;
         let ret_info = match self.u8()? {
@@ -910,6 +924,8 @@ impl<'a> Reader<'a> {
             func,
             cost,
             flags,
+            attrs,
+            nocapture_mask,
             const_param_mask,
             unused_param_mask,
             ret_info,

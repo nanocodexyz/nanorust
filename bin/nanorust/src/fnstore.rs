@@ -35,6 +35,10 @@ pub fn identities_supported(target: Option<&str>) -> bool {
     }
 }
 
+pub fn total_bytes(store_root: &Path) -> u64 {
+    bytes_under(&root(store_root))
+}
+
 fn bytes_under(directory: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(directory) else { return 0 };
     let mut total = 0u64;

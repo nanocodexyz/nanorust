@@ -1,0 +1,30 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; Verify that LICM hoists invariant loads out of loops even under
+; moderate register pressure (testing expanded budget).
+
+; CHECK-LABEL: func f0 "hoist_invariant"
+; CHECK: load.i64 [v0 + 0]
+; CHECK: load.i64 [v0 + 8]
+; CHECK: jump [[LOOP:block[0-9]+]]
+; CHECK: [[LOOP]](
+; CHECK-NOT: load.i64 [v0
+; CHECK: brif
+func f0 "hoist_invariant" export default c (ptr noalias(16), i64) -> (i64) {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v1, v2
+    brif v3, block2(v2), block1(v2, v2)
+block1(v4: i64, v5: i64):
+    v6 = load.i64 [v0 + 0] align 8
+    v7 = load.i64 [v0 + 8] align 8
+    v8 = iadd.i64 v6, v7
+    v9 = iadd.i64 v5, v8
+    v10 = iconst.i64 1
+    v11 = iadd.i64 v4, v10
+    v12 = icmp ult v11, v1
+    brif v12, block1(v11, v9), block2(v9)
+block2(v13: i64):
+    return v13
+}

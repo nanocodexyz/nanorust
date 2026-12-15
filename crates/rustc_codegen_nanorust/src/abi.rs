@@ -2,7 +2,6 @@ use crate::lower::{FunctionCx, R, unsupported};
 use crate::place::{CPlace, CPlaceInner, CValue, CValueInner, offset_align};
 use nanorust_ir::{AbiParam, Block, CallConv, Callee, IntCC, MemFlags, ParamKind, Signature, Type, Value};
 use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Reg, RegKind, Size};
-use rustc_index::bit_set::GrowableBitSet;
 use rustc_index::{Idx, IndexVec};
 use rustc_middle::mir::{self, Local, Operand, Place, RETURN_PLACE};
 use rustc_middle::ty::layout::TyAndLayout;
@@ -380,8 +379,17 @@ pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<S
         }
         other => return unsupported(format!("calling convention {other:?}")),
     };
-    let mut params = Vec::with_capacity(fn_abi.args.len() + 1);
-    let mut returns = Vec::with_capacity(2);
+    let has_sret = matches!(fn_abi.ret.mode, PassMode::Indirect { .. });
+    let mut params = if fn_abi.args.is_empty() && !has_sret {
+        Vec::new()
+    } else {
+        Vec::with_capacity(fn_abi.args.len() + usize::from(has_sret))
+    };
+    let mut returns = if matches!(fn_abi.ret.mode, PassMode::Ignore | PassMode::Indirect { .. }) {
+        Vec::new()
+    } else {
+        Vec::with_capacity(2)
+    };
     match &fn_abi.ret.mode {
         PassMode::Indirect { .. } => params.push(AbiParam {
             ty: Type::Ptr,
@@ -597,8 +605,9 @@ fn to_cast_parts_into<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>, 
 pub fn prelude<'tcx>(
     fx: &mut FunctionCx<'_, 'tcx>,
     layouts: &IndexVec<Local, TyAndLayout<'tcx>>,
-    needs_addr: &GrowableBitSet<Local>,
-    local_used: &GrowableBitSet<Local>,
+    needs_addr: &IndexVec<Local, bool>,
+    local_used: &[bool],
+    ssa_arg_disq: &[bool],
     slot_plan: &crate::lower::StackSlotPlan,
 ) -> R<()> {
     let entry = fx.b.entry_block();
@@ -612,7 +621,7 @@ pub fn prelude<'tcx>(
             next = 1;
             CPlace::for_ptr(params[0], fn_abi.ret.layout)
         }
-        _ => fx.make_local(layouts[RETURN_PLACE], needs_addr.contains(RETURN_PLACE))?,
+        _ => fx.make_local(layouts[RETURN_PLACE], needs_addr[RETURN_PLACE])?,
     };
     fx.locals.push(ret_place);
     let mut a64_state = A64ArgState::new(fx.tcx);
@@ -623,7 +632,7 @@ pub fn prelude<'tcx>(
             let ty::Tuple(fields) = layout.ty.kind() else {
                 return unsupported("spread argument that is not a tuple");
             };
-            let place = fx.make_local(layout, needs_addr.contains(local))?;
+            let place = fx.make_local(layout, needs_addr[local])?;
             for index in 0..fields.len() {
                 let Some(arg) = args.next() else {
                     return unsupported("spread argument count");
@@ -642,20 +651,30 @@ pub fn prelude<'tcx>(
                 Some(CValue {
                     inner: CValueInner::Ref(ptr, meta),
                     layout: value_layout,
-                }) if matches!(arg.mode, PassMode::Indirect { .. })
-                    || (matches!(arg.mode, PassMode::Cast { .. }) && needs_addr.contains(local)) =>
-                {
+                }) if matches!(arg.mode, PassMode::Indirect { .. }) || (matches!(arg.mode, PassMode::Cast { .. }) && needs_addr[local]) => {
                     CPlace {
                         inner: CPlaceInner::Addr(ptr, meta),
                         layout: value_layout,
                     }
                 }
                 Some(value) => {
-                    let place = fx.make_local(layout, needs_addr.contains(local))?;
-                    place.write_cvalue(fx, value)?;
-                    place
+                    if !needs_addr[local]
+                        && !ssa_arg_disq[local.index()]
+                        && matches!(value.inner, CValueInner::Val(_) | CValueInner::Pair(_, _))
+                        && value.layout.ty == layout.ty
+                    {
+                        fx.ssa_args[local.index()] = Some(value);
+                        CPlace {
+                            inner: CPlaceInner::Vars([None, None]),
+                            layout,
+                        }
+                    } else {
+                        let place = fx.make_local(layout, needs_addr[local])?;
+                        place.write_cvalue(fx, value)?;
+                        place
+                    }
                 }
-                None => fx.make_local(layout, needs_addr.contains(local))?,
+                None => fx.make_local(layout, needs_addr[local])?,
             }
         };
         fx.locals.push(place);
@@ -671,7 +690,9 @@ pub fn prelude<'tcx>(
     if leftover {
         return unsupported("parameters left over after the prelude");
     }
-    let mut shared_ptrs = Vec::with_capacity(slot_plan.shared.len());
+    let mut shared_ptrs = std::mem::take(&mut fx.shared_ptrs);
+    shared_ptrs.clear();
+    shared_ptrs.reserve(slot_plan.shared.len());
     for &(size, align) in &slot_plan.shared {
         shared_ptrs.push(fx.stack_slot(size, align)?);
     }
@@ -680,14 +701,14 @@ pub fn prelude<'tcx>(
         _ => None,
     };
     for local in fx.mir.vars_and_temps_iter() {
-        if !local_used.contains(local) {
+        if !local_used[local.index()] {
             fx.locals.push(CPlace {
                 inner: CPlaceInner::Vars([None, None]),
                 layout: layouts[RETURN_PLACE],
             });
             continue;
         }
-        if let Some(constant) = fx.const_locals.get(local).copied().flatten() {
+        if let Some(constant) = fx.const_locals.get(local.index()).copied().flatten() {
             let value = crate::constant::lower_constant(fx, constant)?;
             if let CValueInner::Ref(ptr, None) = value.inner {
                 fx.locals.push(CPlace::for_ptr(ptr, layouts[local]));
@@ -698,19 +719,25 @@ pub fn prelude<'tcx>(
             fx.locals.push(place);
             continue;
         }
-        let place = match slot_plan.locals.get(local).copied().unwrap_or(crate::lower::SlotKind::Default) {
+        let place = match slot_plan
+            .locals
+            .get(local.index())
+            .copied()
+            .unwrap_or(crate::lower::SlotKind::Default)
+        {
             crate::lower::SlotKind::AliasReturn => {
                 if let Some(ptr) = ret_ptr {
                     CPlace::for_ptr(ptr, layouts[local])
                 } else {
-                    fx.make_local(layouts[local], needs_addr.contains(local))?
+                    fx.make_local(layouts[local], needs_addr[local])?
                 }
             }
             crate::lower::SlotKind::Shared(group) => CPlace::for_ptr(shared_ptrs[group], layouts[local]),
-            crate::lower::SlotKind::Default => fx.make_local(layouts[local], needs_addr.contains(local))?,
+            crate::lower::SlotKind::Default => fx.make_local(layouts[local], needs_addr[local])?,
         };
         fx.locals.push(place);
     }
+    fx.shared_ptrs = shared_ptrs;
     Ok(())
 }
 
@@ -934,6 +961,7 @@ fn lower_call_inner<'tcx>(
         }
     };
     let dest = fx.lower_place(destination)?;
+    let mut pre_eval_values = false;
     let (instance, is_rust_call, extra, fn_ptr_sig) = if let ty::FnDef(def_id, fn_args) = *fn_ty.kind() {
         let Some(fn_args) = fn_args.no_bound_vars() else {
             return unsupported("call with bound variables");
@@ -995,6 +1023,95 @@ fn lower_call_inner<'tcx>(
                 finish_call(fx, target);
                 return Ok(());
             }
+            InstanceKind::Item(item_def_id) if args.len() == 3 => {
+                let swap_kind = fx.mcx.swap_call_kind(item_def_id);
+                let try_swap = match swap_kind {
+                    crate::module::SwapCallKind::Bytes => true,
+                    crate::module::SwapCallKind::Typed => !fx.tcx.sess.ub_checks(),
+                    crate::module::SwapCallKind::None => false,
+                };
+                if try_swap {
+                    let mut values = std::mem::take(&mut fx.call_values);
+                    values.clear();
+                    for arg in args {
+                        let v = match fx.lower_operand(&arg.node) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                fx.call_values = values;
+                                return Err(e);
+                            }
+                        };
+                        values.push((v, matches!(arg.node, Operand::Move(_))));
+                    }
+                    let inline_info = match swap_kind {
+                        crate::module::SwapCallKind::Bytes => match values[2].0.load_scalar(fx) {
+                            Ok(len) => fx.const_u64(len).map(|bytes| (bytes, 1u64)),
+                            Err(e) => {
+                                fx.call_values = values;
+                                return Err(e);
+                            }
+                        },
+                        crate::module::SwapCallKind::Typed => {
+                            let elem_layout = fx.layout_of(instance.args.type_at(0));
+                            let elem_size = elem_layout.size.bytes();
+                            let elem_align = elem_layout.align.bytes();
+                            if elem_size == 0 {
+                                Some((0, elem_align))
+                            } else {
+                                match values[2].0.load_scalar(fx) {
+                                    Ok(count) => fx
+                                        .const_u64(count)
+                                        .and_then(|c| c.checked_mul(elem_size))
+                                        .map(|bytes| (bytes, elem_align)),
+                                    Err(e) => {
+                                        fx.call_values = values;
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        }
+                        crate::module::SwapCallKind::None => None,
+                    };
+                    if let Some((bytes, align)) = inline_info
+                        && bytes <= 64
+                    {
+                        let a = match values[0].0.load_scalar(fx) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                fx.call_values = values;
+                                return Err(e);
+                            }
+                        };
+                        let b = match values[1].0.load_scalar(fx) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                fx.call_values = values;
+                                return Err(e);
+                            }
+                        };
+                        fx.call_values = values;
+                        crate::intrinsics::emit_inline_swap(fx, a, b, bytes, align);
+                        if is_tail {
+                            return lower_return(fx);
+                        }
+                        finish_call(fx, target);
+                        return Ok(());
+                    }
+                    fx.call_values = values;
+                    pre_eval_values = true;
+                }
+                let (c_variadic, is_rust_call, fixed) = fx.mcx.fn_sig_info(def_id);
+                let extra = if c_variadic && args.len() > fixed {
+                    let extra: Vec<Ty<'tcx>> = args[fixed..]
+                        .iter()
+                        .map(|arg| fx.monomorphize_ty(arg.node.ty(fx.mir, fx.tcx)))
+                        .collect();
+                    fx.tcx.mk_type_list(&extra)
+                } else {
+                    ty::List::empty()
+                };
+                (Some(instance), is_rust_call, extra, None)
+            }
             InstanceKind::Item(item) if let Some(kernel) = crate::kernels::kernel_of(fx.tcx, item) => {
                 if is_tail {
                     let next = fx.b.create_block();
@@ -1037,8 +1154,11 @@ fn lower_call_inner<'tcx>(
         None => fx.fn_abi_of_fn_ptr(fn_ptr_sig.expect("fn ptr sig"), extra),
     };
     let mut values = std::mem::take(&mut fx.call_values);
-    values.clear();
-    if is_rust_call {
+    if !pre_eval_values {
+        values.clear();
+    }
+    if pre_eval_values {
+    } else if is_rust_call {
         let (self_arg, pack) = match args {
             [pack] => (None, pack),
             [self_arg, pack] => (Some(self_arg), pack),

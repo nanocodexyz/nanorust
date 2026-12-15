@@ -164,7 +164,7 @@ pub fn run(_args: &[String]) -> i32 {
         },
     }
     if let Some(list) = crate::mirror::remote_url(&config.home) {
-        let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
+        let token = crate::config::TokenSource::from_env();
         let urls = nanorust::shard::parse_list(&list);
         if urls.is_empty() {
             report.line(Verdict::Fail, "remote", &format!("{list}: no server"));
@@ -177,9 +177,11 @@ pub fn run(_args: &[String]) -> i32 {
                     "remote",
                     &format!("{url}: {error} (builds skip it for 60 s after each failed connect)"),
                 ),
-                Ok(Ok(response)) if response.status == 401 => {
-                    report.line(Verdict::Warn, "remote", &format!("{url} wants a token: set NANORUST_REMOTE_TOKEN"))
-                }
+                Ok(Ok(response)) if response.status == 401 => report.line(
+                    Verdict::Warn,
+                    "remote",
+                    &format!("{url} wants a token: set NANORUST_REMOTE_TOKEN or NANORUST_REMOTE_TOKEN_FILE"),
+                ),
                 Ok(Ok(response)) if response.status == 200 => {
                     report.line(Verdict::Pass, "remote", &format!("{url} answers batch requests"))
                 }

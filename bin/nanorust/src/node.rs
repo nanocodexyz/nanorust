@@ -73,6 +73,12 @@ impl Identity {
     }
 
     pub fn from_stats(body: &str) -> Option<Identity> {
+        if body.trim_start().starts_with('{') {
+            return crate::json::parse(body)
+                .ok()
+                .and_then(|value| value.get("node").and_then(crate::json::Value::text).map(str::to_string))
+                .and_then(|rest| Identity::decode(&rest).ok());
+        }
         body.lines()
             .find_map(|line| line.strip_prefix(NODE_STATS_LINE))
             .and_then(|rest| Identity::decode(rest).ok())

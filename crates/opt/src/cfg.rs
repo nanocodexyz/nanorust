@@ -1,7 +1,7 @@
 use nanorust_index::{IndexSlice, IndexVec};
 use nanorust_ir::{Block, BlockCall, Body, Inst, InstData};
 use std::cell::RefCell;
-use std::ops::Deref;
+use std::ops::{Deref, Index};
 
 pub const NONE: u32 = u32::MAX;
 pub const NO_BLOCK: Block = Block(NONE);
@@ -38,6 +38,8 @@ struct CfgBuildScratch {
     succ_start: IndexVec<Block, u32>,
     succ_end: IndexVec<Block, u32>,
     succ_list: Vec<Block>,
+    raw_start: Vec<u32>,
+    raw_end: Vec<u32>,
     seen_succ: IndexVec<Block, u32>,
     seen_gen: u32,
     visited: IndexVec<Block, u32>,
@@ -53,6 +55,8 @@ impl CfgBuildScratch {
             succ_start: IndexVec::new(),
             succ_end: IndexVec::new(),
             succ_list: Vec::new(),
+            raw_start: Vec::new(),
+            raw_end: Vec::new(),
             seen_succ: IndexVec::new(),
             seen_gen: 0,
             visited: IndexVec::new(),
@@ -64,9 +68,84 @@ impl CfgBuildScratch {
     }
 }
 
+struct FrontierBuildScratch {
+    last_block: IndexVec<Block, Block>,
+    counts: IndexVec<Block, u32>,
+    fill: IndexVec<Block, u32>,
+    pairs: Vec<(Block, Block)>,
+}
+
+impl FrontierBuildScratch {
+    const fn new() -> Self {
+        Self {
+            last_block: IndexVec::new(),
+            counts: IndexVec::new(),
+            fill: IndexVec::new(),
+            pairs: Vec::new(),
+        }
+    }
+}
+
+pub struct Frontiers {
+    start: Vec<u32>,
+    list: Vec<Block>,
+}
+
+impl Frontiers {
+    fn empty() -> Self {
+        Self {
+            start: Vec::new(),
+            list: Vec::new(),
+        }
+    }
+}
+
+impl Index<Block> for Frontiers {
+    type Output = [Block];
+
+    fn index(&self, block: Block) -> &[Block] {
+        &self.list[self.start[block.index()] as usize..self.start[block.index() + 1] as usize]
+    }
+}
+
+pub struct PooledFrontiers {
+    frontiers: Option<Frontiers>,
+}
+
+impl Deref for PooledFrontiers {
+    type Target = Frontiers;
+
+    fn deref(&self) -> &Frontiers {
+        self.frontiers.as_ref().expect("pooled frontiers")
+    }
+}
+
+impl Index<Block> for PooledFrontiers {
+    type Output = [Block];
+
+    fn index(&self, block: Block) -> &[Block] {
+        &self.frontiers.as_ref().expect("pooled frontiers")[block]
+    }
+}
+
+impl Drop for PooledFrontiers {
+    fn drop(&mut self) {
+        if let Some(frontiers) = self.frontiers.take() {
+            FRONTIERS_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 4 {
+                    pool.push(frontiers);
+                }
+            });
+        }
+    }
+}
+
 thread_local! {
     static CFG_BUILD: RefCell<CfgBuildScratch> = RefCell::new(CfgBuildScratch::new());
     static CFG_POOL: RefCell<Vec<Cfg>> = const { RefCell::new(Vec::new()) };
+    static FRONTIER_BUILD: RefCell<FrontierBuildScratch> = const { RefCell::new(FrontierBuildScratch::new()) };
+    static FRONTIERS_POOL: RefCell<Vec<Frontiers>> = const { RefCell::new(Vec::new()) };
 }
 
 pub struct Cfg {
@@ -78,6 +157,11 @@ pub struct Cfg {
     pub idom: IndexVec<Block, Block>,
     child_start: Vec<u32>,
     child_list: Vec<Block>,
+    cached_block_count: usize,
+    cached_entry: Block,
+    cached_layout: Vec<Block>,
+    cached_succ_end: Vec<u32>,
+    cached_raw_succs: Vec<Block>,
 }
 
 pub struct PooledCfg {
@@ -87,7 +171,10 @@ pub struct PooledCfg {
 impl PooledCfg {
     #[allow(dead_code)]
     pub fn rebuild(&mut self, body: &Body) {
-        self.cfg.as_mut().expect("pooled cfg").rebuild(body);
+        let cfg = self.cfg.as_mut().expect("pooled cfg");
+        if !cfg.matches(body) {
+            cfg.rebuild(body);
+        }
     }
 }
 
@@ -112,9 +199,78 @@ impl Drop for PooledCfg {
     }
 }
 
+pub fn fill_rpo(body: &Body, out: &mut Vec<Block>) {
+    out.clear();
+    if body.layout.is_empty() {
+        return;
+    }
+    let entry = body.entry();
+    if body.layout.len() == 1 {
+        out.push(entry);
+        return;
+    }
+    let count = body.blocks.len();
+    CFG_BUILD.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.succ_start.clear();
+        sc.succ_start.resize(count, 0);
+        sc.succ_end.clear();
+        sc.succ_end.resize(count, 0);
+        sc.succ_list.clear();
+        if sc.seen_succ.len() < count {
+            sc.seen_succ.resize(count, 0);
+        }
+        for &b in &body.layout {
+            sc.succ_start[b] = sc.succ_list.len() as u32;
+            sc.seen_gen = sc.seen_gen.wrapping_add(1);
+            if sc.seen_gen == 0 {
+                sc.seen_succ.raw.fill(0);
+                sc.seen_gen = 1;
+            }
+            let stamp = sc.seen_gen;
+            for_each_successor_block(body, b, |succ| {
+                if sc.seen_succ[succ] != stamp {
+                    sc.seen_succ[succ] = stamp;
+                    sc.succ_list.push(succ);
+                }
+            });
+            sc.succ_end[b] = sc.succ_list.len() as u32;
+        }
+        if sc.visited.len() < count {
+            sc.visited.resize(count, 0);
+        }
+        sc.visit_gen = sc.visit_gen.wrapping_add(1);
+        if sc.visit_gen == 0 {
+            sc.visited.raw.fill(0);
+            sc.visit_gen = 1;
+        }
+        let vgen = sc.visit_gen;
+        sc.stack.clear();
+        sc.stack.push((entry, 0));
+        sc.visited[entry] = vgen;
+        while let Some((block, next)) = sc.stack.pop() {
+            let s = sc.succ_start[block] as usize;
+            let e = sc.succ_end[block] as usize;
+            if (next as usize) < e - s {
+                sc.stack.push((block, next + 1));
+                let succ = sc.succ_list[s + next as usize];
+                if sc.visited[succ] != vgen {
+                    sc.visited[succ] = vgen;
+                    sc.stack.push((succ, 0));
+                }
+            } else {
+                out.push(block);
+            }
+        }
+        out.reverse();
+    });
+}
+
 pub fn borrow_cfg(body: &Body) -> PooledCfg {
     let mut cfg = CFG_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(Cfg::empty);
-    cfg.rebuild(body);
+    if !cfg.matches(body) {
+        cfg.rebuild(body);
+    }
     PooledCfg { cfg: Some(cfg) }
 }
 
@@ -129,6 +285,11 @@ impl Cfg {
             idom: IndexVec::new(),
             child_start: Vec::new(),
             child_list: Vec::new(),
+            cached_block_count: usize::MAX,
+            cached_entry: Block(NONE),
+            cached_layout: Vec::new(),
+            cached_succ_end: Vec::new(),
+            cached_raw_succs: Vec::new(),
         }
     }
 
@@ -139,13 +300,48 @@ impl Cfg {
         cfg
     }
 
+    fn matches(&self, body: &Body) -> bool {
+        if self.cached_block_count != body.blocks.len()
+            || self.cached_entry != body.entry()
+            || self.cached_layout != body.layout
+            || self.cached_succ_end.len() != body.layout.len()
+        {
+            return false;
+        }
+        let mut start = 0usize;
+        for (idx, &block) in body.layout.iter().enumerate() {
+            let end = self.cached_succ_end[idx] as usize;
+            let mut pos = start;
+            let mut ok = true;
+            for_each_successor_block(body, block, |succ| {
+                if pos < end && self.cached_raw_succs[pos] == succ {
+                    pos += 1;
+                } else {
+                    ok = false;
+                }
+            });
+            if !ok || pos != end {
+                return false;
+            }
+            start = end;
+        }
+        true
+    }
+
     pub fn rebuild(&mut self, body: &Body) {
         let count = body.blocks.len();
         let entry = body.entry();
+        self.cached_block_count = count;
+        self.cached_entry = entry;
+        self.cached_layout.clear();
+        self.cached_layout.extend_from_slice(&body.layout);
+        self.cached_succ_end.clear();
+        self.cached_raw_succs.clear();
         if body.layout.len() == 1 {
             let mut has_succ = false;
             for_each_successor_block(body, entry, |_| has_succ = true);
             if !has_succ {
+                self.cached_succ_end.push(0);
                 self.rpo.clear();
                 self.rpo.push(entry);
                 self.order.clear();
@@ -172,11 +368,16 @@ impl Cfg {
             sc.succ_end.clear();
             sc.succ_end.resize(count, 0);
             sc.succ_list.clear();
+            sc.raw_start.clear();
+            sc.raw_start.resize(count, 0);
+            sc.raw_end.clear();
+            sc.raw_end.resize(count, 0);
             if sc.seen_succ.len() < count {
                 sc.seen_succ.resize(count, 0);
             }
             for &b in &body.layout {
                 sc.succ_start[b] = sc.succ_list.len() as u32;
+                sc.raw_start[b.index()] = self.cached_raw_succs.len() as u32;
                 sc.seen_gen = sc.seen_gen.wrapping_add(1);
                 if sc.seen_gen == 0 {
                     sc.seen_succ.raw.fill(0);
@@ -184,12 +385,16 @@ impl Cfg {
                 }
                 let stamp = sc.seen_gen;
                 for_each_successor_block(body, b, |succ| {
+                    self.cached_raw_succs.push(succ);
                     if sc.seen_succ[succ] != stamp {
                         sc.seen_succ[succ] = stamp;
                         sc.succ_list.push(succ);
                     }
                 });
                 sc.succ_end[b] = sc.succ_list.len() as u32;
+                let raw_end = self.cached_raw_succs.len() as u32;
+                sc.raw_end[b.index()] = raw_end;
+                self.cached_succ_end.push(raw_end);
             }
             if sc.visited.len() < count {
                 sc.visited.resize(count, 0);
@@ -236,10 +441,10 @@ impl Cfg {
                     let succ = sc.succ_list[idx];
                     sc.counts[succ.index()] += 1;
                 }
-                if let Some(term) = body.terminator(block) {
-                    for_each_successor(body, term, |call| {
-                        self.edges_in[body.block_calls[call].block] += 1;
-                    });
+                let rs = sc.raw_start[block.index()] as usize;
+                let re = sc.raw_end[block.index()] as usize;
+                for &succ in &self.cached_raw_succs[rs..re] {
+                    self.edges_in[succ] += 1;
                 }
             }
             self.pred_start.clear();
@@ -347,30 +552,61 @@ impl Cfg {
         if up == NO_BLOCK || up == block { None } else { Some(up) }
     }
 
-    pub fn frontiers(&self) -> IndexVec<Block, Vec<Block>> {
-        let mut frontiers: IndexVec<Block, Vec<Block>> = IndexVec::from_elem_n(Vec::new(), self.order.len());
-        for block in &self.rpo {
-            let preds = self.preds(*block);
-            if preds.len() < 2 {
-                continue;
-            }
-            let stop = self.idom[*block];
-            for &pred in preds {
-                let mut runner = pred;
-                while runner != stop && runner != NO_BLOCK {
-                    let list = &mut frontiers[runner];
-                    if list.last() != Some(block) {
-                        list.push(*block);
+    pub fn lca(&self, a: Block, b: Block) -> Block {
+        intersect(&self.idom, &self.order, a, b)
+    }
+
+    pub fn frontiers(&self) -> PooledFrontiers {
+        let mut frontiers = FRONTIERS_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(Frontiers::empty);
+        let n = self.order.len();
+        FRONTIER_BUILD.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            sc.last_block.clear();
+            sc.last_block.resize(n, NO_BLOCK);
+            sc.counts.clear();
+            sc.counts.resize(n, 0);
+            sc.pairs.clear();
+            for &block in &self.rpo {
+                let preds = self.preds(block);
+                if preds.len() < 2 {
+                    continue;
+                }
+                let stop = self.idom[block];
+                for &pred in preds {
+                    let mut runner = pred;
+                    while runner != stop && runner != NO_BLOCK {
+                        if sc.last_block[runner] != block {
+                            sc.last_block[runner] = block;
+                            sc.counts[runner] += 1;
+                            sc.pairs.push((runner, block));
+                        }
+                        let up = self.idom[runner];
+                        if up == runner {
+                            break;
+                        }
+                        runner = up;
                     }
-                    let up = self.idom[runner];
-                    if up == runner {
-                        break;
-                    }
-                    runner = up;
                 }
             }
+            frontiers.start.clear();
+            frontiers.start.resize(n + 1, 0);
+            for (i, &count) in sc.counts.iter().enumerate() {
+                frontiers.start[i + 1] = frontiers.start[i] + count;
+            }
+            sc.fill.clear();
+            sc.fill.raw.extend_from_slice(&frontiers.start);
+            frontiers.list.clear();
+            frontiers.list.resize(frontiers.start[n] as usize, Block(0));
+            let FrontierBuildScratch { pairs, fill, .. } = &mut *sc;
+            for &(runner, block) in pairs.iter() {
+                let pos = fill[runner] as usize;
+                frontiers.list[pos] = block;
+                fill[runner] += 1;
+            }
+        });
+        PooledFrontiers {
+            frontiers: Some(frontiers),
         }
-        frontiers
     }
 }
 

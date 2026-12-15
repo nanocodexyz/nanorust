@@ -7,7 +7,38 @@ pub struct SmallChildren {
     overflow: Option<Vec<u32>>,
 }
 
+impl Default for SmallChildren {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SmallChildren {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            inline: [0u32; 8],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: u32) {
+        if let Some(ref mut vec) = self.overflow {
+            vec.push(value);
+        } else if (self.len as usize) < 8 {
+            self.inline[self.len as usize] = value;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(16);
+            vec.extend_from_slice(&self.inline);
+            vec.push(value);
+            self.overflow = Some(vec);
+        }
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u32] {
         match &self.overflow {
@@ -195,8 +226,17 @@ impl<'a> Src<'a> {
         let mut token = self.after_attrs(node);
         let hi = self.hi(node);
         while token + 1 < hi {
-            if self.tok(token) == keyword && matches!(self.tok(token + 1), T::Ident | T::RawIdent) {
-                return Some(token + 1);
+            if self.tok(token) == keyword {
+                if matches!(self.tok(token + 1), T::Ident | T::RawIdent) {
+                    return Some(token + 1);
+                }
+                if keyword == T::KwStatic
+                    && token + 2 < hi
+                    && self.tok(token + 1) == T::KwMut
+                    && matches!(self.tok(token + 2), T::Ident | T::RawIdent)
+                {
+                    return Some(token + 2);
+                }
             }
             token += 1;
         }

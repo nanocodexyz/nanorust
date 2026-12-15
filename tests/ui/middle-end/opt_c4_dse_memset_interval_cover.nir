@@ -1,0 +1,30 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "elide_memset_covered_by_stores"
+; CHECK-NOT: memset
+; CHECK: store
+; CHECK: return
+func f0 "elide_memset_covered_by_stores" export default c (ptr sret, i64, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64, v3: i64):
+    v4 = iconst.i8 0
+    v5 = iconst.i64 24
+    memset v0, v4, v5
+    store v1, [v0 + 0] align 8
+    store v2, [v0 + 8] align 8
+    store v3, [v0 + 16] align 8
+    return
+}
+
+; CHECK-LABEL: func f1 "keep_memset_with_uncovered_gap"
+; CHECK: memset
+; CHECK: return
+func f1 "keep_memset_with_uncovered_gap" export default c (ptr sret, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64):
+    v3 = iconst.i8 0
+    v4 = iconst.i64 24
+    memset v0, v3, v4
+    store v1, [v0 + 0] align 8
+    store v2, [v0 + 16] align 8
+    return
+}

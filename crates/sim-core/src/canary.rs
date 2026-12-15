@@ -16,6 +16,7 @@ pub enum Check {
     Syntax,
     Export,
     Front,
+    Smt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,6 +159,8 @@ pub enum Canary {
     BackendParallelOrder,
     OptSroaAliasBounds,
     OptCopyFactCallArg,
+    OptMagicDivide,
+    OptFoldCompareWrap,
     LtoCrossCguIcfSpec,
     RegallocEdgeMoveCycle,
     IncrMultiCrateDepGraph,
@@ -200,6 +203,16 @@ pub enum Canary {
     NodeIgnoresStamp,
     NodeNoFallback,
     NodeExitDropsForwards,
+    CasManifestOrderWrong,
+    CasByteAccountingDrift,
+    CasEvictsPinnedEntry,
+    FrontParallelOrderDrift,
+    OptParallelOrderDrift,
+    CasHotCacheGhostEntry,
+    CasHotCacheBudgetExceeded,
+    CasKeepAliveStaleReuse,
+    CasKeepAlivePoolOverflow,
+    StoreLz4CorruptLength,
     TargetConfigDropsFeatures,
     Aarch64XarRotation,
     AsmA64FcvtTypes,
@@ -227,7 +240,6 @@ pub enum Canary {
     FoldDropsTrappingEdge,
     Simd64HighLane,
     FoldConstLaneIgnoresIndex,
-    Aarch64CallFloatClobbersPartial,
     Aarch64CasLseComparesClobbered,
     OptSinkCompareAfterUse,
     Aarch64LseRmwSkipsAdjust,
@@ -241,6 +253,9 @@ pub enum Canary {
     X86ReduceSkipsStep,
     Aarch64HeldConstantDropped,
     Aarch64InlineMoveGrouped,
+    SimplifyUnrollsByteLoop,
+    Aarch64ChainDropsSharedBlock,
+    OptSroaSplitsFloatWord,
 }
 
 impl Check {
@@ -259,6 +274,7 @@ impl Check {
         Check::Syntax,
         Check::Export,
         Check::Front,
+        Check::Smt,
     ];
 
     pub fn name(self) -> &'static str {
@@ -277,6 +293,7 @@ impl Check {
             Check::Syntax => "syntax",
             Check::Export => "export",
             Check::Front => "front",
+            Check::Smt => "smt",
         }
     }
 
@@ -424,6 +441,8 @@ impl Canary {
         Canary::BackendParallelOrder,
         Canary::OptSroaAliasBounds,
         Canary::OptCopyFactCallArg,
+        Canary::OptMagicDivide,
+        Canary::OptFoldCompareWrap,
         Canary::LtoCrossCguIcfSpec,
         Canary::RegallocEdgeMoveCycle,
         Canary::IncrMultiCrateDepGraph,
@@ -466,6 +485,16 @@ impl Canary {
         Canary::NodeIgnoresStamp,
         Canary::NodeNoFallback,
         Canary::NodeExitDropsForwards,
+        Canary::CasManifestOrderWrong,
+        Canary::CasByteAccountingDrift,
+        Canary::CasEvictsPinnedEntry,
+        Canary::FrontParallelOrderDrift,
+        Canary::OptParallelOrderDrift,
+        Canary::CasHotCacheGhostEntry,
+        Canary::CasHotCacheBudgetExceeded,
+        Canary::CasKeepAliveStaleReuse,
+        Canary::CasKeepAlivePoolOverflow,
+        Canary::StoreLz4CorruptLength,
         Canary::TargetConfigDropsFeatures,
         Canary::Aarch64XarRotation,
         Canary::AsmA64FcvtTypes,
@@ -493,7 +522,6 @@ impl Canary {
         Canary::FoldDropsTrappingEdge,
         Canary::Simd64HighLane,
         Canary::FoldConstLaneIgnoresIndex,
-        Canary::Aarch64CallFloatClobbersPartial,
         Canary::Aarch64CasLseComparesClobbered,
         Canary::OptSinkCompareAfterUse,
         Canary::Aarch64LseRmwSkipsAdjust,
@@ -507,6 +535,9 @@ impl Canary {
         Canary::X86ReduceSkipsStep,
         Canary::Aarch64HeldConstantDropped,
         Canary::Aarch64InlineMoveGrouped,
+        Canary::SimplifyUnrollsByteLoop,
+        Canary::Aarch64ChainDropsSharedBlock,
+        Canary::OptSroaSplitsFloatWord,
     ];
 
     pub fn name(self) -> &'static str {
@@ -649,6 +680,8 @@ impl Canary {
             Canary::BackendParallelOrder => "backend-parallel-order",
             Canary::OptSroaAliasBounds => "opt-sroa-alias-bounds",
             Canary::OptCopyFactCallArg => "opt-copy-fact-call-arg",
+            Canary::OptMagicDivide => "opt-magic-divide",
+            Canary::OptFoldCompareWrap => "opt-fold-compare-wrap",
             Canary::LtoCrossCguIcfSpec => "lto-cross-cgu-icf-spec",
             Canary::RegallocEdgeMoveCycle => "regalloc-edge-move-cycle",
             Canary::IncrMultiCrateDepGraph => "incr-multi-crate-dep-graph",
@@ -691,6 +724,16 @@ impl Canary {
             Canary::NodeIgnoresStamp => "node-ignores-stamp",
             Canary::NodeNoFallback => "node-no-fallback",
             Canary::NodeExitDropsForwards => "node-exit-drops-forwards",
+            Canary::CasManifestOrderWrong => "cas-manifest-order-wrong",
+            Canary::CasByteAccountingDrift => "cas-byte-accounting-drift",
+            Canary::CasEvictsPinnedEntry => "cas-evicts-pinned-entry",
+            Canary::FrontParallelOrderDrift => "front-parallel-order-drift",
+            Canary::OptParallelOrderDrift => "opt-parallel-order-drift",
+            Canary::CasHotCacheGhostEntry => "cas-hot-cache-ghost-entry",
+            Canary::CasHotCacheBudgetExceeded => "cas-hot-cache-budget-exceeded",
+            Canary::CasKeepAliveStaleReuse => "cas-keep-alive-stale-reuse",
+            Canary::CasKeepAlivePoolOverflow => "cas-keep-alive-pool-overflow",
+            Canary::StoreLz4CorruptLength => "store-lz4-corrupt-length",
             Canary::TargetConfigDropsFeatures => "target-config-drops-features",
             Canary::Aarch64XarRotation => "aarch64-xar-rotation",
             Canary::AsmA64FcvtTypes => "asm-a64-fcvt-types",
@@ -718,7 +761,6 @@ impl Canary {
             Canary::FoldDropsTrappingEdge => "fold-drops-trapping-edge",
             Canary::Simd64HighLane => "simd64-high-lane",
             Canary::FoldConstLaneIgnoresIndex => "fold-const-lane-ignores-index",
-            Canary::Aarch64CallFloatClobbersPartial => "aarch64-call-float-clobbers-partial",
             Canary::Aarch64CasLseComparesClobbered => "aarch64-cas-lse-compares-clobbered",
             Canary::OptSinkCompareAfterUse => "opt-sink-compare-after-use",
             Canary::Aarch64LseRmwSkipsAdjust => "aarch64-lse-rmw-skips-adjust",
@@ -732,6 +774,9 @@ impl Canary {
             Canary::X86ReduceSkipsStep => "x86-reduce-skips-step",
             Canary::Aarch64HeldConstantDropped => "aarch64-held-constant-dropped",
             Canary::Aarch64InlineMoveGrouped => "aarch64-inline-move-grouped",
+            Canary::SimplifyUnrollsByteLoop => "simplify-unrolls-byte-loop",
+            Canary::Aarch64ChainDropsSharedBlock => "aarch64-chain-drops-shared-block",
+            Canary::OptSroaSplitsFloatWord => "opt-sroa-splits-float-word",
         }
     }
 
@@ -771,8 +816,9 @@ impl Canary {
             | Canary::ExportStaleRecord
             | Canary::ExportRecordNotRestored
             | Canary::ExportStaleShard => Check::Export,
-            Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves => Check::Front,
+            Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves | Canary::FrontParallelOrderDrift => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
+            Canary::OptMagicDivide | Canary::OptFoldCompareWrap => Check::Smt,
             Canary::OptFold
             | Canary::OptDce
             | Canary::OptCfg
@@ -812,7 +858,10 @@ impl Canary {
             | Canary::FoldDropsTrappingEdge
             | Canary::FoldConstLaneIgnoresIndex
             | Canary::OptMinMaxIgnoresBias
-            | Canary::FoldReduceSkipsLane => Check::Opt,
+            | Canary::FoldReduceSkipsLane
+            | Canary::SimplifyUnrollsByteLoop
+            | Canary::OptSroaSplitsFloatWord
+            | Canary::OptParallelOrderDrift => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv
@@ -831,7 +880,8 @@ impl Canary {
             | Canary::Aarch64NarrowShiftSkipsMask
             | Canary::Aarch64ReduceUnsignedAsSigned
             | Canary::Aarch64HeldConstantDropped
-            | Canary::Aarch64InlineMoveGrouped => Check::Native,
+            | Canary::Aarch64InlineMoveGrouped
+            | Canary::Aarch64ChainDropsSharedBlock => Check::Native,
             Canary::ObjectElfSymbolValue | Canary::Aarch64PairWindowAlias | Canary::Aarch64ColdBlockFallthrough => Check::Objects,
             Canary::VerifyParallelLastError | Canary::BinaryLosesMemflags => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
@@ -915,8 +965,7 @@ impl Canary {
             | Canary::DarwinCompactLsdaBit
             | Canary::PreserveMostSaves
             | Canary::X86PreserveMostReturnSaved
-            | Canary::Simd64HighLane
-            | Canary::Aarch64CallFloatClobbersPartial => Check::RustPrograms,
+            | Canary::Simd64HighLane => Check::RustPrograms,
             Canary::FlightIgnoresBusy
             | Canary::FlightWaitsUnbounded
             | Canary::FlightKeepsStaleLease
@@ -944,9 +993,18 @@ impl Canary {
             | Canary::MeetReleasesBeforeUpload
             | Canary::MeetWaitsUnbounded
             | Canary::MeetSerializesMisses => Check::StoreKeys,
-            Canary::RelocateAcceptsTokenText | Canary::RootsHeldSkipsHome | Canary::ScriptTreeLosesSlash | Canary::ScriptRootsDropHome => {
-                Check::StoreKeys
-            }
+            Canary::RelocateAcceptsTokenText
+            | Canary::RootsHeldSkipsHome
+            | Canary::ScriptTreeLosesSlash
+            | Canary::ScriptRootsDropHome
+            | Canary::CasManifestOrderWrong
+            | Canary::CasByteAccountingDrift
+            | Canary::CasEvictsPinnedEntry
+            | Canary::CasHotCacheGhostEntry
+            | Canary::CasHotCacheBudgetExceeded
+            | Canary::CasKeepAliveStaleReuse
+            | Canary::CasKeepAlivePoolOverflow
+            | Canary::StoreLz4CorruptLength => Check::StoreKeys,
             Canary::TargetConfigDropsFeatures
             | Canary::Aarch64PreserveNoneOrder
             | Canary::Aarch64PreserveNoneSaves
@@ -967,14 +1025,14 @@ impl Canary {
         match self {
             Canary::Aarch64PreserveNoneOrder
             | Canary::Aarch64PreserveNoneSaves
-            | Canary::Aarch64CallFloatClobbersPartial
             | Canary::Aarch64CasLseComparesClobbered
             | Canary::Aarch64LseRmwSkipsAdjust
             | Canary::Aarch64FlagAddIgnoresAddend
             | Canary::Aarch64NarrowShiftSkipsMask
             | Canary::Aarch64ReduceUnsignedAsSigned
             | Canary::Aarch64HeldConstantDropped
-            | Canary::Aarch64InlineMoveGrouped => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            | Canary::Aarch64InlineMoveGrouped
+            | Canary::Aarch64ChainDropsSharedBlock => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }

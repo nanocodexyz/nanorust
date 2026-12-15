@@ -14,6 +14,16 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MISMATCHES_SHOWN_MAX: usize = 16;
+const NRX_LOCK_WAIT_STEP_MS: u64 = 5;
+const NRX_LOCK_ATTEMPTS_MAX: u32 = 12_000;
+const META_HEAD_BYTES: usize =
+    nanorust_export::HEADER_BYTES + nanorust_export::SECTION_ENTRY_BYTES * nanorust_export::section::SECTION_COUNT;
+
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn export_explicitly_disabled() -> bool {
+    std::env::var_os("NANORUST_EXPORT").is_some_and(|value| value.is_empty())
+}
 
 pub fn requested() -> Option<PathBuf> {
     std::env::var_os("NANORUST_EXPORT")
@@ -24,13 +34,13 @@ pub fn requested() -> Option<PathBuf> {
 pub fn skip_fastpath_crate(tcx: TyCtxt<'_>) -> bool {
     tcx.crate_name(LOCAL_CRATE).as_str() == "build_script_build"
         || tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
-        || tcx
-            .crate_types()
-            .iter()
-            .any(|ct| ct.to_string() == "proc-macro" || format!("{ct:?}") == "ProcMacro")
+        || tcx.crate_types().iter().any(|ct| ct.to_string() == "proc-macro")
 }
 
 fn fastpath_active() -> bool {
+    if export_explicitly_disabled() {
+        return false;
+    }
     let off = std::env::var("NANORUST_FASTPATH").is_ok_and(|value| value == "0");
     !off && (crate::env_flag("NANORUST_FASTPATH") || requested().is_some())
 }
@@ -214,7 +224,7 @@ pub fn shards<'tcx>(tcx: TyCtxt<'tcx>) {
             MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name,
             MonoItem::GlobalAsm(_) => "",
         });
-        let mut cx = Cx::new(tcx, LOCAL_CRATE, false);
+        let mut cx = Cx::new(tcx, LOCAL_CRATE, false, items.len().max(64));
         let root = cx.def(DefId {
             krate: LOCAL_CRATE,
             index: rustc_hir::def_id::CRATE_DEF_INDEX,
@@ -290,16 +300,22 @@ fn local_bytes(tcx: TyCtxt<'_>, crate_hash: u128, exporter: u128) -> std::sync::
     bytes
 }
 
+fn temp_path(dir: &Path, name: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!(".{name}.{}.{seq}", std::process::id()))
+}
+
 fn write_record(tcx: TyCtxt<'_>, path: &Path, bytes: &[u8]) {
     let Some(dir) = path.parent() else {
         return;
     };
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let temporary = dir.join(format!(".{name}.{}", std::process::id()));
+    let temporary = temp_path(dir, &name);
     if let Err(error) = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&temporary, bytes))
         .and_then(|()| std::fs::rename(&temporary, path))
     {
+        let _ = std::fs::remove_file(&temporary);
         tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
     }
 }
@@ -339,15 +355,49 @@ pub fn beside(tcx: TyCtxt<'_>) {
         write_record(tcx, &path, &local_bytes(tcx, crate_hash, exporter));
     }
     if let Some(root) = std::env::var_os("NANORUST_RECORDS_SYSROOT").filter(|value| !value.is_empty()) {
+        let ext_exporter = extern_exporter_key(tcx);
+        let cache_dir = nrx_cache_dir(ext_exporter);
         let dir = PathBuf::from(root).join(format!("{:032x}", backend_key(tcx)));
         for &cnum in tcx.crates(()).iter() {
-            let record = dir.join(record_name(tcx, cnum));
-            if !sysroot_crate(tcx, cnum) || record.exists() {
+            if !sysroot_crate(tcx, cnum) {
                 continue;
             }
+            let name = record_name(tcx, cnum);
+            let record = dir.join(&name);
             let crate_hash = tcx.crate_hash(cnum).as_u128();
+            if unchanged(&record, crate_hash, ext_exporter) {
+                continue;
+            }
+            if let Some(cache_dir) = cache_dir.as_deref() {
+                let cached = cache_dir.join(&name);
+                if unchanged(&cached, crate_hash, ext_exporter)
+                    && std::fs::create_dir_all(&dir).is_ok()
+                    && link_or_copy_atomic(&cached, &dir, &name, &record)
+                {
+                    continue;
+                }
+            }
+            let lock_dir = cache_dir.as_deref().unwrap_or(&dir);
+            let _lock = lock_file_bounded(&lock_dir.join(format!("{name}.lock")));
+            if unchanged(&record, crate_hash, ext_exporter) {
+                continue;
+            }
+            if let Some(cache_dir) = cache_dir.as_deref() {
+                let cached = cache_dir.join(&name);
+                if unchanged(&cached, crate_hash, ext_exporter)
+                    && std::fs::create_dir_all(&dir).is_ok()
+                    && link_or_copy_atomic(&cached, &dir, &name, &record)
+                {
+                    continue;
+                }
+            }
             tcx.dep_graph
-                .with_ignore(|| export_crate(tcx, cnum, crate_hash, exporter, &mut out));
+                .with_ignore(|| export_crate(tcx, cnum, crate_hash, ext_exporter, &mut out));
+            if let Some(cache_dir) = cache_dir.as_deref()
+                && write_cached_and_link(cache_dir, &dir, &name, &record, &out)
+            {
+                continue;
+            }
             write_record(tcx, &record, &out);
         }
     }
@@ -360,26 +410,49 @@ pub fn beside(tcx: TyCtxt<'_>) {
     }
 }
 
-struct ClaimGuard(PathBuf);
+struct NrxLock {
+    _file: std::fs::File,
+}
 
-impl Drop for ClaimGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+fn try_lock_file(path: &Path) -> Option<NrxLock> {
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(NrxLock { _file: file }),
+        Err(_) => None,
     }
 }
 
-fn try_claim(path: &Path) -> Option<ClaimGuard> {
-    if std::fs::OpenOptions::new().write(true).create_new(true).open(path).is_ok() {
-        return Some(ClaimGuard(path.to_path_buf()));
-    }
-    if let Ok(meta) = std::fs::metadata(path)
-        && let Ok(modified) = meta.modified()
-        && let Ok(age) = modified.elapsed()
-        && age.as_secs() > 60
+fn lock_file_bounded(path: &Path) -> Option<NrxLock> {
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
     {
-        let _ = std::fs::remove_file(path);
-        if std::fs::OpenOptions::new().write(true).create_new(true).open(path).is_ok() {
-            return Some(ClaimGuard(path.to_path_buf()));
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .ok()?;
+    for _ in 0..NRX_LOCK_ATTEMPTS_MAX {
+        match file.try_lock() {
+            Ok(()) => return Some(NrxLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(NRX_LOCK_WAIT_STEP_MS));
+            }
+            Err(std::fs::TryLockError::Error(_)) => return None,
         }
     }
     None
@@ -392,22 +465,216 @@ fn frontend_threads(tcx: TyCtxt<'_>) -> usize {
     }
 }
 
-fn export_cache_dir(tcx: TyCtxt<'_>, subdir: &str, exporter: u128) -> Option<PathBuf> {
+fn store_root() -> Option<PathBuf> {
+    std::env::var_os("NANORUST_STORE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("NANORUST_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join("store"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".nanorust").join("store"))
+        })
+}
+
+fn nrx_cache_dir(exporter: u128) -> Option<PathBuf> {
+    Some(store_root()?.join("nrx-cache").join(format!("{exporter:032x}")))
+}
+
+fn sysroot_export_dir(tcx: TyCtxt<'_>, exporter: u128) -> Option<PathBuf> {
     let base = std::env::var_os("NANORUST_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".nanorust")))?;
-    Some(base.join(subdir).join(format!("{:032x}-{:032x}", backend_key(tcx), exporter)))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".nanorust"))
+        })?;
+    Some(
+        base.join("sysroot-export")
+            .join(format!("{:032x}-{:032x}", backend_key(tcx), exporter)),
+    )
+}
+
+fn mirror_sysroot_export(
+    tcx: TyCtxt<'_>,
+    sysroot_dir: Option<&Path>,
+    cnum: CrateNum,
+    name: &str,
+    crate_hash: u128,
+    exporter: u128,
+    src: &Path,
+) {
+    if crate_hash == 0 || !sysroot_crate(tcx, cnum) {
+        return;
+    }
+    let Some(sys_dir) = sysroot_dir else {
+        return;
+    };
+    let dst = sys_dir.join(name);
+    if unchanged(&dst, crate_hash, exporter) {
+        return;
+    }
+    if std::fs::create_dir_all(sys_dir).is_ok() {
+        let _ = link_or_copy_atomic(src, sys_dir, name, &dst);
+    }
 }
 
 fn link_or_copy_atomic(src: &Path, dir: &Path, name: &str, dst: &Path) -> bool {
-    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+    let tmp = temp_path(dir, name);
     let _ = std::fs::remove_file(&tmp);
     let ok = (std::fs::hard_link(src, &tmp).is_ok() || std::fs::copy(src, &tmp).is_ok()) && std::fs::rename(&tmp, dst).is_ok();
     if !ok {
         let _ = std::fs::remove_file(&tmp);
     }
     ok
+}
+
+fn write_cached_and_link(cache_dir: &Path, dir: &Path, name: &str, dst: &Path, bytes: &[u8]) -> bool {
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return false;
+    }
+    let cached = cache_dir.join(name);
+    let tmp_cached = temp_path(cache_dir, name);
+    let written = std::fs::write(&tmp_cached, bytes).and_then(|()| std::fs::rename(&tmp_cached, &cached));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp_cached);
+        return false;
+    }
+    link_or_copy_atomic(&cached, dir, name, dst)
+}
+
+fn verify_export_check<'tcx>(tcx: TyCtxt<'tcx>, cnum: CrateNum, written_bytes: &[u8], side: &crate::export_check::Side<'tcx>) {
+    let mut mismatches = Vec::new();
+    let compared = crate::export_check::check(tcx, written_bytes, side, &mut mismatches);
+    eprintln!(
+        "nanorust-export: check {} compared={compared} mismatches={}",
+        tcx.crate_name(cnum),
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(MISMATCHES_SHOWN_MAX) {
+        eprintln!(
+            "nanorust-export: mismatch {}: record {:?} rustc {:?}",
+            mismatch.what, mismatch.record, mismatch.rustc
+        );
+    }
+    if !mismatches.is_empty() {
+        tcx.dcx()
+            .fatal(format!("nanorust-export: {} export disagrees with rustc", tcx.crate_name(cnum)));
+    }
+}
+
+struct ExternTarget<'a> {
+    dir: &'a Path,
+    cache_dir: Option<&'a Path>,
+    sysroot_dir: Option<&'a Path>,
+    exporter: u128,
+    backend: u128,
+    timing: bool,
+}
+
+fn dir_has_fresh_record(path: &Path, crate_hash: u128, ext_exporter: u128, backend: u128) -> bool {
+    if crate_hash == 0 {
+        return false;
+    }
+    let Some([previous_hash, previous_exporter]) = read_meta(path) else {
+        return false;
+    };
+    let planted = nanorust_sim_core::armed(nanorust_sim_core::Canary::ExportStaleRecord);
+    if !planted && previous_hash != crate_hash {
+        return false;
+    }
+    if previous_exporter == ext_exporter {
+        return true;
+    }
+    (0u128..16).any(|flags| mix(backend, flags) == previous_exporter)
+}
+
+fn export_extern_locked(tcx: TyCtxt<'_>, target: &ExternTarget<'_>, cnum: CrateNum, name: &str, crate_hash: u128, out: &mut Vec<u8>) {
+    let start = Instant::now();
+    let path = target.dir.join(name);
+    if dir_has_fresh_record(&path, crate_hash, target.exporter, target.backend) {
+        mirror_sysroot_export(tcx, target.sysroot_dir, cnum, name, crate_hash, target.exporter, &path);
+        return;
+    }
+    if crate_hash != 0
+        && let Some(cache_dir) = target.cache_dir
+    {
+        let cached = cache_dir.join(name);
+        if unchanged(&cached, crate_hash, target.exporter) && link_or_copy_atomic(&cached, target.dir, name, &path) {
+            mirror_sysroot_export(tcx, target.sysroot_dir, cnum, name, crate_hash, target.exporter, &cached);
+            if target.timing {
+                eprintln!(
+                    "nanorust-export: {} cached ms={:.1}",
+                    tcx.crate_name(cnum),
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            return;
+        }
+    }
+    if crate_hash != 0
+        && sysroot_crate(tcx, cnum)
+        && let Some(sys_dir) = target.sysroot_dir
+    {
+        let cached = sys_dir.join(name);
+        if unchanged(&cached, crate_hash, target.exporter) && link_or_copy_atomic(&cached, target.dir, name, &path) {
+            if let Some(cache_dir) = target.cache_dir
+                && std::fs::create_dir_all(cache_dir).is_ok()
+            {
+                let _ = link_or_copy_atomic(&cached, cache_dir, name, &cache_dir.join(name));
+            }
+            if target.timing {
+                eprintln!(
+                    "nanorust-export: {} cached ms={:.1}",
+                    tcx.crate_name(cnum),
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            return;
+        }
+    }
+    let (defs, _) = tcx
+        .dep_graph
+        .with_ignore(|| export_crate(tcx, cnum, crate_hash, target.exporter, out));
+    let elapsed = start.elapsed();
+    if crate_hash != 0
+        && let Some(cache_dir) = target.cache_dir
+        && write_cached_and_link(cache_dir, target.dir, name, &path, out)
+    {
+        mirror_sysroot_export(
+            tcx,
+            target.sysroot_dir,
+            cnum,
+            name,
+            crate_hash,
+            target.exporter,
+            &cache_dir.join(name),
+        );
+        if target.timing {
+            eprintln!(
+                "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
+                tcx.crate_name(cnum),
+                out.len(),
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+        return;
+    }
+    write_record(tcx, &path, out);
+    mirror_sysroot_export(tcx, target.sysroot_dir, cnum, name, crate_hash, target.exporter, &path);
+    if target.timing {
+        eprintln!(
+            "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
+            tcx.crate_name(cnum),
+            out.len(),
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
 }
 
 pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
@@ -417,159 +684,186 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     if missing_mode && !check && !crate::env_flag("NANORUST_FRONT") && skip_fastpath_crate(tcx) {
         return;
     }
-    let mut crates = vec![LOCAL_CRATE];
-    match extern_mode.as_str() {
-        "1" => crates.extend(tcx.crates(()).iter().copied()),
-        "missing" => crates.extend(tcx.crates(()).iter().copied().filter(|&cnum| {
-            tcx.crate_name(cnum).as_str() != "compiler_builtins"
-                && !tcx.crate_dep_kind(cnum).macros_only()
-                && !dir.join(record_name(tcx, cnum)).exists()
-        })),
-        value if !value.is_empty() && value != "0" => {
-            let names: Vec<&str> = value.split(',').collect();
-            crates.extend(
-                tcx.crates(())
-                    .iter()
-                    .copied()
-                    .filter(|&cnum| names.contains(&tcx.crate_name(cnum).as_str())),
-            );
-        }
-        _ => {}
-    }
     if let Err(error) = std::fs::create_dir_all(dir) {
         tcx.dcx().fatal(format!("nanorust-export: create {}: {error}", dir.display()));
     }
     arm_canary();
     let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
     let mut out = Vec::new();
-    let exporter = exporter_key(tcx);
-    let sysroot_cache = if missing_mode && !check {
-        export_cache_dir(tcx, "sysroot-export", exporter)
-    } else {
-        None
-    };
-    let extern_cache = if missing_mode && !check {
-        export_cache_dir(tcx, "extern-export", exporter)
-    } else {
-        None
-    };
-    for cnum in crates {
+    let backend = backend_key(tcx);
+    let local_exporter = exporter_key(tcx);
+    let ext_exporter = extern_exporter_key(tcx);
+    {
         let start = Instant::now();
-        let name = record_name(tcx, cnum);
+        let name = record_name(tcx, LOCAL_CRATE);
         let path = dir.join(&name);
-        let crate_hash = if cnum != LOCAL_CRATE || tcx.needs_hir_hash() {
-            tcx.crate_hash(cnum).as_u128()
+        let crate_hash = if tcx.needs_hir_hash() {
+            tcx.crate_hash(LOCAL_CRATE).as_u128()
         } else {
             0
         };
-        if !check && crate_hash != 0 && unchanged(&path, crate_hash, exporter) {
+        if !check && crate_hash != 0 && unchanged(&path, crate_hash, local_exporter) {
             if !missing_mode || timing {
                 eprintln!(
                     "nanorust-export: {} unchanged ms={:.1}",
-                    tcx.crate_name(cnum),
+                    tcx.crate_name(LOCAL_CRATE),
                     start.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            continue;
-        }
-        let mut _claim = None;
-        let is_sysroot = cnum != LOCAL_CRATE && sysroot_crate(tcx, cnum);
-        let cache_dir = if cnum == LOCAL_CRATE {
-            None
-        } else if is_sysroot {
-            sysroot_cache.as_deref()
         } else {
-            extern_cache.as_deref()
+            let mut local_arc: Option<std::sync::Arc<Vec<u8>>> = None;
+            let (defs, side) = if !check {
+                local_arc = Some(local_bytes(tcx, crate_hash, local_exporter));
+                (
+                    0,
+                    crate::export_check::Side {
+                        tys: Vec::new(),
+                        instances: Vec::new(),
+                    },
+                )
+            } else {
+                export_crate(tcx, LOCAL_CRATE, crate_hash, local_exporter, &mut out)
+            };
+            let written_bytes: &[u8] = local_arc.as_deref().map_or(out.as_slice(), Vec::as_slice);
+            let elapsed = start.elapsed();
+            if check {
+                verify_export_check(tcx, LOCAL_CRATE, written_bytes, &side);
+            }
+            write_record(tcx, &path, written_bytes);
+            if check || timing || !missing_mode {
+                eprintln!(
+                    "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
+                    tcx.crate_name(LOCAL_CRATE),
+                    written_bytes.len(),
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
+        }
+    }
+    let mut extern_crates: Vec<(String, CrateNum, u128)> = Vec::new();
+    match extern_mode.as_str() {
+        "1" => {
+            for &cnum in tcx.crates(()).iter() {
+                extern_crates.push((record_name(tcx, cnum), cnum, tcx.crate_hash(cnum).as_u128()));
+            }
+        }
+        "missing" => {
+            for &cnum in tcx.crates(()).iter() {
+                if tcx.crate_name(cnum).as_str() == "compiler_builtins" || tcx.crate_dep_kind(cnum).macros_only() {
+                    continue;
+                }
+                let name = record_name(tcx, cnum);
+                let path = dir.join(&name);
+                let crate_hash = tcx.crate_hash(cnum).as_u128();
+                if !check && dir_has_fresh_record(&path, crate_hash, ext_exporter, backend) {
+                    continue;
+                }
+                extern_crates.push((name, cnum, crate_hash));
+            }
+        }
+        value if !value.is_empty() && value != "0" => {
+            let names: Vec<&str> = value.split(',').collect();
+            for &cnum in tcx.crates(()).iter() {
+                if names.contains(&tcx.crate_name(cnum).as_str()) {
+                    extern_crates.push((record_name(tcx, cnum), cnum, tcx.crate_hash(cnum).as_u128()));
+                }
+            }
+        }
+        _ => {}
+    }
+    if extern_crates.is_empty() {
+        return;
+    }
+    extern_crates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if missing_mode && !check {
+        let cache_dir = nrx_cache_dir(ext_exporter);
+        let sysroot_dir = sysroot_export_dir(tcx, ext_exporter);
+        let lock_dir = cache_dir.as_deref().unwrap_or(dir);
+        let target = ExternTarget {
+            dir,
+            cache_dir: cache_dir.as_deref(),
+            sysroot_dir: sysroot_dir.as_deref(),
+            exporter: ext_exporter,
+            backend,
+            timing,
         };
-        if missing_mode && !check && cnum != LOCAL_CRATE {
+        let mut deferred: Vec<(String, CrateNum, u128)> = Vec::new();
+        for (name, cnum, crate_hash) in extern_crates {
+            let path = dir.join(&name);
+            if dir_has_fresh_record(&path, crate_hash, ext_exporter, backend) {
+                mirror_sysroot_export(tcx, sysroot_dir.as_deref(), cnum, &name, crate_hash, ext_exporter, &path);
+                continue;
+            }
             if crate_hash != 0
-                && let Some(cache_dir) = cache_dir
+                && let Some(cache_dir) = cache_dir.as_deref()
             {
+                let start = Instant::now();
                 let cached = cache_dir.join(&name);
-                if unchanged(&cached, crate_hash, exporter) && link_or_copy_atomic(&cached, dir, &name, &path) {
+                if unchanged(&cached, crate_hash, ext_exporter) && link_or_copy_atomic(&cached, dir, &name, &path) {
+                    mirror_sysroot_export(tcx, sysroot_dir.as_deref(), cnum, &name, crate_hash, ext_exporter, &cached);
+                    if timing {
+                        eprintln!(
+                            "nanorust-export: {} cached ms={:.1}",
+                            tcx.crate_name(cnum),
+                            start.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
                     continue;
                 }
             }
-            let claim_path = dir.join(format!(".{name}.claim"));
-            let Some(guard) = try_claim(&claim_path) else {
-                continue;
-            };
-            if path.exists() && unchanged(&path, crate_hash, exporter) {
+            let lock_path = lock_dir.join(format!("{name}.lock"));
+            if let Some(_lock) = try_lock_file(&lock_path) {
+                export_extern_locked(tcx, &target, cnum, &name, crate_hash, &mut out);
+            } else {
+                deferred.push((name, cnum, crate_hash));
+            }
+        }
+        for (name, cnum, crate_hash) in deferred {
+            let path = dir.join(&name);
+            if dir_has_fresh_record(&path, crate_hash, ext_exporter, backend) {
+                mirror_sysroot_export(tcx, sysroot_dir.as_deref(), cnum, &name, crate_hash, ext_exporter, &path);
                 continue;
             }
-            _claim = Some(guard);
+            if crate_hash != 0
+                && let Some(cache_dir) = cache_dir.as_deref()
+            {
+                let cached = cache_dir.join(&name);
+                if unchanged(&cached, crate_hash, ext_exporter) && link_or_copy_atomic(&cached, dir, &name, &path) {
+                    mirror_sysroot_export(tcx, sysroot_dir.as_deref(), cnum, &name, crate_hash, ext_exporter, &cached);
+                    continue;
+                }
+            }
+            let lock_path = lock_dir.join(format!("{name}.lock"));
+            let _lock = lock_file_bounded(&lock_path);
+            export_extern_locked(tcx, &target, cnum, &name, crate_hash, &mut out);
         }
-        let mut local_arc: Option<std::sync::Arc<Vec<u8>>> = None;
-        let (defs, side) = if cnum == LOCAL_CRATE && !check {
-            local_arc = Some(local_bytes(tcx, crate_hash, exporter));
-            (
-                0,
-                crate::export_check::Side {
-                    tys: Vec::new(),
-                    instances: Vec::new(),
-                },
-            )
-        } else if cnum != LOCAL_CRATE {
-            tcx.dep_graph
-                .with_ignore(|| export_crate(tcx, cnum, crate_hash, exporter, &mut out))
-        } else {
-            export_crate(tcx, cnum, crate_hash, exporter, &mut out)
-        };
-        let written_bytes: &[u8] = local_arc.as_deref().map_or(out.as_slice(), Vec::as_slice);
+        return;
+    }
+    for (name, cnum, crate_hash) in extern_crates {
+        let start = Instant::now();
+        let path = dir.join(&name);
+        if !check && crate_hash != 0 && unchanged(&path, crate_hash, ext_exporter) {
+            eprintln!(
+                "nanorust-export: {} unchanged ms={:.1}",
+                tcx.crate_name(cnum),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            continue;
+        }
+        let (defs, side) = tcx
+            .dep_graph
+            .with_ignore(|| export_crate(tcx, cnum, crate_hash, ext_exporter, &mut out));
         let elapsed = start.elapsed();
         if check {
-            let mut mismatches = Vec::new();
-            let compared = crate::export_check::check(tcx, written_bytes, &side, &mut mismatches);
-            eprintln!(
-                "nanorust-export: check {} compared={compared} mismatches={}",
-                tcx.crate_name(cnum),
-                mismatches.len()
-            );
-            for mismatch in mismatches.iter().take(MISMATCHES_SHOWN_MAX) {
-                eprintln!(
-                    "nanorust-export: mismatch {}: record {:?} rustc {:?}",
-                    mismatch.what, mismatch.record, mismatch.rustc
-                );
-            }
-            if !mismatches.is_empty() {
-                tcx.dcx()
-                    .fatal(format!("nanorust-export: {} export disagrees with rustc", tcx.crate_name(cnum)));
-            }
+            verify_export_check(tcx, cnum, &out, &side);
         }
-        if crate_hash != 0
-            && let Some(cache_dir) = cache_dir
-            && std::fs::create_dir_all(cache_dir).is_ok()
-        {
-            let cached = cache_dir.join(&name);
-            let tmp_cached = cache_dir.join(format!(".{name}.{}", std::process::id()));
-            if std::fs::write(&tmp_cached, written_bytes)
-                .and_then(|()| std::fs::rename(&tmp_cached, &cached))
-                .is_ok()
-                && link_or_copy_atomic(&cached, dir, &name, &path)
-            {
-                if timing {
-                    eprintln!(
-                        "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
-                        tcx.crate_name(cnum),
-                        written_bytes.len(),
-                        elapsed.as_secs_f64() * 1000.0
-                    );
-                }
-                continue;
-            }
-        }
-        let temporary = dir.join(format!(".{name}.{}", std::process::id()));
-        if let Err(error) = std::fs::write(&temporary, written_bytes).and_then(|()| std::fs::rename(&temporary, &path)) {
-            tcx.dcx().fatal(format!("nanorust-export: write {}: {error}", path.display()));
-        }
-        if check || timing || !missing_mode {
-            eprintln!(
-                "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
-                tcx.crate_name(cnum),
-                written_bytes.len(),
-                elapsed.as_secs_f64() * 1000.0
-            );
-        }
+        write_record(tcx, &path, &out);
+        eprintln!(
+            "nanorust-export: {} defs={defs} bytes={} ms={:.1}",
+            tcx.crate_name(cnum),
+            out.len(),
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 }
 
@@ -633,11 +927,13 @@ fn int_code(int: Integer) -> u32 {
 }
 
 pub type MemKey = (u8, u8, Box<[u8]>, Box<[(u64, u32)]>);
+type MonoArgEntry = (u8, u32, Option<Vec<(u64, nanorust_ir::Type)>>);
 
 pub struct Cx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub b: Builder,
     cnum: CrateNum,
+    local_defs: Vec<u32>,
     defs: HashMap<DefId, u32>,
     krates: HashMap<CrateNum, u32>,
     source_files: HashMap<usize, u32>,
@@ -645,6 +941,7 @@ pub struct Cx<'tcx> {
     tys: HashMap<Ty<'tcx>, u32>,
     regions: HashMap<ty::Region<'tcx>, u32>,
     consts: HashMap<ty::Const<'tcx>, u32>,
+    local_generics: Vec<(u32, bool)>,
     generics: HashMap<DefId, (u32, bool)>,
     layouts: HashMap<Ty<'tcx>, u32>,
     pub mir_consts: HashMap<(u8, u32, u32, u32, u128), u32>,
@@ -659,6 +956,13 @@ pub struct Cx<'tcx> {
     concrete_tys: Vec<ty::Unnormalized<'tcx, Ty<'tcx>>>,
     concrete_sigs: Vec<ty::Unnormalized<'tcx, ty::PolyFnSig<'tcx>>>,
     mono_candidates: Vec<MonoItem<'tcx>>,
+    scratch_variants: Vec<(u32, u32, u128, u8, usize, usize)>,
+    scratch_fields: Vec<(u32, u32, u32, u8)>,
+    scratch_assoc: Vec<(u32, u8, u32, u32, u32, u8)>,
+    scratch_u32: Vec<u32>,
+    scratch_lay_variants: Vec<(u64, u8, u32, u32, usize, usize)>,
+    scratch_lay_offsets: Vec<u64>,
+    scratch_lay_ids: Vec<u32>,
     side: crate::export_check::Side<'tcx>,
 }
 
@@ -668,8 +972,20 @@ fn skip_bodies_mode(check: bool) -> bool {
 
 fn exporter_key(tcx: TyCtxt<'_>) -> u128 {
     let skip_bodies = skip_bodies_mode(crate::env_flag("NANORUST_EXPORT_CHECK"));
-    let flags = (all_monos() as u128) | ((shard_mode(tcx) as u128) << 1) | ((skip_bodies as u128) << 2);
+    let freeze = crate::env_flag("NANORUST_EXPORT_FREEZE");
+    let flags = (all_monos() as u128) | ((shard_mode(tcx) as u128) << 1) | ((skip_bodies as u128) << 2) | ((freeze as u128) << 3);
     mix(backend_key(tcx), flags)
+}
+
+fn extern_exporter_key(tcx: TyCtxt<'_>) -> u128 {
+    let skip_bodies = skip_bodies_mode(crate::env_flag("NANORUST_EXPORT_CHECK"));
+    let freeze = crate::env_flag("NANORUST_EXPORT_FREEZE");
+    let flags = (skip_bodies as u128) | ((freeze as u128) << 1) | (1u128 << 8);
+    let mut hash = mix(backend_key(tcx), flags);
+    for byte in tcx.sess.opts.target_triple.tuple().bytes() {
+        hash = mix(hash, byte as u128);
+    }
+    hash
 }
 
 fn mix(hash: u128, value: u128) -> u128 {
@@ -698,8 +1014,7 @@ fn backend_key(tcx: TyCtxt<'_>) -> u128 {
 fn read_meta(path: &Path) -> Option<[u128; 2]> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
-    let table = nanorust_export::HEADER_BYTES + nanorust_export::SECTION_ENTRY_BYTES * nanorust_export::section::SECTION_COUNT;
-    let mut head = vec![0u8; table];
+    let mut head = [0u8; META_HEAD_BYTES];
     file.read_exact(&mut head).ok()?;
     let word = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().expect("4 bytes"));
     if head[..8] != nanorust_export::MAGIC
@@ -759,22 +1074,48 @@ fn export_crate<'tcx>(
     out: &mut Vec<u8>,
 ) -> (usize, crate::export_check::Side<'tcx>) {
     let check = crate::env_flag("NANORUST_EXPORT_CHECK");
-    let mut cx = Cx::new(tcx, cnum, check);
-    let defs: Vec<DefId> = if cnum == LOCAL_CRATE {
-        tcx.iter_local_def_id().map(|def| def.to_def_id()).collect()
+    let parallel = frontend_threads(tcx) > 1;
+    let (mut hashed, local_def_count): (Vec<(DefId, rustc_hir::definitions::DefPathHash)>, usize) = if cnum == LOCAL_CRATE {
+        if parallel {
+            let defs: Vec<DefId> = tcx.iter_local_def_id().map(|def| def.to_def_id()).collect();
+            let count = defs.iter().map(|d| d.index.as_usize()).max().map_or(0, |m| m + 1);
+            let hashed = rustc_data_structures::sync::par_map(defs, |def| (def, tcx.def_path_hash(def)));
+            (hashed, count)
+        } else {
+            let iter = tcx.iter_local_def_id();
+            let mut hashed = Vec::with_capacity(iter.size_hint().0);
+            let mut max_index = 0usize;
+            for local in iter {
+                let def = local.to_def_id();
+                max_index = max_index.max(def.index.as_usize() + 1);
+                hashed.push((def, tcx.def_path_hash(def)));
+            }
+            (hashed, max_index)
+        }
     } else {
-        (0..tcx.num_extern_def_ids(cnum))
-            .map(|index| DefId {
-                krate: cnum,
-                index: DefIndex::from_usize(index),
-            })
-            .collect()
+        let count = tcx.num_extern_def_ids(cnum);
+        if parallel {
+            let defs: Vec<DefId> = (0..count)
+                .map(|index| DefId {
+                    krate: cnum,
+                    index: DefIndex::from_usize(index),
+                })
+                .collect();
+            let hashed = rustc_data_structures::sync::par_map(defs, |def| (def, tcx.def_path_hash(def)));
+            (hashed, count)
+        } else {
+            let mut hashed = Vec::with_capacity(count);
+            for index in 0..count {
+                let def = DefId {
+                    krate: cnum,
+                    index: DefIndex::from_usize(index),
+                };
+                hashed.push((def, tcx.def_path_hash(def)));
+            }
+            (hashed, count)
+        }
     };
-    let mut hashed: Vec<(DefId, rustc_hir::definitions::DefPathHash)> = if frontend_threads(tcx) > 1 {
-        rustc_data_structures::sync::par_map(defs, |def| (def, tcx.def_path_hash(def)))
-    } else {
-        defs.into_iter().map(|def| (def, tcx.def_path_hash(def))).collect()
-    };
+    let mut cx = Cx::new(tcx, cnum, check, local_def_count);
     hashed.sort_unstable_by_key(|&(_, hash)| hash);
     let root = cx.def(DefId {
         krate: cnum,
@@ -836,24 +1177,25 @@ fn export_crate<'tcx>(
     cx.children(&modules);
     let items_done = start.elapsed();
     if !skip_bodies {
-        let defs: Vec<DefId> = hashed.iter().map(|&(def, _)| def).collect();
-        cx.bodies(&defs, prev_record.as_ref());
+        cx.bodies(&hashed, prev_record.as_ref());
     }
     let bodies_done = start.elapsed();
-    let lang: Vec<(DefId, rustc_attr_ir::LangItem)> = if cnum == LOCAL_CRATE {
-        tcx.lang_items()
-            .iter()
-            .filter(|(_, def)| def.is_local())
-            .map(|(item, def)| (def, item))
-            .collect()
+    if cnum == LOCAL_CRATE {
+        for (item, def) in tcx.lang_items().iter() {
+            if def.is_local() {
+                let name = cx.b.str(item.name().as_str());
+                let def = cx.def(def);
+                cx.b.push(S::LangName, name as u128);
+                cx.b.push(S::LangDef, def as u128);
+            }
+        }
     } else {
-        tcx.defined_lang_items(cnum).to_vec()
-    };
-    for (def, item) in lang {
-        let name = cx.b.str(item.name().as_str());
-        let def = cx.def(def);
-        cx.b.push(S::LangName, name as u128);
-        cx.b.push(S::LangDef, def as u128);
+        for &(def, item) in tcx.defined_lang_items(cnum) {
+            let name = cx.b.str(item.name().as_str());
+            let def = cx.def(def);
+            cx.b.push(S::LangName, name as u128);
+            cx.b.push(S::LangDef, def as u128);
+        }
     }
     if cnum == LOCAL_CRATE && shard_mode(tcx) {
         if !crate::env_flag("NANORUST_EXPORT_SHARDS") && tcx.crate_types().iter().any(|ct| ct.to_string() != "bin") {
@@ -879,28 +1221,35 @@ fn export_crate<'tcx>(
     }
     cx.b.push(S::Meta, crate_hash);
     cx.b.push(S::Meta, exporter);
-    let krate = tcx.crate_name(cnum).to_string();
+    let krate = tcx.crate_name(cnum);
     let stable = tcx.stable_crate_id(cnum).as_u64();
-    cx.b.finish(&krate, stable, out);
+    cx.b.finish(krate.as_str(), stable, out);
     (exported, cx.side)
 }
 
 impl<'tcx> Cx<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, cnum: CrateNum, check: bool) -> Cx<'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, cnum: CrateNum, check: bool, local_def_count: usize) -> Cx<'tcx> {
+        let foreign_cap = (local_def_count / 4).max(64);
+        let ty_cap = local_def_count.saturating_mul(2).max(128);
+        let reg_cap = local_def_count.clamp(64, 4096);
+        let const_cap = (local_def_count / 4).max(64);
+        let layout_cap = (local_def_count / 8).max(64);
         Cx {
             tcx,
             b: Builder::new(),
             cnum,
-            defs: HashMap::default(),
-            krates: HashMap::default(),
-            source_files: HashMap::default(),
-            abi_strs: HashMap::default(),
-            tys: HashMap::default(),
-            regions: HashMap::default(),
-            consts: HashMap::default(),
-            generics: HashMap::default(),
-            layouts: HashMap::default(),
-            mir_consts: HashMap::default(),
+            local_defs: vec![NONE; local_def_count],
+            defs: HashMap::with_capacity_and_hasher(foreign_cap, Default::default()),
+            krates: HashMap::with_capacity_and_hasher(32, Default::default()),
+            source_files: HashMap::with_capacity_and_hasher(if cnum == LOCAL_CRATE { 64 } else { 0 }, Default::default()),
+            abi_strs: HashMap::with_capacity_and_hasher(16, Default::default()),
+            tys: HashMap::with_capacity_and_hasher(ty_cap, Default::default()),
+            regions: HashMap::with_capacity_and_hasher(reg_cap, Default::default()),
+            consts: HashMap::with_capacity_and_hasher(const_cap, Default::default()),
+            local_generics: vec![(NONE, false); local_def_count],
+            generics: HashMap::with_capacity_and_hasher(foreign_cap, Default::default()),
+            layouts: HashMap::with_capacity_and_hasher(layout_cap, Default::default()),
+            mir_consts: HashMap::with_capacity_and_hasher(const_cap, Default::default()),
             allocs: HashMap::default(),
             ga_dedup: HashMap::default(),
             mem_dedup: HashMap::default(),
@@ -908,10 +1257,17 @@ impl<'tcx> Cx<'tcx> {
             freeze: crate::env_flag("NANORUST_EXPORT_FREEZE"),
             layout_flags: 0,
             layout_infos: HashMap::default(),
-            modules: Vec::new(),
-            concrete_tys: Vec::new(),
-            concrete_sigs: Vec::new(),
-            mono_candidates: Vec::new(),
+            modules: Vec::with_capacity((local_def_count / 16).max(16)),
+            concrete_tys: Vec::with_capacity((local_def_count / 4).max(32)),
+            concrete_sigs: Vec::with_capacity((local_def_count / 4).max(32)),
+            mono_candidates: Vec::with_capacity((local_def_count / 4).max(32)),
+            scratch_variants: Vec::with_capacity(16),
+            scratch_fields: Vec::with_capacity(32),
+            scratch_assoc: Vec::with_capacity(32),
+            scratch_u32: Vec::with_capacity(32),
+            scratch_lay_variants: Vec::with_capacity(16),
+            scratch_lay_offsets: Vec::with_capacity(32),
+            scratch_lay_ids: Vec::with_capacity(16),
             side: crate::export_check::Side {
                 tys: Vec::new(),
                 instances: Vec::new(),
@@ -919,8 +1275,29 @@ impl<'tcx> Cx<'tcx> {
         }
     }
 
+    #[inline]
+    fn cached_def(&self, def: DefId) -> Option<u32> {
+        if def.krate == self.cnum
+            && let Some(&id) = self.local_defs.get(def.index.as_usize())
+        {
+            return (id != NONE).then_some(id);
+        }
+        self.defs.get(&def).copied()
+    }
+
+    #[inline]
+    fn cache_def(&mut self, def: DefId, id: u32) {
+        if def.krate == self.cnum
+            && let Some(slot) = self.local_defs.get_mut(def.index.as_usize())
+        {
+            *slot = id;
+        } else {
+            self.defs.insert(def, id);
+        }
+    }
+
     pub fn def(&mut self, def: DefId) -> u32 {
-        if let Some(&id) = self.defs.get(&def) {
+        if let Some(id) = self.cached_def(def) {
             return id;
         }
         let (hi, lo) = self.tcx.def_path_hash(def).0.split();
@@ -930,11 +1307,11 @@ impl<'tcx> Cx<'tcx> {
     }
 
     fn def_with_hash_kind(&mut self, def: DefId, hash: u128, kind: DefKind) -> u32 {
-        if let Some(&id) = self.defs.get(&def) {
+        if let Some(id) = self.cached_def(def) {
             return id;
         }
         if let Some(id) = self.b.def_of(hash) {
-            self.defs.insert(def, id);
+            self.cache_def(def, id);
             return id;
         }
         let tcx = self.tcx;
@@ -959,7 +1336,7 @@ impl<'tcx> Cx<'tcx> {
             id
         };
         let id = self.b.def_with_krate(hash, path, name, kind_code(kind), krate, flags);
-        self.defs.insert(def, id);
+        self.cache_def(def, id);
         if let Some(parent) = tcx.opt_parent(def) {
             let parent = self.def(parent);
             self.b.set(S::DefParent, id, parent as u128);
@@ -1182,13 +1559,22 @@ impl<'tcx> Cx<'tcx> {
                     self.b.set(S::DefType, id, ty as u128);
                 }
                 if kind == DefKind::OpaqueTy || matches!(tcx.associated_item(def).container, ty::AssocContainer::Trait) {
-                    let bounds: Vec<u32> = tcx
-                        .explicit_item_bounds(def)
-                        .skip_binder()
-                        .iter()
-                        .map(|&(clause, _)| tagged(TAG_PRED, self.clause(clause)))
-                        .collect();
-                    let bounds = self.b.list(&bounds);
+                    let raw_bounds = tcx.explicit_item_bounds(def).skip_binder();
+                    let bounds = if raw_bounds.is_empty() {
+                        0
+                    } else if raw_bounds.len() <= 8 {
+                        let mut buf = [0u32; 8];
+                        for (i, &(clause, _)) in raw_bounds.iter().enumerate() {
+                            buf[i] = tagged(TAG_PRED, self.clause(clause));
+                        }
+                        self.b.list(&buf[..raw_bounds.len()])
+                    } else {
+                        let items: Vec<u32> = raw_bounds
+                            .iter()
+                            .map(|&(clause, _)| tagged(TAG_PRED, self.clause(clause)))
+                            .collect();
+                        self.b.list(&items)
+                    };
                     self.b.set(S::DefExtra, id, bounds as u128);
                 }
             }
@@ -1297,8 +1683,18 @@ impl<'tcx> Cx<'tcx> {
                     Some(leaf) => self.b.konst(K::Leaf, ty, leaf.size().bytes() as u32, 0, leaf.to_bits_unchecked()),
                     None => {
                         let branches = value.valtree.try_to_branch().unwrap_or_default();
-                        let children: Vec<u32> = branches.iter().map(|child| tagged(TAG_CONST, self.konst(child))).collect();
-                        let list = self.b.list(&children);
+                        let list = if branches.is_empty() {
+                            0
+                        } else if branches.len() <= 8 {
+                            let mut buf = [0u32; 8];
+                            for (i, child) in branches.iter().enumerate() {
+                                buf[i] = tagged(TAG_CONST, self.konst(child));
+                            }
+                            self.b.list(&buf[..branches.len()])
+                        } else {
+                            let children: Vec<u32> = branches.iter().map(|child| tagged(TAG_CONST, self.konst(child))).collect();
+                            self.b.list(&children)
+                        };
                         self.b.konst(K::Branch, ty, 0, list, 0)
                     }
                 }
@@ -1388,8 +1784,18 @@ impl<'tcx> Cx<'tcx> {
             }
             ty::UnsafeBinder(_) => self.b.ty(K::UnsafeBinder, 0, 0, 0, 0),
             ty::Dynamic(preds, region) => {
-                let items: Vec<u32> = preds.iter().map(|pred| tagged(TAG_PRED, self.existential(pred))).collect();
-                let list = self.b.list(&items);
+                let list = if preds.is_empty() {
+                    0
+                } else if preds.len() <= 8 {
+                    let mut buf = [0u32; 8];
+                    for (i, pred) in preds.iter().enumerate() {
+                        buf[i] = tagged(TAG_PRED, self.existential(pred));
+                    }
+                    self.b.list(&buf[..preds.len()])
+                } else {
+                    let items: Vec<u32> = preds.iter().map(|pred| tagged(TAG_PRED, self.existential(pred))).collect();
+                    self.b.list(&items)
+                };
                 let region = self.region(region);
                 self.b.ty(K::Dynamic, region, 0, 0, list)
             }
@@ -1515,6 +1921,12 @@ impl<'tcx> Cx<'tcx> {
     }
 
     fn generics(&mut self, def: DefId) -> (u32, bool) {
+        if def.krate == self.cnum
+            && let Some(&entry) = self.local_generics.get(def.index.as_usize())
+            && entry.0 != NONE
+        {
+            return entry;
+        }
         if let Some(&entry) = self.generics.get(&def) {
             return entry;
         }
@@ -1522,15 +1934,26 @@ impl<'tcx> Cx<'tcx> {
         let generics = tcx.generics_of(def);
         let zero_gen = generics.count() == 0;
         let parent = generics.parent.map(|parent| self.generics(parent).0).unwrap_or(NONE);
-        let clauses: Vec<u32> = tcx
-            .clauses_of(def)
-            .clauses
-            .iter()
-            .map(|&(clause, _)| tagged(TAG_PRED, self.clause(clause)))
-            .collect();
-        let preds = self.b.list(&clauses);
-        let mut params = Vec::with_capacity(generics.own_params.len());
-        for param in &generics.own_params {
+        let raw_clauses = tcx.clauses_of(def).clauses;
+        let preds = if raw_clauses.is_empty() {
+            0
+        } else if raw_clauses.len() <= 8 {
+            let mut buf = [0u32; 8];
+            for (i, &(clause, _)) in raw_clauses.iter().enumerate() {
+                buf[i] = tagged(TAG_PRED, self.clause(clause));
+            }
+            self.b.list(&buf[..raw_clauses.len()])
+        } else {
+            let clauses: Vec<u32> = raw_clauses
+                .iter()
+                .map(|&(clause, _)| tagged(TAG_PRED, self.clause(clause)))
+                .collect();
+            self.b.list(&clauses)
+        };
+        let own_len = generics.own_params.len();
+        let mut stack_params = [(0u32, 0u8, 0u32, 0u32, 0u32); 8];
+        let mut heap_params = if own_len > 8 { Vec::with_capacity(own_len) } else { Vec::new() };
+        for (i, param) in generics.own_params.iter().enumerate() {
             let kind = match param.kind {
                 ty::GenericParamDefKind::Lifetime => schema::PARAM_LIFETIME,
                 ty::GenericParamDefKind::Type { .. } => schema::PARAM_TYPE,
@@ -1549,21 +1972,37 @@ impl<'tcx> Cx<'tcx> {
                 ),
                 _ => NONE,
             };
-            params.push((name, kind, param.index, param_def, default));
+            let entry = (name, kind, param.index, param_def, default);
+            if own_len <= 8 {
+                stack_params[i] = entry;
+            } else {
+                heap_params.push(entry);
+            }
         }
         let id = self.b.rows(S::GenParent);
         self.b.push(S::GenParent, parent as u128);
         self.b.push(S::GenFlags, generics.has_self as u128);
         self.b.push(S::GenPreds, preds as u128);
         self.b.open(S::GenParamStart);
-        for (name, kind, index, param_def, default) in params {
+        let slice = if own_len <= 8 {
+            &stack_params[..own_len]
+        } else {
+            heap_params.as_slice()
+        };
+        for &(name, kind, index, param_def, default) in slice {
             self.b.push(S::ParamName, name as u128);
             self.b.push(S::ParamKind, kind as u128);
             self.b.push(S::ParamIndex, index as u128);
             self.b.push(S::ParamDef, param_def as u128);
             self.b.push(S::ParamDefault, default as u128);
         }
-        self.generics.insert(def, (id, zero_gen));
+        if def.krate == self.cnum
+            && let Some(slot) = self.local_generics.get_mut(def.index.as_usize())
+        {
+            *slot = (id, zero_gen);
+        } else {
+            self.generics.insert(def, (id, zero_gen));
+        }
         (id, zero_gen)
     }
 
@@ -1613,13 +2052,14 @@ impl<'tcx> Cx<'tcx> {
         } else {
             schema::ADT_STRUCT
         };
-        let mut variants = Vec::new();
-        let discriminants: Vec<u128> = if adt.is_enum() {
-            adt.discriminants(tcx).map(|(_, discr)| discr.val).collect()
-        } else {
-            vec![0]
-        };
-        for (at, variant) in adt.variants().iter().enumerate() {
+        self.scratch_variants.clear();
+        self.scratch_fields.clear();
+        let mut enum_discrs = adt.is_enum().then(|| adt.discriminants(tcx));
+        for variant in adt.variants().iter() {
+            let discr = match enum_discrs.as_mut() {
+                Some(iter) => iter.next().expect("enum discriminant per variant").1.val,
+                None => 0,
+            };
             let variant_def = self.def(variant.def_id);
             let name = self.b.str(variant.name.as_str());
             let ctor = match variant.ctor_kind() {
@@ -1627,16 +2067,17 @@ impl<'tcx> Cx<'tcx> {
                 Some(CtorKind::Fn) => schema::CTOR_FN,
                 Some(CtorKind::Const) => schema::CTOR_CONST,
             };
-            let mut fields = Vec::new();
+            let field_start = self.scratch_fields.len();
             for field in &variant.fields {
                 let field_def = self.def(field.did);
                 let field_name = self.b.str(field.name.as_str());
                 assert!(tcx.def_kind(field.did) == DefKind::Field);
                 let ty = self.ty(tcx.type_of(field.did).instantiate_identity().skip_normalization());
                 let public = field.vis.is_public() as u8;
-                fields.push((field_def, field_name, ty, public));
+                self.scratch_fields.push((field_def, field_name, ty, public));
             }
-            variants.push((variant_def, name, discriminants[at], ctor, fields));
+            let field_end = self.scratch_fields.len();
+            self.scratch_variants.push((variant_def, name, discr, ctor, field_start, field_end));
         }
         let id = self.b.rows(S::AdtDef);
         let adt_def = self.def(def);
@@ -1644,13 +2085,16 @@ impl<'tcx> Cx<'tcx> {
         self.b.push(S::AdtKind, kind as u128);
         self.b.push(S::AdtRepr, flags as u128);
         self.b.open(S::AdtVariantStart);
-        for (variant_def, name, discr, ctor, fields) in variants {
+        let var_count = self.scratch_variants.len();
+        for idx in 0..var_count {
+            let (variant_def, name, discr, ctor, field_start, field_end) = self.scratch_variants[idx];
             self.b.push(S::VarDef, variant_def as u128);
             self.b.push(S::VarName, name as u128);
             self.b.push(S::VarDiscr, discr);
             self.b.push(S::VarCtor, ctor as u128);
             self.b.open(S::VarFieldStart);
-            for (field_def, field_name, ty, public) in fields {
+            for fidx in field_start..field_end {
+                let (field_def, field_name, ty, public) = self.scratch_fields[fidx];
                 self.b.push(S::FieldDef, field_def as u128);
                 self.b.push(S::FieldName, field_name as u128);
                 self.b.push(S::FieldTy, ty as u128);
@@ -1660,10 +2104,10 @@ impl<'tcx> Cx<'tcx> {
         id
     }
 
-    fn assoc_rows(&mut self, def: DefId) -> Vec<(u32, u8, u32, u32, u32, u8)> {
+    fn fill_assoc_rows(&mut self, def: DefId) {
         let tcx = self.tcx;
         let container = self.def(def);
-        let mut rows = Vec::new();
+        self.scratch_assoc.clear();
         for item in tcx.associated_items(def).in_definition_order() {
             let item_def = self.def(item.def_id);
             let (kind, mut flags) = match item.kind {
@@ -1697,9 +2141,8 @@ impl<'tcx> Cx<'tcx> {
                 Some(trait_item) => self.def(trait_item),
                 None => NONE,
             };
-            rows.push((item_def, kind, name, container, trait_item, flags));
+            self.scratch_assoc.push((item_def, kind, name, container, trait_item, flags));
         }
-        rows
     }
 
     fn defaultness(&self, def: DefId) -> (bool, bool) {
@@ -1713,10 +2156,16 @@ impl<'tcx> Cx<'tcx> {
         }
     }
 
-    fn push_assoc(&mut self, rows: Vec<(u32, u8, u32, u32, u32, u8)>) -> u32 {
+    fn push_assoc_scratch(&mut self) -> u32 {
+        let count = self.scratch_assoc.len();
+        if count == 0 {
+            return 0;
+        }
         let first = self.b.rows(S::AssocDef);
-        let ids: Vec<u32> = (first..first + rows.len() as u32).collect();
-        for (item_def, kind, name, container, trait_item, flags) in rows {
+        self.scratch_u32.clear();
+        self.scratch_u32.extend(first..first + count as u32);
+        for idx in 0..count {
+            let (item_def, kind, name, container, trait_item, flags) = self.scratch_assoc[idx];
             self.b.push(S::AssocDef, item_def as u128);
             self.b.push(S::AssocKind, kind as u128);
             self.b.push(S::AssocName, name as u128);
@@ -1724,7 +2173,7 @@ impl<'tcx> Cx<'tcx> {
             self.b.push(S::AssocTraitItem, trait_item as u128);
             self.b.push(S::AssocFlags, flags as u128);
         }
-        self.b.list(&ids)
+        self.b.list(&self.scratch_u32)
     }
 
     fn trait_row(&mut self, def: DefId) -> u32 {
@@ -1769,22 +2218,24 @@ impl<'tcx> Cx<'tcx> {
             ty::trait_def::TraitSpecializationKind::AlwaysApplicable => flags |= schema::TRAIT_ALWAYS_APPLICABLE,
             ty::trait_def::TraitSpecializationKind::None => {}
         }
-        let rows = self.assoc_rows(def);
-        let vtable: Vec<u32> = if flags & schema::TRAIT_DYN_COMPATIBLE != 0 {
-            tcx.own_existential_vtable_entries(def)
-                .iter()
-                .map(|&entry| self.def(entry))
-                .collect()
+        self.fill_assoc_rows(def);
+        let vtable = if flags & schema::TRAIT_DYN_COMPATIBLE != 0 {
+            let entries = tcx.own_existential_vtable_entries(def);
+            self.scratch_u32.clear();
+            for &entry in entries {
+                let d = self.def(entry);
+                self.scratch_u32.push(d);
+            }
+            self.b.list(&self.scratch_u32)
         } else {
-            Vec::new()
+            0
         };
-        let vtable = self.b.list(&vtable);
         let id = self.b.rows(S::TraitDef);
         let trait_id = self.def(def);
         self.b.push(S::TraitDef, trait_id as u128);
         self.b.push(S::TraitFlags, flags as u128);
         self.b.push(S::TraitVtable, vtable as u128);
-        let assoc = self.push_assoc(rows);
+        let assoc = self.push_assoc_scratch();
         self.b.push(S::TraitAssoc, assoc as u128);
         id
     }
@@ -1810,7 +2261,7 @@ impl<'tcx> Cx<'tcx> {
             flags |= schema::IMPL_DEFAULT;
         }
         let simple = self.simple(raw_self);
-        let rows = self.assoc_rows(def);
+        self.fill_assoc_rows(def);
         let id = self.b.rows(S::ImplDef);
         let impl_id = self.def(def);
         self.b.push(S::ImplDef, impl_id as u128);
@@ -1819,7 +2270,7 @@ impl<'tcx> Cx<'tcx> {
         self.b.push(S::ImplSelf, self_ty as u128);
         self.b.push(S::ImplFlags, flags as u128);
         self.b.push(S::ImplSimple, simple);
-        let assoc = self.push_assoc(rows);
+        let assoc = self.push_assoc_scratch();
         self.b.push(S::ImplAssoc, assoc as u128);
         (id, raw_self_unnorm)
     }
@@ -1871,7 +2322,7 @@ impl<'tcx> Cx<'tcx> {
 
     fn children(&mut self, modules: &[DefId]) {
         let tcx = self.tcx;
-        let mut rows: Vec<(u32, rustc_span::Symbol, u32, u8, u8)> = Vec::new();
+        let mut rows: Vec<(u32, rustc_span::Symbol, u32, u8, u8)> = Vec::with_capacity(modules.len().saturating_mul(8));
         for &module in modules {
             let module_id = self.def(module);
             let children = match module.as_local() {
@@ -1915,7 +2366,7 @@ impl<'tcx> Cx<'tcx> {
                 rows.push((module_id, child.ident.name, res, prim, flags));
             }
         }
-        rows.sort_by(|a, b| {
+        rows.sort_unstable_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.as_str().cmp(b.1.as_str()))
                 .then_with(|| a.2.cmp(&b.2))
@@ -1940,15 +2391,16 @@ impl<'tcx> Cx<'tcx> {
         self.b.scalar(prim_code(value), union, start, end)
     }
 
-    fn prefetch_layouts(&mut self, roots: Vec<Ty<'tcx>>) {
+    fn prefetch_layouts(&mut self, roots: &[Ty<'tcx>]) {
         let tcx = self.tcx;
         if frontend_threads(tcx) <= 1 {
             return;
         }
         let freeze = self.freeze;
-        let mut queued: HashSet<Ty<'tcx>> = HashSet::default();
+        let mut queued: HashSet<Ty<'tcx>> = HashSet::with_capacity_and_hasher(roots.len(), Default::default());
         let mut frontier: Vec<Ty<'tcx>> = roots
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|ty| !self.layout_infos.contains_key(ty) && queued.insert(*ty))
             .collect();
         while !frontier.is_empty() {
@@ -2002,7 +2454,8 @@ impl<'tcx> Cx<'tcx> {
     }
 
     fn layout_data(&mut self, ty: u32, data: &rustc_abi::LayoutData<FieldIdx, rustc_abi::VariantIdx>) -> u32 {
-        let mut variant_rows = Vec::new();
+        self.scratch_lay_variants.clear();
+        self.scratch_lay_offsets.clear();
         let (variants_kind, variant_index, tag, tag_field, niche) = match &data.variants {
             Variants::Empty => (schema::VARIANTS_EMPTY, NONE, NONE, NONE, None),
             Variants::Single { index } => (schema::VARIANTS_SINGLE, index.as_u32(), NONE, NONE, None),
@@ -2014,13 +2467,11 @@ impl<'tcx> Cx<'tcx> {
             } => {
                 for variant in variants.iter() {
                     let (repr, a, b) = self.repr(variant.backend_repr, false);
-                    variant_rows.push((
-                        variant.size.bytes(),
-                        repr,
-                        a,
-                        b,
-                        variant.field_offsets.iter().map(|o| o.bytes()).collect::<Vec<u64>>(),
-                    ));
+                    let off_start = self.scratch_lay_offsets.len();
+                    self.scratch_lay_offsets.extend(variant.field_offsets.iter().map(|o| o.bytes()));
+                    let off_end = self.scratch_lay_offsets.len();
+                    self.scratch_lay_variants
+                        .push((variant.size.bytes(), repr, a, b, off_start, off_end));
                 }
                 let tag = self.scalar(*tag);
                 match tag_encoding {
@@ -2044,27 +2495,31 @@ impl<'tcx> Cx<'tcx> {
                 }
             }
         };
-        let mut variant_ids = Vec::new();
-        for (size, repr, a, b, offsets) in variant_rows {
+        self.scratch_lay_ids.clear();
+        let var_count = self.scratch_lay_variants.len();
+        let align_shift = data.align.bytes().trailing_zeros() as u128;
+        for idx in 0..var_count {
+            let (size, repr, a, b, off_start, off_end) = self.scratch_lay_variants[idx];
             let id = self.b.rows(S::LayTy);
             self.b.push(S::LayTy, NONE as u128);
             self.b.push(S::LayFlags, 0);
             self.b.push(S::LaySize, size as u128);
-            self.b.push(S::LayAlign, data.align.bytes().trailing_zeros() as u128);
+            self.b.push(S::LayAlign, align_shift);
             self.b.push(S::LayRepr, repr as u128);
             self.b.push(S::LayScA, a as u128);
             self.b.push(S::LayScB, b as u128);
             self.b.push(S::LayFields, schema::FIELDS_ARBITRARY as u128);
             self.b.open(S::LayFieldStart);
-            for offset in offsets {
+            for oidx in off_start..off_end {
+                let offset = self.scratch_lay_offsets[oidx];
                 self.b.push(S::FieldOffset, offset as u128);
                 self.b.push(S::FieldMemIndex, NONE as u128);
             }
             self.b.push(S::LayVariants, schema::VARIANTS_SINGLE as u128);
-            self.b.push(S::LayVariantIndex, variant_ids.len() as u128);
+            self.b.push(S::LayVariantIndex, idx as u128);
             self.layout_tail(NONE, NONE, None, None);
             self.b.open(S::LayVariantStart);
-            variant_ids.push(id);
+            self.scratch_lay_ids.push(id);
         }
         let (repr, a, b) = self.repr(data.backend_repr, data.uninhabited);
         let largest = data.largest_niche.map(|niche| {
@@ -2077,7 +2532,7 @@ impl<'tcx> Cx<'tcx> {
         self.b.push(S::LayTy, ty as u128);
         self.b.push(S::LayFlags, self.layout_flags as u128);
         self.b.push(S::LaySize, data.size.bytes() as u128);
-        self.b.push(S::LayAlign, data.align.bytes().trailing_zeros() as u128);
+        self.b.push(S::LayAlign, align_shift);
         self.b.push(S::LayRepr, repr as u128);
         self.b.push(S::LayScA, a as u128);
         self.b.push(S::LayScB, b as u128);
@@ -2114,7 +2569,9 @@ impl<'tcx> Cx<'tcx> {
         self.b.push(S::LayVariantIndex, variant_index as u128);
         self.layout_tail(tag, tag_field, niche, largest);
         self.b.open(S::LayVariantStart);
-        for variant in variant_ids {
+        let id_count = self.scratch_lay_ids.len();
+        for idx in 0..id_count {
+            let variant = self.scratch_lay_ids[idx];
             self.b.push(S::VariantLayout, variant as u128);
         }
         id
@@ -2153,8 +2610,9 @@ impl<'tcx> Cx<'tcx> {
         let typing_env = TypingEnv::fully_monomorphized();
         let concrete_tys = std::mem::take(&mut self.concrete_tys);
         let concrete_sigs = std::mem::take(&mut self.concrete_sigs);
-        let mut seen: HashSet<Ty<'tcx>> = HashSet::default();
-        let mut roots: Vec<Ty<'tcx>> = Vec::new();
+        let est = concrete_tys.len().saturating_add(concrete_sigs.len().saturating_mul(2));
+        let mut seen: HashSet<Ty<'tcx>> = HashSet::with_capacity_and_hasher(est, Default::default());
+        let mut roots: Vec<Ty<'tcx>> = Vec::with_capacity(est);
         for raw in concrete_tys {
             let skipped = raw.skip_normalization();
             let ty = if skipped.has_aliases() {
@@ -2185,7 +2643,7 @@ impl<'tcx> Cx<'tcx> {
             return;
         }
         if frontend_threads(tcx) > 1 {
-            self.prefetch_layouts(roots.clone());
+            self.prefetch_layouts(&roots);
         }
         for ty in roots {
             self.layout(ty);
@@ -2195,12 +2653,12 @@ impl<'tcx> Cx<'tcx> {
     fn extern_monos(&mut self, cnum: CrateNum) {
         use rustc_middle::middle::exported_symbols::ExportedSymbol;
         let tcx = self.tcx;
-        let mut items: Vec<MonoItem<'tcx>> = Vec::new();
-        let mut seen: HashSet<MonoItem<'tcx>> = HashSet::default();
-        let symbols = tcx
-            .exported_non_generic_symbols(cnum)
-            .iter()
-            .chain(tcx.exported_generic_symbols(cnum).iter());
+        let non_gen = tcx.exported_non_generic_symbols(cnum);
+        let generic_syms = tcx.exported_generic_symbols(cnum);
+        let est = non_gen.len() + generic_syms.len() + self.mono_candidates.len();
+        let mut items: Vec<MonoItem<'tcx>> = Vec::with_capacity(est);
+        let mut seen: HashSet<MonoItem<'tcx>> = HashSet::with_capacity_and_hasher(est, Default::default());
+        let symbols = non_gen.iter().chain(generic_syms.iter());
         for &(symbol, _) in symbols {
             let item = match symbol {
                 ExportedSymbol::NonGeneric(def) => match tcx.def_kind(def) {
@@ -2229,18 +2687,143 @@ impl<'tcx> Cx<'tcx> {
         self.emit_monos(items, false);
     }
 
+    fn emit_mono_fn(
+        &mut self,
+        instance: Instance<'tcx>,
+        symbol: u32,
+        fn_abi: &'tcx rustc_target::callconv::FnAbi<'tcx, Ty<'tcx>>,
+        sig_str: &str,
+        args_buf: &mut Vec<MonoArgEntry>,
+    ) {
+        let def = self.def(instance.def_id());
+        let list = self.args(instance.args);
+        let kind = match instance.def {
+            ty::InstanceKind::Item(_) => schema::MONO_ITEM,
+            _ => schema::MONO_SHIM,
+        };
+        let sig = self.b.str(sig_str);
+        args_buf.clear();
+        for arg in std::iter::once(&fn_abi.ret).chain(fn_abi.args.iter()) {
+            let layout = self.layout(arg.layout.ty);
+            let (mode, cast) = match &arg.mode {
+                PassMode::Ignore => (schema::PASS_IGNORE, None),
+                PassMode::Direct(_) => (schema::PASS_DIRECT, None),
+                PassMode::Pair(..) => (schema::PASS_PAIR, None),
+                PassMode::Cast { cast, .. } => (schema::PASS_CAST, abi::cast_parts(self.tcx, cast).ok()),
+                PassMode::Indirect {
+                    mode: rustc_target::callconv::IndirectMode::Pointer,
+                    ..
+                } => (schema::PASS_INDIRECT, None),
+                PassMode::Indirect { .. } => (schema::PASS_INDIRECT_ON_STACK, None),
+                PassMode::IndirectUnsized { .. } => (schema::PASS_INDIRECT_UNSIZED, None),
+            };
+            args_buf.push((mode, layout, cast));
+        }
+        let abi_id = self.b.rows(S::AbiConv);
+        self.b.push(S::AbiConv, 0);
+        let mut abi_flags = 0;
+        if fn_abi.c_variadic {
+            abi_flags |= schema::ABI_VARIADIC;
+        }
+        if fn_abi.can_unwind {
+            abi_flags |= schema::ABI_CAN_UNWIND;
+        }
+        self.b.push(S::AbiFlags, abi_flags as u128);
+        self.b.open(S::AbiArgStart);
+        for (mode, layout, cast) in args_buf.drain(..) {
+            self.b.push(S::ArgMode, mode as u128);
+            self.b.push(S::ArgLayout, layout as u128);
+            self.b.push(S::ArgAttrs, 0);
+            self.b.open(S::ArgCastStart);
+            for (offset, ty) in cast.unwrap_or_default() {
+                self.b.push(S::CastOffset, offset as u128);
+                self.b.push(S::CastType, ir_type_code(ty) as u128);
+            }
+        }
+        self.side.instances.push(Some(instance));
+        self.b.push(S::MonoDef, def as u128);
+        self.b.push(S::MonoList, list as u128);
+        self.b.push(S::MonoKind, kind as u128);
+        self.b.push(S::MonoShim, crate::export_mir::instance_code(instance).0 as u128);
+        self.b.push(S::MonoSymbol, symbol as u128);
+        self.b.push(S::MonoAbi, abi_id as u128);
+        self.b.push(S::MonoSig, sig as u128);
+    }
+
+    fn emit_mono_static(&mut self, def: DefId, symbol: u32) {
+        self.side.instances.push(Some(Instance::mono(self.tcx, def)));
+        let def = self.def(def);
+        self.b.push(S::MonoDef, def as u128);
+        self.b.push(S::MonoList, 0);
+        self.b.push(S::MonoKind, schema::MONO_STATIC as u128);
+        self.b.push(S::MonoShim, 0);
+        self.b.push(S::MonoSymbol, symbol as u128);
+        self.b.push(S::MonoAbi, NONE as u128);
+        self.b.push(S::MonoSig, 0);
+    }
+
     fn emit_monos(&mut self, mono_items: Vec<MonoItem<'tcx>>, locals: bool) {
         let tcx = self.tcx;
         let typing_env = TypingEnv::fully_monomorphized();
         let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
         let start = Instant::now();
+        let mut args_buf: Vec<MonoArgEntry> = Vec::with_capacity(16);
+        if !rustc_data_structures::sync::is_dyn_thread_safe() {
+            let mut keyed: Vec<(&'tcx str, MonoItem<'tcx>)> = Vec::with_capacity(mono_items.len());
+            for item in mono_items {
+                let symbol = match item {
+                    MonoItem::Fn(instance) => tcx.symbol_name(instance).name,
+                    MonoItem::Static(def) => tcx.symbol_name(Instance::mono(tcx, def)).name,
+                    MonoItem::GlobalAsm(_) => continue,
+                };
+                keyed.push((symbol, item));
+            }
+            keyed.sort_by(|a, b| a.0.cmp(b.0));
+            let count = keyed.len();
+            let mut sig_buf = String::with_capacity(128);
+            for (symbol_str, item) in keyed {
+                let symbol = self.b.str(symbol_str);
+                match item {
+                    MonoItem::Fn(instance) => {
+                        let Ok(fn_abi) = tcx.fn_abi_of_instance(typing_env.as_query_input((instance, ty::List::empty()))) else {
+                            continue;
+                        };
+                        if locals && instance.def_id().is_local() {
+                            let mir = tcx.instance_mir(instance.def);
+                            for local in mir.local_decls.iter() {
+                                let ty = instance.instantiate_mir_and_normalize_erasing_regions(
+                                    tcx,
+                                    typing_env,
+                                    ty::EarlyBinder::bind(tcx, local.ty),
+                                );
+                                self.layout(ty);
+                            }
+                        }
+                        sig_buf.clear();
+                        if let Ok(sig) = abi::signature(tcx, fn_abi) {
+                            sig_text_into(&sig, &mut sig_buf);
+                        }
+                        self.emit_mono_fn(instance, symbol, fn_abi, &sig_buf, &mut args_buf);
+                    }
+                    MonoItem::Static(def) => self.emit_mono_static(def, symbol),
+                    MonoItem::GlobalAsm(_) => {}
+                }
+            }
+            if timing {
+                eprintln!(
+                    "nanorust-export: timing monos={count} prepared=0.0ms prefetch=0.0ms cpu symbol=0.0ms fn_abi=0.0ms sig=0.0ms locals=0.0ms total={:.1}ms parallel=false",
+                    start.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
+            return;
+        }
         let mono_items: Vec<MonoItem<'tcx>> = mono_items
             .into_iter()
             .filter(|item| !matches!(item, MonoItem::GlobalAsm(_)))
             .collect();
         let mut items: Vec<Prepared<'tcx>> = rustc_data_structures::sync::par_map(mono_items, |item| prepare(tcx, item, locals, timing));
         items.sort_by(|a, b| a.symbol.cmp(b.symbol));
-        let mut roots: Vec<Ty<'tcx>> = Vec::new();
+        let mut roots: Vec<Ty<'tcx>> = Vec::with_capacity(items.len().saturating_mul(4));
         for prepared in &items {
             roots.extend(prepared.locals.iter().copied());
             if let Some(fn_abi) = prepared.fn_abi {
@@ -2248,7 +2831,7 @@ impl<'tcx> Cx<'tcx> {
             }
         }
         let prefetch_start = Instant::now();
-        self.prefetch_layouts(roots);
+        self.prefetch_layouts(&roots);
         let prefetch_time = prefetch_start.elapsed();
         let prepared_time = start.elapsed();
         let count = items.len();
@@ -2262,71 +2845,9 @@ impl<'tcx> Cx<'tcx> {
                     let Some(fn_abi) = prepared.fn_abi else {
                         continue;
                     };
-                    let def = self.def(instance.def_id());
-                    let list = self.args(instance.args);
-                    let kind = match instance.def {
-                        ty::InstanceKind::Item(_) => schema::MONO_ITEM,
-                        _ => schema::MONO_SHIM,
-                    };
-                    let sig = self.b.str(&prepared.sig);
-                    let mut args = Vec::with_capacity(fn_abi.args.len() + 1);
-                    for arg in std::iter::once(&fn_abi.ret).chain(fn_abi.args.iter()) {
-                        let layout = self.layout(arg.layout.ty);
-                        let (mode, cast) = match &arg.mode {
-                            PassMode::Ignore => (schema::PASS_IGNORE, None),
-                            PassMode::Direct(_) => (schema::PASS_DIRECT, None),
-                            PassMode::Pair(..) => (schema::PASS_PAIR, None),
-                            PassMode::Cast { cast, .. } => (schema::PASS_CAST, abi::cast_parts(self.tcx, cast).ok()),
-                            PassMode::Indirect {
-                                mode: rustc_target::callconv::IndirectMode::Pointer,
-                                ..
-                            } => (schema::PASS_INDIRECT, None),
-                            PassMode::Indirect { .. } => (schema::PASS_INDIRECT_ON_STACK, None),
-                            PassMode::IndirectUnsized { .. } => (schema::PASS_INDIRECT_UNSIZED, None),
-                        };
-                        args.push((mode, layout, cast));
-                    }
-                    let abi_id = self.b.rows(S::AbiConv);
-                    self.b.push(S::AbiConv, 0);
-                    let mut abi_flags = 0;
-                    if fn_abi.c_variadic {
-                        abi_flags |= schema::ABI_VARIADIC;
-                    }
-                    if fn_abi.can_unwind {
-                        abi_flags |= schema::ABI_CAN_UNWIND;
-                    }
-                    self.b.push(S::AbiFlags, abi_flags as u128);
-                    self.b.open(S::AbiArgStart);
-                    for (mode, layout, cast) in args {
-                        self.b.push(S::ArgMode, mode as u128);
-                        self.b.push(S::ArgLayout, layout as u128);
-                        self.b.push(S::ArgAttrs, 0);
-                        self.b.open(S::ArgCastStart);
-                        for (offset, ty) in cast.unwrap_or_default() {
-                            self.b.push(S::CastOffset, offset as u128);
-                            self.b.push(S::CastType, ir_type_code(ty) as u128);
-                        }
-                    }
-                    self.side.instances.push(Some(instance));
-                    self.b.push(S::MonoDef, def as u128);
-                    self.b.push(S::MonoList, list as u128);
-                    self.b.push(S::MonoKind, kind as u128);
-                    self.b.push(S::MonoShim, crate::export_mir::instance_code(instance).0 as u128);
-                    self.b.push(S::MonoSymbol, symbol as u128);
-                    self.b.push(S::MonoAbi, abi_id as u128);
-                    self.b.push(S::MonoSig, sig as u128);
+                    self.emit_mono_fn(instance, symbol, fn_abi, &prepared.sig, &mut args_buf);
                 }
-                MonoItem::Static(def) => {
-                    self.side.instances.push(Some(Instance::mono(tcx, def)));
-                    let def = self.def(def);
-                    self.b.push(S::MonoDef, def as u128);
-                    self.b.push(S::MonoList, 0);
-                    self.b.push(S::MonoKind, schema::MONO_STATIC as u128);
-                    self.b.push(S::MonoShim, 0);
-                    self.b.push(S::MonoSymbol, symbol as u128);
-                    self.b.push(S::MonoAbi, NONE as u128);
-                    self.b.push(S::MonoSig, 0);
-                }
+                MonoItem::Static(def) => self.emit_mono_static(def, symbol),
                 MonoItem::GlobalAsm(_) => {}
             }
         }
@@ -2343,7 +2864,6 @@ impl<'tcx> Cx<'tcx> {
                 rustc_data_structures::sync::is_dyn_thread_safe()
             );
         }
-        let _ = typing_env;
     }
 }
 
@@ -2537,7 +3057,7 @@ fn prepare<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, locals: bool, timing: 
     }
 }
 
-pub fn sig_text(sig: &nanorust_ir::Signature) -> String {
+pub fn sig_text_into(sig: &nanorust_ir::Signature, out: &mut String) {
     use nanorust_ir::ParamKind;
     use std::fmt::Write;
     let write_param = |out: &mut String, param: &nanorust_ir::AbiParam| match param.kind {
@@ -2569,7 +3089,7 @@ pub fn sig_text(sig: &nanorust_ir::Signature) -> String {
             let _ = write!(out, "{} byval({size}, {align})", param.ty.name());
         }
     };
-    let mut out = String::with_capacity(32 + (sig.params.len() + sig.returns.len()) * 8);
+    out.reserve(32 + (sig.params.len() + sig.returns.len()) * 8);
     let _ = write!(out, "{} (", sig.call_conv);
     let variadic_at = sig.variadic.map(|fixed| (fixed as usize).min(sig.params.len()));
     let mut first = true;
@@ -2584,7 +3104,7 @@ pub fn sig_text(sig: &nanorust_ir::Signature) -> String {
         if !first {
             out.push_str(", ");
         }
-        write_param(&mut out, param);
+        write_param(out, param);
         first = false;
     }
     if variadic_at == Some(sig.params.len()) {
@@ -2598,8 +3118,13 @@ pub fn sig_text(sig: &nanorust_ir::Signature) -> String {
         if index > 0 {
             out.push_str(", ");
         }
-        write_param(&mut out, param);
+        write_param(out, param);
     }
     out.push(')');
+}
+
+pub fn sig_text(sig: &nanorust_ir::Signature) -> String {
+    let mut out = String::with_capacity(32 + (sig.params.len() + sig.returns.len()) * 8);
+    sig_text_into(sig, &mut out);
     out
 }

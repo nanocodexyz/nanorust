@@ -23,7 +23,7 @@ pub use function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData,
 pub use hash::{FastHasher, FastMap, FastSet};
 pub use inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
 pub use kernel::{Expansion, KERNEL_CRATE, Kernel, KernelInfo, Lowering};
-pub use link::{LinkError, link_modules, link_modules_owned, link_modules_owned_threads};
+pub use link::{LinkError, link_linked_modules_owned, link_modules, link_modules_owned, link_modules_owned_threads};
 pub use module::{
     AbiParam, CallConv, Data, DataInit, Function, InlineHint, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility, features,
 };
@@ -42,4 +42,4 @@ pub const SYMBOL_NAME_BYTES_MAX: usize = 4096;
 pub const BLOCK_PARAMS_MAX: usize = 1 << 16;
 pub const CALL_ARGS_MAX: usize = 1 << 12;
 pub const STACK_SLOT_BYTES_MAX: u32 = 1 << 30;
-pub const ALIGN_BYTES_MAX: u32 = 1 << 16;
+pub const ALIGN_BYTES_MAX: u32 = 1 << 29;

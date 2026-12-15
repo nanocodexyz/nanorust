@@ -1,0 +1,78 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s" --check-prefix=LINUX
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.macho.o" | %FileCheck "%s" --check-prefix=DARWIN
+
+; LINUX: file format elf64-littleaarch64
+; LINUX-LABEL: <uabd_b16>:
+; LINUX: uabd v{{[0-9]+}}.16b, v{{[0-9]+}}.16b, v{{[0-9]+}}.16b
+; LINUX: ret
+; DARWIN: file format mach-o arm64
+; DARWIN-LABEL: <_uabd_b16>:
+; DARWIN: uabd.16b v{{[0-9]+}}, v{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f0 "uabd_b16" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.uabd8 v0, v1
+    return v2
+}
+
+; LINUX-LABEL: <shadd_h8>:
+; LINUX: shadd v{{[0-9]+}}.8h, v{{[0-9]+}}.8h, v{{[0-9]+}}.8h
+; LINUX: ret
+; DARWIN-LABEL: <_shadd_h8>:
+; DARWIN: shadd.8h v{{[0-9]+}}, v{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f1 "shadd_h8" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.shadd16 v0, v1
+    return v2
+}
+
+; LINUX-LABEL: <sqdmulh_s4>:
+; LINUX: sqdmulh v{{[0-9]+}}.4s, v{{[0-9]+}}.4s, v{{[0-9]+}}.4s
+; LINUX: ret
+; DARWIN-LABEL: <_sqdmulh_s4>:
+; DARWIN: sqdmulh.4s v{{[0-9]+}}, v{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f2 "sqdmulh_s4" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.sqdmulh32 v0, v1
+    return v2
+}
+
+; LINUX-LABEL: <tbl1_v16i8>:
+; LINUX: tbl v{{[0-9]+}}.16b, { v{{[0-9]+}}.16b }, v{{[0-9]+}}.16b
+; LINUX: ret
+; DARWIN-LABEL: <_tbl1_v16i8>:
+; DARWIN: tbl.16b v{{[0-9]+}}, { v{{[0-9]+}} }, v{{[0-9]+}}
+; DARWIN: ret
+func f3 "tbl1_v16i8" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = arm.tbl1 v0, v1
+    return v2
+}
+
+; LINUX-LABEL: <rbit_v16i8>:
+; LINUX: rbit v{{[0-9]+}}.16b, v{{[0-9]+}}.16b
+; LINUX: ret
+; DARWIN-LABEL: <_rbit_v16i8>:
+; DARWIN: rbit.16b v{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f4 "rbit_v16i8" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = arm.rbit8 v0
+    return v1
+}
+
+; LINUX-LABEL: <clz_s4>:
+; LINUX: clz v{{[0-9]+}}.4s, v{{[0-9]+}}.4s
+; LINUX: ret
+; DARWIN-LABEL: <_clz_s4>:
+; DARWIN: clz.4s v{{[0-9]+}}, v{{[0-9]+}}
+; DARWIN: ret
+func f5 "clz_s4" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = arm.clz32 v0
+    return v1
+}

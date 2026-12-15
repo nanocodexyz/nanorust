@@ -218,8 +218,29 @@ impl<'a> PrevCopier<'a> {
         {
             return mapped;
         }
-        let items: Vec<u32> = self.prev.list(id).map(|item| self.copy_tagged(cx, item)).collect();
-        let mapped = cx.b.list(&items);
+        let mut buf = [0u32; 8];
+        let mut count = 0usize;
+        let mut overflow: Vec<u32> = Vec::new();
+        for item in self.prev.list(id) {
+            let copied = self.copy_tagged(cx, item);
+            if overflow.is_empty() && count < 8 {
+                buf[count] = copied;
+                count += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.reserve(16);
+                    overflow.extend_from_slice(&buf[..count]);
+                }
+                overflow.push(copied);
+            }
+        }
+        let mapped = if !overflow.is_empty() {
+            cx.b.list(&overflow)
+        } else if count == 0 {
+            0
+        } else {
+            cx.b.list(&buf[..count])
+        };
         if let Some(slot) = self.lists.get_mut(id as usize) {
             *slot = mapped;
         }
@@ -958,20 +979,27 @@ fn mir_is_green(tcx: ty::TyCtxt<'_>, def: DefId) -> bool {
 }
 
 impl<'tcx> Cx<'tcx> {
-    pub fn bodies(&mut self, defs: &[DefId], prev: Option<&nanorust_export::Record<'_>>) {
+    pub fn bodies(&mut self, defs: &[(DefId, rustc_hir::definitions::DefPathHash)], prev: Option<&nanorust_export::Record<'_>>) {
         let tcx = self.tcx;
         let timing = crate::env_flag("NANORUST_EXPORT_TIMING");
         let start = std::time::Instant::now();
-        let wanted: Vec<DefId> = defs.iter().copied().filter(|&def| wants_mir(tcx, def)).collect();
+        let mut wanted: Vec<(DefId, rustc_hir::definitions::DefPathHash)> = Vec::with_capacity(defs.len() / 2);
+        for &(def, hash) in defs {
+            if wants_mir(tcx, def) {
+                wanted.push((def, hash));
+            }
+        }
         let filtered = start.elapsed();
         let incremental = tcx.dep_graph.is_fully_enabled();
         if !incremental {
-            rustc_data_structures::sync::par_for_each_in(wanted.as_slice(), |&def| {
+            rustc_data_structures::sync::par_for_each_in(wanted.as_slice(), |&(def, _)| {
                 let _ = tcx.optimized_mir(def);
                 let _ = tcx.promoted_mir(def);
             });
         }
-        let mut prev_rows: rustc_data_structures::fx::FxHashMap<u128, Vec<usize>> = Default::default();
+        let prev_cap = prev.filter(|_| incremental).map_or(0, |rec| rec.rows(S::MirDef));
+        let mut prev_rows: rustc_data_structures::fx::FxHashMap<u128, Vec<usize>> =
+            rustc_data_structures::fx::FxHashMap::with_capacity_and_hasher(prev_cap, Default::default());
         let mut copier = prev.filter(|_| incremental).map(|rec| {
             for row in 0..rec.rows(S::MirDef) {
                 let hash = rec.def_hash(rec.u32(S::MirDef, row));
@@ -988,14 +1016,14 @@ impl<'tcx> Cx<'tcx> {
             .unwrap_or_default();
         let mut copied = 0usize;
         let mut fresh = 0usize;
-        let mut locals = Vec::new();
-        let mut code = Vec::new();
-        let mut blocks = Vec::new();
-        for &def in &wanted {
+        let mut locals = Vec::with_capacity(64);
+        let mut code = Vec::with_capacity(256);
+        let mut blocks = Vec::with_capacity(32);
+        for &(def, def_hash) in &wanted {
             let id = self.def(def);
             self.flag(id, schema::DEF_MIR);
             if let Some(copier) = copier.as_mut() {
-                let (hi, lo) = tcx.def_path_hash(def).0.split();
+                let (hi, lo) = def_hash.0.split();
                 let hash = ((hi.as_u64() as u128) << 64) | lo.as_u64() as u128;
                 if let Some(rows) = prev_rows.get(&hash)
                     && mir_is_green(tcx, def)
@@ -1460,17 +1488,44 @@ impl<'tcx> Cx<'tcx> {
             GlobalAlloc::Function { instance } => {
                 let (code, extra_ty, extra) = instance_code(instance);
                 let def = self.def(instance.def_id());
-                let mut items: Vec<u32> = instance.args.iter().map(|arg| self.arg(arg)).collect();
-                if let Some(ty) = extra_ty {
-                    items.push(tagged(TAG_TY, self.ty(ty)));
-                }
-                let list = self.b.list(&items);
+                let total = instance.args.len() + usize::from(extra_ty.is_some());
+                let list = if total == 0 {
+                    0
+                } else if total <= 8 {
+                    let mut buf = [0u32; 8];
+                    for (i, arg) in instance.args.iter().enumerate() {
+                        buf[i] = self.arg(arg);
+                    }
+                    if let Some(ty) = extra_ty {
+                        buf[instance.args.len()] = tagged(TAG_TY, self.ty(ty));
+                    }
+                    self.b.list(&buf[..total])
+                } else {
+                    let mut items = Vec::with_capacity(total);
+                    for arg in instance.args.iter() {
+                        items.push(self.arg(arg));
+                    }
+                    if let Some(ty) = extra_ty {
+                        items.push(tagged(TAG_TY, self.ty(ty)));
+                    }
+                    self.b.list(&items)
+                };
                 (schema::GA_FUNCTION | ((code as u8) << 3), def, list, extra)
             }
             GlobalAlloc::VTable(ty, preds) => {
                 let ty = self.ty(ty);
-                let items: Vec<u32> = preds.iter().map(|pred| tagged(schema::TAG_PRED, self.existential(pred))).collect();
-                let list = self.b.list(&items);
+                let list = if preds.is_empty() {
+                    0
+                } else if preds.len() <= 8 {
+                    let mut buf = [0u32; 8];
+                    for (i, pred) in preds.iter().enumerate() {
+                        buf[i] = tagged(schema::TAG_PRED, self.existential(pred));
+                    }
+                    self.b.list(&buf[..preds.len()])
+                } else {
+                    let items: Vec<u32> = preds.iter().map(|pred| tagged(schema::TAG_PRED, self.existential(pred))).collect();
+                    self.b.list(&items)
+                };
                 (schema::GA_VTABLE, ty, list, 0)
             }
             GlobalAlloc::Static(def) => (schema::GA_STATIC, self.def(def), 0, 0),
@@ -1495,16 +1550,11 @@ impl<'tcx> Cx<'tcx> {
     fn memory(&mut self, allocation: mir::interpret::ConstAllocation<'tcx>) -> u32 {
         let inner = allocation.inner();
         let bytes = inner.inspect_with_uninit_and_ptr_outside_interpreter(0..inner.len()).to_vec();
-        let provenance: Vec<(u64, AllocId)> = inner
-            .provenance()
-            .ptrs()
-            .iter()
-            .map(|(offset, provenance)| (offset.bytes(), provenance.alloc_id()))
-            .collect();
-        let refs: Vec<(u64, u32)> = provenance
-            .into_iter()
-            .map(|(offset, alloc)| (offset, self.global_alloc(alloc)))
-            .collect();
+        let ptrs = inner.provenance().ptrs();
+        let mut refs = Vec::with_capacity(ptrs.len());
+        for (offset, provenance) in ptrs.iter() {
+            refs.push((offset.bytes(), self.global_alloc(provenance.alloc_id())));
+        }
         let align = inner.align.bytes().trailing_zeros() as u8;
         let flags = if inner.mutability.is_mut() { schema::ALLOC_MUTABLE } else { 0 };
         let key = (align, flags, bytes.into_boxed_slice(), refs.into_boxed_slice());

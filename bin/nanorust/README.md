@@ -104,7 +104,7 @@ otherwise the holder's result does not restore here (it pins another checkout) o
 waiter releases and compiles without the lease, and waiters never queue one behind another. A lease held past 30 minutes is lost to the next claim, and no build
 waits more than 10 minutes. A tier forwards claims, renewals and releases to its upstream server, and a
 release waits until the holder's uploads have been forwarded; with no upstream answering it decides
-locally. A server without the route (404), a read-only server or a refused connection means no remote
+locally. A read-only server or a refused connection means no remote
 flight, never a wait. Builds under a held lease skip the remote flight too. `NANORUST_SINGLE_FLIGHT=0`
 turns both off.
 
@@ -150,8 +150,7 @@ with one bad record is refused whole. `NANORUST_REMOTE_TOKEN` makes the server r
 `Authorization: Bearer <token>` and the client send it. A refused connection makes every wrapper skip the
 remote for 60 s (`$NANORUST_HOME/remote-down`). Keys name the backend by digest, so machines share results
 when they run the same `librustc_codegen_nanorust.so` bytes and toolchain. There is no TLS: serve on
-localhost, a tailnet or an SSH tunnel. A server from before the batch routes still works: the client falls
-back to one request per object.
+localhost, a tailnet or an SSH tunnel.
 
 A comma list shards the cache: `NANORUST_REMOTE=http://a:7878,http://b:7878` sends each compile's lookup,
 blobs and upload to one server picked by rendezvous hashing of its pre-key (an incremental session by its
@@ -212,11 +211,13 @@ each trial to the crates whose backend changed.
     nanorust store stats|gc|verify    contents and hit rate; LRU eviction to --max-size; rehash everything
     nanorust store serve              serve the store to other machines (see Remote store)
     nanorust store push               upload what the NANORUST_REMOTE server lacks from the local store
+    nanorust store warm [--push]      build manifest(s) into the local store and optionally push
 
 Environment: `NANORUST_HOME`, `NANORUST_STORE`, `NANORUST_NO_STORE=1`, `NANORUST_BACKEND`, `NANORUST_LLVM_CRATES`,
 `NANORUST_TOOLCHAIN`, `NANORUST_HOST_OPT=0` (host crates unoptimized), `NANORUST_DEBUG=1` (one line per crate),
 `NANORUST_QUIET=1` (no summary), `NANORUST_SINGLE_FLIGHT=0` (no local or remote leases), `NANORUST_NODE_TIER=0`,
-`NANORUST_NODE_DIR`, `NANORUST_NODE_IDLE_SECONDS`, `NANORUST_NODE_MAX_SIZE` (see Remote store).
+`NANORUST_NODE_DIR`, `NANORUST_NODE_IDLE_SECONDS`, `NANORUST_NODE_MAX_SIZE`, `NANORUST_COLD_FRONT=1`,
+`NANORUST_NO_RUSTC=1`, `NANORUST_TRACE_RUSTC=1`, `NANORUST_TEST_JIT=1`.
 
 ## For the simulator
 

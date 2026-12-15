@@ -861,11 +861,12 @@ fn bind_macro_args(def: &MacroDef, tail: &str, name: &str) -> Result<BTreeMap<St
         let mut matched_named = false;
         if let Some((lhs, rhs)) = arg.split_once('=') {
             let key = lhs.trim();
-            if !key.is_empty() && key.bytes().all(is_ident_char) {
-                if let Some(idx) = def.params.iter().position(|p| p.name == key) {
-                    bound[idx] = Some(unquote_macro_arg(rhs));
-                    matched_named = true;
-                }
+            if !key.is_empty()
+                && key.bytes().all(is_ident_char)
+                && let Some(idx) = def.params.iter().position(|p| p.name == key)
+            {
+                bound[idx] = Some(unquote_macro_arg(rhs));
+                matched_named = true;
             }
         }
         if !matched_named {
@@ -907,12 +908,12 @@ fn substitute_map(line: &str, bindings: &BTreeMap<String, String>, counter: Opti
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'@' {
-                if let Some(n) = counter {
-                    out.push_str(&n.to_string());
-                    i += 2;
-                    continue;
-                }
+            if bytes[i + 1] == b'@'
+                && let Some(n) = counter
+            {
+                out.push_str(&n.to_string());
+                i += 2;
+                continue;
             }
             if bytes[i..].starts_with(b"\\()") && counter.is_some() {
                 i += 3;
@@ -1025,21 +1026,22 @@ fn expand_list(lines: &[String], state: &mut ExpandState, depth: usize, in_macro
                 i += 1;
                 continue;
             }
-            if matches!(head.as_str(), ".set" | ".equ" | ".equiv") {
-                if let Some((lhs, rhs)) = tail.split_once(',') {
-                    let sym = lhs.trim();
-                    if is_symbol_name(sym) {
-                        if let Ok(val) = eval_expr(rhs.trim(), &state.consts) {
-                            state.consts.insert(sym.to_string(), val);
-                            state.defined.insert(sym.to_string());
-                            i += 1;
-                            continue;
-                        }
-                    }
+            if matches!(head.as_str(), ".set" | ".equ" | ".equiv")
+                && let Some((lhs, rhs)) = tail.split_once(',')
+            {
+                let sym = lhs.trim();
+                if is_symbol_name(sym)
+                    && let Ok(val) = eval_expr(rhs.trim(), &state.consts)
+                {
+                    state.consts.insert(sym.to_string(), val);
+                    state.defined.insert(sym.to_string());
+                    i += 1;
+                    continue;
                 }
             }
             if is_cond_open_head(&head) {
-                let mut branches: Vec<(Option<(String, String)>, usize, usize)> = Vec::new();
+                type CondBranch = (Option<(String, String)>, usize, usize);
+                let mut branches: Vec<CondBranch> = Vec::new();
                 let mut cur_cond: Option<(String, String)> = Some((head.clone(), tail.to_string()));
                 let mut cur_start = i + 1;
                 let mut nest = 1usize;
