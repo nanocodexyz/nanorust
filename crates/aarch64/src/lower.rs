@@ -4,6 +4,7 @@ use crate::abi::{
 };
 use crate::encode::{Sym, logical_immediate};
 use crate::inst::{AddOp, Addr, BitfieldOp, Extend, FpUnOp, IndexExtend, Inst, LogicImmOp, LogicOp, MemOp, MovOp, MulOp, Shift};
+use crate::lower_inst::inline_memop_uses_q;
 use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, Ops, def, float_preg, float_reg, int_preg, int_reg, use_, v, x};
 use crate::regs::{Fp, Reg as Hw, Size};
 use nanorust_abi::FRAME_ALIGN_MAX_BYTES;
@@ -593,10 +594,10 @@ impl<'a> Lower<'a> {
                     }
                 }
                 if !lower.vector
-                    && let InstData::Memcpy { args } | InstData::Memmove { args } = data
+                    && let InstData::Memcpy { args } | InstData::Memmove { args } | InstData::Memset { args } = data
                 {
                     let resolved = if has_aliases { body.resolve(args[2]) } else { args[2] };
-                    if matches!(body.values[resolved].def, ValueDef::Result(c, 0) if matches!(body.insts[c], InstData::Iconst { imm, .. } if (16..=64).contains(&imm)))
+                    if matches!(body.values[resolved].def, ValueDef::Result(c, 0) if matches!(body.insts[c], InstData::Iconst { imm, .. } if inline_memop_uses_q(data, imm)))
                     {
                         lower.vector = true;
                     }

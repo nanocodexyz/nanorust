@@ -171,11 +171,15 @@ impl Lower<'_> {
 
     fn dup_gpr(&mut self, arr: Arr, src: VReg) -> VReg {
         let dst = self.float();
-        self.neon(Neon::Dup { arr, rd: v(0), rn: x(1) }, &[def(dst), use_(src)]);
+        self.dup_gpr_into(arr, dst, src);
         dst
     }
 
-    fn umov(&mut self, elem: Elem, dst: VReg, src: VReg, index: u8) {
+    pub fn dup_gpr_into(&mut self, arr: Arr, dst: VReg, src: VReg) {
+        self.neon(Neon::Dup { arr, rd: v(0), rn: x(1) }, &[def(dst), use_(src)]);
+    }
+
+    pub fn umov(&mut self, elem: Elem, dst: VReg, src: VReg, index: u8) {
         self.neon(
             Neon::Umov {
                 elem,

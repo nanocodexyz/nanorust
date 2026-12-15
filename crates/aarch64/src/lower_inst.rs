@@ -5,6 +5,7 @@ use crate::inst::{
 };
 use crate::lower::{Fused, Lower, Lowered, MemAddr, RelocTarget, Vals, fp_of, load_op, mov_imm_single, size_of, store_op, unsupported};
 use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, mod_, use_, v, x};
+use crate::neon::{Arr, Elem};
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_codegen::{Reg, RegClass, VReg};
 use nanorust_ir::{
@@ -939,12 +940,12 @@ impl Lower<'_> {
                 let args = self.body.list(args);
                 self.lower_tail_call(callee, args)
             }
-            InstData::Memcpy { args } | InstData::Memmove { args }
-                if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) =>
-            {
-                self.inline_copy(args)
+            InstData::Memcpy { args } if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) => self.inline_copy(args, true),
+            InstData::Memmove { args } if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) => {
+                let grouped = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64InlineMoveGrouped);
+                self.inline_copy(args, grouped)
             }
-            InstData::Memset { args } if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) => self.inline_set(args),
+            InstData::Memset { args } if self.const_of(args[2]).is_some_and(|n| n <= INLINE_SET_MAX_BYTES) => self.inline_set(args),
             InstData::Memcpy { args } => self.libcall("memcpy", &[Type::Ptr, Type::Ptr, Type::I64], &[], &args, None),
             InstData::Memmove { args } => self.libcall("memmove", &[Type::Ptr, Type::Ptr, Type::I64], &[], &args, None),
             InstData::Memset { args } => {
@@ -4126,32 +4127,30 @@ impl Lower<'_> {
     }
 }
 
-const INLINE_COPY_MAX_BYTES: u128 = 64;
+pub const INLINE_COPY_MAX_BYTES: u128 = 256;
 
-const CHUNKS_MAX: usize = 16;
+pub const INLINE_SET_MAX_BYTES: u128 = 512;
 
-fn chunks(len: u64) -> ([(u64, u64); CHUNKS_MAX], usize) {
-    assert!(len <= INLINE_COPY_MAX_BYTES as u64);
+const INLINE_SET_WORDS_MAX_BYTES: u64 = 64;
+
+const COPY_GROUP_CHUNKS: usize = 4;
+
+const CHUNKS_MAX: usize = 35;
+
+const WORD_WIDTHS: [u64; 4] = [8, 4, 2, 1];
+
+const VECTOR_WIDTHS: [u64; 5] = [16, 8, 4, 2, 1];
+
+fn chunks(len: u64, widths: &[u64]) -> ([(u64, u64); CHUNKS_MAX], usize) {
     let mut out = [(0, 0); CHUNKS_MAX];
     let mut count = 0;
     let mut at = 0;
-    for width in [8u64, 4, 2, 1] {
+    for &width in widths {
         while len - at >= width {
-            out[count] = (at, width);
-            count += 1;
-            at += width;
-        }
-    }
-    (out, count)
-}
-
-fn copy_chunks(len: u64) -> ([(u64, u64); CHUNKS_MAX], usize) {
-    assert!(len <= INLINE_COPY_MAX_BYTES as u64);
-    let mut out = [(0, 0); CHUNKS_MAX];
-    let mut count = 0;
-    let mut at = 0;
-    for width in [16u64, 8, 4, 2, 1] {
-        while len - at >= width {
+            assert!(
+                count < CHUNKS_MAX,
+                "inline memory operation of {len} bytes needs more than {CHUNKS_MAX} chunks"
+            );
             out[count] = (at, width);
             count += 1;
             at += width;
@@ -4170,29 +4169,44 @@ fn chunk_ops(width: u64) -> (MemOp, MemOp) {
     }
 }
 
+pub fn inline_memop_uses_q(data: InstData, len: u128) -> bool {
+    match data {
+        InstData::Memcpy { .. } | InstData::Memmove { .. } => (16..=INLINE_COPY_MAX_BYTES).contains(&len),
+        InstData::Memset { .. } => len > u128::from(INLINE_SET_WORDS_MAX_BYTES) && len <= INLINE_SET_MAX_BYTES,
+        _ => false,
+    }
+}
+
 impl Lower<'_> {
-    fn inline_copy(&mut self, args: [Value; 3]) -> Lowered<()> {
+    fn inline_copy(&mut self, args: [Value; 3], grouped: bool) -> Lowered<()> {
         let len = self.const_of(args[2]).expect("constant length") as u64;
-        let (all, count) = copy_chunks(len);
-        let pieces = &all[..count];
-        let mut loaded = [VReg(0); CHUNKS_MAX];
-        for (index, &(at, width)) in pieces.iter().enumerate() {
-            let address = self.mem_addr(args[1], at as i64)?;
-            let reg = if width == 16 { self.float() } else { self.int() };
-            self.mem(chunk_ops(width).0, reg, address);
-            loaded[index] = reg;
-        }
-        for (&(at, width), &reg) in pieces.iter().zip(loaded.iter()) {
-            let address = self.mem_addr(args[0], at as i64)?;
-            self.mem(chunk_ops(width).1, reg, address);
+        assert!(u128::from(len) <= INLINE_COPY_MAX_BYTES);
+        let (all, count) = chunks(len, &VECTOR_WIDTHS);
+        let group = if grouped { COPY_GROUP_CHUNKS } else { CHUNKS_MAX };
+        for pieces in all[..count].chunks(group) {
+            let mut loaded = [VReg(0); CHUNKS_MAX];
+            for (index, &(at, width)) in pieces.iter().enumerate() {
+                let address = self.mem_addr(args[1], at as i64)?;
+                let reg = if width == 16 { self.float() } else { self.int() };
+                self.mem(chunk_ops(width).0, reg, address);
+                loaded[index] = reg;
+            }
+            for (&(at, width), &reg) in pieces.iter().zip(loaded.iter()) {
+                let address = self.mem_addr(args[0], at as i64)?;
+                self.mem(chunk_ops(width).1, reg, address);
+            }
         }
         Ok(())
     }
 
     fn inline_set(&mut self, args: [Value; 3]) -> Lowered<()> {
         let len = self.const_of(args[2]).expect("constant length") as u64;
+        assert!(u128::from(len) <= INLINE_SET_MAX_BYTES);
+        if len > INLINE_SET_WORDS_MAX_BYTES {
+            return self.inline_set_vector(args, len);
+        }
         if self.const_of(args[1]).is_some_and(|byte| byte & 0xff == 0) {
-            let (all, count) = chunks(len);
+            let (all, count) = chunks(len, &WORD_WIDTHS);
             for &(at, width) in &all[..count] {
                 let address = self.mem_addr(args[0], at as i64)?;
                 self.store_zero(chunk_ops(width).1, address);
@@ -4221,10 +4235,45 @@ impl Lower<'_> {
                 pattern
             }
         };
-        let (all, count) = chunks(len);
+        let (all, count) = chunks(len, &WORD_WIDTHS);
         for &(at, width) in &all[..count] {
             let address = self.mem_addr(args[0], at as i64)?;
             self.mem(chunk_ops(width).1, pattern, address);
+        }
+        Ok(())
+    }
+
+    fn inline_set_vector(&mut self, args: [Value; 3], len: u64) -> Lowered<()> {
+        let constant = self.const_of(args[1]).map(|byte| byte & 0xff);
+        let pattern = self.float();
+        match constant {
+            Some(byte) => self.vector_const_into(pattern, byte * (u128::MAX / 0xff)),
+            None => {
+                let byte = self.get_one(args[1])?;
+                self.dup_gpr_into(Arr::B16, pattern, byte);
+            }
+        }
+        let mut word = None;
+        let (all, count) = chunks(len, &VECTOR_WIDTHS);
+        for &(at, width) in &all[..count] {
+            let address = self.mem_addr(args[0], at as i64)?;
+            let op = chunk_ops(width).1;
+            if width == 16 {
+                self.mem(op, pattern, address);
+            } else if constant == Some(0) {
+                self.store_zero(op, address);
+            } else {
+                let reg = match word {
+                    Some(reg) => reg,
+                    None => {
+                        let reg = self.int();
+                        self.umov(Elem::D, reg, pattern, 0);
+                        word = Some(reg);
+                        reg
+                    }
+                };
+                self.mem(op, reg, address);
+            }
         }
         Ok(())
     }

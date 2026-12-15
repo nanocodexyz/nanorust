@@ -240,6 +240,7 @@ pub enum Canary {
     Aarch64ReduceUnsignedAsSigned,
     X86ReduceSkipsStep,
     Aarch64HeldConstantDropped,
+    Aarch64InlineMoveGrouped,
 }
 
 impl Check {
@@ -505,6 +506,7 @@ impl Canary {
         Canary::Aarch64ReduceUnsignedAsSigned,
         Canary::X86ReduceSkipsStep,
         Canary::Aarch64HeldConstantDropped,
+        Canary::Aarch64InlineMoveGrouped,
     ];
 
     pub fn name(self) -> &'static str {
@@ -729,6 +731,7 @@ impl Canary {
             Canary::Aarch64ReduceUnsignedAsSigned => "aarch64-reduce-unsigned-as-signed",
             Canary::X86ReduceSkipsStep => "x86-reduce-skips-step",
             Canary::Aarch64HeldConstantDropped => "aarch64-held-constant-dropped",
+            Canary::Aarch64InlineMoveGrouped => "aarch64-inline-move-grouped",
         }
     }
 
@@ -827,7 +830,8 @@ impl Canary {
             | Canary::Aarch64FlagAddIgnoresAddend
             | Canary::Aarch64NarrowShiftSkipsMask
             | Canary::Aarch64ReduceUnsignedAsSigned
-            | Canary::Aarch64HeldConstantDropped => Check::Native,
+            | Canary::Aarch64HeldConstantDropped
+            | Canary::Aarch64InlineMoveGrouped => Check::Native,
             Canary::ObjectElfSymbolValue | Canary::Aarch64PairWindowAlias | Canary::Aarch64ColdBlockFallthrough => Check::Objects,
             Canary::VerifyParallelLastError | Canary::BinaryLosesMemflags => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
@@ -969,7 +973,8 @@ impl Canary {
             | Canary::Aarch64FlagAddIgnoresAddend
             | Canary::Aarch64NarrowShiftSkipsMask
             | Canary::Aarch64ReduceUnsignedAsSigned
-            | Canary::Aarch64HeldConstantDropped => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            | Canary::Aarch64HeldConstantDropped
+            | Canary::Aarch64InlineMoveGrouped => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }

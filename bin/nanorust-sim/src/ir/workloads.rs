@@ -1151,3 +1151,124 @@ pub fn check_kernels(seed: u64, settings: &crate::programs::Settings, stats: &mu
     let _ = std::fs::remove_dir_all(&dir);
     res
 }
+
+const WIDE_MEMOPS_BUF_BYTES: u64 = 1056;
+
+const WIDE_COPY_LENS: [u64; 12] = [17, 63, 65, 72, 96, 100, 127, 168, 200, 255, 256, 257];
+
+const WIDE_MOVE_LENS: [u64; 7] = [65, 96, 168, 200, 255, 256, 257];
+
+const WIDE_MOVE_PLACES: [(u64, u64); 4] = [(11, 3), (43, 3), (3, 11), (3, 43)];
+
+const WIDE_SET_LENS: [u64; 8] = [65, 100, 168, 256, 300, 511, 512, 513];
+
+fn wide_memops_function(text: &mut String, id: usize, name: &str, op: &str) {
+    let words = WIDE_MEMOPS_BUF_BYTES;
+    text.push_str(&format!(
+        r#"func f{id} "{name}" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = data_addr d0 + 0
+    v3 = iconst.i64 0
+    jump block1(v3)
+block1(v4: i64):
+    v5 = bitcast.ptr v4
+    v6 = iadd.ptr v2, v5
+    v7 = iconst.i64 1
+    v8 = iadd.i64 v4, v7
+    v9 = imul.i64 v8, v0
+    v10 = bxor.i64 v9, v1
+    store v10, [v6 + 0] align 8
+    v11 = iconst.i64 8
+    v12 = iadd.i64 v4, v11
+    v13 = iconst.i64 {words}
+    v14 = icmp ult v12, v13
+    brif v14, block1(v12), block2
+block2:
+{op}    v20 = iconst.i64 0
+    v21 = iconst.i64 0
+    jump block3(v20, v21)
+block3(v22: i64, v23: i64):
+    v24 = bitcast.ptr v22
+    v25 = iadd.ptr v2, v24
+    v26 = load.i64 [v25 + 0] align 8
+    v27 = iconst.i64 1099511628211
+    v28 = imul.i64 v23, v27
+    v29 = bxor.i64 v28, v26
+    v30 = iconst.i64 8
+    v31 = iadd.i64 v22, v30
+    v32 = iconst.i64 {words}
+    v33 = icmp ult v31, v32
+    brif v33, block3(v31, v29), block4
+block4:
+    return v29
+}}
+"#
+    ));
+}
+
+pub fn wide_memops_module() -> (Module, Vec<String>) {
+    let mut text = format!("data d0 \"wide_memops_buf\" local default align 16 mut zeros {WIDE_MEMOPS_BUF_BYTES}\n");
+    let mut names = Vec::new();
+    for len in WIDE_COPY_LENS {
+        let name = format!("wide_copy_{len}");
+        let op =
+            format!("    v15 = data_addr d0 + 525\n    v16 = data_addr d0 + 3\n    v17 = iconst.i64 {len}\n    memcpy v15, v16, v17\n");
+        wide_memops_function(&mut text, names.len(), &name, &op);
+        names.push(name);
+    }
+    for (dst, src) in WIDE_MOVE_PLACES {
+        for len in WIDE_MOVE_LENS {
+            let name = format!("wide_move_{dst}_{src}_{len}");
+            let op = format!(
+                "    v15 = data_addr d0 + {dst}\n    v16 = data_addr d0 + {src}\n    v17 = iconst.i64 {len}\n    memmove v15, v16, v17\n"
+            );
+            wide_memops_function(&mut text, names.len(), &name, &op);
+            names.push(name);
+        }
+    }
+    for (kind, byte) in [("zero", "iconst.i8 0"), ("const", "iconst.i8 167"), ("var", "trunc.i8 v1")] {
+        for len in WIDE_SET_LENS {
+            let name = format!("wide_set_{kind}_{len}");
+            let op = format!("    v15 = data_addr d0 + 7\n    v16 = {byte}\n    v17 = iconst.i64 {len}\n    memset v15, v16, v17\n");
+            wide_memops_function(&mut text, names.len(), &name, &op);
+            names.push(name);
+        }
+    }
+    let module = parse_module(&text).expect("valid wide memops module");
+    verify_module(&module).expect("wide memops module verifies");
+    (module, names)
+}
+
+pub fn check_wide_memops(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let (module, names) = wide_memops_module();
+    let inputs = [
+        vec![
+            u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            u128::from(seed ^ 0x0f1e_2d3c_4b5a_6978),
+        ],
+        vec![0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210],
+    ];
+    let mut calls = Vec::new();
+    for name in &names {
+        for input in &inputs {
+            calls.push((name.clone(), input.clone()));
+        }
+    }
+    let dir = settings.work.join(format!("wide-memops-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        NativeOutcome::Unsupported(_) => Ok(()),
+        other => Err(native_violation(
+            seed,
+            "WideMemopsFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
