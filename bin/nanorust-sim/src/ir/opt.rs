@@ -171,6 +171,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_vector_min_max(seed, stats)?;
     check_specialized_site_inline(seed, stats)?;
     check_byte_scan_peel(seed, stats)?;
+    check_coalesce_sibling(seed, stats)?;
     check_lpt_parallel_determinism(seed, module, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
@@ -2078,5 +2079,186 @@ fn check_byte_scan_peel(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         body.for_each_successor_block(block, |next| work.push(next));
     }
     stats.ir_modules += 1;
+    Ok(())
+}
+
+pub const COALESCE_SIBLING_MODULE: &str = r#"func f0 "fill_sibling" local default c (ptr sret, i64, i8) -> () inline_never {
+    ss0 = slot 1024 align 8
+block0(v0: ptr, v1: i64, v2: i8):
+    brif v2, block1, block2
+block1:
+    v3 = stack_addr ss0 + 0
+    v4 = trunc.i8 v1
+    v5 = iconst.i64 1024
+    memset v3, v4, v5
+    store v1, [v3 + 0] align 8
+    v13 = iconst.i64 7
+    v14 = imul.i64 v1, v13
+    store v14, [v3 + 136] align 8
+    store v14, [v3 + 512] align 8
+    store v1, [v3 + 1016] align 8
+    jump block4
+block4:
+    v6 = iconst.ptr 8
+    v7 = iadd.ptr v0, v6
+    v8 = iconst.ptr 1024
+    memcpy v7, v3, v8
+    v9 = iconst.i64 0
+    store v9, [v0 + 0] align 8
+    jump block3
+block2:
+    v10 = load.i64 [v0 + 520] align 8
+    v11 = iconst.i64 1
+    v12 = iadd.i64 v10, v11
+    store v12, [v0 + 0] align 8
+    jump block3
+block3:
+    return
+}
+func f1 "fill_shared" local default c (ptr sret, i64, i8) -> () inline_never {
+    ss0 = slot 1024 align 8
+block0(v0: ptr, v1: i64, v2: i8):
+    v3 = stack_addr ss0 + 0
+    v4 = trunc.i8 v1
+    v5 = iconst.i64 1024
+    memset v3, v4, v5
+    store v1, [v3 + 0] align 8
+    v13 = iconst.i64 7
+    v14 = imul.i64 v1, v13
+    store v14, [v3 + 136] align 8
+    store v14, [v3 + 512] align 8
+    store v1, [v3 + 1016] align 8
+    jump block4
+block4:
+    brif v2, block1, block2
+block1:
+    v6 = iconst.ptr 8
+    v7 = iadd.ptr v0, v6
+    v8 = iconst.ptr 1024
+    memcpy v7, v3, v8
+    v9 = iconst.i64 0
+    store v9, [v0 + 0] align 8
+    jump block3
+block2:
+    v10 = load.i64 [v0 + 144] align 8
+    v11 = iconst.i64 1
+    v12 = iadd.i64 v10, v11
+    store v12, [v0 + 0] align 8
+    jump block3
+block3:
+    return
+}
+func f2 "run_sibling" export default c (i64, i64) -> (i64) {
+    ss0 = slot 1040 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    v3 = iconst.i64 0
+    v4 = iconst.i64 1
+    v5 = iconst.i64 8
+    v6 = iconst.i64 130
+    v7 = iconst.i64 72340172838076673
+    v8 = iconst.i64 -7046029254386353131
+    jump block1(v3)
+block1(v9: i64):
+    v10 = iadd.i64 v9, v6
+    v11 = imul.i64 v10, v7
+    v12 = imul.i64 v9, v5
+    v13 = bitcast.ptr v12
+    v14 = iadd.ptr v2, v13
+    store v11, [v14 + 0] align 8
+    v15 = iadd.i64 v9, v4
+    v16 = icmp ult v15, v6
+    brif v16, block1(v15), block2
+block2:
+    v17 = trunc.i8 v1
+    call f0(v2, v0, v17)
+    jump block3(v3, v3)
+block3(v18: i64, v19: i64):
+    v20 = imul.i64 v18, v5
+    v21 = bitcast.ptr v20
+    v22 = iadd.ptr v2, v21
+    v23 = load.i64 [v22 + 0] align 8
+    v24 = imul.i64 v19, v8
+    v25 = bxor.i64 v24, v23
+    v26 = iadd.i64 v18, v4
+    v27 = icmp ult v26, v6
+    brif v27, block3(v26, v25), block4
+block4:
+    return v25
+}
+func f3 "run_shared" export default c (i64, i64) -> (i64) {
+    ss0 = slot 1040 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    v3 = iconst.i64 0
+    v4 = iconst.i64 1
+    v5 = iconst.i64 8
+    v6 = iconst.i64 130
+    v7 = iconst.i64 72340172838076673
+    v8 = iconst.i64 -7046029254386353131
+    jump block1(v3)
+block1(v9: i64):
+    v10 = iadd.i64 v9, v6
+    v11 = imul.i64 v10, v7
+    v12 = imul.i64 v9, v5
+    v13 = bitcast.ptr v12
+    v14 = iadd.ptr v2, v13
+    store v11, [v14 + 0] align 8
+    v15 = iadd.i64 v9, v4
+    v16 = icmp ult v15, v6
+    brif v16, block1(v15), block2
+block2:
+    v17 = trunc.i8 v1
+    call f1(v2, v0, v17)
+    jump block3(v3, v3)
+block3(v18: i64, v19: i64):
+    v20 = imul.i64 v18, v5
+    v21 = bitcast.ptr v20
+    v22 = iadd.ptr v2, v21
+    v23 = load.i64 [v22 + 0] align 8
+    v24 = imul.i64 v19, v8
+    v25 = bxor.i64 v24, v23
+    v26 = iadd.i64 v18, v4
+    v27 = icmp ult v26, v6
+    brif v27, block3(v26, v25), block4
+block4:
+    return v25
+}
+"#;
+
+fn check_coalesce_sibling(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(COALESCE_SIBLING_MODULE).expect("valid coalesce sibling module");
+    verify_module(&module).expect("coalesce sibling module verifies");
+    let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let calls: Vec<(String, Vec<u128>)> = ["run_sibling", "run_shared"]
+        .iter()
+        .flat_map(|name| [0u128, 1].map(|flag| (name.to_string(), vec![u128::from(r | 1), flag])))
+        .collect();
+    let expected = interpret(&module, &calls);
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "coalesce-sibling", &module, &optimized, &calls, &expected)?;
+    let body = optimized
+        .funcs
+        .iter()
+        .find(|function| function.name == "fill_sibling")
+        .and_then(|function| function.body.as_ref())
+        .expect("fill_sibling keeps its body");
+    let copies = body
+        .layout
+        .iter()
+        .flat_map(|&block| body.blocks[block].insts.iter())
+        .filter(|&&inst| matches!(body.insts[inst], InstData::Memcpy { .. }))
+        .count();
+    if copies != 0 {
+        return Err(violation(
+            "CoalesceSiblingKeepsCopy",
+            seed,
+            format!("fill_sibling keeps {copies} memcpy"),
+            &optimized,
+        ));
+    }
+    stats.ir_modules += 1;
+    stats.ir_calls += expected.len() as u64;
     Ok(())
 }

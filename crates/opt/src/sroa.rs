@@ -4473,6 +4473,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
             src_align: u32,
             is_slot_dst: bool,
             dst_slot: u32,
+            dst_off: i32,
         }
 
         let mut candidate: Option<Candidate> = None;
@@ -4512,7 +4513,10 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                 }
 
                 let (dst_root, dst_off) = root_of(body, dst_ptr, 0);
-                if dst_off != 0 {
+                let Ok(dst_off) = i32::try_from(dst_off) else {
+                    continue;
+                };
+                if dst_off < 0 || dst_off.unsigned_abs() % src_info.align.max(1) != 0 {
                     continue;
                 }
 
@@ -4521,7 +4525,9 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                         if escaped[ds as usize] {
                             continue;
                         }
-                        if body.slots[StackSlot::new(ds as usize)].size < src_info.size {
+                        if u64::from(body.slots[StackSlot::new(ds as usize)].size)
+                            < u64::from(src_info.size) + u64::from(dst_off.unsigned_abs())
+                        {
                             continue;
                         }
                         (true, ds)
@@ -4591,6 +4597,8 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
 
                 let src_target = Root::Slot(src_slot);
                 let mut src_safe = true;
+                let mut src_reach = vec![false; n_blocks];
+                let mut src_stack: Vec<usize> = Vec::new();
                 'src_check: for &b in &body.layout {
                     let b_insts = &body.blocks[b].insts;
                     for (p, &ij) in b_insts.iter().enumerate() {
@@ -4599,6 +4607,12 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                         }
                         if !inst_mem_uses_root(ij, src_target) {
                             continue;
+                        }
+                        for &s in &succ_lists[b.index()] {
+                            if !src_reach[s] {
+                                src_reach[s] = true;
+                                src_stack.push(s);
+                            }
                         }
                         if !is_slot_dst
                             && let InstData::Invoke { cleanup, .. } = body.insts[ij]
@@ -4621,6 +4635,15 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                 if !src_safe {
                     continue;
                 }
+                while let Some(b) = src_stack.pop() {
+                    for &s in &succ_lists[b] {
+                        if !src_reach[s] {
+                            src_reach[s] = true;
+                            src_stack.push(s);
+                        }
+                    }
+                }
+                let sibling_ok = |b: usize| !src_reach[b] || armed(Canary::OptCoalesceIgnoresSourceReach);
 
                 let dst_target = if is_slot_dst {
                     Root::Slot(dst_slot_id)
@@ -4642,7 +4665,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                                 dst_safe = false;
                                 break 'dst_check;
                             }
-                        } else if !fwd_reachable[b.index()] || bwd_reachable[b.index()] {
+                        } else if bwd_reachable[b.index()] || (!fwd_reachable[b.index()] && !sibling_ok(b.index())) {
                             dst_safe = false;
                             break 'dst_check;
                         }
@@ -4659,6 +4682,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                     src_align: src_info.align,
                     is_slot_dst,
                     dst_slot: dst_slot_id,
+                    dst_off: if armed(Canary::OptCoalesceDropsDestOffset) { 0 } else { dst_off },
                 });
                 break 'scan;
             }
@@ -4671,10 +4695,14 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
         if cand.is_slot_dst {
             for &blk in &body.layout {
                 for &i in &body.blocks[blk].insts {
-                    if let InstData::StackAddr { slot: ref mut ss, .. } = body.insts[i]
+                    if let InstData::StackAddr {
+                        slot: ref mut ss,
+                        ref mut offset,
+                    } = body.insts[i]
                         && ss.0 == cand.src_slot
                     {
                         *ss = StackSlot(cand.dst_slot);
+                        *offset += cand.dst_off;
                     }
                 }
             }
@@ -4686,7 +4714,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                     if let InstData::StackAddr { slot: ss, offset: soff } = body.insts[i]
                         && ss.0 == cand.src_slot
                     {
-                        sret_rewrites.push((blk, i, soff));
+                        sret_rewrites.push((blk, i, soff + cand.dst_off));
                     }
                 }
             }

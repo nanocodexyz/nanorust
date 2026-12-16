@@ -257,6 +257,8 @@ pub enum Canary {
     Aarch64ChainDropsSharedBlock,
     OptSroaSplitsFloatWord,
     OptByteScanSkipsPeel,
+    OptCoalesceIgnoresSourceReach,
+    OptCoalesceDropsDestOffset,
 }
 
 impl Check {
@@ -540,6 +542,8 @@ impl Canary {
         Canary::Aarch64ChainDropsSharedBlock,
         Canary::OptSroaSplitsFloatWord,
         Canary::OptByteScanSkipsPeel,
+        Canary::OptCoalesceIgnoresSourceReach,
+        Canary::OptCoalesceDropsDestOffset,
     ];
 
     pub fn name(self) -> &'static str {
@@ -780,6 +784,8 @@ impl Canary {
             Canary::Aarch64ChainDropsSharedBlock => "aarch64-chain-drops-shared-block",
             Canary::OptSroaSplitsFloatWord => "opt-sroa-splits-float-word",
             Canary::OptByteScanSkipsPeel => "opt-byte-scan-skips-peel",
+            Canary::OptCoalesceIgnoresSourceReach => "opt-coalesce-ignores-source-reach",
+            Canary::OptCoalesceDropsDestOffset => "opt-coalesce-drops-dest-offset",
         }
     }
 
@@ -865,6 +871,8 @@ impl Canary {
             | Canary::SimplifyUnrollsByteLoop
             | Canary::OptSroaSplitsFloatWord
             | Canary::OptByteScanSkipsPeel
+            | Canary::OptCoalesceIgnoresSourceReach
+            | Canary::OptCoalesceDropsDestOffset
             | Canary::OptParallelOrderDrift => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
