@@ -256,6 +256,7 @@ pub enum Canary {
     SimplifyUnrollsByteLoop,
     Aarch64ChainDropsSharedBlock,
     OptSroaSplitsFloatWord,
+    OptByteScanSkipsPeel,
 }
 
 impl Check {
@@ -538,6 +539,7 @@ impl Canary {
         Canary::SimplifyUnrollsByteLoop,
         Canary::Aarch64ChainDropsSharedBlock,
         Canary::OptSroaSplitsFloatWord,
+        Canary::OptByteScanSkipsPeel,
     ];
 
     pub fn name(self) -> &'static str {
@@ -777,6 +779,7 @@ impl Canary {
             Canary::SimplifyUnrollsByteLoop => "simplify-unrolls-byte-loop",
             Canary::Aarch64ChainDropsSharedBlock => "aarch64-chain-drops-shared-block",
             Canary::OptSroaSplitsFloatWord => "opt-sroa-splits-float-word",
+            Canary::OptByteScanSkipsPeel => "opt-byte-scan-skips-peel",
         }
     }
 
@@ -861,6 +864,7 @@ impl Canary {
             | Canary::FoldReduceSkipsLane
             | Canary::SimplifyUnrollsByteLoop
             | Canary::OptSroaSplitsFloatWord
+            | Canary::OptByteScanSkipsPeel
             | Canary::OptParallelOrderDrift => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir

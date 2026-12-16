@@ -170,6 +170,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_sroa_float_word(seed, stats)?;
     check_vector_min_max(seed, stats)?;
     check_specialized_site_inline(seed, stats)?;
+    check_byte_scan_peel(seed, stats)?;
     check_lpt_parallel_determinism(seed, module, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
@@ -2012,5 +2013,70 @@ fn check_specialized_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Vio
         ));
     }
     stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const BYTE_SCAN_MODULE: &str = r#"func f0 "scan_quote" export default c (ptr, i64, i64) -> (i64) {
+block0(v0: ptr, v1: i64, v2: i64):
+    jump block1(v2)
+block1(v3: i64):
+    v4 = icmp ult v3, v1
+    brif v4, block2, block3(v3)
+block2:
+    v5 = bitcast.ptr v3
+    v6 = iadd.ptr v0, v5
+    v7 = load.i8 [v6 + 0] align 1
+    v8 = iconst.i8 34
+    v9 = icmp eq v7, v8
+    brif v9, block3(v3), block4
+block4:
+    v10 = iconst.i64 1
+    v11 = iadd.i64 v3, v10
+    jump block1(v11)
+block3(v12: i64):
+    return v12
+}
+"#;
+
+fn check_byte_scan_peel(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(BYTE_SCAN_MODULE).expect("valid byte scan module");
+    verify_module(&module).expect("byte scan module verifies");
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    verify_module(&optimized).map_err(|error| violation("ByteScanVerify", seed, error.to_string(), &optimized))?;
+    let body = optimized
+        .funcs
+        .iter()
+        .find(|function| function.name == "scan_quote")
+        .and_then(|function| function.body.as_ref())
+        .expect("scan_quote keeps its body");
+    let holds = |block: Block, test: fn(&InstData) -> bool| body.blocks[block].insts.iter().any(|&inst| test(&body.insts[inst]));
+    let movemask = |data: &InstData| matches!(data, InstData::Movemask { .. });
+    let byte_load = |data: &InstData| matches!(data, InstData::Load { ty: Type::I8, .. });
+    if !body.layout.iter().any(|&block| holds(block, movemask)) {
+        return Err(violation(
+            "ByteScanNotVectorized",
+            seed,
+            "scan_quote has no movemask".to_string(),
+            &optimized,
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut work = vec![body.layout[0]];
+    while let Some(block) = work.pop() {
+        if !seen.insert(block) || holds(block, byte_load) {
+            continue;
+        }
+        if holds(block, movemask) {
+            return Err(violation(
+                "ByteScanSkipsPeel",
+                seed,
+                "scan_quote reaches the vector compare without a byte load".to_string(),
+                &optimized,
+            ));
+        }
+        body.for_each_successor_block(block, |next| work.push(next));
+    }
+    stats.ir_modules += 1;
     Ok(())
 }

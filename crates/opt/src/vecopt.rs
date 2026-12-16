@@ -2,6 +2,7 @@ use crate::util::{def_data, def_inst, iconst_of, new_value};
 use nanorust_ir::{
     BinaryOp, Block, Body, CastOp, FloatCC, Inst, InstData, Lanes, MemFlags, Type, UnaryOp, Value, ValueDef, VectorOp, VectorShiftOp,
 };
+use nanorust_sim_core::{Canary, armed};
 use std::collections::BTreeMap;
 
 const SLOT_TRACK_BYTES_MAX: usize = 256;
@@ -3161,7 +3162,9 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
         &[Type::I8],
     );
     let c_any = body.inst_results(c_any)[0];
-    let to_check = body.make_block_call(check_v, &[]);
+    let peel = body.make_block();
+    let peeled = !armed(Canary::OptByteScanSkipsPeel);
+    let to_check = body.make_block_call(if peeled { peel } else { check_v }, &[]);
     let guard_to_hdr = body.make_block_call(plan.header, &guard_params);
     body.append_inst(
         guard,
@@ -3172,6 +3175,32 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
         },
         &[],
     );
+    if peeled {
+        let peel_ptr = emit_ptr_for_iv(body, peel, plan.addr, guard_iv, plan.iv_ty, 0);
+        let peel_load = body.append_inst(
+            peel,
+            InstData::Load {
+                ty: Type::I8,
+                addr: peel_ptr,
+                offset: plan.load_offset,
+                flags: MemFlags::aligned(1),
+            },
+            &[Type::I8],
+        );
+        let peel_byte = body.inst_results(peel_load)[0];
+        let peel_hit = emit_scalar_byte_pred(body, peel, peel_byte, &plan.stop_pred);
+        let peel_to_hdr = body.make_block_call(plan.header, &guard_params);
+        let peel_to_check = body.make_block_call(check_v, &[]);
+        body.append_inst(
+            peel,
+            InstData::Brif {
+                cond: peel_hit,
+                then_dest: peel_to_hdr,
+                else_dest: peel_to_check,
+            },
+            &[],
+        );
+    }
 
     let rem = body.append_inst(
         check_v,
@@ -3770,6 +3799,10 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
         body.layout.push(vhit);
         body.layout.push(vscalar);
         body.layout.push(vscalar_step);
+    }
+    if peeled {
+        let at_guard = body.layout.iter().position(|&b| b == guard).expect("guard in layout");
+        body.layout.insert(at_guard + 1, peel);
     }
 }
 
