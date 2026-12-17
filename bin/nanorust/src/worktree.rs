@@ -1704,19 +1704,12 @@ fn restore_from_view(
         }
     }
 
-    let mut local_stage_dir: Option<PathBuf> = None;
-    let stage_root = if !non_plain_indices.is_empty() && fs::create_dir_all(&target).is_ok() {
-        let dir = target.join(temporary_name("wt-stage"));
-        if fs::create_dir(&dir).is_ok() {
-            local_stage_dir = Some(dir.clone());
-            dir
-        } else {
-            store.layout.tmp()
-        }
-    } else {
-        store.layout.tmp()
+    let staging_path = |index| {
+        let relative = Path::new(std::ffi::OsStr::from_bytes(view.path(index)));
+        let mut parent = nanorust::layout::relocation_parent(&target, relative, Path::is_dir);
+        parent.push(temporary_name("wt-reloc"));
+        parent
     };
-
     let mut relocated_outputs: Vec<RelocatedSpec> = Vec::new();
     if non_plain_indices.len() <= 2 {
         for index in non_plain_indices {
@@ -1734,7 +1727,7 @@ fn restore_from_view(
                     offsets,
                     bytes: meta.len(),
                     executable,
-                    staging: stage_root.join(temporary_name("wt-reloc")),
+                    staging: staging_path(index),
                 });
             } else {
                 plain_outputs.push((index, digest, executable));
@@ -1747,8 +1740,7 @@ fn restore_from_view(
         let classified = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(classify_threads);
             for _ in 0..classify_threads {
-                let (view, stage_root, classify_failed, classify_next, indices_ref) =
-                    (view, &stage_root, &classify_failed, &classify_next, &non_plain_indices);
+                let (view, classify_failed, classify_next, indices_ref) = (view, &classify_failed, &classify_next, &non_plain_indices);
                 handles.push(scope.spawn(move || {
                     let mut plain = Vec::new();
                     let mut reloc = Vec::new();
@@ -1778,7 +1770,7 @@ fn restore_from_view(
                                 offsets,
                                 bytes: meta.len(),
                                 executable,
-                                staging: stage_root.join(temporary_name("wt-reloc")),
+                                staging: staging_path(index),
                             });
                         } else {
                             plain.push((index, digest, executable));
@@ -1799,9 +1791,6 @@ fn restore_from_view(
             (plain_extra, relocated_all)
         });
         if classify_failed.load(Ordering::Relaxed) {
-            if let Some(dir) = &local_stage_dir {
-                let _ = fs::remove_dir_all(dir);
-            }
             return Err(None);
         }
         plain_outputs.extend(classified.0);
@@ -1809,9 +1798,6 @@ fn restore_from_view(
     }
 
     if !relocated_outputs.is_empty() && !store.ws_alias_allowed(&nanorust::roots::plain(&ws.to_string_lossy()), None) {
-        if let Some(dir) = &local_stage_dir {
-            let _ = fs::remove_dir_all(dir);
-        }
         return Err(None);
     }
 
@@ -1830,9 +1816,6 @@ fn restore_from_view(
             );
             for index in ws_range {
                 let Some(current) = validate_and_stamp(view, index, ws, store, &mut vs, Some(&fresh_ws)) else {
-                    if let Some(dir) = &local_stage_dir {
-                        let _ = fs::remove_dir_all(dir);
-                    }
                     return Err(Some((view.path(index).to_vec(), view.kind(index))));
                 };
                 stamps[index] = current;
@@ -1891,9 +1874,6 @@ fn restore_from_view(
                 handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
             });
             if ws_stale.load(Ordering::Relaxed) {
-                if let Some(dir) = &local_stage_dir {
-                    let _ = fs::remove_dir_all(dir);
-                }
                 return Err(ws_first_stale.into_inner().ok().flatten());
             }
             for part in parts {
@@ -1941,6 +1921,9 @@ fn restore_from_view(
     let stale = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
     let batch = if !relocated_outputs.is_empty() {
+        if !target_existed {
+            fs::create_dir_all(&target).map_err(|_| None)?;
+        }
         let batch_specs: Vec<(Digest, &[u64], u64, PathBuf, bool)> = relocated_outputs
             .iter()
             .map(|spec| {
@@ -2320,11 +2303,8 @@ fn restore_from_view(
         for spec in &relocated_outputs {
             let _ = fs::remove_file(&spec.staging);
         }
-        if let Some(dir) = &local_stage_dir {
-            let _ = fs::remove_dir_all(dir);
-            if !target_existed {
-                let _ = fs::remove_dir(&target);
-            }
+        if !target_existed && !relocated_outputs.is_empty() {
+            let _ = fs::remove_dir(&target);
         }
         let stale_item = first_stale.into_inner().ok().flatten();
         return Err(stale_item);
@@ -2367,22 +2347,8 @@ fn restore_from_view(
                             .as_ref()
                             .and_then(|list| list.get(rpos))
                             .and_then(Option::as_ref)
-                            .and_then(|_| match fs::rename(&spec.staging, &path) {
-                                Ok(()) => fs::metadata(&path).ok(),
-                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                                    let _ = fs::remove_file(&path);
-                                    if fs::rename(&spec.staging, &path).is_ok() {
-                                        fs::metadata(&path).ok()
-                                    } else {
-                                        let _ = fs::remove_file(&spec.staging);
-                                        None
-                                    }
-                                }
-                                Err(_) => {
-                                    let _ = fs::remove_file(&spec.staging);
-                                    None
-                                }
-                            });
+                            .and_then(|_| fs::rename(&spec.staging, &path).ok())
+                            .and_then(|_| fs::metadata(&path).ok());
                         let mut current = if let Some(meta) = placed_meta {
                             if store_intact && let Some(tag) = tag_ref {
                                 store.note_written_relocated_with_meta(&meta, &spec.digest, tag);
@@ -2390,7 +2356,6 @@ fn restore_from_view(
                             stamp_from_file_metadata(&meta)
                         } else {
                             let _ = fs::remove_file(&spec.staging);
-                            let _ = fs::remove_file(&path);
                             if store
                                 .restore_blob_for_ws(&spec.digest, spec.bytes, &path, spec.executable, Some(ws_plain))
                                 .is_err()
@@ -2423,9 +2388,6 @@ fn restore_from_view(
         for spec in &relocated_outputs {
             let _ = fs::remove_file(&spec.staging);
         }
-        if let Some(dir) = &local_stage_dir {
-            let _ = fs::remove_dir_all(dir);
-        }
         return Err(None);
     }
     let mut restored = 0usize;
@@ -2436,9 +2398,6 @@ fn restore_from_view(
         }
     }
     if restored == 0 {
-        if let Some(dir) = &local_stage_dir {
-            let _ = fs::remove_dir_all(dir);
-        }
         return Err(None);
     }
 
@@ -2582,15 +2541,8 @@ fn restore_from_view(
     let has_neutral = crate::neutral::enabled() && (embedded_neutral.is_some() || legacy_neutral.is_some_and(Path::is_file));
     let mut journal_bytes = journal::encode_arena(&plan.environment, &arena, &entries);
     crate::noop::append_env(&mut journal_bytes, env);
-    if has_neutral || local_stage_dir.is_some() {
+    if has_neutral {
         std::thread::scope(|scope| {
-            let cleanup_handle = local_stage_dir.as_ref().map(|dir| {
-                scope.spawn(move || {
-                    if fs::remove_dir(dir).is_err() {
-                        let _ = fs::remove_dir_all(dir);
-                    }
-                })
-            });
             let neutral_handle = scope.spawn(|| {
                 if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
                     let units_file = crate::direct::units_path(plan);
@@ -2628,9 +2580,6 @@ fn restore_from_view(
             });
             let _ = write_atomic(&plan.path, &journal_bytes, 0o644);
             let _ = neutral_handle.join();
-            if let Some(h) = cleanup_handle {
-                let _ = h.join();
-            }
         });
     } else {
         if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {

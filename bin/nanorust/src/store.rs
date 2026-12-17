@@ -40,8 +40,6 @@ const STAT_TABLE_SLOT_WORDS: usize = 16;
 #[cfg(target_os = "linux")]
 const STAT_TABLE_BYTES: usize = STAT_TABLE_SLOTS * STAT_TABLE_SLOT_WORDS * 8;
 #[cfg(target_os = "linux")]
-static REFLINK_UNSUPPORTED_DEV: AtomicU64 = AtomicU64::new(u64::MAX);
-#[cfg(target_os = "linux")]
 const FICLONE: u64 = 0x4004_9409;
 #[cfg(target_os = "linux")]
 const SEEK_DATA: i32 = 3;
@@ -1047,6 +1045,32 @@ fn punch_zero_holes(path: &Path) {
 fn punch_zero_holes(_path: &Path) {}
 
 #[cfg(target_os = "linux")]
+fn try_reflink(source: &fs::File, src_dev: u64, destination: &fs::File) -> bool {
+    use std::cell::{Cell, LazyCell};
+    use std::os::fd::AsRawFd;
+
+    thread_local! {
+        static UNSUPPORTED: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    }
+    let dst_dev = LazyCell::new(|| destination.metadata().ok().map(|meta| meta.dev()));
+    if let Some((src, dst)) = UNSUPPORTED.get()
+        && src == src_dev
+        && *dst_dev == Some(dst)
+    {
+        return false;
+    }
+    if unsafe { ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+        return true;
+    }
+    if matches!(io::Error::last_os_error().raw_os_error(), Some(95 | 18 | 22))
+        && let Some(dst) = *dst_dev
+    {
+        UNSUPPORTED.set(Some((src_dev, dst)));
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
 fn try_copy_and_patch_linux(
     source: &Path,
     destination: &Path,
@@ -1087,18 +1111,7 @@ fn try_copy_and_patch_linux(
         Ok(file) => file,
         Err(error) => return Some(Err(error)),
     };
-    let src_dev = src_meta.dev();
-    let cloned = if REFLINK_UNSUPPORTED_DEV.load(Ordering::Relaxed) == src_dev {
-        false
-    } else if unsafe { ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0 {
-        true
-    } else {
-        if matches!(io::Error::last_os_error().raw_os_error(), Some(95 | 18 | 22)) {
-            REFLINK_UNSUPPORTED_DEV.store(src_dev, Ordering::Relaxed);
-        }
-        false
-    };
-    if cloned {
+    if try_reflink(&src_file, src_meta.dev(), &dst_file) {
         if let Some((offsets, expected, replacement)) = patch
             && let Err(error) = patch_file_offsets(&mut dst_file, offsets, expected, replacement)
         {
@@ -2936,18 +2949,7 @@ impl Store {
             use std::os::fd::AsRawFd;
             let src_fd = src_file.as_raw_fd();
             let dst_fd = dst_file.as_raw_fd();
-            let src_dev = src_meta.dev();
-            let cloned = if REFLINK_UNSUPPORTED_DEV.load(Ordering::Relaxed) == src_dev {
-                false
-            } else if unsafe { ioctl(dst_fd, FICLONE, src_fd) } == 0 {
-                true
-            } else {
-                if matches!(io::Error::last_os_error().raw_os_error(), Some(95 | 18 | 22)) {
-                    REFLINK_UNSUPPORTED_DEV.store(src_dev, Ordering::Relaxed);
-                }
-                false
-            };
-            if cloned {
+            if try_reflink(&src_file, src_meta.dev(), &dst_file) {
                 let ok = patch_file_offsets(&mut dst_file, offsets, &sentinel_bytes, &alias_bytes).is_ok()
                     && dst_file.set_permissions(fs::Permissions::from_mode(mode)).is_ok();
                 if ok {
@@ -3153,19 +3155,9 @@ impl Store {
         let parent = destination.parent().expect("restore target has a parent");
         let temporary = parent.join(temporary_name("restore"));
         let alias = self.stage_relocated_blob(digest, &offsets, bytes, &temporary, executable, ws, None)?;
-        match fs::rename(&temporary, destination) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let _ = fs::remove_file(destination);
-                if let Err(e2) = fs::rename(&temporary, destination) {
-                    let _ = fs::remove_file(&temporary);
-                    return Err(io_at(destination)(e2));
-                }
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(io_at(destination)(error));
-            }
+        if let Err(error) = fs::rename(&temporary, destination) {
+            let _ = fs::remove_file(&temporary);
+            return Err(io_at(destination)(error));
         }
         self.note_written_relocated(destination, digest, &alias);
         Ok(())

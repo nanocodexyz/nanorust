@@ -203,3 +203,16 @@ impl Layout {
         self.root.join("events.log")
     }
 }
+
+pub fn relocation_parent(target: &Path, relative: &Path, is_dir: impl Fn(&Path) -> bool) -> PathBuf {
+    if nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeStagesAtRoot) {
+        return target.to_path_buf();
+    }
+    let mut parent = target.join(relative);
+    while parent.pop() {
+        if parent == target || is_dir(&parent) {
+            return parent;
+        }
+    }
+    target.to_path_buf()
+}

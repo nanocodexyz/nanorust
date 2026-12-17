@@ -5,6 +5,7 @@ use nanorust::roots::{Root, Roots};
 use nanorust::sha256::{Digest, digest};
 use nanorust_sim_core::{Check, Prng};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub const BASES: [&str; 5] = [
     "/home/alice/.agents/wt-3",
@@ -273,6 +274,18 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         .collect();
     let a = world(&mut prng, base_a, shared_cargo, "a", &files);
     let b = world(&mut prng, base_b, shared_cargo, "b", &files);
+    let target = b.target();
+    let target = Path::new(&target);
+    let mount = target.join("debug");
+    let output = Path::new("debug/examples/app");
+    let stage = nanorust::layout::relocation_parent(target, output, |dir| dir == mount || dir == target);
+    if stage != mount {
+        return Err(violation(
+            "CrossMountStage",
+            seed,
+            format!("{} staged under {}", output.display(), stage.display()),
+        ));
+    }
     check_texts(seed, &mut prng, &a, &b, stats)?;
     check_script(seed, &mut prng, &a, &b, stats)
 }
