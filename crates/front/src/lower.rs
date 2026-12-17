@@ -3947,7 +3947,11 @@ impl<'a> Lower<'a> {
                         return unsupported("const generic value not concrete", expr);
                     }
                     let v = self.world.tys.a(c) as u128;
-                    self.const_val(&ConstVal::Int(v), ty, expr)
+                    if ty == Tys::BOOL {
+                        Ok(V::Scalar(self.b.iconst(Type::I8, v & 1)))
+                    } else {
+                        self.const_val(&ConstVal::Int(v), ty, expr)
+                    }
                 }
                 Res::BodyConst(item) => {
                     let Some((_, val)) = self.t.body_consts.get(&item).cloned() else {
@@ -9278,6 +9282,118 @@ impl<'a> Lower<'a> {
                                         }
                                         "__iterator_get_unchecked" => {
                                             self.b.trap();
+                                            true
+                                        }
+                                        _ => false,
+                                    };
+                                    self.chain_cache = saved_chain;
+                                    self.scopes = saved_scopes;
+                                    self.temps = saved_temps;
+                                    self.no_temps = saved_no_temps;
+                                    let finished = std::mem::replace(&mut self.b, saved_b).finish();
+                                    if built_ok {
+                                        self.module.funcs[thunk_id.index()].body = Some(finished);
+                                    }
+                                }
+                                if self.module.func(thunk_id).body.is_some() {
+                                    relocs.push(Reloc {
+                                        offset: ((3 + slot) * 8) as u32,
+                                        target: SymbolRef::Func(thunk_id),
+                                        addend: 0,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if self.world.path_small(trait_def) == "core::error::Error" {
+                    let need_err_thunk = match self.world.resolve_trait_call(*method_def, &[concrete_ty]) {
+                        Some((impl_fn, rlist)) => {
+                            let rargs = self.world.tys.tuple(&rlist);
+                            self.world.ext.def_src.contains_key(&impl_fn) && self.world.ext_mono(impl_fn, rargs).is_none()
+                        }
+                        None => true,
+                    };
+                    if need_err_thunk {
+                        let mname = self.world.name(*method_def).to_string();
+                        let m_raw_sig = self.world.ext_def_ty(*method_def);
+                        if !m_raw_sig.is_none()
+                            && m_raw_sig != Tys::ERROR
+                            && matches!(mname.as_str(), "source" | "cause" | "description" | "provide" | "type_id")
+                        {
+                            let m_sub = self.world.subst_ty(m_raw_sig, &margs);
+                            let m_norm = self.world.normalize_deep(m_sub);
+                            if !self.world.tys.has_param(m_norm)
+                                && let Ok((msig, _, mret_pass)) = fn_abi(self.world, m_norm)
+                            {
+                                let thunk_name = format!("__front_err_{}_{:016x}", mname, self.stable_ty_hash(concrete_ty));
+                                let thunk_id = self.ctx.get_or_declare_func(
+                                    self.module,
+                                    &thunk_name,
+                                    msig.clone(),
+                                    Linkage::Local,
+                                    Visibility::Default,
+                                );
+                                if self.module.func(thunk_id).body.is_none() {
+                                    let saved_b = std::mem::replace(&mut self.b, FunctionBuilder::new(&msig));
+                                    let saved_chain = std::mem::take(&mut self.chain_cache);
+                                    let saved_scopes = std::mem::take(&mut self.scopes);
+                                    let saved_temps = std::mem::take(&mut self.temps);
+                                    let saved_no_temps = self.no_temps;
+                                    self.no_temps = 1;
+                                    let e = self.b.entry_block();
+                                    let params: Vec<Value> = self.b.block_params(e).to_vec();
+                                    let m_ret_ty = *self.world.tys.args_of(m_norm).last().unwrap_or(&Tys::UNIT);
+                                    let built_ok = match mname.as_str() {
+                                        "provide" => {
+                                            self.b.ret(&[]);
+                                            true
+                                        }
+                                        "source" | "cause" => {
+                                            if let Some(opt_def) = self.world.prelude_def("Option", true)
+                                                && let Some(none_v) = self.adt_variant_by_name(opt_def, "None")
+                                                && let Ok(nv) = self.construct(m_ret_ty, none_v, &[])
+                                            {
+                                                if mret_pass == Pass::Indirect {
+                                                    let _ = self.store(Place::Mem(params[0], None), nv, m_ret_ty);
+                                                    self.b.ret(&[]);
+                                                } else if let Ok((a, b)) = self.pair(nv, m_ret_ty) {
+                                                    self.b.ret(&[a, b]);
+                                                } else if let Ok(sc) = self.scalar(nv, m_ret_ty) {
+                                                    self.b.ret(&[sc]);
+                                                } else {
+                                                    self.b.ret(&[]);
+                                                }
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        "description" => {
+                                            let msg = b"description() is deprecated; use Display";
+                                            let data = self.data(msg.to_vec());
+                                            let ptr = self.b.data_addr(data, 0);
+                                            let len = self.b.iconst(Type::I64, msg.len() as u128);
+                                            if mret_pass == Pass::Indirect {
+                                                let _ = self.store(Place::Mem(params[0], None), V::Pair(ptr, len), m_ret_ty);
+                                                self.b.ret(&[]);
+                                            } else {
+                                                self.b.ret(&[ptr, len]);
+                                            }
+                                            true
+                                        }
+                                        "type_id" => {
+                                            let (lo, hi) = self.type_id_u128(concrete_ty);
+                                            let lop = self.b.iconst(Type::I64, lo as u128);
+                                            let hip = self.b.iconst(Type::I64, hi as u128);
+                                            if mret_pass == Pass::Indirect {
+                                                self.b.store(MemFlags::aligned(8), lop, params[0], 0);
+                                                self.b.store(MemFlags::aligned(8), hip, params[0], 8);
+                                                self.b.ret(&[]);
+                                            } else {
+                                                self.b.ret(&[lop, hip]);
+                                            }
                                             true
                                         }
                                         _ => false,

@@ -3145,9 +3145,11 @@ fn plan_stack_slots<'tcx>(
         s.bb_uses[bi].or_assign(te.defs);
     }
     let mut color_cand_count = 0usize;
-    for (i, &l) in s.cands.iter().enumerate() {
-        if s.has_storage_live[i] && l != RETURN_PLACE && layouts[l].size.bytes() >= SLOT_COLOR_MIN_BYTES {
-            color_cand_count += 1;
+    if fx.mcx.fast_debug {
+        for (i, &l) in s.cands.iter().enumerate() {
+            if s.has_storage_live[i] && l != RETURN_PLACE && layouts[l].size.bytes() >= SLOT_COLOR_MIN_BYTES {
+                color_cand_count += 1;
+            }
         }
     }
     if s.copies.is_empty() && color_cand_count < 2 {
@@ -3556,15 +3558,17 @@ fn plan_stack_slots<'tcx>(
     }
     s.colorable.clear();
     let mut colorable_bits = BitSet256::default();
-    for root in 0..n {
-        if s.cand_root[root] != root || s.class_is_ret[root] || s.class_size[root] < SLOT_COLOR_MIN_BYTES {
-            continue;
+    if fx.mcx.fast_debug {
+        for root in 0..n {
+            if s.cand_root[root] != root || s.class_is_ret[root] || s.class_size[root] < SLOT_COLOR_MIN_BYTES {
+                continue;
+            }
+            if s.class_members_bits[root].intersects(always_live) {
+                continue;
+            }
+            colorable_bits.set(root);
+            s.colorable.push(root);
         }
-        if s.class_members_bits[root].intersects(always_live) {
-            continue;
-        }
-        colorable_bits.set(root);
-        s.colorable.push(root);
     }
     s.root_slot.clear();
     s.root_slot.resize(n, SlotKind::Default);

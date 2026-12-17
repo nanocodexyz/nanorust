@@ -1165,6 +1165,18 @@ impl World {
     }
 
     pub fn prelude_def(&mut self, name: &str, types: bool) -> Option<u32> {
+        if types {
+            if name == "Future" {
+                return self
+                    .lang_def("future_trait")
+                    .or_else(|| self.path_def("core::future::future::Future"));
+            }
+            if name == "IntoFuture" {
+                return self
+                    .lang_def("into_future")
+                    .or_else(|| self.path_def("core::future::into_future::IntoFuture"));
+            }
+        }
         let table = if types { PRELUDE_TYPES } else { PRELUDE_VALUES };
         let path = table.iter().find(|(short, _)| *short == name)?.1;
         let def = self.path_def(path)?;
@@ -3066,10 +3078,13 @@ impl World {
     }
 
     pub fn ext_const_mir(&self, def: u32) -> Option<(u16, u32)> {
+        if !matches!(self.kind(def), DefKind::Const | DefKind::AssocConst) {
+            return None;
+        }
         let &(rec_id, row) = self.ext.def_src.get(&def)?;
         let rec = self.ext.recs[rec_id as usize];
         let extra = rec.def_extra(row);
-        (extra != NONE).then_some((rec_id, extra))
+        (extra != NONE && (extra as usize) < rec.rows(S::McKind)).then_some((rec_id, extra))
     }
 
     pub fn trait_candidates(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>) -> Rc<[TraitCandidate]> {
@@ -3189,6 +3204,81 @@ impl World {
         let rc: Rc<[TraitCandidate]> = Rc::from(out);
         self.ext.trait_cand_cache.insert(cache_key, Rc::clone(&rc));
         rc
+    }
+
+    pub fn is_display_fmt_method(&mut self, def: u32) -> bool {
+        if self.path_eq(def, "core::fmt::Display::fmt") {
+            return true;
+        }
+        let Some(disp) = self.path_def("core::fmt::Display") else {
+            return false;
+        };
+        if let Some(&(rec_id, row)) = self.ext.def_src.get(&def) {
+            let rec = self.ext.recs[rec_id as usize];
+            let parent_row = rec.def_parent(row);
+            if parent_row != NONE {
+                let impl_row = rec.def_extra(parent_row);
+                if impl_row != NONE && (impl_row as usize) < rec.rows(S::ImplTrait) {
+                    let t_row = rec.u32(S::ImplTrait, impl_row as usize);
+                    if t_row != NONE && self.def_for_hash(rec.def_hash(t_row)) == Some(disp) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let parent = self.def_parent[def as usize];
+        if parent != NONE
+            && let Some(&(td, _)) = self.impl_trait.get(&parent)
+        {
+            return td == disp;
+        }
+        false
+    }
+
+    pub fn trait_assoc_ty(&mut self, trait_def: u32, name: &str) -> Option<u32> {
+        let name_sym = self.syms.intern(name);
+        if let Some(&d) = self.trait_items.get(&(trait_def, name_sym))
+            && self.kind(d) == DefKind::AssocTy
+        {
+            return Some(d);
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let trait_row = rec.def_extra(row);
+        if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
+            return None;
+        }
+        for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)) {
+            let assoc = assoc as usize;
+            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_TYPE && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
+                return Some(def);
+            }
+        }
+        None
+    }
+
+    pub fn trait_assoc_const(&mut self, trait_def: u32, name: &str) -> Option<u32> {
+        let name_sym = self.syms.intern(name);
+        if let Some(&d) = self.trait_items.get(&(trait_def, name_sym))
+            && self.kind(d) == DefKind::AssocConst
+        {
+            return Some(d);
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let trait_row = rec.def_extra(row);
+        if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
+            return None;
+        }
+        for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)) {
+            let assoc = assoc as usize;
+            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_CONST && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
+                return Some(def);
+            }
+        }
+        None
     }
 
     pub fn trait_item(&mut self, trait_def: u32, name: &str) -> Option<(u32, bool)> {
@@ -4138,10 +4228,18 @@ impl World {
         if let Some(&cached) = self.ext.prelude_sym_cache.get(&(sym, types)) {
             return cached;
         }
-        let name = self.syms.str(sym);
-        let table = if types { PRELUDE_TYPES } else { PRELUDE_VALUES };
-        let path = table.iter().find(|(n, _)| *n == name).map(|(_, p)| *p);
-        let res = path.and_then(|p| self.path_def(p));
+        let name = self.syms.str(sym).to_string();
+        let res = if types && name == "Future" {
+            self.lang_def("future_trait")
+                .or_else(|| self.path_def("core::future::future::Future"))
+        } else if types && name == "IntoFuture" {
+            self.lang_def("into_future")
+                .or_else(|| self.path_def("core::future::into_future::IntoFuture"))
+        } else {
+            let table = if types { PRELUDE_TYPES } else { PRELUDE_VALUES };
+            let path = table.iter().find(|(n, _)| *n == name).map(|(_, p)| *p);
+            path.and_then(|p| self.path_def(p))
+        };
         self.ext.prelude_sym_cache.insert((sym, types), res);
         res
     }

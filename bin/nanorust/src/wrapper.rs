@@ -2949,32 +2949,10 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         if nightly && !invocation.args.iter().any(|arg| arg.contains("binary-dep-depinfo")) {
             extra.push("-Zbinary-dep-depinfo".to_string());
         }
-        let records_requested = std::env::var("NANORUST_RECORDS").is_ok_and(|value| !value.is_empty() && value != "0");
-        let incremental_disabled = std::env::var("CARGO_INCREMENTAL").is_ok_and(|value| value == "0");
-        let unoptimized = invocation
-            .codegen_option("opt-level")
-            .is_none_or(|level| level.is_empty() || level == "0");
-        let eligible_export = !invocation.is_build_script() && !invocation.is_proc_macro() && unoptimized;
-        let workspace_export = invocation.incremental.is_some() && !incremental_disabled;
-        let export_on = crate::fastpath::enabled()
-            && std::env::var_os("NANORUST_EXPORT").is_none()
-            && eligible_export
-            && (records_requested || workspace_export || config.cold_front);
         if let Some(store) = store.as_ref()
             && std::env::var_os("NANORUST_STORE").is_none()
         {
             unsafe { std::env::set_var("NANORUST_STORE", &store.layout.root) };
-        }
-        if export_on && let Some(target) = prepared.roots.get(Root::Target) {
-            let directory = crate::fastpath::export_directory(target);
-            if fs::create_dir_all(&directory).is_ok() {
-                unsafe {
-                    std::env::set_var("NANORUST_EXPORT", &directory);
-                    if std::env::var_os("NANORUST_EXPORT_EXTERN").is_none() {
-                        std::env::set_var("NANORUST_EXPORT_EXTERN", "missing");
-                    }
-                }
-            }
         }
         if invocation.incremental.is_none()
             && let Some(target) = prepared.roots.get(Root::Target)
@@ -2982,6 +2960,53 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             let directory = Path::new(target).join(MONO_DIRECTORY);
             if fs::create_dir_all(&directory).is_ok() {
                 unsafe { std::env::set_var("NANORUST_MONO_DIR", &directory) };
+            }
+        }
+    }
+    let cold_export = config.cold_front || config.trace_rustc;
+    let records_requested = std::env::var("NANORUST_RECORDS").is_ok_and(|value| !value.is_empty() && value != "0");
+    let incremental_disabled = std::env::var("CARGO_INCREMENTAL").is_ok_and(|value| value == "0");
+    let unoptimized = invocation
+        .codegen_option("opt-level")
+        .is_none_or(|level| level.is_empty() || level == "0");
+    let eligible_export = !invocation.is_build_script() && !invocation.is_proc_macro() && (unoptimized || cold_export);
+    let workspace_export = invocation.incremental.is_some() && !incremental_disabled;
+    let export_on = crate::fastpath::enabled()
+        && std::env::var_os("NANORUST_EXPORT").is_none()
+        && eligible_export
+        && (records_requested || workspace_export || cold_export);
+    if export_on {
+        let export_target_dir = prepared
+            .as_ref()
+            .ok()
+            .and_then(|p| p.roots.get(Root::Target).map(str::to_string))
+            .or_else(|| {
+                let base_cwd = cwd.as_deref().unwrap_or(".");
+                if !invocation.out_dir.is_empty() {
+                    let out_dir = absolute(base_cwd, &invocation.out_dir);
+                    if let Some(found) = find_upwards(Path::new(&out_dir), "CACHEDIR.TAG")
+                        && let Some(text) = found.to_str()
+                    {
+                        return Some(nanorust::roots::plain(text));
+                    }
+                }
+                std::env::var("CARGO_TARGET_DIR")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .map(|dir| nanorust::roots::plain(&absolute(base_cwd, &dir)))
+            });
+        if let Some(target) = export_target_dir.as_deref() {
+            let directory = crate::fastpath::export_directory(target);
+            if fs::create_dir_all(&directory).is_ok() {
+                unsafe {
+                    std::env::set_var("NANORUST_EXPORT", &directory);
+                    if std::env::var_os("NANORUST_EXPORT_EXTERN").is_none() {
+                        std::env::set_var("NANORUST_EXPORT_EXTERN", "missing");
+                    }
+                    if store.is_none() && std::env::var_os("NANORUST_EXPORT_SHARDS").is_none() {
+                        std::env::set_var("NANORUST_EXPORT_SHARDS", "0");
+                    }
+                }
             }
         }
     }
@@ -3886,58 +3911,130 @@ fn load_cold_dep_records(
         alias: Option<String>,
         from_rustc_export: bool,
     }
-    let mut chosen: std::collections::BTreeMap<String, ChosenDep> = std::collections::BTreeMap::new();
+    let mut by_krate: std::collections::BTreeMap<String, Vec<PathBuf>> = std::collections::BTreeMap::new();
     for path in candidate_files {
-        let Some(bytes) = nanorust_front::import::map_file(&path) else {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(rec) = nanorust_export::Record::parse(bytes) else {
-            continue;
-        };
-        let krate = rec.krate().to_string();
-        if krate == invocation.crate_name && !extern_names.contains(krate.as_str()) {
+        let raw_guess = stem.rsplit_once('-').map_or(stem, |(base, _)| base);
+        by_krate.entry(raw_guess.to_string()).or_default().push(path.clone());
+        let stripped = stem.strip_prefix("lib").unwrap_or(stem);
+        let guess = stripped.rsplit_once('-').map_or(stripped, |(base, _)| base);
+        if guess != raw_guess {
+            by_krate.entry(guess.to_string()).or_default().push(path.clone());
+        }
+        if let Some(alias_krate) = preferred_stems.get(stem).or_else(|| preferred_stems.get(stripped))
+            && alias_krate != guess
+            && alias_krate != raw_guess
+        {
+            by_krate.entry(alias_krate.clone()).or_default().push(path);
+        }
+    }
+    let sysroot_list = load_sysroot_nrx(home);
+    let mut sysroot_map: std::collections::BTreeMap<String, &'static [u8]> = std::collections::BTreeMap::new();
+    for (krate, bytes) in &sysroot_list {
+        sysroot_map.entry(krate.clone()).or_insert(*bytes);
+    }
+    let mut needed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let enqueue = |name: String, needed: &mut std::collections::BTreeSet<String>, queue: &mut std::collections::VecDeque<String>| {
+        if !name.is_empty() && needed.insert(name.clone()) {
+            queue.push_back(name);
+        }
+    };
+    for std_name in ["core", "alloc", "std"] {
+        enqueue(std_name.to_string(), &mut needed, &mut queue);
+    }
+    for ext in &invocation.externs {
+        if ext
+            .path
+            .as_deref()
+            .is_some_and(|p| p.ends_with(".so") || p.ends_with(".dylib") || p.ends_with(".dll"))
+        {
             continue;
         }
-        let from_rustc_export = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("nanorust-export");
-        let stem_opt = path.file_stem().and_then(|s| s.to_str());
-        let alias = stem_opt
-            .and_then(|stem| preferred_stems.get(stem).cloned())
-            .or_else(|| preferred_stems.get(&krate).cloned());
-        let stem_match = stem_opt.is_some_and(|stem| preferred_stems.contains_key(stem));
-        let candidate = ChosenDep {
-            rank_match: u8::from(stem_match),
-            mono_rows: rec.rows(nanorust_export::S::MonoDef),
-            size: bytes.len(),
-            path,
-            bytes,
-            alias,
-            from_rustc_export,
-        };
-        match chosen.get(&krate) {
-            Some(prev)
-                if (prev.rank_match, prev.mono_rows, prev.size, &prev.path)
-                    >= (candidate.rank_match, candidate.mono_rows, candidate.size, &candidate.path) => {}
-            _ => {
-                chosen.insert(krate, candidate);
+        enqueue(ext.name.clone(), &mut needed, &mut queue);
+        if let Some(real) = aliases.get(&ext.name) {
+            enqueue(real.clone(), &mut needed, &mut queue);
+        }
+    }
+    for ws in skip_ws_crates {
+        enqueue(ws.clone(), &mut needed, &mut queue);
+    }
+    let mut chosen: std::collections::BTreeMap<String, ChosenDep> = std::collections::BTreeMap::new();
+    let mut scanned_records: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    while let Some(want) = queue.pop_front() {
+        if !scanned_records.insert(want.clone()) {
+            continue;
+        }
+        if let Some(paths) = by_krate.get(&want) {
+            for path in paths {
+                let Some(bytes) = nanorust_front::import::map_file(path) else {
+                    continue;
+                };
+                let Ok(rec) = nanorust_export::Record::parse(bytes) else {
+                    continue;
+                };
+                let krate = rec.krate().to_string();
+                if krate == invocation.crate_name && !extern_names.contains(krate.as_str()) {
+                    continue;
+                }
+                let from_rustc_export = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("nanorust-export");
+                let stem_opt = path.file_stem().and_then(|s| s.to_str());
+                let alias = stem_opt
+                    .and_then(|stem| preferred_stems.get(stem).cloned())
+                    .or_else(|| preferred_stems.get(&krate).cloned());
+                let stem_match = stem_opt.is_some_and(|stem| preferred_stems.contains_key(stem));
+                let candidate = ChosenDep {
+                    rank_match: u8::from(stem_match),
+                    mono_rows: rec.rows(nanorust_export::S::MonoDef),
+                    size: bytes.len(),
+                    path: path.clone(),
+                    bytes,
+                    alias,
+                    from_rustc_export,
+                };
+                match chosen.get(&krate) {
+                    Some(prev)
+                        if (prev.rank_match, prev.mono_rows, prev.size, &prev.path)
+                            >= (candidate.rank_match, candidate.mono_rows, candidate.size, &candidate.path) => {}
+                    _ => {
+                        chosen.insert(krate, candidate);
+                    }
+                }
+            }
+        }
+        let rec_bytes = chosen.get(&want).map(|dep| dep.bytes).or_else(|| sysroot_map.get(&want).copied());
+        if let Some(bytes) = rec_bytes
+            && let Ok(rec) = nanorust_export::Record::parse(bytes)
+        {
+            let dk_rows = rec.rows(nanorust_export::S::DefKrate);
+            let mut seen_sids = std::collections::HashSet::with_capacity(32);
+            let mut last_sid = u32::MAX;
+            for row in 0..dk_rows {
+                let sid = rec.u32(nanorust_export::S::DefKrate, row);
+                if sid != last_sid {
+                    last_sid = sid;
+                    if seen_sids.insert(sid) {
+                        let dep_krate = rec.str(sid);
+                        if dep_krate != invocation.crate_name || extern_names.contains(dep_krate) {
+                            enqueue(dep_krate.to_string(), &mut needed, &mut queue);
+                        }
+                    }
+                }
             }
         }
     }
-    let keep_ws_rustc_export = prefer_rustc_ws_export
-        && !skip_ws_crates.is_empty()
-        && skip_ws_crates
-            .iter()
-            .all(|name| chosen.get(name).is_some_and(|dep| dep.from_rustc_export));
-    if !keep_ws_rustc_export {
-        for name in skip_ws_crates {
+    for name in skip_ws_crates {
+        let keep = prefer_rustc_ws_export && chosen.get(name).is_some_and(|dep| dep.from_rustc_export);
+        if !keep {
             chosen.remove(name);
         }
     }
     let mut seen = std::collections::BTreeSet::new();
-    if !keep_ws_rustc_export {
-        for (alias_name, real_name) in &aliases {
-            if skip_ws_crates.contains(real_name) {
-                seen.insert(alias_name.clone());
-            }
+    for (alias_name, real_name) in &aliases {
+        if skip_ws_crates.contains(real_name) && !chosen.contains_key(real_name) {
+            seen.insert(alias_name.clone());
         }
     }
     let mut records = Vec::with_capacity(chosen.len() + 24);
@@ -3952,7 +4049,7 @@ fn load_cold_dep_records(
             records.push(bytes);
         }
     }
-    for (krate, bytes) in load_sysroot_nrx(home) {
+    for (krate, bytes) in sysroot_list {
         if (krate != invocation.crate_name || extern_names.contains(krate.as_str())) && seen.insert(krate) {
             records.push(bytes);
         }
@@ -4831,15 +4928,19 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
     let cfg = parse_cold_cfgs(args);
     let ws_specs = cold_workspace_deps(&root_path);
     let ws_dep_names: std::collections::BTreeSet<String> = ws_specs.iter().map(|(name, _)| name.clone()).collect();
-    let (dep_records, loaded_dep_names, extern_aliases) =
-        load_cold_dep_records(&config.home, cwd, invocation, &ws_dep_names, is_bin && config.no_rustc);
+    let (dep_records, loaded_dep_names, extern_aliases) = load_cold_dep_records(&config.home, cwd, invocation, &ws_dep_names, true);
     let missing_deps: Vec<String> = invocation
         .externs
         .iter()
+        .filter(|ext| {
+            !ext.path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".so") || p.ends_with(".dylib") || p.ends_with(".dll"))
+        })
         .map(|ext| ext.name.clone())
         .filter(|name| !loaded_dep_names.contains(name) && !ws_dep_names.contains(name))
         .collect();
-    if !missing_deps.is_empty() && !config.trace_rustc && !config.no_rustc {
+    if !missing_deps.is_empty() && !config.no_rustc {
         return skip(format!("missing_deps=[{}]", missing_deps.join(", ")));
     }
     let source_text = match fs::read_to_string(&root_path) {
@@ -4915,9 +5016,14 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         let Ok(dep_root_src) = fs::read_to_string(&dep_root) else {
             continue;
         };
-        if !already_in_nrx {
-            loaded_sources.push(dep_root.clone());
+        if already_in_nrx {
+            if dep_root_src.contains("macro_rules!") {
+                macro_lib.add_crate_source_edition(&dep_name, "", &dep_root_src, edition);
+                exported_macros.push((dep_name.clone(), String::new(), dep_root_src));
+            }
+            continue;
         }
+        loaded_sources.push(dep_root.clone());
         let mut dep_lib = nanorust_syntax::expand::Library::default();
         if !already_in_nrx {
             for (ecrate, emod, etext) in &exported_macros {
@@ -5136,12 +5242,22 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         panic_symbols,
         workspace_deps,
     };
-    let fail_fast = !config.trace_rustc && !config.no_rustc;
-    let built =
-        nanorust_front::program::build_crate_with_deps_timed_aliases(root, &mut load, dep_records, cold_config, &extern_aliases, fail_fast);
+    let full_diag = crate::config::env_flag("NANORUST_FRONT_VERBOSE");
+    let fail_fast = !config.no_rustc && !full_diag;
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        nanorust_front::program::build_crate_with_deps_timed_aliases(root, &mut load, dep_records, cold_config, &extern_aliases, fail_fast)
+    }));
     let (mut program, _) = match built {
-        Ok(built) => built,
-        Err(error) => return skip(format!("nanorust-front error: {error:?}")),
+        Ok(Ok(built)) => built,
+        Ok(Err(error)) => return skip(format!("nanorust-front error: {error:?}")),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            return skip(format!("nanorust-front panicked: {msg}"));
+        }
     };
     if program.signature_errors > 0 || !program.refused.is_empty() || program.unresolved_extern_calls > 0 {
         return skip(format_cold_refusals(&program, &missing_deps));

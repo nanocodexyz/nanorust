@@ -817,6 +817,8 @@ fn expand_one(
             }
             Some(format!("(match ({expr}) {{ {pat} => true, _ => false }})"))
         }
+        "addr_of" if !inner.is_empty() => Some(format!("(&raw const ({inner}))")),
+        "addr_of_mut" if !inner.is_empty() => Some(format!("(&raw mut ({inner}))")),
         "thread_local" if is_stmt => expand_thread_local(source, file, tok_start, tok_end),
         "vec" => {
             let standalone = is_standalone_mode(source, cfg);

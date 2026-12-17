@@ -31,7 +31,7 @@ pub fn max_workers() -> usize {
     })
 }
 pub const WALK_FILES_MAX: usize = 50_000;
-pub const VOLATILE: [&str; 42] = [
+pub const VOLATILE: [&str; 44] = [
     "_",
     "OLDPWD",
     "PWD",
@@ -73,6 +73,8 @@ pub const VOLATILE: [&str; 42] = [
     "NANORUST_REMOTE_TOKEN_FILE",
     "NANORUST_REMOTE_PUSH",
     "NANORUST_MAX_THREADS",
+    "NANORUST_EXPORT_TIMING",
+    "NANORUST_MONO_CACHE_LOG",
     "XDG_SESSION_ID",
 ];
 pub const PROJECT_FILES: [&str; 6] = [
@@ -1385,7 +1387,8 @@ pub fn record(
             Err(_) => {}
         }
     }
-    if let (Some((ws, manifest, key)), Some(target), Some(root)) = (plan.worktree(), &target, &config.store)
+    if !plan.no_store
+        && let (Some((ws, manifest, key)), Some(target), Some(root)) = (plan.worktree(), &target, &config.store)
         && let Ok(store) = crate::store::Store::open(root)
     {
         let all: BTreeSet<String> = entries.iter().map(|(path, _)| path.clone()).collect();

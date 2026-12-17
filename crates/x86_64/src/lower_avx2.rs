@@ -1400,7 +1400,12 @@ impl Lower<'_> {
             PairOperand::Assemble(a, b)
         };
 
-        for &block in &body.layout {
+        let scan_blocks: Vec<Block> = if self.s.dom_valid {
+            self.s.dom_rpo.iter().map(|&b| Block(b)).collect()
+        } else {
+            body.layout.clone()
+        };
+        for &block in &scan_blocks {
             let insts = &body.blocks[block.index()].insts;
             let len = insts.len();
             let mut idx = 0usize;
@@ -4106,6 +4111,91 @@ impl Lower<'_> {
             self.build_zmm_quads(&mut plan);
         }
 
+        let num_pairs = plan.pairs.len();
+        let mut emitted_pair = vec![false; num_pairs];
+        let mut binds_lo = vec![false; num_pairs];
+        for &act in &plan.inst_action {
+            match act {
+                InstAction::EmitPair(pair_idx) => {
+                    let pi = pair_idx as usize;
+                    if pi < num_pairs && !plan.pairs[pi].folded_away {
+                        emitted_pair[pi] = true;
+                        binds_lo[pi] = true;
+                    }
+                }
+                InstAction::EmitBroadcast { pair_idx, skip_scalar_def } => {
+                    let pi = pair_idx as usize;
+                    if pi < num_pairs {
+                        emitted_pair[pi] = true;
+                        if skip_scalar_def {
+                            binds_lo[pi] = true;
+                        }
+                    }
+                }
+                InstAction::EmitI64PairBind { slot_idx } => {
+                    let pp = plan.i64_pair_params[slot_idx as usize];
+                    if self.s.vals[pp.vec_val.index()].is_none() {
+                        self.s.vals[pp.vec_val.index()] = Some(Vals::One(pp.vreg));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &pair_idx in &plan.defer_pair_list {
+            let pi = pair_idx as usize;
+            if pi < num_pairs && !plan.pairs[pi].folded_away {
+                emitted_pair[pi] = true;
+                binds_lo[pi] = true;
+            }
+        }
+        for &vp in &plan.v128_pair_params {
+            let pi = vp.pair_idx as usize;
+            if pi < num_pairs {
+                emitted_pair[pi] = true;
+                if body.value_type(plan.pairs[pi].lo) == Type::V128 {
+                    binds_lo[pi] = true;
+                }
+            }
+        }
+        for i in 0..num_pairs {
+            if emitted_pair[i]
+                && !plan.pairs[i].folded_away
+                && !matches!(plan.pairs[i].kind, PairKind::Alias(_))
+                && plan.pairs[i].reg.is_none()
+            {
+                plan.pairs[i].reg = Some(self.s.func.vreg(RegClass::Float));
+            }
+        }
+        for i in 0..num_pairs {
+            if let PairKind::Alias(mut cur) = plan.pairs[i].kind {
+                for _ in 0..num_pairs {
+                    if let PairKind::Alias(next) = plan.pairs[cur as usize].kind {
+                        cur = next;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(r) = plan.pairs[cur as usize].reg {
+                    plan.pairs[i].reg = Some(r);
+                }
+            }
+        }
+        for i in 0..num_pairs {
+            if binds_lo[i]
+                && let Some(r) = plan.pairs[i].reg
+                && self.s.vals[plan.pairs[i].lo.index()].is_none()
+            {
+                self.s.vals[plan.pairs[i].lo.index()] = Some(Vals::One(r));
+            }
+        }
+        for quad in &mut plan.quads {
+            if let ZmmKind::BlockParam { vreg } = quad.kind {
+                quad.reg = Some(vreg);
+            } else if quad.reg.is_none() {
+                quad.reg = Some(self.s.func.vreg(RegClass::Float));
+            }
+        }
+
         plan.active = true;
         self.s.avx2 = plan;
     }
@@ -5808,13 +5898,12 @@ impl Lower<'_> {
                 && p.hi_extract_block == crate::lower::BLOCK_NONE
                 && matches!(self.body.values[p.hi.index()].def, ValueDef::Param(_, _))
             {
-                let hi_reg = self.float();
+                let hi_reg = self.result_vals(p.hi).one();
                 self.push(MInst::VexExtractI128 {
                     dst: virt(hi_reg),
                     src: virt(vp.vreg),
                     imm: 1,
                 });
-                self.s.vals[p.hi.index()] = Some(Vals::One(hi_reg));
             }
         }
         if !self.s.avx2.defer_pair_start.is_empty() {
@@ -5822,9 +5911,9 @@ impl Lower<'_> {
             let d1 = self.s.avx2.defer_pair_start[bi + 1] as usize;
             for k in d0..d1 {
                 let pair_idx = self.s.avx2.defer_pair_list[k];
-                let kind = self.s.avx2.pairs[pair_idx as usize].kind;
-                let dst = self.float();
-                self.emit_pair_into(pair_idx, kind, dst)?;
+                let p = self.s.avx2.pairs[pair_idx as usize];
+                let dst = p.reg.unwrap_or_else(|| self.float());
+                self.emit_pair_into(pair_idx, p.kind, dst)?;
             }
         }
         if !self.s.avx2.hi_extract_start.is_empty() {
@@ -5834,13 +5923,12 @@ impl Lower<'_> {
                 let pair_idx = self.s.avx2.hi_extract_pairs[k];
                 let p = self.s.avx2.pairs[pair_idx as usize];
                 let src_reg = self.get_ymm_operand(PairOperand::Pair(pair_idx))?;
-                let hi_reg = self.float();
+                let hi_reg = self.result_vals(p.hi).one();
                 self.push(MInst::VexExtractI128 {
                     dst: virt(hi_reg),
                     src: virt(src_reg),
                     imm: 1,
                 });
-                self.s.vals[p.hi.index()] = Some(Vals::One(hi_reg));
             }
         }
         Ok(())
@@ -6337,19 +6425,22 @@ impl Lower<'_> {
         }
         let p = self.s.avx2.pairs[pair_idx as usize];
         self.s.avx2.pairs[pair_idx as usize].reg = Some(final_dst);
-        if p.lo != p.hi {
-            self.s.vals[p.lo.index()] = Some(Vals::One(final_dst));
-            if p.hi_needs_extract && p.hi_extract_block == crate::lower::BLOCK_NONE {
-                let hi_reg = self.float();
-                self.push(MInst::VexExtractI128 {
-                    dst: virt(hi_reg),
-                    src: virt(final_dst),
-                    imm: 1,
-                });
-                self.s.vals[p.hi.index()] = Some(Vals::One(hi_reg));
+        match self.s.vals[p.lo.index()] {
+            Some(Vals::One(existing)) if existing != final_dst => {
+                self.copy(RegClass::Float, existing, final_dst);
             }
-        } else {
-            self.s.vals[p.lo.index()] = Some(Vals::One(final_dst));
+            None => {
+                self.s.vals[p.lo.index()] = Some(Vals::One(final_dst));
+            }
+            _ => {}
+        }
+        if p.lo != p.hi && p.hi_needs_extract && p.hi_extract_block == crate::lower::BLOCK_NONE {
+            let hi_reg = self.result_vals(p.hi).one();
+            self.push(MInst::VexExtractI128 {
+                dst: virt(hi_reg),
+                src: virt(final_dst),
+                imm: 1,
+            });
         }
         Ok(())
     }
@@ -6367,10 +6458,14 @@ impl Lower<'_> {
                 if p.folded_away {
                     return Ok(true);
                 }
-                let dst = match p.kind {
-                    PairKind::BlockParam { vreg } => vreg,
-                    PairKind::Alias(_) => self.get_ymm_operand(PairOperand::Pair(pair_idx))?,
-                    _ => self.float(),
+                let dst = if let Some(reg) = p.reg {
+                    reg
+                } else {
+                    match p.kind {
+                        PairKind::BlockParam { vreg } => vreg,
+                        PairKind::Alias(_) => self.get_ymm_operand(PairOperand::Pair(pair_idx))?,
+                        _ => self.float(),
+                    }
                 };
                 self.emit_pair_into(pair_idx, p.kind, dst)?;
                 Ok(true)
@@ -6378,17 +6473,25 @@ impl Lower<'_> {
             InstAction::EmitBroadcast { pair_idx, skip_scalar_def } => {
                 let p = self.s.avx2.pairs[pair_idx as usize];
                 if skip_scalar_def {
-                    let dst = self.float();
+                    let dst = p.reg.unwrap_or_else(|| self.float());
                     self.emit_broadcast_value(p.lo, dst)?;
                     self.s.avx2.pairs[pair_idx as usize].reg = Some(dst);
-                    self.s.vals[p.lo.index()] = Some(Vals::One(dst));
+                    match self.s.vals[p.lo.index()] {
+                        Some(Vals::One(existing)) if existing != dst => {
+                            self.copy(RegClass::Float, existing, dst);
+                        }
+                        None => {
+                            self.s.vals[p.lo.index()] = Some(Vals::One(dst));
+                        }
+                        _ => {}
+                    }
                     Ok(true)
                 } else {
                     self.s.avx2.inst_action[inst.index()] = InstAction::Normal;
                     self.lower_inst(inst)?;
                     self.s.avx2.inst_action[inst.index()] = action;
                     let src = self.get_one(p.lo)?;
-                    let dst = self.float();
+                    let dst = p.reg.unwrap_or_else(|| self.float());
                     self.push(MInst::VexInsertI128 {
                         dst: virt(dst),
                         src1: virt(src),
@@ -6484,13 +6587,21 @@ impl Lower<'_> {
             }
             InstAction::EmitI64PairBind { slot_idx } => {
                 let pp = self.s.avx2.i64_pair_params[slot_idx as usize];
-                self.s.vals[pp.vec_val.index()] = Some(Vals::One(pp.vreg));
+                match self.s.vals[pp.vec_val.index()] {
+                    Some(Vals::One(existing)) if existing != pp.vreg => {
+                        self.copy(RegClass::Float, existing, pp.vreg);
+                    }
+                    None => {
+                        self.s.vals[pp.vec_val.index()] = Some(Vals::One(pp.vreg));
+                    }
+                    _ => {}
+                }
                 Ok(true)
             }
             InstAction::EmitZmmQuad(quad_idx) => {
-                let kind = self.s.avx2.quads[quad_idx as usize].kind;
-                let dst = self.float();
-                self.emit_zmm_quad(quad_idx, kind, dst)?;
+                let q = self.s.avx2.quads[quad_idx as usize];
+                let dst = q.reg.unwrap_or_else(|| self.float());
+                self.emit_zmm_quad(quad_idx, q.kind, dst)?;
                 Ok(true)
             }
             InstAction::EmitStore64 { addr, offset, src, fp } => {

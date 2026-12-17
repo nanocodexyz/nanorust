@@ -695,14 +695,7 @@ fn metadata_artifact(unit: &Unit, line: &[u8]) -> bool {
         .any(|output| output.ends_with(".rmeta") && resolve(output, &unit.cwd) == resolved)
 }
 
-fn run_unit(
-    unit: &Unit,
-    wrapper: &str,
-    log: &Path,
-    driver_env: &[(String, String)],
-    target: Option<&Path>,
-    on_metadata: &dyn Fn(),
-) -> Option<i32> {
+fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, String)], on_metadata: &dyn Fn()) -> Option<i32> {
     for out in &unit.outputs {
         if let Ok(meta) = fs::metadata(out)
             && meta.nlink() > 1
@@ -763,22 +756,10 @@ fn run_unit(
     let has_export_env = driver_env
         .iter()
         .chain(unit.env.iter())
-        .any(|(name, value)| name == "NANORUST_EXPORT" && !value.is_empty());
-    if !has_export_env
-        && crate::fastpath::enabled()
-        && let Some(target_dir) = target
-    {
-        let export_dir = target_dir.join(crate::fastpath::EXPORT_DIRECTORY);
-        if fs::create_dir_all(&export_dir).is_ok() {
-            command.env("NANORUST_EXPORT", &export_dir);
-            let has_extern = driver_env
-                .iter()
-                .chain(unit.env.iter())
-                .any(|(name, value)| name == "NANORUST_EXPORT_EXTERN" && !value.is_empty());
-            if !has_extern {
-                command.env("NANORUST_EXPORT_EXTERN", "missing");
-            }
-        }
+        .any(|(name, value)| name == "NANORUST_EXPORT" && !value.is_empty())
+        || std::env::var_os("NANORUST_EXPORT").is_some_and(|value| !value.is_empty());
+    if !has_export_env {
+        command.env("NANORUST_EXPORT", "").env_remove("NANORUST_EXPORT_EXTERN");
     }
     command
         .env("NANORUST_BUILD_LOG", log)
@@ -1099,6 +1080,15 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
         return Outcome::Built(line);
     }
     if defer_store_restore && let Some(line) = crate::noop::restore_with_hint(plan, hint.and_then(|info| info.first_stale.as_deref())) {
+        if only_rs_changed
+            && !u_path.is_file()
+            && u_path.with_extension("units-held").is_file()
+            && units.units.iter().all(|unit| {
+                unit.outputs.iter().all(|out| Path::new(out).is_file()) && unit.dep_info().is_some_and(|dep| Path::new(dep).is_file())
+            })
+        {
+            let _ = fs::rename(u_path.with_extension("units-held"), &u_path);
+        }
         return Outcome::Built(line);
     }
     let mut sidecar_added: BTreeSet<usize> = BTreeSet::new();
@@ -1134,7 +1124,8 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     let log = crate::config::nanorust_home()
         .join("logs")
         .join(format!("direct-{}.log", std::process::id()));
-    let jobs = crate::noop::max_workers().clamp(1, JOBS_MAX);
+    let max_jobs = crate::noop::max_workers().clamp(1, JOBS_MAX);
+    let jobs = parse_jobs_arg(&plan.args).map_or(max_jobs, |requested| requested.clamp(1, max_jobs));
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
     let skip_dependents_canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents);
     let mut gates: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
@@ -1244,11 +1235,11 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     before.insert(index, snap);
                     started.insert(index);
                     running += 1;
-                    let (wrapper, log, driver_env, target_ref) = (&wrapper, &log, &units.driver_env, target.as_deref());
+                    let (wrapper, log, driver_env) = (&wrapper, &log, &units.driver_env);
                     let finished = sender.clone();
                     let announce = sender.clone();
                     scope.spawn(move || {
-                        let result = run_unit(unit, wrapper, log, driver_env, target_ref, &|| {
+                        let result = run_unit(unit, wrapper, log, driver_env, &|| {
                             let _ = announce.send((index, None));
                         });
                         let _ = finished.send((index, Some(result)));
@@ -1289,11 +1280,13 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     let raw_unchanged = snap.full_rmeta.is_some() && snap.full_rmeta == unit_rmeta_digest(unit);
                     let api_unchanged = if raw_unchanged {
                         false
-                    } else if let Some((before_api, before_mtime)) = snap.api {
+                    } else if let Some((before_api, before_stamp)) = snap.api {
                         matches!(
                             unit_public_api_digest(unit, target.as_deref()),
-                            Some((after_api, after_mtime))
-                                if after_mtime > before_mtime && after_api == before_api && restore_rmeta_snapshot(&snap)
+                            Some((after_api, after_stamp))
+                                if api_stamp_fresh(before_stamp, after_stamp)
+                                    && after_api == before_api
+                                    && restore_rmeta_snapshot(&snap)
                         )
                     } else {
                         false
@@ -1861,11 +1854,56 @@ fn unit_rmeta_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {
     (count > 0).then(|| hasher.finish())
 }
 
+const NRAPI_MAGIC: &[u8; 8] = b"NRAPI01 ";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApiStamp {
+    Nrapi(u128),
+    NrxMtime(i128),
+}
+
+fn api_stamp_fresh(before: ApiStamp, after: ApiStamp) -> bool {
+    match (before, after) {
+        (ApiStamp::Nrapi(b), ApiStamp::Nrapi(a)) => a != b,
+        (ApiStamp::NrxMtime(b), ApiStamp::NrxMtime(a)) => a > b,
+        _ => false,
+    }
+}
+
+fn parse_jobs_arg(args: &[String]) -> Option<usize> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "-j" || arg == "--jobs" {
+            if let Some(next) = args.get(i + 1)
+                && let Ok(n) = next.parse::<usize>()
+                && n > 0
+            {
+                found = Some(n);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-j").or_else(|| arg.strip_prefix("--jobs="))
+            && let Ok(n) = rest.parse::<usize>()
+            && n > 0
+        {
+            found = Some(n);
+        }
+        i += 1;
+    }
+    found
+}
+
 #[derive(Default)]
 struct BeforeSnapshot {
     full_rmeta: Option<nanorust::sha256::Digest>,
     file_rmeta: Option<nanorust::sha256::Digest>,
-    api: Option<([u8; 32], i128)>,
+    api: Option<([u8; 32], ApiStamp)>,
     rmeta_files: Vec<(String, Vec<u8>)>,
     rlib_rmeta: Vec<(String, Vec<u8>, Option<Vec<u8>>)>,
 }
@@ -1934,7 +1972,29 @@ fn unit_crate_name(unit: &Unit) -> Option<&str> {
     None
 }
 
-fn unit_public_api_digest(unit: &Unit, target: Option<&Path>) -> Option<([u8; 32], i128)> {
+fn read_nrapi_digest(unit: &Unit) -> Option<([u8; 32], ApiStamp)> {
+    for out in &unit.outputs {
+        if !out.ends_with(".rlib") && !out.ends_with(".rmeta") {
+            continue;
+        }
+        let path = Path::new(out).with_extension("nrapi");
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() != 56 || &bytes[..8] != NRAPI_MAGIC {
+            continue;
+        }
+        let digest: [u8; 32] = bytes[8..40].try_into().ok()?;
+        let stamp = u128::from_le_bytes(bytes[40..56].try_into().ok()?);
+        return Some((digest, ApiStamp::Nrapi(stamp)));
+    }
+    None
+}
+
+fn unit_public_api_digest(unit: &Unit, target: Option<&Path>) -> Option<([u8; 32], ApiStamp)> {
+    if let Some(found) = read_nrapi_digest(unit) {
+        return Some(found);
+    }
     let target = target?;
     let crate_name = unit_crate_name(unit)?;
     let export_dir = target.join(crate::fastpath::EXPORT_DIRECTORY);
@@ -1964,7 +2024,7 @@ fn unit_public_api_digest(unit: &Unit, target: Option<&Path>) -> Option<([u8; 32
         return None;
     }
     let digest = record.public_api_digest()?;
-    Some((digest, mtime))
+    Some((digest, ApiStamp::NrxMtime(mtime)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1848,13 +1848,45 @@ fn prepare_and_check_impl_with_aliases(
         return Err(e);
     }
     register_extern_aliases(&mut world, extern_aliases);
-    bridge_external_rlib_crates(
-        &mut world,
-        &mut items,
-        &crate_name_for_diag,
-        overflow_checks_cfg,
-        cfg_for_bridge.as_deref(),
-    );
+    if !fail_fast {
+        bridge_external_rlib_crates(
+            &mut world,
+            &mut items,
+            &crate_name_for_diag,
+            overflow_checks_cfg,
+            cfg_for_bridge.as_deref(),
+        );
+    } else {
+        for &def in &items.bodies[..local_bodies_end] {
+            let node = world.def_node[def as usize];
+            if node != crate::world::NONE
+                && let Some(&file_idx) = items.def_file.get(&def)
+            {
+                let src = items.files[file_idx as usize].src();
+                if src.has_token(node, nanorust_syntax::T::KwAsync, 8) {
+                    let async_path = world.path(def);
+                    return Ok(PreparedCrate {
+                        world,
+                        items,
+                        checked_map: Vec::new(),
+                        checked_count: 0,
+                        bodies: local_bodies_end,
+                        signature_errors: 0,
+                        refused: vec![(async_path, Error::Unsupported("async fn body", node))],
+                        verdict_hits: 0,
+                        verdict_misses: 0,
+                        local_defs_end,
+                        dep_records,
+                        impls_index,
+                        crate_name: crate_name_for_diag,
+                        fail_fast,
+                        timings,
+                        early_stop: true,
+                    });
+                }
+            }
+        }
+    }
     collect_adt_reprs(&mut world, &items);
     let t2 = std::time::Instant::now();
     if let Err(e) = lower_signatures(&mut world, &mut items) {
@@ -2305,6 +2337,21 @@ fn prepare_and_check_impl_with_aliases(
     if let Some(e) = sig_err {
         return Err(e);
     }
+    let early_stop = fail_fast && (signature_errors > 0 || !refused.is_empty());
+    if fail_fast && !early_stop {
+        let defs_before = world.def_kind.len();
+        bridge_external_rlib_crates(
+            &mut world,
+            &mut items,
+            &crate_name_for_diag,
+            overflow_checks_cfg,
+            cfg_for_bridge.as_deref(),
+        );
+        if world.def_kind.len() > defs_before {
+            collect_adt_reprs(&mut world, &items);
+            lower_signatures(&mut world, &mut items)?;
+        }
+    }
     Ok(PreparedCrate {
         world,
         items,
@@ -2321,7 +2368,7 @@ fn prepare_and_check_impl_with_aliases(
         crate_name: crate_name_for_diag,
         fail_fast,
         timings,
-        early_stop: false,
+        early_stop,
     })
 }
 

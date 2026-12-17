@@ -680,7 +680,15 @@ pub fn run(tcx: TyCtxt<'_>, dir: &Path) {
     let check = crate::env_flag("NANORUST_EXPORT_CHECK");
     let extern_mode = std::env::var("NANORUST_EXPORT_EXTERN").unwrap_or_default();
     let missing_mode = extern_mode == "missing";
-    if missing_mode && !check && !crate::env_flag("NANORUST_FRONT") && skip_fastpath_crate(tcx) {
+    let cold_export = crate::env_flag("NANORUST_COLD_FRONT") || crate::env_flag("NANORUST_TRACE_RUSTC");
+    let skip_export = if cold_export {
+        tcx.crate_name(LOCAL_CRATE).as_str() == "build_script_build"
+            || tcx.crate_types().iter().any(|ct| ct.to_string() == "proc-macro")
+            || (tcx.crate_types().len() == 1 && tcx.crate_types()[0].to_string() == "bin")
+    } else {
+        skip_fastpath_crate(tcx)
+    };
+    if missing_mode && !check && !crate::env_flag("NANORUST_FRONT") && skip_export {
         return;
     }
     if let Err(error) = std::fs::create_dir_all(dir) {

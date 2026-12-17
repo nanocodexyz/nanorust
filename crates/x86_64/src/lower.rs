@@ -606,7 +606,7 @@ pub struct LowerScratch {
     pub param_noalias: Vec<(VReg, u32)>,
     pub(crate) dom_valid: bool,
     pub(crate) layout_pos: Vec<u32>,
-    dom_rpo: Vec<u32>,
+    pub(crate) dom_rpo: Vec<u32>,
     dom_rpo_pos: Vec<u32>,
     dom_idom: Vec<u32>,
     dom_preds_start: Vec<u32>,

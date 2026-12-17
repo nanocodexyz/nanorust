@@ -27,6 +27,14 @@ pub fn enabled() -> bool {
     std::env::var("NANORUST_INCREMENTAL_STORE").map_or(true, |value| value != "0")
 }
 
+fn snapshot_enabled() -> bool {
+    match std::env::var("NANORUST_INCREMENTAL_STORE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => crate::mirror::from_env(&crate::config::nanorust_home()).is_some(),
+    }
+}
+
 pub struct Lineage {
     key: Digest,
     directory: PathBuf,
@@ -113,7 +121,7 @@ pub fn begin(
 }
 
 pub fn finish(lineage: &Lineage, elapsed_millis: u128) {
-    if elapsed_millis < SNAPSHOT_MILLIS_MIN {
+    if !snapshot_enabled() || elapsed_millis < SNAPSHOT_MILLIS_MIN {
         prune_matching_crate_dirs(&lineage.directory, &lineage.prefix, None);
         return;
     }
@@ -620,7 +628,7 @@ fn store_session(
         }
         out
     } else {
-        let workers = crate::noop::max_workers().min(names.len());
+        let workers = crate::noop::max_workers().min(2).min(names.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
         let first_err: std::sync::Mutex<Option<StoreError>> = std::sync::Mutex::new(None);
