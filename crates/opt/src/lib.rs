@@ -720,7 +720,11 @@ fn late(
                         break;
                     }
                     observer.before(Pass::Unroll);
-                    let u = unroll::run_fixed(body);
+                    let u = if size_opt {
+                        unroll::run_fixed_size(body)
+                    } else {
+                        unroll::run_fixed(body)
+                    };
                     observer.after(Pass::Unroll, u);
                     if !u {
                         break;
@@ -840,11 +844,34 @@ fn late(
                     changed = true;
                     loop_changed = true;
                 }
+            } else if cyc && size_opt && vecopt::hoist_loop_guards(body) {
+                step_ro(module, body, Pass::Cond, observer, noalias, readonly);
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+                cfgopt::run_for_size(module, body, noalias);
+                step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+                changed = true;
+                loop_changed = true;
+                cyc = has_cycle(body);
             }
             if !loop_xformed {
                 let unroll_rounds = if size_opt { 1 } else { 3 };
                 for _ in 0..unroll_rounds {
-                    if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                    if !cyc {
+                        break;
+                    }
+                    let u = if size_opt {
+                        if !gate_allows(Pass::Unroll) {
+                            false
+                        } else {
+                            observer.before(Pass::Unroll);
+                            let r = unroll::run_fixed_size(body);
+                            observer.after(Pass::Unroll, r);
+                            r
+                        }
+                    } else {
+                        step_ro(module, body, Pass::Unroll, observer, noalias, readonly)
+                    };
+                    if !u {
                         break;
                     }
                     early(
@@ -891,7 +918,19 @@ fn late(
                         }
                     }
                 }
-                if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                let post_unroll = if size_opt {
+                    if !loop_xformed && gate_allows(Pass::Unroll) {
+                        observer.before(Pass::Unroll);
+                        let r = unroll::run_fixed_size(body);
+                        observer.after(Pass::Unroll, r);
+                        r
+                    } else {
+                        false
+                    }
+                } else {
+                    !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly)
+                };
+                if post_unroll {
                     early(
                         module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
                     );
@@ -946,14 +985,26 @@ fn late(
             step_ro(module, body, Pass::Cfg, observer, noalias, readonly)
         };
         if cfg_changed {
-            if step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture)
-                | step_ro(module, body, Pass::Fold, observer, noalias, readonly)
-            {
+            let mut post_cfg = step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture)
+                | step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            if has_cycle(body) && step_ro(module, body, Pass::Cond, observer, noalias, readonly) {
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+                post_cfg = true;
+            }
+            if post_cfg {
                 if size_opt {
                     cfgopt::run_for_size(module, body, noalias);
                 } else {
                     step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
                 }
+            }
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+        } else if has_cycle(body) && step_ro(module, body, Pass::Cond, observer, noalias, readonly) {
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            if size_opt {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }

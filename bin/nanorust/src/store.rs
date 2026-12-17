@@ -2012,6 +2012,39 @@ impl Store {
         None
     }
 
+    pub fn worktree_scope_tag(ws: &[u8], target: &[u8], alias: Option<&str>) -> u64 {
+        let mut h = Sha256::new();
+        h.field("ws", ws);
+        h.field("target", target);
+        if let Some(alias) = alias {
+            h.field("alias", alias.as_bytes());
+        }
+        let d = h.finish();
+        u64::from_le_bytes(d.0[0..8].try_into().expect("8"))
+    }
+
+    fn note_relocating_worktree_clean(
+        &self,
+        meta: &fs::Metadata,
+        roots: &nanorust::roots::Roots,
+        held: &[bool; nanorust::roots::Root::COUNT],
+        alias: Option<&str>,
+        offsets_empty: bool,
+        digest: &Digest,
+    ) {
+        if !held[nanorust::roots::Root::Ws as usize]
+            && !held[nanorust::roots::Root::Target as usize]
+            && let (Some(ws), Some(target)) = (roots.get(nanorust::roots::Root::Ws), roots.get(nanorust::roots::Root::Target))
+        {
+            let tag = Self::worktree_scope_tag(ws.as_bytes(), target.as_bytes(), alias);
+            self.note_worktree_clean(meta, tag, digest);
+            if offsets_empty && alias.is_some() {
+                let plain_tag = Self::worktree_scope_tag(ws.as_bytes(), target.as_bytes(), None);
+                self.note_worktree_clean(meta, plain_tag, digest);
+            }
+        }
+    }
+
     pub fn note_worktree_clean(&self, metadata: &fs::Metadata, scope_tag: u64, digest: &Digest) {
         #[cfg(target_os = "linux")]
         if let Some(table) = self.clean_mmap() {
@@ -2576,6 +2609,7 @@ impl Store {
             if let Some(rmeta) = rmeta_digest {
                 self.note_rlib_rmeta(path, &rmeta);
             }
+            self.note_relocating_worktree_clean(&meta, roots, held, alias, offsets.is_empty(), &digest);
             return Ok((digest, total));
         }
         let (temporary, mut output) = create_temp_file(&self.layout.tmp(), "ingest", 0o600).map_err(io_at(path))?;
@@ -2660,6 +2694,7 @@ impl Store {
         if offsets.is_empty() {
             self.note_written(path, &digest);
         }
+        self.note_relocating_worktree_clean(&meta, roots, held, alias, offsets.is_empty(), &digest);
         Ok((digest, total))
     }
 

@@ -1,5 +1,7 @@
 mod algebra;
+mod bce;
 mod div;
+mod solver;
 
 use crate::machine::{Tools, with_input};
 use crate::{Stats, Violation};
@@ -25,12 +27,10 @@ pub struct Terms {
 }
 
 pub fn check(seed: u64, tools: &Tools, stats: &mut Stats) -> Result<(), Violation> {
-    let Some(bitwuzla) = &tools.bitwuzla else {
-        stats.skipped.insert("smt: no bitwuzla found".to_string());
-        return Ok(());
-    };
+    let bitwuzla = tools.bitwuzla.as_deref();
     div::check(seed, bitwuzla, stats)?;
-    algebra::check(seed, bitwuzla, stats)
+    algebra::check(seed, bitwuzla, stats)?;
+    bce::check(seed, bitwuzla, stats)
 }
 
 pub fn violation(kind: &str, seed: u64, detail: String, reproducer: Option<String>) -> Violation {
@@ -43,7 +43,10 @@ pub fn violation(kind: &str, seed: u64, detail: String, reproducer: Option<Strin
     }
 }
 
-pub fn solve(bitwuzla: &Path, body: &str, vars: &[&str]) -> Result<Verdict, String> {
+pub fn solve(bitwuzla: Option<&Path>, body: &str, vars: &[&str]) -> Result<Verdict, String> {
+    let Some(bitwuzla) = bitwuzla else {
+        return solver::solve_in_process(body, vars);
+    };
     let mut query = String::from("(set-logic QF_BV)\n(set-option :produce-models true)\n");
     query.push_str(body);
     query.push_str("(check-sat)\n");
@@ -155,6 +158,22 @@ fn count_zeros(arg: &str, bits: u32, leading: bool) -> String {
         );
     }
     term
+}
+
+pub(crate) fn unary_term(op: UnaryOp, arg: &str, bits: u32) -> Option<String> {
+    unary(op, arg, bits)
+}
+
+pub(crate) fn binary_term(op: BinaryOp, lhs: &str, rhs: &str, bits: u32, amount_bits: u32, traps: &mut Vec<String>) -> Option<String> {
+    binary(op, lhs, rhs, bits, amount_bits, traps)
+}
+
+pub(crate) fn overflow_term(op: OverflowOp, lhs: &str, rhs: &str, bits: u32) -> (String, String) {
+    overflow(op, lhs, rhs, bits)
+}
+
+pub(crate) fn icmp_term(cond: IntCC, lhs: &str, rhs: &str) -> String {
+    icmp(cond, lhs, rhs)
 }
 
 fn unary(op: UnaryOp, arg: &str, bits: u32) -> Option<String> {

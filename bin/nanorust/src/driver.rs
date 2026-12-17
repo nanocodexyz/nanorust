@@ -40,6 +40,7 @@ struct DriverFlags {
     jit: bool,
     native: bool,
     standalone: bool,
+    daemon: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -63,7 +64,7 @@ struct TelemetryRecord {
 fn is_nanorust_driver_flag(arg: &str) -> bool {
     matches!(
         arg,
-        "--llvm" | "--no-store" | "--cold-front" | "--no-rustc" | "--trace-rustc" | "--jit" | "--native" | "--standalone"
+        "--llvm" | "--no-store" | "--cold-front" | "--no-rustc" | "--trace-rustc" | "--jit" | "--native" | "--standalone" | "--daemon"
     )
 }
 
@@ -273,6 +274,7 @@ fn flag_takes_value(arg: &str) -> bool {
             | "-j"
             | "--jobs"
             | "--sysroot"
+            | "--socket"
             | "--sysroot-nrx"
     )
 }
@@ -303,6 +305,9 @@ fn split_driver_flags(args: &[String]) -> (Vec<String>, DriverFlags) {
                 "--standalone" => {
                     flags.standalone = true;
                     flags.native = true;
+                }
+                "--daemon" => {
+                    flags.daemon = true;
                 }
                 _ => {}
             }
@@ -1515,15 +1520,15 @@ pub fn cargo(args: &[String]) -> i32 {
     let (filtered_args, flags) = split_driver_flags(args);
     let parsed = parse_cargo_invocation(&filtered_args);
     let cwd = effective_cwd(parsed.cwd_override.as_deref());
-    let env_cfg = Config::from_env();
-    let force_standalone = flags.standalone || env_cfg.standalone;
-    let use_jit = flags.jit || env_cfg.test_jit;
-    let use_native = flags.native || env_cfg.native || !cargo_available();
+    let force_standalone = flags.standalone || crate::config::env_flag("NANORUST_STANDALONE");
+    let use_jit = flags.jit || crate::config::env_flag("NANORUST_TEST_JIT");
+    let use_daemon = flags.daemon || crate::config::env_flag("NANORUST_JIT_DAEMON");
+    let use_native = flags.native || force_standalone || crate::config::env_flag("NANORUST_NATIVE") || !cargo_available();
     if use_native
         && let Some(sub) = parsed.subcommand.as_deref()
         && matches!(sub, "build" | "b" | "check" | "c" | "run" | "r" | "test" | "t")
     {
-        return crate::native_build::run(sub, &filtered_args, &cwd, force_standalone, use_jit);
+        return crate::native_build::run_ext(sub, &filtered_args, &cwd, force_standalone, use_jit, use_daemon);
     }
     let selected_toolchain = select_toolchain(&parsed, &cwd);
 

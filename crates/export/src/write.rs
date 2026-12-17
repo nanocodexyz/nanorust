@@ -74,7 +74,7 @@ const CSR: [(S, S); 11] = [
 
 const CAST_CSR: (S, S) = (S::ArgCastStart, S::CastOffset);
 
-const EMPTY_SLOT: u32 = u32::MAX;
+const EMPTY_SLOT: u64 = u64::MAX;
 
 #[inline]
 fn hash_bytes_fast(bytes: &[u8]) -> u64 {
@@ -95,9 +95,9 @@ fn hash_u32s_fast(items: &[u32]) -> u64 {
 
 pub struct Builder {
     cols: Vec<Vec<u8>>,
-    str_slots: Vec<u32>,
+    str_slots: Vec<u64>,
     str_count: usize,
-    list_slots: Vec<u32>,
+    list_slots: Vec<u64>,
     list_count: usize,
     defs: FastMap<u128, u32>,
     def_hashes: Vec<u128>,
@@ -110,6 +110,9 @@ pub struct Builder {
     preds: FastMap<(u8, u32, u32, u32, u32), u32>,
     pred_hashes: Vec<u128>,
     scalars: FastMap<(u8, u8, u128, u128), u32>,
+    scratch_def_order: Vec<(u128, u32)>,
+    scratch_impl_order: Vec<(u128, u128, u32)>,
+    scratch_u32: Vec<u32>,
 }
 
 impl Default for Builder {
@@ -122,9 +125,9 @@ impl Builder {
     pub fn new() -> Builder {
         let mut builder = Builder {
             cols: (0..SECTION_COUNT).map(|_| Vec::new()).collect(),
-            str_slots: vec![EMPTY_SLOT; 64],
+            str_slots: vec![EMPTY_SLOT; 1024],
             str_count: 0,
-            list_slots: vec![EMPTY_SLOT; 64],
+            list_slots: vec![EMPTY_SLOT; 512],
             list_count: 0,
             defs: FastMap::default(),
             def_hashes: Vec::new(),
@@ -137,6 +140,9 @@ impl Builder {
             preds: FastMap::default(),
             pred_hashes: Vec::new(),
             scalars: FastMap::default(),
+            scratch_def_order: Vec::new(),
+            scratch_impl_order: Vec::new(),
+            scratch_u32: Vec::new(),
         };
         builder.str("");
         builder.list(&[]);
@@ -174,9 +180,17 @@ impl Builder {
     pub fn push_u32_slice(&mut self, section: S, values: &[u32]) {
         debug_assert_eq!(WIDTH_BYTES[section as usize], 4);
         let col = &mut self.cols[section as usize];
-        col.reserve(values.len() * 4);
-        for &value in values {
-            col.extend_from_slice(&value.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            let raw = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
+            col.extend_from_slice(raw);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            col.reserve(values.len() * 4);
+            for &value in values {
+                col.extend_from_slice(&value.to_le_bytes());
+            }
         }
     }
 
@@ -198,6 +212,14 @@ impl Builder {
         let at = row as usize * 4;
         let bytes = &self.cols[section as usize][at..at + 4];
         u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    #[inline]
+    fn get_u128(&self, section: S, row: u32) -> u128 {
+        debug_assert_eq!(WIDTH_BYTES[section as usize], 16);
+        let at = row as usize * 16;
+        let bytes = &self.cols[section as usize][at..at + 16];
+        u128::from_le_bytes(bytes.try_into().expect("16 bytes"))
     }
 
     pub fn set(&mut self, section: S, row: u32, value: u128) {
@@ -247,37 +269,44 @@ impl Builder {
         let new_len = (self.str_slots.len() * 2).max(64);
         let mask = new_len - 1;
         let mut slots = vec![EMPTY_SLOT; new_len];
-        for id in 0..self.rows(S::StrEnd) {
-            let mut idx = (hash_bytes_fast(self.str_bytes_of(id)) as usize) & mask;
+        for &slot in &self.str_slots {
+            if slot == EMPTY_SLOT {
+                continue;
+            }
+            let mut idx = ((slot >> 32) as usize) & mask;
             while slots[idx] != EMPTY_SLOT {
                 idx = (idx + 1) & mask;
             }
-            slots[idx] = id;
+            slots[idx] = slot;
         }
         self.str_slots = slots;
     }
 
     pub fn str(&mut self, text: &str) -> u32 {
         let bytes = text.as_bytes();
-        let hash = hash_bytes_fast(bytes);
+        let tag = hash_bytes_fast(bytes) as u32;
         let mask = self.str_slots.len() - 1;
-        let mut idx = (hash as usize) & mask;
+        let mut idx = (tag as usize) & mask;
         loop {
-            let existing = self.str_slots[idx];
-            if existing == EMPTY_SLOT {
+            let slot = self.str_slots[idx];
+            if slot == EMPTY_SLOT {
                 break;
             }
-            if self.str_bytes_of(existing) == bytes {
-                return existing;
+            if (slot >> 32) as u32 == tag {
+                let existing = slot as u32;
+                if self.str_bytes_of(existing) == bytes {
+                    return existing;
+                }
             }
             idx = (idx + 1) & mask;
         }
         let id = self.rows(S::StrEnd);
+        assert!(id < u32::MAX);
         self.cols[S::StrBytes as usize].extend_from_slice(bytes);
         let end = self.cols[S::StrBytes as usize].len();
         assert!(end <= u32::MAX as usize);
         self.push_u32(S::StrEnd, end as u32);
-        self.str_slots[idx] = id;
+        self.str_slots[idx] = ((tag as u64) << 32) | (id as u64);
         self.str_count += 1;
         if self.str_count * 10 >= self.str_slots.len() * 7 {
             self.grow_str_slots();
@@ -322,42 +351,41 @@ impl Builder {
         let new_len = (self.list_slots.len() * 2).max(64);
         let mask = new_len - 1;
         let mut slots = vec![EMPTY_SLOT; new_len];
-        let raw = &self.cols[S::ListItem as usize];
-        for id in 0..self.rows(S::ListStart) {
-            let (start, end) = self.list_bounds_of(id);
-            let mut h = FastHasher::default();
-            h.write_usize(end - start);
-            for pos in start..end {
-                let at = pos * 4;
-                h.write_u32(u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]));
+        for &slot in &self.list_slots {
+            if slot == EMPTY_SLOT {
+                continue;
             }
-            let mut idx = (h.finish() as usize) & mask;
+            let mut idx = ((slot >> 32) as usize) & mask;
             while slots[idx] != EMPTY_SLOT {
                 idx = (idx + 1) & mask;
             }
-            slots[idx] = id;
+            slots[idx] = slot;
         }
         self.list_slots = slots;
     }
 
     pub fn list(&mut self, items: &[u32]) -> u32 {
-        let hash = hash_u32s_fast(items);
+        let tag = hash_u32s_fast(items) as u32;
         let mask = self.list_slots.len() - 1;
-        let mut idx = (hash as usize) & mask;
+        let mut idx = (tag as usize) & mask;
         loop {
-            let existing = self.list_slots[idx];
-            if existing == EMPTY_SLOT {
+            let slot = self.list_slots[idx];
+            if slot == EMPTY_SLOT {
                 break;
             }
-            if self.list_eq(existing, items) {
-                return existing;
+            if (slot >> 32) as u32 == tag {
+                let existing = slot as u32;
+                if self.list_eq(existing, items) {
+                    return existing;
+                }
             }
             idx = (idx + 1) & mask;
         }
         let id = self.rows(S::ListStart);
+        assert!(id < u32::MAX);
         self.open(S::ListStart);
         self.push_u32_slice(S::ListItem, items);
-        self.list_slots[idx] = id;
+        self.list_slots[idx] = ((tag as u64) << 32) | (id as u64);
         self.list_count += 1;
         if self.list_count * 10 >= self.list_slots.len() * 7 {
             self.grow_list_slots();
@@ -427,7 +455,7 @@ impl Builder {
             Op::Ty => word128(hasher, self.ty_hashes[value as usize]),
             Op::Region => word128(hasher, self.region_hashes[value as usize]),
             Op::Const => word128(hasher, self.const_hashes[value as usize]),
-            Op::Str => hasher.bytes(self.string(value).as_bytes()),
+            Op::Str => hasher.bytes(self.str_bytes_of(value)),
             Op::Arg => word128(hasher, self.arg_hash(value)),
         }
     }
@@ -499,11 +527,11 @@ impl Builder {
         self.op_hash(&mut hasher, ops[0], a);
         self.op_hash(&mut hasher, ops[1], b);
         let id = self.rows(S::RegKind);
-        self.push(S::RegKind, kind as u128);
-        self.push(S::RegA, a as u128);
-        self.push(S::RegB, b as u128);
+        self.push_u8(S::RegKind, kind as u8);
+        self.push_u32(S::RegA, a);
+        self.push_u32(S::RegB, b);
         let hash = hasher.finish();
-        self.push(S::RegHash, hash);
+        self.push_u128(S::RegHash, hash);
         self.region_hashes.push(hash);
         self.regions.insert(key, id);
         id
@@ -522,13 +550,13 @@ impl Builder {
         self.list_hash(&mut hasher, list);
         word128(&mut hasher, value);
         let id = self.rows(S::ConstKind);
-        self.push(S::ConstKind, kind as u128);
-        self.push(S::ConstA, a as u128);
-        self.push(S::ConstB, b as u128);
-        self.push(S::ConstList, list as u128);
-        self.push(S::ConstValue, value);
+        self.push_u8(S::ConstKind, kind as u8);
+        self.push_u32(S::ConstA, a);
+        self.push_u32(S::ConstB, b);
+        self.push_u32(S::ConstList, list);
+        self.push_u128(S::ConstValue, value);
         let hash = hasher.finish();
-        self.push(S::ConstHash, hash);
+        self.push_u128(S::ConstHash, hash);
         self.const_hashes.push(hash);
         self.consts.insert(key, id);
         id
@@ -546,13 +574,13 @@ impl Builder {
         self.op_hash(&mut hasher, kind.term_op(), term);
         hasher.word(bound as u64);
         let id = self.rows(S::PredKind);
-        self.push(S::PredKind, kind as u128);
-        self.push(S::PredDef, def as u128);
-        self.push(S::PredList, list as u128);
-        self.push(S::PredTerm, term as u128);
-        self.push(S::PredBound, bound as u128);
+        self.push_u8(S::PredKind, kind as u8);
+        self.push_u32(S::PredDef, def);
+        self.push_u32(S::PredList, list);
+        self.push_u32(S::PredTerm, term);
+        self.push_u32(S::PredBound, bound);
         let hash = hasher.finish();
-        self.push(S::PredHash, hash);
+        self.push_u128(S::PredHash, hash);
         self.pred_hashes.push(hash);
         self.preds.insert(key, id);
         id
@@ -601,27 +629,53 @@ impl Builder {
 
     pub fn finish_reusable(&mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
         let krate = self.str(krate);
-        let mut by_hash: Vec<u32> = (0..self.def_hashes.len() as u32).collect();
-        by_hash.sort_by_key(|&def| self.def_hashes[def as usize]);
-        self.push_u32_slice(S::DefByHash, &by_hash);
-        let mut impls: Vec<u32> = (0..self.rows(S::ImplDef)).collect();
-        impls.sort_by_key(|&row| {
+        self.scratch_def_order.clear();
+        self.scratch_def_order.reserve(self.def_hashes.len());
+        for (def, &hash) in self.def_hashes.iter().enumerate() {
+            self.scratch_def_order.push((hash, def as u32));
+        }
+        self.scratch_def_order.sort_unstable_by_key(|&(hash, _)| hash);
+        self.scratch_u32.clear();
+        self.scratch_u32.reserve(self.scratch_def_order.len());
+        for &(_, def) in &self.scratch_def_order {
+            self.scratch_u32.push(def);
+        }
+        let mut def_by_hash = std::mem::take(&mut self.scratch_u32);
+        self.push_u32_slice(S::DefByHash, &def_by_hash);
+        let impl_count = self.rows(S::ImplDef);
+        self.scratch_impl_order.clear();
+        self.scratch_impl_order.reserve(impl_count as usize);
+        for row in 0..impl_count {
             let trait_def = self.get_u32(S::ImplTrait, row);
             let trait_hash = if trait_def == NONE {
                 0
             } else {
                 self.def_hashes[trait_def as usize]
             };
-            (trait_hash, self.get(S::ImplSimple, row), row)
-        });
-        self.push_u32_slice(S::ImplOrder, &impls);
+            self.scratch_impl_order.push((trait_hash, self.get_u128(S::ImplSimple, row), row));
+        }
+        self.scratch_impl_order.sort_unstable();
+        def_by_hash.clear();
+        def_by_hash.reserve(self.scratch_impl_order.len());
+        for &(_, _, row) in &self.scratch_impl_order {
+            def_by_hash.push(row);
+        }
+        self.push_u32_slice(S::ImplOrder, &def_by_hash);
+        self.scratch_u32 = def_by_hash;
         for (start, target) in CSR.iter().chain(std::iter::once(&CAST_CSR)) {
             let rows = self.rows(*target);
             self.push_u32(*start, rows);
         }
-        let payload: usize = self.cols.iter().map(|col| col.len() + SECTION_ALIGN_BYTES).sum();
+        let mut total_size = HEADER_BYTES + SECTION_ENTRY_BYTES * SECTION_COUNT;
+        for col in self.cols.iter().take(SECTION_COUNT) {
+            let rem = total_size & (SECTION_ALIGN_BYTES - 1);
+            if rem != 0 {
+                total_size += SECTION_ALIGN_BYTES - rem;
+            }
+            total_size += col.len();
+        }
         out.clear();
-        out.reserve(HEADER_BYTES + SECTION_ENTRY_BYTES * SECTION_COUNT + payload);
+        out.reserve(total_size);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&(SECTION_COUNT as u32).to_le_bytes());
@@ -631,16 +685,19 @@ impl Builder {
         assert!(out.len() == HEADER_BYTES);
         let table = out.len();
         out.resize(table + SECTION_ENTRY_BYTES * SECTION_COUNT, 0);
+        const ZEROS: [u8; SECTION_ALIGN_BYTES] = [0u8; SECTION_ALIGN_BYTES];
         for section in 0..SECTION_COUNT {
-            while !out.len().is_multiple_of(SECTION_ALIGN_BYTES) {
-                out.push(0);
+            let rem = out.len() & (SECTION_ALIGN_BYTES - 1);
+            if rem != 0 {
+                out.extend_from_slice(&ZEROS[..SECTION_ALIGN_BYTES - rem]);
             }
             let offset = out.len() as u64;
-            let rows = (self.cols[section].len() / WIDTH_BYTES[section] as usize) as u64;
+            let col = &self.cols[section];
+            let rows = (col.len() / WIDTH_BYTES[section] as usize) as u64;
             let entry = table + section * SECTION_ENTRY_BYTES;
             out[entry..entry + 8].copy_from_slice(&offset.to_le_bytes());
             out[entry + 8..entry + 16].copy_from_slice(&rows.to_le_bytes());
-            out.extend_from_slice(&self.cols[section]);
+            out.extend_from_slice(col);
         }
     }
 }

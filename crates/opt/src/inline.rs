@@ -2660,8 +2660,8 @@ fn inline_into(
                 );
                 let cap = if callee_hint == nanorust_ir::InlineHint::Always || tiny_callee || tiny_feature_leaf || const_folded_tiny {
                     CALLER_ALWAYS_INSTS_MAX
-                } else if profile.is_size() && single_local && added_hot <= 200 && slot_bytes(callee_body) <= 192 {
-                    (original + 320).min(2_200)
+                } else if profile.is_size() && single_local && added_hot <= 260 && slot_bytes(callee_body) <= 256 {
+                    (original + 900).min(6_000)
                 } else {
                     let mut c = budget;
                     if small_loop_callee || large_sret_wrapper || const_folded_callee {
@@ -3954,64 +3954,92 @@ pub fn strip_noop_calls(module: &mut Module) -> bool {
 }
 
 pub fn strip_dead_locals(module: &mut Module) {
-    let count = module.funcs.len();
-    let mut live = vec![false; count];
-    let mut work: Vec<FuncId> = Vec::new();
+    let func_count = module.funcs.len();
+    let data_count = module.datas.len();
+    let has_global_asm = module.funcs.iter().any(|f| f.name.starts_with("__nanorust_global_asm."));
+    let mut live_funcs = vec![false; func_count];
+    let mut live_datas = vec![false; data_count];
+    let mut work: Vec<nanorust_ir::SymbolRef> = Vec::new();
     for (index, function) in module.funcs.iter().enumerate() {
-        if function.linkage != Linkage::Local && function.linkage != Linkage::Import {
-            live[index] = true;
-            work.push(FuncId::new(index));
+        if (function.linkage != Linkage::Local && function.linkage != Linkage::Import)
+            || (has_global_asm && function.linkage == Linkage::Local)
+        {
+            live_funcs[index] = true;
+            work.push(nanorust_ir::SymbolRef::Func(FuncId::new(index)));
         }
     }
-    for data in &module.datas {
-        if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &data.init {
-            for reloc in relocs {
-                if let nanorust_ir::SymbolRef::Func(func) = reloc.target
-                    && !live[func.index()]
-                {
-                    live[func.index()] = true;
-                    work.push(func);
-                }
-            }
+    for (index, data) in module.datas.iter().enumerate() {
+        if data.linkage != Linkage::Import {
+            live_datas[index] = true;
+            work.push(nanorust_ir::SymbolRef::Data(nanorust_ir::DataId::new(index)));
         }
     }
-    while let Some(func) = work.pop() {
-        let Some(body) = &module.funcs[func].body else {
-            continue;
-        };
-        for &block in &body.layout {
-            for &inst in &body.blocks[block].insts {
-                let target = match body.insts[inst] {
-                    InstData::Call {
-                        callee: Callee::Direct(f), ..
-                    }
-                    | InstData::TailCall {
-                        callee: Callee::Direct(f), ..
-                    }
-                    | InstData::Invoke {
-                        callee: Callee::Direct(f), ..
-                    }
-                    | InstData::FuncAddr { func: f } => Some(f),
-                    _ => None,
+    while let Some(item) = work.pop() {
+        match item {
+            nanorust_ir::SymbolRef::Func(func) => {
+                let Some(body) = &module.funcs[func].body else {
+                    continue;
                 };
-                if let Some(target) = target
-                    && !live[target.index()]
-                {
-                    live[target.index()] = true;
-                    work.push(target);
+                for &block in &body.layout {
+                    for &inst in &body.blocks[block].insts {
+                        match body.insts[inst] {
+                            InstData::Call {
+                                callee: Callee::Direct(f), ..
+                            }
+                            | InstData::TailCall {
+                                callee: Callee::Direct(f), ..
+                            }
+                            | InstData::Invoke {
+                                callee: Callee::Direct(f), ..
+                            }
+                            | InstData::FuncAddr { func: f } => {
+                                if !live_funcs[f.index()] {
+                                    live_funcs[f.index()] = true;
+                                    work.push(nanorust_ir::SymbolRef::Func(f));
+                                }
+                            }
+                            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } if !live_datas[data.index()] => {
+                                live_datas[data.index()] = true;
+                                work.push(nanorust_ir::SymbolRef::Data(data));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
+            nanorust_ir::SymbolRef::Data(data) => match &module.datas[data].init {
+                Some(nanorust_ir::DataInit::Bytes { relocs, .. }) => {
+                    for reloc in relocs {
+                        match reloc.target {
+                            nanorust_ir::SymbolRef::Func(f) => {
+                                if !live_funcs[f.index()] {
+                                    live_funcs[f.index()] = true;
+                                    work.push(nanorust_ir::SymbolRef::Func(f));
+                                }
+                            }
+                            nanorust_ir::SymbolRef::Data(d) => {
+                                if !live_datas[d.index()] {
+                                    live_datas[d.index()] = true;
+                                    work.push(nanorust_ir::SymbolRef::Data(d));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(nanorust_ir::DataInit::Alias(target)) if !live_datas[target.index()] => {
+                    live_datas[target.index()] = true;
+                    work.push(nanorust_ir::SymbolRef::Data(*target));
+                }
+                _ => {}
+            },
         }
     }
     for (index, function) in module.funcs.iter_mut().enumerate() {
-        if function.linkage != Linkage::Local || live[index] {
+        if function.linkage != Linkage::Local || live_funcs[index] {
             continue;
         }
-        let Some(body) = &function.body else { continue };
-        if is_stub(body) {
-            continue;
-        }
-        function.body = Some(make_stub(&function.sig));
+        function.body = None;
+        function.linkage = Linkage::Import;
     }
 }
 

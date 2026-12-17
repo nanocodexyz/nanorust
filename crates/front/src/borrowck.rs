@@ -3,10 +3,11 @@ use crate::collect::SourceFile;
 use crate::syn::Src;
 use crate::ty::{K, Ty};
 use crate::world::{CaptureMode, ClosureKind, DefKind, NONE, World};
+use nanorust_sim_core::{Canary, armed};
 use nanorust_syntax::{Category, N, T};
 
-const MAX_PROJ: usize = 4;
-const MAX_DATAFLOW_ITERS: usize = 16;
+const MAX_PROJ: usize = 8;
+const MAX_DATAFLOW_ITERS: usize = 32;
 const MAX_COPY_DEPTH: u8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -73,6 +74,7 @@ fn places_conflict(a: &Place, b: &Place) -> bool {
     for i in 0..n {
         if let (Proj::Field(fa), Proj::Field(fb)) = (sa[i], sb[i])
             && fa != fb
+            && !armed(Canary::BorrowckBreaksDisjointFields)
         {
             return false;
         }
@@ -163,6 +165,10 @@ enum Op {
         dst: u32,
     },
     UseSlot(u32),
+    StorageDead {
+        local: u32,
+        node: u32,
+    },
     ReturnVal {
         slot: u32,
         node: u32,
@@ -220,21 +226,36 @@ impl InitState {
     }
 
     #[inline]
-    fn is_place_moved(self, place: &Place) -> bool {
+    fn is_place_moved(self, place: &Place, moved_places: &[Place]) -> bool {
         match self {
             InitState::Moved => true,
-            InitState::PartialMoved(mask) => {
+            InitState::PartialMoved(mut mask) => {
                 if place.proj_len == 0 {
-                    mask != 0
-                } else if let Proj::Field(f) = place.proj[0] {
-                    if f < 64 { (mask & (1u64 << f)) != 0 } else { mask != 0 }
-                } else {
-                    mask != 0
+                    return mask != 0;
                 }
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    if let Some(mp) = moved_places.get(bit) {
+                        if places_conflict(mp, place) {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                    mask &= mask - 1;
+                }
+                false
             }
             _ => false,
         }
     }
+}
+
+fn place_is_prefix_of(prefix: &Place, target: &Place) -> bool {
+    if prefix.local != target.local || prefix.proj_len > target.proj_len {
+        return false;
+    }
+    prefix.slice() == &target.slice()[..prefix.proj_len as usize]
 }
 
 struct CopyCache {
@@ -394,19 +415,22 @@ impl CopyCache {
                     return false;
                 }
                 let mut has_copy_impl = false;
-                if let Some(ch) = self.copy_hash
+                let mut local_impl_defs: Option<&[u32]> = None;
+                for &td in &self.copy_traits {
+                    if let Some(impls) = world.trait_impls_by_adt.get(&(td, def))
+                        && !impls.is_empty()
+                    {
+                        has_copy_impl = true;
+                        local_impl_defs = Some(impls.as_slice());
+                        break;
+                    }
+                }
+                if !has_copy_impl
+                    && let Some(ch) = self.copy_hash
                     && let Some(&dh) = world.def_hash.get(&def)
                     && world.has_trait_impl(ch, dh)
                 {
                     has_copy_impl = true;
-                }
-                if !has_copy_impl {
-                    for &td in &self.copy_traits {
-                        if world.trait_impls_by_adt.contains_key(&(td, def)) {
-                            has_copy_impl = true;
-                            break;
-                        }
-                    }
                 }
                 if !has_copy_impl && has_local_derive_copy(world, src, def) {
                     has_copy_impl = true;
@@ -421,7 +445,31 @@ impl CopyCache {
                 ) {
                     return true;
                 }
-                for &arg in world.tys.args_of(ty) {
+                let args = world.tys.args_of(ty);
+                if let Some(impls) = local_impl_defs {
+                    for &impl_def in impls {
+                        let bounds = world.bounds.get(&impl_def).map(Vec::as_slice).unwrap_or(&[]);
+                        let mut ok = true;
+                        for (idx, &arg) in args.iter().enumerate() {
+                            let ak = world.tys.kind(arg);
+                            if matches!(ak, K::Region | K::ConstInt) {
+                                continue;
+                            }
+                            let needs_copy = bounds.iter().any(|&(bty, btd, _)| {
+                                world.tys.kind(bty) == K::Param && world.tys.a(bty) as usize == idx && self.is_copy_trait(world, btd)
+                            });
+                            if needs_copy && !self.is_copy(world, src, arg, fn_def, depth + 1) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                for &arg in args {
                     let ak = world.tys.kind(arg);
                     if matches!(ak, K::Region | K::ConstInt) {
                         continue;
@@ -579,15 +627,23 @@ struct LoopTarget {
     break_bb: u32,
     result_slot: u32,
     is_block: bool,
+    scope_depth: usize,
+}
+
+struct CrateFiles<'a> {
+    files: &'a [SourceFile],
+    def_file: std::collections::BTreeMap<u32, u32>,
 }
 
 struct Builder<'a> {
     world: &'a World,
     src: Src<'a>,
+    crate_files: Option<&'a CrateFiles<'a>>,
     t: &'a Typeck,
     copy_cache: &'a CopyCache,
     fn_def: u32,
-    min_local: u32,
+    captured_locals: Vec<u32>,
+    scope_locals: Vec<Vec<u32>>,
     blocks: Vec<BasicBlock>,
     cur_bb: u32,
     loans: Vec<Loan>,
@@ -597,14 +653,24 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(world: &'a World, src: Src<'a>, t: &'a Typeck, copy_cache: &'a CopyCache, fn_def: u32, min_local: u32) -> Self {
+    fn new(
+        world: &'a World,
+        src: Src<'a>,
+        crate_files: Option<&'a CrateFiles<'a>>,
+        t: &'a Typeck,
+        copy_cache: &'a CopyCache,
+        fn_def: u32,
+        captured_locals: Vec<u32>,
+    ) -> Self {
         Self {
             world,
             src,
+            crate_files,
             t,
             copy_cache,
             fn_def,
-            min_local,
+            captured_locals,
+            scope_locals: Vec::new(),
             blocks: vec![BasicBlock::default()],
             cur_bb: 0,
             loans: Vec::new(),
@@ -613,6 +679,59 @@ impl<'a> Builder<'a> {
             nested_closures: Vec::new(),
         }
     }
+
+    #[inline]
+    fn is_captured_local(&self, local: u32) -> bool {
+        self.captured_locals.contains(&local)
+    }
+
+    #[inline]
+    fn push_scope(&mut self) {
+        self.scope_locals.push(Vec::new());
+    }
+
+    #[inline]
+    fn record_local(&mut self, local: u32) {
+        if self.is_captured_local(local) {
+            return;
+        }
+        if let Some(top) = self.scope_locals.last_mut()
+            && !top.contains(&local)
+        {
+            top.push(local);
+        }
+    }
+
+    fn emit_storage_dead_slice(&mut self, locals: &[u32], node: u32) {
+        for &local in locals.iter().rev() {
+            self.push_op(Op::StorageDead { local, node });
+        }
+    }
+
+    fn pop_scope(&mut self, node: u32) {
+        if let Some(locals) = self.scope_locals.pop()
+            && !self.is_terminated()
+        {
+            self.emit_storage_dead_slice(&locals, node);
+        }
+    }
+
+    fn emit_storage_dead_from(&mut self, depth: usize, node: u32) {
+        if self.is_terminated() || depth >= self.scope_locals.len() {
+            return;
+        }
+        let mut to_dead = Vec::new();
+        for scope in self.scope_locals[depth..].iter().rev() {
+            for &local in scope.iter().rev() {
+                to_dead.push(local);
+            }
+        }
+        for local in to_dead {
+            self.push_op(Op::StorageDead { local, node });
+        }
+    }
+
+    fn emit_mut_param_returns(&mut self, _node: u32) {}
 
     #[inline]
     fn in_typeck(&self, node: u32) -> bool {
@@ -853,7 +972,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
-        let from_local_stack = !has_ref_or_ptr_deref && root_local >= self.min_local;
+        let from_local_stack = !has_ref_or_ptr_deref && !self.is_captured_local(root_local);
         let outer_ref_local = if has_ref_or_ptr_deref && !has_ptr_deref { root_local } else { NONE };
 
         Some(PlaceInfo {
@@ -966,7 +1085,7 @@ impl<'a> Builder<'a> {
                             });
                         }
                     } else {
-                        let slot = self.lower_expr_value(inner, false);
+                        let slot = self.lower_expr_value(inner, None);
                         if slot != NONE {
                             self.push_op(Op::UseSlot(slot));
                         }
@@ -994,7 +1113,7 @@ impl<'a> Builder<'a> {
                     }
                 }
                 if let Some(&idx) = ch.get(1) {
-                    let s = self.lower_expr_value(idx, false);
+                    let s = self.lower_expr_value(idx, None);
                     if s != NONE {
                         self.push_op(Op::UseSlot(s));
                     }
@@ -1002,7 +1121,7 @@ impl<'a> Builder<'a> {
             }
             N::ExprPath => {}
             _ => {
-                let s = self.lower_expr_value(expr, false);
+                let s = self.lower_expr_value(expr, None);
                 if s != NONE {
                     self.push_op(Op::UseSlot(s));
                 }
@@ -1014,10 +1133,14 @@ impl<'a> Builder<'a> {
         if let Some(info) = self.extract_place(inner, extra_derefs) {
             self.eval_place_subexprs(inner);
             if !mutable && info.derefs_shared_ref && info.outer_ref_local != NONE {
-                self.push_op(Op::Read {
-                    place: Place::local(info.outer_ref_local),
-                    node,
-                });
+                let mut ref_place = Place::local(info.place.local);
+                for &p in info.place.slice() {
+                    if matches!(p, Proj::Deref) {
+                        break;
+                    }
+                    ref_place.push(p);
+                }
+                self.push_op(Op::Read { place: ref_place, node });
                 let dst = self.new_slot();
                 self.push_op(Op::SetOrigin {
                     dst,
@@ -1062,6 +1185,7 @@ impl<'a> Builder<'a> {
     }
 
     fn lower_block(&mut self, block: u32, want_value: bool) -> u32 {
+        self.push_scope();
         let stmts = self.src.children(block);
         let mut last_expr_idx = None;
         for (i, &stmt) in stmts.iter().enumerate().rev() {
@@ -1094,7 +1218,7 @@ impl<'a> Builder<'a> {
                         if !self.in_typeck(expr) || self.ty_of(expr).is_none() {
                             continue;
                         }
-                        let _ = self.lower_expr_value(expr, false);
+                        let _ = self.lower_expr_value(expr, None);
                     }
                 }
                 N::StmtExpr => {
@@ -1103,7 +1227,7 @@ impl<'a> Builder<'a> {
                             continue;
                         }
                         let is_tail = want_value && Some(i) == last_expr_idx;
-                        let slot = self.lower_expr_value(expr, false);
+                        let slot = self.lower_expr_value(expr, None);
                         if is_tail {
                             tail_slot = slot;
                         }
@@ -1113,6 +1237,7 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
+        self.pop_scope(block);
         tail_slot
     }
 
@@ -1134,13 +1259,13 @@ impl<'a> Builder<'a> {
             return;
         }
         let pat = children[0];
-        let mut has_ref_annotation = false;
+        let mut ref_annotation: Option<bool> = None;
         let mut init = None;
         let mut else_block = None;
         for &child in &children[1..] {
             match self.src.kind(child).category() {
                 Category::Ty => {
-                    has_ref_annotation = self.ty_node_is_ref(child);
+                    ref_annotation = self.ty_node_ref_mut(child);
                 }
                 Category::Expr => init = Some(child),
                 _ => {
@@ -1170,6 +1295,7 @@ impl<'a> Builder<'a> {
             let Res::Local(local) = self.res_of(pat) else {
                 unreachable!();
             };
+            self.record_local(local);
             let loc_info = self.t.locals[local as usize];
             if loc_info.by_ref != 0 {
                 let mutable = loc_info.by_ref == 2;
@@ -1181,7 +1307,11 @@ impl<'a> Builder<'a> {
                 }
                 self.push_op(Op::Init(local));
             } else {
-                let reborrow = has_ref_annotation && self.expr_is_mut_ref_place(init_expr);
+                let reborrow = if self.expr_is_mut_ref_place(init_expr) {
+                    ref_annotation
+                } else {
+                    None
+                };
                 let slot = self.lower_expr_value(init_expr, reborrow);
                 if slot != NONE {
                     self.push_op(Op::SetOrigin { dst: local, src: slot });
@@ -1201,18 +1331,21 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn ty_node_is_ref(&self, mut node: u32) -> bool {
+    fn ty_node_ref_mut(&self, mut node: u32) -> Option<bool> {
         loop {
             match self.src.kind(node) {
-                N::TyRef => return true,
+                N::TyRef => {
+                    let is_mut = (self.src.lo(node)..self.src.hi(node)).any(|tok| self.src.tok(tok) == T::KwMut);
+                    return Some(is_mut);
+                }
                 N::TyParen => {
                     let ch = self.src.children(node);
                     if ch.is_empty() {
-                        return false;
+                        return None;
                     }
                     node = ch[0];
                 }
-                _ => return false,
+                _ => return None,
             }
         }
     }
@@ -1226,6 +1359,7 @@ impl<'a> Builder<'a> {
         match self.src.kind(pat) {
             N::PatIdent => {
                 if let Res::Local(id) = self.res_of(pat) {
+                    self.record_local(id);
                     self.push_op(Op::DeclareUninit(id));
                 }
                 for c in self.src.children(pat) {
@@ -1254,6 +1388,7 @@ impl<'a> Builder<'a> {
         match self.src.kind(pat) {
             N::PatIdent => {
                 if let Res::Local(id) = self.res_of(pat) {
+                    self.record_local(id);
                     if origin_slot != NONE {
                         self.push_op(Op::SetOrigin { dst: id, src: origin_slot });
                     } else {
@@ -1297,7 +1432,7 @@ impl<'a> Builder<'a> {
             };
             (Some(info), origin)
         } else {
-            let slot = self.lower_expr_value(expr, false);
+            let slot = self.lower_expr_value(expr, None);
             (None, slot)
         }
     }
@@ -1349,6 +1484,7 @@ impl<'a> Builder<'a> {
         match kind {
             N::PatIdent => {
                 if let Res::Local(id) = self.res_of(pat) {
+                    self.record_local(id);
                     let loc = self.t.locals[id as usize];
                     if loc.by_ref != 0 {
                         let mutable = loc.by_ref == 2;
@@ -1492,7 +1628,18 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn lower_expr_value(&mut self, expr: u32, allow_reborrow: bool) -> u32 {
+    fn ref_reborrow_mode(&self, ty: Ty) -> Option<bool> {
+        if ty.is_none() {
+            return None;
+        }
+        match self.world.tys.kind(ty) {
+            K::Ref => Some(false),
+            K::RefMut => Some(true),
+            _ => None,
+        }
+    }
+
+    fn lower_expr_value(&mut self, expr: u32, allow_reborrow: Option<bool>) -> u32 {
         if !self.in_typeck(expr) {
             return NONE;
         }
@@ -1505,31 +1652,18 @@ impl<'a> Builder<'a> {
             let mutable = adj.autoref == 2;
             return self.lower_borrow_place(expr, mutable, false, adj.derefs, expr);
         }
-        if allow_reborrow
-            && self.world.tys.kind(expr_ty) == K::RefMut
-            && let Some(info) = self.extract_place(expr, 0)
-        {
-            self.eval_place_subexprs(expr);
-            let mut reborrow_place = info.place;
-            reborrow_place.push(Proj::Deref);
-            let loan = self.alloc_loan(reborrow_place, Mutability::Mutable, true, false, false);
-            let dst = self.new_slot();
-            self.push_op(Op::Reborrow {
-                dst,
-                src: info.place.local,
-                loan,
-                node: expr,
-            });
-            return dst;
-        }
         if self.world.tys.kind(expr_ty) == K::RefMut
-            && matches!(adj.coerce, Coerce::MutToConst | Coerce::Unsize | Coerce::UnsizeDyn(_))
+            && (allow_reborrow.is_some() || matches!(adj.coerce, Coerce::MutToConst | Coerce::Unsize | Coerce::UnsizeDyn(_)))
             && let Some(info) = self.extract_place(expr, 0)
         {
             self.eval_place_subexprs(expr);
             let mut reborrow_place = info.place;
             reborrow_place.push(Proj::Deref);
-            let mutable = adj.coerce != Coerce::MutToConst;
+            let mutable = if adj.coerce == Coerce::MutToConst {
+                false
+            } else {
+                allow_reborrow.unwrap_or(true)
+            };
             let loan = self.alloc_loan(reborrow_place, Mutability::Mutable, mutable, false, false);
             let dst = self.new_slot();
             self.push_op(Op::Reborrow {
@@ -1555,7 +1689,7 @@ impl<'a> Builder<'a> {
             N::ExprParen => {
                 let ch = self.src.children(expr);
                 if let Some(&inner) = ch.first() {
-                    self.lower_expr_value(inner, false)
+                    self.lower_expr_value(inner, None)
                 } else {
                     NONE
                 }
@@ -1605,7 +1739,7 @@ impl<'a> Builder<'a> {
                             node: expr,
                         });
                     } else {
-                        let _ = self.lower_expr_value(inner, false);
+                        let _ = self.lower_expr_value(inner, None);
                     }
                     return NONE;
                 }
@@ -1643,14 +1777,14 @@ impl<'a> Builder<'a> {
                             NONE
                         }
                     } else {
-                        let s = self.lower_expr_value(inner, false);
+                        let s = self.lower_expr_value(inner, None);
                         if s != NONE {
                             self.push_op(Op::UseSlot(s));
                         }
                         NONE
                     }
                 } else {
-                    let s = self.lower_expr_value(inner, false);
+                    let s = self.lower_expr_value(inner, None);
                     if s != NONE {
                         self.push_op(Op::UseSlot(s));
                     }
@@ -1684,7 +1818,7 @@ impl<'a> Builder<'a> {
                 } else {
                     let ch = self.src.children(expr);
                     if let Some(&base) = ch.first() {
-                        let s = self.lower_expr_value(base, false);
+                        let s = self.lower_expr_value(base, None);
                         if ty_may_contain_borrow(self.world, expr_ty, 0) {
                             return s;
                         }
@@ -1713,10 +1847,10 @@ impl<'a> Builder<'a> {
                     let ch = self.src.children(expr);
                     let mut out = NONE;
                     if let Some(&base) = ch.first() {
-                        out = self.lower_expr_value(base, false);
+                        out = self.lower_expr_value(base, None);
                     }
                     if let Some(&idx) = ch.get(1) {
-                        let _ = self.lower_expr_value(idx, false);
+                        let _ = self.lower_expr_value(idx, None);
                     }
                     if ty_may_contain_borrow(self.world, expr_ty, 0) { out } else { NONE }
                 }
@@ -1729,12 +1863,12 @@ impl<'a> Builder<'a> {
                 let op = self.binary_op(expr);
                 match op.as_str() {
                     "&&" | "||" => {
-                        let _ = self.lower_expr_value(ch[0], false);
+                        let _ = self.lower_expr_value(ch[0], None);
                         let rhs_bb = self.new_block();
                         let join_bb = self.new_block();
                         self.terminate(Term::Branch(rhs_bb, join_bb));
                         self.cur_bb = rhs_bb;
-                        let _ = self.lower_expr_value(ch[1], false);
+                        let _ = self.lower_expr_value(ch[1], None);
                         self.terminate(Term::Goto(join_bb));
                         self.cur_bb = join_bb;
                         NONE
@@ -1751,8 +1885,8 @@ impl<'a> Builder<'a> {
                         NONE
                     }
                     _ => {
-                        let s0 = self.lower_expr_value(ch[0], false);
-                        let s1 = self.lower_expr_value(ch[1], false);
+                        let s0 = self.lower_expr_value(ch[0], None);
+                        let s1 = self.lower_expr_value(ch[1], None);
                         if s0 != NONE {
                             self.push_op(Op::UseSlot(s0));
                         }
@@ -1771,7 +1905,7 @@ impl<'a> Builder<'a> {
                 let lhs = ch[0];
                 let rhs = ch[1];
                 let lhs_ty = self.ty_of(lhs);
-                let allow_reborrow = !lhs_ty.is_none() && self.world.tys.kind(lhs_ty) == K::RefMut;
+                let allow_reborrow = self.ref_reborrow_mode(lhs_ty);
                 let rhs_slot = self.lower_expr_value(rhs, allow_reborrow);
                 self.lower_assign_lhs(lhs, rhs_slot, expr);
                 NONE
@@ -1783,7 +1917,7 @@ impl<'a> Builder<'a> {
                 }
                 let lhs = ch[0];
                 let rhs = ch[1];
-                let rhs_slot = self.lower_expr_value(rhs, false);
+                let rhs_slot = self.lower_expr_value(rhs, None);
                 if rhs_slot != NONE {
                     self.push_op(Op::UseSlot(rhs_slot));
                 }
@@ -1806,7 +1940,7 @@ impl<'a> Builder<'a> {
             N::ExprCast => {
                 let ch = self.src.children(expr);
                 if let Some(&inner) = ch.first() {
-                    let s = self.lower_expr_value(inner, false);
+                    let s = self.lower_expr_value(inner, None);
                     if s != NONE {
                         self.push_op(Op::UseSlot(s));
                     }
@@ -1817,7 +1951,7 @@ impl<'a> Builder<'a> {
                 let elems = self.src.children(expr);
                 let mut out_slot = NONE;
                 for &el in &elems {
-                    let s = self.lower_expr_value(el, false);
+                    let s = self.lower_expr_value(el, None);
                     if s != NONE {
                         if out_slot == NONE {
                             out_slot = self.new_slot();
@@ -1836,7 +1970,7 @@ impl<'a> Builder<'a> {
                 let elems = self.src.children(expr);
                 let mut out_slot = NONE;
                 for &el in &elems {
-                    let s = self.lower_expr_value(el, false);
+                    let s = self.lower_expr_value(el, None);
                     if s != NONE {
                         if out_slot == NONE {
                             out_slot = self.new_slot();
@@ -1851,7 +1985,7 @@ impl<'a> Builder<'a> {
             N::ExprRepeat => {
                 let ch = self.src.children(expr);
                 if let Some(&elem) = ch.first() {
-                    self.lower_expr_value(elem, false)
+                    self.lower_expr_value(elem, None)
                 } else {
                     NONE
                 }
@@ -1879,7 +2013,7 @@ impl<'a> Builder<'a> {
                             let allow_reborrow = ctor_def
                                 .zip(fidx)
                                 .and_then(|(d, i)| self.world.def_fields[d as usize].get(i as usize))
-                                .is_some_and(|f| !f.ty.is_none() && self.world.tys.kind(f.ty).is_ref());
+                                .and_then(|f| self.ref_reborrow_mode(f.ty));
                             let parts = self.src.children(child);
                             if let Some(&val) = parts.last() {
                                 let s = self.lower_expr_value(val, allow_reborrow);
@@ -1940,7 +2074,7 @@ impl<'a> Builder<'a> {
                                         }
                                     }
                                 } else {
-                                    let s = self.lower_expr_value(base, false);
+                                    let s = self.lower_expr_value(base, None);
                                     if s != NONE {
                                         if out_slot == NONE {
                                             out_slot = self.new_slot();
@@ -1959,7 +2093,7 @@ impl<'a> Builder<'a> {
             }
             N::ExprRange => {
                 for child in self.src.children(expr) {
-                    let s = self.lower_expr_value(child, false);
+                    let s = self.lower_expr_value(child, None);
                     if s != NONE {
                         self.push_op(Op::UseSlot(s));
                     }
@@ -1971,15 +2105,31 @@ impl<'a> Builder<'a> {
                 let Some(&inner) = ch.first() else {
                     return NONE;
                 };
-                let s = self.lower_expr_value(inner, false);
+                let inner_ty = self.ty_of(inner);
+                let s = self.lower_expr_value(inner, None);
                 let ok_bb = self.new_block();
                 let err_bb = self.new_block();
                 self.terminate(Term::Branch(ok_bb, err_bb));
 
+                let err_carries_borrow = if !inner_ty.is_none() && self.world.tys.kind(inner_ty) == K::Adt {
+                    let name = self.world.name(self.world.tys.a(inner_ty));
+                    let args = self.world.tys.args_of(inner_ty);
+                    if name == "Option" {
+                        false
+                    } else if name == "Result" && args.len() >= 2 {
+                        ty_may_contain_borrow(self.world, args[1], 0)
+                    } else {
+                        ty_may_contain_borrow(self.world, self.t.ret, 0)
+                    }
+                } else {
+                    ty_may_contain_borrow(self.world, self.t.ret, 0)
+                };
+
                 self.cur_bb = err_bb;
-                if s != NONE && ty_may_contain_borrow(self.world, self.t.ret, 0) {
+                if s != NONE && err_carries_borrow && ty_may_contain_borrow(self.world, self.t.ret, 0) {
                     self.push_op(Op::ReturnVal { slot: s, node: expr });
                 }
+                self.emit_mut_param_returns(expr);
                 self.terminate(Term::Return);
 
                 self.cur_bb = ok_bb;
@@ -2011,6 +2161,7 @@ impl<'a> Builder<'a> {
                         break_bb,
                         result_slot,
                         is_block: true,
+                        scope_depth: self.scope_locals.len(),
                     });
                     let tail = self.lower_block(block, true);
                     self.loops.pop();
@@ -2036,7 +2187,7 @@ impl<'a> Builder<'a> {
                 let ch = self.src.children(expr);
                 let (label, rest) = self.split_label(&ch);
                 let val_slot = if let Some(&val) = rest.first() {
-                    self.lower_expr_value(val, false)
+                    self.lower_expr_value(val, None)
                 } else {
                     NONE
                 };
@@ -2047,6 +2198,7 @@ impl<'a> Builder<'a> {
                             src: val_slot,
                         });
                     }
+                    self.emit_storage_dead_from(target.scope_depth, expr);
                     self.terminate(Term::Goto(target.break_bb));
                 } else {
                     self.terminate(Term::Diverge);
@@ -2060,6 +2212,7 @@ impl<'a> Builder<'a> {
                 if let Some(target) = self.find_loop(label)
                     && target.continue_bb != NONE
                 {
+                    self.emit_storage_dead_from(target.scope_depth, expr);
                     self.terminate(Term::Goto(target.continue_bb));
                 } else {
                     self.terminate(Term::Diverge);
@@ -2070,11 +2223,12 @@ impl<'a> Builder<'a> {
             N::ExprReturn => {
                 let ch = self.src.children(expr);
                 if let Some(&val) = ch.first() {
-                    let s = self.lower_expr_value(val, false);
+                    let s = self.lower_expr_value(val, self.ref_reborrow_mode(self.t.ret));
                     if s != NONE {
                         self.push_op(Op::ReturnVal { slot: s, node: expr });
                     }
                 }
+                self.emit_mut_param_returns(expr);
                 self.terminate(Term::Return);
                 self.cur_bb = self.new_block();
                 NONE
@@ -2095,7 +2249,7 @@ impl<'a> Builder<'a> {
             });
             NONE
         } else {
-            self.lower_expr_value(expr, false)
+            self.lower_expr_value(expr, None)
         }
     }
 
@@ -2158,7 +2312,7 @@ impl<'a> Builder<'a> {
                 return;
             }
         }
-        let s = self.lower_expr_value(cond, false);
+        let s = self.lower_expr_value(cond, None);
         if s != NONE {
             self.push_op(Op::UseSlot(s));
         }
@@ -2198,6 +2352,7 @@ impl<'a> Builder<'a> {
             NONE
         };
 
+        self.push_scope();
         self.lower_cond(cond, then_bb, else_bb);
 
         self.cur_bb = then_bb;
@@ -2208,6 +2363,7 @@ impl<'a> Builder<'a> {
                 src: then_slot,
             });
         }
+        self.pop_scope(then_node);
         self.terminate(Term::Goto(join_bb));
 
         self.cur_bb = else_bb;
@@ -2215,7 +2371,7 @@ impl<'a> Builder<'a> {
             let else_slot = if self.src.kind(en) == N::Block {
                 self.lower_block(en, out_slot != NONE)
             } else {
-                self.lower_expr_value(en, false)
+                self.lower_expr_value(en, None)
             };
             if out_slot != NONE && else_slot != NONE {
                 self.push_op(Op::MergeOrigin {
@@ -2282,20 +2438,22 @@ impl<'a> Builder<'a> {
                 self.terminate(Term::Diverge);
                 continue;
             }
+            self.push_scope();
             self.bind_pat(pat, scrut, scrut_expr);
             if let Some(g) = guard_expr {
-                let gs = self.lower_expr_value(g, false);
+                let gs = self.lower_expr_value(g, None);
                 if gs != NONE {
                     self.push_op(Op::UseSlot(gs));
                 }
             }
-            let body_slot = self.lower_expr_value(body, false);
+            let body_slot = self.lower_expr_value(body, None);
             if out_slot != NONE && body_slot != NONE {
                 self.push_op(Op::MergeOrigin {
                     dst: out_slot,
                     src: body_slot,
                 });
             }
+            self.pop_scope(arm);
             self.terminate(Term::Goto(join_bb));
         }
 
@@ -2317,6 +2475,8 @@ impl<'a> Builder<'a> {
 
         self.terminate(Term::Goto(header_bb));
         self.cur_bb = header_bb;
+        self.push_scope();
+        let loop_scope_depth = self.scope_locals.len() - 1;
         self.lower_cond(cond, body_bb, exit_bb);
 
         self.loops.push(LoopTarget {
@@ -2325,9 +2485,11 @@ impl<'a> Builder<'a> {
             break_bb: exit_bb,
             result_slot: NONE,
             is_block: false,
+            scope_depth: loop_scope_depth,
         });
         self.cur_bb = body_bb;
         let _ = self.lower_block(body, false);
+        self.pop_scope(body);
         self.loops.pop();
         self.terminate(Term::Goto(header_bb));
 
@@ -2358,6 +2520,7 @@ impl<'a> Builder<'a> {
             break_bb: exit_bb,
             result_slot,
             is_block: false,
+            scope_depth: self.scope_locals.len(),
         });
         self.cur_bb = body_bb;
         let _ = self.lower_block(body, false);
@@ -2378,7 +2541,7 @@ impl<'a> Builder<'a> {
         let iter_slot = if let Some(chain) = self.t.iter_chains.get(&expr) {
             self.lower_iter_chain(chain)
         } else {
-            self.lower_expr_value(iter_expr, false)
+            self.lower_expr_value(iter_expr, None)
         };
 
         let header_bb = self.new_block();
@@ -2392,16 +2555,20 @@ impl<'a> Builder<'a> {
         }
         self.terminate(Term::Branch(body_bb, exit_bb));
 
+        let loop_scope_depth = self.scope_locals.len();
         self.loops.push(LoopTarget {
             label,
             continue_bb: header_bb,
             break_bb: exit_bb,
             result_slot: NONE,
             is_block: false,
+            scope_depth: loop_scope_depth,
         });
         self.cur_bb = body_bb;
+        self.push_scope();
         self.init_pat_locals_only(pat, iter_slot);
         let _ = self.lower_block(body, false);
+        self.pop_scope(body);
         self.loops.pop();
         self.terminate(Term::Goto(header_bb));
 
@@ -2410,7 +2577,7 @@ impl<'a> Builder<'a> {
     }
 
     fn lower_iter_chain(&mut self, chain: &crate::check::IterChain) -> u32 {
-        let mut out_slot = self.lower_expr_value(chain.base, false);
+        let mut out_slot = self.lower_expr_value(chain.base, None);
         for stage in &chain.stages {
             let s = match *stage {
                 IterStage::Filter(c)
@@ -2420,7 +2587,7 @@ impl<'a> Builder<'a> {
                 | IterStage::SkipWhile(c)
                 | IterStage::Inspect(c)
                 | IterStage::Take(c)
-                | IterStage::Skip(c) => self.lower_expr_value(c, false),
+                | IterStage::Skip(c) => self.lower_expr_value(c, None),
                 IterStage::Enumerate | IterStage::Copied(_) | IterStage::Cloned(_, _) => NONE,
             };
             if s != NONE {
@@ -2475,7 +2642,7 @@ impl<'a> Builder<'a> {
                         }
                     }
                 } else {
-                    let s = self.lower_expr_value(callee, false);
+                    let s = self.lower_expr_value(callee, None);
                     if s != NONE {
                         self.push_op(Op::UseSlot(s));
                     }
@@ -2499,21 +2666,21 @@ impl<'a> Builder<'a> {
                         self.push_op(Op::UseSlot(info.place.local));
                     }
                 } else {
-                    let s = self.lower_expr_value(callee, false);
+                    let s = self.lower_expr_value(callee, None);
                     if s != NONE {
                         self.push_op(Op::UseSlot(s));
                     }
                 }
             }
             Res::FnPtr => {
-                let s = self.lower_expr_value(callee, false);
+                let s = self.lower_expr_value(callee, None);
                 if s != NONE {
                     self.push_op(Op::UseSlot(s));
                 }
             }
             _ => {
                 if self.src.kind(callee) != N::ExprPath {
-                    let s = self.lower_expr_value(callee, false);
+                    let s = self.lower_expr_value(callee, None);
                     if s != NONE {
                         self.push_op(Op::UseSlot(s));
                     }
@@ -2547,17 +2714,51 @@ impl<'a> Builder<'a> {
             _ => &[],
         };
 
-        let mut arg_slots: Vec<u32> = Vec::with_capacity(args.len());
+        let mut arg_slots: Vec<(usize, u32)> = Vec::with_capacity(args.len());
+        let mut two_phase_loans: Vec<u32> = Vec::new();
         for (i, &arg) in args.iter().enumerate() {
-            let allow_reborrow = raw_params
-                .get(i)
-                .is_some_and(|&pty| !pty.is_none() && self.world.tys.kind(pty).is_ref());
-            let s = self.lower_expr_value(arg, allow_reborrow);
+            let allow_reborrow = if matches!(res, Res::FnTraitCall) {
+                let arg_ty = self.ty_of(arg);
+                if !arg_ty.is_none() && self.world.tys.kind(arg_ty) == K::RefMut {
+                    Some(self.adj_of(arg).coerce != Coerce::MutToConst)
+                } else {
+                    None
+                }
+            } else {
+                raw_params.get(i).and_then(|&pty| self.ref_reborrow_mode(pty))
+            };
+            let s = if allow_reborrow == Some(true)
+                && self.in_typeck(arg)
+                && self.adj_of(arg).autoref == 0
+                && self.adj_of(arg).coerce != Coerce::MutToConst
+                && !self.ty_of(arg).is_none()
+                && self.world.tys.kind(self.ty_of(arg)) == K::RefMut
+                && let Some(info) = self.extract_place(arg, 0)
+            {
+                self.eval_place_subexprs(arg);
+                let mut reborrow_place = info.place;
+                reborrow_place.push(Proj::Deref);
+                let loan = self.alloc_loan(reborrow_place, Mutability::Mutable, true, true, false);
+                two_phase_loans.push(loan);
+                let dst = self.new_slot();
+                self.push_op(Op::Reborrow {
+                    dst,
+                    src: info.place.local,
+                    loan,
+                    node: arg,
+                });
+                dst
+            } else {
+                self.lower_expr_value(arg, allow_reborrow)
+            };
             if s != NONE {
-                arg_slots.push(s);
+                arg_slots.push((i, s));
             }
         }
-        for &s in &arg_slots {
+        for loan in two_phase_loans {
+            self.push_op(Op::ActivateTwoPhase { loan, node: expr });
+        }
+        for &(_, s) in &arg_slots {
             self.push_op(Op::UseSlot(s));
         }
 
@@ -2565,12 +2766,34 @@ impl<'a> Builder<'a> {
         if !is_mem_swap && ty_may_contain_borrow(self.world, expr_ty, 0) && !arg_slots.is_empty() {
             let is_ctor = matches!(res, Res::Def(d) if matches!(self.world.kind(d), DefKind::Struct | DefKind::Variant));
             let is_static_str = ty_is_str_ref_or_opt_str_ref(self.world, expr_ty);
+            let def_opt = match res {
+                Res::Def(d) => Some(d),
+                _ => None,
+            };
+            let ret_lifetimes = def_opt.and_then(|d| self.fn_def_ret_lifetimes(d));
             let out = self.new_slot();
             self.push_op(Op::ClearOrigin { dst: out });
-            for &s in &arg_slots {
+            for &(arg_idx, s) in &arg_slots {
                 if is_ctor {
                     self.push_op(Op::MergeOrigin { dst: out, src: s });
                 } else if !is_static_str {
+                    let arg_ty = self.ty_of(args[arg_idx]);
+                    let arg_is_closure = !arg_ty.is_none() && self.world.tys.kind(arg_ty) == K::Closure;
+                    if arg_is_closure && self.world.tys.kind(expr_ty) != K::Closure {
+                        continue;
+                    }
+                    if let Some((ref rls, ref param_ls)) = ret_lifetimes
+                        && !rls.is_empty()
+                    {
+                        if rls.iter().all(|l| l == "'static") {
+                            continue;
+                        }
+                        if let Some(pls) = param_ls.get(arg_idx)
+                            && !pls.iter().any(|pl| rls.iter().any(|rl| rl == pl))
+                        {
+                            continue;
+                        }
+                    }
                     self.push_op(Op::MergeNonLocalOrigin { dst: out, src: s });
                 }
             }
@@ -2604,7 +2827,7 @@ impl<'a> Builder<'a> {
                 if let Some(&dst) = args.first() {
                     let dst_ty = self.ty_of(dst);
                     let s = if !dst_ty.is_none() && self.world.tys.kind(dst_ty) == K::RefMut {
-                        self.lower_expr_value(dst, true)
+                        self.lower_expr_value(dst, Some(true))
                     } else {
                         self.lower_borrow_place(dst, true, false, 0, dst)
                     };
@@ -2625,7 +2848,7 @@ impl<'a> Builder<'a> {
             }
             6 => {
                 for &arg in args {
-                    let s = self.lower_expr_value(arg, false);
+                    let s = self.lower_expr_value(arg, None);
                     if s != NONE {
                         self.push_op(Op::UseSlot(s));
                     }
@@ -2634,7 +2857,7 @@ impl<'a> Builder<'a> {
             }
             12 => {
                 for &arg in args {
-                    let _ = self.lower_expr_value(arg, false);
+                    let _ = self.lower_expr_value(arg, None);
                 }
                 NONE
             }
@@ -2659,7 +2882,7 @@ impl<'a> Builder<'a> {
             let chain_slot = self.lower_iter_chain(chain);
             let mut arg_slots = Vec::new();
             for &arg in &args {
-                let s = self.lower_expr_value(arg, false);
+                let s = self.lower_expr_value(arg, None);
                 if s != NONE {
                     arg_slots.push(s);
                 }
@@ -2730,8 +2953,14 @@ impl<'a> Builder<'a> {
             self.lower_borrow_place(receiver, false, false, recv_adj.derefs, expr)
         } else {
             let recv_is_ref_mut = !recv_ty.is_none() && self.world.tys.kind(recv_ty) == K::RefMut;
-            let is_borrow_combinator = matches!(res, Res::Combinator(35 | 36 | 65 | 70) | Res::SliceEq(_) | Res::SliceTryInto(_));
-            let is_mut_combinator = matches!(res, Res::Combinator(20 | 21 | 22 | 23 | 31 | 32 | 33 | 34));
+            let is_borrow_combinator = matches!(
+                res,
+                Res::Combinator(30 | 35 | 36 | 65 | 70) | Res::SliceEq(_) | Res::SliceTryInto(_) | Res::AsChunks(_, false)
+            );
+            let is_mut_combinator = matches!(
+                res,
+                Res::Combinator(20 | 21 | 22 | 23 | 31 | 32 | 33 | 34 | 37) | Res::AsChunks(_, true)
+            );
             if is_borrow_combinator {
                 self.lower_borrow_place(receiver, false, false, recv_adj.derefs, expr)
             } else if is_mut_combinator {
@@ -2761,21 +2990,19 @@ impl<'a> Builder<'a> {
                         });
                         dst
                     } else {
-                        self.lower_expr_value(receiver, false)
+                        self.lower_expr_value(receiver, None)
                     }
                 } else {
-                    self.lower_expr_value(receiver, false)
+                    self.lower_expr_value(receiver, None)
                 }
             } else {
-                self.lower_expr_value(receiver, false)
+                self.lower_expr_value(receiver, None)
             }
         };
 
         let mut arg_slots: Vec<u32> = Vec::with_capacity(args.len());
         for (i, &arg) in args.iter().enumerate() {
-            let allow_reborrow = raw_params
-                .get(i + 1)
-                .is_some_and(|&pty| !pty.is_none() && self.world.tys.kind(pty).is_ref());
+            let allow_reborrow = raw_params.get(i + 1).and_then(|&pty| self.ref_reborrow_mode(pty));
             let s = self.lower_expr_value(arg, allow_reborrow);
             if s != NONE {
                 arg_slots.push(s);
@@ -2792,11 +3019,35 @@ impl<'a> Builder<'a> {
             self.push_op(Op::UseSlot(s));
         }
 
-        if ty_may_contain_borrow(self.world, expr_ty, 0) {
+        let is_owned_method = matches!(
+            method_name,
+            "clone" | "to_owned" | "to_vec" | "to_string" | "cloned" | "copied" | "into_owned"
+        );
+        if !is_owned_method && ty_may_contain_borrow(self.world, expr_ty, 0) {
             let known_borrow = is_known_borrowing_method(method_name);
             let is_str_ref = ty_is_str_ref_or_opt_str_ref(self.world, expr_ty);
+            let def_opt = match res {
+                Res::Def(d) => Some(d),
+                _ => None,
+            };
+            let ret_lifetimes = def_opt.and_then(|d| self.fn_def_ret_lifetimes(d));
+            let recv_inner_has_lifetime = !recv_ty.is_none()
+                && self.world.tys.kind(recv_ty) == K::RefMut
+                && ty_may_contain_borrow(self.world, self.world.tys.inner(recv_ty), 0);
+            let self_param_is_shared = raw_params
+                .first()
+                .is_some_and(|&pty| !pty.is_none() && self.world.tys.kind(pty) == K::Ref);
+            let ret_is_shared_ref = !expr_ty.is_none() && self.world.tys.kind(expr_ty) == K::Ref;
+            let skip_recv_for_outer_lifetime = !known_borrow && recv_inner_has_lifetime && self_param_is_shared && ret_is_shared_ref;
+            let skip_recv_by_sig = ret_lifetimes.as_ref().is_some_and(|(rls, param_ls)| {
+                !rls.is_empty()
+                    && (rls.iter().all(|l| l == "'static")
+                        || param_ls
+                            .first()
+                            .is_some_and(|pls| !pls.iter().any(|pl| rls.iter().any(|rl| rl == pl))))
+            });
             let mut out = NONE;
-            if recv_slot != NONE && (known_borrow || !is_str_ref) {
+            if recv_slot != NONE && !skip_recv_for_outer_lifetime && !skip_recv_by_sig && (known_borrow || !is_str_ref) {
                 out = self.new_slot();
                 self.push_op(Op::ClearOrigin { dst: out });
                 if known_borrow {
@@ -2820,12 +3071,170 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn collect_ty_lifetimes_in(src: Src<'_>, node: u32, out: &mut Vec<String>) {
+        if (node as usize) >= src.ast.kind.len() {
+            return;
+        }
+        for tok in src.lo(node)..src.hi(node) {
+            if src.tok(tok) == T::Lifetime {
+                let txt = src.text(tok);
+                if txt != "'_" && !out.iter().any(|s| s == txt) {
+                    out.push(txt.to_string());
+                }
+            }
+        }
+    }
+
+    fn fn_def_ret_lifetimes(&self, def: u32) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+        let node = *self.world.def_node.get(def as usize)?;
+        if node == NONE {
+            return None;
+        }
+        let src = if let Some(cf) = self.crate_files
+            && let Some(&fidx) = cf.def_file.get(&def)
+            && let Some(sf) = cf.files.get(fidx as usize)
+        {
+            sf.src()
+        } else {
+            self.src
+        };
+        if (node as usize) >= src.ast.kind.len() || src.kind(node) != N::ItemFn {
+            return None;
+        }
+        if !src
+            .keyword_ident(node, T::KwFn)
+            .is_some_and(|tok| src.ident(tok) == self.world.name(def))
+        {
+            return None;
+        }
+        let mut ret_ls = Vec::new();
+        let mut param_ls = Vec::new();
+        for c in src.children(node) {
+            match src.kind(c) {
+                N::Param | N::SelfParam => {
+                    let mut pls = Vec::new();
+                    Self::collect_ty_lifetimes_in(src, c, &mut pls);
+                    param_ls.push(pls);
+                }
+                N::RetTy => {
+                    Self::collect_ty_lifetimes_in(src, c, &mut ret_ls);
+                }
+                _ => {}
+            }
+        }
+        Some((ret_ls, param_ls))
+    }
+
     fn method_name(&self, expr: u32, receiver: u32) -> &'a str {
         let dot = self.src.hi(receiver);
         if dot + 1 < self.src.hi(expr) && self.src.tok(dot) == T::Dot {
             self.src.ident(dot + 1)
         } else {
             ""
+        }
+    }
+
+    fn collect_closure_field_places(
+        &self,
+        node: u32,
+        target_local: u32,
+        whole: &mut bool,
+        places: &mut Vec<(Place, bool)>,
+        in_mut_ctx: bool,
+    ) {
+        if *whole || (node as usize) >= self.src.ast.kind.len() {
+            return;
+        }
+        match self.src.kind(node) {
+            N::ExprField => {
+                if let Some(info) = self.extract_place(node, 0)
+                    && info.place.local == target_local
+                    && info.place.slice().iter().any(|p| matches!(p, Proj::Field(_)))
+                {
+                    let is_mut = in_mut_ctx || self.adj_of(node).autoref == 2;
+                    if let Some(existing) = places.iter_mut().find(|(p, _)| *p == info.place) {
+                        existing.1 |= is_mut;
+                    } else {
+                        places.push((info.place, is_mut));
+                    }
+                    self.collect_place_index_exprs(node, target_local, whole, places);
+                    return;
+                }
+                for c in self.src.children(node) {
+                    self.collect_closure_field_places(c, target_local, whole, places, false);
+                }
+            }
+            N::ExprPath => {
+                if let Res::Local(id) = self.res_of(node)
+                    && id == target_local
+                {
+                    *whole = true;
+                }
+            }
+            N::ExprRef => {
+                let lo = self.src.lo(node);
+                let is_mut = self.src.tok(lo + 1) == T::KwMut;
+                for c in self.src.children(node) {
+                    self.collect_closure_field_places(c, target_local, whole, places, is_mut);
+                }
+            }
+            N::ExprAssign | N::ExprAssignOp => {
+                let ch = self.src.children(node);
+                if let Some(&lhs) = ch.first() {
+                    self.collect_closure_field_places(lhs, target_local, whole, places, true);
+                }
+                for &c in ch.iter().skip(1) {
+                    self.collect_closure_field_places(c, target_local, whole, places, false);
+                }
+            }
+            N::ExprIndex => {
+                let ch = self.src.children(node);
+                if let Some(&base) = ch.first() {
+                    self.collect_closure_field_places(base, target_local, whole, places, in_mut_ctx);
+                }
+                for &c in ch.iter().skip(1) {
+                    self.collect_closure_field_places(c, target_local, whole, places, false);
+                }
+            }
+            N::ExprMethod => {
+                let ch = self.src.children(node);
+                if let Some(&recv) = ch.first() {
+                    let recv_mut = self.adj_of(recv).autoref == 2
+                        || matches!(
+                            self.res_of(node),
+                            Res::Combinator(20 | 21 | 22 | 23 | 31 | 32 | 33 | 34 | 37) | Res::AsChunks(_, true)
+                        );
+                    self.collect_closure_field_places(recv, target_local, whole, places, recv_mut);
+                }
+                for &c in ch.iter().skip(1) {
+                    self.collect_closure_field_places(c, target_local, whole, places, false);
+                }
+            }
+            _ => {
+                for c in self.src.children(node) {
+                    self.collect_closure_field_places(c, target_local, whole, places, false);
+                }
+            }
+        }
+    }
+
+    fn collect_place_index_exprs(&self, node: u32, target_local: u32, whole: &mut bool, places: &mut Vec<(Place, bool)>) {
+        match self.src.kind(node) {
+            N::ExprField | N::ExprParen | N::ExprUnary => {
+                if let Some(&base) = self.src.children(node).first() {
+                    self.collect_place_index_exprs(base, target_local, whole, places);
+                }
+            }
+            N::ExprIndex => {
+                let ch = self.src.children(node);
+                if let Some(&base) = ch.first() {
+                    self.collect_place_index_exprs(base, target_local, whole, places);
+                }
+                for &c in ch.iter().skip(1) {
+                    self.collect_closure_field_places(c, target_local, whole, places, false);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2837,6 +3246,7 @@ impl<'a> Builder<'a> {
         let Some(info) = self.world.closures.get(cid as usize) else {
             return NONE;
         };
+        let body = info.body;
         let mut out_slot = NONE;
         for cap in &info.captures {
             let local = cap.local;
@@ -2848,7 +3258,7 @@ impl<'a> Builder<'a> {
                             place: Place::local(local),
                             node: expr,
                         });
-                    } else {
+                    } else if !armed(Canary::BorrowckSkipsClosureMove) {
                         self.push_op(Op::Move {
                             place: Place::local(local),
                             node: expr,
@@ -2863,7 +3273,12 @@ impl<'a> Builder<'a> {
                     }
                 }
                 CaptureMode::ByRef => {
-                    if !loc_info.ty.is_none() && self.world.tys.kind(loc_info.ty) == K::Ref {
+                    if armed(Canary::BorrowckSkipsClosureRef) {
+                        continue;
+                    }
+                    let is_ref = !loc_info.ty.is_none() && self.world.tys.kind(loc_info.ty) == K::Ref;
+                    let is_ref_mut = !loc_info.ty.is_none() && self.world.tys.kind(loc_info.ty) == K::RefMut;
+                    if is_ref {
                         self.push_op(Op::Read {
                             place: Place::local(local),
                             node: expr,
@@ -2874,13 +3289,132 @@ impl<'a> Builder<'a> {
                         }
                         self.push_op(Op::MergeOrigin { dst: out_slot, src: local });
                     } else {
-                        let loan = self.alloc_loan(Place::local(local), Mutability::Mutable, false, false, local >= self.min_local);
+                        let mut whole = false;
+                        let mut field_places = Vec::new();
+                        self.collect_closure_field_places(body, local, &mut whole, &mut field_places, false);
+                        if !whole && !field_places.is_empty() {
+                            for (fplace, _) in field_places {
+                                let loan = self.alloc_loan(
+                                    fplace,
+                                    Mutability::Mutable,
+                                    false,
+                                    false,
+                                    !is_ref_mut && !self.is_captured_local(local),
+                                );
+                                let tmp = self.new_slot();
+                                if is_ref_mut {
+                                    self.push_op(Op::Reborrow {
+                                        dst: tmp,
+                                        src: local,
+                                        loan,
+                                        node: expr,
+                                    });
+                                } else {
+                                    self.push_op(Op::Borrow {
+                                        dst: tmp,
+                                        loan,
+                                        node: expr,
+                                    });
+                                }
+                                if out_slot == NONE {
+                                    out_slot = self.new_slot();
+                                    self.push_op(Op::ClearOrigin { dst: out_slot });
+                                }
+                                self.push_op(Op::MergeOrigin { dst: out_slot, src: tmp });
+                            }
+                        } else {
+                            let mut cap_place = Place::local(local);
+                            if is_ref_mut {
+                                cap_place.push(Proj::Deref);
+                            }
+                            let loan = self.alloc_loan(
+                                cap_place,
+                                Mutability::Mutable,
+                                false,
+                                false,
+                                !is_ref_mut && !self.is_captured_local(local),
+                            );
+                            let tmp = self.new_slot();
+                            if is_ref_mut {
+                                self.push_op(Op::Reborrow {
+                                    dst: tmp,
+                                    src: local,
+                                    loan,
+                                    node: expr,
+                                });
+                            } else {
+                                self.push_op(Op::Borrow {
+                                    dst: tmp,
+                                    loan,
+                                    node: expr,
+                                });
+                            }
+                            if out_slot == NONE {
+                                out_slot = self.new_slot();
+                                self.push_op(Op::ClearOrigin { dst: out_slot });
+                            }
+                            self.push_op(Op::MergeOrigin { dst: out_slot, src: tmp });
+                        }
+                    }
+                }
+                CaptureMode::ByMutRef => {
+                    if armed(Canary::BorrowckSkipsClosureRef) {
+                        continue;
+                    }
+                    let is_ref_mut = !loc_info.ty.is_none() && self.world.tys.kind(loc_info.ty) == K::RefMut;
+                    let mutability = if loc_info.mutable || is_ref_mut {
+                        Mutability::Mutable
+                    } else {
+                        Mutability::ImmutableLocal
+                    };
+                    let mut whole = false;
+                    let mut field_places = Vec::new();
+                    self.collect_closure_field_places(body, local, &mut whole, &mut field_places, false);
+                    if !whole && !field_places.is_empty() {
+                        for (fplace, fmut) in field_places {
+                            let loan = self.alloc_loan(fplace, mutability, fmut, false, !is_ref_mut && !self.is_captured_local(local));
+                            let tmp = self.new_slot();
+                            if is_ref_mut {
+                                self.push_op(Op::Reborrow {
+                                    dst: tmp,
+                                    src: local,
+                                    loan,
+                                    node: expr,
+                                });
+                            } else {
+                                self.push_op(Op::Borrow {
+                                    dst: tmp,
+                                    loan,
+                                    node: expr,
+                                });
+                            }
+                            if out_slot == NONE {
+                                out_slot = self.new_slot();
+                                self.push_op(Op::ClearOrigin { dst: out_slot });
+                            }
+                            self.push_op(Op::MergeOrigin { dst: out_slot, src: tmp });
+                        }
+                    } else {
+                        let mut cap_place = Place::local(local);
+                        if is_ref_mut {
+                            cap_place.push(Proj::Deref);
+                        }
+                        let loan = self.alloc_loan(cap_place, mutability, true, false, !is_ref_mut && !self.is_captured_local(local));
                         let tmp = self.new_slot();
-                        self.push_op(Op::Borrow {
-                            dst: tmp,
-                            loan,
-                            node: expr,
-                        });
+                        if is_ref_mut {
+                            self.push_op(Op::Reborrow {
+                                dst: tmp,
+                                src: local,
+                                loan,
+                                node: expr,
+                            });
+                        } else {
+                            self.push_op(Op::Borrow {
+                                dst: tmp,
+                                loan,
+                                node: expr,
+                            });
+                        }
                         if out_slot == NONE {
                             out_slot = self.new_slot();
                             self.push_op(Op::ClearOrigin { dst: out_slot });
@@ -2888,42 +3422,8 @@ impl<'a> Builder<'a> {
                         self.push_op(Op::MergeOrigin { dst: out_slot, src: tmp });
                     }
                 }
-                CaptureMode::ByMutRef => {
-                    let is_ref_mut = !loc_info.ty.is_none() && self.world.tys.kind(loc_info.ty) == K::RefMut;
-                    let mut cap_place = Place::local(local);
-                    if is_ref_mut {
-                        cap_place.push(Proj::Deref);
-                    }
-                    let mutability = if loc_info.mutable || is_ref_mut {
-                        Mutability::Mutable
-                    } else {
-                        Mutability::ImmutableLocal
-                    };
-                    let loan = self.alloc_loan(cap_place, mutability, true, false, !is_ref_mut && local >= self.min_local);
-                    let tmp = self.new_slot();
-                    if is_ref_mut {
-                        self.push_op(Op::Reborrow {
-                            dst: tmp,
-                            src: local,
-                            loan,
-                            node: expr,
-                        });
-                    } else {
-                        self.push_op(Op::Borrow {
-                            dst: tmp,
-                            loan,
-                            node: expr,
-                        });
-                    }
-                    if out_slot == NONE {
-                        out_slot = self.new_slot();
-                        self.push_op(Op::ClearOrigin { dst: out_slot });
-                    }
-                    self.push_op(Op::MergeOrigin { dst: out_slot, src: tmp });
-                }
             }
         }
-        let body = info.body;
         self.nested_closures.push((cid, body));
         out_slot
     }
@@ -3144,10 +3644,21 @@ fn step_live_back(op: &Op, cur: &mut [u64], num_slots: usize) {
         | Op::Move { .. }
         | Op::Mutate { .. }
         | Op::MutateTemp { .. }
-        | Op::ActivateTwoPhase { .. } => {}
+        | Op::ActivateTwoPhase { .. }
+        | Op::StorageDead { .. } => {}
     }
 }
 
+#[inline]
+fn mark_touched(slot: u32, touched: &mut Vec<u32>, mark: &mut [u32], epoch: u32) {
+    let idx = slot as usize;
+    if idx < mark.len() && mark[idx] != epoch {
+        mark[idx] = epoch;
+        touched.push(slot);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn analyze_cfg(
     world: &World,
     t: &Typeck,
@@ -3155,6 +3666,7 @@ fn analyze_cfg(
     loans: &[Loan],
     num_slots: usize,
     init_params: &[u32],
+    mut_ref_params: &[u32],
     errors: &mut Vec<BorrowError>,
 ) {
     let num_blocks = blocks.len();
@@ -3172,11 +3684,34 @@ fn analyze_cfg(
         }
     }
 
+    let mut local_moved_places: Vec<Vec<Place>> = vec![Vec::new(); num_locals];
+    if num_locals > 0 {
+        for &bb in &rpo {
+            for op in &blocks[bb as usize].ops {
+                if let Op::Move { place, .. } = *op
+                    && place.proj_len > 0
+                    && matches!(place.proj[0], Proj::Field(_))
+                    && (place.local as usize) < num_locals
+                {
+                    let list = &mut local_moved_places[place.local as usize];
+                    if list.len() < 64 && !list.contains(&place) {
+                        list.push(place);
+                    }
+                }
+            }
+        }
+    }
+
+    let dataflow_iters = if armed(Canary::BorrowckSkipsLoopBackedge) {
+        1
+    } else {
+        MAX_DATAFLOW_ITERS
+    };
     let mut live_in = vec![0u64; num_blocks * slot_words];
     let mut live_out = vec![0u64; num_blocks * slot_words];
     if num_slots > 0 && num_loans > 0 {
         let mut cur = vec![0u64; slot_words];
-        for _ in 0..MAX_DATAFLOW_ITERS {
+        for _ in 0..dataflow_iters {
             let mut changed = false;
             for &bb in rpo.iter().rev() {
                 let bi = bb as usize;
@@ -3207,30 +3742,107 @@ fn analyze_cfg(
         }
     }
 
-    let origin_block_words = num_slots * loan_words;
-    let mut origin_in = if num_loans > 0 {
-        vec![0u64; num_blocks * origin_block_words]
+    let mut cross_slots: Vec<u32> = Vec::new();
+    let mut slot_to_cross: Vec<u32> = if num_loans > 0 && num_slots > 0 {
+        vec![NONE; num_slots]
     } else {
         Vec::new()
     };
     if num_loans > 0 && num_slots > 0 {
-        let mut cur_orig = vec![0u64; origin_block_words];
-        let mut tmp_words = vec![0u64; loan_words];
-        for _ in 0..MAX_DATAFLOW_ITERS {
+        let mut any_live_in = vec![0u64; slot_words];
+        for &bb in &rpo {
+            let bi = bb as usize;
+            let s = &live_in[bi * slot_words..(bi + 1) * slot_words];
+            for (d, &w) in any_live_in.iter_mut().zip(s.iter()) {
+                *d |= w;
+            }
+        }
+        for (wi, &word) in any_live_in.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let slot = (wi << 6) + tz;
+                if slot < num_slots {
+                    slot_to_cross[slot] = cross_slots.len() as u32;
+                    cross_slots.push(slot as u32);
+                }
+                w &= w - 1;
+            }
+        }
+    }
+    let cross_count = cross_slots.len();
+    let origin_block_words = cross_count * loan_words;
+    let mut origin_in = if num_loans > 0 && cross_count > 0 {
+        vec![0u64; num_blocks * origin_block_words]
+    } else {
+        Vec::new()
+    };
+    let mut cur_orig = if num_loans > 0 && num_slots > 0 {
+        vec![0u64; num_slots * loan_words]
+    } else {
+        Vec::new()
+    };
+    let mut tmp_words = vec![0u64; loan_words];
+    let mut touched: Vec<u32> = Vec::new();
+    let mut touched_mark: Vec<u32> = if num_loans > 0 && num_slots > 0 {
+        vec![0u32; num_slots]
+    } else {
+        Vec::new()
+    };
+    let mut touch_gen: u32 = 0;
+
+    if num_loans > 0 && num_slots > 0 && cross_count > 0 {
+        for _ in 0..dataflow_iters {
             let mut changed = false;
             for &bb in &rpo {
                 let bi = bb as usize;
-                cur_orig.copy_from_slice(&origin_in[bi * origin_block_words..(bi + 1) * origin_block_words]);
+                touch_gen = touch_gen.wrapping_add(1);
+                if touch_gen == 0 {
+                    touched_mark.fill(0);
+                    touch_gen = 1;
+                }
+                touched.clear();
+                let in_live = &live_in[bi * slot_words..(bi + 1) * slot_words];
+                for (ci, &slot) in cross_slots.iter().enumerate() {
+                    if bit_test(in_live, slot as usize) {
+                        let src = &origin_in[(bi * cross_count + ci) * loan_words..(bi * cross_count + ci + 1) * loan_words];
+                        if src.iter().any(|&w| w != 0) {
+                            cur_orig[slot as usize * loan_words..(slot as usize + 1) * loan_words].copy_from_slice(src);
+                            mark_touched(slot, &mut touched, &mut touched_mark, touch_gen);
+                        }
+                    }
+                }
                 for op in &blocks[bi].ops {
-                    step_origin(op, &mut cur_orig, loan_words, num_slots, &non_local_loan_mask, &mut tmp_words);
+                    step_origin(
+                        op,
+                        &mut cur_orig,
+                        loan_words,
+                        num_slots,
+                        &non_local_loan_mask,
+                        &mut tmp_words,
+                        &mut touched,
+                        &mut touched_mark,
+                        touch_gen,
+                    );
                 }
                 for_each_succ(&blocks[bi].term, |s| {
                     let si = s as usize;
-                    let dst_slice = &mut origin_in[si * origin_block_words..(si + 1) * origin_block_words];
-                    if bits_or(dst_slice, &cur_orig) {
-                        changed = true;
+                    let succ_live = &live_in[si * slot_words..(si + 1) * slot_words];
+                    for &slot in &touched {
+                        let ci = slot_to_cross[slot as usize];
+                        if ci != NONE && bit_test(succ_live, slot as usize) {
+                            let src = &cur_orig[slot as usize * loan_words..(slot as usize + 1) * loan_words];
+                            let dst = &mut origin_in
+                                [(si * cross_count + ci as usize) * loan_words..(si * cross_count + ci as usize + 1) * loan_words];
+                            if bits_or(dst, src) {
+                                changed = true;
+                            }
+                        }
                     }
                 });
+                for &slot in &touched {
+                    cur_orig[slot as usize * loan_words..(slot as usize + 1) * loan_words].fill(0);
+                }
             }
             if !changed {
                 break;
@@ -3246,13 +3858,13 @@ fn analyze_cfg(
             }
         }
         let mut cur_init = vec![InitState::Unset; num_locals];
-        for _ in 0..MAX_DATAFLOW_ITERS {
+        for _ in 0..dataflow_iters {
             let mut changed = false;
             for &bb in &rpo {
                 let bi = bb as usize;
                 cur_init.copy_from_slice(&init_in[bi * num_locals..(bi + 1) * num_locals]);
                 for op in &blocks[bi].ops {
-                    step_init(op, &mut cur_init);
+                    step_init(op, &mut cur_init, &local_moved_places);
                 }
                 for_each_succ(&blocks[bi].term, |s| {
                     let si = s as usize;
@@ -3274,26 +3886,18 @@ fn analyze_cfg(
 
     let mut seen_errors: Vec<(BorrowErrorKind, u32)> = Vec::new();
     let mut cur_init = vec![InitState::Unset; num_locals];
-    let mut cur_orig = if num_loans > 0 {
-        vec![0u64; origin_block_words]
-    } else {
-        Vec::new()
-    };
-    let mut tmp_words = vec![0u64; loan_words];
     let mut active_loans = vec![0u64; loan_words];
+    let mut live_after_ops: Vec<u64> = Vec::new();
+    let mut cur_live = vec![0u64; slot_words];
 
     for &bb in &rpo {
         let bi = bb as usize;
         let ops = &blocks[bi].ops;
         let op_count = ops.len();
 
-        let mut live_after_ops = if num_loans > 0 && num_slots > 0 {
-            vec![0u64; op_count * slot_words]
-        } else {
-            Vec::new()
-        };
         if num_loans > 0 && num_slots > 0 && op_count > 0 {
-            let mut cur_live = live_out[bi * slot_words..(bi + 1) * slot_words].to_vec();
+            live_after_ops.resize(op_count * slot_words, 0);
+            cur_live.copy_from_slice(&live_out[bi * slot_words..(bi + 1) * slot_words]);
             for idx in (0..op_count).rev() {
                 live_after_ops[idx * slot_words..(idx + 1) * slot_words].copy_from_slice(&cur_live);
                 step_live_back(&ops[idx], &mut cur_live, num_slots);
@@ -3303,8 +3907,25 @@ fn analyze_cfg(
         if num_locals > 0 {
             cur_init.copy_from_slice(&init_in[bi * num_locals..(bi + 1) * num_locals]);
         }
-        if num_loans > 0 {
-            cur_orig.copy_from_slice(&origin_in[bi * origin_block_words..(bi + 1) * origin_block_words]);
+        if num_loans > 0 && num_slots > 0 {
+            touch_gen = touch_gen.wrapping_add(1);
+            if touch_gen == 0 {
+                touched_mark.fill(0);
+                touch_gen = 1;
+            }
+            touched.clear();
+            if cross_count > 0 {
+                let in_live = &live_in[bi * slot_words..(bi + 1) * slot_words];
+                for (ci, &slot) in cross_slots.iter().enumerate() {
+                    if bit_test(in_live, slot as usize) {
+                        let src = &origin_in[(bi * cross_count + ci) * loan_words..(bi * cross_count + ci + 1) * loan_words];
+                        if src.iter().any(|&w| w != 0) {
+                            cur_orig[slot as usize * loan_words..(slot as usize + 1) * loan_words].copy_from_slice(src);
+                            mark_touched(slot, &mut touched, &mut touched_mark, touch_gen);
+                        }
+                    }
+                }
+            }
         }
 
         for (idx, op) in ops.iter().enumerate() {
@@ -3333,7 +3954,10 @@ fn analyze_cfg(
 
             match *op {
                 Op::Read { place, node } => {
-                    if (place.local as usize) < num_locals && cur_init[place.local as usize].is_place_moved(&place) {
+                    if !armed(Canary::BorrowckSkipsUseAfterMove)
+                        && (place.local as usize) < num_locals
+                        && cur_init[place.local as usize].is_place_moved(&place, &local_moved_places[place.local as usize])
+                    {
                         push_err(
                             errors,
                             &mut seen_errors,
@@ -3343,7 +3967,7 @@ fn analyze_cfg(
                             format!("use of moved value `{}`", local_name(world, t, place.local)),
                         );
                     }
-                    if has_conflicting_loan(&active_loans, loans, &place, false, None) {
+                    if !armed(Canary::BorrowckSkipsReadWhileMut) && has_conflicting_loan(&active_loans, loans, &place, false, None) {
                         push_err(
                             errors,
                             &mut seen_errors,
@@ -3355,7 +3979,10 @@ fn analyze_cfg(
                     }
                 }
                 Op::Move { place, node } => {
-                    if (place.local as usize) < num_locals && cur_init[place.local as usize].is_place_moved(&place) {
+                    if !armed(Canary::BorrowckSkipsUseAfterMove)
+                        && (place.local as usize) < num_locals
+                        && cur_init[place.local as usize].is_place_moved(&place, &local_moved_places[place.local as usize])
+                    {
                         push_err(
                             errors,
                             &mut seen_errors,
@@ -3365,7 +3992,7 @@ fn analyze_cfg(
                             format!("use of moved value `{}`", local_name(world, t, place.local)),
                         );
                     }
-                    if has_conflicting_loan(&active_loans, loans, &place, true, None) {
+                    if !armed(Canary::BorrowckSkipsMoveWhileBorrowed) && has_conflicting_loan(&active_loans, loans, &place, true, None) {
                         push_err(
                             errors,
                             &mut seen_errors,
@@ -3378,7 +4005,10 @@ fn analyze_cfg(
                 }
                 Op::Borrow { loan, node, .. } | Op::Reborrow { loan, node, .. } => {
                     let info = loans[loan as usize];
-                    if (info.place.local as usize) < num_locals && cur_init[info.place.local as usize].is_place_moved(&info.place) {
+                    if !armed(Canary::BorrowckSkipsMoveBorrowCheck)
+                        && (info.place.local as usize) < num_locals
+                        && cur_init[info.place.local as usize].is_place_moved(&info.place, &local_moved_places[info.place.local as usize])
+                    {
                         push_err(
                             errors,
                             &mut seen_errors,
@@ -3388,7 +4018,11 @@ fn analyze_cfg(
                             format!("borrow of moved value `{}`", local_name(world, t, info.place.local)),
                         );
                     }
-                    if info.mutable && info.mutability != Mutability::Mutable {
+                    if info.mutable
+                        && info.mutability != Mutability::Mutable
+                        && !((info.mutability == Mutability::ImmutableLocal && armed(Canary::BorrowckSkipsMutateImmutableLocal))
+                            || (info.mutability == Mutability::ImmutableRef && armed(Canary::BorrowckSkipsMutateImmutableRef)))
+                    {
                         let msg = match info.mutability {
                             Mutability::ImmutableRef => format!(
                                 "cannot borrow `{}` as mutable, as it is behind a `&` reference",
@@ -3402,7 +4036,9 @@ fn analyze_cfg(
                         push_err(errors, &mut seen_errors, BorrowErrorKind::MutateImmutable, t.def, node, msg);
                     }
                     if info.two_phase {
-                        if has_conflicting_mut_loan(&active_loans, loans, &info.place, Some(loan)) {
+                        if !armed(Canary::BorrowckSkipsConflictingMut)
+                            && has_conflicting_mut_loan(&active_loans, loans, &info.place, Some(loan))
+                        {
                             push_err(
                                 errors,
                                 &mut seen_errors,
@@ -3415,7 +4051,9 @@ fn analyze_cfg(
                                 ),
                             );
                         }
-                    } else if has_conflicting_loan(&active_loans, loans, &info.place, info.mutable, Some(loan)) {
+                    } else if !(info.mutable && armed(Canary::BorrowckSkipsConflictingMut))
+                        && has_conflicting_loan(&active_loans, loans, &info.place, info.mutable, Some(loan))
+                    {
                         let msg = if info.mutable {
                             format!(
                                 "cannot borrow `{}` as mutable because it is already borrowed",
@@ -3447,11 +4085,18 @@ fn analyze_cfg(
                     }
                 }
                 Op::Assign {
-                    place, mutability, node, ..
+                    place,
+                    mutability,
+                    rhs_slot,
+                    node,
                 } => {
                     let first_init_of_immut =
                         place.proj_len == 0 && (place.local as usize) < num_locals && cur_init[place.local as usize] == InitState::Uninit;
-                    if mutability != Mutability::Mutable && !first_init_of_immut {
+                    if mutability != Mutability::Mutable
+                        && !first_init_of_immut
+                        && !((mutability == Mutability::ImmutableLocal && armed(Canary::BorrowckSkipsMutateImmutableLocal))
+                            || (mutability == Mutability::ImmutableRef && armed(Canary::BorrowckSkipsMutateImmutableRef)))
+                    {
                         let msg = match mutability {
                             Mutability::ImmutableRef => format!(
                                 "cannot assign to `{}` which is behind a `&` reference",
@@ -3461,7 +4106,7 @@ fn analyze_cfg(
                         };
                         push_err(errors, &mut seen_errors, BorrowErrorKind::MutateImmutable, t.def, node, msg);
                     }
-                    if has_conflicting_loan(&active_loans, loans, &place, true, None) {
+                    if !armed(Canary::BorrowckSkipsWriteWhileShared) && has_conflicting_loan(&active_loans, loans, &place, true, None) {
                         push_err(
                             errors,
                             &mut seen_errors,
@@ -3471,9 +4116,44 @@ fn analyze_cfg(
                             format!("cannot assign to `{}` because it is borrowed", local_name(world, t, place.local)),
                         );
                     }
+                    if !armed(Canary::BorrowckSkipsMutParamEscape)
+                        && num_loans > 0
+                        && place.proj_len > 0
+                        && place.proj[0] == Proj::Deref
+                        && rhs_slot != NONE
+                        && (rhs_slot as usize) < num_slots
+                        && mut_ref_params.contains(&place.local)
+                    {
+                        let oslice = &cur_orig[rhs_slot as usize * loan_words..(rhs_slot as usize + 1) * loan_words];
+                        for (wi, &word) in oslice.iter().enumerate() {
+                            let mut w = word;
+                            while w != 0 {
+                                let tz = w.trailing_zeros() as usize;
+                                let lid = (wi << 6) + tz;
+                                if lid < num_loans && loans[lid].from_local_stack {
+                                    push_err(
+                                        errors,
+                                        &mut seen_errors,
+                                        BorrowErrorKind::DanglingLocalRef,
+                                        t.def,
+                                        node,
+                                        format!(
+                                            "cannot store reference to local variable `{}` into parameter `{}`",
+                                            local_name(world, t, loans[lid].place.local),
+                                            local_name(world, t, place.local)
+                                        ),
+                                    );
+                                    break;
+                                }
+                                w &= w - 1;
+                            }
+                        }
+                    }
                 }
                 Op::Mutate { place, mutability, node } => {
-                    if (place.local as usize) < num_locals && cur_init[place.local as usize].is_place_moved(&place) {
+                    if (place.local as usize) < num_locals
+                        && cur_init[place.local as usize].is_place_moved(&place, &local_moved_places[place.local as usize])
+                    {
                         push_err(
                             errors,
                             &mut seen_errors,
@@ -3516,8 +4196,31 @@ fn analyze_cfg(
                         );
                     }
                 }
+                Op::StorageDead { local, node } => {
+                    if num_loans > 0 && !armed(Canary::BorrowckSkipsScopeEscape) {
+                        for (wi, &word) in active_loans.iter().enumerate() {
+                            let mut w = word;
+                            while w != 0 {
+                                let tz = w.trailing_zeros() as usize;
+                                let lid = (wi << 6) + tz;
+                                if lid < num_loans && loans[lid].from_local_stack && loans[lid].place.local == local {
+                                    push_err(
+                                        errors,
+                                        &mut seen_errors,
+                                        BorrowErrorKind::DanglingLocalRef,
+                                        t.def,
+                                        node,
+                                        format!("borrowed value `{}` does not live long enough", local_name(world, t, local)),
+                                    );
+                                    break;
+                                }
+                                w &= w - 1;
+                            }
+                        }
+                    }
+                }
                 Op::ReturnVal { slot, node } => {
-                    if num_loans > 0 && slot != NONE && (slot as usize) < num_slots {
+                    if num_loans > 0 && !armed(Canary::BorrowckSkipsDanglingReturn) && slot != NONE && (slot as usize) < num_slots {
                         let oslice = &cur_orig[slot as usize * loan_words..(slot as usize + 1) * loan_words];
                         for (wi, &word) in oslice.iter().enumerate() {
                             let mut w = word;
@@ -3553,16 +4256,31 @@ fn analyze_cfg(
             }
 
             if num_locals > 0 {
-                step_init(op, &mut cur_init);
+                step_init(op, &mut cur_init, &local_moved_places);
             }
-            if num_loans > 0 {
-                step_origin(op, &mut cur_orig, loan_words, num_slots, &non_local_loan_mask, &mut tmp_words);
+            if num_loans > 0 && num_slots > 0 {
+                step_origin(
+                    op,
+                    &mut cur_orig,
+                    loan_words,
+                    num_slots,
+                    &non_local_loan_mask,
+                    &mut tmp_words,
+                    &mut touched,
+                    &mut touched_mark,
+                    touch_gen,
+                );
+            }
+        }
+        if num_loans > 0 && num_slots > 0 {
+            for &slot in &touched {
+                cur_orig[slot as usize * loan_words..(slot as usize + 1) * loan_words].fill(0);
             }
         }
     }
 }
 
-fn step_init(op: &Op, cur: &mut [InitState]) {
+fn step_init(op: &Op, cur: &mut [InitState], local_moved_places: &[Vec<Place>]) {
     match *op {
         Op::DeclareUninit(l) => {
             if (l as usize) < cur.len() {
@@ -3578,9 +4296,12 @@ fn step_init(op: &Op, cur: &mut [InitState]) {
             if (place.local as usize) < cur.len() {
                 if place.proj_len == 0 {
                     cur[place.local as usize] = InitState::Moved;
-                } else if let Proj::Field(f) = place.proj[0] {
-                    if f < 64 {
-                        let bit = 1u64 << f;
+                } else if matches!(place.proj[0], Proj::Field(_)) {
+                    let list = &local_moved_places[place.local as usize];
+                    if let Some(pos) = list.iter().position(|p| *p == place)
+                        && pos < 64
+                    {
+                        let bit = 1u64 << pos;
                         cur[place.local as usize] = match cur[place.local as usize] {
                             InitState::Init | InitState::Unset => InitState::PartialMoved(bit),
                             InitState::PartialMoved(m) => InitState::PartialMoved(m | bit),
@@ -3595,12 +4316,21 @@ fn step_init(op: &Op, cur: &mut [InitState]) {
         Op::Assign { place, .. } if (place.local as usize) < cur.len() => {
             if place.proj_len == 0 {
                 cur[place.local as usize] = InitState::Init;
-            } else if place.proj_len == 1
-                && let Proj::Field(f) = place.proj[0]
-                && f < 64
+            } else if matches!(place.proj[0], Proj::Field(_))
                 && let InitState::PartialMoved(m) = cur[place.local as usize]
             {
-                let next = m & !(1u64 << f);
+                let list = &local_moved_places[place.local as usize];
+                let mut next = m;
+                let mut rem = m;
+                while rem != 0 {
+                    let pos = rem.trailing_zeros() as usize;
+                    if let Some(mp) = list.get(pos)
+                        && place_is_prefix_of(&place, mp)
+                    {
+                        next &= !(1u64 << pos);
+                    }
+                    rem &= rem - 1;
+                }
                 cur[place.local as usize] = if next == 0 {
                     InitState::Init
                 } else {
@@ -3612,24 +4342,37 @@ fn step_init(op: &Op, cur: &mut [InitState]) {
     }
 }
 
-fn step_origin(op: &Op, cur: &mut [u64], loan_words: usize, num_slots: usize, non_local_mask: &[u64], tmp: &mut [u64]) {
+#[allow(clippy::too_many_arguments)]
+fn step_origin(
+    op: &Op,
+    cur: &mut [u64],
+    loan_words: usize,
+    num_slots: usize,
+    non_local_mask: &[u64],
+    tmp: &mut [u64],
+    touched: &mut Vec<u32>,
+    touched_mark: &mut [u32],
+    epoch: u32,
+) {
     match *op {
         Op::Borrow { dst, loan, .. } => {
             if dst != NONE && (dst as usize) < num_slots {
                 let d = &mut cur[dst as usize * loan_words..(dst as usize + 1) * loan_words];
                 d.fill(0);
                 bit_set(d, loan as usize);
+                mark_touched(dst, touched, touched_mark, epoch);
             }
         }
         Op::Reborrow { dst, src, loan, .. } => {
             if dst != NONE && (dst as usize) < num_slots {
-                if src != NONE && (src as usize) < num_slots {
+                if src != NONE && (src as usize) < num_slots && !armed(Canary::BorrowckBreaksReborrowOrigin) {
                     tmp.copy_from_slice(&cur[src as usize * loan_words..(src as usize + 1) * loan_words]);
                 } else {
                     tmp.fill(0);
                 }
                 bit_set(tmp, loan as usize);
                 cur[dst as usize * loan_words..(dst as usize + 1) * loan_words].copy_from_slice(tmp);
+                mark_touched(dst, touched, touched_mark, epoch);
             }
         }
         Op::SetOrigin { dst, src } => {
@@ -3637,6 +4380,9 @@ fn step_origin(op: &Op, cur: &mut [u64], loan_words: usize, num_slots: usize, no
                 if src != NONE && (src as usize) < num_slots {
                     tmp.copy_from_slice(&cur[src as usize * loan_words..(src as usize + 1) * loan_words]);
                     cur[dst as usize * loan_words..(dst as usize + 1) * loan_words].copy_from_slice(tmp);
+                    if tmp.iter().any(|&w| w != 0) {
+                        mark_touched(dst, touched, touched_mark, epoch);
+                    }
                 } else {
                     cur[dst as usize * loan_words..(dst as usize + 1) * loan_words].fill(0);
                 }
@@ -3645,15 +4391,20 @@ fn step_origin(op: &Op, cur: &mut [u64], loan_words: usize, num_slots: usize, no
         Op::MergeOrigin { dst, src } => {
             if dst != NONE && src != NONE && (dst as usize) < num_slots && (src as usize) < num_slots {
                 tmp.copy_from_slice(&cur[src as usize * loan_words..(src as usize + 1) * loan_words]);
-                let d = &mut cur[dst as usize * loan_words..(dst as usize + 1) * loan_words];
-                bits_or(d, tmp);
+                if tmp.iter().any(|&w| w != 0) {
+                    let d = &mut cur[dst as usize * loan_words..(dst as usize + 1) * loan_words];
+                    bits_or(d, tmp);
+                    mark_touched(dst, touched, touched_mark, epoch);
+                }
             }
         }
         Op::MergeNonLocalOrigin { dst, src } => {
             if dst != NONE && src != NONE && (dst as usize) < num_slots && (src as usize) < num_slots {
                 tmp.copy_from_slice(&cur[src as usize * loan_words..(src as usize + 1) * loan_words]);
                 let d = &mut cur[dst as usize * loan_words..(dst as usize + 1) * loan_words];
-                bits_or_masked(d, tmp, non_local_mask);
+                if bits_or_masked(d, tmp, non_local_mask) {
+                    mark_touched(dst, touched, touched_mark, epoch);
+                }
             }
         }
         Op::ClearOrigin { dst } => {
@@ -3666,13 +4417,19 @@ fn step_origin(op: &Op, cur: &mut [u64], loan_words: usize, num_slots: usize, no
                 if rhs_slot != NONE && (rhs_slot as usize) < num_slots {
                     tmp.copy_from_slice(&cur[rhs_slot as usize * loan_words..(rhs_slot as usize + 1) * loan_words]);
                     cur[place.local as usize * loan_words..(place.local as usize + 1) * loan_words].copy_from_slice(tmp);
+                    if tmp.iter().any(|&w| w != 0) {
+                        mark_touched(place.local, touched, touched_mark, epoch);
+                    }
                 } else {
                     cur[place.local as usize * loan_words..(place.local as usize + 1) * loan_words].fill(0);
                 }
             } else if rhs_slot != NONE && (rhs_slot as usize) < num_slots {
                 tmp.copy_from_slice(&cur[rhs_slot as usize * loan_words..(rhs_slot as usize + 1) * loan_words]);
-                let d = &mut cur[place.local as usize * loan_words..(place.local as usize + 1) * loan_words];
-                bits_or(d, tmp);
+                if tmp.iter().any(|&w| w != 0) {
+                    let d = &mut cur[place.local as usize * loan_words..(place.local as usize + 1) * loan_words];
+                    bits_or(d, tmp);
+                    mark_touched(place.local, touched, touched_mark, epoch);
+                }
             }
         }
         _ => {}
@@ -3749,7 +4506,31 @@ fn resolve_body_block(src: Src<'_>, t: &Typeck, body_root: u32) -> u32 {
     }
 }
 
-fn check_closure_body(world: &World, src: Src<'_>, t: &Typeck, copy_cache: &CopyCache, cid: u32, body: u32, errors: &mut Vec<BorrowError>) {
+fn collect_mut_ref_borrow_params(world: &World, t: &Typeck, params: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &p in params {
+        if let Some(loc) = t.locals.get(p as usize)
+            && !loc.ty.is_none()
+            && world.tys.kind(loc.ty) == K::RefMut
+            && ty_may_contain_borrow(world, world.tys.inner(loc.ty), 0)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_closure_body(
+    world: &World,
+    src: Src<'_>,
+    crate_files: Option<&CrateFiles<'_>>,
+    t: &Typeck,
+    copy_cache: &CopyCache,
+    cid: u32,
+    body: u32,
+    errors: &mut Vec<BorrowError>,
+) {
     let Some(info) = world.closures.get(cid as usize) else {
         return;
     };
@@ -3757,15 +4538,16 @@ fn check_closure_body(world: &World, src: Src<'_>, t: &Typeck, copy_cache: &Copy
     for &pnode in &info.param_nodes {
         collect_param_locals(src, t, pnode, &mut param_locals);
     }
-    let min_local = param_locals.iter().copied().min().unwrap_or(t.locals.len() as u32);
-    for cap in &info.captures {
-        param_locals.push(cap.local);
+    let mut_ref_params = collect_mut_ref_borrow_params(world, t, &param_locals);
+    let captured_locals: Vec<u32> = info.captures.iter().map(|c| c.local).collect();
+    for &cap in &captured_locals {
+        param_locals.push(cap);
     }
-    let mut builder = Builder::new(world, src, t, copy_cache, t.def, min_local);
+    let mut builder = Builder::new(world, src, crate_files, t, copy_cache, t.def, captured_locals);
     let tail_slot = if src.kind(body) == N::Block {
         builder.lower_block(body, true)
     } else {
-        builder.lower_expr_value(body, false)
+        builder.lower_expr_value(body, None)
     };
     if tail_slot != NONE {
         builder.push_op(Op::ReturnVal {
@@ -3782,29 +4564,38 @@ fn check_closure_body(world: &World, src: Src<'_>, t: &Typeck, copy_cache: &Copy
         &builder.loans,
         builder.next_slot as usize,
         &param_locals,
+        &mut_ref_params,
         errors,
     );
     for (ncid, nbody) in nested {
-        check_closure_body(world, src, t, copy_cache, ncid, nbody, errors);
+        check_closure_body(world, src, crate_files, t, copy_cache, ncid, nbody, errors);
     }
 }
 
 pub fn check_body(world: &World, src: Src<'_>, t: &Typeck, body_root: u32) -> Vec<BorrowError> {
     let copy_cache = CopyCache::new(world);
-    check_body_with_cache(world, src, t, body_root, &copy_cache)
+    check_body_with_cache(world, src, None, t, body_root, &copy_cache)
 }
 
-fn check_body_with_cache(world: &World, src: Src<'_>, t: &Typeck, body_root: u32, copy_cache: &CopyCache) -> Vec<BorrowError> {
+fn check_body_with_cache(
+    world: &World,
+    src: Src<'_>,
+    crate_files: Option<&CrateFiles<'_>>,
+    t: &Typeck,
+    body_root: u32,
+    copy_cache: &CopyCache,
+) -> Vec<BorrowError> {
     let block = resolve_body_block(src, t, body_root);
     let mut param_locals = Vec::new();
     for &pnode in &t.params {
         collect_param_locals(src, t, pnode, &mut param_locals);
     }
-    let mut builder = Builder::new(world, src, t, copy_cache, t.def, 0);
+    let mut_ref_params = collect_mut_ref_borrow_params(world, t, &param_locals);
+    let mut builder = Builder::new(world, src, crate_files, t, copy_cache, t.def, Vec::new());
     let tail_slot = if (block as usize) < src.ast.kind.len() && src.kind(block) == N::Block {
         builder.lower_block(block, true)
     } else {
-        builder.lower_expr_value(block, false)
+        builder.lower_expr_value(block, None)
     };
     if tail_slot != NONE {
         builder.push_op(Op::ReturnVal {
@@ -3822,16 +4613,22 @@ fn check_body_with_cache(world: &World, src: Src<'_>, t: &Typeck, body_root: u32
         &builder.loans,
         builder.next_slot as usize,
         &param_locals,
+        &mut_ref_params,
         &mut errors,
     );
     for (cid, cbody) in nested {
-        check_closure_body(world, src, t, copy_cache, cid, cbody, &mut errors);
+        check_closure_body(world, src, crate_files, t, copy_cache, cid, cbody, &mut errors);
     }
     errors
 }
 
 pub fn check_world_bodies(world: &World, files: &[SourceFile], checked: &[Typeck]) -> Vec<BorrowError> {
     let copy_cache = CopyCache::new(world);
+    let mut def_file = std::collections::BTreeMap::new();
+    for t in checked {
+        def_file.insert(t.def, t.file);
+    }
+    let crate_files = CrateFiles { files, def_file };
     let mut order: Vec<usize> = (0..checked.len()).collect();
     order.sort_by_key(|&i| checked[i].def);
     let mut all = Vec::new();
@@ -3840,7 +4637,7 @@ pub fn check_world_bodies(world: &World, files: &[SourceFile], checked: &[Typeck
         let Some(sf) = files.get(t.file as usize) else {
             continue;
         };
-        let mut errs = check_body_with_cache(world, sf.src(), t, t.body, &copy_cache);
+        let mut errs = check_body_with_cache(world, sf.src(), Some(&crate_files), t, t.body, &copy_cache);
         all.append(&mut errs);
     }
     all
@@ -3848,6 +4645,11 @@ pub fn check_world_bodies(world: &World, files: &[SourceFile], checked: &[Typeck
 
 pub fn check_world_body_slots(world: &World, files: &[SourceFile], checked: &[Option<Typeck>]) -> Vec<BorrowError> {
     let copy_cache = CopyCache::new(world);
+    let mut def_file = std::collections::BTreeMap::new();
+    for t in checked.iter().flatten() {
+        def_file.insert(t.def, t.file);
+    }
+    let crate_files = CrateFiles { files, def_file };
     let mut order: Vec<usize> = checked
         .iter()
         .enumerate()
@@ -3860,7 +4662,7 @@ pub fn check_world_body_slots(world: &World, files: &[SourceFile], checked: &[Op
         let Some(sf) = files.get(t.file as usize) else {
             continue;
         };
-        let mut errs = check_body_with_cache(world, sf.src(), t, t.body, &copy_cache);
+        let mut errs = check_body_with_cache(world, sf.src(), Some(&crate_files), t, t.body, &copy_cache);
         all.append(&mut errs);
     }
     all

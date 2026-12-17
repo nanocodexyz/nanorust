@@ -438,6 +438,27 @@ fn object_entries<'a>(object: &Object<'a>) -> Result<Vec<Entry<'a>>, LinkError> 
     let raw_syms = object.symtab.as_chunks::<{ elf::SYM_BYTES }>().0;
     let strtab = object.strtab;
     let mut entries = Vec::with_capacity((count - object.first_global) as usize);
+    let local_end = first.min(raw_syms.len());
+    if local_end > 1 {
+        for (idx, raw) in raw_syms[1..local_end].iter().enumerate() {
+            let symbol = (idx + 1) as u32;
+            let raw_sh = u16::from_le_bytes([raw[6], raw[7]]) as u32;
+            if raw_sh == elf::SHN_UNDEF || raw_sh == (elf::SHN_COMMON & 0xffff) {
+                continue;
+            }
+            let name_off = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            let name = elf::cstr(strtab, name_off).unwrap_or(b"");
+            if name.starts_with(b"__nr_oc_") {
+                entries.push(Entry {
+                    hash: symbol_hash(name, b""),
+                    name,
+                    version: b"",
+                    symbol,
+                    kind: ENTRY_DEFINED | ENTRY_WEAK,
+                });
+            }
+        }
+    }
     for (offset, raw) in raw_syms[first..].iter().enumerate() {
         let binding = raw[4] >> 4;
         if binding == elf::STB_LOCAL {
@@ -2089,7 +2110,9 @@ impl<'a> Linker<'a> {
             let file_parsed = &parsed[file];
             let mut globals = vec![u32::MAX; (object.symbol_count() - object.first_global) as usize];
             for (at, entry) in file_parsed.entries.iter().enumerate() {
-                globals[(entry.symbol - object.first_global) as usize] = bases[shard_of(entry.hash)] + ids[file][at];
+                if entry.symbol >= object.first_global {
+                    globals[(entry.symbol - object.first_global) as usize] = bases[shard_of(entry.hash)] + ids[file][at];
+                }
             }
             object.globals = globals;
         });

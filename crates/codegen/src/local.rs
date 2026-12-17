@@ -13,7 +13,7 @@ const PIN_WEIGHT_SAVED_MIN: u32 = 4;
 const USE_HINT_DISTANCE_MAX: u32 = 16;
 const LOCAL_REGISTERS_MIN: usize = 8;
 const LOCAL_REGISTERS_MARGIN: usize = 2;
-const LOCAL_SCRATCH_POOL_MAX_BYTES: usize = 8 * 1024 * 1024;
+const LOCAL_SCRATCH_POOL_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct LocalVReg {
@@ -129,7 +129,7 @@ impl LocalScratch {
     }
 }
 
-const LOCAL_SCRATCH_POOL_CAP_MAX: usize = 4;
+const LOCAL_SCRATCH_POOL_CAP_MAX: usize = 2;
 
 #[inline(always)]
 fn ensure_cap<T>(v: &mut Vec<T>, need: usize, floor: usize) {

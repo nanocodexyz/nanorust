@@ -76,6 +76,28 @@ impl Hasher for FxHasher {
     }
 }
 
+pub fn has_avx512(features: u64) -> bool {
+    const REQ: u64 = nanorust_ir::features::AVX2
+        | nanorust_ir::features::FMA
+        | nanorust_ir::features::BMI1
+        | nanorust_ir::features::BMI2
+        | nanorust_ir::features::LZCNT
+        | nanorust_ir::features::POPCNT;
+    if (features & REQ) != REQ {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
 pub const BLOCK_NONE: u32 = u32::MAX;
 const INST_ABSORBED: u8 = 1 << 0;
 const INST_FOLDED_LOAD: u8 = 1 << 1;
@@ -415,6 +437,7 @@ pub struct LowerScratch {
     pub(crate) table_pool: Vec<Vec<u32>>,
     pub(crate) switch_targets: Vec<(u32, u32)>,
     pub(crate) rmw_stores: Vec<(u32, crate::inst::AluOp, Value)>,
+    pub(crate) dual_select_skip: Option<Inst>,
     pub(crate) coalesced_stores: Vec<(u32, i32, u8, i32)>,
     pub constants: Vec<u128>,
     pub constants256: Vec<u128>,
@@ -425,7 +448,7 @@ pub struct LowerScratch {
     pub param_noalias: Vec<(VReg, u32)>,
     pub(crate) dom_valid: bool,
     pub(crate) layout_pos: Vec<u32>,
-    dom_rpo: Vec<u32>,
+    pub(crate) dom_rpo: Vec<u32>,
     dom_rpo_pos: Vec<u32>,
     dom_idom: Vec<u32>,
     dom_preds_start: Vec<u32>,
@@ -2645,6 +2668,7 @@ impl<'a> Lower<'a> {
         self.s.deferred_sunk.clear();
         self.s.recent_stores.clear();
         self.s.rmw_stores.clear();
+        self.s.dual_select_skip = None;
         self.s.coalesced_stores.clear();
         self.s.coalesced_copies.clear();
         self.s.coalesced_zero_fills.clear();
@@ -2678,9 +2702,37 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let mut deferred_select: Option<Inst> = None;
         for (index, inst) in insts.iter().enumerate() {
             if !self.s.sunk_to_block.is_empty() && self.s.sunk_to_block[inst.index()] != BLOCK_NONE {
                 continue;
+            }
+            if let Some(prev_sel) = deferred_select.take() {
+                self.inst_index = index;
+                self.next_inst = insts.get(index + 1).copied();
+                self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
+                self.lower_inst(*inst)?;
+                self.lower_inst(prev_sel)?;
+                continue;
+            }
+            if !crate::lower::has_avx512(self.features)
+                && let Some(&next_i) = insts.get(index + 1)
+                && (self.s.sunk_to_block.is_empty() || self.s.sunk_to_block[next_i.index()] == BLOCK_NONE)
+                && let (InstData::Select { args: a0 }, InstData::Select { args: a1 }) = (body.insts[*inst], body.insts[next_i])
+                && body.resolve(a0[0]) == body.resolve(a1[0])
+            {
+                let r0 = body.inst_results(*inst)[0];
+                let is_blk_param = |v: Value| matches!(body.values[body.resolve(v)].def, ValueDef::Param(b, _) if b == block);
+                if body.resolve(a1[1]) != r0
+                    && body.resolve(a1[2]) != r0
+                    && !is_blk_param(a0[1])
+                    && is_blk_param(a0[2])
+                    && is_blk_param(a1[1])
+                    && !is_blk_param(a1[2])
+                {
+                    deferred_select = Some(*inst);
+                    continue;
+                }
             }
             self.inst_index = index;
             self.next_inst = insts.get(index + 1).copied();
@@ -4067,6 +4119,9 @@ impl<'a> Lower<'a> {
     }
 
     fn sinks_to_terminator(&self, inst: Inst, terminator: Inst) -> bool {
+        if self.s.avx2.active && self.s.avx2.inst_action[inst.index()] != crate::lower_avx2::InstAction::Normal {
+            return false;
+        }
         let InstData::Binary {
             op: nanorust_ir::BinaryOp::Iadd,
             args,

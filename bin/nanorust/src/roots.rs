@@ -157,18 +157,13 @@ impl Roots {
 
     pub fn held_in(&self, bytes: &[u8], held: &mut [bool; Root::COUNT]) {
         let skip_home = nanorust_sim_core::armed(nanorust_sim_core::Canary::RootsHeldSkipsHome);
-        let mut index = 0usize;
-        while let Some(offset) = bytes[index..].iter().position(|byte| *byte == b'/') {
-            let at = index + offset;
-            for (root, path) in &self.entries {
-                if skip_home && *root == Root::Home {
-                    continue;
-                }
-                if bytes[at..].starts_with(path.as_bytes()) {
-                    held[*root as usize] = true;
-                }
+        for (root, path) in &self.entries {
+            if (skip_home && *root == Root::Home) || held[*root as usize] {
+                continue;
             }
-            index = at + 1;
+            if contains_bmh(bytes, path.as_bytes()) {
+                held[*root as usize] = true;
+            }
         }
     }
 }
@@ -182,6 +177,35 @@ pub fn at_root(bytes: &[u8], index: usize, path: &str) -> bool {
         return true;
     }
     end == bytes.len() || !path_byte(bytes[end]) || bytes[end] == b'/'
+}
+
+fn contains_bmh(haystack: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    if haystack.len() < nlen {
+        return false;
+    }
+    if nlen == 1 {
+        return haystack.contains(&needle[0]);
+    }
+    let last = nlen - 1;
+    let last_byte = needle[last];
+    let mut skip = [nlen; 256];
+    for (idx, &byte) in needle[..last].iter().enumerate() {
+        skip[usize::from(byte)] = last - idx;
+    }
+    let mut pos = 0usize;
+    let limit = haystack.len() - nlen;
+    while pos <= limit {
+        let tail = haystack[pos + last];
+        if tail == last_byte && haystack[pos..pos + last] == needle[..last] {
+            return true;
+        }
+        pos += skip[usize::from(tail)];
+    }
+    false
 }
 
 pub fn option_prefix(bytes: &[u8], index: usize) -> bool {

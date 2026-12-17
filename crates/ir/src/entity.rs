@@ -8,11 +8,13 @@ macro_rules! entity {
         impl $name {
             pub const PREFIX: &'static str = $prefix;
 
+            #[inline(always)]
             pub fn new(index: usize) -> $name {
                 assert!(index < u32::MAX as usize, "entity index overflow");
                 $name(index as u32)
             }
 
+            #[inline(always)]
             pub fn index(self) -> usize {
                 self.0 as usize
             }

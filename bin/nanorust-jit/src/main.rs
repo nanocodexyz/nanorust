@@ -8,7 +8,7 @@ mod worker;
 use cases::{GeneratedCase, generate_op_coverage_cases, generate_random_module};
 use nanorust_interp::{BasicHost, Interp};
 use nanorust_ir::{Module, Type, decode_module, parse_module};
-use nanorust_jit::{ARENA_BYTES_DEFAULT, ElfModule, Engine, JitConfig, Tier};
+use nanorust_jit::{ARENA_BYTES_DEFAULT, ElfModule, Engine, JitConfig, MappedFile, Tier};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -276,11 +276,11 @@ fn cmd_run_elf(args: &[String]) -> Result<(), String> {
     if obj_paths.is_empty() {
         return Err("run-elf requires at least one .o file".to_string());
     }
-    let mut buffers = Vec::with_capacity(obj_paths.len());
+    let mut mapped = Vec::with_capacity(obj_paths.len());
     for path in &obj_paths {
-        buffers.push(fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?);
+        mapped.push(MappedFile::open(std::path::Path::new(path)).map_err(|e| format!("failed to read {path}: {e}"))?);
     }
-    let slices: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+    let slices: Vec<&[u8]> = mapped.iter().map(MappedFile::as_bytes).collect();
     let t0 = Instant::now();
     let loaded = ElfModule::load_objects(&slices, &BTreeMap::new()).map_err(|e| format!("elf load failed: {e}"))?;
     let load_us = t0.elapsed().as_secs_f64() * 1e6;

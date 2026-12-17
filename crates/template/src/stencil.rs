@@ -285,7 +285,7 @@ pub fn chain_in(shape: Shape, a: usize, b: usize) -> bool {
         | Shape::Overflow
         | Shape::OverflowFlags => true,
         Shape::Load | Shape::StoreImm => a < 2,
-        Shape::IcmpImm | Shape::IcmpImmFlags | Shape::IcmpImm8 | Shape::IcmpImmFlags8 => b >= 2,
+        Shape::IcmpImm | Shape::IcmpImmFlags | Shape::IcmpImm8 | Shape::IcmpImmFlags8 => true,
         Shape::Shift | Shape::ShiftImm => a == 0 || a >= 3 || b >= 2,
         Shape::Div | Shape::MulHi => b >= 2,
         _ => false,

@@ -19,11 +19,13 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 }
 
 #[inline]
-fn read_cstr_bytes(bytes: &[u8], off: usize) -> Option<&[u8]> {
+fn read_cstr_bytes(bytes: &[u8], off: usize, all_ascii: bool) -> Option<&[u8]> {
     let rest = bytes.get(off..)?;
     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
     let slice = &rest[..end];
-    std::str::from_utf8(slice).ok()?;
+    if !all_ascii && !slice.is_ascii() {
+        std::str::from_utf8(slice).ok()?;
+    }
     Some(slice)
 }
 
@@ -66,6 +68,7 @@ fn extract_elf64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
         let Some(str_idx) = read_u32_le(bytes, hdr + 40).map(|v| v as usize) else {
             continue;
         };
+        let sh_info = read_u32_le(bytes, hdr + 44).map(|v| v as usize).unwrap_or(0);
         let Some(entsize) = read_u64_le(bytes, hdr + 56).map(|v| v as usize) else {
             continue;
         };
@@ -82,9 +85,11 @@ fn extract_elf64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
         let Some(strtab) = bytes.get(str_off..str_off.saturating_add(str_size)) else {
             continue;
         };
+        let strtab_ascii = strtab.is_ascii();
         let count = sym_size / entsize;
-        out.reserve(count);
-        for s in 0..count {
+        let start = sh_info.min(count);
+        out.reserve(count - start);
+        for s in start..count {
             let off = sym_off + s * entsize;
             let Some(st_name) = read_u32_le(bytes, off).map(|v| v as usize) else {
                 break;
@@ -99,7 +104,7 @@ fn extract_elf64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
             if st_name == 0 || st_shndx == 0 || (bind != 1 && bind != 2) {
                 continue;
             }
-            if let Some(name) = read_cstr_bytes(strtab, st_name)
+            if let Some(name) = read_cstr_bytes(strtab, st_name, strtab_ascii)
                 && !name.is_empty()
             {
                 out.push(name);
@@ -144,6 +149,7 @@ fn extract_macho64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
                 break;
             };
             if let Some(strtab) = bytes.get(stroff..stroff.saturating_add(strsize)) {
+                let strtab_ascii = strtab.is_ascii();
                 out.reserve(nsyms);
                 for s in 0..nsyms {
                     let ent = symoff + s * 16;
@@ -160,7 +166,7 @@ fn extract_macho64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
                         && !is_stab
                         && kind != 0
                         && n_strx != 0
-                        && let Some(name) = read_cstr_bytes(strtab, n_strx)
+                        && let Some(name) = read_cstr_bytes(strtab, n_strx, strtab_ascii)
                         && !name.is_empty()
                     {
                         out.push(name);
@@ -304,19 +310,60 @@ pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
 }
 
 pub fn write_rlib_to_file(path: &std::path::Path, crate_name: &str, obj_bytes: &[u8]) -> std::io::Result<usize> {
-    use std::io::Write;
+    use std::io::{IoSlice, Write};
     let mut prefix = Vec::new();
     let total = build_rlib_prefix(crate_name, obj_bytes, &mut prefix);
     let mut file = std::fs::File::create(path)?;
-    file.write_all(&prefix)?;
-    file.write_all(obj_bytes)?;
-    if obj_bytes.len() & 1 == 1 {
-        file.write_all(b"\n")?;
+    let pad: &[u8] = if obj_bytes.len() & 1 == 1 { b"\n" } else { b"" };
+    let mut parts: [&[u8]; 3] = [&prefix, obj_bytes, pad];
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        if parts[idx].is_empty() {
+            idx += 1;
+            continue;
+        }
+        let mut iov = [IoSlice::new(&[]), IoSlice::new(&[]), IoSlice::new(&[])];
+        let mut count = 0usize;
+        for part in &parts[idx..] {
+            if !part.is_empty() {
+                iov[count] = IoSlice::new(part);
+                count += 1;
+            }
+        }
+        match file.write_vectored(&iov[..count]) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write rlib")),
+            Ok(mut n) => {
+                while idx < parts.len() && n > 0 {
+                    if n >= parts[idx].len() {
+                        n -= parts[idx].len();
+                        parts[idx] = &[];
+                        idx += 1;
+                    } else {
+                        parts[idx] = &parts[idx][n..];
+                        n = 0;
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
     Ok(total)
 }
 
 pub fn measure_rlib_bytes(crate_name: &str, obj_bytes: &[u8]) -> usize {
-    let mut prefix = Vec::new();
-    build_rlib_prefix(crate_name, obj_bytes, &mut prefix)
+    let symbols = extract_defined_symbol_slices(obj_bytes);
+    let stem_len = if crate_name.is_empty() { 5 } else { crate_name.chars().count() };
+    let member_len = stem_len + 2;
+    let long_name = member_len + 1 > 16;
+    let ext_body_len = if long_name { member_len + 2 } else { 0 };
+    let ext_total = if long_name { 60 + ext_body_len + (ext_body_len & 1) } else { 0 };
+    let mut sym_strings_len = 0usize;
+    for sym in &symbols {
+        sym_strings_len += sym.len() + 1;
+    }
+    let symtab_body_len = 4 + symbols.len() * 4 + sym_strings_len;
+    let symtab_total = 60 + symtab_body_len + (symtab_body_len & 1);
+    let obj_member_offset = 8 + symtab_total + ext_total;
+    obj_member_offset + 60 + obj_bytes.len() + (obj_bytes.len() & 1)
 }

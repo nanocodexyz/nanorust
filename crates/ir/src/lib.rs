@@ -34,8 +34,8 @@ pub use prune::{PruneScratch, PruneStats, internalize_and_prune, internalize_and
 pub use types::Type;
 pub use vector::{ArmOp, Lanes, VectorOp, VectorReduceOp, VectorShiftOp, X86Op, shuffle};
 pub use verify::{
-    Location, VerifyError, VerifyReason, VerifyScratch, verify_decls, verify_function, verify_function_scratch, verify_module,
-    verify_module_threads,
+    Location, VerifyError, VerifyReason, VerifyScratch, verify_decls, verify_function, verify_function_fast_scratch,
+    verify_function_scratch, verify_module, verify_module_threads,
 };
 
 pub const SYMBOL_NAME_BYTES_MAX: usize = 4096;

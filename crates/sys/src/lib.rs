@@ -28,6 +28,7 @@ unsafe extern "C" {
     pub fn munmap(address: *mut u8, length: usize) -> i32;
     pub fn ftruncate(descriptor: i32, length: i64) -> i32;
     pub fn close(descriptor: i32) -> i32;
+    pub fn write(descriptor: i32, buffer: *const c_void, count: usize) -> isize;
     pub fn dlopen(path: *const c_char, flags: i32) -> *mut c_void;
     pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     pub fn dlclose(handle: *mut c_void) -> i32;

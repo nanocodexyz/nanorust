@@ -206,6 +206,7 @@ impl fmt::Display for Inst {
             Inst::Dec { width, dst } => write!(f, "dec {}", gpr(dst, width)),
             Inst::IncM { width, dst } => write!(f, "inc {}", mem(&dst, width)),
             Inst::DecM { width, dst } => write!(f, "dec {}", mem(&dst, width)),
+            Inst::PrefetchT0 { src } => write!(f, "prefetcht0 {}", mem(&src, Width::W8)),
             Inst::ImulRR { width, dst, src } => write!(f, "imul {}, {}", gpr(dst, width), gpr(src, width)),
             Inst::ImulRM { width, dst, src } => write!(f, "imul {}, {}", gpr(dst, width), mem(&src, width)),
             Inst::ImulRRI { width, dst, src, imm } => {
@@ -675,6 +676,183 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "vptest {a}, {b}")
             }
         }
+        Inst::EvexLoadZmm { dst, src, fp } => {
+            let name = if fp { "vmovups" } else { "vmovdqu32" };
+            let m = MemText {
+                mem: &src,
+                size: Some("zmmword ptr"),
+            };
+            write!(f, "{name} zmm{}, {m}", dst.number())
+        }
+        Inst::EvexStoreZmm { dst, src, fp } => {
+            let name = if fp { "vmovups" } else { "vmovdqu32" };
+            let m = MemText {
+                mem: &dst,
+                size: Some("zmmword ptr"),
+            };
+            write!(f, "{name} {m}, zmm{}", src.number())
+        }
+        Inst::EvexMovZmm { dst, src } => write!(f, "vmovdqa32 zmm{}, zmm{}", dst.number(), src.number()),
+        Inst::EvexBroadcastI32x4 { dst, src } => {
+            write!(f, "vbroadcasti32x4 zmm{}, {}", dst.number(), vector(&src))
+        }
+        Inst::EvexExtractI64x4 { dst, src, imm } => {
+            write!(f, "vextracti64x4 ymm{}, zmm{}, {}", dst.number(), src.number(), imm & 1)
+        }
+        Inst::EvexInsertI64x4 { dst, src1, src2, imm } => {
+            write!(
+                f,
+                "vinserti64x4 zmm{}, zmm{}, ymm{}, {}",
+                dst.number(),
+                src1.number(),
+                src2.number(),
+                imm & 1
+            )
+        }
+        Inst::EvexPackedRR {
+            op,
+            width,
+            dst,
+            src1,
+            src2,
+        } => {
+            let p = width.reg_prefix();
+            write!(f, "{} {p}{}, {p}{}, {p}{}", op.name(), dst.number(), src1.number(), src2.number())
+        }
+        Inst::EvexPackedRM {
+            op,
+            width,
+            dst,
+            src1,
+            src2,
+        } => {
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{} {p}{}, {p}{}, {m}", op.name(), dst.number(), src1.number())
+        }
+        Inst::EvexRotateImm {
+            right,
+            qword,
+            width,
+            dst,
+            src,
+            imm,
+        } => {
+            let name = match (right, qword) {
+                (false, false) => "vprold",
+                (true, false) => "vprord",
+                (false, true) => "vprolq",
+                (true, true) => "vprorq",
+            };
+            let p = width.reg_prefix();
+            write!(f, "{name} {p}{}, {p}{}, {imm}", dst.number(), src.number())
+        }
+        Inst::EvexShiftImm { op, width, dst, src, imm } => {
+            let name = match op {
+                crate::inst::VexShiftImmOp::Vpsllw => "vpsllw",
+                crate::inst::VexShiftImmOp::Vpslld => "vpslld",
+                crate::inst::VexShiftImmOp::Vpsllq => "vpsllq",
+                crate::inst::VexShiftImmOp::Vpsrlw => "vpsrlw",
+                crate::inst::VexShiftImmOp::Vpsrld => "vpsrld",
+                crate::inst::VexShiftImmOp::Vpsrlq => "vpsrlq",
+                crate::inst::VexShiftImmOp::Vpsraw => "vpsraw",
+                crate::inst::VexShiftImmOp::Vpsrad => "vpsrad",
+                crate::inst::VexShiftImmOp::Vpslldq => "vpslldq",
+                crate::inst::VexShiftImmOp::Vpsrldq => "vpsrldq",
+            };
+            let p = width.reg_prefix();
+            write!(f, "{name} {p}{}, {p}{}, {imm}", dst.number(), src.number())
+        }
+        Inst::EvexShuffleImm { op, width, dst, src, imm } => {
+            let (name, eff_w) = match op {
+                crate::inst::VexShuffleImmOp::Vpshufd => ("vpshufd", width),
+                crate::inst::VexShuffleImmOp::Vpshuflw => ("vpshuflw", width),
+                crate::inst::VexShuffleImmOp::Vpshufhw => ("vpshufhw", width),
+                crate::inst::VexShuffleImmOp::Vpermq => (
+                    "vpermq",
+                    if width == crate::inst::EvexWidth::W128 {
+                        crate::inst::EvexWidth::W256
+                    } else {
+                        width
+                    },
+                ),
+            };
+            let p = eff_w.reg_prefix();
+            write!(f, "{name} {p}{}, {p}{}, {imm}", dst.number(), src.number())
+        }
+        Inst::EvexAlignD {
+            width,
+            dst,
+            src1,
+            src2,
+            imm,
+        } => {
+            let p = width.reg_prefix();
+            write!(f, "valignd {p}{}, {p}{}, {p}{}, {imm}", dst.number(), src1.number(), src2.number())
+        }
+        Inst::EvexFma {
+            kind,
+            width,
+            precision,
+            dst,
+            src1,
+            src2,
+        } => {
+            let stem = match kind {
+                crate::inst::VexFmaKind::Fmadd213 => "vfmadd213",
+                crate::inst::VexFmaKind::Fmsub213 => "vfmsub213",
+                crate::inst::VexFmaKind::Fnmadd213 => "vfnmadd213",
+                crate::inst::VexFmaKind::Fnmsub213 => "vfnmsub213",
+                crate::inst::VexFmaKind::Fmadd231 => "vfmadd231",
+                crate::inst::VexFmaKind::Fmsub231 => "vfmsub231",
+                crate::inst::VexFmaKind::Fnmadd231 => "vfnmadd231",
+                crate::inst::VexFmaKind::Fnmsub231 => "vfnmsub231",
+            };
+            let suf = packed_suffix(precision);
+            let p = width.reg_prefix();
+            write!(f, "{stem}{suf} {p}{}, {p}{}, {p}{}", dst.number(), src1.number(), src2.number())
+        }
+        Inst::EvexFmaMem {
+            kind,
+            width,
+            precision,
+            dst,
+            src1,
+            src2,
+        } => {
+            let stem = match kind {
+                crate::inst::VexFmaKind::Fmadd213 => "vfmadd213",
+                crate::inst::VexFmaKind::Fmsub213 => "vfmsub213",
+                crate::inst::VexFmaKind::Fnmadd213 => "vfnmadd213",
+                crate::inst::VexFmaKind::Fnmsub213 => "vfnmsub213",
+                crate::inst::VexFmaKind::Fmadd231 => "vfmadd231",
+                crate::inst::VexFmaKind::Fmsub231 => "vfmsub231",
+                crate::inst::VexFmaKind::Fnmadd231 => "vfnmadd231",
+                crate::inst::VexFmaKind::Fnmsub231 => "vfnmsub231",
+            };
+            let suf = packed_suffix(precision);
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{stem}{suf} {p}{}, {p}{}, {m}", dst.number(), src1.number())
+        }
+        Inst::EvexCmpMaskRR {
+            op,
+            width,
+            dst_k,
+            src1,
+            src2,
+        } => {
+            let p = width.reg_prefix();
+            write!(f, "{} k{}, {p}{}, {p}{}", op.name(), dst_k & 7, src1.number(), src2.number())
+        }
+        Inst::KmovQFromK { dst, src_k } => write!(f, "kmovq {}, k{}", gpr(dst, Width::W64), src_k & 7),
+        Inst::KortestQ { a_k, b_k } => write!(f, "kortestq k{}, k{}", a_k & 7, b_k & 7),
         Inst::Vzeroupper => write!(f, "vzeroupper"),
         Inst::SseRM { op, precision, dst, src } => write!(f, "{} {dst}, {}", sse_name(op, precision), mem(&src, precision.width())),
         Inst::MovapsRR { dst, src } => write!(f, "movaps {dst}, {src}"),

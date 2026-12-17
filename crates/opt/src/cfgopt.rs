@@ -4602,7 +4602,8 @@ fn fold_eq_chains_to_switch(body: &mut Body, sc: &mut CfgOptScratch, edges_valid
         let uhigh = cases[cases.len() - 1].0;
         let uspan = uhigh - ulow + 1;
         let all_same = uniq_calls.len() == 1;
-        let bitmask_ok = all_same && uspan <= 64 && i32::try_from(ulow as i64).is_ok() && ulow <= i32::MAX as u128;
+        let bitmask_ok =
+            all_same && (uspan <= 64 || (uspan <= 128 && count >= 4)) && i32::try_from(ulow as i64).is_ok() && ulow <= i32::MAX as u128;
         let table_ok = !absorbed.is_empty()
             && (count >= 8
                 || (count >= 4 && {

@@ -354,13 +354,14 @@ fn expand_member_glob(manifest_dir: &Path, cur_rel: &Path, segments: &[&str], ou
 
 fn workspace_member_rel_dirs(manifest_dir: &Path, text: &str) -> Vec<PathBuf> {
     let mut members: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
     let mut in_workspace = false;
-    let mut in_members = false;
+    let mut array_kind: u8 = 0;
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') {
             in_workspace = line == "[workspace]";
-            in_members = false;
+            array_kind = 0;
             continue;
         }
         if !in_workspace {
@@ -372,16 +373,28 @@ fn workspace_member_rel_dirs(manifest_dir: &Path, text: &str) -> Vec<PathBuf> {
             };
             let after = after.trim_start();
             if let Some(after) = after.strip_prefix('[') {
-                in_members = true;
+                array_kind = 1;
                 after
             } else {
                 continue;
             }
-        } else if in_members {
+        } else if let Some(rest) = line.strip_prefix("exclude") {
+            let Some(after) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let after = after.trim_start();
+            if let Some(after) = after.strip_prefix('[') {
+                array_kind = 2;
+                after
+            } else {
+                continue;
+            }
+        } else if array_kind != 0 {
             line
         } else {
             continue;
         };
+        let target = if array_kind == 1 { &mut members } else { &mut excludes };
         let mut cursor = scan;
         while let Some(open) = cursor.find(['"', '\'']) {
             let quote = cursor.as_bytes()[open] as char;
@@ -389,11 +402,11 @@ fn workspace_member_rel_dirs(manifest_dir: &Path, text: &str) -> Vec<PathBuf> {
             let Some(close) = cursor.find(quote) else {
                 break;
             };
-            members.push(cursor[..close].to_string());
+            target.push(cursor[..close].to_string());
             cursor = &cursor[close + 1..];
         }
         if scan.contains(']') {
-            in_members = false;
+            array_kind = 0;
         }
     }
     let mut out = Vec::new();
@@ -401,6 +414,16 @@ fn workspace_member_rel_dirs(manifest_dir: &Path, text: &str) -> Vec<PathBuf> {
     for pat in members {
         let segments: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
         expand_member_glob(manifest_dir, Path::new(""), &segments, &mut out, &mut budget);
+    }
+    if !excludes.is_empty() {
+        let mut excluded_dirs = Vec::new();
+        let mut ex_budget = MEMBER_GLOB_BUDGET;
+        for pat in excludes {
+            let segments: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+            expand_member_glob(manifest_dir, Path::new(""), &segments, &mut excluded_dirs, &mut ex_budget);
+        }
+        let ex_set: BTreeSet<PathBuf> = excluded_dirs.into_iter().collect();
+        out.retain(|p| !ex_set.contains(p));
     }
     out
 }
@@ -637,24 +660,6 @@ fn stamp_from_file_metadata(metadata: &fs::Metadata) -> Stamp {
     stamp_from_file_meta(metadata)
 }
 
-fn hash_file_into(path: &Path, buffer: &mut Vec<u8>) -> Option<(Digest, u64)> {
-    let mut file = fs::File::open(path).ok()?;
-    if buffer.is_empty() {
-        buffer.resize(HASH_STACK_BYTES, 0);
-    }
-    let mut hasher = Sha256::new();
-    let mut total = 0u64;
-    loop {
-        let read = file.read(buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        total += read as u64;
-        hasher.update(&buffer[..read]);
-    }
-    Some((hasher.finish(), total))
-}
-
 fn validate_opened_file(
     mut file: fs::File,
     recorded: Stamp,
@@ -769,16 +774,7 @@ pub fn record(
     let alias = store
         .ws_alias_allowed(&ws_plain, Some(&target_plain))
         .then(|| store.ws_alias_path(&ws_plain));
-    let scope_tag = {
-        let mut h = Sha256::new();
-        h.field("ws", needle);
-        h.field("target", target_needle);
-        if let Some(alias) = &alias {
-            h.field("alias", alias.as_bytes());
-        }
-        let d = h.finish();
-        u64::from_le_bytes(d.0[0..8].try_into().expect("8"))
-    };
+    let scope_tag = Store::worktree_scope_tag(ws_plain.as_bytes(), target_plain.as_bytes(), alias.as_deref());
     let mut output_items: Vec<(usize, &String, PathBuf)> = Vec::new();
     let mut fallback_items: Vec<(usize, &String, PathBuf)> = Vec::new();
     let mut input_items: Vec<(usize, &String)> = Vec::new();
@@ -912,7 +908,6 @@ pub fn record(
             let (input_items, in_next, failed, set_error) = (&input_items, &in_next, &failed, &set_error);
             handles.push(scope.spawn(move || {
                 let mut local: Vec<Row> = Vec::new();
-                let mut buffer: Vec<u8> = Vec::new();
                 let mut dir_scratch = ListingScratch::default();
                 loop {
                     if failed.load(Ordering::Relaxed) {
@@ -941,7 +936,7 @@ pub fn record(
                                     });
                                 }
                                 Ok(metadata) if metadata.is_file() => {
-                                    let Some((digest, _)) = hash_file_into(full, &mut buffer) else {
+                                    let Ok(digest) = store.file_digest_with_meta(full, &metadata) else {
                                         set_error(format!("{path}: could not hash"));
                                         return local;
                                     };
@@ -1142,6 +1137,9 @@ pub fn record_dep_bundle(
     }
     let needle = ws.as_os_str().as_encoded_bytes();
     let target_needle = target.as_os_str().as_encoded_bytes();
+    let ws_plain = nanorust::roots::plain(&ws.to_string_lossy());
+    let target_plain = nanorust::roots::plain(&target.to_string_lossy());
+    let dep_scope_tag = Store::worktree_scope_tag(ws_plain.as_bytes(), target_plain.as_bytes(), None);
     let mut items: Vec<(PathBuf, String)> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for raw in dep_outputs {
@@ -1190,9 +1188,28 @@ pub fn record_dep_bundle(
                         continue;
                     }
                     let executable = meta.permissions().mode() & 0o111 != 0;
-                    if let Ok((digest, offsets)) = store.ingest_worktree_output(full, needle, target_needle, None, executable)
-                        && offsets.is_empty()
-                    {
+                    let cached = store
+                        .check_worktree_clean(&meta, dep_scope_tag)
+                        .filter(|digest| store.layout.blob(digest).is_file() && store.read_offsets(digest).is_none());
+                    let digest = match cached {
+                        Some(digest) => {
+                            if executable
+                                && let Ok(blob_meta) = fs::metadata(store.layout.blob(&digest))
+                                && blob_meta.permissions().mode() & 0o111 == 0
+                            {
+                                let _ = fs::set_permissions(store.layout.blob(&digest), fs::Permissions::from_mode(0o555));
+                            }
+                            Some(digest)
+                        }
+                        None => match store.ingest_worktree_output(full, needle, target_needle, None, executable) {
+                            Ok((digest, offsets)) if offsets.is_empty() => {
+                                store.note_worktree_clean(&meta, dep_scope_tag, &digest);
+                                Some(digest)
+                            }
+                            _ => None,
+                        },
+                    };
+                    if let Some(digest) = digest {
                         local.push(DepBundleRow {
                             path: rel_str.clone(),
                             digest,
@@ -2503,9 +2520,12 @@ fn restore_from_view(
             let neutral_handle = scope.spawn(|| {
                 if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
                     let units_file = crate::direct::units_path(plan);
+                    let held = units_file.with_extension("units-held");
+                    if units_file.is_file() {
+                        let _ = fs::rename(&units_file, &held);
+                    }
                     let _ = fs::remove_file(&units_file);
                     let _ = fs::remove_file(crate::direct::index_path(&units_file));
-                    let _ = fs::remove_file(units_file.with_extension("units-held"));
                 }
                 let neutral_file = crate::noop::neutral_path(plan);
                 let raw_owned;
@@ -2541,9 +2561,12 @@ fn restore_from_view(
     } else {
         if !nanorust_sim_core::armed(nanorust_sim_core::Canary::WorktreeKeepsUnits) {
             let units_file = crate::direct::units_path(plan);
+            let held = units_file.with_extension("units-held");
+            if units_file.is_file() {
+                let _ = fs::rename(&units_file, &held);
+            }
             let _ = fs::remove_file(&units_file);
             let _ = fs::remove_file(crate::direct::index_path(&units_file));
-            let _ = fs::remove_file(units_file.with_extension("units-held"));
         }
         let _ = fs::remove_file(crate::noop::neutral_path(plan));
         let _ = write_atomic(&plan.path, &journal_bytes, 0o644);

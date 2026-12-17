@@ -1,6 +1,6 @@
 use crate::inst::{
-    AluOp, BitCountOp, BitImmOp, DoubleShiftOp, ExtendFrom, Inst, Label, LogicOp, Mem, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
-    VexBroadcastOp, VexFmaKind, VexPackedImmOp, VexShiftImmOp, VexShuffleImmOp, VexVarShiftOp,
+    AluOp, BitCountOp, BitImmOp, DoubleShiftOp, EvexWidth, ExtendFrom, Inst, Label, LogicOp, Mem, ShiftOp, SseOp, Symbol, SymbolAccess,
+    UnaryOp, VexBroadcastOp, VexFmaKind, VexPackedImmOp, VexShiftImmOp, VexShuffleImmOp, VexVarShiftOp,
 };
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_index::IndexVec;
@@ -380,6 +380,62 @@ impl Encoder {
         }
         self.bytes.push(opcode);
         self.mem_operand(reg, mem, imm_bytes);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evex_rr(&mut self, map: u8, pp: u8, w: bool, ll: u8, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
+        let r = (reg >> 3) & 1;
+        let b = (rm >> 3) & 1;
+        let p0 = ((r ^ 1) << 7) | (1 << 6) | ((b ^ 1) << 5) | (1 << 4) | (map & 0x07);
+        let p1 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | 0x04 | (pp & 0x03);
+        let p2 = ((ll & 0x03) << 5) | 0x08;
+        let modrm = 0xc0 | ((reg & 7) << 3) | (rm & 7);
+        self.bytes.extend_from_slice(&[0x62, p0, p1, p2, opcode, modrm]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evex_rm(&mut self, map: u8, pp: u8, w: bool, ll: u8, opcode: u8, reg: u8, vvvv: u8, mem: &Mem, imm_bytes: u32, disp8_scale: i32) {
+        let r = (reg >> 3) & 1;
+        let (x, b) = match *mem {
+            Mem::Base { base, index, .. } => (index.map_or(0, |(idx, _)| (idx.number() >> 3) & 1), (base.number() >> 3) & 1),
+            _ => (0, 0),
+        };
+        let p0 = ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | (1 << 4) | (map & 0x07);
+        let p1 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | 0x04 | (pp & 0x03);
+        let p2 = ((ll & 0x03) << 5) | 0x08;
+        self.bytes.extend_from_slice(&[0x62, p0, p1, p2, opcode]);
+        self.evex_mem_operand(reg, mem, imm_bytes, disp8_scale);
+    }
+
+    fn evex_mem_operand(&mut self, reg: u8, mem: &Mem, trailing: u32, disp8_scale: i32) {
+        if let Mem::Base { base, index, disp } = *mem {
+            let (mode, disp8_val) = if disp == 0 && base.low() != 5 {
+                (0, 0u8)
+            } else if disp8_scale > 0 && disp % disp8_scale == 0 && fits_i8((disp / disp8_scale) as i64) {
+                (1, (disp / disp8_scale) as u8)
+            } else {
+                (2, 0u8)
+            };
+            match index {
+                Some((index, scale)) => {
+                    assert!(index != Gpr::Rsp, "rsp cannot be an index register");
+                    self.modrm(mode, reg, 4);
+                    self.put((scale.bits() << 6) | (index.low() << 3) | base.low());
+                }
+                None if base.low() == 4 => {
+                    self.modrm(mode, reg, 4);
+                    self.put(0x24);
+                }
+                None => self.modrm(mode, reg, base.low()),
+            }
+            match mode {
+                0 => {}
+                1 => self.put(disp8_val),
+                _ => self.put_slice(&disp.to_le_bytes()),
+            }
+            return;
+        }
+        self.mem_operand(reg, mem, trailing);
     }
 
     fn removed_until(&self, offset: u32) -> u32 {
@@ -828,6 +884,9 @@ impl Encoder {
             Inst::DecM { width, dst } => {
                 let opcode = byte_opcode(width, 0xff);
                 self.op_rm(width_prefix(width), width == Width::W64, &[opcode], 1, &dst, false, 0);
+            }
+            Inst::PrefetchT0 { src } => {
+                self.op_rm(&[], false, &[0x0f, 0x18], 1, &src, false, 0);
             }
             Inst::ImulRR { width, dst, src } => {
                 assert!(width != Width::W8, "two-operand imul has no byte form");
@@ -1441,6 +1500,154 @@ impl Encoder {
             }
             Inst::VexPtest { wide, a, b } => {
                 self.vex3_rr(2, 1, false, wide, 0x17, a.number(), 0, b.number());
+            }
+            Inst::EvexLoadZmm { dst, src, fp } => {
+                let (pp, opcode) = if fp { (0, 0x10) } else { (2, 0x6f) };
+                self.evex_rm(1, pp, false, 2, opcode, dst.number(), 0, &src, 0, 64);
+            }
+            Inst::EvexStoreZmm { dst, src, fp } => {
+                let (pp, opcode) = if fp { (0, 0x11) } else { (2, 0x7f) };
+                self.evex_rm(1, pp, false, 2, opcode, src.number(), 0, &dst, 0, 64);
+            }
+            Inst::EvexMovZmm { dst, src } => {
+                self.evex_rr(1, 1, false, 2, 0x6f, dst.number(), 0, src.number());
+            }
+            Inst::EvexBroadcastI32x4 { dst, src } => {
+                self.evex_rm(2, 1, false, 2, 0x5a, dst.number(), 0, &src, 0, 16);
+            }
+            Inst::EvexExtractI64x4 { dst, src, imm } => {
+                self.evex_rr(3, 1, true, 2, 0x3b, src.number(), 0, dst.number());
+                self.bytes.push(imm & 1);
+            }
+            Inst::EvexInsertI64x4 { dst, src1, src2, imm } => {
+                self.evex_rr(3, 1, true, 2, 0x3a, dst.number(), src1.number(), src2.number());
+                self.bytes.push(imm & 1);
+            }
+            Inst::EvexPackedRR {
+                op,
+                width,
+                dst,
+                src1,
+                src2,
+            } => {
+                let (map, pp, w, opcode) = op.encoding();
+                self.evex_rr(map, pp, w, width.ll(), opcode, dst.number(), src1.number(), src2.number());
+            }
+            Inst::EvexPackedRM {
+                op,
+                width,
+                dst,
+                src1,
+                src2,
+            } => {
+                let (map, pp, w, opcode) = op.encoding();
+                self.evex_rm(map, pp, w, width.ll(), opcode, dst.number(), src1.number(), &src2, 0, width.bytes());
+            }
+            Inst::EvexRotateImm {
+                right,
+                qword,
+                width,
+                dst,
+                src,
+                imm,
+            } => {
+                let ext = if right { 0 } else { 1 };
+                self.evex_rr(1, 1, qword, width.ll(), 0x72, ext, dst.number(), src.number());
+                self.bytes.push(imm);
+            }
+            Inst::EvexShiftImm { op, width, dst, src, imm } => {
+                let (w, opcode, ext) = match op {
+                    VexShiftImmOp::Vpsllw => (false, 0x71, 6),
+                    VexShiftImmOp::Vpslld => (false, 0x72, 6),
+                    VexShiftImmOp::Vpsllq => (true, 0x73, 6),
+                    VexShiftImmOp::Vpsrlw => (false, 0x71, 2),
+                    VexShiftImmOp::Vpsrld => (false, 0x72, 2),
+                    VexShiftImmOp::Vpsrlq => (true, 0x73, 2),
+                    VexShiftImmOp::Vpsraw => (false, 0x71, 4),
+                    VexShiftImmOp::Vpsrad => (false, 0x72, 4),
+                    VexShiftImmOp::Vpslldq => (false, 0x73, 7),
+                    VexShiftImmOp::Vpsrldq => (false, 0x73, 3),
+                };
+                self.evex_rr(1, 1, w, width.ll(), opcode, ext, dst.number(), src.number());
+                self.bytes.push(imm);
+            }
+            Inst::EvexShuffleImm { op, width, dst, src, imm } => {
+                let (map, pp, w, ll, opcode) = match op {
+                    VexShuffleImmOp::Vpshufd => (1, 1, false, width.ll(), 0x70),
+                    VexShuffleImmOp::Vpshuflw => (1, 3, false, width.ll(), 0x70),
+                    VexShuffleImmOp::Vpshufhw => (1, 2, false, width.ll(), 0x70),
+                    VexShuffleImmOp::Vpermq => (3, 1, true, if width == EvexWidth::W128 { 1 } else { width.ll() }, 0x00),
+                };
+                self.evex_rr(map, pp, w, ll, opcode, dst.number(), 0, src.number());
+                self.bytes.push(imm);
+            }
+            Inst::EvexAlignD {
+                width,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                self.evex_rr(3, 1, false, width.ll(), 0x03, dst.number(), src1.number(), src2.number());
+                self.bytes.push(imm);
+            }
+            Inst::EvexFma {
+                kind,
+                width,
+                precision,
+                dst,
+                src1,
+                src2,
+            } => {
+                let w = precision == Precision::F64;
+                let opcode = match kind {
+                    VexFmaKind::Fmadd213 => 0xa8,
+                    VexFmaKind::Fmsub213 => 0xaa,
+                    VexFmaKind::Fnmadd213 => 0xac,
+                    VexFmaKind::Fnmsub213 => 0xae,
+                    VexFmaKind::Fmadd231 => 0xb8,
+                    VexFmaKind::Fmsub231 => 0xba,
+                    VexFmaKind::Fnmadd231 => 0xbc,
+                    VexFmaKind::Fnmsub231 => 0xbe,
+                };
+                self.evex_rr(2, 1, w, width.ll(), opcode, dst.number(), src1.number(), src2.number());
+            }
+            Inst::EvexFmaMem {
+                kind,
+                width,
+                precision,
+                dst,
+                src1,
+                src2,
+            } => {
+                let w = precision == Precision::F64;
+                let opcode = match kind {
+                    VexFmaKind::Fmadd213 => 0xa8,
+                    VexFmaKind::Fmsub213 => 0xaa,
+                    VexFmaKind::Fnmadd213 => 0xac,
+                    VexFmaKind::Fnmsub213 => 0xae,
+                    VexFmaKind::Fmadd231 => 0xb8,
+                    VexFmaKind::Fmsub231 => 0xba,
+                    VexFmaKind::Fnmadd231 => 0xbc,
+                    VexFmaKind::Fnmsub231 => 0xbe,
+                };
+                self.evex_rm(2, 1, w, width.ll(), opcode, dst.number(), src1.number(), &src2, 0, width.bytes());
+            }
+            Inst::EvexCmpMaskRR {
+                op,
+                width,
+                dst_k,
+                src1,
+                src2,
+            } => {
+                let (map, pp, w, opcode) = op.encoding();
+                self.evex_rr(map, pp, w, width.ll(), opcode, dst_k & 7, src1.number(), src2.number());
+            }
+            Inst::KmovQFromK { dst, src_k } => {
+                self.vex3_rr(1, 3, true, false, 0x93, dst.number(), 0, src_k & 7);
+            }
+            Inst::KortestQ { a_k, b_k } => {
+                self.vex3_rr(1, 0, true, false, 0x98, a_k & 7, 0, b_k & 7);
             }
             Inst::Vzeroupper => {
                 self.put_slice(&[0xc5, 0xf8, 0x77]);

@@ -97,7 +97,7 @@ impl Lower<'_> {
         self.op(Inst::Neon(inst), operands);
     }
 
-    fn v3(&mut self, op: Op3, arr: Arr, a: VReg, b: VReg) -> VReg {
+    pub(crate) fn v3(&mut self, op: Op3, arr: Arr, a: VReg, b: VReg) -> VReg {
         let dst = self.float();
         self.neon(
             Neon::Op3 {
@@ -112,7 +112,7 @@ impl Lower<'_> {
         dst
     }
 
-    fn v2(&mut self, op: Op2, arr: Arr, a: VReg) -> VReg {
+    pub(crate) fn v2(&mut self, op: Op2, arr: Arr, a: VReg) -> VReg {
         let dst = self.float();
         self.neon(
             Neon::Op2 {
@@ -2127,9 +2127,30 @@ impl Lower<'_> {
         if op == X86Op::Pshufb && args.len() == 2 {
             let table = self.get_one(args[0])?;
             let indices = self.get_one(args[1])?;
-            let mask = self.vector_const(0x8f8f_8f8f_8f8f_8f8f_8f8f_8f8f_8f8f_8f8fu128);
-            let masked = self.v3(Op3::And, Arr::B16, indices, mask);
-            let result = self.v3(Op3::Tbl, Arr::B16, table, masked);
+            let idx_lt16 = match self.defining(args[1]) {
+                Some(nanorust_ir::InstData::Vector {
+                    op: VectorOp::And,
+                    args: a,
+                    ..
+                }) => {
+                    let check_mask = |v: Value| -> bool {
+                        matches!(
+                            self.defining(v),
+                            Some(nanorust_ir::InstData::Iconst { ty: nanorust_ir::Type::V128, imm })
+                                if (imm & 0xf0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0_f0f0u128) == 0
+                        )
+                    };
+                    check_mask(a[0]) || check_mask(a[1])
+                }
+                _ => false,
+            };
+            let tbl_idx = if idx_lt16 {
+                indices
+            } else {
+                let mask = self.vector_const(0x8f8f_8f8f_8f8f_8f8f_8f8f_8f8f_8f8f_8f8fu128);
+                self.v3(Op3::And, Arr::B16, indices, mask)
+            };
+            let result = self.v3(Op3::Tbl, Arr::B16, table, tbl_idx);
             let dst = self.result(inst, 0).one();
             self.copy(RegClass::Float, dst, result);
             return Ok(());

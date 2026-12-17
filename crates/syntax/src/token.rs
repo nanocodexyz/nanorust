@@ -236,19 +236,55 @@ const fn slot(key: u64) -> usize {
     (key.wrapping_mul(KEYWORD_MULTIPLIER) >> 57) as usize
 }
 
+pub const TOKEN_MULTIPLIER: u64 = 0x33dd_bd46_0821_d8db;
+pub const TOKEN_SLOTS: usize = 256;
+
+const FAST_PUNCTS: [(u8, T); 26] = [
+    (b';', T::Semi),
+    (b',', T::Comma),
+    (b'.', T::Dot),
+    (b'(', T::OpenParen),
+    (b')', T::CloseParen),
+    (b'{', T::OpenBrace),
+    (b'}', T::CloseBrace),
+    (b'[', T::OpenBracket),
+    (b']', T::CloseBracket),
+    (b'@', T::At),
+    (b'#', T::Pound),
+    (b'~', T::Tilde),
+    (b'?', T::Question),
+    (b':', T::Colon),
+    (b'$', T::Dollar),
+    (b'=', T::Eq),
+    (b'!', T::Bang),
+    (b'<', T::Lt),
+    (b'>', T::Gt),
+    (b'-', T::Minus),
+    (b'&', T::And),
+    (b'|', T::Or),
+    (b'+', T::Plus),
+    (b'*', T::Star),
+    (b'^', T::Caret),
+    (b'%', T::Percent),
+];
+
+const fn token_slot(key: u64) -> usize {
+    (key.wrapping_mul(TOKEN_MULTIPLIER) >> 56) as usize
+}
+
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
 struct KeywordEntry {
     key: u64,
-    kind: T,
-    since: Edition,
+    kind: u8,
+    since: u8,
 }
 
 const fn keyword_table() -> [KeywordEntry; KEYWORD_SLOTS] {
     let mut table = [KeywordEntry {
         key: u64::MAX,
-        kind: T::Ident,
-        since: Edition::E2015,
+        kind: T::Ident as u8,
+        since: Edition::E2015 as u8,
     }; KEYWORD_SLOTS];
     let mut at = 0;
     while at < KEYWORDS.len() {
@@ -256,20 +292,66 @@ const fn keyword_table() -> [KeywordEntry; KEYWORD_SLOTS] {
         let key = pack(text);
         let index = slot(key);
         assert!(table[index].key == u64::MAX);
-        table[index] = KeywordEntry { key, kind, since: edition };
+        table[index] = KeywordEntry {
+            key,
+            kind: kind as u8,
+            since: edition as u8,
+        };
         at += 1;
     }
     table
 }
 
+const fn token_table() -> [KeywordEntry; TOKEN_SLOTS] {
+    let mut table = [KeywordEntry {
+        key: u64::MAX,
+        kind: T::Ident as u8,
+        since: Edition::E2015 as u8,
+    }; TOKEN_SLOTS];
+    let mut at = 0;
+    while at < KEYWORDS.len() {
+        let (text, kind, edition) = KEYWORDS[at];
+        let key = pack(text);
+        let index = token_slot(key);
+        assert!(table[index].key == u64::MAX);
+        table[index] = KeywordEntry {
+            key,
+            kind: kind as u8,
+            since: edition as u8,
+        };
+        at += 1;
+    }
+    let mut p = 0;
+    while p < FAST_PUNCTS.len() {
+        let (byte, kind) = FAST_PUNCTS[p];
+        let key = byte as u64;
+        let index = token_slot(key);
+        assert!(table[index].key == u64::MAX);
+        table[index] = KeywordEntry {
+            key,
+            kind: kind as u8,
+            since: Edition::E2015 as u8,
+        };
+        p += 1;
+    }
+    table
+}
+
 static KEYWORD_TABLE: [KeywordEntry; KEYWORD_SLOTS] = keyword_table();
+static TOKEN_TABLE: [KeywordEntry; TOKEN_SLOTS] = token_table();
 
 #[inline(always)]
 pub fn keyword_packed(key: u64, edition: Edition) -> T {
     let entry = unsafe { *KEYWORD_TABLE.get_unchecked(slot(key)) };
-    if (entry.key == key) & (edition as u8 >= entry.since as u8) {
-        entry.kind
-    } else {
-        T::Ident
-    }
+    let hit = (entry.key == key) & ((edition as u8) >= entry.since);
+    let byte = if hit { entry.kind } else { T::Ident as u8 };
+    unsafe { std::mem::transmute::<u8, T>(byte) }
+}
+
+#[inline(always)]
+pub fn token_packed(key: u64, edition: Edition) -> T {
+    let entry = unsafe { *TOKEN_TABLE.get_unchecked(token_slot(key)) };
+    let hit = (entry.key == key) & ((edition as u8) >= entry.since);
+    let byte = if hit { entry.kind } else { T::Ident as u8 };
+    unsafe { std::mem::transmute::<u8, T>(byte) }
 }

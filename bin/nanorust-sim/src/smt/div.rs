@@ -3,7 +3,7 @@ use crate::ir::check::interpret;
 use crate::{Stats, Violation};
 use nanorust_ir::{BinaryOp, Body, InstData, Module, Type, Value, parse_module, print_module, verify_module};
 use nanorust_opt::Pass;
-use nanorust_sim_core::Prng;
+use nanorust_sim_core::{Canary, Prng, armed};
 use std::path::Path;
 
 pub const EDGES_PER_SEED: usize = 2;
@@ -36,7 +36,7 @@ impl Case {
 
 struct Proof<'a> {
     seed: u64,
-    bitwuzla: &'a Path,
+    bitwuzla: Option<&'a Path>,
     case: Case,
     before: &'a Module,
     after: &'a Module,
@@ -111,7 +111,49 @@ fn divisors(seed: u64, bits: u32) -> Vec<u128> {
     out
 }
 
-pub fn check(seed: u64, bitwuzla: &Path, stats: &mut Stats) -> Result<(), Violation> {
+fn plant_div_canary(after: &mut Module, op: BinaryOp) {
+    let body = after.funcs.raw[0].body.as_mut().expect("body");
+    if armed(Canary::SmtDivShiftOffByOne) && matches!(op, BinaryOp::Udiv | BinaryOp::Sdiv) {
+        let entry = body.entry();
+        for &inst in &body.blocks[entry].insts {
+            if let InstData::Binary {
+                op: BinaryOp::Ushr | BinaryOp::Sshr,
+                args,
+            } = body.insts[inst]
+                && let Some(sh) = iconst_of(body, args[1])
+                && sh > 0
+            {
+                let mut target_inst = None;
+                for &i2 in &body.blocks[entry].insts {
+                    if body.inst_results(i2).contains(&body.resolve(args[1])) {
+                        target_inst = Some(i2);
+                        break;
+                    }
+                }
+                if let Some(ti) = target_inst
+                    && let InstData::Iconst { ty, imm } = body.insts[ti]
+                {
+                    body.insts[ti] = InstData::Iconst {
+                        ty,
+                        imm: imm.wrapping_add(1),
+                    };
+                    return;
+                }
+            }
+        }
+    }
+    if armed(Canary::SmtDivRemSignFlip) && matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
+        let entry = body.entry();
+        for &inst in &body.blocks[entry].insts {
+            if let InstData::Binary { op: BinaryOp::Isub, args } = body.insts[inst] {
+                body.insts[inst] = InstData::Binary { op: BinaryOp::Iadd, args };
+                return;
+            }
+        }
+    }
+}
+
+pub fn check(seed: u64, bitwuzla: Option<&Path>, stats: &mut Stats) -> Result<(), Violation> {
     for ty in [Type::I32, Type::I64] {
         for divisor in divisors(seed, ty.bits()) {
             for op in OPS {
@@ -119,6 +161,7 @@ pub fn check(seed: u64, bitwuzla: &Path, stats: &mut Stats) -> Result<(), Violat
                 let before = case.module();
                 let mut after = before.clone();
                 nanorust_opt::run_pass(&mut after, Pass::Fold);
+                plant_div_canary(&mut after, op);
                 let mut proof = Proof {
                     seed,
                     bitwuzla,

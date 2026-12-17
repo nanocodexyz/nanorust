@@ -156,7 +156,25 @@ impl Lower<'_> {
                 return Ok(());
             }
             let constant_left = self.imm32_of(args[0]).is_some() && self.imm32_of(args[1]).is_none();
-            let dying_right = self.imm32_of(args[1]).is_none() && self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1;
+            let is_dying_here = |v: Value| -> bool {
+                let rv = self.body.resolve(v);
+                let total = self.use_count(rv);
+                if total <= 1 {
+                    return true;
+                }
+                let insts = self.block_insts();
+                let end = (self.current_inst_index() + 1).min(insts.len());
+                let mut seen = 0u32;
+                for &bi in &insts[..end] {
+                    self.body.for_each_arg(bi, |a| {
+                        if self.body.resolve(a) == rv {
+                            seen += 1;
+                        }
+                    });
+                }
+                seen >= total
+            };
+            let dying_right = commutative && self.imm32_of(args[1]).is_none() && !is_dying_here(args[0]) && is_dying_here(args[1]);
             let (left, right) = if commutative && (constant_left || dying_right) {
                 (args[1], args[0])
             } else {

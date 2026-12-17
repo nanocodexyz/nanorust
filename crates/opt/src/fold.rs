@@ -1385,8 +1385,13 @@ impl Folder<'_> {
                 }
                 Action::Keep
             }
-            InstData::Splat { lanes, arg } if !lanes.is_float() => {
-                if let Some(imm) = iconst_of(body, arg) {
+            InstData::Splat { lanes, arg } => {
+                let lane_const = if lanes.is_float() {
+                    fconst_of(body, arg).map(u128::from)
+                } else {
+                    iconst_of(body, arg)
+                };
+                if let Some(imm) = lane_const {
                     let lane_bits = lanes.lane_bits();
                     let lane_val = imm & lanes.lane().mask();
                     let mut out_val = 0u128;
@@ -1586,6 +1591,33 @@ impl Folder<'_> {
                 if def_data(body, args[1]) == Some(InstData::ExtractLane { lanes, lane, arg: args[0] }) =>
             {
                 self.replace(body, inst, args[0])
+            }
+            InstData::InsertLane { lanes, lane, args }
+                if iconst_of(body, args[0]).is_some()
+                    && (if lanes.is_float() {
+                        fconst_of(body, args[1]).is_some()
+                    } else {
+                        iconst_of(body, args[1]).is_some()
+                    }) =>
+            {
+                let base = iconst_of(body, args[0]).expect("checked");
+                let lane_raw = if lanes.is_float() {
+                    u128::from(fconst_of(body, args[1]).expect("checked"))
+                } else {
+                    iconst_of(body, args[1]).expect("checked")
+                };
+                let lane_bits = lanes.lane_bits();
+                let lane_mask = lanes.lane().mask();
+                let shift = u32::from(lane) * lane_bits;
+                let updated = (base & !(lane_mask << shift)) | ((lane_raw & lane_mask) << shift);
+                self.mutate(
+                    body,
+                    inst,
+                    InstData::Iconst {
+                        ty: Type::V128,
+                        imm: updated,
+                    },
+                )
             }
             InstData::InsertLane {
                 lanes: Lanes::I64x2,

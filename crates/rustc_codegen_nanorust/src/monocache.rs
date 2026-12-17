@@ -460,45 +460,81 @@ fn new_path(tcx: TyCtxt<'_>) -> Option<PathBuf> {
     }
 }
 
-pub fn load<'tcx>(tcx: TyCtxt<'tcx>) -> Result<Cache<'tcx>, &'static str> {
-    if !enabled() {
-        return Err("disabled");
-    }
-    let path = old_path(tcx).ok_or("no previous session")?;
-    let metadata = std::fs::metadata(&path).map_err(|_| "no cache in the previous session")?;
-    if metadata.len() > FILE_BYTES_MAX {
-        return Err("cache too large");
-    }
-    let file = std::fs::read(&path).map_err(|_| "cache unreadable")?;
-    decode(tcx, &file)
+pub enum LoadOutcome<'tcx> {
+    Matched(Cache<'tcx>),
+    UpstreamChanged,
+    Miss(&'static str),
 }
 
-fn decode<'tcx>(tcx: TyCtxt<'tcx>, file: &[u8]) -> Result<Cache<'tcx>, &'static str> {
-    if file.len() < MAGIC.len() + 8 || &file[..MAGIC.len()] != MAGIC {
-        return Err("not a mono cache");
+pub fn load_matching<'tcx>(tcx: TyCtxt<'tcx>, expected_session: u64, expected_upstream: &[(u64, u128)]) -> LoadOutcome<'tcx> {
+    if !enabled() {
+        return LoadOutcome::Miss("disabled");
     }
-    let sum = u64::from_le_bytes(file[MAGIC.len()..MAGIC.len() + 8].try_into().map_err(|_| "short")?);
+    let Some(path) = old_path(tcx) else {
+        return LoadOutcome::Miss("no previous session");
+    };
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return LoadOutcome::Miss("no cache in the previous session");
+    };
+    if metadata.len() > FILE_BYTES_MAX {
+        return LoadOutcome::Miss("cache too large");
+    }
+    let Ok(file) = std::fs::read(&path) else {
+        return LoadOutcome::Miss("cache unreadable");
+    };
+    decode_matching(tcx, &file, expected_session, expected_upstream)
+}
+
+fn decode_matching<'tcx>(tcx: TyCtxt<'tcx>, file: &[u8], expected_session: u64, expected_upstream: &[(u64, u128)]) -> LoadOutcome<'tcx> {
+    if file.len() < MAGIC.len() + 8 || &file[..MAGIC.len()] != MAGIC {
+        return LoadOutcome::Miss("not a mono cache");
+    }
+    let Ok(sum_bytes) = file[MAGIC.len()..MAGIC.len() + 8].try_into() else {
+        return LoadOutcome::Miss("short");
+    };
+    let sum = u64::from_le_bytes(sum_bytes);
     let rest = &file[MAGIC.len() + 8..];
     if checksum(rest) != sum {
-        return Err("checksum mismatch");
+        return LoadOutcome::Miss("checksum mismatch");
     }
-    let mut meta = MemDecoder::new(rest, 0).map_err(|_| "short")?;
+    let Ok(mut meta) = MemDecoder::new(rest, 0) else {
+        return LoadOutcome::Miss("short");
+    };
     let session = meta.read_u64();
+    if session != expected_session {
+        return LoadOutcome::Miss("compiler, options or reachable exports changed");
+    }
     let upstream_count = meta.read_usize();
     let upstream: Vec<(u64, u128)> = (0..upstream_count).map(|_| (meta.read_u64(), meta.read_u128())).collect();
+    if upstream != expected_upstream {
+        return LoadOutcome::UpstreamChanged;
+    }
+    match decode_rest(tcx, rest, &mut meta, session, upstream) {
+        Ok(cache) => LoadOutcome::Matched(cache),
+        Err(reason) => LoadOutcome::Miss(reason),
+    }
+}
+
+fn decode_rest<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    rest: &[u8],
+    meta: &mut MemDecoder<'_>,
+    session: u64,
+    upstream: Vec<(u64, u128)>,
+) -> Result<Cache<'tcx>, &'static str> {
     let owner_count = meta.read_usize();
     let mut owners = FxHashMap::default();
     for _ in 0..owner_count {
-        let owner = DefPathHash(read_fingerprint(&mut meta));
-        let full = read_fingerprint(&mut meta);
-        let interface = read_fingerprint(&mut meta);
-        let body = read_fingerprint(&mut meta);
+        let owner = DefPathHash(read_fingerprint(meta));
+        let full = read_fingerprint(meta);
+        let interface = read_fingerprint(meta);
+        let body = read_fingerprint(meta);
         owners.insert(owner, OwnerHashes { full, interface, body });
     }
     let def_count = meta.read_usize();
     let mut defs = Vec::with_capacity(def_count);
     for _ in 0..def_count {
-        let hash = DefPathHash(read_fingerprint(&mut meta));
+        let hash = DefPathHash(read_fingerprint(meta));
         defs.push(tcx.def_path_hash_to_def_id(hash).ok_or("a cached definition no longer exists")?);
     }
     let item_count = meta.read_usize();
@@ -506,9 +542,9 @@ fn decode<'tcx>(tcx: TyCtxt<'tcx>, file: &[u8]) -> Result<Cache<'tcx>, &'static 
     let mut item_owners = Vec::with_capacity(item_count);
     for _ in 0..item_count {
         let flags = meta.read_u8();
-        uses.push(if flags & 1 == 1 { Some(read_fingerprint(&mut meta)) } else { None });
+        uses.push(if flags & 1 == 1 { Some(read_fingerprint(meta)) } else { None });
         item_owners.push(if flags & 2 == 2 {
-            Some(DefPathHash(read_fingerprint(&mut meta)))
+            Some(DefPathHash(read_fingerprint(meta)))
         } else {
             None
         });
@@ -715,10 +751,12 @@ pub fn refreshed<'tcx>(
     cache
 }
 
-pub fn from_partitions<'tcx>(
+pub fn from_partitions_with<'tcx>(
     tcx: TyCtxt<'tcx>,
     partitions: &MonoItemPartitions<'tcx>,
     owners: FxHashMap<DefPathHash, OwnerHashes>,
+    session_hash: u64,
+    upstream_crates: Vec<(u64, u128)>,
 ) -> Cache<'tcx> {
     let mut index: FxHashMap<MonoItem<'tcx>, u32> = FxHashMap::default();
     let mut items: Vec<MonoItem<'tcx>> = Vec::new();
@@ -738,14 +776,20 @@ pub fn from_partitions<'tcx>(
             items: members,
         });
     }
-    let uses = items.iter().map(|item| uses(tcx, item)).collect();
+    let uses = if items.len() >= 32 {
+        let indices: Vec<usize> = (0..items.len()).collect();
+        let items_ref = &items;
+        rustc_data_structures::sync::par_map(indices, |idx| uses(tcx, &items_ref[idx]))
+    } else {
+        items.iter().map(|item| uses(tcx, item)).collect()
+    };
     let item_owners = items
         .iter()
         .map(|item| owner_of(tcx, item).map(|owner| tcx.def_path_hash(owner.to_def_id())))
         .collect();
     Cache {
-        session: session(tcx),
-        upstream: upstream(tcx),
+        session: session_hash,
+        upstream: upstream_crates,
         owners,
         items,
         uses,

@@ -1,5 +1,5 @@
 use crate::hash::Hasher;
-use crate::token::{Edition, KEYWORD_BYTES_MAX, T, keyword_packed, pack};
+use crate::token::{Edition, KEYWORD_BYTES_MAX, T, keyword_packed, pack, token_packed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LexError {
@@ -210,6 +210,20 @@ fn swar_space_hi(word: u64) -> u64 {
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
+fn swar_digit_hi(word: u64) -> u64 {
+    let ascii = word & !HIGH_BITS;
+    (ascii + LOW_BITS * 0x50) & !(ascii + LOW_BITS * 0x46) & !word & HIGH_BITS
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn swar_printable_hi(word: u64) -> u64 {
+    let ascii = word & !HIGH_BITS;
+    (ascii + LOW_BITS * 0x5f) & !(ascii + LOW_BITS * 0x01) & !word & HIGH_BITS
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
 fn swar_pack8(hi: u64) -> u32 {
     (hi.wrapping_mul(0x0002_0408_1020_4081) >> 56) as u32
 }
@@ -375,10 +389,19 @@ unsafe fn skip_spaces_avx512(src: &[u8], mut at: usize) -> usize {
     skip_spaces_swar(src, at)
 }
 
+#[derive(Clone, Copy)]
+struct BlockMasks {
+    ident: u64,
+    digit: u64,
+    space: u64,
+    slow: u64,
+    after_special: u64,
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw")]
 #[inline]
-unsafe fn masks64_avx512(src: &[u8], at: usize) -> (u64, u64) {
+unsafe fn masks64_avx512(src: &[u8], at: usize) -> BlockMasks {
     use std::arch::x86_64::*;
     let block = unsafe { _mm512_loadu_si512(src.as_ptr().add(at) as *const __m512i) };
     let lower = _mm512_or_si512(block, _mm512_set1_epi8(0x20));
@@ -388,32 +411,73 @@ unsafe fn masks64_avx512(src: &[u8], at: usize) -> (u64, u64) {
     let ident = letter | digit | underscore;
     let control = _mm512_cmpgt_epi8_mask(_mm512_set1_epi8(-123), _mm512_add_epi8(block, _mm512_set1_epi8(0x77)));
     let space = _mm512_cmpeq_epi8_mask(block, _mm512_set1_epi8(b' ' as i8)) | control;
-    (ident, space)
+    let printable = _mm512_cmpgt_epi8_mask(_mm512_set1_epi8(-34), _mm512_add_epi8(block, _mm512_set1_epi8(0x5f)));
+    let non_fast_ctrl = !printable & !space;
+    let eq_dquote = _mm512_cmpeq_epi8_mask(block, _mm512_set1_epi8(b'"' as i8));
+    let eq_quote = _mm512_cmpeq_epi8_mask(block, _mm512_set1_epi8(b'\'' as i8));
+    let eq_slash = _mm512_cmpeq_epi8_mask(block, _mm512_set1_epi8(b'/' as i8));
+    let eq_pound = _mm512_cmpeq_epi8_mask(block, _mm512_set1_epi8(b'#' as i8));
+    let eq_other = _mm512_cmpeq_epi8_mask(block, _mm512_set1_epi8(b'\\' as i8)) | _mm512_cmpeq_epi8_mask(block, _mm512_set1_epi8(0x60i8));
+    let slow = non_fast_ctrl | eq_dquote | eq_quote | eq_slash | eq_other;
+    let after_special = non_fast_ctrl | eq_dquote | eq_quote | eq_pound;
+    BlockMasks {
+        ident,
+        digit,
+        space,
+        slow,
+        after_special,
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn masks32_avx2(src: &[u8], at: usize) -> (u32, u32) {
+unsafe fn masks32_avx2(src: &[u8], at: usize) -> (u32, u32, u32, u32, u32) {
     use std::arch::x86_64::*;
     let block = unsafe { _mm256_loadu_si256(src.as_ptr().add(at) as *const __m256i) };
     let lower = _mm256_or_si256(block, _mm256_set1_epi8(0x20));
     let letter = _mm256_cmpgt_epi8(_mm256_set1_epi8(-102), _mm256_add_epi8(lower, _mm256_set1_epi8(0x1f)));
-    let digit = _mm256_cmpgt_epi8(_mm256_set1_epi8(-118), _mm256_add_epi8(block, _mm256_set1_epi8(0x50)));
+    let digit_v = _mm256_cmpgt_epi8(_mm256_set1_epi8(-118), _mm256_add_epi8(block, _mm256_set1_epi8(0x50)));
     let underscore = _mm256_cmpeq_epi8(block, _mm256_set1_epi8(b'_' as i8));
-    let ident = _mm256_or_si256(_mm256_or_si256(letter, digit), underscore);
+    let ident_v = _mm256_or_si256(_mm256_or_si256(letter, digit_v), underscore);
     let control = _mm256_cmpgt_epi8(_mm256_set1_epi8(-123), _mm256_add_epi8(block, _mm256_set1_epi8(0x77)));
-    let space = _mm256_or_si256(_mm256_cmpeq_epi8(block, _mm256_set1_epi8(b' ' as i8)), control);
-    (_mm256_movemask_epi8(ident) as u32, _mm256_movemask_epi8(space) as u32)
+    let space_v = _mm256_or_si256(_mm256_cmpeq_epi8(block, _mm256_set1_epi8(b' ' as i8)), control);
+    let printable_v = _mm256_cmpgt_epi8(_mm256_set1_epi8(-34), _mm256_add_epi8(block, _mm256_set1_epi8(0x5f)));
+    let ident = _mm256_movemask_epi8(ident_v) as u32;
+    let digit = _mm256_movemask_epi8(digit_v) as u32;
+    let space = _mm256_movemask_epi8(space_v) as u32;
+    let printable = _mm256_movemask_epi8(printable_v) as u32;
+    let non_fast_ctrl = !printable & !space;
+    let dq_q = _mm256_or_si256(
+        _mm256_cmpeq_epi8(block, _mm256_set1_epi8(b'"' as i8)),
+        _mm256_cmpeq_epi8(block, _mm256_set1_epi8(b'\'' as i8)),
+    );
+    let slash_other = _mm256_or_si256(
+        _mm256_cmpeq_epi8(block, _mm256_set1_epi8(b'/' as i8)),
+        _mm256_or_si256(
+            _mm256_cmpeq_epi8(block, _mm256_set1_epi8(b'\\' as i8)),
+            _mm256_cmpeq_epi8(block, _mm256_set1_epi8(0x60i8)),
+        ),
+    );
+    let pound = _mm256_cmpeq_epi8(block, _mm256_set1_epi8(b'#' as i8));
+    let slow = non_fast_ctrl | (_mm256_movemask_epi8(_mm256_or_si256(dq_q, slash_other)) as u32);
+    let after_special = non_fast_ctrl | (_mm256_movemask_epi8(_mm256_or_si256(dq_q, pound)) as u32);
+    (ident, digit, space, slow, after_special)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn masks64_avx2(src: &[u8], at: usize) -> (u64, u64) {
-    let (i0, s0) = unsafe { masks32_avx2(src, at) };
-    let (i1, s1) = unsafe { masks32_avx2(src, at + 32) };
-    ((i0 as u64) | ((i1 as u64) << 32), (s0 as u64) | ((s1 as u64) << 32))
+unsafe fn masks64_avx2(src: &[u8], at: usize) -> BlockMasks {
+    let (i0, d0, s0, sl0, a0) = unsafe { masks32_avx2(src, at) };
+    let (i1, d1, s1, sl1, a1) = unsafe { masks32_avx2(src, at + 32) };
+    BlockMasks {
+        ident: (i0 as u64) | ((i1 as u64) << 32),
+        digit: (d0 as u64) | ((d1 as u64) << 32),
+        space: (s0 as u64) | ((s1 as u64) << 32),
+        slow: (sl0 as u64) | ((sl1 as u64) << 32),
+        after_special: (a0 as u64) | ((a1 as u64) << 32),
+    }
 }
 
 #[inline(always)]
@@ -484,43 +548,87 @@ fn plain_integer(word: u64, run: usize, after: u8) -> bool {
 }
 
 #[inline]
-fn masks64_baseline(src: &[u8], at: usize) -> (u64, u64) {
+fn masks64_baseline(src: &[u8], at: usize) -> BlockMasks {
     let mut ident = 0u64;
+    let mut digit = 0u64;
     let mut space = 0u64;
+    let mut slow = 0u64;
+    let mut after_special = 0u64;
     for quarter in 0..4 {
-        let (ident_part, space_part) = masks16(src, at + 16 * quarter);
-        ident |= (ident_part as u64) << (16 * quarter);
-        space |= (space_part as u64) << (16 * quarter);
+        let (ip, dp, sp, slp, ap) = masks16(src, at + 16 * quarter);
+        let sh = 16 * quarter;
+        ident |= (ip as u64) << sh;
+        digit |= (dp as u64) << sh;
+        space |= (sp as u64) << sh;
+        slow |= (slp as u64) << sh;
+        after_special |= (ap as u64) << sh;
     }
-    (ident, space)
+    BlockMasks {
+        ident,
+        digit,
+        space,
+        slow,
+        after_special,
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn masks16(src: &[u8], at: usize) -> (u32, u32) {
+fn masks16(src: &[u8], at: usize) -> (u32, u32, u32, u32, u32) {
     use std::arch::x86_64::*;
     assert!(at + 16 <= src.len());
     unsafe {
         let block = _mm_loadu_si128(src.as_ptr().add(at) as *const __m128i);
         let lower = _mm_or_si128(block, _mm_set1_epi8(0x20));
         let letter = _mm_cmpgt_epi8(_mm_set1_epi8(-102), _mm_add_epi8(lower, _mm_set1_epi8(0x1f)));
-        let digit = _mm_cmpgt_epi8(_mm_set1_epi8(-118), _mm_add_epi8(block, _mm_set1_epi8(0x50)));
+        let digit_v = _mm_cmpgt_epi8(_mm_set1_epi8(-118), _mm_add_epi8(block, _mm_set1_epi8(0x50)));
         let underscore = _mm_cmpeq_epi8(block, _mm_set1_epi8(b'_' as i8));
-        let ident = _mm_or_si128(_mm_or_si128(letter, digit), underscore);
+        let ident_v = _mm_or_si128(_mm_or_si128(letter, digit_v), underscore);
         let control = _mm_cmpgt_epi8(_mm_set1_epi8(-123), _mm_add_epi8(block, _mm_set1_epi8(0x77)));
-        let space = _mm_or_si128(_mm_cmpeq_epi8(block, _mm_set1_epi8(b' ' as i8)), control);
-        (_mm_movemask_epi8(ident) as u32, _mm_movemask_epi8(space) as u32)
+        let space_v = _mm_or_si128(_mm_cmpeq_epi8(block, _mm_set1_epi8(b' ' as i8)), control);
+        let printable_v = _mm_cmpgt_epi8(_mm_set1_epi8(-34), _mm_add_epi8(block, _mm_set1_epi8(0x5f)));
+        let ident = _mm_movemask_epi8(ident_v) as u32;
+        let digit = _mm_movemask_epi8(digit_v) as u32;
+        let space = _mm_movemask_epi8(space_v) as u32;
+        let printable = _mm_movemask_epi8(printable_v) as u32;
+        let non_fast_ctrl = (!printable & !space) & 0xffff;
+        let dq_q = _mm_or_si128(
+            _mm_cmpeq_epi8(block, _mm_set1_epi8(b'"' as i8)),
+            _mm_cmpeq_epi8(block, _mm_set1_epi8(b'\'' as i8)),
+        );
+        let slash_other = _mm_or_si128(
+            _mm_cmpeq_epi8(block, _mm_set1_epi8(b'/' as i8)),
+            _mm_or_si128(
+                _mm_cmpeq_epi8(block, _mm_set1_epi8(b'\\' as i8)),
+                _mm_cmpeq_epi8(block, _mm_set1_epi8(0x60i8)),
+            ),
+        );
+        let pound = _mm_cmpeq_epi8(block, _mm_set1_epi8(b'#' as i8));
+        let slow = non_fast_ctrl | (_mm_movemask_epi8(_mm_or_si128(dq_q, slash_other)) as u32);
+        let after_special = non_fast_ctrl | (_mm_movemask_epi8(_mm_or_si128(dq_q, pound)) as u32);
+        (ident, digit, space, slow, after_special)
     }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
-fn masks16(src: &[u8], at: usize) -> (u32, u32) {
+fn masks16(src: &[u8], at: usize) -> (u32, u32, u32, u32, u32) {
     let w0 = word_at(src, at);
     let w1 = word_at(src, at + 8);
     let ident = swar_pack8(swar_ident_hi(w0)) | (swar_pack8(swar_ident_hi(w1)) << 8);
+    let digit = swar_pack8(swar_digit_hi(w0)) | (swar_pack8(swar_digit_hi(w1)) << 8);
     let space = swar_pack8(swar_space_hi(w0)) | (swar_pack8(swar_space_hi(w1)) << 8);
-    (ident, space)
+    let printable = swar_pack8(swar_printable_hi(w0)) | (swar_pack8(swar_printable_hi(w1)) << 8);
+    let non_fast_ctrl = (!printable & !space) & 0xffff;
+    let dq_q0 = swar_eq_byte(w0, b'"') | swar_eq_byte(w0, b'\'');
+    let dq_q1 = swar_eq_byte(w1, b'"') | swar_eq_byte(w1, b'\'');
+    let so0 = swar_eq_byte(w0, b'/') | swar_eq_byte(w0, b'\\') | swar_eq_byte(w0, 0x60);
+    let so1 = swar_eq_byte(w1, b'/') | swar_eq_byte(w1, b'\\') | swar_eq_byte(w1, 0x60);
+    let p0 = swar_eq_byte(w0, b'#');
+    let p1 = swar_eq_byte(w1, b'#');
+    let slow = non_fast_ctrl | swar_pack8(dq_q0 | so0) | (swar_pack8(dq_q1 | so1) << 8);
+    let after_special = non_fast_ctrl | swar_pack8(dq_q0 | p0) | (swar_pack8(dq_q1 | p1) << 8);
+    (ident, digit, space, slow, after_special)
 }
 
 fn decode(src: &[u8], at: usize) -> (char, usize) {
@@ -834,10 +942,11 @@ impl<'a> Lexer<'a> {
 }
 
 trait Scanner: Copy {
-    unsafe fn masks64(self, src: &[u8], at: usize) -> (u64, u64);
+    unsafe fn masks64(self, src: &[u8], at: usize) -> BlockMasks;
     unsafe fn find_byte(self, src: &[u8], from: usize, byte: u8) -> usize;
     unsafe fn find_either(self, src: &[u8], from: usize, first: u8, second: u8) -> usize;
     unsafe fn skip_spaces(self, src: &[u8], at: usize) -> usize;
+    unsafe fn scan_blocks_vec(self, src: &[u8], pos: usize, limit: usize, sink: &mut VecSink, edition: Edition) -> usize;
 }
 
 #[derive(Clone, Copy)]
@@ -845,7 +954,7 @@ struct BaselineScanner;
 
 impl Scanner for BaselineScanner {
     #[inline(always)]
-    unsafe fn masks64(self, src: &[u8], at: usize) -> (u64, u64) {
+    unsafe fn masks64(self, src: &[u8], at: usize) -> BlockMasks {
         masks64_baseline(src, at)
     }
 
@@ -863,6 +972,11 @@ impl Scanner for BaselineScanner {
     unsafe fn skip_spaces(self, src: &[u8], at: usize) -> usize {
         skip_spaces_swar(src, at)
     }
+
+    #[inline(never)]
+    unsafe fn scan_blocks_vec(self, src: &[u8], pos: usize, limit: usize, sink: &mut VecSink, edition: Edition) -> usize {
+        unsafe { blocks_vec_with(src, pos, limit, sink, edition, BaselineScanner) }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -872,7 +986,7 @@ struct Avx2Scanner;
 #[cfg(target_arch = "x86_64")]
 impl Scanner for Avx2Scanner {
     #[inline(always)]
-    unsafe fn masks64(self, src: &[u8], at: usize) -> (u64, u64) {
+    unsafe fn masks64(self, src: &[u8], at: usize) -> BlockMasks {
         unsafe { masks64_avx2(src, at) }
     }
 
@@ -890,6 +1004,12 @@ impl Scanner for Avx2Scanner {
     unsafe fn skip_spaces(self, src: &[u8], at: usize) -> usize {
         unsafe { skip_spaces_avx2(src, at) }
     }
+
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    #[inline(never)]
+    unsafe fn scan_blocks_vec(self, src: &[u8], pos: usize, limit: usize, sink: &mut VecSink, edition: Edition) -> usize {
+        unsafe { blocks_vec_with(src, pos, limit, sink, edition, Avx2Scanner) }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -899,7 +1019,7 @@ struct Avx512Scanner;
 #[cfg(target_arch = "x86_64")]
 impl Scanner for Avx512Scanner {
     #[inline(always)]
-    unsafe fn masks64(self, src: &[u8], at: usize) -> (u64, u64) {
+    unsafe fn masks64(self, src: &[u8], at: usize) -> BlockMasks {
         unsafe { masks64_avx512(src, at) }
     }
 
@@ -917,12 +1037,19 @@ impl Scanner for Avx512Scanner {
     unsafe fn skip_spaces(self, src: &[u8], at: usize) -> usize {
         unsafe { skip_spaces_avx512(src, at) }
     }
+
+    #[target_feature(enable = "avx512bw,bmi1,bmi2")]
+    #[inline(never)]
+    unsafe fn scan_blocks_vec(self, src: &[u8], pos: usize, limit: usize, sink: &mut VecSink, edition: Edition) -> usize {
+        unsafe { blocks_vec_with(src, pos, limit, sink, edition, Avx512Scanner) }
+    }
 }
 
 trait TokenSink {
     fn ensure(&mut self, need: usize);
     fn prev_is_field_dot(&self) -> bool;
     unsafe fn write_unchecked(&mut self, kind: T, start: u32, end: u32);
+    unsafe fn scan_blocks<C: Scanner>(&mut self, src: &[u8], pos: usize, limit: usize, edition: Edition, scanner: C) -> usize;
 }
 
 struct VecSink<'a> {
@@ -1018,6 +1145,11 @@ impl<'a> TokenSink for VecSink<'a> {
         }
         self.count = c + 1;
     }
+
+    #[inline(always)]
+    unsafe fn scan_blocks<C: Scanner>(&mut self, src: &[u8], pos: usize, limit: usize, edition: Edition, scanner: C) -> usize {
+        unsafe { scanner.scan_blocks_vec(src, pos, limit, self, edition) }
+    }
 }
 
 struct HashSink<'a> {
@@ -1076,6 +1208,231 @@ impl<'a> TokenSink for HashSink<'a> {
             }
         }
     }
+
+    #[inline(always)]
+    unsafe fn scan_blocks<C: Scanner>(&mut self, src: &[u8], pos: usize, limit: usize, edition: Edition, scanner: C) -> usize {
+        unsafe { blocks_with(src, pos, limit, self, edition, scanner) }
+    }
+}
+
+#[inline(always)]
+unsafe fn blocks_vec_with<C: Scanner>(src: &[u8], mut pos: usize, limit: usize, sink: &mut VecSink, edition: Edition, scanner: C) -> usize {
+    assert!(limit + BLOCK_SLACK_BYTES <= src.len());
+    let mut kinds = sink.kinds;
+    let mut starts_ptr = sink.starts;
+    let mut ends_ptr = sink.ends;
+    let mut count = sink.count;
+    let mut capacity = sink.capacity;
+    let src_ptr = src.as_ptr();
+    'blocks: while pos < limit {
+        if count + 66 > capacity {
+            sink.count = count;
+            sink.grow(66);
+            kinds = sink.kinds;
+            starts_ptr = sink.starts;
+            ends_ptr = sink.ends;
+            capacity = sink.capacity;
+        }
+        let m = unsafe { scanner.masks64(src, pos) };
+        let ident = m.ident;
+        if ident == u64::MAX {
+            sink.count = count;
+            return pos;
+        }
+        let block = unsafe { src_ptr.add(pos) };
+        let mut starts = (ident & !(ident << 1)) | (!ident & !m.space);
+        let ends = ident & !(ident >> 1);
+        let mut next_pos = pos + 64;
+        if (ident >> 63) != 0 {
+            let cut = 64 - (!ident).leading_zeros() as usize;
+            starts &= (1u64 << cut) - 1;
+            next_pos = pos + cut;
+        }
+        let tok_ends = ends | !ident;
+        let bad_start = m.slow | (m.digit & !(ident << 1));
+        let after_ident_bad = ((ends << 1) & m.after_special) != 0;
+        if (bad_start & starts) == 0 && !after_ident_bad {
+            while starts != 0 {
+                let offset = starts.trailing_zeros() as usize;
+                starts &= starts - 1;
+                let length = (tok_ends >> offset).trailing_zeros() as usize + 1;
+                let mask = unsafe { *LEN_MASK.get_unchecked(length) };
+                let word = unsafe { u64::from_le((block.add(offset) as *const u64).read_unaligned()) };
+                let kind = token_packed(word & mask, edition);
+                let start = (pos + offset) as u32;
+                unsafe {
+                    kinds.add(count).write(kind);
+                    starts_ptr.add(count).write(start);
+                    ends_ptr.add(count).write(start + length as u32);
+                }
+                count += 1;
+            }
+            pos = next_pos;
+            continue 'blocks;
+        }
+        while starts != 0 {
+            let offset = starts.trailing_zeros() as usize;
+            starts &= starts - 1;
+            let start = pos + offset;
+            let at = unsafe { block.add(offset) };
+            let bit = 1u64 << offset;
+            if (bad_start & bit) == 0 {
+                let length = (tok_ends >> offset).trailing_zeros() as usize + 1;
+                if !after_ident_bad || (ident & bit) == 0 || (m.after_special & (1u64 << (offset + length))) == 0 {
+                    let mask = unsafe { *LEN_MASK.get_unchecked(length) };
+                    let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
+                    let kind = token_packed(word & mask, edition);
+                    unsafe {
+                        kinds.add(count).write(kind);
+                        starts_ptr.add(count).write(start as u32);
+                        ends_ptr.add(count).write((start + length) as u32);
+                    }
+                    count += 1;
+                    continue;
+                }
+                sink.count = count;
+                return start;
+            }
+            let b = unsafe { *at };
+            if (m.digit & bit) != 0 {
+                let length = (ends >> offset).trailing_zeros() as usize + 1;
+                let end_off = offset + length;
+                if end_off < 64 && (m.after_special & (1u64 << end_off)) == 0 {
+                    let after = unsafe { *at.add(length) };
+                    if after != b'.' {
+                        if length == 1 {
+                            unsafe {
+                                kinds.add(count).write(T::Int);
+                                starts_ptr.add(count).write(start as u32);
+                                ends_ptr.add(count).write((start + 1) as u32);
+                            }
+                            count += 1;
+                            continue;
+                        }
+                        if length <= 8 {
+                            let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
+                            if plain_integer(word, length, after) {
+                                unsafe {
+                                    kinds.add(count).write(T::Int);
+                                    starts_ptr.add(count).write(start as u32);
+                                    ends_ptr.add(count).write((start + length) as u32);
+                                }
+                                count += 1;
+                                continue;
+                            }
+                        }
+                        if length >= 3 && b == b'0' && unsafe { *at.add(1) } == b'x' && unsafe { *at.add(2) }.is_ascii_hexdigit() {
+                            unsafe {
+                                kinds.add(count).write(T::Int);
+                                starts_ptr.add(count).write(start as u32);
+                                ends_ptr.add(count).write((start + length) as u32);
+                            }
+                            count += 1;
+                            continue;
+                        }
+                    }
+                }
+                sink.count = count;
+                return start;
+            }
+            if b == b'/' {
+                let next = unsafe { *at.add(1) };
+                if next == b'/' {
+                    let nl = unsafe { scanner.find_byte(src, start + 2, b'\n') };
+                    let third = unsafe { *at.add(2) };
+                    if third == b'/' && unsafe { *at.add(3) } != b'/' && start + 2 < nl {
+                        unsafe {
+                            kinds.add(count).write(T::DocOuterLine);
+                            starts_ptr.add(count).write(start as u32);
+                            ends_ptr.add(count).write(nl as u32);
+                        }
+                        count += 1;
+                    } else if third == b'!' && start + 2 < nl {
+                        unsafe {
+                            kinds.add(count).write(T::DocInnerLine);
+                            starts_ptr.add(count).write(start as u32);
+                            ends_ptr.add(count).write(nl as u32);
+                        }
+                        count += 1;
+                    }
+                    if nl + 1 < next_pos {
+                        starts &= !0u64 << (nl - pos + 1);
+                        continue;
+                    }
+                    pos = if nl < src.len() { nl + 1 } else { nl };
+                    continue 'blocks;
+                } else if next != b'*' {
+                    unsafe {
+                        kinds.add(count).write(T::Slash);
+                        starts_ptr.add(count).write(start as u32);
+                        ends_ptr.add(count).write((start + 1) as u32);
+                    }
+                    count += 1;
+                    continue;
+                }
+            } else if b == b'"' {
+                let hit = unsafe { scanner.find_either(src, start + 1, b'"', b'\\') };
+                if hit < src.len() && src[hit] == b'"' {
+                    let end = hit + 1;
+                    let after = if end < src.len() { src[end] } else { 0 };
+                    if after < 0x80 && !IDENT_CONTINUE[after as usize] {
+                        unsafe {
+                            kinds.add(count).write(T::Str);
+                            starts_ptr.add(count).write(start as u32);
+                            ends_ptr.add(count).write(end as u32);
+                        }
+                        count += 1;
+                        if end < next_pos {
+                            starts &= !0u64 << (end - pos);
+                            continue;
+                        }
+                        pos = end;
+                        continue 'blocks;
+                    }
+                }
+            } else if b == b'\'' {
+                let first = unsafe { *at.add(1) };
+                let second = unsafe { *at.add(2) };
+                if second == b'\'' && first < 0x80 && first != b'\\' && first != b'\'' {
+                    let after = unsafe { *at.add(3) };
+                    if after < 0x80 && !IDENT_CONTINUE[after as usize] {
+                        let end = start + 3;
+                        unsafe {
+                            kinds.add(count).write(T::Char);
+                            starts_ptr.add(count).write(start as u32);
+                            ends_ptr.add(count).write(end as u32);
+                        }
+                        count += 1;
+                        if end < next_pos {
+                            starts &= !0u64 << (end - pos);
+                            continue;
+                        }
+                        pos = end;
+                        continue 'blocks;
+                    }
+                } else if second != b'\'' && FAST_KIND[first as usize] == FK_IDENT && offset + 1 < 64 {
+                    let ident_len = (ends >> (offset + 1)).trailing_zeros() as usize + 1;
+                    let end_off = offset + 1 + ident_len;
+                    if pos + end_off < next_pos && (m.after_special & (1u64 << end_off)) == 0 {
+                        let end = start + 1 + ident_len;
+                        unsafe {
+                            kinds.add(count).write(T::Lifetime);
+                            starts_ptr.add(count).write(start as u32);
+                            ends_ptr.add(count).write(end as u32);
+                        }
+                        count += 1;
+                        starts &= !0u64 << (end - pos);
+                        continue;
+                    }
+                }
+            }
+            sink.count = count;
+            return start;
+        }
+        pos = next_pos;
+    }
+    sink.count = count;
+    pos
 }
 
 #[inline(always)]
@@ -1090,73 +1447,86 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
     assert!(limit + BLOCK_SLACK_BYTES <= src.len());
     'blocks: while pos < limit {
         sink.ensure(66);
-        let (ident, space) = unsafe { scanner.masks64(src, pos) };
+        let m = unsafe { scanner.masks64(src, pos) };
+        let ident = m.ident;
+        if ident == u64::MAX {
+            return pos;
+        }
         let block = unsafe { src.as_ptr().add(pos) };
-        let mut starts = (ident & !(ident << 1)) | (!ident & !space);
+        let mut starts = (ident & !(ident << 1)) | (!ident & !m.space);
         let ends = ident & !(ident >> 1);
+        let mut next_pos = pos + 64;
+        if (ident >> 63) != 0 {
+            let cut = 64 - (!ident).leading_zeros() as usize;
+            starts &= (1u64 << cut) - 1;
+            next_pos = pos + cut;
+        }
+        let tok_ends = ends | !ident;
+        let bad_start = m.slow | (m.digit & !(ident << 1));
+        let after_ident_bad = ((ends << 1) & m.after_special) != 0;
+        if (bad_start & starts) == 0 && !after_ident_bad {
+            while starts != 0 {
+                let offset = starts.trailing_zeros() as usize;
+                starts &= starts - 1;
+                let length = (tok_ends >> offset).trailing_zeros() as usize + 1;
+                let mask = unsafe { *LEN_MASK.get_unchecked(length) };
+                let word = unsafe { u64::from_le((block.add(offset) as *const u64).read_unaligned()) };
+                let kind = token_packed(word & mask, edition);
+                let start = (pos + offset) as u32;
+                unsafe {
+                    sink.write_unchecked(kind, start, start + length as u32);
+                }
+            }
+            pos = next_pos;
+            continue 'blocks;
+        }
         while starts != 0 {
             let offset = starts.trailing_zeros() as usize;
             starts &= starts - 1;
             let start = pos + offset;
             let at = unsafe { block.add(offset) };
-            let b = unsafe { *at };
-            let fk = FAST_KIND[b as usize];
-            if fk >= 3 {
-                unsafe {
-                    sink.write_unchecked(std::mem::transmute::<u8, T>(fk), start as u32, (start + 1) as u32);
-                }
-                continue;
-            }
-            if fk == FK_IDENT {
-                let length = (ends >> offset).trailing_zeros() as usize + 1;
-                let after = unsafe { *at.add(length) };
-                if !AFTER_IDENT_SPECIAL[after as usize] {
-                    if offset + length < 64 || !IDENT_CONTINUE[after as usize] {
-                        let mask = unsafe { *LEN_MASK.get_unchecked(length) };
-                        let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
-                        let kind = keyword_packed(word & mask, edition);
-                        unsafe {
-                            sink.write_unchecked(kind, start as u32, (start + length) as u32);
-                        }
-                        continue;
+            let bit = 1u64 << offset;
+            if (bad_start & bit) == 0 {
+                let length = (tok_ends >> offset).trailing_zeros() as usize + 1;
+                if !after_ident_bad || (ident & bit) == 0 || (m.after_special & (1u64 << (offset + length))) == 0 {
+                    let mask = unsafe { *LEN_MASK.get_unchecked(length) };
+                    let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
+                    let kind = token_packed(word & mask, edition);
+                    unsafe {
+                        sink.write_unchecked(kind, start as u32, (start + length) as u32);
                     }
-                    let end = eat_ident_swar(src, start + length);
-                    let tail = if end < src.len() { src[end] } else { 0 };
-                    if !AFTER_IDENT_SPECIAL[tail as usize] {
-                        let kind = ident_kind(src, start, end, edition);
-                        unsafe {
-                            sink.write_unchecked(kind, start as u32, end as u32);
-                        }
-                        pos = end;
-                        continue 'blocks;
-                    }
+                    continue;
                 }
                 return start;
             }
-            if fk == FK_DIGIT {
+            let b = unsafe { *at };
+            if (m.digit & bit) != 0 {
                 let length = (ends >> offset).trailing_zeros() as usize + 1;
-                let after = unsafe { *at.add(length) };
-                if offset + length < 64 && after != b'.' && !AFTER_IDENT_SPECIAL[after as usize] {
-                    if length == 1 {
-                        unsafe {
-                            sink.write_unchecked(T::Int, start as u32, (start + 1) as u32);
+                let end_off = offset + length;
+                if end_off < 64 && (m.after_special & (1u64 << end_off)) == 0 {
+                    let after = unsafe { *at.add(length) };
+                    if after != b'.' {
+                        if length == 1 {
+                            unsafe {
+                                sink.write_unchecked(T::Int, start as u32, (start + 1) as u32);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    if length <= 8 {
-                        let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
-                        if plain_integer(word, length, after) {
+                        if length <= 8 {
+                            let word = unsafe { u64::from_le((at as *const u64).read_unaligned()) };
+                            if plain_integer(word, length, after) {
+                                unsafe {
+                                    sink.write_unchecked(T::Int, start as u32, (start + length) as u32);
+                                }
+                                continue;
+                            }
+                        }
+                        if length >= 3 && b == b'0' && unsafe { *at.add(1) } == b'x' && unsafe { *at.add(2) }.is_ascii_hexdigit() {
                             unsafe {
                                 sink.write_unchecked(T::Int, start as u32, (start + length) as u32);
                             }
                             continue;
                         }
-                    }
-                    if length >= 3 && b == b'0' && unsafe { *at.add(1) } == b'x' && unsafe { *at.add(2) }.is_ascii_hexdigit() {
-                        unsafe {
-                            sink.write_unchecked(T::Int, start as u32, (start + length) as u32);
-                        }
-                        continue;
                     }
                 }
                 return start;
@@ -1175,9 +1545,8 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
                             sink.write_unchecked(T::DocInnerLine, start as u32, nl as u32);
                         }
                     }
-                    if nl < pos + 64 {
-                        let next_off = nl - pos + 1;
-                        starts = if next_off < 64 { starts & (!0u64 << next_off) } else { 0 };
+                    if nl + 1 < next_pos {
+                        starts &= !0u64 << (nl - pos + 1);
                         continue;
                     }
                     pos = if nl < src.len() { nl + 1 } else { nl };
@@ -1197,7 +1566,7 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
                         unsafe {
                             sink.write_unchecked(T::Str, start as u32, end as u32);
                         }
-                        if end < pos + 64 {
+                        if end < next_pos {
                             starts &= !0u64 << (end - pos);
                             continue;
                         }
@@ -1215,7 +1584,7 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
                         unsafe {
                             sink.write_unchecked(T::Char, start as u32, end as u32);
                         }
-                        if end < pos + 64 {
+                        if end < next_pos {
                             starts &= !0u64 << (end - pos);
                             continue;
                         }
@@ -1224,22 +1593,20 @@ unsafe fn blocks_with<S: TokenSink, C: Scanner>(
                     }
                 } else if second != b'\'' && FAST_KIND[first as usize] == FK_IDENT && offset + 1 < 64 {
                     let ident_len = (ends >> (offset + 1)).trailing_zeros() as usize + 1;
-                    if offset + 1 + ident_len < 64 {
-                        let after = unsafe { *at.add(1 + ident_len) };
-                        if !AFTER_IDENT_SPECIAL[after as usize] {
-                            let end = start + 1 + ident_len;
-                            unsafe {
-                                sink.write_unchecked(T::Lifetime, start as u32, end as u32);
-                            }
-                            starts &= !0u64 << (end - pos);
-                            continue;
+                    let end_off = offset + 1 + ident_len;
+                    if pos + end_off < next_pos && (m.after_special & (1u64 << end_off)) == 0 {
+                        let end = start + 1 + ident_len;
+                        unsafe {
+                            sink.write_unchecked(T::Lifetime, start as u32, end as u32);
                         }
+                        starts &= !0u64 << (end - pos);
+                        continue;
                     }
                 }
             }
             return start;
         }
-        pos += 64;
+        pos = next_pos;
     }
     pos
 }
@@ -1289,7 +1656,7 @@ unsafe fn lex_kernel<S: TokenSink, C: Scanner>(
     while lx.pos < src.len() {
         let mut pos = lx.pos;
         if pos < block_limit {
-            pos = unsafe { blocks_with(src, pos, block_limit, sink, edition, scanner) };
+            pos = unsafe { sink.scan_blocks(src, pos, block_limit, edition, scanner) };
         }
         lx.pos = pos;
         if pos >= src.len() {

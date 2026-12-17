@@ -1,3 +1,4 @@
+mod alloc_reloc_verify;
 mod cas_sim;
 mod corpus_mode;
 mod export;
@@ -14,9 +15,11 @@ mod machine;
 mod meetsim;
 mod mirror;
 mod nodesim;
+mod nrx_verify;
 mod programs;
 mod relocsim;
 mod rust;
+mod simd_verify;
 mod smt;
 mod swarm;
 mod syntax;
@@ -478,11 +481,15 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::IrModules => ir::check::check(seed, &mut stats)?,
             Check::Native => ir::check::check_native(seed, settings, &mut stats)?,
             Check::Encodings => {
+                simd_verify::check_avx2_encoding(seed, &settings.tools, &mut stats)?;
                 machine::check_encodings(seed, &settings.tools, &mut stats)?;
                 machine::check_pinned_stencils(seed, &settings.work, &mut stats)?;
             }
             Check::Objects => machine::check_objects(seed, &settings.tools, &settings.work, &mut stats)?,
             Check::StoreKeys => {
+                simd_verify::check(seed, &mut stats)?;
+                nrx_verify::check(seed, &mut stats)?;
+                alloc_reloc_verify::check(seed, &mut stats)?;
                 keys::check(seed, &mut stats)?;
                 verdicts::check(seed, &mut stats)?;
                 mirror::check(seed, &mut stats)?;
@@ -806,10 +813,6 @@ fn run_canaries(options: &Options) -> ExitCode {
     specs.push((machine::MACHO_FNID_NAME_MISMATCH_CANARY, Check::Objects));
     specs.push((machine::AARCH64_DARWIN_O0_COMPILE_CANARY, Check::Objects));
     specs.push((export::EXPORT_NESTED_CONST_MISSING_CANARY, Check::Export));
-    if machine::find_bitwuzla(options.bitwuzla.clone()).is_none() {
-        specs.retain(|(_, check)| *check != Check::Smt);
-        println!("skipped smt canaries: no bitwuzla found");
-    }
     let total = specs.len();
     let mut order: Vec<usize> = (0..total).collect();
     order.sort_by_key(|&idx| (canary_weight(specs[idx].1), idx));
@@ -830,7 +833,7 @@ fn run_canaries(options: &Options) -> ExitCode {
                         Check::RustPrograms | Check::RustCrates => 3,
                         Check::Incremental => 2,
                         Check::Native => CANARY_NATIVE_SEEDS_MAX,
-                        Check::Objects | Check::Syntax | Check::Export | Check::Front => CANARY_SEEDS_MAX,
+                        Check::Objects | Check::Syntax | Check::Export | Check::Front | Check::Smt => CANARY_SEEDS_MAX,
                         _ => CANARY_CHEAP_SEEDS_MAX,
                     };
                     let mut command = Command::new(&executable);

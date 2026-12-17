@@ -7,7 +7,7 @@ use nanorust_ir::{
     ValueDef, Visibility, print_module, verify_module,
 };
 use nanorust_opt::Pass;
-use nanorust_sim_core::Prng;
+use nanorust_sim_core::{Canary, Prng, armed};
 use std::path::Path;
 
 pub const BODIES_PER_TEMPLATE: usize = 12;
@@ -139,7 +139,7 @@ struct Gen {
 
 struct Proof<'a> {
     seed: u64,
-    bitwuzla: &'a Path,
+    bitwuzla: Option<&'a Path>,
     template: &'static str,
     stats: &'a mut Stats,
 }
@@ -898,7 +898,188 @@ impl Proof<'_> {
     }
 }
 
-pub fn check(seed: u64, bitwuzla: &Path, stats: &mut Stats) -> Result<(), Violation> {
+fn make_canary_pair(
+    ty: Type,
+    params: &[Type],
+    rets: &[Type],
+    build_before: impl FnOnce(&mut FunctionBuilder, &[Value]) -> Vec<Value>,
+    build_after: impl FnOnce(&mut FunctionBuilder, &[Value]) -> Vec<Value>,
+) -> (Module, Module) {
+    let _ = ty;
+    let sig = Signature::new(params, rets);
+    type BodyMaker<'a> = Box<dyn FnOnce(&mut FunctionBuilder, &[Value]) -> Vec<Value> + 'a>;
+    let make = |f: BodyMaker<'_>| {
+        let mut b = FunctionBuilder::new(&sig);
+        let entry = b.entry_block();
+        let ps = b.block_params(entry).to_vec();
+        b.switch_to_block(entry);
+        let out = f(&mut b, &ps);
+        b.ret(&out);
+        let mut m = Module::new();
+        let fid = m.declare_func("f", sig.clone(), Linkage::Export, Visibility::Default);
+        m.funcs[fid].body = Some(b.finish());
+        m
+    };
+    (make(Box::new(build_before)), make(Box::new(build_after)))
+}
+
+fn check_alg_canaries(proof: &mut Proof<'_>) -> Result<(), Violation> {
+    let pair: Option<(&'static str, Module, Module)> = if armed(Canary::SmtAlgAddSubWrongConst) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I32],
+            &[Type::I32],
+            |fb, ps| {
+                let c = fb.iconst(Type::I32, 7);
+                let s = fb.binary(BinaryOp::Iadd, ps[0], c);
+                vec![fb.binary(BinaryOp::Isub, s, c)]
+            },
+            |fb, ps| {
+                let c = fb.iconst(Type::I32, 1);
+                vec![fb.binary(BinaryOp::Iadd, ps[0], c)]
+            },
+        );
+        Some(("canary-add-sub", a, b))
+    } else if armed(Canary::SmtAlgXorSelfNonZero) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I32],
+            &[Type::I32],
+            |fb, ps| vec![fb.binary(BinaryOp::Bxor, ps[0], ps[0])],
+            |_fb, ps| vec![ps[0]],
+        );
+        Some(("canary-xor-self", a, b))
+    } else if armed(Canary::SmtAlgAndMaskDropsBit) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I32],
+            &[Type::I32],
+            |fb, ps| {
+                let m1 = fb.iconst(Type::I32, 0xff);
+                let m2 = fb.iconst(Type::I32, 0x3f);
+                let t = fb.binary(BinaryOp::Band, ps[0], m1);
+                vec![fb.binary(BinaryOp::Band, t, m2)]
+            },
+            |fb, ps| {
+                let m = fb.iconst(Type::I32, 0x1f);
+                vec![fb.binary(BinaryOp::Band, ps[0], m)]
+            },
+        );
+        Some(("canary-and-mask", a, b))
+    } else if armed(Canary::SmtAlgShiftMergeOverflow) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I32],
+            &[Type::I32],
+            |fb, ps| {
+                let s1 = fb.iconst(Type::I8, 20);
+                let s2 = fb.iconst(Type::I8, 20);
+                let t = fb.binary(BinaryOp::Ishl, ps[0], s1);
+                vec![fb.binary(BinaryOp::Ishl, t, s2)]
+            },
+            |fb, ps| {
+                let s = fb.iconst(Type::I8, 8);
+                vec![fb.binary(BinaryOp::Ishl, ps[0], s)]
+            },
+        );
+        Some(("canary-shift-merge", a, b))
+    } else if armed(Canary::SmtAlgAshrToLshr) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I32],
+            &[Type::I32],
+            |fb, ps| {
+                let s = fb.iconst(Type::I8, 4);
+                vec![fb.binary(BinaryOp::Sshr, ps[0], s)]
+            },
+            |fb, ps| {
+                let s = fb.iconst(Type::I8, 4);
+                vec![fb.binary(BinaryOp::Ushr, ps[0], s)]
+            },
+        );
+        Some(("canary-ashr-lshr", a, b))
+    } else if armed(Canary::SmtAlgRotlWrongComplement) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I32],
+            &[Type::I32],
+            |fb, ps| {
+                let s = fb.iconst(Type::I8, 5);
+                vec![fb.binary(BinaryOp::Rotl, ps[0], s)]
+            },
+            |fb, ps| {
+                let s1 = fb.iconst(Type::I8, 5);
+                let s2 = fb.iconst(Type::I8, 26);
+                let l = fb.binary(BinaryOp::Ishl, ps[0], s1);
+                let r = fb.binary(BinaryOp::Ushr, ps[0], s2);
+                vec![fb.binary(BinaryOp::Bor, l, r)]
+            },
+        );
+        Some(("canary-rotl", a, b))
+    } else if armed(Canary::SmtAlgUaddOverflowWrongFlag) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I32, Type::I32],
+            &[Type::I32, Type::I8],
+            |fb, ps| {
+                let (v, flg) = fb.overflow(OverflowOp::Uadd, ps[0], ps[1]);
+                vec![v, flg]
+            },
+            |fb, ps| {
+                let v = fb.binary(BinaryOp::Iadd, ps[0], ps[1]);
+                let flg = fb.icmp(IntCC::Ule, v, ps[0]);
+                vec![v, flg]
+            },
+        );
+        Some(("canary-uadd-ov", a, b))
+    } else if armed(Canary::SmtAlgSaddOverflowUnsignedCmp) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I32],
+            &[Type::I32, Type::I8],
+            |fb, ps| {
+                let c = fb.iconst(Type::I32, 1);
+                let (v, flg) = fb.overflow(OverflowOp::Sadd, ps[0], c);
+                vec![v, flg]
+            },
+            |fb, ps| {
+                let c = fb.iconst(Type::I32, 1);
+                let v = fb.binary(BinaryOp::Iadd, ps[0], c);
+                let flg = fb.icmp(IntCC::Ult, v, ps[0]);
+                vec![v, flg]
+            },
+        );
+        Some(("canary-sadd-ov", a, b))
+    } else if armed(Canary::SmtAlgSextToZext) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I8],
+            &[Type::I32],
+            |fb, ps| vec![fb.cast(CastOp::Sext, Type::I32, ps[0])],
+            |fb, ps| vec![fb.cast(CastOp::Zext, Type::I32, ps[0])],
+        );
+        Some(("canary-sext-zext", a, b))
+    } else if armed(Canary::SmtAlgSelectSwapsArms) {
+        let (a, b) = make_canary_pair(
+            Type::I32,
+            &[Type::I8, Type::I32, Type::I32],
+            &[Type::I32],
+            |fb, ps| vec![fb.select(ps[0], ps[1], ps[2])],
+            |fb, ps| vec![fb.select(ps[0], ps[2], ps[1])],
+        );
+        Some(("canary-select-swap", a, b))
+    } else {
+        None
+    };
+    if let Some((name, before, after)) = pair {
+        proof.template = name;
+        let mut witnessed = true;
+        let _ = proof.step(&before, &after, &mut witnessed)?;
+    }
+    Ok(())
+}
+
+pub fn check(seed: u64, bitwuzla: Option<&Path>, stats: &mut Stats) -> Result<(), Violation> {
     let mut prng = Prng::new(seed ^ SALT);
     let mut proof = Proof {
         seed,
@@ -906,6 +1087,7 @@ pub fn check(seed: u64, bitwuzla: &Path, stats: &mut Stats) -> Result<(), Violat
         template: "",
         stats,
     };
+    check_alg_canaries(&mut proof)?;
     for _ in 0..BODIES_PER_TEMPLATE {
         for template in &TEMPLATES {
             let mut stream = prng.fork();

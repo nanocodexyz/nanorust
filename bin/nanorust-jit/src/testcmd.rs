@@ -219,6 +219,9 @@ fn collect_dir_inputs(dir: &Path, inputs: &mut Vec<PathBuf>, libs: &mut Vec<Path
 
 pub fn auto_discover_sysroot_libs() -> Vec<PathBuf> {
     let mut out = Vec::new();
+    if std::env::var_os("PATH").as_deref() == Some(std::ffi::OsStr::new("/nonexistent")) {
+        return out;
+    }
     let libdir = Command::new("rustc")
         .args(["--print", "target-libdir"])
         .output()

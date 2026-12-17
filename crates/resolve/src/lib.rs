@@ -157,12 +157,29 @@ impl<'a> World<'a> {
             res_cache: RwLock::new(FastMap::with_capacity_and_hasher(256, BuildHasherDefault::default())),
             prelude: None,
         };
+        let prelude_name = prelude_module(edition);
         world.prelude = world
             .externs
             .get("std")
             .copied()
             .and_then(|root| world.public_child(root, "prelude", schema::CHILD_NS_TYPE))
-            .and_then(|prelude| world.public_child(prelude, prelude_module(edition), schema::CHILD_NS_TYPE));
+            .and_then(|prelude| {
+                world
+                    .public_child(prelude, prelude_name, schema::CHILD_NS_TYPE)
+                    .or_else(|| world.public_child(prelude, "v1", schema::CHILD_NS_TYPE))
+            })
+            .or_else(|| {
+                world
+                    .externs
+                    .get("core")
+                    .copied()
+                    .and_then(|root| world.public_child(root, "prelude", schema::CHILD_NS_TYPE))
+                    .and_then(|prelude| {
+                        world
+                            .public_child(prelude, prelude_name, schema::CHILD_NS_TYPE)
+                            .or_else(|| world.public_child(prelude, "v1", schema::CHILD_NS_TYPE))
+                    })
+            });
         Ok(world)
     }
 
@@ -170,8 +187,20 @@ impl<'a> World<'a> {
         self.prelude.is_some()
     }
 
+    fn resolve_target(&self, raw: Def) -> Def {
+        let home = self.universe.home(raw);
+        let record = &self.universe.records[home.record as usize];
+        if record.def_kind(home.def) == DefKind::ExternCrate as u8 {
+            let krate_name = record.def_name(home.def);
+            if let Some(&root) = self.globals.get(krate_name) {
+                return root;
+            }
+        }
+        home
+    }
+
     fn public_child(&self, module: Def, name: &str, namespaces: u8) -> Option<Def> {
-        let module = self.universe.home(module);
+        let module = self.resolve_target(module);
         let record = &self.universe.records[module.record as usize];
         let row = record.child(module.def, name, namespaces)?;
         if record.u8(S::ChildFlags, row) & schema::CHILD_PUBLIC == 0 {
@@ -181,10 +210,38 @@ impl<'a> World<'a> {
         if res == NONE {
             return None;
         }
-        Some(self.universe.home(Def {
+        Some(self.resolve_target(Def {
             record: module.record,
             def: res,
         }))
+    }
+
+    pub fn public_children(&self, module: Def, namespaces: u8) -> Vec<(String, Def)> {
+        let module = self.resolve_target(module);
+        let record = &self.universe.records[module.record as usize];
+        let mut out = Vec::new();
+        for row in 0..record.rows(S::ChildModule) {
+            if record.u32(S::ChildModule, row) != module.def {
+                continue;
+            }
+            let flags = record.u8(S::ChildFlags, row);
+            if flags & schema::CHILD_PUBLIC == 0 || flags & namespaces == 0 {
+                continue;
+            }
+            let res = record.u32(S::ChildRes, row);
+            if res == NONE {
+                continue;
+            }
+            let name = record.str(record.u32(S::ChildName, row)).to_string();
+            let target = self.resolve_target(Def {
+                record: module.record,
+                def: res,
+            });
+            out.push((name, target));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| handle(a.1).cmp(&handle(b.1))));
+        out.dedup_by(|a, b| a.0 == b.0 && handle(a.1) == handle(b.1));
+        out
     }
 
     pub fn res(&self, def: Def) -> Res {
@@ -227,10 +284,20 @@ impl Externs for World<'_> {
 }
 
 pub fn load_macros(world: &World, library: &mut Library, read: &mut dyn FnMut(&str) -> Option<String>) -> usize {
+    load_macros_with_edition(world, library, Edition::E2021, read)
+}
+
+pub fn load_macros_with_edition(
+    world: &World,
+    library: &mut Library,
+    edition: Edition,
+    read: &mut dyn FnMut(&str) -> Option<String>,
+) -> usize {
     let mut files: FastMap<String, Option<String>> = FastMap::with_capacity_and_hasher(64, BuildHasherDefault::default());
+    let mut seen: std::collections::BTreeSet<(String, String, String)> = std::collections::BTreeSet::new();
     let mut scratch = String::with_capacity(256);
     let mut loaded = 0;
-    for record in &world.universe.records {
+    for (rec_idx, record) in world.universe.records.iter().enumerate() {
         if STANDARD_CRATES.contains(&record.krate()) {
             continue;
         }
@@ -240,10 +307,27 @@ pub fn load_macros(world: &World, library: &mut Library, read: &mut dyn FnMut(&s
                 continue;
             }
             let def = record.u32(S::ChildRes, row);
-            if def == NONE || record.def_flags(def) & schema::DEF_FOREIGN != 0 {
+            if def == NONE {
                 continue;
             }
-            let Some((file, lo, hi)) = record.def_span(def) else { continue };
+            let home = if record.def_flags(def) & schema::DEF_FOREIGN != 0 {
+                world.universe.home(Def {
+                    record: rec_idx as u32,
+                    def,
+                })
+            } else {
+                Def {
+                    record: rec_idx as u32,
+                    def,
+                }
+            };
+            let home_rec = &world.universe.records[home.record as usize];
+            if STANDARD_CRATES.contains(&home_rec.krate()) || home_rec.def_flags(home.def) & schema::DEF_FOREIGN != 0 {
+                continue;
+            }
+            let Some((file, lo, hi)) = home_rec.def_span(home.def) else {
+                continue;
+            };
             let lo = if armed(Canary::SyntaxDependencyMacroSpanShifted) {
                 lo + 1
             } else {
@@ -261,6 +345,10 @@ pub fn load_macros(world: &World, library: &mut Library, read: &mut dyn FnMut(&s
             };
             let module_path = record.def_path_string(record.u32(S::ChildModule, row));
             let module = module_path.split_once("::").map(|(_, rest)| rest).unwrap_or("");
+            let child_name = record.str(record.u32(S::ChildName, row));
+            if !seen.insert((record.krate().to_string(), module.to_string(), child_name.to_string())) {
+                continue;
+            }
             let definition: &str = if text.starts_with("macro_rules") && !text.contains("macro_export") {
                 scratch.clear();
                 scratch.push_str("#[macro_export]\n");
@@ -269,7 +357,7 @@ pub fn load_macros(world: &World, library: &mut Library, read: &mut dyn FnMut(&s
             } else {
                 text
             };
-            loaded += library.add_source_edition(record.krate(), module, definition, Edition::E2021);
+            loaded += library.add_source_edition(record.krate(), module, definition, edition);
         }
     }
     loaded

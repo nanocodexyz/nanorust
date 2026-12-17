@@ -1,6 +1,7 @@
 use crate::inst::{
-    AluOp, BitCountOp, BitImmOp, DoubleShiftOp, FloatPredicate, Label, LogicOp, Scale, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
-    VexBroadcastOp, VexFmaKind, VexPackedImmOp, VexPackedOp, VexShiftImmOp, VexShuffleImmOp, VexVarShiftOp,
+    AluOp, BitCountOp, BitImmOp, DoubleShiftOp, EvexCmpMaskOp, EvexPackedOp, EvexWidth, FloatPredicate, Label, LogicOp, Scale, ShiftOp,
+    SseOp, Symbol, SymbolAccess, UnaryOp, VexBroadcastOp, VexFmaKind, VexPackedImmOp, VexPackedOp, VexShiftImmOp, VexShuffleImmOp,
+    VexVarShiftOp,
 };
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_codegen::{MachInst, Operand, OperandKind, PReg, PRegSet, Reg, RegClass};
@@ -165,6 +166,9 @@ pub enum MInst {
         width: Width,
         dst: Amode,
         src: Reg,
+    },
+    PrefetchT0 {
+        src: Amode,
     },
     Lea32 {
         dst: Reg,
@@ -611,6 +615,107 @@ pub enum MInst {
     VexOnesYmm {
         dst: Reg,
     },
+    EvexLoadZmm {
+        dst: Reg,
+        src: Amode,
+        fp: bool,
+    },
+    EvexStoreZmm {
+        src: Reg,
+        dst: Amode,
+        fp: bool,
+    },
+    EvexMovZmm {
+        dst: Reg,
+        src: Reg,
+    },
+    EvexBroadcastI32x4 {
+        dst: Reg,
+        src: Amode,
+    },
+    EvexExtractI64x4 {
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    EvexInsertI64x4 {
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        imm: u8,
+    },
+    EvexPackedRR {
+        op: EvexPackedOp,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+    },
+    EvexPackedRM {
+        op: EvexPackedOp,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+    },
+    EvexRotateImm {
+        right: bool,
+        qword: bool,
+        width: EvexWidth,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    EvexShiftImm {
+        op: VexShiftImmOp,
+        width: EvexWidth,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    EvexShuffleImm {
+        op: VexShuffleImmOp,
+        width: EvexWidth,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    EvexAlignD {
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        imm: u8,
+    },
+    EvexFma {
+        kind: VexFmaKind,
+        width: EvexWidth,
+        precision: Precision,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+    },
+    EvexFmaMem {
+        kind: VexFmaKind,
+        width: EvexWidth,
+        precision: Precision,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+    },
+    EvexCmpMaskToGpr {
+        op: EvexCmpMaskOp,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+    },
+    EvexTestMask {
+        op: EvexCmpMaskOp,
+        width: EvexWidth,
+        src1: Reg,
+        src2: Reg,
+    },
     Logic {
         op: LogicOp,
         precision: Precision,
@@ -739,7 +844,7 @@ impl MInst {
                 f(dst, alu_dst_kind(*op));
                 src.visit(f);
             }
-            MInst::CmpMemImm { dst, .. } | MInst::AluMemImm { dst, .. } => dst.visit(f),
+            MInst::CmpMemImm { dst, .. } | MInst::AluMemImm { dst, .. } | MInst::PrefetchT0 { src: dst } => dst.visit(f),
             MInst::AluMemReg { dst, src, .. } => {
                 f(src, Use);
                 dst.visit(f);
@@ -907,6 +1012,49 @@ impl MInst {
                 f(b, Use);
             }
             MInst::VexOnesYmm { dst } => f(dst, Def),
+            MInst::EvexLoadZmm { dst, src, .. } | MInst::EvexBroadcastI32x4 { dst, src } => {
+                src.visit(f);
+                f(dst, Def);
+            }
+            MInst::EvexStoreZmm { src, dst, .. } => {
+                f(src, Use);
+                dst.visit(f);
+            }
+            MInst::EvexMovZmm { dst, src }
+            | MInst::EvexExtractI64x4 { dst, src, .. }
+            | MInst::EvexRotateImm { dst, src, .. }
+            | MInst::EvexShiftImm { dst, src, .. }
+            | MInst::EvexShuffleImm { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def);
+            }
+            MInst::EvexInsertI64x4 { dst, src1, src2, .. }
+            | MInst::EvexPackedRR { dst, src1, src2, .. }
+            | MInst::EvexAlignD { dst, src1, src2, .. }
+            | MInst::EvexCmpMaskToGpr { dst, src1, src2, .. } => {
+                f(src1, Use);
+                f(src2, Use);
+                f(dst, Def);
+            }
+            MInst::EvexPackedRM { dst, src1, src2, .. } => {
+                f(src1, Use);
+                src2.visit(f);
+                f(dst, Def);
+            }
+            MInst::EvexFma { dst, src1, src2, .. } => {
+                f(dst, Mod);
+                f(src1, Use);
+                f(src2, Use);
+            }
+            MInst::EvexFmaMem { dst, src1, src2, .. } => {
+                f(dst, Mod);
+                f(src1, Use);
+                src2.visit(f);
+            }
+            MInst::EvexTestMask { src1, src2, .. } => {
+                f(src1, Use);
+                f(src2, Use);
+            }
             MInst::Imul { dst, src, .. }
             | MInst::Cmov { dst, src, .. }
             | MInst::Sse { dst, src, .. }
@@ -1039,6 +1187,7 @@ impl MInst {
             | MInst::FloatStore { .. }
             | MInst::VectorLoad { .. }
             | MInst::VectorStore { .. }
+            | MInst::PrefetchT0 { .. }
             | MInst::Lea { .. }
             | MInst::Lea32 { .. }
             | MInst::Extend { .. }
@@ -1075,6 +1224,21 @@ impl MInst {
             | MInst::VexPblendvb { .. }
             | MInst::VexMovmsk { .. }
             | MInst::VexOnesYmm { .. }
+            | MInst::EvexLoadZmm { .. }
+            | MInst::EvexStoreZmm { .. }
+            | MInst::EvexMovZmm { .. }
+            | MInst::EvexBroadcastI32x4 { .. }
+            | MInst::EvexExtractI64x4 { .. }
+            | MInst::EvexInsertI64x4 { .. }
+            | MInst::EvexPackedRR { .. }
+            | MInst::EvexPackedRM { .. }
+            | MInst::EvexRotateImm { .. }
+            | MInst::EvexShiftImm { .. }
+            | MInst::EvexShuffleImm { .. }
+            | MInst::EvexAlignD { .. }
+            | MInst::EvexFma { .. }
+            | MInst::EvexFmaMem { .. }
+            | MInst::EvexCmpMaskToGpr { .. }
             | MInst::Sse { .. }
             | MInst::Logic { .. }
             | MInst::CmpScalar { .. }
@@ -1157,7 +1321,11 @@ impl MInst {
                 let mut cursor = 1usize;
                 dst.instantiate_amode(pregs, &mut cursor);
             }
-            MInst::StoreImm { dst, .. } | MInst::CmpMemImm { dst, .. } | MInst::AluMemImm { dst, .. } | MInst::TestMemImm { dst, .. } => {
+            MInst::StoreImm { dst, .. }
+            | MInst::CmpMemImm { dst, .. }
+            | MInst::AluMemImm { dst, .. }
+            | MInst::TestMemImm { dst, .. }
+            | MInst::PrefetchT0 { src: dst } => {
                 let mut cursor = 0usize;
                 dst.instantiate_amode(pregs, &mut cursor);
             }
@@ -1230,6 +1398,105 @@ impl MInst {
                 | MInst::VexMovmsk { wide: true, .. }
                 | MInst::VexPtest { wide: true, .. }
                 | MInst::VexOnesYmm { .. }
+                | MInst::EvexLoadZmm { .. }
+                | MInst::EvexStoreZmm { .. }
+                | MInst::EvexMovZmm { .. }
+                | MInst::EvexBroadcastI32x4 { .. }
+                | MInst::EvexExtractI64x4 { .. }
+                | MInst::EvexInsertI64x4 { .. }
+                | MInst::EvexPackedRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexPackedRM {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexRotateImm {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexShiftImm {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexShuffleImm {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexAlignD {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexFma {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexFmaMem {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexCmpMaskToGpr {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexTestMask {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+        )
+    }
+
+    #[inline]
+    pub fn uses_zmm(&self) -> bool {
+        matches!(
+            *self,
+            MInst::EvexLoadZmm { .. }
+                | MInst::EvexStoreZmm { .. }
+                | MInst::EvexMovZmm { .. }
+                | MInst::EvexBroadcastI32x4 { .. }
+                | MInst::EvexExtractI64x4 { .. }
+                | MInst::EvexInsertI64x4 { .. }
+                | MInst::EvexPackedRR {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexPackedRM {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexRotateImm {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexShiftImm {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexShuffleImm {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexAlignD {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexFma {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexFmaMem {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexCmpMaskToGpr {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexTestMask {
+                    width: EvexWidth::W512,
+                    ..
+                }
         )
     }
 
@@ -1292,7 +1559,8 @@ impl MInst {
             MInst::StoreImm { ref dst, .. }
             | MInst::CmpMemImm { ref dst, .. }
             | MInst::AluMemImm { ref dst, .. }
-            | MInst::TestMemImm { ref dst, .. } => {
+            | MInst::TestMemImm { ref dst, .. }
+            | MInst::PrefetchT0 { src: ref dst } => {
                 let mut cursor = 0usize;
                 (dst.gpr_use_mask(pregs, &mut cursor), 0)
             }
@@ -1396,7 +1664,8 @@ impl MachInst for MInst {
             MInst::StoreImm { ref dst, .. }
             | MInst::CmpMemImm { ref dst, .. }
             | MInst::AluMemImm { ref dst, .. }
-            | MInst::TestMemImm { ref dst, .. } => dst.push_operands(operands),
+            | MInst::TestMemImm { ref dst, .. }
+            | MInst::PrefetchT0 { src: ref dst } => dst.push_operands(operands),
             MInst::AluMem { op, dst, ref src, .. } => {
                 operands.push(Operand {
                     reg: dst,
@@ -1601,6 +1870,49 @@ impl MachInst for MInst {
                 operands.push(Operand::use_of(b));
             }
             MInst::VexOnesYmm { dst } => operands.push(Operand::def_of(dst)),
+            MInst::EvexLoadZmm { dst, ref src, .. } | MInst::EvexBroadcastI32x4 { dst, ref src } => {
+                src.push_operands(operands);
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::EvexStoreZmm { src, ref dst, .. } => {
+                operands.push(Operand::use_of(src));
+                dst.push_operands(operands);
+            }
+            MInst::EvexMovZmm { dst, src }
+            | MInst::EvexExtractI64x4 { dst, src, .. }
+            | MInst::EvexRotateImm { dst, src, .. }
+            | MInst::EvexShiftImm { dst, src, .. }
+            | MInst::EvexShuffleImm { dst, src, .. } => {
+                operands.push(Operand::use_of(src));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::EvexInsertI64x4 { dst, src1, src2, .. }
+            | MInst::EvexPackedRR { dst, src1, src2, .. }
+            | MInst::EvexAlignD { dst, src1, src2, .. }
+            | MInst::EvexCmpMaskToGpr { dst, src1, src2, .. } => {
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::EvexPackedRM { dst, src1, ref src2, .. } => {
+                operands.push(Operand::use_of(src1));
+                src2.push_operands(operands);
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::EvexFma { dst, src1, src2, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+            }
+            MInst::EvexFmaMem { dst, src1, ref src2, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src1));
+                src2.push_operands(operands);
+            }
+            MInst::EvexTestMask { src1, src2, .. } => {
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+            }
             MInst::RepStosb => {
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rdi)));
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rcx)));

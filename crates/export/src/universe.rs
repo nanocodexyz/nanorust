@@ -10,7 +10,8 @@ pub struct Def {
 
 pub struct Universe<'a> {
     pub records: Vec<Record<'a>>,
-    by_crate: Vec<(u64, u32)>,
+    crate_slots: Vec<(u64, u32)>,
+    crate_mask: usize,
     by_name: Vec<(&'a str, u32)>,
 }
 
@@ -42,11 +43,22 @@ impl<'a> Universe<'a> {
         if let Some(pair) = by_crate.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(UniverseError::Duplicate(pair[0].0));
         }
+        let cap = (by_crate.len().saturating_mul(2).max(16)).next_power_of_two();
+        let crate_mask = cap - 1;
+        let mut crate_slots = vec![(0u64, NONE); cap];
+        for &(cid, idx) in &by_crate {
+            let mut slot = ((cid.wrapping_mul(0x517c_c1b7_2722_0a95)) as usize) & crate_mask;
+            while crate_slots[slot].1 != NONE {
+                slot = (slot + 1) & crate_mask;
+            }
+            crate_slots[slot] = (cid, idx);
+        }
         let mut by_name: Vec<(&'a str, u32)> = records.iter().enumerate().map(|(at, record)| (record.krate(), at as u32)).collect();
         by_name.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
         Ok(Universe {
             records,
-            by_crate,
+            crate_slots,
+            crate_mask,
             by_name,
         })
     }
@@ -59,12 +71,19 @@ impl<'a> Universe<'a> {
         Universe::from_records(records)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn record_of_crate(&self, stable_crate_id: u64) -> Option<u32> {
-        self.by_crate
-            .binary_search_by_key(&stable_crate_id, |pair| pair.0)
-            .ok()
-            .map(|at| self.by_crate[at].1)
+        let mut slot = ((stable_crate_id.wrapping_mul(0x517c_c1b7_2722_0a95)) as usize) & self.crate_mask;
+        loop {
+            let (cid, idx) = self.crate_slots[slot];
+            if idx == NONE {
+                return None;
+            }
+            if cid == stable_crate_id {
+                return Some(idx);
+            }
+            slot = (slot + 1) & self.crate_mask;
+        }
     }
 
     #[inline]

@@ -12,14 +12,17 @@ pub struct ValueList {
 impl ValueList {
     pub const EMPTY: ValueList = ValueList { start: 0, len: 0 };
 
+    #[inline(always)]
     pub fn len(self) -> usize {
         self.len as usize
     }
 
+    #[inline(always)]
     pub fn is_empty(self) -> bool {
         self.len == 0
     }
 
+    #[inline(always)]
     pub fn range(self) -> std::ops::Range<usize> {
         self.start as usize..self.start as usize + self.len as usize
     }
@@ -43,6 +46,7 @@ named_enum!(UnaryOp {
 });
 
 impl UnaryOp {
+    #[inline(always)]
     pub fn is_float(self) -> bool {
         matches!(
             self,
@@ -80,6 +84,7 @@ named_enum!(BinaryOp {
 });
 
 impl BinaryOp {
+    #[inline(always)]
     pub fn is_float(self) -> bool {
         matches!(
             self,
@@ -94,6 +99,7 @@ impl BinaryOp {
         )
     }
 
+    #[inline(always)]
     pub fn is_shift(self) -> bool {
         matches!(
             self,
@@ -184,6 +190,7 @@ pub struct MemFlags {
 }
 
 impl MemFlags {
+    #[inline(always)]
     pub fn aligned(align: u32) -> MemFlags {
         assert!(align.is_power_of_two(), "alignment must be a power of two");
         MemFlags {
@@ -192,6 +199,7 @@ impl MemFlags {
         }
     }
 
+    #[inline(always)]
     pub fn align(self) -> u32 {
         1u32 << self.align_log2
     }
@@ -385,6 +393,7 @@ pub enum InstData {
 const _: () = assert!(std::mem::size_of::<InstData>() <= 32);
 
 impl InstData {
+    #[inline(always)]
     pub fn is_terminator(&self) -> bool {
         matches!(
             self,
@@ -399,6 +408,7 @@ impl InstData {
         )
     }
 
+    #[inline(always)]
     pub fn has_side_effects(&self) -> bool {
         match self {
             InstData::Load { flags, .. } => flags.volatile,

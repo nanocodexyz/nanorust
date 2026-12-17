@@ -723,7 +723,7 @@ impl VerdictEnv {
             }
             if kind == DefKind::Trait {
                 let mut titems: Vec<(String, u8, u128)> = Vec::new();
-                for (&(tdef, sym), &item_def) in &world.trait_items {
+                for (&(tdef, sym), &item_def) in world.trait_items.iter() {
                     if tdef == def {
                         let mut th = Hasher128::new();
                         hash_ty_structural(world, world.def_ty[item_def as usize], &mut th, 0);

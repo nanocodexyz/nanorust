@@ -119,6 +119,27 @@ const fn pat_simple_after_table() -> [bool; 256] {
 
 const PAT_SIMPLE_AFTER: [bool; 256] = pat_simple_after_table();
 
+const fn op_maybe_table() -> [bool; 256] {
+    let mut m = [false; 256];
+    m[T::Eq as usize] = true;
+    m[T::Bang as usize] = true;
+    m[T::Lt as usize] = true;
+    m[T::Gt as usize] = true;
+    m[T::Plus as usize] = true;
+    m[T::Minus as usize] = true;
+    m[T::Star as usize] = true;
+    m[T::Slash as usize] = true;
+    m[T::Percent as usize] = true;
+    m[T::Caret as usize] = true;
+    m[T::And as usize] = true;
+    m[T::Or as usize] = true;
+    m[T::Dot as usize] = true;
+    m[T::KwAs as usize] = true;
+    m
+}
+
+const OP_MAYBE: [bool; 256] = op_maybe_table();
+
 #[inline]
 fn requires_semi(kind: N) -> bool {
     !matches!(
@@ -128,18 +149,44 @@ fn requires_semi(kind: N) -> bool {
 }
 
 impl<'a> P<'a> {
+    #[inline(always)]
+    fn try_simple_expr(&mut self) -> Option<N> {
+        let t = self.k();
+        if t == T::Ident || t == T::KwSelfValue {
+            let n1 = self.next_k();
+            if EXPR_SIMPLE_END[n1 as usize] {
+                self.emit_ident_path_wrap(N::ExprPath);
+                return Some(N::ExprPath);
+            }
+            if n1 == T::Dot {
+                let n2 = self.nth(2);
+                if (n2 == T::Ident || n2 == T::Int) && EXPR_SIMPLE_END[self.nth(3) as usize] {
+                    self.emit_ident_field();
+                    return Some(N::ExprField);
+                }
+            } else if n1 == T::Colon
+                && t == T::Ident
+                && self.nth(2) == T::Colon
+                && self.joint(self.pos + 1)
+                && self.nth(3) == T::Ident
+                && EXPR_SIMPLE_END[self.nth(4) as usize]
+            {
+                self.emit_ident_path2_wrap(N::ExprPath);
+                return Some(N::ExprPath);
+            }
+            return None;
+        }
+        if (t.is_literal() || t == T::KwTrue || t == T::KwFalse) && EXPR_SIMPLE_END[self.next_k() as usize] {
+            self.leaf(N::ExprLit);
+            return Some(N::ExprLit);
+        }
+        None
+    }
+
     #[inline]
     pub fn expr(&mut self) -> R {
-        let t = self.k();
-        if EXPR_SIMPLE_END[self.nth(1) as usize] {
-            if t == T::Ident {
-                self.emit_ident_path_wrap(N::ExprPath);
-                return Ok(());
-            }
-            if t.is_literal() || t == T::KwTrue || t == T::KwFalse {
-                self.leaf(N::ExprLit);
-                return Ok(());
-            }
+        if self.try_simple_expr().is_some() {
+            return Ok(());
         }
         self.enter()?;
         let result = self.assoc_slow(0, 0);
@@ -149,16 +196,8 @@ impl<'a> P<'a> {
 
     #[inline]
     pub fn expr_res(&mut self, r: u8) -> Result<N, Stop> {
-        let t = self.k();
-        if EXPR_SIMPLE_END[self.nth(1) as usize] {
-            if t == T::Ident {
-                self.emit_ident_path_wrap(N::ExprPath);
-                return Ok(N::ExprPath);
-            }
-            if t.is_literal() || t == T::KwTrue || t == T::KwFalse {
-                self.leaf(N::ExprLit);
-                return Ok(N::ExprLit);
-            }
+        if let Some(kind) = self.try_simple_expr() {
+            return Ok(kind);
         }
         self.enter()?;
         let result = self.assoc_slow(r, 0);
@@ -182,16 +221,8 @@ impl<'a> P<'a> {
 
     #[inline]
     fn assoc(&mut self, r: u8, min: u8) -> Result<N, Stop> {
-        let t = self.k();
-        if EXPR_SIMPLE_END[self.nth(1) as usize] {
-            if t == T::Ident {
-                self.emit_ident_path_wrap(N::ExprPath);
-                return Ok(N::ExprPath);
-            }
-            if t.is_literal() || t == T::KwTrue || t == T::KwFalse {
-                self.leaf(N::ExprLit);
-                return Ok(N::ExprLit);
-            }
+        if let Some(kind) = self.try_simple_expr() {
+            return Ok(kind);
         }
         self.assoc_slow(r, min)
     }
@@ -199,13 +230,28 @@ impl<'a> P<'a> {
     fn assoc_slow(&mut self, r: u8, min: u8) -> Result<N, Stop> {
         let mark = self.mark();
         let lo = self.pos;
-        let attrs = if self.k() == T::Pound {
+        let t0 = self.k();
+        if t0 == T::Ident || t0 == T::KwSelfValue {
+            let n1 = self.next_k();
+            if n1 != T::Colon && n1 != T::Bang && n1 != T::OpenBrace && n1 != T::Pound {
+                self.emit_ident_path_wrap(N::ExprPath);
+                let lhs = match self.k() {
+                    T::Question | T::Dot | T::OpenParen | T::OpenBracket => self.postfix(r, mark, lo, N::ExprPath)?,
+                    _ => N::ExprPath,
+                };
+                if !OP_MAYBE[self.k() as usize] {
+                    return Ok(lhs);
+                }
+                return self.assoc_rest(r, min, mark, lo, lhs);
+            }
+        }
+        let attrs = if t0 == T::Pound {
             self.outer_attrs()?;
             self.mark() - mark
         } else {
             0
         };
-        if self.at_range_op() {
+        if self.k() == T::Dot && self.at_range_op() {
             self.pos += self.range_op_len();
             if self.at_range_rhs_start(r) {
                 self.enter()?;
@@ -218,6 +264,9 @@ impl<'a> P<'a> {
         let lhs = self.prefix(r)?;
         if attrs > 0 {
             self.prepend_attrs_to_last(attrs, lo);
+        }
+        if !OP_MAYBE[self.k() as usize] {
+            return Ok(lhs);
         }
         self.assoc_rest(r, min, mark, lo, lhs)
     }
@@ -300,25 +349,6 @@ impl<'a> P<'a> {
 
     #[inline(always)]
     fn assoc_op(&self) -> Option<(Op, usize, u8)> {
-        const fn op_maybe() -> [bool; 256] {
-            let mut m = [false; 256];
-            m[T::Eq as usize] = true;
-            m[T::Bang as usize] = true;
-            m[T::Lt as usize] = true;
-            m[T::Gt as usize] = true;
-            m[T::Plus as usize] = true;
-            m[T::Minus as usize] = true;
-            m[T::Star as usize] = true;
-            m[T::Slash as usize] = true;
-            m[T::Percent as usize] = true;
-            m[T::Caret as usize] = true;
-            m[T::And as usize] = true;
-            m[T::Or as usize] = true;
-            m[T::Dot as usize] = true;
-            m[T::KwAs as usize] = true;
-            m
-        }
-        const OP_MAYBE: [bool; 256] = op_maybe();
         let t = self.k();
         if !OP_MAYBE[t as usize] {
             return None;
@@ -326,7 +356,7 @@ impl<'a> P<'a> {
         if t == T::KwAs {
             return Some((Op::Cast, 1, PREC_CAST));
         }
-        let next_joint = if self.joint(self.pos) { self.nth(1) } else { T::Eof };
+        let next_joint = if self.joint_here() { self.next_k() } else { T::Eof };
         match t {
             T::Eq => match next_joint {
                 T::Eq => Some((Op::Compare, 2, PREC_COMPARE)),
@@ -438,9 +468,11 @@ impl<'a> P<'a> {
             } else {
                 r & !STMT
             };
-            self.enter()?;
-            self.assoc(rr, next_min)?;
-            self.leave();
+            if self.try_simple_expr().is_none() {
+                self.enter()?;
+                self.assoc_slow(rr, next_min)?;
+                self.leave();
+            }
             lhs = match op {
                 Op::Assign => N::ExprAssign,
                 Op::Compound => N::ExprAssignOp,
@@ -509,11 +541,15 @@ impl<'a> P<'a> {
         self.prefix(r & !STMT)
     }
 
+    #[inline(always)]
     fn dot_or_call(&mut self, r: u8) -> Result<N, Stop> {
         let mark = self.mark();
         let lo = self.pos;
         let kind = self.bottom(r)?;
-        self.postfix(r, mark, lo, kind)
+        match self.k() {
+            T::Question | T::Dot | T::OpenParen | T::OpenBracket => self.postfix(r, mark, lo, kind),
+            _ => Ok(kind),
+        }
     }
 
     pub fn postfix(&mut self, r: u8, mark: usize, lo: usize, mut kind: N) -> Result<N, Stop> {
@@ -529,7 +565,11 @@ impl<'a> P<'a> {
                     kind = self.dot_suffix(mark, lo)?;
                 }
                 T::OpenParen if r & STMT == 0 || requires_semi(kind) => {
-                    self.call_args()?;
+                    if self.next_k() == T::CloseParen {
+                        self.pos += 2;
+                    } else {
+                        self.call_args()?;
+                    }
                     if armed(Canary::SyntaxCallSpan) {
                         self.pos -= 1;
                         self.finish(N::ExprCall, mark, lo);
@@ -552,7 +592,7 @@ impl<'a> P<'a> {
     }
 
     fn call_args(&mut self) -> R {
-        self.expect(T::OpenParen, "expected (")?;
+        self.bump();
         while !self.at(T::CloseParen) {
             self.expr()?;
             if !self.eat(T::Comma) {
@@ -584,7 +624,11 @@ impl<'a> P<'a> {
                     }
                 }
                 if self.at(T::OpenParen) {
-                    self.call_args()?;
+                    if self.next_k() == T::CloseParen {
+                        self.pos += 2;
+                    } else {
+                        self.call_args()?;
+                    }
                     self.finish(N::ExprMethod, mark, lo);
                     return Ok(N::ExprMethod);
                 }
@@ -798,21 +842,23 @@ impl<'a> P<'a> {
                 self.mac_args()?;
                 N::ExprBuiltin
             }
-            T::Ident => {
-                if self.nth(1) != T::Colon {
+            T::Ident | T::KwSelfValue | T::KwSelfType => {
+                if self.next_k() != T::Colon {
                     self.emit_ident_path();
                 } else {
                     self.path(PathStyle::Expr)?;
                 }
-                if self.at(T::Bang) && !self.at2(T::Bang, T::Eq) && self.nth(1).is_open() {
-                    self.bump();
-                    self.mac_args()?;
-                    N::ExprMac
-                } else if self.at(T::OpenBrace) && r & NO_STRUCT == 0 {
-                    self.struct_lit()?;
-                    N::ExprStruct
-                } else {
-                    N::ExprPath
+                match self.k() {
+                    T::Bang if !self.at2(T::Bang, T::Eq) && self.nth(1).is_open() => {
+                        self.bump();
+                        self.mac_args()?;
+                        N::ExprMac
+                    }
+                    T::OpenBrace if r & NO_STRUCT == 0 => {
+                        self.struct_lit()?;
+                        N::ExprStruct
+                    }
+                    _ => N::ExprPath,
                 }
             }
             _ if self.at_path_start() => {
@@ -1040,7 +1086,35 @@ impl<'a> P<'a> {
     fn stmt(&mut self) -> R {
         let mark = self.mark();
         let lo = self.pos;
-        if self.at(T::Semi) {
+        let t0 = self.k();
+        if t0 == T::KwLet {
+            self.bump();
+            self.pat_top()?;
+            if self.eat(T::Colon) {
+                self.ty()?;
+            }
+            if self.eat(T::Eq) {
+                self.expr()?;
+                if self.at(T::KwElse) {
+                    let inner = self.mark();
+                    let start = self.pos;
+                    self.bump();
+                    self.block()?;
+                    self.finish(N::LetElse, inner, start);
+                }
+            }
+            self.expect(T::Semi, "expected ; after let")?;
+            self.finish(N::StmtLet, mark, lo);
+            return Ok(());
+        }
+        if STMT_EXPR_ONLY[t0 as usize]
+            || (t0 == T::Ident && !IDENT_STMT_SPECIAL_NEXT[self.next_k() as usize])
+            || (t0 == T::KwSelfValue && !matches!(self.next_k(), T::Colon | T::Bang))
+        {
+            let kind = self.expr_res(STMT)?;
+            return self.stmt_end(mark, lo, kind);
+        }
+        if t0 == T::Semi {
             self.leaf(N::StmtEmpty);
             return Ok(());
         }
@@ -1070,8 +1144,8 @@ impl<'a> P<'a> {
         }
         let t = self.k();
         let fast_expr = STMT_EXPR_ONLY[t as usize]
-            || (t == T::Ident && !IDENT_STMT_SPECIAL_NEXT[self.nth(1) as usize])
-            || (t == T::KwSelfValue && !matches!(self.nth(1), T::Colon | T::Bang));
+            || (t == T::Ident && !IDENT_STMT_SPECIAL_NEXT[self.next_k() as usize])
+            || (t == T::KwSelfValue && !matches!(self.next_k(), T::Colon | T::Bang));
         if !fast_expr {
             if self.at_item_start() {
                 let inner = mark;
@@ -1150,12 +1224,18 @@ impl<'a> P<'a> {
     pub fn pat_top(&mut self) -> R {
         let t = self.k();
         if t == T::Ident {
-            let next = self.nth(1);
+            let next = self.next_k();
             if PAT_SIMPLE_AFTER[next as usize] || (next == T::Colon && !self.nth_path_sep(1)) {
                 self.leaf(N::PatIdent);
                 return Ok(());
             }
-        } else if t == T::KwUnderscore && self.nth(1) != T::Or {
+        } else if t == T::KwMut && self.next_k() == T::Ident {
+            let after = self.nth(2);
+            if PAT_SIMPLE_AFTER[after as usize] || (after == T::Colon && !self.nth_path_sep(2)) {
+                self.leaf2(N::PatIdent);
+                return Ok(());
+            }
+        } else if t == T::KwUnderscore && self.next_k() != T::Or {
             self.leaf(N::PatWild);
             return Ok(());
         }
@@ -1180,9 +1260,15 @@ impl<'a> P<'a> {
     pub fn pat_no_top_alt(&mut self) -> R {
         let t = self.k();
         if t == T::Ident {
-            let next = self.nth(1);
+            let next = self.next_k();
             if PAT_SIMPLE_AFTER[next as usize] || (next == T::Colon && !self.nth_path_sep(1)) {
                 self.leaf(N::PatIdent);
+                return Ok(());
+            }
+        } else if t == T::KwMut && self.next_k() == T::Ident {
+            let after = self.nth(2);
+            if PAT_SIMPLE_AFTER[after as usize] || (after == T::Colon && !self.nth_path_sep(2)) {
+                self.leaf2(N::PatIdent);
                 return Ok(());
             }
         } else if t == T::KwUnderscore {

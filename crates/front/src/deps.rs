@@ -31,34 +31,34 @@ pub struct Ext {
     pub universe: Option<Arc<nanorust_export::Universe<'static>>>,
     pub impls_by_self: FastMap<u128, Vec<(u16, u32)>>,
     pub monos_by_def: FastMap<u128, Vec<(u16, u32)>>,
-    pub lang: FastMap<String, u128>,
+    pub lang: Arc<FastMap<String, u128>>,
 
     pub def_of_hash: FastMap<u128, u32>,
     pub def_src: FastMap<u32, (u16, u32)>,
     pub ty_memo: FastMap<(u16, u32), Ty>,
     pub adt_loaded: FastMap<u32, bool>,
     pub drop_memo: IndexVec<Ty, u8>,
-    pub prelude: FastMap<(u32, bool), u32>,
+    pub prelude: Arc<FastMap<(u32, bool), u32>>,
     pub local_rec: Option<u16>,
-    pub local_shards: FastSet<u16>,
+    pub local_shards: Arc<FastSet<u16>>,
     pub dyn_hashes: Vec<u128>,
     pub dyn_preds: Vec<Vec<DynPred>>,
     pub dyn_index: FastMap<u128, u32>,
-    pub krates: FastSet<String>,
+    pub krates: Arc<FastSet<String>>,
     pub scope_traits: FastMap<u32, Rc<[u32]>>,
     pub blanket_cache: FastMap<u128, Rc<[(u16, u32)]>>,
     pub inherent: FastMap<u128, Rc<[(u16, u32)]>>,
     pub mono_index: FastMap<u128, FastMap<Ty, (u16, u32)>>,
-    pub mono_recs: Vec<u16>,
-    pub layout_recs: Vec<u16>,
+    pub mono_recs: Arc<Vec<u16>>,
+    pub layout_recs: Arc<Vec<u16>>,
     pub local_root_def: Option<u32>,
-    pub local_mod_children: Option<FastMap<(u32, String), u32>>,
-    pub upstream_shard_dirs: Vec<std::path::PathBuf>,
+    pub local_mod_children: Option<Arc<FastMap<(u32, String), u32>>>,
+    pub upstream_shard_dirs: Arc<Vec<std::path::PathBuf>>,
     pub upstream_next_dir: usize,
     cache_recs_len: usize,
     cache_local_impls: usize,
     impls_by_self_built: bool,
-    pub(crate) impls_by_self_pool: Arc<[(u16, u32)]>,
+    pub(crate) impls_by_self_pool: Arc<[(u64, u16, u32)]>,
     pub(crate) impls_by_self_ranges: Arc<FastMap<u128, (u32, u32)>>,
     trait_item_cache: FastMap<(u32, u32), Option<(u32, bool)>>,
     trait_cand_cache: FastMap<TraitCandKey, Rc<[TraitCandidate]>>,
@@ -91,18 +91,20 @@ pub struct Ext {
     pub(crate) param_kinds_ranges: FastMap<u32, (u32, u16)>,
     resolve_trait_call_cache: FastMap<TraitCallKey, TraitCallResult>,
     pub(crate) nrx_meta_indexed_recs: usize,
-    pub(crate) nrx_meta_by_def: FastMap<(u16, u32, u8), u32>,
+    pub(crate) nrx_meta_by_def: Arc<FastMap<(u16, u32, u8), u32>>,
     nrx_rec_path_to_def: FastMap<u16, FastMap<Box<str>, u32>>,
     ext_const_miss: FastSet<u32>,
     pub(crate) ext_opaque_loaded: FastSet<u32>,
     pub(crate) ext_bounds_loaded: FastSet<u32>,
     pub(crate) ext_closure_by_sym: FastMap<Box<str>, u32>,
+    lang_def_fast: [u32; 20],
+    lang_def_fast_init: bool,
 }
 
 impl Ext {
     pub(crate) fn clear_nrx_meta_cache(&mut self) {
         self.nrx_meta_indexed_recs = 0;
-        self.nrx_meta_by_def.clear();
+        Arc::make_mut(&mut self.nrx_meta_by_def).clear();
         self.nrx_rec_path_to_def.clear();
         self.ext_const_miss.clear();
         self.ext_opaque_loaded.clear();
@@ -414,15 +416,15 @@ impl World {
             if Some(index) == local {
                 self.ext.local_rec = Some(id);
             } else {
-                self.ext.krates.insert(rec.krate().to_string());
+                Arc::make_mut(&mut self.ext.krates).insert(rec.krate().to_string());
             }
             if rec.rows(S::MonoDef) > 0 {
-                self.ext.mono_recs.push(id);
+                Arc::make_mut(&mut self.ext.mono_recs).push(id);
             }
             for row in 0..rec.rows(S::LangName) {
                 let name = rec.str(rec.u32(S::LangName, row)).to_string();
                 let def = rec.u32(S::LangDef, row);
-                self.ext.lang.entry(name).or_insert(rec.def_hash(def));
+                Arc::make_mut(&mut self.ext.lang).entry(name).or_insert(rec.def_hash(def));
             }
             self.ext.recs.push(*rec);
         }
@@ -498,6 +500,7 @@ impl World {
             self.ext.param_kinds_pool.clear();
             self.ext.param_kinds_ranges.clear();
             self.ext.resolve_trait_call_cache.clear();
+            self.ext.lang_def_fast_init = false;
             self.refresh_marker_hashes();
         }
         let local_impls = self.impl_self.len();
@@ -730,7 +733,7 @@ impl World {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(crate) fn build_impls_by_self_data(recs: &[Record<'static>]) -> (Vec<(u16, u32)>, FastMap<u128, (u32, u32)>) {
+    pub(crate) fn build_impls_by_self_data(recs: &[Record<'static>]) -> (Vec<(u64, u16, u32)>, FastMap<u128, (u32, u32)>) {
         let mut ranges: FastMap<u128, (u32, u32)> = FastMap::default();
         let mut total = 0usize;
         for rec in recs {
@@ -750,7 +753,7 @@ impl World {
                 total += 1;
             }
         }
-        let mut pool = vec![(0u16, 0u32); total];
+        let mut pool = vec![(0u64, 0u16, 0u32); total];
         let mut cursor = 0u32;
         for range in ranges.values_mut() {
             let count = range.1;
@@ -760,7 +763,8 @@ impl World {
         for (id, rec) in recs.iter().enumerate() {
             let n = rec.rows(S::ImplDef);
             for row in 0..n {
-                if rec.u32(S::ImplTrait, row) == NONE {
+                let trait_row = rec.u32(S::ImplTrait, row);
+                if trait_row == NONE {
                     continue;
                 }
                 if rec.def_flags(rec.u32(S::ImplDef, row)) & schema::DEF_FOREIGN != 0 {
@@ -771,15 +775,23 @@ impl World {
                     continue;
                 }
                 if let Some(range) = ranges.get_mut(&simple) {
-                    pool[range.1 as usize] = (id as u16, row as u32);
+                    let trait_lo = rec.def_hash(trait_row) as u64;
+                    pool[range.1 as usize] = (trait_lo, id as u16, row as u32);
                     range.1 += 1;
                 }
+            }
+        }
+        for &(start, end) in ranges.values() {
+            let s = start as usize;
+            let e = end as usize;
+            if e - s > 1 {
+                pool[s..e].sort_unstable_by_key(|x| x.0);
             }
         }
         (pool, ranges)
     }
 
-    pub(crate) fn install_impls_by_self_index_arc(&mut self, pool: Arc<[(u16, u32)]>, ranges: Arc<FastMap<u128, (u32, u32)>>) {
+    pub(crate) fn install_impls_by_self_index_arc(&mut self, pool: Arc<[(u64, u16, u32)]>, ranges: Arc<FastMap<u128, (u32, u32)>>) {
         self.sync_ext_caches();
         self.ext.impls_by_self_pool = pool;
         self.ext.impls_by_self_ranges = ranges;
@@ -797,7 +809,8 @@ impl World {
         self.ext.impls_by_self_built = true;
     }
 
-    pub fn trait_impl_rows_by_self_slice(&mut self, simple: u128) -> (Arc<[(u16, u32)]>, usize, usize) {
+    #[allow(clippy::type_complexity)]
+    pub fn trait_impl_rows_by_self_slice(&mut self, simple: u128) -> (Arc<[(u64, u16, u32)]>, usize, usize) {
         self.ensure_impls_by_self_index();
         if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple) {
             (Arc::clone(&self.ext.impls_by_self_pool), start as usize, end as usize)
@@ -807,6 +820,33 @@ impl World {
     }
 
     pub fn has_trait_impl(&self, trait_hash: u128, simple: u128) -> bool {
+        if simple != 0 && self.ext.impls_by_self_built {
+            if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple) {
+                let slice = &self.ext.impls_by_self_pool[start as usize..end as usize];
+                let trait_lo = trait_hash as u64;
+                let mut i = if slice.len() > 8 {
+                    slice.partition_point(|e| e.0 < trait_lo)
+                } else {
+                    0
+                };
+                while i < slice.len() {
+                    let (th, rec_id, row) = slice[i];
+                    i += 1;
+                    if th != trait_lo {
+                        if th > trait_lo {
+                            break;
+                        }
+                        continue;
+                    }
+                    let rec = self.ext.recs[rec_id as usize];
+                    let trait_row = rec.u32(S::ImplTrait, row as usize);
+                    if trait_row != NONE && rec.def_hash(trait_row) == trait_hash {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
         self.ext.recs.iter().any(|rec| {
             rec.trait_impls(trait_hash)
                 .any(|order| rec.u128(S::ImplSimple, rec.u32(S::ImplOrder, order) as usize) == simple)
@@ -1126,6 +1166,18 @@ impl World {
     }
 
     pub fn prelude_def(&mut self, name: &str, types: bool) -> Option<u32> {
+        if types {
+            if name == "Future" {
+                return self
+                    .lang_def("future_trait")
+                    .or_else(|| self.path_def("core::future::future::Future"));
+            }
+            if name == "IntoFuture" {
+                return self
+                    .lang_def("into_future")
+                    .or_else(|| self.path_def("core::future::into_future::IntoFuture"));
+            }
+        }
         let table = if types { PRELUDE_TYPES } else { PRELUDE_VALUES };
         let path = table.iter().find(|(short, _)| *short == name)?.1;
         let def = self.path_def(path)?;
@@ -1755,7 +1807,7 @@ impl World {
             }
         }
         let def = self.def_for_hash(found_hash?)?;
-        self.trait_items.insert((trait_def, sym), def);
+        Arc::make_mut(&mut self.trait_items).insert((trait_def, sym), def);
         Some(def)
     }
 
@@ -2056,7 +2108,7 @@ impl World {
                 if bytes.len() >= 9 && &bytes[..7] == b"__nr_m:" && bytes[8] == b':' {
                     let def_row = rec.u32(S::MonoDef, row);
                     if def_row != NONE {
-                        self.ext.nrx_meta_by_def.insert((rec_id as u16, def_row, bytes[7]), row as u32);
+                        Arc::make_mut(&mut self.ext.nrx_meta_by_def).insert((rec_id as u16, def_row, bytes[7]), row as u32);
                     }
                 }
             }
@@ -2129,7 +2181,7 @@ impl World {
         let mut cur = NrxDec::new(payload.as_bytes());
         let val = self.decode_nrx_const_val(rec_id, &mut cur, 0);
         if let Some(v) = val {
-            self.const_values.insert(def, v.clone());
+            Arc::make_mut(&mut self.const_values).insert(def, v.clone());
             Some(v)
         } else {
             self.ext.ext_const_miss.insert(def);
@@ -2316,13 +2368,13 @@ impl World {
             return;
         }
         if let Some(cty) = concrete {
-            self.opaque_concrete.insert(def, cty);
+            Arc::make_mut(&mut self.opaque_concrete).insert(def, cty);
         }
         if !bounds.is_empty() {
-            self.opaque_bounds.insert(def, bounds);
+            Arc::make_mut(&mut self.opaque_bounds).insert(def, bounds);
         }
         if !projs.is_empty() {
-            self.opaque_proj.insert(def, projs);
+            Arc::make_mut(&mut self.opaque_proj).insert(def, projs);
         }
     }
 
@@ -2756,7 +2808,7 @@ impl World {
                         body: NONE,
                         param_nodes: Vec::new(),
                     });
-                    self.extern_closure_symbols.insert(id, sym.clone());
+                    Arc::make_mut(&mut self.extern_closure_symbols).insert(id, sym.clone());
                     self.ext.ext_closure_by_sym.insert(sym.into(), id);
                     id
                 };
@@ -3027,10 +3079,13 @@ impl World {
     }
 
     pub fn ext_const_mir(&self, def: u32) -> Option<(u16, u32)> {
+        if !matches!(self.kind(def), DefKind::Const | DefKind::AssocConst) {
+            return None;
+        }
         let &(rec_id, row) = self.ext.def_src.get(&def)?;
         let rec = self.ext.recs[rec_id as usize];
         let extra = rec.def_extra(row);
-        (extra != NONE).then_some((rec_id, extra))
+        (extra != NONE && (extra as usize) < rec.rows(S::McKind)).then_some((rec_id, extra))
     }
 
     pub fn trait_candidates(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>) -> Rc<[TraitCandidate]> {
@@ -3079,17 +3134,24 @@ impl World {
             return Rc::clone(cached);
         }
         let mut out = Vec::new();
-        let blanket_rc;
-        let self_pool;
-        let impls: &[(u16, u32)] = if blanket {
-            blanket_rc = self.blanket_rows(trait_filter.unwrap());
-            &blanket_rc
+        let trait_filter_lo = trait_filter.map(|f| f as u64);
+        let (blanket_rc, self_pool, s, e) = if blanket {
+            (Some(self.blanket_rows(trait_filter.unwrap())), None, 0, 0)
         } else {
             let (pool, s, e) = self.trait_impl_rows_by_self_slice(simple_key);
-            self_pool = pool;
-            &self_pool[s..e]
+            (None, Some(pool), s, e)
         };
-        for &(rec_id, row) in impls {
+        let count = if let Some(ref b) = blanket_rc { b.len() } else { e - s };
+        for idx in 0..count {
+            let (rec_id, row) = if let Some(ref b) = blanket_rc {
+                b[idx]
+            } else {
+                let (th, r_id, r) = self_pool.as_ref().unwrap()[s + idx];
+                if trait_filter_lo.is_some_and(|f| f != th) {
+                    continue;
+                }
+                (r_id, r)
+            };
             let rec = self.ext.recs[rec_id as usize];
             let row = row as usize;
             if rec.u32(S::ImplFlags, row) & schema::IMPL_NEGATIVE != 0 {
@@ -3143,6 +3205,81 @@ impl World {
         let rc: Rc<[TraitCandidate]> = Rc::from(out);
         self.ext.trait_cand_cache.insert(cache_key, Rc::clone(&rc));
         rc
+    }
+
+    pub fn is_display_fmt_method(&mut self, def: u32) -> bool {
+        if self.path_eq(def, "core::fmt::Display::fmt") {
+            return true;
+        }
+        let Some(disp) = self.path_def("core::fmt::Display") else {
+            return false;
+        };
+        if let Some(&(rec_id, row)) = self.ext.def_src.get(&def) {
+            let rec = self.ext.recs[rec_id as usize];
+            let parent_row = rec.def_parent(row);
+            if parent_row != NONE {
+                let impl_row = rec.def_extra(parent_row);
+                if impl_row != NONE && (impl_row as usize) < rec.rows(S::ImplTrait) {
+                    let t_row = rec.u32(S::ImplTrait, impl_row as usize);
+                    if t_row != NONE && self.def_for_hash(rec.def_hash(t_row)) == Some(disp) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let parent = self.def_parent[def as usize];
+        if parent != NONE
+            && let Some(&(td, _)) = self.impl_trait.get(&parent)
+        {
+            return td == disp;
+        }
+        false
+    }
+
+    pub fn trait_assoc_ty(&mut self, trait_def: u32, name: &str) -> Option<u32> {
+        let name_sym = self.syms.intern(name);
+        if let Some(&d) = self.trait_items.get(&(trait_def, name_sym))
+            && self.kind(d) == DefKind::AssocTy
+        {
+            return Some(d);
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let trait_row = rec.def_extra(row);
+        if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
+            return None;
+        }
+        for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)) {
+            let assoc = assoc as usize;
+            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_TYPE && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
+                return Some(def);
+            }
+        }
+        None
+    }
+
+    pub fn trait_assoc_const(&mut self, trait_def: u32, name: &str) -> Option<u32> {
+        let name_sym = self.syms.intern(name);
+        if let Some(&d) = self.trait_items.get(&(trait_def, name_sym))
+            && self.kind(d) == DefKind::AssocConst
+        {
+            return Some(d);
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&trait_def)?;
+        let rec = self.ext.recs[rec_id as usize];
+        let trait_row = rec.def_extra(row);
+        if trait_row == NONE || trait_row as usize >= rec.rows(S::TraitDef) {
+            return None;
+        }
+        for assoc in rec.list(rec.u32(S::TraitAssoc, trait_row as usize)) {
+            let assoc = assoc as usize;
+            if rec.u8(S::AssocKind, assoc) == schema::ASSOC_CONST && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
+                return Some(def);
+            }
+        }
+        None
     }
 
     pub fn trait_item(&mut self, trait_def: u32, name: &str) -> Option<(u32, bool)> {
@@ -3642,19 +3779,26 @@ impl World {
             let mut specific_ambig = false;
             let mut found_param: Option<Ty> = None;
             let mut param_ambig = false;
-            let blanket_rc;
-            let self_pool;
-            let rows: &[(u16, u32)] = if blanket {
-                blanket_rc = self.blanket_rows(trait_hash);
-                &blanket_rc
+            let trait_lo = trait_hash as u64;
+            let (blanket_rc, self_pool, s, e) = if blanket {
+                (Some(self.blanket_rows(trait_hash)), None, 0, 0)
             } else if let Some(key) = self.simple_key(ty) {
                 let (pool, s, e) = self.trait_impl_rows_by_self_slice(key);
-                self_pool = pool;
-                &self_pool[s..e]
+                (None, Some(pool), s, e)
             } else {
-                &[]
+                (None, None, 0, 0)
             };
-            for &(rec_id, row) in rows {
+            let count = if let Some(ref b) = blanket_rc { b.len() } else { e - s };
+            for idx in 0..count {
+                let (rec_id, row) = if let Some(ref b) = blanket_rc {
+                    b[idx]
+                } else {
+                    let (th, r_id, r) = self_pool.as_ref().unwrap()[s + idx];
+                    if th != trait_lo {
+                        continue;
+                    }
+                    (r_id, r)
+                };
                 let rec = self.ext.recs[rec_id as usize];
                 let trait_row = rec.u32(S::ImplTrait, row as usize);
                 if trait_row == NONE || rec.def_hash(trait_row) != trait_hash {
@@ -3844,8 +3988,24 @@ impl World {
         if simple_key != 0 {
             self.ensure_impls_by_self_index();
             if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple_key) {
-                for i in start as usize..end as usize {
-                    let (rec_id, row) = self.ext.impls_by_self_pool[i];
+                let s = start as usize;
+                let e = end as usize;
+                let slice = &self.ext.impls_by_self_pool[s..e];
+                let trait_lo = trait_hash as u64;
+                let mut i = if slice.len() > 8 {
+                    slice.partition_point(|x| x.0 < trait_lo)
+                } else {
+                    0
+                };
+                while i < slice.len() {
+                    let (th, rec_id, row) = slice[i];
+                    i += 1;
+                    if th != trait_lo {
+                        if th > trait_lo {
+                            break;
+                        }
+                        continue;
+                    }
                     let rec = self.ext.recs[rec_id as usize];
                     let trait_row = rec.u32(S::ImplTrait, row as usize);
                     if trait_row != NONE
@@ -3914,15 +4074,56 @@ impl World {
         res
     }
 
+    #[inline]
     pub fn lang_def(&mut self, name: &str) -> Option<u32> {
-        let hash = self.ext.lang.get(name).copied().or_else(|| match name {
-            "eq" => self.trait_hash_of("core::cmp::PartialEq"),
-            "partial_ord" => self.trait_hash_of("core::cmp::PartialOrd"),
-            "ord" => self.trait_hash_of("core::cmp::Ord"),
-            "clone" => self.trait_hash_of("core::clone::Clone"),
-            _ => None,
-        })?;
-        self.def_for_hash(hash)
+        let slot = match name {
+            "copy" => 0usize,
+            "drop" => 1,
+            "sized" => 2,
+            "deref" => 3,
+            "deref_mut" => 4,
+            "index" => 5,
+            "index_mut" => 6,
+            "fn" => 7,
+            "fn_mut" => 8,
+            "fn_once" => 9,
+            "eq" => 10,
+            "partial_ord" => 11,
+            "ord" => 12,
+            "clone" => 13,
+            "add" => 14,
+            "sub" => 15,
+            "mul" => 16,
+            "div" => 17,
+            "rem" => 18,
+            "neg" => 19,
+            _ => usize::MAX,
+        };
+        const UNSET: u32 = u32::MAX - 1;
+        if slot < 20 {
+            if !self.ext.lang_def_fast_init {
+                self.ext.lang_def_fast = [UNSET; 20];
+                self.ext.lang_def_fast_init = true;
+            }
+            let cached = self.ext.lang_def_fast[slot];
+            if cached != UNSET {
+                return (cached != NONE).then_some(cached);
+            }
+        }
+        let res = (|| {
+            let hash = self.ext.lang.get(name).copied().or_else(|| match name {
+                "eq" => self.trait_hash_of("core::cmp::PartialEq"),
+                "partial_ord" => self.trait_hash_of("core::cmp::PartialOrd"),
+                "ord" => self.trait_hash_of("core::cmp::Ord"),
+                "clone" => self.trait_hash_of("core::clone::Clone"),
+                _ => None,
+            })?;
+            self.def_for_hash(hash)
+        })();
+        if slot < 20 {
+            self.ext.lang_def_fast[slot] = res.unwrap_or(NONE);
+        }
+        res
     }
 
     pub fn try_parts(&mut self, ty: Ty) -> Option<(Ty, Ty)> {
@@ -4029,10 +4230,18 @@ impl World {
         if let Some(&cached) = self.ext.prelude_sym_cache.get(&(sym, types)) {
             return cached;
         }
-        let name = self.syms.str(sym);
-        let table = if types { PRELUDE_TYPES } else { PRELUDE_VALUES };
-        let path = table.iter().find(|(n, _)| *n == name).map(|(_, p)| *p);
-        let res = path.and_then(|p| self.path_def(p));
+        let name = self.syms.str(sym).to_string();
+        let res = if types && name == "Future" {
+            self.lang_def("future_trait")
+                .or_else(|| self.path_def("core::future::future::Future"))
+        } else if types && name == "IntoFuture" {
+            self.lang_def("into_future")
+                .or_else(|| self.path_def("core::future::into_future::IntoFuture"))
+        } else {
+            let table = if types { PRELUDE_TYPES } else { PRELUDE_VALUES };
+            let path = table.iter().find(|(n, _)| *n == name).map(|(_, p)| *p);
+            path.and_then(|p| self.path_def(p))
+        };
         self.ext.prelude_sym_cache.insert((sym, types), res);
         res
     }
@@ -4231,12 +4440,15 @@ impl World {
                     if !self.match_ty(candidate.self_ty, self_ty, &mut binds) {
                         continue;
                     }
-                    if candidate.trait_args.len() != trait_args.len()
+                    let rhs_default =
+                        candidate.trait_args.len() == 1 && trait_args.len() == 2 && self.trait_defaults_rhs_to_self(trait_def);
+                    if (!rhs_default && candidate.trait_args.len() != trait_args.len())
                         || !candidate
                             .trait_args
                             .iter()
                             .zip(trait_args)
                             .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
+                        || (rhs_default && !self.match_ty(candidate.self_ty, trait_args[1], &mut binds))
                     {
                         continue;
                     }
@@ -4345,10 +4557,10 @@ impl World {
                 let id = self.ext.recs.len() as u16;
                 self.ext.recs.push(rec);
                 if rec.rows(S::MonoDef) > 0 {
-                    self.ext.mono_recs.push(id);
+                    Arc::make_mut(&mut self.ext.mono_recs).push(id);
                 }
                 if rec.rows(S::LayTy) > 0 {
-                    self.ext.layout_recs.push(id);
+                    Arc::make_mut(&mut self.ext.layout_recs).push(id);
                 }
                 added = true;
             }
@@ -4491,7 +4703,7 @@ impl World {
             return Vec::new();
         };
         let mut rows: Vec<(u16, u32)> = Vec::new();
-        for &rec_id in &self.ext.mono_recs {
+        for &rec_id in self.ext.mono_recs.iter() {
             let rec = self.ext.recs[rec_id as usize];
             let Some(local_def) = rec.find_def(hash) else {
                 continue;
@@ -4564,13 +4776,26 @@ impl World {
     }
 
     pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
+        let kind0 = self.tys.kind(ty);
+        if kind0.is_scalar_prim()
+            || matches!(
+                kind0,
+                K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::FnDef | K::FnPtr | K::Str | K::Slice | K::Never | K::Region | K::ConstInt
+            )
+        {
+            return Some(false);
+        }
         if !ty.is_scratch()
             && let Some(&cached) = self.ext.drop_memo.get(ty)
             && cached != 0
         {
             return Some(cached == 2);
         }
-        if !self.ext.layout_recs.is_empty() && self.layout_id(ty).is_none() && self.tys.kind(ty) == K::Adt {
+        if kind0 == K::Adt
+            && !self.ext.layout_recs.is_empty()
+            && self.layout_id(ty).is_none()
+            && self.ext.def_src.contains_key(&self.tys.a(ty))
+        {
             let _ = crate::import::lookup_layout(self, ty);
         }
         if let Some(id) = self.layout_id(ty)

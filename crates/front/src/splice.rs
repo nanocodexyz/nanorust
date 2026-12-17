@@ -202,7 +202,7 @@ pub fn splice_crate_with_upstream(
     let mut world = World::new();
     world.overflow_checks = target.overflow_checks;
     world.panic_symbols = std::sync::Arc::new(target.panic_symbols);
-    world.ext.upstream_shard_dirs = upstream_shard_dirs;
+    world.ext.upstream_shard_dirs = std::sync::Arc::new(upstream_shard_dirs);
     crate::import::load(&mut world, target.record, target.deps).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
     lap(&mut phases, "load records");
     let mut items = Items {
@@ -274,7 +274,7 @@ pub fn splice_crate_with_upstream(
         };
         ctx.fns.insert(
             t.def,
-            std::rc::Rc::new(FnAbi {
+            std::sync::Arc::new(FnAbi {
                 can_unwind: mono.can_unwind,
                 func,
                 args: mono.args.clone(),
@@ -293,7 +293,7 @@ pub fn splice_crate_with_upstream(
         let file = items.def_file[&t.def];
         let src = items.files[file as usize].src();
         let path = world.path(t.def);
-        let mut jobs: Vec<(std::rc::Rc<FnAbi>, Vec<Ty>)> = Vec::new();
+        let mut jobs: Vec<(std::sync::Arc<FnAbi>, Vec<Ty>)> = Vec::new();
         if world.def_params[t.def as usize] == 0 {
             match ctx.fns.get(&t.def).cloned() {
                 Some(abi) => jobs.push((abi, Vec::new())),
@@ -309,7 +309,7 @@ pub fn splice_crate_with_upstream(
                     Some(func) => func,
                     None => module.declare_func(&mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default),
                 };
-                let abi = std::rc::Rc::new(FnAbi {
+                let abi = std::sync::Arc::new(FnAbi {
                     can_unwind: mono.can_unwind,
                     func,
                     args: mono.args.clone(),

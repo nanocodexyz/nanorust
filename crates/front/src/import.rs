@@ -254,7 +254,7 @@ fn layout(world: &mut World, rec: &Record, memo: &mut FastMap<u32, u32>, id: u32
     } else {
         None
     };
-    world.layouts.push(std::rc::Rc::new(Layout {
+    world.layouts.push(std::sync::Arc::new(Layout {
         size,
         align,
         repr,
@@ -399,7 +399,7 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
             continue;
         }
         if other.krate() == krate && other.stable_crate_id() == local_stable {
-            world.ext.local_shards.insert(id);
+            std::sync::Arc::make_mut(&mut world.ext.local_shards).insert(id);
             layout_recs.push(id);
         } else if other.rows(S::LayTy) > 0
             && other.rows(S::ChildName) == 0
@@ -414,15 +414,12 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
         let shard = world.ext.recs[rec_id as usize];
         stats.monos += shard.rows(S::MonoDef) as u32;
     }
-    world.ext.layout_recs = layout_recs;
+    world.ext.layout_recs = std::sync::Arc::new(layout_recs);
     world.exported = true;
     Ok(stats)
 }
 
 fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
-    if !world.ty_all_hashed(ty) {
-        return None;
-    }
     if start == 0 {
         let key = world.ty_fp(ty)?;
         world.ensure_layout_index();
@@ -443,6 +440,9 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                 return Some(id);
             }
         }
+        return None;
+    }
+    if !world.ty_all_hashed(ty) {
         return None;
     }
     let rec_ids: Vec<u16> = world.ext.layout_recs[start..].to_vec();
@@ -558,33 +558,64 @@ fn search_layout_in_recs(world: &mut World, ty: Ty, rec_ids: &[u16]) -> Option<u
 }
 
 fn search_foreign_nrx_layouts(world: &mut World, ty: Ty) -> Option<u32> {
-    if !world.ty_all_hashed(ty) {
+    let n_recs = world.ext.recs.len();
+    if world.ext.layout_recs.len() >= n_recs {
         return None;
+    }
+    let mut indexed_mask = 0u64;
+    let use_mask = n_recs <= 64;
+    if use_mask {
+        for &id in world.ext.layout_recs.iter() {
+            indexed_mask |= 1u64 << (id as u32);
+        }
     }
     let mut def_rec: Option<u16> = None;
     if world.tys.kind(ty) == K::Adt {
         let def = world.tys.a(ty);
         if let Some(&(rec_id, _)) = world.ext.def_src.get(&def)
             && world.ext.recs[rec_id as usize].rows(S::LayTy) > 0
+            && !(if use_mask {
+                (indexed_mask & (1u64 << (rec_id as u32))) != 0
+            } else {
+                world.ext.layout_recs.contains(&rec_id)
+            })
         {
+            if !world.ty_all_hashed(ty) {
+                return None;
+            }
             def_rec = Some(rec_id);
             if let Some(id) = search_layout_in_recs(world, ty, &[rec_id]) {
                 return Some(id);
             }
         }
     }
+    let mut has_unindexed = false;
+    for (idx, rec) in world.ext.recs.iter().enumerate() {
+        let id = idx as u16;
+        let indexed = if use_mask {
+            (indexed_mask & (1u64 << (id as u32))) != 0
+        } else {
+            world.ext.layout_recs.contains(&id)
+        };
+        if Some(id) != def_rec && rec.rows(S::LayTy) > 0 && !indexed {
+            has_unindexed = true;
+            break;
+        }
+    }
+    if !has_unindexed || !world.ty_all_hashed(ty) {
+        return None;
+    }
     let mut extra: Vec<u16> = Vec::new();
     for (idx, rec) in world.ext.recs.iter().enumerate() {
         let id = idx as u16;
-        if Some(id) == def_rec || rec.rows(S::LayTy) == 0 {
-            continue;
-        }
-        if !world.ext.layout_recs.contains(&id) {
+        let indexed = if use_mask {
+            (indexed_mask & (1u64 << (id as u32))) != 0
+        } else {
+            world.ext.layout_recs.contains(&id)
+        };
+        if Some(id) != def_rec && rec.rows(S::LayTy) > 0 && !indexed {
             extra.push(id);
         }
-    }
-    if extra.is_empty() {
-        return None;
     }
     search_layout_in_recs(world, ty, &extra)
 }

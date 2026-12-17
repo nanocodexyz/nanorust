@@ -1039,9 +1039,6 @@ pub(crate) fn parse_elf(data: &[u8]) -> Result<ParsedObject<'_>, JitError> {
     if shstrndx == SHN_XINDEX && shoff != 0 {
         shstrndx = read_u32(data, shoff + 40)?;
     }
-    if shentsize < 64 {
-        return Err(elf_err("invalid ELF section header size"));
-    }
     let sh_total = shnum
         .checked_mul(shentsize)
         .and_then(|bytes| shoff.checked_add(bytes))
@@ -1866,6 +1863,9 @@ impl ElfModule {
     }
 
     pub fn load_patchable(objects: &[&[u8]], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
+        if objects.len() == 1 {
+            return load_single_object_compact(objects[0], custom_symbols, true);
+        }
         let mut parsed = Vec::with_capacity(objects.len());
         for obj_bytes in objects {
             parsed.push(parse_elf(obj_bytes)?);

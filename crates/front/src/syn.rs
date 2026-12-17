@@ -3,7 +3,8 @@ use std::ops::Deref;
 
 pub struct SmallChildren {
     inline: [u32; 8],
-    len: u8,
+    start: u8,
+    end: u8,
     overflow: Option<Vec<u32>>,
 }
 
@@ -19,7 +20,8 @@ impl SmallChildren {
     pub fn new() -> Self {
         Self {
             inline: [0u32; 8],
-            len: 0,
+            start: 0,
+            end: 0,
             overflow: None,
         }
     }
@@ -28,12 +30,12 @@ impl SmallChildren {
     pub fn push(&mut self, value: u32) {
         if let Some(ref mut vec) = self.overflow {
             vec.push(value);
-        } else if (self.len as usize) < 8 {
-            self.inline[self.len as usize] = value;
-            self.len += 1;
+        } else if (self.end as usize) < 8 {
+            self.inline[self.end as usize] = value;
+            self.end += 1;
         } else {
             let mut vec = Vec::with_capacity(16);
-            vec.extend_from_slice(&self.inline);
+            vec.extend_from_slice(&self.inline[self.start as usize..self.end as usize]);
             vec.push(value);
             self.overflow = Some(vec);
         }
@@ -43,7 +45,7 @@ impl SmallChildren {
     pub fn as_slice(&self) -> &[u32] {
         match &self.overflow {
             Some(vec) => vec.as_slice(),
-            None => &self.inline[..self.len as usize],
+            None => &self.inline[self.start as usize..self.end as usize],
         }
     }
 }
@@ -122,8 +124,8 @@ impl IntoIterator for SmallChildren {
             Some(vec) => SmallChildrenIter::Overflow(vec.into_iter()),
             None => SmallChildrenIter::Inline {
                 buf: self.inline,
-                pos: 0,
-                len: self.len,
+                pos: self.start,
+                len: self.end,
             },
         }
     }
@@ -147,67 +149,200 @@ pub struct Src<'a> {
 }
 
 impl<'a> Src<'a> {
+    #[inline(always)]
     pub fn kind(&self, node: u32) -> N {
         self.ast.kind[node as usize]
     }
 
+    #[inline(always)]
     pub fn lo(&self, node: u32) -> u32 {
         self.ast.lo[node as usize]
     }
 
+    #[inline(always)]
     pub fn hi(&self, node: u32) -> u32 {
         self.ast.hi[node as usize]
     }
 
+    #[inline(always)]
     pub fn tok(&self, token: u32) -> T {
         self.tokens.kind.get(token as usize).copied().unwrap_or(T::Eof)
     }
 
+    #[inline(always)]
     pub fn text(&self, token: u32) -> &'a str {
         let index = token as usize;
-        &self.source[self.tokens.start[index] as usize..self.tokens.end[index] as usize]
+        let s = self.tokens.start[index] as usize;
+        let e = self.tokens.end[index] as usize;
+        unsafe { std::str::from_utf8_unchecked(&self.source.as_bytes()[s..e]) }
     }
 
+    #[inline(always)]
     pub fn ident(&self, token: u32) -> &'a str {
         let text = self.text(token);
         text.strip_prefix("r#").unwrap_or(text)
     }
 
-    #[inline]
-    pub fn children(&self, node: u32) -> SmallChildren {
-        let mut inline = [0u32; 8];
-        let mut len = 0usize;
-        let first = self.ast.first_descendant(node);
-        let mut child = node;
-        let mut overflow: Option<Vec<u32>> = None;
-        while child > first {
-            child -= 1;
-            if let Some(ref mut vec) = overflow {
-                vec.push(child);
-            } else if len < 8 {
-                inline[len] = child;
-                len += 1;
-            } else {
-                let mut vec = Vec::with_capacity(16);
-                vec.extend_from_slice(&inline);
-                vec.push(child);
-                overflow = Some(vec);
-            }
-            child = self.ast.first_descendant(child);
-        }
-        if let Some(ref mut vec) = overflow {
-            vec.reverse();
-            SmallChildren { inline, len: 0, overflow }
+    #[inline(always)]
+    pub fn has_children(&self, node: u32) -> bool {
+        self.ast.first_descendant(node) < node
+    }
+
+    #[inline(always)]
+    pub fn last_child(&self, node: u32) -> Option<u32> {
+        if self.ast.first_descendant(node) < node {
+            Some(node - 1)
         } else {
-            inline[..len].reverse();
-            SmallChildren {
-                inline,
-                len: len as u8,
-                overflow: None,
-            }
+            None
         }
     }
 
+    #[inline]
+    pub fn first_child(&self, node: u32) -> Option<u32> {
+        let first = self.ast.first_descendant(node);
+        let mut child = node;
+        let mut result = None;
+        while child > first {
+            child -= 1;
+            result = Some(child);
+            child = self.ast.first_descendant(child);
+        }
+        result
+    }
+
+    #[inline]
+    pub fn first_child_of_kind(&self, node: u32, want: N) -> Option<u32> {
+        let first = self.ast.first_descendant(node);
+        let mut child = node;
+        let mut result = None;
+        while child > first {
+            child -= 1;
+            if self.ast.kind[child as usize] == want {
+                result = Some(child);
+            }
+            child = self.ast.first_descendant(child);
+        }
+        result
+    }
+
+    #[cold]
+    fn children_of_kind_overflow(&self, inline: [u32; 8], mut child: u32, first: u32, want: N) -> SmallChildren {
+        let mut vec = Vec::with_capacity(16);
+        for i in (0..8).rev() {
+            vec.push(inline[i]);
+        }
+        vec.push(child);
+        child = self.ast.first_descendant(child);
+        while child > first {
+            child -= 1;
+            if self.ast.kind[child as usize] == want {
+                vec.push(child);
+            }
+            child = self.ast.first_descendant(child);
+        }
+        vec.reverse();
+        SmallChildren {
+            inline,
+            start: 0,
+            end: 0,
+            overflow: Some(vec),
+        }
+    }
+
+    #[inline]
+    pub fn children_of_kind(&self, node: u32, want: N) -> SmallChildren {
+        let first = self.ast.first_descendant(node);
+        if first == node {
+            return SmallChildren::new();
+        }
+        let mut inline = [0u32; 8];
+        let mut pos = 8usize;
+        let mut child = node;
+        while child > first {
+            child -= 1;
+            if self.ast.kind[child as usize] == want {
+                if pos > 0 {
+                    pos -= 1;
+                    inline[pos] = child;
+                } else {
+                    return self.children_of_kind_overflow(inline, child, first, want);
+                }
+            }
+            child = self.ast.first_descendant(child);
+        }
+        SmallChildren {
+            inline,
+            start: pos as u8,
+            end: 8,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    pub fn first_two_children(&self, node: u32) -> (Option<u32>, Option<u32>) {
+        let first = self.ast.first_descendant(node);
+        let mut child = node;
+        let mut c0 = None;
+        let mut c1 = None;
+        while child > first {
+            child -= 1;
+            c1 = c0;
+            c0 = Some(child);
+            child = self.ast.first_descendant(child);
+        }
+        (c0, c1)
+    }
+
+    #[cold]
+    fn children_overflow(&self, inline: [u32; 8], mut child: u32, first: u32) -> SmallChildren {
+        let mut vec = Vec::with_capacity(16);
+        for i in (0..8).rev() {
+            vec.push(inline[i]);
+        }
+        vec.push(child);
+        child = self.ast.first_descendant(child);
+        while child > first {
+            child -= 1;
+            vec.push(child);
+            child = self.ast.first_descendant(child);
+        }
+        vec.reverse();
+        SmallChildren {
+            inline,
+            start: 0,
+            end: 0,
+            overflow: Some(vec),
+        }
+    }
+
+    #[inline]
+    pub fn children(&self, node: u32) -> SmallChildren {
+        let first = self.ast.first_descendant(node);
+        if first == node {
+            return SmallChildren::new();
+        }
+        let mut inline = [0u32; 8];
+        let mut pos = 8usize;
+        let mut child = node;
+        while child > first {
+            child -= 1;
+            if pos > 0 {
+                pos -= 1;
+                inline[pos] = child;
+            } else {
+                return self.children_overflow(inline, child, first);
+            }
+            child = self.ast.first_descendant(child);
+        }
+        SmallChildren {
+            inline,
+            start: pos as u8,
+            end: 8,
+            overflow: None,
+        }
+    }
+
+    #[inline(always)]
     pub fn first(&self, node: u32) -> u32 {
         self.ast.first_descendant(node)
     }

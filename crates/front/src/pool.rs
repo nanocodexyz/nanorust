@@ -54,7 +54,8 @@ pub fn take_check_scratch() -> CheckScratch {
     WORKER_SCRATCH.with(|cell| std::mem::take(&mut cell.borrow_mut().check))
 }
 
-pub fn put_check_scratch(scratch: CheckScratch) {
+pub fn put_check_scratch(mut scratch: CheckScratch) {
+    scratch.shrink_if_oversized();
     WORKER_SCRATCH.with(|cell| {
         cell.borrow_mut().check = scratch;
     });
@@ -64,7 +65,8 @@ pub fn take_lower_scratch() -> LowerScratch {
     WORKER_SCRATCH.with(|cell| std::mem::take(&mut cell.borrow_mut().lower))
 }
 
-pub fn put_lower_scratch(scratch: LowerScratch) {
+pub fn put_lower_scratch(mut scratch: LowerScratch) {
+    scratch.shrink_if_oversized();
     WORKER_SCRATCH.with(|cell| {
         cell.borrow_mut().lower = scratch;
     });
@@ -263,6 +265,7 @@ fn worker_loop(worker_idx: usize, slot: Arc<WorkerSlot>, shared: Arc<SharedJob>)
             let _dg = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
             shared.done_cvar.notify_one();
         }
+        crate::program::gc_retired_lower_sessions_fast();
     }
 }
 

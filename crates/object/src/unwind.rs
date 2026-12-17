@@ -198,6 +198,20 @@ const X86_64_INITIAL_CFI: &[Cfi] = &[
     },
 ];
 
+const STANDARD_X86_FP_CFI: [(u32, Cfi); 3] = [
+    (1, Cfi::DefCfaOffset(16)),
+    (
+        1,
+        Cfi::Offset {
+            register: X86_64_RBP,
+            cfa_offset: -16,
+        },
+    ),
+    (4, Cfi::DefCfaRegister(X86_64_RBP)),
+];
+
+const STANDARD_X86_FP_ENCODED: [u8; 8] = [0x41, 0x0e, 0x10, 0x86, 0x02, 0x43, 0x0d, 0x06];
+
 const AARCH64_INITIAL_CFI: &[Cfi] = &[Cfi::DefCfa {
     register: AARCH64_SP,
     offset: 0,
@@ -523,6 +537,8 @@ pub(crate) struct UnwindOverlay {
     pub sections: Vec<crate::Section>,
     pub symbols: Vec<Symbol>,
     pub groups: Vec<crate::Group>,
+    sec_pool: Vec<crate::Section>,
+    sym_pool: Vec<Symbol>,
 }
 
 impl UnwindOverlay {
@@ -531,12 +547,29 @@ impl UnwindOverlay {
             sections: Vec::new(),
             symbols: Vec::new(),
             groups: Vec::new(),
+            sec_pool: Vec::new(),
+            sym_pool: Vec::new(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.sections.clear();
-        self.symbols.clear();
+        for mut sec in self.sections.drain(..) {
+            if self.sec_pool.len() < 16 && sec.bytes.capacity() <= 512 * 1024 {
+                sec.name.clear();
+                sec.bytes.clear();
+                sec.relocations.clear();
+                sec.zero_fill_bytes = 0;
+                sec.group = None;
+                sec.retain = false;
+                self.sec_pool.push(sec);
+            }
+        }
+        for mut sym in self.symbols.drain(..) {
+            if self.sym_pool.len() < 4096 && sym.name.capacity() <= 64 {
+                sym.name.clear();
+                self.sym_pool.push(sym);
+            }
+        }
         self.groups.clear();
     }
 }
@@ -613,16 +646,24 @@ impl<'a> UnwindSink<'a> {
             UnwindSink::InPlace(object) => object.add_section(name, kind, align_bytes),
             UnwindSink::Overlay { base, extra } => {
                 let id = SectionId((base.sections.len() + extra.sections.len()) as u32);
-                extra.sections.push(crate::Section {
-                    name: name.to_string(),
-                    kind,
-                    align_bytes,
-                    bytes: Vec::new(),
-                    zero_fill_bytes: 0,
-                    relocations: Vec::new(),
-                    group: None,
-                    retain: false,
-                });
+                let sec = if let Some(mut recycled) = extra.sec_pool.pop() {
+                    recycled.name.push_str(name);
+                    recycled.kind = kind;
+                    recycled.align_bytes = align_bytes;
+                    recycled
+                } else {
+                    crate::Section {
+                        name: name.to_string(),
+                        kind,
+                        align_bytes,
+                        bytes: Vec::new(),
+                        zero_fill_bytes: 0,
+                        relocations: Vec::new(),
+                        group: None,
+                        retain: false,
+                    }
+                };
+                extra.sections.push(sec);
                 id
             }
         }
@@ -729,17 +770,38 @@ fn local_alias(
     if let Some(alias) = section_aliases[section] {
         return (alias, addend);
     }
-    let alias = sink.add_symbol(Symbol {
-        name: String::from(EH_ALIAS_NAME),
-        binding: Binding::Local,
-        visibility: Visibility::Default,
-        kind: SymbolKind::NoType,
-        definition: Definition::Defined {
-            section,
-            offset_bytes: 0,
-            size_bytes: 0,
-        },
-    });
+    let alias = match sink {
+        UnwindSink::Overlay { base, extra } => {
+            let id = SymbolId((base.symbols.len() + extra.symbols.len()) as u32);
+            let sym = if let Some(mut recycled) = extra.sym_pool.pop() {
+                recycled.name.push_str(EH_ALIAS_NAME);
+                recycled.binding = Binding::Local;
+                recycled.visibility = Visibility::Default;
+                recycled.kind = SymbolKind::NoType;
+                recycled.definition = Definition::Defined {
+                    section,
+                    offset_bytes: 0,
+                    size_bytes: 0,
+                };
+                recycled
+            } else {
+                Symbol {
+                    name: String::from(EH_ALIAS_NAME),
+                    binding: Binding::Local,
+                    visibility: Visibility::Default,
+                    kind: SymbolKind::NoType,
+                    definition: Definition::Defined {
+                        section,
+                        offset_bytes: 0,
+                        size_bytes: 0,
+                    },
+                }
+            };
+            extra.symbols.push(sym);
+            id
+        }
+        UnwindSink::InPlace(object) => object.define(EH_ALIAS_NAME, Binding::Local, SymbolKind::NoType, section, 0, 0),
+    };
     section_aliases[section] = Some(alias);
     (alias, addend)
 }
@@ -940,98 +1002,125 @@ fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<()
             saved_states,
             entry,
         } = &mut *s;
+        let mut state = init_state;
+        let mut dirty_regs = [0u8; MAX_TRACKED_REGS];
+        let x86_elf = !darwin && conventions.data_align == -8 && conventions.return_register == X86_64_RIP;
         for (pos, &frame_i) in dwarf_idx.iter().enumerate() {
             let frame = &frames[frame_i];
-            ops.clear();
-            saved_states.clear();
-            let mut state = init_state;
-            let func_name_len_check = object.symbol(frame.function).name.as_str();
-            for &(offset, cfi) in &frame.cfi {
-                match cfi {
-                    Cfi::DefCfa { register, offset: cfa } => {
-                        if cfa < 0 {
-                            let _ = factored(func_name_len_check, cfa, conventions.data_align)?;
+            let fast_std_fp = x86_elf && frame.cfi.as_slice() == STANDARD_X86_FP_CFI;
+            if !fast_std_fp {
+                ops.clear();
+                saved_states.clear();
+                state.cfa_reg = init_cfa_reg;
+                state.cfa_off = init_cfa_off;
+                state.cfa_known = init_cfa_known;
+                let mut dirty_len = 0usize;
+                let mut dirty_all = false;
+                let func_name_len_check = object.symbol(frame.function).name.as_str();
+                for &(offset, cfi) in &frame.cfi {
+                    match cfi {
+                        Cfi::DefCfa { register, offset: cfa } => {
+                            if cfa < 0 {
+                                let _ = factored(func_name_len_check, cfa, conventions.data_align)?;
+                            }
+                            if state.cfa_known && register == state.cfa_reg && cfa == state.cfa_off {
+                                continue;
+                            }
+                            let op = if state.cfa_known && register == state.cfa_reg {
+                                Cfi::DefCfaOffset(cfa)
+                            } else if state.cfa_known && cfa == state.cfa_off {
+                                Cfi::DefCfaRegister(register)
+                            } else {
+                                Cfi::DefCfa { register, offset: cfa }
+                            };
+                            state.cfa_reg = register;
+                            state.cfa_off = cfa;
+                            state.cfa_known = true;
+                            push_coalesced_cfi(ops, offset, op);
                         }
-                        if state.cfa_known && register == state.cfa_reg && cfa == state.cfa_off {
-                            continue;
+                        Cfi::DefCfaOffset(cfa) => {
+                            if cfa < 0 {
+                                let _ = factored(func_name_len_check, cfa, conventions.data_align)?;
+                            }
+                            if state.cfa_known && cfa == state.cfa_off {
+                                continue;
+                            }
+                            state.cfa_off = cfa;
+                            push_coalesced_cfi(ops, offset, Cfi::DefCfaOffset(cfa));
                         }
-                        let op = if state.cfa_known && register == state.cfa_reg {
-                            Cfi::DefCfaOffset(cfa)
-                        } else if state.cfa_known && cfa == state.cfa_off {
-                            Cfi::DefCfaRegister(register)
-                        } else {
-                            Cfi::DefCfa { register, offset: cfa }
-                        };
-                        state.cfa_reg = register;
-                        state.cfa_off = cfa;
-                        state.cfa_known = true;
-                        push_coalesced_cfi(ops, offset, op);
-                    }
-                    Cfi::DefCfaOffset(cfa) => {
-                        if cfa < 0 {
-                            let _ = factored(func_name_len_check, cfa, conventions.data_align)?;
+                        Cfi::DefCfaRegister(register) => {
+                            if state.cfa_known && register == state.cfa_reg {
+                                continue;
+                            }
+                            state.cfa_reg = register;
+                            push_coalesced_cfi(ops, offset, Cfi::DefCfaRegister(register));
                         }
-                        if state.cfa_known && cfa == state.cfa_off {
-                            continue;
+                        Cfi::Offset { register, cfa_offset } => {
+                            let _ = factored(func_name_len_check, cfa_offset, conventions.data_align)?;
+                            let r = register as usize;
+                            if r < MAX_TRACKED_REGS && state.regs[r] == cfa_offset {
+                                continue;
+                            }
+                            if r < MAX_TRACKED_REGS && cfa_offset != REG_INITIAL && cfa_offset != REG_UNKNOWN {
+                                if state.regs[r] == init_regs[r] && !dirty_all {
+                                    if dirty_len < MAX_TRACKED_REGS {
+                                        dirty_regs[dirty_len] = r as u8;
+                                        dirty_len += 1;
+                                    } else {
+                                        dirty_all = true;
+                                    }
+                                }
+                                state.regs[r] = cfa_offset;
+                            }
+                            ops.push((offset, cfi));
                         }
-                        state.cfa_off = cfa;
-                        push_coalesced_cfi(ops, offset, Cfi::DefCfaOffset(cfa));
-                    }
-                    Cfi::DefCfaRegister(register) => {
-                        if state.cfa_known && register == state.cfa_reg {
-                            continue;
+                        Cfi::Restore(register) => {
+                            let r = register as usize;
+                            if r < MAX_TRACKED_REGS && state.regs[r] == init_regs[r] {
+                                continue;
+                            }
+                            if r < MAX_TRACKED_REGS {
+                                state.regs[r] = init_regs[r];
+                            }
+                            ops.push((offset, cfi));
                         }
-                        state.cfa_reg = register;
-                        push_coalesced_cfi(ops, offset, Cfi::DefCfaRegister(register));
-                    }
-                    Cfi::Offset { register, cfa_offset } => {
-                        let _ = factored(func_name_len_check, cfa_offset, conventions.data_align)?;
-                        let r = register as usize;
-                        if r < MAX_TRACKED_REGS && state.regs[r] == cfa_offset {
-                            continue;
+                        Cfi::RememberState => {
+                            saved_states.push((state, ops.len()));
+                            ops.push((offset, Cfi::RememberState));
                         }
-                        if r < MAX_TRACKED_REGS && cfa_offset != REG_INITIAL && cfa_offset != REG_UNKNOWN {
-                            state.regs[r] = cfa_offset;
-                        }
-                        ops.push((offset, cfi));
-                    }
-                    Cfi::Restore(register) => {
-                        let r = register as usize;
-                        if r < MAX_TRACKED_REGS && state.regs[r] == init_regs[r] {
-                            continue;
-                        }
-                        if r < MAX_TRACKED_REGS {
-                            state.regs[r] = init_regs[r];
-                        }
-                        ops.push((offset, cfi));
-                    }
-                    Cfi::RememberState => {
-                        saved_states.push((state, ops.len()));
-                        ops.push((offset, Cfi::RememberState));
-                    }
-                    Cfi::RestoreState => {
-                        if let Some((prev_state, remember_idx)) = saved_states.pop() {
-                            if ops.len() == remember_idx + 1 {
-                                ops.pop();
-                            } else if prev_state == state {
-                                ops.remove(remember_idx);
+                        Cfi::RestoreState => {
+                            if let Some((prev_state, remember_idx)) = saved_states.pop() {
+                                if ops.len() == remember_idx + 1 {
+                                    ops.pop();
+                                } else if prev_state == state {
+                                    ops.remove(remember_idx);
+                                } else {
+                                    ops.push((offset, Cfi::RestoreState));
+                                    state = prev_state;
+                                    dirty_all = true;
+                                }
                             } else {
                                 ops.push((offset, Cfi::RestoreState));
-                                state = prev_state;
+                                state.cfa_known = false;
+                                state.regs.fill(REG_UNKNOWN);
+                                dirty_all = true;
                             }
-                        } else {
-                            ops.push((offset, Cfi::RestoreState));
-                            state.cfa_known = false;
-                            state.regs.fill(REG_UNKNOWN);
                         }
                     }
                 }
-            }
-            while let Some((_, remember_idx)) = saved_states.pop() {
-                ops.remove(remember_idx);
+                if dirty_all {
+                    state.regs = init_regs;
+                } else {
+                    for &r in &dirty_regs[..dirty_len] {
+                        state.regs[r as usize] = init_regs[r as usize];
+                    }
+                }
+                while let Some((_, remember_idx)) = saved_states.pop() {
+                    ops.remove(remember_idx);
+                }
             }
             let has_lsda = frame.lsda.is_some();
-            if !darwin && !has_lsda && ops.is_empty() {
+            if !fast_std_fp && !darwin && !has_lsda && ops.is_empty() {
                 continue;
             }
             let eh_sec = match eh_frame {
@@ -1140,7 +1229,9 @@ fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<()
                 u32::try_from(frame.size_bytes).map_err(|_| bad_frame_sink(object, frame, "function larger than 4 GiB"))?
             };
             entry.clear();
-            {
+            if fast_std_fp {
+                entry.extend_from_slice(&STANDARD_X86_FP_ENCODED);
+            } else {
                 let fname = object.symbol(frame.function).name.as_str();
                 let mut location = 0u32;
                 for &(offset, op) in ops.iter() {

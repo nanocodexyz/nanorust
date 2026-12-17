@@ -58,35 +58,43 @@ pub struct Body {
 }
 
 impl Body {
+    #[inline(always)]
     pub fn entry(&self) -> Block {
         assert!(!self.layout.is_empty(), "body has no blocks");
         self.layout[0]
     }
 
+    #[inline(always)]
     pub fn value_type(&self, value: Value) -> Type {
         self.values[value].ty
     }
 
+    #[inline(always)]
     pub fn list(&self, list: ValueList) -> &[Value] {
         &self.pool[list.range()]
     }
 
+    #[inline(always)]
     pub fn inst_results(&self, inst: Inst) -> &[Value] {
         self.list(self.results[inst])
     }
 
+    #[inline(always)]
     pub fn block_params(&self, block: Block) -> &[Value] {
         &self.blocks[block].params
     }
 
+    #[inline(always)]
     pub fn block_call(&self, call: BlockCall) -> BlockCallData {
         self.block_calls[call]
     }
 
+    #[inline(always)]
     pub fn block_call_args(&self, call: BlockCall) -> &[Value] {
         self.list(self.block_calls[call].args)
     }
 
+    #[inline]
     pub fn make_list(&mut self, values: &[Value]) -> ValueList {
         if values.is_empty() {
             return ValueList::EMPTY;
@@ -100,18 +108,21 @@ impl Body {
         }
     }
 
+    #[inline(always)]
     pub fn make_value(&mut self, ty: Type, def: ValueDef) -> Value {
         let value = Value::new(self.values.len());
         self.values.push(ValueData { ty, def });
         value
     }
 
+    #[inline]
     pub fn make_block(&mut self) -> Block {
         let block = Block::new(self.blocks.len());
         self.blocks.push(BlockData::default());
         block
     }
 
+    #[inline]
     pub fn make_block_call(&mut self, block: Block, args: &[Value]) -> BlockCall {
         let args = self.make_list(args);
         let call = BlockCall::new(self.block_calls.len());
@@ -127,18 +138,21 @@ impl Body {
         self.shuffles.len() as u32 - 1
     }
 
+    #[inline]
     pub fn make_jump_table(&mut self, cases: Vec<(u128, BlockCall)>, default: BlockCall) -> JumpTable {
         let table = JumpTable::new(self.jump_tables.len());
         self.jump_tables.push(JumpTableData { cases, default });
         table
     }
 
+    #[inline]
     pub fn make_slot(&mut self, size: u32, align: u32) -> StackSlot {
         let slot = StackSlot::new(self.slots.len());
         self.slots.push(StackSlotData { size, align });
         slot
     }
 
+    #[inline]
     pub fn append_block_param(&mut self, block: Block, ty: Type) -> Value {
         let index = self.blocks[block].params.len();
         let value = self.make_value(ty, ValueDef::Param(block, index as u32));
@@ -146,6 +160,7 @@ impl Body {
         value
     }
 
+    #[inline]
     pub fn make_inst(&mut self, data: InstData, result_types: &[Type]) -> Inst {
         let inst = Inst::new(self.insts.len());
         self.insts.push(data);
@@ -167,12 +182,51 @@ impl Body {
         inst
     }
 
+    #[inline]
+    pub fn make_inst0(&mut self, data: InstData) -> Inst {
+        let inst = Inst::new(self.insts.len());
+        self.insts.push(data);
+        self.results.push(ValueList::EMPTY);
+        inst
+    }
+
+    #[inline]
+    pub fn make_inst1(&mut self, data: InstData, ty: Type) -> (Inst, Value) {
+        let inst = Inst::new(self.insts.len());
+        self.insts.push(data);
+        let start = self.pool.len();
+        assert!(start < u32::MAX as usize, "value pool overflow");
+        let value = self.make_value(ty, ValueDef::Result(inst, 0));
+        self.pool.push(value);
+        self.results.push(ValueList {
+            start: start as u32,
+            len: 1,
+        });
+        (inst, value)
+    }
+
+    #[inline]
+    pub fn append_inst0(&mut self, block: Block, data: InstData) -> Inst {
+        let inst = self.make_inst0(data);
+        self.blocks[block].insts.push(inst);
+        inst
+    }
+
+    #[inline]
+    pub fn append_inst1(&mut self, block: Block, data: InstData, ty: Type) -> Value {
+        let (inst, value) = self.make_inst1(data, ty);
+        self.blocks[block].insts.push(inst);
+        value
+    }
+
+    #[inline]
     pub fn append_inst(&mut self, block: Block, data: InstData, result_types: &[Type]) -> Inst {
         let inst = self.make_inst(data, result_types);
         self.blocks[block].insts.push(inst);
         inst
     }
 
+    #[inline]
     pub fn terminator(&self, block: Block) -> Option<Inst> {
         let last = *self.blocks[block].insts.last()?;
         if self.insts[last].is_terminator() { Some(last) } else { None }
@@ -399,7 +453,11 @@ impl Body {
         resolved.clear();
         resolved.reserve(self.values.len());
         for index in 0..self.values.len() {
-            resolved.push(self.resolve(Value::new(index)));
+            if matches!(self.values.raw[index].def, ValueDef::Alias(_)) {
+                resolved.push(self.resolve(Value::new(index)));
+            } else {
+                resolved.push(Value::new(index));
+            }
         }
         for value in self.pool.iter_mut() {
             *value = resolved[value.index()];
@@ -409,10 +467,320 @@ impl Body {
         }
     }
 
+    #[inline]
     pub fn callee_of(&self, inst: Inst) -> Option<Callee> {
         match self.insts[inst] {
             InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => Some(callee),
             _ => None,
         }
+    }
+
+    pub fn compact_cfg(&mut self) {
+        let mut scratch = CompactCfgScratch::default();
+        self.compact_cfg_with_scratch(&mut scratch);
+    }
+
+    pub fn compact_cfg_with_scratch(&mut self, scratch: &mut CompactCfgScratch) {
+        let layout_len = self.layout.len();
+        if layout_len <= 1 {
+            return;
+        }
+        let n = self.blocks.len();
+        let entry = self.entry();
+        if layout_len == 2 && n == 2 {
+            let other = self.layout[1];
+            let mut reaches = false;
+            if let Some(&term) = self.blocks[entry].insts.last() {
+                match self.insts[term] {
+                    InstData::Jump { dest } => {
+                        reaches = self.block_calls[dest].block == other;
+                    }
+                    InstData::Brif { then_dest, else_dest, .. } => {
+                        reaches = self.block_calls[then_dest].block == other || self.block_calls[else_dest].block == other;
+                    }
+                    InstData::Invoke { normal, cleanup, .. } => {
+                        reaches = self.block_calls[normal].block == other || self.block_calls[cleanup].block == other;
+                    }
+                    InstData::Switch { table, .. } => {
+                        let jt = &self.jump_tables[table];
+                        reaches = self.block_calls[jt.default].block == other
+                            || jt.cases.iter().any(|&(_, call)| self.block_calls[call].block == other);
+                    }
+                    _ => {}
+                }
+            }
+            if !reaches {
+                self.layout.pop();
+                self.blocks[other].insts.clear();
+                self.blocks[other].params.clear();
+            }
+            return;
+        }
+        let epoch = scratch.next_epoch(n);
+        let states = scratch.states.as_mut_slice();
+        states[entry.index()].pred_gen = epoch;
+        let mut pred_marked: usize = 1;
+        scratch.tramp_list.clear();
+        for &b in &self.layout {
+            let bi = b.index();
+            let insts = &self.blocks.raw[bi].insts;
+            let Some(&term) = insts.last() else {
+                continue;
+            };
+            match self.insts[term] {
+                InstData::Jump { dest } => {
+                    let t = self.block_calls[dest].block;
+                    let ti = t.index();
+                    if states[ti].pred_gen != epoch {
+                        states[ti].pred_gen = epoch;
+                        pred_marked += 1;
+                    }
+                    if b != entry
+                        && !self.blocks.raw[bi].catch
+                        && self.blocks.raw[bi].params.is_empty()
+                        && insts.len() == 1
+                        && t != b
+                        && t != entry
+                        && !self.blocks.raw[ti].catch
+                    {
+                        states[bi].tramp_gen = epoch;
+                        states[bi].tramp_dest = dest.0;
+                        scratch.tramp_list.push(b.0);
+                    }
+                }
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    let t1 = self.block_calls[then_dest].block.index();
+                    if states[t1].pred_gen != epoch {
+                        states[t1].pred_gen = epoch;
+                        pred_marked += 1;
+                    }
+                    let t2 = self.block_calls[else_dest].block.index();
+                    if states[t2].pred_gen != epoch {
+                        states[t2].pred_gen = epoch;
+                        pred_marked += 1;
+                    }
+                }
+                InstData::Invoke { normal, cleanup, .. } => {
+                    let tn = self.block_calls[normal].block.index();
+                    let tc = self.block_calls[cleanup].block.index();
+                    states[tn].invoke_gen = epoch;
+                    states[tc].invoke_gen = epoch;
+                    if states[tn].pred_gen != epoch {
+                        states[tn].pred_gen = epoch;
+                        pred_marked += 1;
+                    }
+                    if states[tc].pred_gen != epoch {
+                        states[tc].pred_gen = epoch;
+                        pred_marked += 1;
+                    }
+                }
+                InstData::Switch { table, .. } => {
+                    let jt = &self.jump_tables[table];
+                    let td = self.block_calls[jt.default].block.index();
+                    if states[td].pred_gen != epoch {
+                        states[td].pred_gen = epoch;
+                        pred_marked += 1;
+                    }
+                    for &(_, call) in &jt.cases {
+                        let tc = self.block_calls[call].block.index();
+                        if states[tc].pred_gen != epoch {
+                            states[tc].pred_gen = epoch;
+                            pred_marked += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut any_tramp = false;
+        if !scratch.tramp_list.is_empty() {
+            for &bi_u32 in &scratch.tramp_list {
+                let i = bi_u32 as usize;
+                let d = states[i].tramp_dest;
+                let ti = self.block_calls.raw[d as usize].block.index();
+                if states[i].invoke_gen == epoch || states[ti].invoke_gen == epoch {
+                    states[i].tramp_gen = 0;
+                } else {
+                    any_tramp = true;
+                }
+            }
+        }
+        if !any_tramp {
+            if layout_len == n && pred_marked == n {
+                return;
+            }
+            if self.layout.iter().all(|b| states[b.index()].pred_gen == epoch) {
+                return;
+            }
+        }
+        if any_tramp {
+            for &bi_u32 in &scratch.tramp_list {
+                let i = bi_u32 as usize;
+                if states[i].tramp_gen != epoch {
+                    continue;
+                }
+                let mut cur_call = states[i].tramp_dest;
+                for _ in 0..16 {
+                    let data = self.block_calls.raw[cur_call as usize];
+                    if !data.args.is_empty() {
+                        break;
+                    }
+                    let next_slot = states[data.block.index()];
+                    if next_slot.tramp_gen != epoch {
+                        break;
+                    }
+                    let next_call = next_slot.tramp_dest;
+                    if self.block_calls.raw[next_call as usize].block.0 == bi_u32 {
+                        break;
+                    }
+                    cur_call = next_call;
+                }
+                states[i].tramp_dest = cur_call;
+            }
+            let rewrite = |block_calls: &mut [BlockCallData], call_id: BlockCall| {
+                let old_data = block_calls[call_id.index()];
+                if old_data.args.is_empty() {
+                    let slot = states[old_data.block.index()];
+                    if slot.tramp_gen == epoch {
+                        block_calls[call_id.index()] = block_calls[slot.tramp_dest as usize];
+                    }
+                }
+            };
+            for &b in &self.layout {
+                let Some(&term) = self.blocks[b].insts.last() else {
+                    continue;
+                };
+                match self.insts[term] {
+                    InstData::Jump { dest } => rewrite(&mut self.block_calls.raw, dest),
+                    InstData::Brif { then_dest, else_dest, .. } => {
+                        rewrite(&mut self.block_calls.raw, then_dest);
+                        rewrite(&mut self.block_calls.raw, else_dest);
+                    }
+                    InstData::Switch { table, .. } => {
+                        let def_call = self.jump_tables[table].default;
+                        rewrite(&mut self.block_calls.raw, def_call);
+                        let cases_len = self.jump_tables[table].cases.len();
+                        for ci in 0..cases_len {
+                            let call = self.jump_tables[table].cases[ci].1;
+                            rewrite(&mut self.block_calls.raw, call);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        scratch.stack.clear();
+        states[entry.index()].visited_gen = epoch;
+        scratch.stack.push(entry);
+        while let Some(b) = scratch.stack.pop() {
+            let Some(&term) = self.blocks[b].insts.last() else {
+                continue;
+            };
+            match self.insts[term] {
+                InstData::Jump { dest } => {
+                    let t = self.block_calls[dest].block;
+                    let ti = t.index();
+                    if states[ti].visited_gen != epoch {
+                        states[ti].visited_gen = epoch;
+                        scratch.stack.push(t);
+                    }
+                }
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    let t1 = self.block_calls[then_dest].block;
+                    let t1i = t1.index();
+                    if states[t1i].visited_gen != epoch {
+                        states[t1i].visited_gen = epoch;
+                        scratch.stack.push(t1);
+                    }
+                    let t2 = self.block_calls[else_dest].block;
+                    let t2i = t2.index();
+                    if states[t2i].visited_gen != epoch {
+                        states[t2i].visited_gen = epoch;
+                        scratch.stack.push(t2);
+                    }
+                }
+                InstData::Invoke { normal, cleanup, .. } => {
+                    let t1 = self.block_calls[normal].block;
+                    let t1i = t1.index();
+                    if states[t1i].visited_gen != epoch {
+                        states[t1i].visited_gen = epoch;
+                        scratch.stack.push(t1);
+                    }
+                    let t2 = self.block_calls[cleanup].block;
+                    let t2i = t2.index();
+                    if states[t2i].visited_gen != epoch {
+                        states[t2i].visited_gen = epoch;
+                        scratch.stack.push(t2);
+                    }
+                }
+                InstData::Switch { table, .. } => {
+                    let jt = &self.jump_tables[table];
+                    let td = self.block_calls[jt.default].block;
+                    let tdi = td.index();
+                    if states[tdi].visited_gen != epoch {
+                        states[tdi].visited_gen = epoch;
+                        scratch.stack.push(td);
+                    }
+                    for &(_, call) in &jt.cases {
+                        let tc = self.block_calls[call].block;
+                        let tci = tc.index();
+                        if states[tci].visited_gen != epoch {
+                            states[tci].visited_gen = epoch;
+                            scratch.stack.push(tc);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut any_dead = false;
+        for &b in &self.layout {
+            if states[b.index()].visited_gen != epoch {
+                any_dead = true;
+                break;
+            }
+        }
+        if any_dead {
+            self.layout.retain(|b| states[b.index()].visited_gen == epoch);
+            for i in 0..n {
+                if states[i].visited_gen != epoch {
+                    self.blocks.raw[i].insts.clear();
+                    self.blocks.raw[i].params.clear();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CfgBlockState {
+    pred_gen: u32,
+    invoke_gen: u32,
+    visited_gen: u32,
+    tramp_gen: u32,
+    tramp_dest: u32,
+}
+
+#[derive(Default)]
+pub struct CompactCfgScratch {
+    states: Vec<CfgBlockState>,
+    epoch: u32,
+    tramp_list: Vec<u32>,
+    stack: Vec<Block>,
+}
+
+impl CompactCfgScratch {
+    #[inline]
+    fn next_epoch(&mut self, len: usize) -> u32 {
+        if self.states.len() < len {
+            self.states.resize(len, CfgBlockState::default());
+        }
+        if self.epoch == u32::MAX {
+            self.states.fill(CfgBlockState::default());
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+        self.epoch
     }
 }

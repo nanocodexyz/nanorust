@@ -601,6 +601,226 @@ pub const VEX_SHIFT_IMM_OPS: [VexShiftImmOp; 10] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum EvexWidth {
+    W128,
+    W256,
+    W512,
+}
+
+pub const EVEX_WIDTHS: [EvexWidth; 3] = [EvexWidth::W128, EvexWidth::W256, EvexWidth::W512];
+
+impl EvexWidth {
+    pub fn ll(self) -> u8 {
+        match self {
+            EvexWidth::W128 => 0,
+            EvexWidth::W256 => 1,
+            EvexWidth::W512 => 2,
+        }
+    }
+
+    pub fn bytes(self) -> i32 {
+        match self {
+            EvexWidth::W128 => 16,
+            EvexWidth::W256 => 32,
+            EvexWidth::W512 => 64,
+        }
+    }
+
+    pub fn reg_prefix(self) -> &'static str {
+        match self {
+            EvexWidth::W128 => "xmm",
+            EvexWidth::W256 => "ymm",
+            EvexWidth::W512 => "zmm",
+        }
+    }
+
+    pub fn mem_size(self) -> &'static str {
+        match self {
+            EvexWidth::W128 => "xmmword ptr",
+            EvexWidth::W256 => "ymmword ptr",
+            EvexWidth::W512 => "zmmword ptr",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum EvexPackedOp {
+    Vpaddb,
+    Vpaddw,
+    Vpaddd,
+    Vpaddq,
+    Vpsubb,
+    Vpsubw,
+    Vpsubd,
+    Vpsubq,
+    Vpmulld,
+    Vpandd,
+    Vpord,
+    Vpxord,
+    Vpshufb,
+    Vaddps,
+    Vsubps,
+    Vmulps,
+    Vdivps,
+    Vminps,
+    Vmaxps,
+    Vaddpd,
+    Vsubpd,
+    Vmulpd,
+    Vdivpd,
+    Vminpd,
+    Vmaxpd,
+}
+
+pub const EVEX_PACKED_OPS: [EvexPackedOp; 25] = [
+    EvexPackedOp::Vpaddb,
+    EvexPackedOp::Vpaddw,
+    EvexPackedOp::Vpaddd,
+    EvexPackedOp::Vpaddq,
+    EvexPackedOp::Vpsubb,
+    EvexPackedOp::Vpsubw,
+    EvexPackedOp::Vpsubd,
+    EvexPackedOp::Vpsubq,
+    EvexPackedOp::Vpmulld,
+    EvexPackedOp::Vpandd,
+    EvexPackedOp::Vpord,
+    EvexPackedOp::Vpxord,
+    EvexPackedOp::Vpshufb,
+    EvexPackedOp::Vaddps,
+    EvexPackedOp::Vsubps,
+    EvexPackedOp::Vmulps,
+    EvexPackedOp::Vdivps,
+    EvexPackedOp::Vminps,
+    EvexPackedOp::Vmaxps,
+    EvexPackedOp::Vaddpd,
+    EvexPackedOp::Vsubpd,
+    EvexPackedOp::Vmulpd,
+    EvexPackedOp::Vdivpd,
+    EvexPackedOp::Vminpd,
+    EvexPackedOp::Vmaxpd,
+];
+
+impl EvexPackedOp {
+    pub fn encoding(self) -> (u8, u8, bool, u8) {
+        match self {
+            EvexPackedOp::Vpaddb => (1, 1, false, 0xfc),
+            EvexPackedOp::Vpaddw => (1, 1, false, 0xfd),
+            EvexPackedOp::Vpaddd => (1, 1, false, 0xfe),
+            EvexPackedOp::Vpaddq => (1, 1, true, 0xd4),
+            EvexPackedOp::Vpsubb => (1, 1, false, 0xf8),
+            EvexPackedOp::Vpsubw => (1, 1, false, 0xf9),
+            EvexPackedOp::Vpsubd => (1, 1, false, 0xfa),
+            EvexPackedOp::Vpsubq => (1, 1, true, 0xfb),
+            EvexPackedOp::Vpmulld => (2, 1, false, 0x40),
+            EvexPackedOp::Vpandd => (1, 1, false, 0xdb),
+            EvexPackedOp::Vpord => (1, 1, false, 0xeb),
+            EvexPackedOp::Vpxord => (1, 1, false, 0xef),
+            EvexPackedOp::Vpshufb => (2, 1, false, 0x00),
+            EvexPackedOp::Vaddps => (1, 0, false, 0x58),
+            EvexPackedOp::Vsubps => (1, 0, false, 0x5c),
+            EvexPackedOp::Vmulps => (1, 0, false, 0x59),
+            EvexPackedOp::Vdivps => (1, 0, false, 0x5e),
+            EvexPackedOp::Vminps => (1, 0, false, 0x5d),
+            EvexPackedOp::Vmaxps => (1, 0, false, 0x5f),
+            EvexPackedOp::Vaddpd => (1, 1, true, 0x58),
+            EvexPackedOp::Vsubpd => (1, 1, true, 0x5c),
+            EvexPackedOp::Vmulpd => (1, 1, true, 0x59),
+            EvexPackedOp::Vdivpd => (1, 1, true, 0x5e),
+            EvexPackedOp::Vminpd => (1, 1, true, 0x5d),
+            EvexPackedOp::Vmaxpd => (1, 1, true, 0x5f),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EvexPackedOp::Vpaddb => "vpaddb",
+            EvexPackedOp::Vpaddw => "vpaddw",
+            EvexPackedOp::Vpaddd => "vpaddd",
+            EvexPackedOp::Vpaddq => "vpaddq",
+            EvexPackedOp::Vpsubb => "vpsubb",
+            EvexPackedOp::Vpsubw => "vpsubw",
+            EvexPackedOp::Vpsubd => "vpsubd",
+            EvexPackedOp::Vpsubq => "vpsubq",
+            EvexPackedOp::Vpmulld => "vpmulld",
+            EvexPackedOp::Vpandd => "vpandd",
+            EvexPackedOp::Vpord => "vpord",
+            EvexPackedOp::Vpxord => "vpxord",
+            EvexPackedOp::Vpshufb => "vpshufb",
+            EvexPackedOp::Vaddps => "vaddps",
+            EvexPackedOp::Vsubps => "vsubps",
+            EvexPackedOp::Vmulps => "vmulps",
+            EvexPackedOp::Vdivps => "vdivps",
+            EvexPackedOp::Vminps => "vminps",
+            EvexPackedOp::Vmaxps => "vmaxps",
+            EvexPackedOp::Vaddpd => "vaddpd",
+            EvexPackedOp::Vsubpd => "vsubpd",
+            EvexPackedOp::Vmulpd => "vmulpd",
+            EvexPackedOp::Vdivpd => "vdivpd",
+            EvexPackedOp::Vminpd => "vminpd",
+            EvexPackedOp::Vmaxpd => "vmaxpd",
+        }
+    }
+
+    pub fn from_vex(op: VexPackedOp) -> Option<EvexPackedOp> {
+        match op {
+            VexPackedOp::Vpaddb => Some(EvexPackedOp::Vpaddb),
+            VexPackedOp::Vpaddw => Some(EvexPackedOp::Vpaddw),
+            VexPackedOp::Vpaddd => Some(EvexPackedOp::Vpaddd),
+            VexPackedOp::Vpaddq => Some(EvexPackedOp::Vpaddq),
+            VexPackedOp::Vpsubb => Some(EvexPackedOp::Vpsubb),
+            VexPackedOp::Vpsubw => Some(EvexPackedOp::Vpsubw),
+            VexPackedOp::Vpsubd => Some(EvexPackedOp::Vpsubd),
+            VexPackedOp::Vpsubq => Some(EvexPackedOp::Vpsubq),
+            VexPackedOp::Vpmulld => Some(EvexPackedOp::Vpmulld),
+            VexPackedOp::Vpand => Some(EvexPackedOp::Vpandd),
+            VexPackedOp::Vpor => Some(EvexPackedOp::Vpord),
+            VexPackedOp::Vpxor => Some(EvexPackedOp::Vpxord),
+            VexPackedOp::Vpshufb => Some(EvexPackedOp::Vpshufb),
+            VexPackedOp::Vaddps => Some(EvexPackedOp::Vaddps),
+            VexPackedOp::Vsubps => Some(EvexPackedOp::Vsubps),
+            VexPackedOp::Vmulps => Some(EvexPackedOp::Vmulps),
+            VexPackedOp::Vdivps => Some(EvexPackedOp::Vdivps),
+            VexPackedOp::Vminps => Some(EvexPackedOp::Vminps),
+            VexPackedOp::Vmaxps => Some(EvexPackedOp::Vmaxps),
+            VexPackedOp::Vaddpd => Some(EvexPackedOp::Vaddpd),
+            VexPackedOp::Vsubpd => Some(EvexPackedOp::Vsubpd),
+            VexPackedOp::Vmulpd => Some(EvexPackedOp::Vmulpd),
+            VexPackedOp::Vdivpd => Some(EvexPackedOp::Vdivpd),
+            VexPackedOp::Vminpd => Some(EvexPackedOp::Vminpd),
+            VexPackedOp::Vmaxpd => Some(EvexPackedOp::Vmaxpd),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum EvexCmpMaskOp {
+    Vpcmpeqb,
+    Vptestmb,
+    Vptestnmb,
+}
+
+pub const EVEX_CMP_MASK_OPS: [EvexCmpMaskOp; 3] = [EvexCmpMaskOp::Vpcmpeqb, EvexCmpMaskOp::Vptestmb, EvexCmpMaskOp::Vptestnmb];
+
+impl EvexCmpMaskOp {
+    pub fn encoding(self) -> (u8, u8, bool, u8) {
+        match self {
+            EvexCmpMaskOp::Vpcmpeqb => (1, 1, false, 0x74),
+            EvexCmpMaskOp::Vptestmb => (2, 1, false, 0x26),
+            EvexCmpMaskOp::Vptestnmb => (2, 2, false, 0x26),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EvexCmpMaskOp::Vpcmpeqb => "vpcmpeqb",
+            EvexCmpMaskOp::Vptestmb => "vptestmb",
+            EvexCmpMaskOp::Vptestnmb => "vptestnmb",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum DoubleShiftOp {
     Shld,
     Shrd,
@@ -818,6 +1038,9 @@ pub enum Inst {
     DecM {
         width: Width,
         dst: Mem,
+    },
+    PrefetchT0 {
+        src: Mem,
     },
     ImulRR {
         width: Width,
@@ -1193,6 +1416,109 @@ pub enum Inst {
         a: Xmm,
         b: Xmm,
     },
+    EvexLoadZmm {
+        dst: Xmm,
+        src: Mem,
+        fp: bool,
+    },
+    EvexStoreZmm {
+        dst: Mem,
+        src: Xmm,
+        fp: bool,
+    },
+    EvexMovZmm {
+        dst: Xmm,
+        src: Xmm,
+    },
+    EvexBroadcastI32x4 {
+        dst: Xmm,
+        src: Mem,
+    },
+    EvexExtractI64x4 {
+        dst: Xmm,
+        src: Xmm,
+        imm: u8,
+    },
+    EvexInsertI64x4 {
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+        imm: u8,
+    },
+    EvexPackedRR {
+        op: EvexPackedOp,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+    },
+    EvexPackedRM {
+        op: EvexPackedOp,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+    },
+    EvexRotateImm {
+        right: bool,
+        qword: bool,
+        width: EvexWidth,
+        dst: Xmm,
+        src: Xmm,
+        imm: u8,
+    },
+    EvexShiftImm {
+        op: VexShiftImmOp,
+        width: EvexWidth,
+        dst: Xmm,
+        src: Xmm,
+        imm: u8,
+    },
+    EvexShuffleImm {
+        op: VexShuffleImmOp,
+        width: EvexWidth,
+        dst: Xmm,
+        src: Xmm,
+        imm: u8,
+    },
+    EvexAlignD {
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+        imm: u8,
+    },
+    EvexFma {
+        kind: VexFmaKind,
+        width: EvexWidth,
+        precision: Precision,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+    },
+    EvexFmaMem {
+        kind: VexFmaKind,
+        width: EvexWidth,
+        precision: Precision,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+    },
+    EvexCmpMaskRR {
+        op: EvexCmpMaskOp,
+        width: EvexWidth,
+        dst_k: u8,
+        src1: Xmm,
+        src2: Xmm,
+    },
+    KmovQFromK {
+        dst: Gpr,
+        src_k: u8,
+    },
+    KortestQ {
+        a_k: u8,
+        b_k: u8,
+    },
     Vzeroupper,
     SseRM {
         op: SseOp,
@@ -1363,6 +1689,48 @@ impl Inst {
                 | Inst::VexPblendvb { wide: true, .. }
                 | Inst::VexMovmsk { wide: true, .. }
                 | Inst::VexPtest { wide: true, .. }
+                | Inst::EvexLoadZmm { .. }
+                | Inst::EvexStoreZmm { .. }
+                | Inst::EvexMovZmm { .. }
+                | Inst::EvexBroadcastI32x4 { .. }
+                | Inst::EvexExtractI64x4 { .. }
+                | Inst::EvexInsertI64x4 { .. }
+                | Inst::EvexPackedRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexPackedRM {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexRotateImm {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexShiftImm {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexShuffleImm {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexAlignD {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexFma {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexFmaMem {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexCmpMaskRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
         )
     }
 }

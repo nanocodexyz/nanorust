@@ -1,0 +1,38 @@
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <avx2_non_rpo_paired_loads>:
+; CHECK: vmovdqu
+; CHECK: vpaddq
+; CHECK: retq
+func f0 "ext_sink" import default c (i64) -> (i64)
+func f1 "avx2_non_rpo_paired_loads" export default c (ptr noalias(32), ptr noalias(32), i64) -> () features 0x816f {
+block0(v0: ptr, v1: ptr, v2: i64):
+    v3 = iconst.i64 0
+    v4 = iconst.i64 1
+    jump block3(v3)
+block1(v5: i64, v6: i64):
+    v7 = call f0(v5)
+    v8 = iadd.i64 v6, v4
+    v9 = icmp ult v8, v2
+    brif v9, block1(v7, v8), block2
+block2:
+    v10 = splat.i64x2 v7
+    v11 = insert_lane.i64x2 v10, v5, 1
+    v12 = splat.i64x2 v5
+    v13 = insert_lane.i64x2 v12, v7, 1
+    v14 = vadd.i64x2 v20, v11
+    v15 = vadd.i64x2 v21, v13
+    store v14, [v1 + 0] align 1
+    store v15, [v1 + 16] align 1
+    return
+block3(v16: i64):
+    v17 = call f0(v16)
+    v18 = iadd.i64 v16, v4
+    v19 = icmp ult v18, v2
+    brif v19, block3(v18), block4
+block4:
+    v20 = load.v128 [v0 + 0] align 1
+    v21 = load.v128 [v0 + 16] align 1
+    jump block1(v17, v3)
+}

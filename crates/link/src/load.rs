@@ -109,6 +109,20 @@ impl<'a> Loader<'a> {
 
     fn define(&mut self, discarded: &[DenseBitSet<usize>]) -> Result<(), LinkError> {
         for (object_index, object) in self.objects.iter().enumerate() {
+            let local_end = object.first_global.min(object.symbol_count());
+            for index in 1..local_end {
+                let sym = object.symbol(index);
+                if sym.shndx == elf::SHN_UNDEF || sym.shndx == elf::SHN_COMMON {
+                    continue;
+                }
+                if sym.regular() && discarded[object_index].contains(sym.shndx as usize) {
+                    continue;
+                }
+                let name = object.symbol_name(&sym);
+                if name.starts_with(b"__nr_oc_") {
+                    self.globals.entry(name).or_insert((object_index as u32, index));
+                }
+            }
             for index in object.first_global..object.symbol_count() {
                 let sym = object.symbol(index);
                 if sym.binding() == elf::STB_LOCAL || sym.shndx == elf::SHN_UNDEF || sym.shndx == elf::SHN_COMMON {

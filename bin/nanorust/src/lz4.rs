@@ -67,9 +67,13 @@ pub fn peek_uncompressed_len(header: &[u8]) -> Result<u64, Lz4Error> {
 }
 
 #[inline(always)]
-fn read_u32_le(input: &[u8], pos: usize) -> u32 {
-    let bytes: [u8; 4] = input[pos..pos + 4].try_into().expect("u32 in bounds");
-    u32::from_le_bytes(bytes)
+unsafe fn read_u32_le_ptr(ptr: *const u8) -> u32 {
+    u32::from_le(unsafe { ptr.cast::<u32>().read_unaligned() })
+}
+
+#[inline(always)]
+unsafe fn read_u64_le_ptr(ptr: *const u8) -> u64 {
+    u64::from_le(unsafe { ptr.cast::<u64>().read_unaligned() })
 }
 
 #[inline(always)]
@@ -84,28 +88,28 @@ fn hash4(val: u32) -> usize {
 }
 
 #[inline(always)]
-fn write_length_slice(dst: &mut [u8], mut op: usize, mut len: usize) -> usize {
+unsafe fn write_length_ptr(dst: *mut u8, mut op: usize, mut len: usize) -> usize {
     while len >= 255 {
-        dst[op] = 255;
+        unsafe { *dst.add(op) = 255 };
         op += 1;
         len -= 255;
     }
-    dst[op] = len as u8;
+    unsafe { *dst.add(op) = len as u8 };
     op + 1
 }
 
 #[inline(always)]
-fn extend_match(input: &[u8], mut a: usize, mut b: usize, limit: usize) -> usize {
+unsafe fn extend_match_ptr(base: *const u8, mut a: usize, mut b: usize, limit: usize) -> usize {
     let start = b;
     while b + 8 <= limit {
-        let diff = read_u64_le(input, a) ^ read_u64_le(input, b);
+        let diff = unsafe { read_u64_le_ptr(base.add(a)) ^ read_u64_le_ptr(base.add(b)) };
         if diff != 0 {
             return (b - start) + (diff.trailing_zeros() as usize >> 3);
         }
         a += 8;
         b += 8;
     }
-    while b < limit && input[a] == input[b] {
+    while b < limit && unsafe { *base.add(a) == *base.add(b) } {
         a += 1;
         b += 1;
     }
@@ -137,113 +141,114 @@ pub fn compress_block_into(input: &[u8], out: &mut Vec<u8>) {
     }
     let start_out = out.len();
     let max_out = max_compressed_len(input.len());
-    out.resize(start_out + max_out, 0);
-    let dst = &mut out[start_out..];
+    out.reserve(max_out);
+    let src = input.as_ptr();
+    let dst = unsafe { out.as_mut_ptr().add(start_out) };
     let mut op = 0usize;
 
     if input.len() < MFLIMIT_BYTES {
         let lit_len = input.len();
-        if lit_len >= 15 {
-            dst[op] = 0xf0;
-            op += 1;
-            op = write_length_slice(dst, op, lit_len - 15);
-        } else {
-            dst[op] = (lit_len as u8) << 4;
-            op += 1;
+        unsafe {
+            if lit_len >= 15 {
+                *dst.add(op) = 0xf0;
+                op += 1;
+                op = write_length_ptr(dst, op, lit_len - 15);
+            } else {
+                *dst.add(op) = (lit_len as u8) << 4;
+                op += 1;
+            }
+            std::ptr::copy_nonoverlapping(src, dst.add(op), lit_len);
+            op += lit_len;
+            debug_assert!(op <= max_out);
+            out.set_len(start_out + op);
         }
-        dst[op..op + lit_len].copy_from_slice(input);
-        op += lit_len;
-        out.truncate(start_out + op);
         return;
     }
 
     let mflimit = input.len() - MFLIMIT_BYTES;
     let matchlimit = input.len() - LAST_LITERALS_BYTES;
     let mut table = [0u16; HASH_TABLE_ENTRIES];
-    table[hash4(read_u32_le(input, 0))] = 0;
+    table[hash4(unsafe { read_u32_le_ptr(src) })] = 0;
 
     let mut anchor = 0usize;
     let mut ip = 1usize;
 
-    while ip <= mflimit {
-        let mut search_miss = 1usize << ACCEL_SHIFT;
-        let mut cand = 0usize;
-        let mut matched = false;
-        loop {
-            let val = read_u32_le(input, ip);
-            let h = hash4(val);
-            let prev = table[h];
-            table[h] = ip as u16;
-            let dist = (ip as u16).wrapping_sub(prev) as usize;
-            if dist > 0 && dist <= ip && read_u32_le(input, ip - dist) == val {
-                cand = ip - dist;
-                matched = true;
+    unsafe {
+        while ip <= mflimit {
+            let mut search_miss = 1usize << ACCEL_SHIFT;
+            let mut cand = 0usize;
+            let mut matched = false;
+            loop {
+                let val = read_u32_le_ptr(src.add(ip));
+                let h = hash4(val);
+                let prev = *table.get_unchecked(h);
+                *table.get_unchecked_mut(h) = ip as u16;
+                let dist = (ip as u16).wrapping_sub(prev) as usize;
+                if dist > 0 && dist <= ip && read_u32_le_ptr(src.add(ip - dist)) == val {
+                    cand = ip - dist;
+                    matched = true;
+                    break;
+                }
+                let step = search_miss >> ACCEL_SHIFT;
+                search_miss += 1;
+                ip += step;
+                if ip > mflimit {
+                    break;
+                }
+            }
+            if !matched {
                 break;
             }
-            let step = search_miss >> ACCEL_SHIFT;
-            search_miss += 1;
-            ip += step;
+            while ip > anchor && cand > 0 && *src.add(ip - 1) == *src.add(cand - 1) {
+                ip -= 1;
+                cand -= 1;
+            }
+            let offset = ip - cand;
+            debug_assert!((1..=u16::MAX as usize).contains(&offset));
+            let lit_len = ip - anchor;
+            let match_extra = extend_match_ptr(src, cand + MIN_MATCH_BYTES, ip + MIN_MATCH_BYTES, matchlimit);
+            let match_len = match_extra + MIN_MATCH_BYTES;
+
+            let lit_nibble = lit_len.min(15) as u8;
+            let match_nibble = match_extra.min(15) as u8;
+            *dst.add(op) = (lit_nibble << 4) | match_nibble;
+            op += 1;
+            if lit_len >= 15 {
+                op = write_length_ptr(dst, op, lit_len - 15);
+            }
+            std::ptr::copy_nonoverlapping(src.add(anchor), dst.add(op), lit_len);
+            op += lit_len;
+            dst.add(op).cast::<u16>().write_unaligned((offset as u16).to_le());
+            op += 2;
+            if match_extra >= 15 {
+                op = write_length_ptr(dst, op, match_extra - 15);
+            }
+
+            ip += match_len;
+            anchor = ip;
             if ip > mflimit {
                 break;
             }
-        }
-        if !matched {
-            break;
-        }
-        while ip > anchor && cand > 0 && input[ip - 1] == input[cand - 1] {
-            ip -= 1;
-            cand -= 1;
-        }
-        let offset = ip - cand;
-        assert!((1..=u16::MAX as usize).contains(&offset));
-        let lit_len = ip - anchor;
-        let match_extra = extend_match(input, cand + MIN_MATCH_BYTES, ip + MIN_MATCH_BYTES, matchlimit);
-        let match_len = match_extra + MIN_MATCH_BYTES;
-
-        let lit_nibble = lit_len.min(15) as u8;
-        let match_nibble = match_extra.min(15) as u8;
-        dst[op] = (lit_nibble << 4) | match_nibble;
-        op += 1;
-        if lit_len >= 15 {
-            op = write_length_slice(dst, op, lit_len - 15);
-        }
-        if lit_len <= 16 {
-            copy_wild_8(dst, op, input, anchor, lit_len);
-        } else {
-            dst[op..op + lit_len].copy_from_slice(&input[anchor..ip]);
-        }
-        op += lit_len;
-        let off_le = (offset as u16).to_le_bytes();
-        dst[op] = off_le[0];
-        dst[op + 1] = off_le[1];
-        op += 2;
-        if match_extra >= 15 {
-            op = write_length_slice(dst, op, match_extra - 15);
+            let back = ip - 2;
+            *table.get_unchecked_mut(hash4(read_u32_le_ptr(src.add(back)))) = back as u16;
         }
 
-        ip += match_len;
-        anchor = ip;
-        if ip > mflimit {
-            break;
+        let tail_len = input.len() - anchor;
+        if tail_len > 0 {
+            if tail_len >= 15 {
+                *dst.add(op) = 0xf0;
+                op += 1;
+                op = write_length_ptr(dst, op, tail_len - 15);
+            } else {
+                *dst.add(op) = (tail_len as u8) << 4;
+                op += 1;
+            }
+            std::ptr::copy_nonoverlapping(src.add(anchor), dst.add(op), tail_len);
+            op += tail_len;
         }
-        let back = ip - 2;
-        table[hash4(read_u32_le(input, back))] = back as u16;
+        debug_assert!(op <= max_out);
+        out.set_len(start_out + op);
     }
-
-    let tail_len = input.len() - anchor;
-    if tail_len > 0 {
-        if tail_len >= 15 {
-            dst[op] = 0xf0;
-            op += 1;
-            op = write_length_slice(dst, op, tail_len - 15);
-        } else {
-            dst[op] = (tail_len as u8) << 4;
-            op += 1;
-        }
-        dst[op..op + tail_len].copy_from_slice(&input[anchor..]);
-        op += tail_len;
-    }
-    out.truncate(start_out + op);
 }
 
 pub fn compress_block(input: &[u8]) -> Vec<u8> {

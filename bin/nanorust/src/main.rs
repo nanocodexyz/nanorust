@@ -8,6 +8,7 @@ mod fastpath;
 mod fnstore;
 mod http;
 mod incremental;
+mod jit_daemon;
 mod lease;
 mod mirror;
 mod native;
@@ -35,6 +36,10 @@ const USAGE: &str = "usage: nanorust <command> [args]
       --jit              with test, run cached test objects through sibling nanorust-jit
       --native           compile and link workspace natively via nanorust-front and nanorust-ld with zero cargo and zero rustc
       --standalone       compile and link statically with zero cargo, zero rustc, zero gcc, and zero sysroot
+      --daemon           execute standalone JIT through the resident in-process JIT daemon
+      --socket PATH      Unix domain socket path for the resident JIT daemon
+  jit-daemon <start|stop|status|run|evict> [--socket PATH] [--foreground] [--idle-secs N]
+                         manage or invoke the resident in-process standalone JIT daemon
   bootstrap [--verify] [--jobs N] [--out-dir DIR]
                          compile workspace natively and verify T=1 == T=N / multi-stage SHA-256 fixed point
   setup [--source DIR] [--shim [DIR]] [--shim-only [DIR]]
@@ -126,6 +131,23 @@ fn main() {
     std::process::exit(code);
 }
 
+fn fast_standalone_jit_args(args: &[String]) -> bool {
+    let mut has_standalone = std::env::var("NANORUST_STANDALONE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mut has_jit = std::env::var("NANORUST_TEST_JIT").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    for arg in &args[1..] {
+        if arg == "--" {
+            break;
+        }
+        match arg.as_str() {
+            "--standalone" => has_standalone = true,
+            "--jit" => has_jit = true,
+            "--llvm" | "--no-store" | "--cold-front" | "--no-rustc" | "--trace-rustc" | "-C" => return false,
+            _ => {}
+        }
+    }
+    has_standalone && has_jit
+}
+
 fn run(args: &[String]) -> i32 {
     let invoked = std::env::args_os()
         .next()
@@ -175,6 +197,7 @@ fn run(args: &[String]) -> i32 {
         Some("__run-build-script") if args.len() >= 3 => return buildscript::run(&args[1], &args[2], &args[3..]),
         Some("__push") => return mirror::run_push(&args[1..]),
         Some("__node-serve") => return daemon::run_daemon(&args[1..]),
+        Some("__jit-daemon-serve") => return jit_daemon::serve(&args[1..]),
         Some("__native-cc") => return native::run_cc(&args[1..]),
         Some("__native-ar") => return native::run_ar(&args[1..]),
         Some("__record-script") if args.len() >= 3 => return buildscript::run_deferred(&args[1], &args[2], &args[3..]),
@@ -201,6 +224,11 @@ fn run(args: &[String]) -> i32 {
         Some("store") => storecmd::run(&args[1..]),
         Some("verify") => verify::run(&args[1..]),
         Some("bootstrap") => native_build::run_bootstrap(&args[1..]),
+        Some("jit-daemon") => jit_daemon::run(&args[1..]),
+        Some(sub @ ("test" | "t" | "run" | "r")) if fast_standalone_jit_args(args) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            native_build::run(sub, args, &cwd, true, true)
+        }
         Some(_) => driver::cargo(args),
     }
 }

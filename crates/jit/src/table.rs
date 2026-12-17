@@ -127,8 +127,8 @@ pub(crate) fn read_cstr_ascii_fast(bytes: &[u8]) -> Option<Result<&str, ()>> {
 }
 
 pub(crate) struct StrMap<'a, V> {
-    slots: Vec<u64>,
-    entries: Vec<(u64, &'a str, V)>,
+    pub(crate) slots: Vec<u64>,
+    pub(crate) entries: Vec<(u64, &'a str, V)>,
 }
 
 impl<'a, V> StrMap<'a, V> {
@@ -525,15 +525,34 @@ impl<V> OwnedSymTable<V> {
     }
 
     #[inline]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &V)> {
-        self.entries.iter().map(|&(_, start, len, ref val)| {
-            let s = start as usize;
-            (&self.names[s..s + len as usize], val)
-        })
+    pub(crate) fn iter(&self) -> OwnedSymIter<'_, V> {
+        OwnedSymIter {
+            names: &self.names,
+            entries: &self.entries,
+            idx: 0,
+        }
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+}
+
+pub(crate) struct OwnedSymIter<'a, V> {
+    names: &'a str,
+    entries: &'a [(u64, u32, u32, V)],
+    idx: usize,
+}
+
+impl<'a, V> Iterator for OwnedSymIter<'a, V> {
+    type Item = (&'a str, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let entry = self.entries.get(self.idx)?;
+        self.idx += 1;
+        let s = entry.1 as usize;
+        Some((&self.names[s..s + entry.2 as usize], &entry.3))
     }
 }

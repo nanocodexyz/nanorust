@@ -1242,15 +1242,35 @@ impl<'s, 'a> Patcher<'s, 'a> {
         }
         for entry in changed {
             let object = &entry.object;
-            let old: FastMap<u64, (u64, u32)> = entry
-                .old_functions
-                .iter()
-                .map(|&(_, address, slot)| (address, (address, slot)))
-                .collect();
-            let mut by_key: FastMap<(u64, u64), (u64, u32)> = FastMap::default();
-            for index in entry.record.functions_first..entry.record.functions_first + entry.record.functions_count {
-                if let Some(record) = self.state.function(index as usize) {
-                    by_key.insert((record.hash, record.check), (record.address, record.symtab));
+            let has_local_unkept = entry.record.functions_count > 0
+                && (1..object.symbol_count()).any(|index| {
+                    let sym = object.symbol(index);
+                    sym.kind() == elf::STT_FUNC
+                        && sym.regular()
+                        && (index < object.first_global || sym.binding() == elf::STB_LOCAL)
+                        && entry.addresses[sym.shndx as usize] != UNPLACED
+                        && !entry.kept.contains(sym.shndx as usize)
+                        && object.sections[sym.shndx as usize].flags & elf::SHF_EXECINSTR != 0
+                });
+            let old: FastMap<u64, (u64, u32)> = if has_local_unkept {
+                entry
+                    .old_functions
+                    .iter()
+                    .map(|&(_, address, slot)| (address, (address, slot)))
+                    .collect()
+            } else {
+                FastMap::default()
+            };
+            let mut by_key: FastMap<(u64, u64), (u64, u32)> = if has_local_unkept {
+                FastMap::with_capacity_and_hasher(entry.record.functions_count as usize, Default::default())
+            } else {
+                FastMap::default()
+            };
+            if has_local_unkept {
+                for index in entry.record.functions_first..entry.record.functions_first + entry.record.functions_count {
+                    if let Some(record) = self.state.function(index as usize) {
+                        by_key.insert((record.hash, record.check), (record.address, record.symtab));
+                    }
                 }
             }
             for index in 1..object.symbol_count() {
@@ -1386,7 +1406,11 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
     for entry in changed.iter_mut() {
         patcher.place(entry)?;
     }
-    let mut definitions: FastMap<&[u8], (usize, u32)> = FastMap::default();
+    let global_cap: usize = changed
+        .iter()
+        .map(|entry| (entry.object.symbol_count() - entry.object.first_global) as usize)
+        .sum();
+    let mut definitions: FastMap<&[u8], (usize, u32)> = FastMap::with_capacity_and_hasher(global_cap, Default::default());
     for (owner, entry) in changed.iter().enumerate() {
         let object = &entry.object;
         for index in object.first_global..object.symbol_count() {
@@ -1415,12 +1439,26 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
     for owner in 0..changed.len() {
         let globals = (changed[owner].object.symbol_count() - changed[owner].object.first_global) as usize;
         let mut cache: Vec<Option<Target>> = vec![None; globals];
+        let mut any_unkept_exec = false;
+        let mut has_eh = false;
         for section in 0..changed[owner].object.sections.len() as u32 {
-            if changed[owner].live.contains(section as usize) {
-                patcher.relocate_section(changed, &definitions, &mut cache, owner, section, &mut patch)?;
+            let s = section as usize;
+            let header = changed[owner].object.sections[s];
+            if !has_eh && changed[owner].object.name_is(section, b".eh_frame") {
+                has_eh = true;
+            }
+            if changed[owner].live.contains(s) && !changed[owner].kept.contains(s) {
+                if header.flags & elf::SHF_EXECINSTR != 0 {
+                    any_unkept_exec = true;
+                }
+                if header.kind != elf::SHT_NOBITS {
+                    patcher.relocate_section(changed, &definitions, &mut cache, owner, section, &mut patch)?;
+                }
             }
         }
-        patcher.frames(changed, &definitions, &mut cache, owner, &mut patch)?;
+        if has_eh && any_unkept_exec {
+            patcher.frames(changed, &definitions, &mut cache, owner, &mut patch)?;
+        }
     }
     patcher.trampolines(changed, &mut patch)?;
     patcher.header.grow_text[2] = patcher.text_used.get();
@@ -1557,23 +1595,38 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
         let max_end = reused.iter().map(|&(start, len)| start + len).max().unwrap_or(min_addr);
         let rela_dyn = header.rela_dyn as usize;
         let used = header.rela_used as usize;
-        let view: &[u8] = out;
-        let stale = crate::par::map_limited(used.div_ceil(STALE_SCAN_ENTRIES), 8, |chunk| {
-            (chunk * STALE_SCAN_ENTRIES..((chunk + 1) * STALE_SCAN_ENTRIES).min(used))
-                .map(|index| rela_dyn + index * elf::RELA_BYTES)
-                .filter(|&at| {
-                    let offset = elf::u64_at(view, at);
-                    if offset < min_addr || offset >= max_end {
-                        return false;
-                    }
-                    let position = reused.partition_point(|&(start, _)| start <= offset);
-                    position > 0 && offset < reused[position - 1].0 + reused[position - 1].1
-                })
-                .collect::<Vec<usize>>()
-        });
-        for at in stale.into_iter().flatten() {
-            put_u64(out, at, patch.scratch);
-            touched.push((at, 8));
+        if used <= STALE_SCAN_ENTRIES {
+            for index in 0..used {
+                let at = rela_dyn + index * elf::RELA_BYTES;
+                let offset = elf::u64_at(out, at);
+                if offset < min_addr || offset >= max_end {
+                    continue;
+                }
+                let position = reused.partition_point(|&(start, _)| start <= offset);
+                if position > 0 && offset < reused[position - 1].0 + reused[position - 1].1 {
+                    put_u64(out, at, patch.scratch);
+                    touched.push((at, 8));
+                }
+            }
+        } else {
+            let view: &[u8] = out;
+            let stale = crate::par::map_limited(used.div_ceil(STALE_SCAN_ENTRIES), 8, |chunk| {
+                (chunk * STALE_SCAN_ENTRIES..((chunk + 1) * STALE_SCAN_ENTRIES).min(used))
+                    .map(|index| rela_dyn + index * elf::RELA_BYTES)
+                    .filter(|&at| {
+                        let offset = elf::u64_at(view, at);
+                        if offset < min_addr || offset >= max_end {
+                            return false;
+                        }
+                        let position = reused.partition_point(|&(start, _)| start <= offset);
+                        position > 0 && offset < reused[position - 1].0 + reused[position - 1].1
+                    })
+                    .collect::<Vec<usize>>()
+            });
+            for at in stale.into_iter().flatten() {
+                put_u64(out, at, patch.scratch);
+                touched.push((at, 8));
+            }
         }
     }
     for &(address, _, len) in &patch.writes {
@@ -1606,10 +1659,9 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
         }
     }
     let mut index = header.rela_used as usize;
-    touched.push((
-        header.rela_dyn as usize + index * elf::RELA_BYTES,
-        (patch.dynamics.0.len() + patch.dynamics.1.len()) * elf::RELA_BYTES,
-    ));
+    if new_entries > 0 {
+        touched.push((header.rela_dyn as usize + index * elf::RELA_BYTES, new_entries * elf::RELA_BYTES));
+    }
     for &(offset, info, addend) in patch.dynamics.0.iter().chain(patch.dynamics.1.iter()) {
         let at = header.rela_dyn as usize + index * elf::RELA_BYTES;
         put_u64(out, at, offset);

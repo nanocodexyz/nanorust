@@ -25,7 +25,7 @@ const OBJECT_RESERVE_SLACK: usize = 16;
 const EXTERN_LENGTH_WORDS: usize = 4;
 const EXTERN_LINEAR_MAX: usize = 8;
 const POOL_SHARDS: usize = 16;
-const POOL_LIMIT_PER_SHARD: usize = 16;
+const POOL_LIMIT_PER_SHARD: usize = 2;
 const PARALLEL_MIN_WEIGHT: u64 = 128;
 const HEAVY_FN_WEIGHT: u32 = 32;
 const LOCAL_BATCH_MAX: usize = 16;
@@ -209,7 +209,9 @@ struct SlabFunc {
     cs_start: u32,
     cs_len: u32,
     align: u64,
+    code_hash: u64,
     personality: Option<SlabTarget>,
+    has_extern: bool,
 }
 
 struct CompiledSlab {
@@ -222,8 +224,9 @@ struct CompiledSlab {
     funcs: Vec<SlabFunc>,
 }
 
-const SLAB_POOL_MAX: usize = 16;
-const SLAB_RETAIN_BYTES_MAX: usize = 64 * 1024 * 1024;
+const SLAB_POOL_MAX: usize = 2;
+const SLAB_RETAIN_BYTES_MAX: usize = 24 * 1024 * 1024;
+const OBJECT_SCRATCH_MAX_SECTIONS: usize = 32768;
 const SLAB_NONE: (u16, u32) = (u16::MAX, 0);
 
 impl CompiledSlab {
@@ -257,6 +260,10 @@ impl CompiledSlab {
         if self.relocs.capacity() < reloc_hint {
             self.relocs.reserve(reloc_hint - self.relocs.len());
         }
+        let code_hint = func_hint.saturating_mul(512).min(16 * 1024 * 1024);
+        if self.code.capacity() < code_hint {
+            self.code.reserve(code_hint - self.code.len());
+        }
     }
 
     fn total_code_bytes(&self) -> usize {
@@ -278,6 +285,8 @@ impl CompiledSlab {
         &mut self,
         symbol: &str,
         align: u64,
+        cold: bool,
+        compute_hash: bool,
         code: &[u8],
         raw_relocs: &[nanorust_x86_64::CodeReloc],
         cfi: &[(u32, Cfi)],
@@ -297,6 +306,7 @@ impl CompiledSlab {
         }
         self.code.extend_from_slice(code);
         let reloc_start = self.relocs.len() as u32;
+        let mut has_extern = false;
         if !raw_relocs.is_empty() {
             self.relocs.reserve(raw_relocs.len());
             for reloc in raw_relocs {
@@ -307,13 +317,17 @@ impl CompiledSlab {
                         what: format!("relocation at {offset}"),
                     });
                 }
+                let target = match reloc.target {
+                    nanorust_x86_64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
+                    nanorust_x86_64::RelocTarget::Extern(name) => {
+                        has_extern = true;
+                        SlabTarget::StaticExtern(name)
+                    }
+                };
                 self.relocs.push(SlabReloc {
                     offset,
                     kind: nanorust_x86_64::compile::object_reloc_kind(reloc.kind),
-                    target: match reloc.target {
-                        nanorust_x86_64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
-                        nanorust_x86_64::RelocTarget::Extern(name) => SlabTarget::StaticExtern(name),
-                    },
+                    target,
                     addend: reloc.addend,
                 });
             }
@@ -330,8 +344,16 @@ impl CompiledSlab {
         self.call_sites.extend_from_slice(call_sites);
         let personality = personality.map(|target| match target {
             nanorust_x86_64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
-            nanorust_x86_64::RelocTarget::Extern(name) => SlabTarget::StaticExtern(name),
+            nanorust_x86_64::RelocTarget::Extern(name) => {
+                has_extern = true;
+                SlabTarget::StaticExtern(name)
+            }
         });
+        let code_hash = if compute_hash {
+            icf_func_code_prefix_hash(align, cold, code)
+        } else {
+            0
+        };
         let idx = self.funcs.len() as u32;
         self.funcs.push(SlabFunc {
             code_start,
@@ -345,12 +367,21 @@ impl CompiledSlab {
             cs_start,
             cs_len: call_sites.len() as u32,
             align,
+            code_hash,
             personality,
+            has_extern,
         });
         Ok(idx)
     }
 
-    fn push_x86_owned(&mut self, symbol: &str, align: u64, compiled: nanorust_x86_64::CompiledCode) -> Result<u32, BackendError> {
+    fn push_x86_owned(
+        &mut self,
+        symbol: &str,
+        align: u64,
+        cold: bool,
+        compute_hash: bool,
+        compiled: nanorust_x86_64::CompiledCode,
+    ) -> Result<u32, BackendError> {
         if !align.is_power_of_two() || align > FUNCTION_ALIGN_BYTES_MAX {
             return Err(BackendError::BadCode {
                 symbol: symbol.to_string(),
@@ -360,6 +391,7 @@ impl CompiledSlab {
         let code_len = compiled.code.len() as u64;
         let reloc_start = self.relocs.len() as u32;
         let reloc_len = compiled.relocs.len() as u32;
+        let mut has_extern = false;
         if !compiled.relocs.is_empty() {
             self.relocs.reserve(compiled.relocs.len());
             for reloc in &compiled.relocs {
@@ -370,17 +402,26 @@ impl CompiledSlab {
                         what: format!("relocation at {offset}"),
                     });
                 }
+                let target = match reloc.target {
+                    nanorust_x86_64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
+                    nanorust_x86_64::RelocTarget::Extern(name) => {
+                        has_extern = true;
+                        SlabTarget::StaticExtern(name)
+                    }
+                };
                 self.relocs.push(SlabReloc {
                     offset,
                     kind: nanorust_x86_64::compile::object_reloc_kind(reloc.kind),
-                    target: match reloc.target {
-                        nanorust_x86_64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
-                        nanorust_x86_64::RelocTarget::Extern(name) => SlabTarget::StaticExtern(name),
-                    },
+                    target,
                     addend: reloc.addend,
                 });
             }
         }
+        let code_hash = if compute_hash {
+            icf_func_code_prefix_hash(align, cold, &compiled.code)
+        } else {
+            0
+        };
         let owned_code = self.owned_codes.len() as u32;
         self.owned_codes.push(compiled.code);
         let (owned_cfi, cfi_len) = if compiled.cfi.is_empty() {
@@ -399,7 +440,10 @@ impl CompiledSlab {
         self.call_sites.extend_from_slice(&compiled.call_sites);
         let personality = compiled.personality.map(|target| match target {
             nanorust_x86_64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
-            nanorust_x86_64::RelocTarget::Extern(name) => SlabTarget::StaticExtern(name),
+            nanorust_x86_64::RelocTarget::Extern(name) => {
+                has_extern = true;
+                SlabTarget::StaticExtern(name)
+            }
         });
         let idx = self.funcs.len() as u32;
         self.funcs.push(SlabFunc {
@@ -414,7 +458,9 @@ impl CompiledSlab {
             cs_start,
             cs_len,
             align,
+            code_hash,
             personality,
+            has_extern,
         });
         Ok(idx)
     }
@@ -424,6 +470,8 @@ impl CompiledSlab {
         &mut self,
         symbol: &str,
         align: u64,
+        cold: bool,
+        compute_hash: bool,
         code: &[u8],
         raw_relocs: &[nanorust_aarch64::CodeReloc],
         cfi: &[(u32, Cfi)],
@@ -443,6 +491,7 @@ impl CompiledSlab {
         }
         self.code.extend_from_slice(code);
         let reloc_start = self.relocs.len() as u32;
+        let mut has_extern = false;
         if !raw_relocs.is_empty() {
             self.relocs.reserve(raw_relocs.len());
             for reloc in raw_relocs {
@@ -453,13 +502,17 @@ impl CompiledSlab {
                         what: format!("relocation at {offset}"),
                     });
                 }
+                let target = match reloc.target {
+                    nanorust_aarch64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
+                    nanorust_aarch64::RelocTarget::Extern(name) => {
+                        has_extern = true;
+                        SlabTarget::StaticExtern(name)
+                    }
+                };
                 self.relocs.push(SlabReloc {
                     offset,
                     kind: reloc.kind,
-                    target: match reloc.target {
-                        nanorust_aarch64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
-                        nanorust_aarch64::RelocTarget::Extern(name) => SlabTarget::StaticExtern(name),
-                    },
+                    target,
                     addend: reloc.addend,
                 });
             }
@@ -470,8 +523,16 @@ impl CompiledSlab {
         self.call_sites.extend_from_slice(call_sites);
         let personality = personality.map(|target| match target {
             nanorust_aarch64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
-            nanorust_aarch64::RelocTarget::Extern(name) => SlabTarget::StaticExtern(name),
+            nanorust_aarch64::RelocTarget::Extern(name) => {
+                has_extern = true;
+                SlabTarget::StaticExtern(name)
+            }
         });
+        let code_hash = if compute_hash {
+            icf_func_code_prefix_hash(align, cold, code)
+        } else {
+            0
+        };
         let idx = self.funcs.len() as u32;
         self.funcs.push(SlabFunc {
             code_start,
@@ -485,12 +546,21 @@ impl CompiledSlab {
             cs_start,
             cs_len: call_sites.len() as u32,
             align,
+            code_hash,
             personality,
+            has_extern,
         });
         Ok(idx)
     }
 
-    fn push_a64_owned(&mut self, symbol: &str, align: u64, compiled: nanorust_aarch64::CompiledCode) -> Result<u32, BackendError> {
+    fn push_a64_owned(
+        &mut self,
+        symbol: &str,
+        align: u64,
+        cold: bool,
+        compute_hash: bool,
+        compiled: nanorust_aarch64::CompiledCode,
+    ) -> Result<u32, BackendError> {
         if !align.is_power_of_two() || align > FUNCTION_ALIGN_BYTES_MAX {
             return Err(BackendError::BadCode {
                 symbol: symbol.to_string(),
@@ -500,6 +570,7 @@ impl CompiledSlab {
         let code_len = compiled.code.len() as u64;
         let reloc_start = self.relocs.len() as u32;
         let reloc_len = compiled.relocs.len() as u32;
+        let mut has_extern = false;
         if !compiled.relocs.is_empty() {
             self.relocs.reserve(compiled.relocs.len());
             for reloc in &compiled.relocs {
@@ -510,17 +581,26 @@ impl CompiledSlab {
                         what: format!("relocation at {offset}"),
                     });
                 }
+                let target = match reloc.target {
+                    nanorust_aarch64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
+                    nanorust_aarch64::RelocTarget::Extern(name) => {
+                        has_extern = true;
+                        SlabTarget::StaticExtern(name)
+                    }
+                };
                 self.relocs.push(SlabReloc {
                     offset,
                     kind: reloc.kind,
-                    target: match reloc.target {
-                        nanorust_aarch64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
-                        nanorust_aarch64::RelocTarget::Extern(name) => SlabTarget::StaticExtern(name),
-                    },
+                    target,
                     addend: reloc.addend,
                 });
             }
         }
+        let code_hash = if compute_hash {
+            icf_func_code_prefix_hash(align, cold, &compiled.code)
+        } else {
+            0
+        };
         let owned_code = self.owned_codes.len() as u32;
         self.owned_codes.push(compiled.code);
         let (owned_cfi, cfi_len) = if compiled.cfi.is_empty() {
@@ -536,7 +616,10 @@ impl CompiledSlab {
         self.call_sites.extend_from_slice(&compiled.call_sites);
         let personality = compiled.personality.map(|target| match target {
             nanorust_aarch64::RelocTarget::Symbol(sym) => SlabTarget::Symbol(sym),
-            nanorust_aarch64::RelocTarget::Extern(name) => SlabTarget::StaticExtern(name),
+            nanorust_aarch64::RelocTarget::Extern(name) => {
+                has_extern = true;
+                SlabTarget::StaticExtern(name)
+            }
         });
         let idx = self.funcs.len() as u32;
         self.funcs.push(SlabFunc {
@@ -551,7 +634,9 @@ impl CompiledSlab {
             cs_start,
             cs_len,
             align,
+            code_hash,
             personality,
+            has_extern,
         });
         Ok(idx)
     }
@@ -626,7 +711,10 @@ impl X86Generator {
 
     #[inline]
     fn compile_into_slab(&mut self, module: &Module, func: FuncId, opt: OptLevel, slab: &mut CompiledSlab) -> Result<u32, BackendError> {
-        let symbol = module.func(func).name.as_str();
+        let f = module.func(func);
+        let symbol = f.name.as_str();
+        let cold = f.cold;
+        let compute_hash = opt != OptLevel::None;
         if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
             let debug = opt == OptLevel::None;
             if let Ok(res) =
@@ -634,6 +722,8 @@ impl X86Generator {
                     slab.push_x86_borrowed(
                         symbol,
                         nanorust_x86_64::compile::FUNCTION_ALIGN_BYTES,
+                        cold,
+                        compute_hash,
                         code,
                         raw_relocs,
                         cfi,
@@ -657,7 +747,7 @@ impl X86Generator {
         } else {
             compiled.align.max(opt.default_function_align(Target::X86_64Linux))
         };
-        slab.push_x86_owned(symbol, align, compiled)
+        slab.push_x86_owned(symbol, align, cold, compute_hash, compiled)
     }
 
     #[inline]
@@ -763,12 +853,15 @@ impl Aarch64Generator {
 
     #[inline]
     fn compile_into_slab(&mut self, module: &Module, func: FuncId, opt: OptLevel, slab: &mut CompiledSlab) -> Result<u32, BackendError> {
-        let symbol = module.func(func).name.as_str();
+        let f = module.func(func);
+        let symbol = f.name.as_str();
+        let cold = f.cold;
         let align = opt.default_function_align(Target::Aarch64Linux);
+        let compute_hash = opt != OptLevel::None;
         if opt == OptLevel::Template
             && let Some(template) = self.template.as_mut()
             && let Ok(res) = template.compile_into_borrowed(module, func, |code, raw_relocs, cfi| {
-                slab.push_a64_borrowed(symbol, align, code, raw_relocs, cfi, &[], None)
+                slab.push_a64_borrowed(symbol, align, cold, compute_hash, code, raw_relocs, cfi, &[], None)
             })
         {
             return res;
@@ -781,7 +874,7 @@ impl Aarch64Generator {
             what: error.what,
         })?;
         let align = if opt.is_size() { align } else { compiled.align.max(align) };
-        slab.push_a64_owned(symbol, align, compiled)
+        slab.push_a64_owned(symbol, align, cold, compute_hash, compiled)
     }
 
     #[inline]
@@ -1236,6 +1329,16 @@ pub fn compile_module_precompiled(
     opt: OptLevel,
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
+    compile_module_precompiled_mode(module, target, opt, precompiled, true)
+}
+
+fn compile_module_precompiled_mode(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    precompiled: &BTreeMap<String, Precompiled>,
+    verify: bool,
+) -> Result<Vec<u8>, BackendError> {
     if target == Target::Aarch64Darwin && opt == OptLevel::None && ARM_DARWIN_O0_REFUSE.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(BackendError::Unsupported {
             symbol: String::new(),
@@ -1244,7 +1347,9 @@ pub fn compile_module_precompiled(
     }
     let stats = stats_enabled();
     let t0 = stats.then(Instant::now);
-    verify_module(module).map_err(BackendError::Verify)?;
+    if verify {
+        verify_module(module).map_err(BackendError::Verify)?;
+    }
     let t1 = stats.then(Instant::now);
     let optimized;
     let module = if opt.is_optimized() {
@@ -1284,8 +1389,10 @@ pub fn compile_module_precompiled(
                 precompiled,
                 false,
                 opt.is_optimized(),
+                opt != OptLevel::None,
                 extra,
                 1,
+                verify,
             );
             let [slab] = slabs;
             return_worker_slab(slab, true);
@@ -1476,10 +1583,18 @@ fn generate_slabs_threads(module: &Module, target: Target, opt: OptLevel, thread
         if sid != u16::MAX {
             let sf = slabs[sid as usize].funcs[fidx as usize];
             if sf.code_len > 0 {
+                let cold = module.funcs.raw[victim].cold;
                 if sf.owned_code != OWNED_NONE {
-                    slabs[sid as usize].owned_codes[sf.owned_code as usize][0] ^= 0xff;
+                    let buf = &mut slabs[sid as usize].owned_codes[sf.owned_code as usize];
+                    buf[0] ^= 0xff;
+                    let h = icf_func_code_prefix_hash(sf.align, cold, buf);
+                    slabs[sid as usize].funcs[fidx as usize].code_hash = h;
                 } else {
-                    slabs[sid as usize].code[sf.code_start as usize] ^= 0xff;
+                    let start = sf.code_start as usize;
+                    let end = start + sf.code_len as usize;
+                    slabs[sid as usize].code[start] ^= 0xff;
+                    let h = icf_func_code_prefix_hash(sf.align, cold, &slabs[sid as usize].code[start..end]);
+                    slabs[sid as usize].funcs[fidx as usize].code_hash = h;
                 }
             }
         }
@@ -1517,9 +1632,30 @@ pub fn compile_module_threads(
     precompiled: &BTreeMap<String, Precompiled>,
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
+    compile_module_threads_mode(module, target, opt, precompiled, threads, true)
+}
+
+pub fn compile_verified_module_threads(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    precompiled: &BTreeMap<String, Precompiled>,
+    threads: usize,
+) -> Result<Vec<u8>, BackendError> {
+    compile_module_threads_mode(module, target, opt, precompiled, threads, false)
+}
+
+fn compile_module_threads_mode(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    precompiled: &BTreeMap<String, Precompiled>,
+    threads: usize,
+    verify: bool,
+) -> Result<Vec<u8>, BackendError> {
     assert!(threads >= 1);
     if threads == 1 {
-        return compile_module_precompiled(module, target, opt, precompiled);
+        return compile_module_precompiled_mode(module, target, opt, precompiled, verify);
     }
     let stats = stats_enabled();
     let t0 = stats.then(Instant::now);
@@ -1530,7 +1666,9 @@ pub fn compile_module_threads(
         optimized = owned;
         &optimized
     } else {
-        nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
+        if verify {
+            nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
+        }
         module
     };
     let t1 = stats.then(Instant::now);
@@ -1554,8 +1692,10 @@ pub fn compile_module_threads(
         precompiled,
         false,
         opt.is_optimized(),
+        opt != OptLevel::None,
         extra,
         threads,
+        verify,
     );
     for (i, slab) in slabs.into_iter().enumerate() {
         return_worker_slab(slab, i == 0);
@@ -1684,8 +1824,10 @@ pub fn compile_module_in_place(
         precompiled,
         false,
         opt.is_optimized(),
+        opt != OptLevel::None,
         extra,
         threads,
+        true,
     );
     for (i, slab) in slabs.into_iter().enumerate() {
         return_worker_slab(slab, i == 0);
@@ -1726,8 +1868,10 @@ pub fn generate_module_threads(
         precompiled,
         false,
         opt.is_optimized(),
+        opt != OptLevel::None,
         &[],
         threads,
+        true,
     );
     for (i, slab) in slabs.into_iter().enumerate() {
         return_worker_slab(slab, i == 0);
@@ -2269,6 +2413,22 @@ impl<'a> FuncRef<'a> {
     }
 
     #[inline(always)]
+    fn slab_code_hash(self) -> Option<u64> {
+        match self {
+            FuncRef::Owned(_) => None,
+            FuncRef::Slab { func, .. } => Some(func.code_hash),
+        }
+    }
+
+    #[inline(always)]
+    fn may_have_extern(self) -> bool {
+        match self {
+            FuncRef::Owned(_) => true,
+            FuncRef::Slab { func, .. } => func.has_extern,
+        }
+    }
+
+    #[inline(always)]
     fn reloc_len(self) -> usize {
         match self {
             FuncRef::Owned(c) => c.relocs.len(),
@@ -2448,7 +2608,18 @@ pub fn write_object_owned_extra(
     merged: bool,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
-    write_object_core(module, target, CompiledSlice::Owned(compiled), precompiled, merged, false, extra, 1)
+    write_object_core(
+        module,
+        target,
+        CompiledSlice::Owned(compiled),
+        precompiled,
+        merged,
+        false,
+        true,
+        extra,
+        1,
+        true,
+    )
 }
 
 pub fn write_object_owned_for_opt(
@@ -2467,8 +2638,10 @@ pub fn write_object_owned_for_opt(
         precompiled,
         merged,
         opt.is_optimized(),
+        opt != OptLevel::None,
         extra,
         1,
+        true,
     )
 }
 
@@ -2487,8 +2660,10 @@ pub fn write_object_extra(
         precompiled,
         merged,
         false,
+        true,
         extra,
         1,
+        true,
     )
 }
 
@@ -2508,8 +2683,10 @@ pub fn write_object_for_opt(
         precompiled,
         merged,
         opt.is_optimized(),
+        opt != OptLevel::None,
         extra,
         1,
+        true,
     )
 }
 
@@ -2583,6 +2760,13 @@ fn icf_hash_bytes(mut state: u64, bytes: &[u8]) -> u64 {
         state = icf_mix(state, u64::from_le_bytes(word));
     }
     state
+}
+
+#[inline]
+fn icf_func_code_prefix_hash(align: u64, cold: bool, bytes: &[u8]) -> u64 {
+    let mut h = icf_mix(0x517c_c1b7_2722_0a95, align);
+    h = icf_mix(h, u64::from(cold));
+    icf_hash_bytes(h, bytes)
 }
 
 #[inline(always)]
@@ -2676,6 +2860,9 @@ struct IcfScratch {
     func_stub: Vec<u32>,
     func_addr_taken: Vec<bool>,
     data_extern_ref: Vec<bool>,
+    data_base_hash: Vec<u64>,
+    func_base_hash: Vec<u64>,
+    func_last_hash: Vec<u64>,
     local_aliases: Vec<Option<SymbolId>>,
     table: FlatIcfTable,
     externs: FlatExternTable,
@@ -2689,6 +2876,9 @@ impl IcfScratch {
             func_stub: Vec::new(),
             func_addr_taken: Vec::new(),
             data_extern_ref: Vec::new(),
+            data_base_hash: Vec::new(),
+            func_base_hash: Vec::new(),
+            func_last_hash: Vec::new(),
             local_aliases: Vec::new(),
             table: FlatIcfTable::new(),
             externs: FlatExternTable::new(),
@@ -2696,11 +2886,10 @@ impl IcfScratch {
     }
 }
 
-fn icf_hash_data(module: &Module, index: usize, func_alias: &[u32], data_alias: &[u32]) -> u64 {
+fn icf_hash_data_with_base(module: &Module, index: usize, base_hash: u64, func_alias: &[u32], data_alias: &[u32]) -> u64 {
     let data = &module.datas[DataId::new(index)];
-    let mut h = icf_mix(0x9e37_79b9_7f4a_7c15, u64::from(data.align));
-    if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {
-        h = icf_hash_bytes(h, bytes);
+    let mut h = base_hash;
+    if let Some(DataInit::Bytes { relocs, .. }) = &data.init {
         h = icf_mix(h, relocs.len() as u64);
         for reloc in relocs {
             h = icf_mix(h, u64::from(reloc.offset));
@@ -2746,11 +2935,9 @@ fn icf_datas_equal(module: &Module, a_idx: usize, b_idx: usize, func_alias: &[u3
     true
 }
 
-fn icf_hash_func(module: &Module, compiled: &CompiledSlice<'_>, index: usize, func_alias: &[u32], data_alias: &[u32]) -> u64 {
+fn icf_hash_func_with_base(compiled: &CompiledSlice<'_>, index: usize, base_hash: u64, func_alias: &[u32], data_alias: &[u32]) -> u64 {
     let code = compiled.get(index).expect("compiled function");
-    let mut h = icf_mix(0x517c_c1b7_2722_0a95, code.align());
-    h = icf_mix(h, u64::from(module.funcs[FuncId::new(index)].cold));
-    h = icf_hash_bytes(h, code.code());
+    let mut h = base_hash;
     let rlen = code.reloc_len();
     h = icf_mix(h, rlen as u64);
     for ri in 0..rlen {
@@ -2864,7 +3051,7 @@ fn run_object_icf(
     target: Target,
     compiled: &CompiledSlice<'_>,
     precompiled: &BTreeMap<String, Precompiled>,
-) {
+) -> bool {
     let n_funcs = module.funcs.len();
     let n_datas = module.datas.len();
     icf.func_alias.clear();
@@ -2880,7 +3067,7 @@ fn run_object_icf(
     icf.func_stub.clear();
     icf.func_stub.resize(n_funcs, ICF_EMPTY);
     if n_funcs < 2 && n_datas < 2 {
-        return;
+        return false;
     }
 
     icf.func_addr_taken.clear();
@@ -2961,6 +3148,35 @@ fn run_object_icf(
             && matches!(data.init, Some(DataInit::Bytes { .. }))
     };
 
+    icf.data_base_hash.clear();
+    if n_datas >= 2 {
+        icf.data_base_hash.resize(n_datas, 0);
+        for &d in data_order {
+            let data = &module.datas.raw[d];
+            if data.mutable || data.tls || data.section.is_some() {
+                continue;
+            }
+            if let Some(DataInit::Bytes { bytes, .. }) = &data.init {
+                let h = icf_mix(0x9e37_79b9_7f4a_7c15, u64::from(data.align));
+                icf.data_base_hash[d] = icf_hash_bytes(h, bytes);
+            }
+        }
+    }
+    icf.func_base_hash.clear();
+    icf.func_last_hash.clear();
+    if n_funcs >= 2 {
+        icf.func_base_hash.resize(n_funcs, 0);
+        icf.func_last_hash.resize(n_funcs, 0);
+        for f in 0..n_funcs {
+            if let Some(code) = compiled.get(f) {
+                icf.func_base_hash[f] = code
+                    .slab_code_hash()
+                    .unwrap_or_else(|| icf_func_code_prefix_hash(code.align(), module.funcs.raw[f].cold, code.code()));
+            }
+        }
+    }
+
+    let mut final_hashes_valid = false;
     for _round in 0..ICF_MAX_ROUNDS {
         let mut merged = 0usize;
 
@@ -2978,7 +3194,7 @@ fn run_object_icf(
                     continue;
                 }
                 let elim = can_elim_data(d, icf.data_extern_ref[d]);
-                let hash = icf_hash_data(module, d, &icf.func_alias, &icf.data_alias);
+                let hash = icf_hash_data_with_base(module, d, icf.data_base_hash[d], &icf.func_alias, &icf.data_alias);
                 let mut matched = ICF_EMPTY;
                 let mut cur = icf.table.bucket_head(hash);
                 while cur != ICF_EMPTY {
@@ -3027,7 +3243,8 @@ fn run_object_icf(
                 }
                 let func = &module.funcs[FuncId::new(f)];
                 let elim = func.linkage == Linkage::Local && !icf.func_addr_taken[f];
-                let hash = icf_hash_func(module, compiled, f, &icf.func_alias, &icf.data_alias);
+                let hash = icf_hash_func_with_base(compiled, f, icf.func_base_hash[f], &icf.func_alias, &icf.data_alias);
+                icf.func_last_hash[f] = hash;
                 let mut matched = ICF_EMPTY;
                 let mut cur = icf.table.bucket_head(hash);
                 while cur != ICF_EMPTY {
@@ -3069,6 +3286,7 @@ fn run_object_icf(
         }
 
         if merged == 0 {
+            final_hashes_valid = true;
             break;
         }
     }
@@ -3094,7 +3312,11 @@ fn run_object_icf(
             if code.code().len() < min_bytes {
                 continue;
             }
-            let hash = icf_hash_func(module, compiled, f, &icf.func_alias, &icf.data_alias);
+            let hash = if final_hashes_valid {
+                icf.func_last_hash[f]
+            } else {
+                icf_hash_func_with_base(compiled, f, icf.func_base_hash[f], &icf.func_alias, &icf.data_alias)
+            };
             let mut matched = ICF_EMPTY;
             let mut cur = icf.table.bucket_head(hash);
             while cur != ICF_EMPTY {
@@ -3122,6 +3344,7 @@ fn run_object_icf(
             }
         }
     }
+    true
 }
 
 struct ObjectScratch {
@@ -3133,6 +3356,7 @@ struct ObjectScratch {
     data_order: Vec<usize>,
     icf_data_order: Vec<usize>,
     data_symbols: Vec<Option<SymbolId>>,
+    data_sym_addends: Vec<i64>,
     data_sections: Vec<Option<(SectionId, u64)>>,
     matched: Vec<Option<SymbolId>>,
     extern_symbols: Vec<SymbolId>,
@@ -3152,6 +3376,7 @@ impl ObjectScratch {
             data_order: Vec::new(),
             icf_data_order: Vec::new(),
             data_symbols: Vec::new(),
+            data_sym_addends: Vec::new(),
             data_sections: Vec::new(),
             matched: Vec::new(),
             extern_symbols: Vec::new(),
@@ -3174,8 +3399,10 @@ fn write_object_core(
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
     merge_strings: bool,
+    enable_icf: bool,
     extra: &[(&str, &[u8])],
     threads: usize,
+    validate_object: bool,
 ) -> Result<Vec<u8>, BackendError> {
     OBJECT_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -3187,8 +3414,10 @@ fn write_object_core(
                 precompiled,
                 merged,
                 merge_strings,
+                enable_icf,
                 extra,
                 threads,
+                validate_object,
             )
         } else {
             let mut scratch = ObjectScratch::new();
@@ -3200,8 +3429,10 @@ fn write_object_core(
                 precompiled,
                 merged,
                 merge_strings,
+                enable_icf,
                 extra,
                 threads,
+                validate_object,
             )
         }
     })
@@ -3216,33 +3447,60 @@ fn write_object_with_scratch(
     precompiled: &BTreeMap<String, Precompiled>,
     merged: bool,
     merge_strings: bool,
+    enable_icf: bool,
     extra: &[(&str, &[u8])],
     threads: usize,
+    validate_object: bool,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.len() == module.funcs.len(), "one compile result per function");
     let data_order = &mut scratch.data_order;
-    let icf_data_order = &mut scratch.icf_data_order;
     data_order.clear();
-    icf_data_order.clear();
     data_order.reserve(module.datas.len());
-    icf_data_order.reserve(module.datas.len());
-    for (index, data) in module.datas.iter().enumerate() {
-        if data.section.is_none() && data.name.starts_with(ICF_ALLOC_PREFIX) {
-            icf_data_order.push(index);
-        } else {
+    if enable_icf {
+        let icf_data_order = &mut scratch.icf_data_order;
+        icf_data_order.clear();
+        icf_data_order.reserve(module.datas.len());
+        for (index, data) in module.datas.iter().enumerate() {
+            if data.section.is_none() && data.name.starts_with(ICF_ALLOC_PREFIX) {
+                icf_data_order.push(index);
+            } else {
+                data_order.push(index);
+            }
+        }
+        if icf_data_order.len() > 1 {
+            icf_data_order.sort_unstable_by(|&a, &b| {
+                module.datas[DataId::new(a)]
+                    .name
+                    .cmp(&module.datas[DataId::new(b)].name)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+        data_order.extend_from_slice(icf_data_order);
+    } else {
+        for index in 0..module.datas.len() {
             data_order.push(index);
         }
     }
-    if icf_data_order.len() > 1 {
-        icf_data_order.sort_unstable_by(|&a, &b| {
-            module.datas[DataId::new(a)]
-                .name
-                .cmp(&module.datas[DataId::new(b)].name)
-                .then_with(|| a.cmp(&b))
-        });
-    }
-    data_order.extend_from_slice(icf_data_order);
-    run_object_icf(&mut scratch.icf, data_order, module, target, &compiled, precompiled);
+    let icf_scanned = if enable_icf {
+        run_object_icf(&mut scratch.icf, data_order, module, target, &compiled, precompiled)
+    } else {
+        let n_funcs = module.funcs.len();
+        let n_datas = module.datas.len();
+        scratch.icf.func_alias.clear();
+        scratch.icf.func_alias.reserve(n_funcs);
+        for i in 0..n_funcs {
+            scratch.icf.func_alias.push(i as u32);
+        }
+        scratch.icf.data_alias.clear();
+        scratch.icf.data_alias.reserve(n_datas);
+        for i in 0..n_datas {
+            scratch.icf.data_alias.push(i as u32);
+        }
+        scratch.icf.func_stub.clear();
+        scratch.icf.func_stub.resize(n_funcs, ICF_EMPTY);
+        scratch.icf.externs.clear();
+        false
+    };
     let local_branches = target.arch() == nanorust_object::Arch::X86_64;
     let is_elf = target.format() == nanorust_object::Format::Elf;
     let stub_bytes: &[u8] = if local_branches { &X86_JMP_STUB } else { &A64_B_STUB };
@@ -3258,7 +3516,7 @@ fn write_object_with_scratch(
     let section_cap = if merged {
         8 + extra.len() + OBJECT_RESERVE_SLACK
     } else {
-        defined + extra.len() + OBJECT_RESERVE_SLACK
+        module.funcs.len() + 64 + extra.len() + OBJECT_RESERVE_SLACK
     };
     object.reserve(section_cap, defined + OBJECT_RESERVE_SLACK);
     object.reserve_frames(module.funcs.len());
@@ -3275,6 +3533,16 @@ fn write_object_with_scratch(
     let mut precompiled_symbols: BTreeMap<&str, SymbolId> = BTreeMap::new();
     let mut any_cfi = false;
     let mut any_relocs = false;
+    #[derive(Clone, Copy)]
+    enum BorrowedSrc {
+        None,
+        Compiled(usize),
+        Data(usize),
+        Stub,
+        Precompiled(usize),
+    }
+    let borrow_elf = is_elf && !merged;
+    let mut borrowed_src: Vec<BorrowedSrc> = if borrow_elf { Vec::with_capacity(section_cap) } else { Vec::new() };
 
     if merged {
         let mut text_section: Option<SectionId> = None;
@@ -3541,7 +3809,16 @@ fn write_object_with_scratch(
                 let code_len = stub_bytes.len() as u64;
                 any_relocs = true;
                 let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, align);
-                let offset = object.append(section, stub_bytes, align);
+                let offset = if borrow_elf {
+                    let sidx = section.index();
+                    if borrowed_src.len() <= sidx {
+                        borrowed_src.resize(sidx + 1, BorrowedSrc::None);
+                    }
+                    borrowed_src[sidx] = BorrowedSrc::Stub;
+                    0
+                } else {
+                    object.append(section, stub_bytes, align)
+                };
                 let symbol = object.define(
                     &function.name,
                     binding(function.linkage),
@@ -3561,7 +3838,16 @@ fn write_object_with_scratch(
                 {
                     assert!(function.body.is_none(), "precompiled functions are declared without a body");
                     let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, 16);
-                    let offset = object.append(section, &helper.code, 16);
+                    let offset = if borrow_elf {
+                        let sidx = section.index();
+                        if borrowed_src.len() <= sidx {
+                            borrowed_src.resize(sidx + 1, BorrowedSrc::None);
+                        }
+                        borrowed_src[sidx] = BorrowedSrc::Precompiled(precompiled_sections.len());
+                        0
+                    } else {
+                        object.append(section, &helper.code, 16)
+                    };
                     assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
                     let symbol = if helper.symbols.is_empty() {
                         let symbol = object.define(
@@ -3616,7 +3902,14 @@ fn write_object_with_scratch(
                 any_relocs = true;
             }
             let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, align);
-            let offset = if object.section(section).bytes.capacity() == 0
+            let offset = if borrow_elf {
+                let sidx = section.index();
+                if borrowed_src.len() <= sidx {
+                    borrowed_src.resize(sidx + 1, BorrowedSrc::None);
+                }
+                borrowed_src[sidx] = BorrowedSrc::Compiled(index);
+                0
+            } else if object.section(section).bytes.capacity() == 0
                 && let Some(owned) = compiled.try_take_code(index)
             {
                 let sec = object.section_mut(section);
@@ -3652,8 +3945,12 @@ fn write_object_with_scratch(
 
     scratch.data_symbols.clear();
     scratch.data_symbols.resize(module.datas.len(), None);
+    scratch.data_sym_addends.clear();
+    scratch.data_sym_addends.resize(module.datas.len(), 0);
     scratch.data_sections.clear();
     scratch.data_sections.resize(module.datas.len(), None);
+    let mut merged_rodata_sym: Option<SymbolId> = None;
+    let mut merged_relro_sym: Option<SymbolId> = None;
     let mut has_data_aliases = false;
     for &index in data_order.iter() {
         let data = &module.datas[DataId::new(index)];
@@ -3708,19 +4005,66 @@ fn write_object_with_scratch(
             }
             Some(_) => section_kind,
         };
+        let merge_local_data = !merged
+            && is_elf
+            && custom.is_none()
+            && data.linkage == Linkage::Local
+            && align <= 64
+            && match (section_kind, init) {
+                (SectionKind::ReadOnly, _) => true,
+                (SectionKind::ReadOnlyRelocated, DataInit::Bytes { relocs, .. }) => relocs.iter().all(|r| {
+                    matches!(
+                        r.target,
+                        SymbolRef::Data(d)
+                            if module.datas[d].linkage == Linkage::Local
+                                && module.datas[d].init.is_some()
+                    )
+                }),
+                _ => false,
+            };
         let section = match custom {
+            None if merge_local_data => sections.get_merged(&mut object, prefix, section_kind, align),
             None => sections.get_prefixed(&mut object, prefix, prefix, &data.name, section_kind, align),
             Some(name) => sections.get_named(&mut object, name, section_kind, align),
         };
         let offset = match init {
             DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
             DataInit::Zeros(size) => object.append_zeros(section, *size, align),
+            DataInit::Bytes { .. } if borrow_elf && !merge_local_data => {
+                let sidx = section.index();
+                if borrowed_src.len() <= sidx {
+                    borrowed_src.resize(sidx + 1, BorrowedSrc::None);
+                }
+                borrowed_src[sidx] = BorrowedSrc::Data(index);
+                0
+            }
             DataInit::Bytes { bytes, .. } => object.append(section, bytes, align),
             DataInit::Alias(_) => unreachable!(),
         };
-        let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
-        object.symbol_mut(symbol).visibility = visibility(data.visibility);
-        scratch.data_symbols[index] = Some(symbol);
+        let anon_merged = merge_local_data
+            && (data.name.starts_with("__front_d_") || data.name.starts_with(ICF_ALLOC_PREFIX))
+            && matches!(section_kind, SectionKind::ReadOnly | SectionKind::ReadOnlyRelocated);
+        if anon_merged {
+            let slot = if section_kind == SectionKind::ReadOnly {
+                &mut merged_rodata_sym
+            } else {
+                &mut merged_relro_sym
+            };
+            let base_sym = *slot.get_or_insert_with(|| {
+                let nm = if section_kind == SectionKind::ReadOnly {
+                    ".L__rodata"
+                } else {
+                    ".L__data_rel_ro"
+                };
+                object.define(nm, Binding::Local, SymbolKind::Data, section, 0, 0)
+            });
+            scratch.data_symbols[index] = Some(base_sym);
+            scratch.data_sym_addends[index] = offset as i64;
+        } else {
+            let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
+            object.symbol_mut(symbol).visibility = visibility(data.visibility);
+            scratch.data_symbols[index] = Some(symbol);
+        }
         scratch.data_sections[index] = Some((section, offset));
     }
     if has_data_aliases {
@@ -3744,7 +4088,7 @@ fn write_object_with_scratch(
     }
 
     scratch.externs.clear();
-    if any_relocs || any_cfi {
+    if (any_relocs || any_cfi) && (!icf_scanned || !scratch.icf.externs.is_empty() || !precompiled_sections.is_empty()) {
         for index in 0..compiled.len() {
             if scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY {
                 continue;
@@ -3752,6 +4096,9 @@ fn write_object_with_scratch(
             let Some(code) = compiled.get(index) else {
                 continue;
             };
+            if !code.may_have_extern() {
+                continue;
+            }
             for ri in 0..code.reloc_len() {
                 let (_, _, target, _) = code.reloc_at(ri);
                 if let TargetRef::Extern(name) = target {
@@ -3822,7 +4169,7 @@ fn write_object_with_scratch(
         }
     }
 
-    for (section, base, helper) in precompiled_sections {
+    for &(section, base, helper) in &precompiled_sections {
         for reloc in &helper.relocs {
             assert!(reloc.offset + 4 <= helper.code.len() as u64);
             let symbol = scratch.extern_symbols[scratch.externs.get(reloc.symbol.as_str()).expect("precompiled extern")];
@@ -3924,6 +4271,48 @@ fn write_object_with_scratch(
             if rlen == 0 {
                 continue;
             }
+            if !merged && !enable_icf {
+                object.section_mut(section).relocations.reserve(rlen);
+                for ri in 0..rlen {
+                    let (reloc_offset, reloc_kind, reloc_target, reloc_addend) = code.reloc_at(ri);
+                    let (symbol, extra_addend) = match reloc_target {
+                        TargetRef::Symbol(SymbolRef::Func(f)) => {
+                            let fi = f.index();
+                            let sym = match scratch.func_symbols[fi] {
+                                Some(s) => s,
+                                None => {
+                                    let s = object.import(&module.funcs.raw[fi].name, SymbolKind::Func);
+                                    scratch.func_symbols[fi] = Some(s);
+                                    s
+                                }
+                            };
+                            (sym, 0)
+                        }
+                        TargetRef::Symbol(SymbolRef::Data(d)) => {
+                            let di = d.index();
+                            let sym = match scratch.data_symbols[di] {
+                                Some(s) => s,
+                                None => {
+                                    let declared = &module.datas.raw[di];
+                                    let kind = if declared.tls { SymbolKind::Tls } else { SymbolKind::Data };
+                                    let s = object.import(&declared.name, kind);
+                                    scratch.data_symbols[di] = Some(s);
+                                    s
+                                }
+                            };
+                            (sym, scratch.data_sym_addends[di])
+                        }
+                        TargetRef::Extern(name) => (scratch.extern_symbols[scratch.externs.get(name).expect("code extern")], 0),
+                    };
+                    object.section_mut(section).relocations.push(Relocation {
+                        offset_bytes: reloc_offset,
+                        symbol,
+                        addend: reloc_addend + extra_addend,
+                        kind: reloc_kind,
+                    });
+                }
+                continue;
+            }
             if !merged {
                 object.section_mut(section).relocations.reserve(rlen);
             }
@@ -3993,17 +4382,24 @@ fn write_object_with_scratch(
                     object.section_mut(section).bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                     continue;
                 }
-                let symbol = match reloc_target {
+                let (symbol, extra_addend) = match reloc_target {
                     TargetRef::Symbol(target) => {
                         let mapped = remap_symbol(target, &scratch.icf.func_alias, &scratch.icf.data_alias);
-                        resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, mapped)
+                        let add = match mapped {
+                            SymbolRef::Data(d) => scratch.data_sym_addends[d.index()],
+                            SymbolRef::Func(_) => 0,
+                        };
+                        (
+                            resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, mapped),
+                            add,
+                        )
                     }
-                    TargetRef::Extern(name) => scratch.extern_symbols[scratch.externs.get(name).expect("code extern")],
+                    TargetRef::Extern(name) => (scratch.extern_symbols[scratch.externs.get(name).expect("code extern")], 0),
                 };
                 let relocation = Relocation {
                     offset_bytes: base + reloc_offset,
                     symbol,
-                    addend: reloc_addend,
+                    addend: reloc_addend + extra_addend,
                     kind: reloc_kind,
                 };
                 object.add_relocation(section, relocation);
@@ -4051,15 +4447,19 @@ fn write_object_with_scratch(
             let lsda = if !has_call_sites {
                 None
             } else {
-                let name = &module.funcs[FuncId::new(index)].name;
-                let section = sections.get_prefixed(
-                    &mut object,
-                    ".gcc_except_table",
-                    ".gcc_except_table",
-                    name,
-                    SectionKind::ReadOnly,
-                    4,
-                );
+                let section = if is_elf {
+                    sections.get_merged(&mut object, ".gcc_except_table", SectionKind::ReadOnly, 4)
+                } else {
+                    let name = &module.funcs[FuncId::new(index)].name;
+                    sections.get_prefixed(
+                        &mut object,
+                        ".gcc_except_table",
+                        ".gcc_except_table",
+                        name,
+                        SectionKind::ReadOnly,
+                        4,
+                    )
+                };
                 let offset = object.append(section, &[], 4);
                 let bytes = &mut object.section_mut(section).bytes;
                 nanorust_object::unwind::lsda_into(compiled.get(index).expect("compiled").call_sites(), bytes);
@@ -4068,7 +4468,7 @@ fn write_object_with_scratch(
                 Some(object.define(nm, Binding::Local, SymbolKind::Data, section, offset, size_bytes))
             };
             let function_sym = scratch.func_symbols[index].expect("compiled functions are defined");
-            if let Some(owned_cfi) = compiled.try_take_cfi(index) {
+            if !borrow_elf && let Some(owned_cfi) = compiled.try_take_cfi(index) {
                 object.add_frame(Frame {
                     function: function_sym,
                     size_bytes: code_len,
@@ -4094,10 +4494,14 @@ fn write_object_with_scratch(
         object.section_mut(section).relocations.reserve(relocs.len());
         for reloc in relocs {
             let mapped = remap_symbol(reloc.target, &scratch.icf.func_alias, &scratch.icf.data_alias);
+            let extra_addend = match mapped {
+                SymbolRef::Data(d) => scratch.data_sym_addends[d.index()],
+                SymbolRef::Func(_) => 0,
+            };
             let relocation = Relocation {
                 offset_bytes: base + u64::from(reloc.offset),
                 symbol: resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, mapped),
-                addend: reloc.addend,
+                addend: reloc.addend + extra_addend,
                 kind: RelocKind::Abs64,
             };
             object.add_relocation(section, relocation);
@@ -4109,8 +4513,36 @@ fn write_object_with_scratch(
         object.append(section, bytes, 1);
     }
     if is_elf {
-        let result = object.write().map_err(BackendError::Object);
-        scratch.object = Some(object);
+        let borrowed: Vec<Option<&[u8]>> = if borrow_elf {
+            borrowed_src
+                .iter()
+                .map(|&src| match src {
+                    BorrowedSrc::None => None,
+                    BorrowedSrc::Compiled(idx) => Some(compiled.get(idx).expect("compiled function").code()),
+                    BorrowedSrc::Data(idx) => match &module.datas.raw[idx].init {
+                        Some(DataInit::Bytes { bytes, .. }) => Some(bytes.as_slice()),
+                        _ => None,
+                    },
+                    BorrowedSrc::Stub => Some(stub_bytes),
+                    BorrowedSrc::Precompiled(pidx) => Some(precompiled_sections[pidx].2.code.as_slice()),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let run_par = |w: usize, work: &(dyn Fn(usize, usize) + Sync)| {
+            worker_pool().run_scoped(w, &|wid, _| work(wid, w));
+        };
+        let par_opt: Option<nanorust_object::ParallelRunner<'_>> = if threads > 1 { Some(&run_par) } else { None };
+        let result = if validate_object {
+            object.write_elf_borrowed_parallel(&borrowed, threads, par_opt)
+        } else {
+            object.write_elf_borrowed_parallel_unchecked(&borrowed, threads, par_opt)
+        }
+        .map_err(BackendError::Object);
+        if object.sections.len() <= OBJECT_SCRATCH_MAX_SECTIONS {
+            scratch.object = Some(object);
+        }
         result
     } else {
         object.into_bytes().map_err(BackendError::Object)

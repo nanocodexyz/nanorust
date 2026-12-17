@@ -47,6 +47,7 @@ named_enum!(Type {
 impl Type {
     pub const POINTER_BYTES: u32 = 8;
 
+    #[inline(always)]
     pub fn bytes(self) -> u32 {
         match self {
             Type::I8 => 1,
@@ -58,25 +59,35 @@ impl Type {
         }
     }
 
+    #[inline(always)]
     pub fn bits(self) -> u32 {
         self.bytes() * 8
     }
 
+    #[inline(always)]
     pub fn is_float(self) -> bool {
         matches!(self, Type::F32 | Type::F64)
     }
 
+    #[inline(always)]
     pub fn is_int(self) -> bool {
         !self.is_float() && !self.is_vector()
     }
 
+    #[inline(always)]
     pub fn is_vector(self) -> bool {
         self == Type::V128
     }
 
+    #[inline(always)]
     pub fn mask(self) -> u128 {
-        let bits = self.bits();
-        if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 }
+        match self {
+            Type::I8 => 0xff,
+            Type::I16 => 0xffff,
+            Type::I32 | Type::F32 => 0xffff_ffff,
+            Type::I64 | Type::F64 | Type::Ptr => 0xffff_ffff_ffff_ffff,
+            Type::I128 | Type::V128 => u128::MAX,
+        }
     }
 
     pub fn sign_extend(self, value: u128) -> i128 {

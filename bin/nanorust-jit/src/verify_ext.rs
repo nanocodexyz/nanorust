@@ -46,11 +46,11 @@ fn pack_u64x2(lanes: [u64; 2]) -> u128 {
 }
 
 fn pack_f32x4(lanes: [f32; 4]) -> u128 {
-    pack_u32x4(lanes.map(f32::to_bits))
+    pack_u32x4(lanes.map(|x| x.to_bits()))
 }
 
 fn pack_f64x2(lanes: [f64; 2]) -> u128 {
-    pack_u64x2(lanes.map(f64::to_bits))
+    pack_u64x2(lanes.map(|x| x.to_bits()))
 }
 
 const ALL_VECTOR_OPS: &[VectorOp] = &[

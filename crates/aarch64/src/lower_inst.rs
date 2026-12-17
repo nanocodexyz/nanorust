@@ -905,6 +905,15 @@ impl Lower<'_> {
         }
         let data = self.body.insts[inst];
         match data {
+            InstData::Iconst { ty: Type::V128, .. } => {
+                let res = self.body.inst_results(inst)[0];
+                if self.is_remat(res) {
+                    Ok(())
+                } else {
+                    let dst = self.result(inst, 0);
+                    self.materialize(&data, dst)
+                }
+            }
             InstData::Iconst { .. } => {
                 let value = self.body.inst_results(inst)[0];
                 if self.is_held(value) {
@@ -1621,6 +1630,25 @@ impl Lower<'_> {
         }
         let size = size_of(ty);
         let bits = ty.bits() as u8;
+        if op == UnaryOp::Popcnt
+            && let Some(Fused::PopcntMovemaskPair { c0, c1, invert }) = self.fused_of(inst)
+        {
+            let dst = self.result(inst, 0).one();
+            let v0 = self.get_one(c0)?;
+            let v1 = self.get_one(c1)?;
+            let neg0 = self.v2(crate::neon::Op2::Neg, crate::neon::Arr::B16, v0);
+            let sumv = self.v3(crate::neon::Op3::Sub, crate::neon::Arr::B16, neg0, v1);
+            let acc = self.v2(crate::neon::Op2::Uaddlv, crate::neon::Arr::B16, sumv);
+            if invert {
+                let zeros = self.int();
+                self.umov(crate::neon::Elem::H, zeros, acc, 0);
+                let k32 = self.imm_reg(32, Size::W);
+                self.add3(AddOp::Sub, false, Size::W, dst, k32, zeros);
+            } else {
+                self.umov(crate::neon::Elem::H, dst, acc, 0);
+            }
+            return Ok(());
+        }
         if op == UnaryOp::Ineg
             && let Some(Fused::Mneg { a, b }) = self.fused_of(inst)
         {
@@ -2245,6 +2273,7 @@ impl Lower<'_> {
                 | Fused::Umull { .. }
                 | Fused::Umlal { .. }
                 | Fused::Shrn { .. }
+                | Fused::PopcntMovemaskPair { .. }
                 | Fused::CombineParams64 { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }

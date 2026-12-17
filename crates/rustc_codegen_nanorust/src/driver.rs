@@ -830,7 +830,12 @@ fn emit_module(cgcx: &CodegenContext, mut module: NanoModule, kind: ModuleKind, 
                     1
                 }
             };
-            let compiled = match crate::fncache::open().filter(|_| !crate::gate::active()) {
+            let use_fncache = !crate::gate::active()
+                && (module.opt.is_optimized()
+                    || env_flag("NANORUST_FNCACHE_O0")
+                    || std::env::var_os(crate::fncache::ENV_STATS).is_some()
+                    || std::env::var_os(crate::fncache::ENV_MISSES).is_some());
+            let compiled = match use_fncache.then(crate::fncache::open).flatten() {
                 Some((store, salt)) => crate::fncache::compile_owned_with_mono(
                     &store,
                     salt,
@@ -1848,7 +1853,594 @@ impl Drop for CratePoolGuard {
     }
 }
 
+const NRAPI_MAGIC: &[u8; 8] = b"NRAPI01 ";
+
+struct ApiDefCollector {
+    out: Vec<rustc_hir::def_id::LocalDefId>,
+}
+
+impl<'tcx> rustc_middle::ty::TypeVisitor<TyCtxt<'tcx>> for ApiDefCollector {
+    fn visit_ty(&mut self, ty: rustc_middle::ty::Ty<'tcx>) {
+        use rustc_middle::ty::{self, TypeSuperVisitable};
+        match *ty.kind() {
+            ty::Adt(adt, _) => {
+                if let Some(local) = adt.did().as_local() {
+                    self.out.push(local);
+                }
+            }
+            ty::Foreign(def) | ty::FnDef(def, _) | ty::Closure(def, _) | ty::Coroutine(def, _) | ty::CoroutineClosure(def, _) => {
+                if let Some(local) = def.as_local() {
+                    self.out.push(local);
+                }
+            }
+            ty::Alias(_, alias) => {
+                let def = match alias.kind {
+                    ty::AliasTyKind::Projection { def_id }
+                    | ty::AliasTyKind::Inherent { def_id }
+                    | ty::AliasTyKind::Opaque { def_id }
+                    | ty::AliasTyKind::Free { def_id } => def_id,
+                };
+                if let Some(local) = def.as_local() {
+                    self.out.push(local);
+                }
+            }
+            _ => {}
+        }
+        ty.super_visit_with(self);
+    }
+
+    fn visit_const(&mut self, ct: rustc_middle::ty::Const<'tcx>) {
+        use rustc_middle::ty::{self, ConstKind, TypeSuperVisitable};
+        if let ConstKind::Alias(_, alias) = ct.kind() {
+            let def = match alias.kind {
+                ty::AliasConstKind::Projection { def_id }
+                | ty::AliasConstKind::InherentSelf { def_id }
+                | ty::AliasConstKind::InherentImpl { def_id }
+                | ty::AliasConstKind::Free { def_id }
+                | ty::AliasConstKind::Anon { def_id } => def_id,
+            };
+            if let Some(local) = def.as_local() {
+                self.out.push(local);
+            }
+        }
+        ct.super_visit_with(self);
+    }
+}
+
+fn api_def_has_type_of(tcx: TyCtxt<'_>, def: rustc_hir::def_id::DefId) -> bool {
+    use rustc_hir::def::DefKind;
+    use rustc_middle::ty;
+    match tcx.def_kind(def) {
+        DefKind::Struct
+        | DefKind::Union
+        | DefKind::Enum
+        | DefKind::Variant
+        | DefKind::Ctor(..)
+        | DefKind::Field
+        | DefKind::Fn
+        | DefKind::Const
+        | DefKind::Static { nested: false, .. }
+        | DefKind::TyAlias
+        | DefKind::ForeignTy
+        | DefKind::Impl { .. }
+        | DefKind::AssocFn
+        | DefKind::AssocConst => true,
+        DefKind::AssocTy => match tcx.associated_item(def).container {
+            ty::AssocContainer::InherentImpl | ty::AssocContainer::TraitImpl(_) => true,
+            ty::AssocContainer::Trait => tcx.defaultness(def).has_value(),
+        },
+        DefKind::OpaqueTy => match tcx.opaque_ty_origin(def) {
+            rustc_hir::OpaqueTyOrigin::FnReturn {
+                parent,
+                in_trait_or_impl: Some(rustc_hir::RpitContext::Trait),
+            }
+            | rustc_hir::OpaqueTyOrigin::AsyncFn {
+                parent,
+                in_trait_or_impl: Some(rustc_hir::RpitContext::Trait),
+            } => tcx.defaultness(parent).has_value(),
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+fn api_def_has_visibility(kind: rustc_hir::def::DefKind) -> bool {
+    use rustc_hir::def::DefKind;
+    !matches!(
+        kind,
+        DefKind::Impl { .. }
+            | DefKind::Ctor(..)
+            | DefKind::OpaqueTy
+            | DefKind::Static { nested: true, .. }
+            | DefKind::Closure
+            | DefKind::SyntheticCoroutineBody
+            | DefKind::AnonConst
+            | DefKind::ForeignMod
+            | DefKind::GlobalAsm
+            | DefKind::LifetimeParam
+            | DefKind::TyParam
+            | DefKind::ConstParam
+    )
+}
+
+fn api_hash_layout<'tcx, H: rustc_data_structures::stable_hash::StableHashCtxt>(
+    tcx: TyCtxt<'tcx>,
+    ty: rustc_middle::ty::Ty<'tcx>,
+    hcx: &mut H,
+    hasher: &mut rustc_data_structures::stable_hash::StableHasher,
+) {
+    use rustc_data_structures::stable_hash::StableHash;
+    use rustc_middle::ty::TypingEnv;
+    use rustc_middle::ty::layout::{LayoutCx, LayoutOf};
+    use rustc_type_ir::TypeVisitableExt;
+    if ty.has_param() || ty.has_escaping_bound_vars() || ty.has_infer() {
+        return;
+    }
+    let typing_env = TypingEnv::fully_monomorphized();
+    let lcx = LayoutCx::new(tcx, typing_env);
+    if let Ok(layout) = lcx.layout_of(ty) {
+        layout.layout.stable_hash(hcx, hasher);
+        ty.needs_drop(tcx, typing_env).stable_hash(hcx, hasher);
+        tcx.type_is_copy_modulo_regions(typing_env, ty).stable_hash(hcx, hasher);
+        ty.is_freeze(tcx, typing_env).stable_hash(hcx, hasher);
+        ty.is_unpin(tcx, typing_env).stable_hash(hcx, hasher);
+    }
+}
+
+fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
+    use rustc_data_structures::fingerprint::Fingerprint;
+    use rustc_data_structures::fx::FxHashSet;
+    use rustc_data_structures::stable_hash::{StableHash, StableHasher};
+    use rustc_hir::def::DefKind;
+    use rustc_hir::def_id::{CRATE_DEF_ID, DefPathHash, LOCAL_CRATE, LocalDefId};
+    use rustc_middle::middle::exported_symbols::ExportedSymbol;
+    use rustc_middle::ty::{self, Instance};
+    use rustc_type_ir::TypeVisitable;
+
+    if std::env::var("NANORUST_API_DIGEST").as_deref() == Ok("0") {
+        return;
+    }
+    if tcx.sess.opts.test
+        || tcx.crate_types().is_empty()
+        || !tcx.crate_types().iter().all(|kind| *kind == rustc_structures::CrateType::Rlib)
+        || tcx.crate_name(LOCAL_CRATE).as_str() == "build_script_build"
+    {
+        return;
+    }
+    let path = match tcx.output_filenames(()).path(OutputType::Metadata) {
+        rustc_session::config::OutFileName::Real(path) => path.with_extension("nrapi"),
+        rustc_session::config::OutFileName::Stdout => return,
+    };
+
+    let mut digest = [0u8; 32];
+    tcx.with_stable_hashing_context(|mut hcx| {
+        hcx.while_hashing_spans(false, |hcx| {
+            let mut entries: Vec<(u8, u64, u64, Fingerprint)> = Vec::new();
+            let mut worklist: Vec<LocalDefId> = Vec::new();
+            let mut visited: FxHashSet<LocalDefId> = FxHashSet::default();
+            let push_local = |local: LocalDefId, wl: &mut Vec<LocalDefId>, vis: &mut FxHashSet<LocalDefId>| {
+                if vis.insert(local) {
+                    wl.push(local);
+                }
+            };
+
+            let mut header = StableHasher::new();
+            b"nanorust-public-api-v1".stable_hash(hcx, &mut header);
+            tcx.stable_crate_id(LOCAL_CRATE).as_u64().stable_hash(hcx, &mut header);
+            tcx.sess.opts.dep_tracking_hash(false).as_u64().stable_hash(hcx, &mut header);
+            tcx.sess.cfg_version.stable_hash(hcx, &mut header);
+            let mut upstream: Vec<(u64, u128)> = tcx
+                .crates(())
+                .iter()
+                .map(|krate| (tcx.stable_crate_id(*krate).as_u64(), tcx.crate_hash(*krate).as_u128()))
+                .collect();
+            upstream.sort_unstable();
+            upstream.stable_hash(hcx, &mut header);
+            if let Some(info) = tcx.lower_to_hir(CRATE_DEF_ID).as_owner() {
+                info.attrs.map.stable_hash(hcx, &mut header);
+            }
+            let mut lang_items: Vec<(u32, DefPathHash)> = tcx
+                .lang_items()
+                .iter()
+                .filter(|(_, def)| def.is_local())
+                .map(|(item, def)| (item as u32, tcx.def_path_hash(def)))
+                .collect();
+            lang_items.sort_unstable();
+            lang_items.stable_hash(hcx, &mut header);
+            let mut diag_items: Vec<(&str, DefPathHash)> = tcx
+                .diagnostic_items(LOCAL_CRATE)
+                .name_to_id
+                .iter()
+                .map(|(sym, def)| (sym.as_str(), tcx.def_path_hash(*def)))
+                .collect();
+            diag_items.sort_unstable();
+            diag_items.stable_hash(hcx, &mut header);
+
+            let mut export_fps: Vec<Fingerprint> = Vec::new();
+            for &(sym, info) in tcx
+                .exported_non_generic_symbols(LOCAL_CRATE)
+                .iter()
+                .chain(tcx.exported_generic_symbols(LOCAL_CRATE).iter())
+            {
+                let mut sh = StableHasher::new();
+                sym.stable_hash(hcx, &mut sh);
+                info.stable_hash(hcx, &mut sh);
+                export_fps.push(sh.finish::<Fingerprint>());
+                match sym {
+                    ExportedSymbol::NonGeneric(def) | ExportedSymbol::ThreadLocalShim(def) => {
+                        if let Some(local) = def.as_local() {
+                            push_local(local, &mut worklist, &mut visited);
+                        }
+                    }
+                    ExportedSymbol::Generic(def, args) => {
+                        if let Some(local) = def.as_local() {
+                            push_local(local, &mut worklist, &mut visited);
+                        }
+                        let mut col = ApiDefCollector { out: Vec::new() };
+                        args.visit_with(&mut col);
+                        for local in col.out {
+                            push_local(local, &mut worklist, &mut visited);
+                        }
+                    }
+                    ExportedSymbol::DropGlue(ty) | ExportedSymbol::AsyncDropGlueCtorShim(ty) | ExportedSymbol::AsyncDropGlue(_, ty) => {
+                        let mut col = ApiDefCollector { out: Vec::new() };
+                        ty.visit_with(&mut col);
+                        for local in col.out {
+                            push_local(local, &mut worklist, &mut visited);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            export_fps.sort_unstable();
+            export_fps.stable_hash(hcx, &mut header);
+            entries.push((0, 0, 0, header.finish::<Fingerprint>()));
+
+            push_local(CRATE_DEF_ID, &mut worklist, &mut visited);
+            let reachable = tcx.reachable_set(());
+            for &local in reachable.to_sorted(hcx, false) {
+                push_local(local, &mut worklist, &mut visited);
+            }
+            let mut hir_owners: FxHashSet<LocalDefId> = FxHashSet::default();
+            for owner in tcx.hir_crate_items(()).owners() {
+                let local = owner.def_id;
+                hir_owners.insert(local);
+                let def_id = local.to_def_id();
+                match tcx.def_kind(local) {
+                    DefKind::Macro(_) | DefKind::ForeignMod | DefKind::GlobalAsm | DefKind::Trait | DefKind::TraitAlias => {
+                        push_local(local, &mut worklist, &mut visited);
+                    }
+                    DefKind::Impl { .. } if tcx.impl_opt_trait_ref(def_id).is_some() => {
+                        push_local(local, &mut worklist, &mut visited);
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut collector = ApiDefCollector { out: Vec::new() };
+            while let Some(local) = worklist.pop() {
+                let def_id = local.to_def_id();
+                let kind = tcx.def_kind(def_id);
+                let dph = tcx.def_path_hash(def_id);
+                let (dph_hi, dph_lo) = dph.0.split();
+                let mut h = StableHasher::new();
+                dph.stable_hash(hcx, &mut h);
+                kind.stable_hash(hcx, &mut h);
+                if api_def_has_visibility(kind) {
+                    tcx.visibility(def_id).stable_hash(hcx, &mut h);
+                }
+                if hir_owners.contains(&local)
+                    && let Some(info) = tcx.lower_to_hir(local).as_owner()
+                {
+                    info.attrs.get(rustc_hir::ItemLocalId::ZERO).stable_hash(hcx, &mut h);
+                }
+
+                collector.out.clear();
+                match kind {
+                    DefKind::Mod => {
+                        let mut children: Vec<(&str, Fingerprint)> = Vec::new();
+                        for child in tcx.module_children_local(local) {
+                            let is_macro = matches!(child.res, rustc_hir::def::Res::Def(DefKind::Macro(_), _));
+                            if !child.vis.is_public() && !is_macro {
+                                continue;
+                            }
+                            let mut ch = StableHasher::new();
+                            child.ident.name.stable_hash(hcx, &mut ch);
+                            child.res.stable_hash(hcx, &mut ch);
+                            child.vis.stable_hash(hcx, &mut ch);
+                            child.reexport_chain.stable_hash(hcx, &mut ch);
+                            children.push((child.ident.name.as_str(), ch.finish::<Fingerprint>()));
+                            if let rustc_hir::def::Res::Def(_, target) = child.res
+                                && let Some(child_local) = target.as_local()
+                            {
+                                collector.out.push(child_local);
+                            }
+                        }
+                        children.sort_unstable();
+                        children.stable_hash(hcx, &mut h);
+                    }
+                    DefKind::Struct | DefKind::Enum | DefKind::Union => {
+                        tcx.generics_of(def_id).stable_hash(hcx, &mut h);
+                        let penv = tcx.param_env(def_id);
+                        penv.stable_hash(hcx, &mut h);
+                        penv.visit_with(&mut collector);
+                        let raw_ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+                        raw_ty.stable_hash(hcx, &mut h);
+                        raw_ty.visit_with(&mut collector);
+                        let adt = tcx.adt_def(def_id);
+                        adt.repr().stable_hash(hcx, &mut h);
+                        adt.flags().stable_hash(hcx, &mut h);
+                        for variant in adt.variants() {
+                            variant.name.stable_hash(hcx, &mut h);
+                            variant.discr.stable_hash(hcx, &mut h);
+                            variant.ctor_kind().stable_hash(hcx, &mut h);
+                            for field in &variant.fields {
+                                field.name.stable_hash(hcx, &mut h);
+                                field.vis.stable_hash(hcx, &mut h);
+                                let fty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+                                fty.stable_hash(hcx, &mut h);
+                                fty.visit_with(&mut collector);
+                            }
+                        }
+                        if !tcx.generics_of(def_id).requires_monomorphization(tcx) {
+                            api_hash_layout(tcx, raw_ty, hcx, &mut h);
+                        }
+                        for &imp in tcx.inherent_impls(def_id) {
+                            if let Some(imp_local) = imp.as_local() {
+                                collector.out.push(imp_local);
+                            }
+                        }
+                    }
+                    DefKind::TyAlias => {
+                        tcx.generics_of(def_id).stable_hash(hcx, &mut h);
+                        let penv = tcx.param_env(def_id);
+                        penv.stable_hash(hcx, &mut h);
+                        penv.visit_with(&mut collector);
+                        if api_def_has_type_of(tcx, def_id) {
+                            let ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+                            ty.stable_hash(hcx, &mut h);
+                            ty.visit_with(&mut collector);
+                        }
+                    }
+                    DefKind::ForeignTy => {
+                        for &imp in tcx.inherent_impls(def_id) {
+                            if let Some(imp_local) = imp.as_local() {
+                                collector.out.push(imp_local);
+                            }
+                        }
+                    }
+                    DefKind::OpaqueTy | DefKind::AssocTy => {
+                        tcx.generics_of(def_id).stable_hash(hcx, &mut h);
+                        let penv = tcx.param_env(def_id);
+                        penv.stable_hash(hcx, &mut h);
+                        penv.visit_with(&mut collector);
+                        if kind == DefKind::OpaqueTy || matches!(tcx.associated_item(def_id).container, ty::AssocContainer::Trait) {
+                            tcx.explicit_item_bounds(def_id).skip_binder().stable_hash(hcx, &mut h);
+                            for &(clause, _) in tcx.explicit_item_bounds(def_id).skip_binder() {
+                                clause.visit_with(&mut collector);
+                            }
+                        }
+                        if api_def_has_type_of(tcx, def_id) {
+                            let ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+                            ty.stable_hash(hcx, &mut h);
+                            ty.visit_with(&mut collector);
+                            if kind == DefKind::OpaqueTy && !tcx.generics_of(def_id).requires_monomorphization(tcx) {
+                                api_hash_layout(tcx, ty, hcx, &mut h);
+                            }
+                        }
+                    }
+                    DefKind::Trait | DefKind::TraitAlias => {
+                        tcx.generics_of(def_id).stable_hash(hcx, &mut h);
+                        let penv = tcx.param_env(def_id);
+                        penv.stable_hash(hcx, &mut h);
+                        penv.visit_with(&mut collector);
+                        if kind == DefKind::Trait {
+                            tcx.trait_def(def_id).stable_hash(hcx, &mut h);
+                            for item in tcx.associated_items(def_id).in_definition_order() {
+                                item.stable_hash(hcx, &mut h);
+                                if let Some(item_local) = item.def_id.as_local() {
+                                    collector.out.push(item_local);
+                                }
+                            }
+                            for &imp in tcx.inherent_impls(def_id) {
+                                if let Some(imp_local) = imp.as_local() {
+                                    collector.out.push(imp_local);
+                                }
+                            }
+                        }
+                    }
+                    DefKind::Impl { .. } => {
+                        tcx.generics_of(def_id).stable_hash(hcx, &mut h);
+                        let penv = tcx.param_env(def_id);
+                        penv.stable_hash(hcx, &mut h);
+                        penv.visit_with(&mut collector);
+                        let self_ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+                        self_ty.stable_hash(hcx, &mut h);
+                        self_ty.visit_with(&mut collector);
+                        let is_trait_impl = if let Some(trait_ref) = tcx.impl_opt_trait_ref(def_id) {
+                            let tref = trait_ref.instantiate_identity().skip_normalization();
+                            tref.stable_hash(hcx, &mut h);
+                            tref.visit_with(&mut collector);
+                            tcx.impl_polarity(def_id).stable_hash(hcx, &mut h);
+                            tcx.defaultness(def_id).stable_hash(hcx, &mut h);
+                            true
+                        } else {
+                            false
+                        };
+                        for item in tcx.associated_items(def_id).in_definition_order() {
+                            let Some(item_local) = item.def_id.as_local() else {
+                                continue;
+                            };
+                            let exposed = is_trait_impl || tcx.visibility(item.def_id).is_public() || reachable.contains(&item_local);
+                            if exposed {
+                                item.stable_hash(hcx, &mut h);
+                                collector.out.push(item_local);
+                            }
+                        }
+                    }
+                    DefKind::Fn | DefKind::AssocFn => {
+                        let generics = tcx.generics_of(def_id);
+                        generics.stable_hash(hcx, &mut h);
+                        let penv = tcx.param_env(def_id);
+                        penv.stable_hash(hcx, &mut h);
+                        penv.visit_with(&mut collector);
+                        let sig = tcx.fn_sig(def_id).instantiate_identity().skip_normalization();
+                        sig.stable_hash(hcx, &mut h);
+                        sig.visit_with(&mut collector);
+                        tcx.codegen_fn_attrs(def_id).stable_hash(hcx, &mut h);
+                        let is_mono = !generics.requires_monomorphization(tcx);
+                        let in_trait =
+                            kind == DefKind::AssocFn && matches!(tcx.associated_item(def_id).container, ty::AssocContainer::Trait);
+                        let has_body = !in_trait || tcx.defaultness(def_id).has_value();
+                        if is_mono && has_body && !in_trait && tcx.intrinsic(def_id).is_none() && tcx.is_mir_available(def_id) {
+                            tcx.symbol_name(Instance::mono(tcx, def_id)).name.stable_hash(hcx, &mut h);
+                        }
+                        let is_const = tcx.is_const_fn(def_id);
+                        let needs_body =
+                            !tcx.is_foreign_item(def_id) && (!is_mono || tcx.cross_crate_inlinable(def_id) || is_const || in_trait);
+                        if needs_body && has_body {
+                            if hir_owners.contains(&local)
+                                && let Some(info) = tcx.lower_to_hir(local).as_owner()
+                            {
+                                info.node().stable_hash(hcx, &mut h);
+                                info.attrs.map.stable_hash(hcx, &mut h);
+                                info.nodes.bodies.stable_hash(hcx, &mut h);
+                            }
+                            if tcx.is_mir_available(def_id) {
+                                let mir = tcx.optimized_mir(def_id);
+                                mir.stable_hash(hcx, &mut h);
+                                mir.visit_with(&mut collector);
+                            }
+                            if is_const && tcx.is_mir_available(def_id) {
+                                let mir = tcx.mir_for_ctfe(def_id);
+                                mir.stable_hash(hcx, &mut h);
+                                mir.visit_with(&mut collector);
+                            }
+                        }
+                    }
+                    DefKind::Const | DefKind::AssocConst | DefKind::AnonConst => {
+                        let generics = tcx.generics_of(def_id);
+                        generics.stable_hash(hcx, &mut h);
+                        tcx.param_env(def_id).stable_hash(hcx, &mut h);
+                        if api_def_has_type_of(tcx, def_id) {
+                            let ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+                            ty.stable_hash(hcx, &mut h);
+                            ty.visit_with(&mut collector);
+                        }
+                        let in_trait =
+                            kind == DefKind::AssocConst && matches!(tcx.associated_item(def_id).container, ty::AssocContainer::Trait);
+                        let has_value = !in_trait || tcx.defaultness(def_id).has_value();
+                        if has_value {
+                            if hir_owners.contains(&local)
+                                && let Some(info) = tcx.lower_to_hir(local).as_owner()
+                            {
+                                info.node().stable_hash(hcx, &mut h);
+                                info.attrs.map.stable_hash(hcx, &mut h);
+                                info.nodes.bodies.stable_hash(hcx, &mut h);
+                            }
+                            if !generics.requires_monomorphization(tcx)
+                                && matches!(kind, DefKind::Const | DefKind::AssocConst)
+                                && let Ok(val) = tcx.const_eval_poly(def_id)
+                            {
+                                val.stable_hash(hcx, &mut h);
+                            } else if tcx.is_mir_available(def_id) {
+                                let mir = tcx.mir_for_ctfe(def_id);
+                                mir.stable_hash(hcx, &mut h);
+                                mir.visit_with(&mut collector);
+                            }
+                        }
+                    }
+                    DefKind::Static { nested: false, .. } => {
+                        let ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+                        ty.stable_hash(hcx, &mut h);
+                        ty.visit_with(&mut collector);
+                        tcx.codegen_fn_attrs(def_id).stable_hash(hcx, &mut h);
+                        tcx.symbol_name(Instance::mono(tcx, def_id)).name.stable_hash(hcx, &mut h);
+                        if hir_owners.contains(&local)
+                            && let Some(info) = tcx.lower_to_hir(local).as_owner()
+                        {
+                            info.node().stable_hash(hcx, &mut h);
+                            info.attrs.map.stable_hash(hcx, &mut h);
+                            info.nodes.bodies.stable_hash(hcx, &mut h);
+                        }
+                        if !tcx.is_foreign_item(def_id)
+                            && let Ok(alloc) = tcx.eval_static_initializer(def_id)
+                        {
+                            alloc.inner().stable_hash(hcx, &mut h);
+                        }
+                    }
+                    DefKind::Closure | DefKind::SyntheticCoroutineBody => {
+                        let generics = tcx.generics_of(def_id);
+                        generics.stable_hash(hcx, &mut h);
+                        if (generics.requires_monomorphization(tcx) || tcx.cross_crate_inlinable(def_id)) && tcx.is_mir_available(def_id) {
+                            let mir = tcx.optimized_mir(def_id);
+                            mir.stable_hash(hcx, &mut h);
+                            mir.visit_with(&mut collector);
+                        }
+                    }
+                    DefKind::Ctor(..) | DefKind::Variant | DefKind::Field => {
+                        if api_def_has_type_of(tcx, def_id) {
+                            let ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+                            ty.stable_hash(hcx, &mut h);
+                            ty.visit_with(&mut collector);
+                        }
+                    }
+                    _ => {
+                        if hir_owners.contains(&local)
+                            && let Some(info) = tcx.lower_to_hir(local).as_owner()
+                        {
+                            info.node().stable_hash(hcx, &mut h);
+                            info.attrs.map.stable_hash(hcx, &mut h);
+                            info.nodes.bodies.stable_hash(hcx, &mut h);
+                        }
+                    }
+                }
+                for next in collector.out.drain(..) {
+                    push_local(next, &mut worklist, &mut visited);
+                }
+                entries.push((1, dph_hi.as_u64(), dph_lo.as_u64(), h.finish::<Fingerprint>()));
+            }
+
+            entries.sort_unstable();
+            let mut h1 = StableHasher::new();
+            let mut h2 = StableHasher::new();
+            1u8.stable_hash(hcx, &mut h1);
+            2u8.stable_hash(hcx, &mut h2);
+            for (tag, hi, lo, fp) in &entries {
+                tag.stable_hash(hcx, &mut h1);
+                hi.stable_hash(hcx, &mut h1);
+                lo.stable_hash(hcx, &mut h1);
+                fp.stable_hash(hcx, &mut h1);
+                fp.stable_hash(hcx, &mut h2);
+                lo.stable_hash(hcx, &mut h2);
+                hi.stable_hash(hcx, &mut h2);
+                tag.stable_hash(hcx, &mut h2);
+            }
+            let f1 = h1.finish::<Fingerprint>().to_le_bytes();
+            let f2 = h2.finish::<Fingerprint>().to_le_bytes();
+            digest[..16].copy_from_slice(&f1);
+            digest[16..].copy_from_slice(&f2);
+        });
+    });
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let stamp = nanos ^ ((std::process::id() as u128) << 96);
+    let mut payload = [0u8; 56];
+    payload[..8].copy_from_slice(NRAPI_MAGIC);
+    payload[8..40].copy_from_slice(&digest);
+    payload[40..56].copy_from_slice(&stamp.to_le_bytes());
+    let tmp = path.with_extension(format!("nrapi.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, payload).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 pub fn with_crate_pool<'tcx, T>(tcx: TyCtxt<'tcx>, f: impl FnOnce() -> T) -> T {
+    tcx.dep_graph.with_ignore(|| write_public_api_digest(tcx));
     let pool = CachePool::new(tcx);
     let crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
     let ptr = (&pool as *const CachePool<'tcx>).cast::<()>();

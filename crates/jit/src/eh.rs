@@ -160,6 +160,27 @@ pub extern "C" fn jit_abort_hook() -> ! {
     jit_panic_hook(msg.as_ptr(), msg.len())
 }
 
+pub extern "C" fn jit_standalone_panic_hook(msg_ptr: *const u8, msg_len: usize) -> ! {
+    let msg = read_message(msg_ptr, msg_len, "standalone panic");
+    let buf = TRAP_STATE.with(|state| {
+        if state.active.replace(false) {
+            *state.message.borrow_mut() = msg.clone();
+            Some(state.buf.get() as *mut u8)
+        } else {
+            None
+        }
+    });
+    match buf {
+        Some(buf) => unsafe { siglongjmp(buf, 1) },
+        None => std::process::exit(101),
+    }
+}
+
+pub extern "C" fn jit_standalone_abort_hook() -> ! {
+    let msg = b"standalone panic";
+    jit_standalone_panic_hook(msg.as_ptr(), msg.len())
+}
+
 pub extern "C-unwind" fn jit_unwind_hook(msg_ptr: *const u8, msg_len: usize) -> ! {
     std::panic::resume_unwind(Box::new(read_message(msg_ptr, msg_len, "panic")))
 }

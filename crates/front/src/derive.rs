@@ -21,7 +21,7 @@ struct VariantSpec {
 }
 
 pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<String>)]>) -> Option<String> {
-    if !source.contains("derive") {
+    if !source.contains("#[derive") && !source.contains("derive(") {
         return None;
     }
     let ast = &file.ast;
@@ -66,19 +66,28 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
         }
         let name = tok_text(source, file, kw_tok + 1).to_string();
         let generics = parse_generics(source, file, node as u32);
+        let standalone = crate::macros::is_standalone_mode(source, cfg);
         let has_copy = traits.iter().any(|t| t == "Copy");
         let mut generated = String::with_capacity(256);
         if kind == N::ItemStruct {
             let fields = parse_struct_fields(source, file, &src, cfg, node as u32);
             for tr in &traits {
-                emit_struct_derive(&mut generated, tr, &name, &generics, &fields, has_copy);
+                if standalone {
+                    emit_standalone_struct_derive(&mut generated, tr, &name, &generics, &fields);
+                } else {
+                    emit_struct_derive(&mut generated, tr, &name, &generics, &fields, has_copy);
+                }
             }
         } else if kind == N::ItemEnum {
             let variants = parse_enum_variants(source, file, &src, cfg, node as u32);
             for tr in &traits {
-                emit_enum_derive(&mut generated, tr, &name, &generics, &variants, has_copy);
+                if standalone {
+                    emit_standalone_enum_derive(&mut generated, tr, &name, &generics, &variants);
+                } else {
+                    emit_enum_derive(&mut generated, tr, &name, &generics, &variants, has_copy);
+                }
             }
-        } else {
+        } else if !standalone {
             for tr in &traits {
                 match tr.as_str() {
                     "Copy" => {
@@ -1114,6 +1123,167 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
             }
             out.push_str(&format!(
                 "{hdr} {{ fn fmt(&self, __f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ match self {{ {} }} }} }}\n",
+                arms.join(", ")
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn emit_standalone_struct_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSpec, fields: &FieldsShape) {
+    match tr {
+        "PartialEq" => {
+            let hdr = impl_header(generics, "crate::__sa_rt::SaEq", name, "crate::__sa_rt::SaEq");
+            let body = match fields {
+                FieldsShape::Unit | FieldsShape::Tuple(0) => "true".to_string(),
+                FieldsShape::Named(fs) if fs.is_empty() => "true".to_string(),
+                FieldsShape::Tuple(n) => (0..*n)
+                    .map(|i| format!("crate::__sa_rt::SaEq::sa_eq(&self.{i}, &other.{i})"))
+                    .collect::<Vec<_>>()
+                    .join(" && "),
+                FieldsShape::Named(fs) => fs
+                    .iter()
+                    .map(|f| format!("crate::__sa_rt::SaEq::sa_eq(&self.{f}, &other.{f})"))
+                    .collect::<Vec<_>>()
+                    .join(" && "),
+            };
+            out.push_str(&format!("{hdr} {{ fn sa_eq(&self, other: &Self) -> bool {{ {body} }} }}\n"));
+        }
+        "Debug" => {
+            let hdr = impl_header(generics, "crate::__sa_rt::SaDebug", name, "crate::__sa_rt::SaDebug");
+            let body = match fields {
+                FieldsShape::Unit | FieldsShape::Tuple(0) => format!("__out.push_str({name:?});"),
+                FieldsShape::Named(fs) if fs.is_empty() => format!("__out.push_str({name:?});"),
+                FieldsShape::Tuple(n) => {
+                    let mut s = format!("__out.push_str({:?}); ", format!("{name}("));
+                    for i in 0..*n {
+                        if i > 0 {
+                            s.push_str("__out.push_str(\", \"); ");
+                        }
+                        s.push_str(&format!("crate::__sa_rt::SaDebug::sa_fmt_debug(&self.{i}, __out); "));
+                    }
+                    s.push_str("__out.push(')');");
+                    s
+                }
+                FieldsShape::Named(fs) => {
+                    let mut s = format!("__out.push_str({:?}); ", format!("{name} {{ "));
+                    for (idx, f) in fs.iter().enumerate() {
+                        if idx > 0 {
+                            s.push_str("__out.push_str(\", \"); ");
+                        }
+                        s.push_str(&format!("__out.push_str({:?}); ", format!("{f}: ")));
+                        s.push_str(&format!("crate::__sa_rt::SaDebug::sa_fmt_debug(&self.{f}, __out); "));
+                    }
+                    s.push_str("__out.push_str(\" }\");");
+                    s
+                }
+            };
+            out.push_str(&format!(
+                "{hdr} {{ fn sa_fmt_debug(&self, __out: &mut crate::__sa_rt::String) {{ {body} }} }}\n"
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn emit_standalone_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    match tr {
+        "PartialEq" => {
+            let hdr = impl_header(generics, "crate::__sa_rt::SaEq", name, "crate::__sa_rt::SaEq");
+            let mut arms = Vec::new();
+            for v in variants {
+                match &v.fields {
+                    FieldsShape::Unit => {
+                        arms.push(format!("(Self::{0}, Self::{0}) => true", v.name));
+                    }
+                    FieldsShape::Tuple(0) => {
+                        arms.push(format!("(Self::{0}(), Self::{0}()) => true", v.name));
+                    }
+                    FieldsShape::Named(fs) if fs.is_empty() => {
+                        arms.push(format!("(Self::{0} {{}}, Self::{0} {{}}) => true", v.name));
+                    }
+                    FieldsShape::Tuple(n) => {
+                        let lp: Vec<String> = (0..*n).map(|i| format!("__l{i}")).collect();
+                        let rp: Vec<String> = (0..*n).map(|i| format!("__r{i}")).collect();
+                        let checks: Vec<String> = (0..*n).map(|i| format!("crate::__sa_rt::SaEq::sa_eq(__l{i}, __r{i})")).collect();
+                        arms.push(format!(
+                            "(Self::{0}({1}), Self::{0}({2})) => {3}",
+                            v.name,
+                            lp.join(", "),
+                            rp.join(", "),
+                            checks.join(" && ")
+                        ));
+                    }
+                    FieldsShape::Named(fs) => {
+                        let lp: Vec<String> = fs.iter().map(|f| format!("{f}: __l_{f}")).collect();
+                        let rp: Vec<String> = fs.iter().map(|f| format!("{f}: __r_{f}")).collect();
+                        let checks: Vec<String> = fs
+                            .iter()
+                            .map(|f| format!("crate::__sa_rt::SaEq::sa_eq(__l_{f}, __r_{f})"))
+                            .collect();
+                        arms.push(format!(
+                            "(Self::{0} {{ {1} }}, Self::{0} {{ {2} }}) => {3}",
+                            v.name,
+                            lp.join(", "),
+                            rp.join(", "),
+                            checks.join(" && ")
+                        ));
+                    }
+                }
+            }
+            if variants.len() > 1 {
+                arms.push("_ => false".to_string());
+            }
+            let body = if arms.is_empty() {
+                "true".to_string()
+            } else {
+                format!("match (self, other) {{ {} }}", arms.join(", "))
+            };
+            out.push_str(&format!("{hdr} {{ fn sa_eq(&self, other: &Self) -> bool {{ {body} }} }}\n"));
+        }
+        "Debug" => {
+            let hdr = impl_header(generics, "crate::__sa_rt::SaDebug", name, "crate::__sa_rt::SaDebug");
+            let mut arms = Vec::new();
+            for v in variants {
+                match &v.fields {
+                    FieldsShape::Unit => {
+                        arms.push(format!("Self::{} => __out.push_str({:?})", v.name, v.name));
+                    }
+                    FieldsShape::Tuple(0) => {
+                        arms.push(format!("Self::{}() => __out.push_str({:?})", v.name, v.name));
+                    }
+                    FieldsShape::Named(fs) if fs.is_empty() => {
+                        arms.push(format!("Self::{} {{}} => __out.push_str({:?})", v.name, v.name));
+                    }
+                    FieldsShape::Tuple(n) => {
+                        let pats: Vec<String> = (0..*n).map(|i| format!("__f{i}")).collect();
+                        let mut body = format!("__out.push_str({:?}); ", format!("{}(", v.name));
+                        for i in 0..*n {
+                            if i > 0 {
+                                body.push_str("__out.push_str(\", \"); ");
+                            }
+                            body.push_str(&format!("crate::__sa_rt::SaDebug::sa_fmt_debug(__f{i}, __out); "));
+                        }
+                        body.push_str("__out.push(')');");
+                        arms.push(format!("Self::{}({}) => {{ {body} }}", v.name, pats.join(", ")));
+                    }
+                    FieldsShape::Named(fs) => {
+                        let pats: Vec<String> = fs.iter().map(|f| format!("{f}: __f_{f}")).collect();
+                        let mut body = format!("__out.push_str({:?}); ", format!("{} {{ ", v.name));
+                        for (idx, f) in fs.iter().enumerate() {
+                            if idx > 0 {
+                                body.push_str("__out.push_str(\", \"); ");
+                            }
+                            body.push_str(&format!("__out.push_str({:?}); ", format!("{f}: ")));
+                            body.push_str(&format!("crate::__sa_rt::SaDebug::sa_fmt_debug(__f_{f}, __out); "));
+                        }
+                        body.push_str("__out.push_str(\" }\");");
+                        arms.push(format!("Self::{} {{ {} }} => {{ {body} }}", v.name, pats.join(", ")));
+                    }
+                }
+            }
+            out.push_str(&format!(
+                "{hdr} {{ fn sa_fmt_debug(&self, __out: &mut crate::__sa_rt::String) {{ match self {{ {} }} }} }}\n",
                 arms.join(", ")
             ));
         }

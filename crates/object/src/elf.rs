@@ -1,4 +1,22 @@
-use crate::{Arch, Binding, Definition, Object, ObjectError, Out, RelocKind, SectionKind, StringTable, SymbolKind, Visibility, align_up};
+use crate::{
+    Arch, Binding, Definition, Object, ObjectError, ParallelRunner, RelocKind, SectionKind, StringTable, SymbolKind, Visibility, align_up,
+};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const PARALLEL_ELF_MIN_BYTES: usize = 128 * 1024;
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut u8);
+
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
+
+impl SendMutPtr {
+    #[inline(always)]
+    fn as_ptr(self) -> *mut u8 {
+        self.0
+    }
+}
 
 const HEADER_SIZE_BYTES: u64 = 64;
 const SECTION_HEADER_SIZE_BYTES: u64 = 64;
@@ -135,6 +153,8 @@ struct ElfScratch {
     section_names: Vec<u32>,
     headers: Vec<Header>,
     bodies: Vec<BodyKind>,
+    heavy_bodies: Vec<usize>,
+    light_bodies: Vec<usize>,
     strings: StringTable,
 }
 
@@ -152,7 +172,30 @@ impl ElfScratch {
             section_names: Vec::new(),
             headers: Vec::new(),
             bodies: Vec::new(),
+            heavy_bodies: Vec::new(),
+            light_bodies: Vec::new(),
             strings: StringTable::new(),
+        }
+    }
+
+    fn trim_large(&mut self) {
+        if self.strings.bytes.capacity() > 4 * 1024 * 1024 {
+            self.strings = StringTable::new();
+        }
+        if self.headers.capacity() > 16384 {
+            self.headers = Vec::new();
+            self.bodies = Vec::new();
+            self.heavy_bodies = Vec::new();
+            self.light_bodies = Vec::new();
+            self.symbol_order = Vec::new();
+            self.symbol_index = Vec::new();
+            self.symbol_names = Vec::new();
+            self.section_index = Vec::new();
+            self.rela_index = Vec::new();
+            self.section_names = Vec::new();
+            self.group_counts = Vec::new();
+            self.group_offsets = Vec::new();
+            self.group_members = Vec::new();
         }
     }
 
@@ -190,7 +233,7 @@ pub(crate) fn section_type_flags(object: &Object, kind: SectionKind) -> (u32, u6
 }
 
 pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
-    write_with_overlay(object, &[], &[], &[])
+    write_with_overlay_borrowed(object, &[], &[], &[], &[], 1, None)
 }
 
 pub(crate) fn write_with_overlay(
@@ -199,20 +242,47 @@ pub(crate) fn write_with_overlay(
     extra_symbols: &[crate::Symbol],
     extra_groups: &[crate::Group],
 ) -> Result<Vec<u8>, ObjectError> {
+    write_with_overlay_borrowed(object, extra_sections, extra_symbols, extra_groups, &[], 1, None)
+}
+
+pub(crate) fn write_with_overlay_borrowed(
+    object: &Object,
+    extra_sections: &[crate::Section],
+    extra_symbols: &[crate::Symbol],
+    extra_groups: &[crate::Group],
+    borrowed: &[Option<&[u8]>],
+    threads: usize,
+    run_parallel: Option<ParallelRunner<'_>>,
+) -> Result<Vec<u8>, ObjectError> {
     std::thread_local! {
         static ELF_SCRATCH: std::cell::RefCell<ElfScratch> = std::cell::RefCell::new(ElfScratch::new());
     }
     ELF_SCRATCH.with(|cell| {
         let mut s = cell.borrow_mut();
-        write_with_scratch(object, extra_sections, extra_symbols, extra_groups, &mut s)
+        let res = write_with_scratch(
+            object,
+            extra_sections,
+            extra_symbols,
+            extra_groups,
+            borrowed,
+            threads,
+            run_parallel,
+            &mut s,
+        );
+        s.trim_large();
+        res
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_with_scratch(
     object: &Object,
     extra_sections: &[crate::Section],
     extra_symbols: &[crate::Symbol],
     extra_groups: &[crate::Group],
+    borrowed: &[Option<&[u8]>],
+    threads: usize,
+    run_parallel: Option<ParallelRunner<'_>>,
     s: &mut ElfScratch,
 ) -> Result<Vec<u8>, ObjectError> {
     let base_secs = object.sections.len();
@@ -226,6 +296,22 @@ fn write_with_scratch(
             &object.sections[i]
         } else {
             &extra_sections[i - base_secs]
+        }
+    };
+    let sec_bytes = |i: usize| -> &[u8] {
+        if i < borrowed.len()
+            && let Some(slice) = borrowed[i]
+        {
+            return slice;
+        }
+        sec_at(i).bytes.as_slice()
+    };
+    let sec_size = |i: usize| -> u64 {
+        let sec = sec_at(i);
+        if sec.kind.is_zero_fill() {
+            sec.zero_fill_bytes
+        } else {
+            sec_bytes(i).len() as u64
         }
     };
     let sym_at = |i: usize| -> &crate::Symbol {
@@ -344,7 +430,7 @@ fn write_with_scratch(
     let strtab_index = next;
     let section_count = next + 1;
 
-    let est_entries = sec_len.saturating_mul(2).saturating_add(sym_len).saturating_add(8);
+    let est_entries = sym_len.saturating_add(32).min(sec_len.saturating_add(sym_len).saturating_add(8));
     s.strings.reset(name_bytes, est_entries);
     s.section_names.clear();
     s.section_names.resize(sec_len, 0);
@@ -413,10 +499,25 @@ fn write_with_scratch(
         {
             flags |= SHF_EXCLUDE;
         }
+        let name_bytes = section.name.as_bytes();
+        let unique_sec = match section.kind {
+            SectionKind::Text => name_bytes.starts_with(b".text."),
+            SectionKind::ReadOnly => name_bytes.starts_with(b".rodata."),
+            SectionKind::ReadOnlyRelocated => name_bytes.starts_with(b".data.rel.ro."),
+            SectionKind::Data => name_bytes.starts_with(b".data."),
+            SectionKind::ZeroFill => name_bytes.starts_with(b".bss."),
+            _ => false,
+        };
         let name = if section.relocations.is_empty() {
-            s.strings.add(section.name.as_bytes())
+            if unique_sec {
+                s.strings.append_raw_prefixed(b"", name_bytes)
+            } else {
+                s.strings.add(name_bytes)
+            }
+        } else if unique_sec {
+            s.strings.append_raw_prefixed(b".rela", name_bytes) + 5
         } else {
-            s.strings.add_prefixed_with_suffix(b".rela", section.name.as_bytes()) + 5
+            s.strings.add_prefixed_with_suffix(b".rela", name_bytes) + 5
         };
         s.section_names[index] = name;
         let body = if section.kind.is_zero_fill() {
@@ -429,7 +530,7 @@ fn write_with_scratch(
             kind,
             flags,
             offset: 0,
-            size: section.size_bytes(),
+            size: sec_size(index),
             link: 0,
             info: 0,
             align: section.align_bytes,
@@ -484,20 +585,25 @@ fn write_with_scratch(
     if s.symbol_names.capacity() < s.symbol_order.len() {
         s.symbol_names.reserve(s.symbol_order.len());
     }
+    let mut eh_alias_name_off: Option<u32> = None;
     for pos in 0..s.symbol_order.len() {
         let index = s.symbol_order[pos];
         let symbol = sym_at(index);
         let sym_name = mangle(&symbol.name).as_bytes();
-        let name = match symbol.definition {
-            Definition::Defined { section, .. } => {
-                let own = sec_at(section.index()).name.as_bytes();
-                if own.len() > sym_name.len() && own.ends_with(sym_name) && own[own.len() - sym_name.len() - 1] == b'.' {
-                    s.section_names[section.index()] + (own.len() - sym_name.len()) as u32
-                } else {
-                    s.strings.add(sym_name)
+        let name = if sym_name == b".L__eh_alias" {
+            *eh_alias_name_off.get_or_insert_with(|| s.strings.add(sym_name))
+        } else {
+            match symbol.definition {
+                Definition::Defined { section, .. } => {
+                    let own = sec_at(section.index()).name.as_bytes();
+                    if own.len() > sym_name.len() && own.ends_with(sym_name) && own[own.len() - sym_name.len() - 1] == b'.' {
+                        s.section_names[section.index()] + (own.len() - sym_name.len()) as u32
+                    } else {
+                        s.strings.add(sym_name)
+                    }
                 }
+                _ => s.strings.add(sym_name),
             }
-            _ => s.strings.add(sym_name),
         };
         s.symbol_names.push(name);
     }
@@ -573,9 +679,9 @@ fn write_with_scratch(
     }
 
     let total = section_headers_offset + u64::from(section_count) * SECTION_HEADER_SIZE_BYTES;
-    let mut out = Out {
-        bytes: Vec::with_capacity(total as usize),
-    };
+    let total_usize = total as usize;
+    let mut bytes = Vec::<u8>::with_capacity(total_usize);
+    let base_ptr = bytes.as_mut_ptr();
     let mut ehdr = [0u8; 64];
     ehdr[0..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
     ehdr[16..18].copy_from_slice(&1u16.to_le_bytes());
@@ -596,54 +702,105 @@ fn write_with_scratch(
     };
     ehdr[60..62].copy_from_slice(&e_shnum.to_le_bytes());
     ehdr[62..64].copy_from_slice(&e_shstrndx.to_le_bytes());
-    out.bytes.extend_from_slice(&ehdr);
-    assert_eq!(out.len(), HEADER_SIZE_BYTES);
-    let bad_symbol_value = nanorust_sim_core::armed(nanorust_sim_core::Canary::ObjectElfSymbolValue);
+    unsafe {
+        std::ptr::copy_nonoverlapping(ehdr.as_ptr(), base_ptr, 64);
+    }
+    let mut prev_end = HEADER_SIZE_BYTES as usize;
     for (header, &body) in s.headers.iter().zip(&s.bodies).skip(1) {
         if matches!(body, BodyKind::Empty) {
             continue;
         }
-        assert!(out.len() <= header.offset);
-        out.bytes.resize(header.offset as usize, 0);
+        let off = header.offset as usize;
+        assert!(prev_end <= off);
+        if off > prev_end {
+            unsafe {
+                std::ptr::write_bytes(base_ptr.add(prev_end), 0, off - prev_end);
+            }
+        }
+        prev_end = off + header.size as usize;
+    }
+    let shdr_base = section_headers_offset as usize;
+    assert!(prev_end <= shdr_base);
+    if shdr_base > prev_end {
+        unsafe {
+            std::ptr::write_bytes(base_ptr.add(prev_end), 0, shdr_base - prev_end);
+        }
+    }
+    let bad_symbol_value = nanorust_sim_core::armed(nanorust_sim_core::Canary::ObjectElfSymbolValue);
+    let bad_reloc = AtomicBool::new(false);
+    let headers_slice = s.headers.as_slice();
+    let bodies_slice = s.bodies.as_slice();
+    let sym_order_slice = s.symbol_order.as_slice();
+    let sym_index_slice = s.symbol_index.as_slice();
+    let sym_names_slice = s.symbol_names.as_slice();
+    let sec_index_slice = s.section_index.as_slice();
+    let rela_index_slice = s.rela_index.as_slice();
+    let grp_offsets_slice = s.group_offsets.as_slice();
+    let grp_members_slice = s.group_members.as_slice();
+    let strtab_slice = s.strings.bytes.as_slice();
+    let out_ptr = SendMutPtr(base_ptr);
+
+    let write_body = |i: usize| {
+        let body = bodies_slice[i];
+        if matches!(body, BodyKind::Empty) {
+            return;
+        }
+        let header = &headers_slice[i];
+        let off = header.offset as usize;
+        let len = header.size as usize;
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_ptr.as_ptr().add(off), len) };
         match body {
-            BodyKind::Section(idx) => out.bytes.extend_from_slice(&sec_at(idx).bytes),
+            BodyKind::Section(idx) => {
+                let src = sec_bytes(idx);
+                if !src.is_empty() {
+                    dst.copy_from_slice(src);
+                }
+            }
             BodyKind::Group(group) => {
-                out.u32(GRP_COMDAT);
-                let start = s.group_offsets[group] as usize;
-                let end = s.group_offsets[group + 1] as usize;
-                for pos in start..end {
-                    let member = s.group_members[pos];
-                    out.u32(s.section_index[member]);
-                    if s.rela_index[member] != 0 {
-                        out.u32(s.rela_index[member]);
+                let mut pos_out = 0usize;
+                dst[0..4].copy_from_slice(&GRP_COMDAT.to_le_bytes());
+                pos_out += 4;
+                let start = grp_offsets_slice[group] as usize;
+                let end = grp_offsets_slice[group + 1] as usize;
+                for &member in &grp_members_slice[start..end] {
+                    dst[pos_out..pos_out + 4].copy_from_slice(&sec_index_slice[member].to_le_bytes());
+                    pos_out += 4;
+                    if rela_index_slice[member] != 0 {
+                        dst[pos_out..pos_out + 4].copy_from_slice(&rela_index_slice[member].to_le_bytes());
+                        pos_out += 4;
                     }
                 }
             }
             BodyKind::Rela(idx) => {
                 let relocs = &sec_at(idx).relocations;
-                let base = out.bytes.len();
-                out.bytes.resize(base + relocs.len() * 24, 0);
-                let dst = &mut out.bytes[base..];
-                for (slot, relocation) in dst.as_chunks_mut::<24>().0.iter_mut().zip(relocs) {
-                    let Some(kind) = reloc_type(relocation.kind) else {
-                        return Err(ObjectError::Unsupported {
-                            target: object.target,
-                            what: format!("relocation {:?}", relocation.kind),
-                        });
-                    };
-                    let info = (u64::from(s.symbol_index[relocation.symbol.index()]) << 32) | u64::from(kind);
-                    slot[0..8].copy_from_slice(&relocation.offset_bytes.to_le_bytes());
-                    slot[8..16].copy_from_slice(&info.to_le_bytes());
-                    slot[16..24].copy_from_slice(&relocation.addend.to_le_bytes());
+                if machine == EM_X86_64 {
+                    for (slot, relocation) in dst.as_chunks_mut::<24>().0.iter_mut().zip(relocs) {
+                        let Some(kind) = x86_64_type(relocation.kind) else {
+                            bad_reloc.store(true, Ordering::Relaxed);
+                            return;
+                        };
+                        let info = (u64::from(sym_index_slice[relocation.symbol.index()]) << 32) | u64::from(kind);
+                        slot[0..8].copy_from_slice(&relocation.offset_bytes.to_le_bytes());
+                        slot[8..16].copy_from_slice(&info.to_le_bytes());
+                        slot[16..24].copy_from_slice(&relocation.addend.to_le_bytes());
+                    }
+                } else {
+                    for (slot, relocation) in dst.as_chunks_mut::<24>().0.iter_mut().zip(relocs) {
+                        let Some(kind) = reloc_type(relocation.kind) else {
+                            bad_reloc.store(true, Ordering::Relaxed);
+                            return;
+                        };
+                        let info = (u64::from(sym_index_slice[relocation.symbol.index()]) << 32) | u64::from(kind);
+                        slot[0..8].copy_from_slice(&relocation.offset_bytes.to_le_bytes());
+                        slot[8..16].copy_from_slice(&info.to_le_bytes());
+                        slot[16..24].copy_from_slice(&relocation.addend.to_le_bytes());
+                    }
                 }
             }
             BodyKind::Symtab => {
-                let count = s.symbol_order.len();
-                let base = out.bytes.len();
-                out.bytes.resize(base + (count + 1) * 24, 0);
-                let dst = &mut out.bytes[base + 24..];
-                for (pos, slot) in dst.as_chunks_mut::<24>().0.iter_mut().enumerate() {
-                    let index = s.symbol_order[pos];
+                dst[0..24].fill(0);
+                for (pos, slot) in dst[24..].as_chunks_mut::<24>().0.iter_mut().enumerate() {
+                    let index = sym_order_slice[pos];
                     let symbol = sym_at(index);
                     let bind: u8 = match symbol.binding {
                         Binding::Local => 0,
@@ -670,7 +827,7 @@ fn write_with_scratch(
                             offset_bytes,
                             size_bytes,
                         } => {
-                            let at = s.section_index[section.index()];
+                            let at = sec_index_slice[section.index()];
                             if at >= SECTION_INDEX_RESERVED_MIN {
                                 (SHN_XINDEX, offset_bytes, size_bytes)
                             } else {
@@ -679,7 +836,7 @@ fn write_with_scratch(
                         }
                     };
                     let value = if bad_symbol_value { value ^ 1 } else { value };
-                    slot[0..4].copy_from_slice(&s.symbol_names[pos].to_le_bytes());
+                    slot[0..4].copy_from_slice(&sym_names_slice[pos].to_le_bytes());
                     slot[4] = (bind << 4) | kind;
                     slot[5] = other;
                     slot[6..8].copy_from_slice(&section.to_le_bytes());
@@ -688,15 +845,12 @@ fn write_with_scratch(
                 }
             }
             BodyKind::Shndx => {
-                let count = s.symbol_order.len();
-                let base = out.bytes.len();
-                out.bytes.resize(base + (count + 1) * 4, 0);
-                let dst = &mut out.bytes[base + 4..];
-                for (pos, slot) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let symbol = sym_at(s.symbol_order[pos]);
+                dst[0..4].fill(0);
+                for (pos, slot) in dst[4..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let symbol = sym_at(sym_order_slice[pos]);
                     let extended = match symbol.definition {
                         Definition::Defined { section, .. } => {
-                            let at = s.section_index[section.index()];
+                            let at = sec_index_slice[section.index()];
                             if at >= SECTION_INDEX_RESERVED_MIN { at } else { 0 }
                         }
                         _ => 0,
@@ -704,17 +858,83 @@ fn write_with_scratch(
                     *slot = extended.to_le_bytes();
                 }
             }
-            BodyKind::Strtab => out.bytes.extend_from_slice(&s.strings.bytes),
+            BodyKind::Strtab => {
+                dst.copy_from_slice(strtab_slice);
+            }
             BodyKind::Empty => unreachable!(),
         }
+    };
+
+    let body_count = headers_slice.len();
+    if threads > 1
+        && total_usize >= PARALLEL_ELF_MIN_BYTES
+        && body_count >= 16
+        && let Some(run_par) = run_parallel
+    {
+        s.heavy_bodies.clear();
+        s.light_bodies.clear();
+        for i in 1..body_count {
+            if matches!(bodies_slice[i], BodyKind::Empty) {
+                continue;
+            }
+            if headers_slice[i].size >= 8192 {
+                s.heavy_bodies.push(i);
+            } else {
+                s.light_bodies.push(i);
+            }
+        }
+        if s.heavy_bodies.len() > 1 {
+            s.heavy_bodies
+                .sort_unstable_by(|&a, &b| headers_slice[b].size.cmp(&headers_slice[a].size).then_with(|| a.cmp(&b)));
+        }
+        let heavy_slice = s.heavy_bodies.as_slice();
+        let light_slice = s.light_bodies.as_slice();
+        let heavy_next = AtomicUsize::new(0);
+        let light_next = AtomicUsize::new(0);
+        let worker_fn = |_wid: usize, workers: usize| {
+            loop {
+                let pos = heavy_next.fetch_add(1, Ordering::Relaxed);
+                if pos >= heavy_slice.len() {
+                    break;
+                }
+                write_body(heavy_slice[pos]);
+            }
+            let step = (light_slice.len() / (workers * 8)).clamp(1, 32);
+            loop {
+                let start = light_next.fetch_add(step, Ordering::Relaxed);
+                if start >= light_slice.len() {
+                    break;
+                }
+                let end = (start + step).min(light_slice.len());
+                for &idx in &light_slice[start..end] {
+                    write_body(idx);
+                }
+            }
+        };
+        run_par(threads.min(heavy_slice.len() + light_slice.len()).max(1), &worker_fn);
+    } else {
+        for i in 1..body_count {
+            write_body(i);
+        }
     }
-    let shdr_base = section_headers_offset as usize;
-    out.bytes.resize(shdr_base + s.headers.len() * 64, 0);
-    let shdr_dst = &mut out.bytes[shdr_base..];
-    for (slot, header) in shdr_dst.as_chunks_mut::<64>().0.iter_mut().zip(&s.headers) {
+    if bad_reloc.load(Ordering::Relaxed) {
+        for idx in 0..sec_len {
+            for relocation in &sec_at(idx).relocations {
+                if reloc_type(relocation.kind).is_none() {
+                    return Err(ObjectError::Unsupported {
+                        target: object.target,
+                        what: format!("relocation {:?}", relocation.kind),
+                    });
+                }
+            }
+        }
+    }
+    let shdr_dst = unsafe { std::slice::from_raw_parts_mut(base_ptr.add(shdr_base), headers_slice.len() * 64) };
+    for (slot, header) in shdr_dst.as_chunks_mut::<64>().0.iter_mut().zip(headers_slice) {
         slot[0..4].copy_from_slice(&header.name.to_le_bytes());
         slot[4..8].copy_from_slice(&header.kind.to_le_bytes());
         slot[8..16].copy_from_slice(&header.flags.to_le_bytes());
+        slot[16..24].fill(0);
         slot[24..32].copy_from_slice(&header.offset.to_le_bytes());
         slot[32..40].copy_from_slice(&header.size.to_le_bytes());
         slot[40..44].copy_from_slice(&header.link.to_le_bytes());
@@ -722,6 +942,9 @@ fn write_with_scratch(
         slot[48..56].copy_from_slice(&header.align.to_le_bytes());
         slot[56..64].copy_from_slice(&header.entsize.to_le_bytes());
     }
-    assert_eq!(out.len(), total);
-    Ok(out.bytes)
+    unsafe {
+        bytes.set_len(total_usize);
+    }
+    assert_eq!(bytes.len(), total_usize);
+    Ok(bytes)
 }

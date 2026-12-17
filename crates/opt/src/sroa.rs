@@ -235,7 +235,7 @@ impl Analysis {
             self.escaped[slot as usize] = true;
             return;
         }
-        if matches!(ty, Type::I64 | Type::I128 | Type::V128) {
+        if matches!(ty, Type::I64 | Type::Ptr | Type::F64 | Type::I128 | Type::V128) {
             self.has_wide_op = true;
         }
         self.fields[slot as usize].push(Field {
@@ -280,6 +280,9 @@ fn normalize(fields: &mut Vec<Field>) -> bool {
             let field = fields[read];
             if write > 0 && fields[write - 1].offset == field.offset && fields[write - 1].size == field.size {
                 fields[write - 1].stored |= field.stored;
+                if field.ty == Type::Ptr {
+                    fields[write - 1].ty = Type::Ptr;
+                }
             } else {
                 fields[write] = field;
                 write += 1;
@@ -341,10 +344,6 @@ fn normalize(fields: &mut Vec<Field>) -> bool {
                     break;
                 }
                 if f.offset == start && f.size == 8 {
-                    if f.ty != Type::I64 && !armed(Canary::OptSroaSplitsFloatWord) {
-                        can_split_4 = false;
-                        break;
-                    }
                     continue;
                 }
                 if f.offset == start && f.size == 4 {
@@ -1964,7 +1963,7 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &
         for inst in scratch.iter().copied() {
             match body.insts[inst] {
                 InstData::Load {
-                    ty: Type::I64,
+                    ty: ty @ (Type::I64 | Type::Ptr | Type::F64),
                     flags,
                     offset,
                     addr,
@@ -2036,25 +2035,55 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &
                             },
                             Type::I64,
                         );
-                        repl.set(body.inst_results(inst)[0], combined);
+                        let final_val = if ty == Type::I64 {
+                            combined
+                        } else {
+                            new_value(
+                                body,
+                                &mut out,
+                                InstData::Cast {
+                                    op: CastOp::Bitcast,
+                                    to: ty,
+                                    arg: combined,
+                                },
+                                ty,
+                            )
+                        };
+                        repl.set(body.inst_results(inst)[0], final_val);
                         any8 = true;
                         continue;
                     }
                 }
-                InstData::Store { flags, offset, args } if !flags.volatile && body.value_type(args[0]) == Type::I64 => {
+                InstData::Store { flags, offset, args }
+                    if !flags.volatile && matches!(body.value_type(args[0]), Type::I64 | Type::Ptr | Type::F64) =>
+                {
                     if let Some((slot, off)) = a.addr_of(args[1])
                         && promotable[slot as usize]
                         && let Ok(at) = u32::try_from(off + i64::from(offset))
                         && has_split_8(slot, at)
                         && let Some(hi_off) = offset.checked_add(4)
                     {
+                        let val64 = if body.value_type(args[0]) == Type::I64 {
+                            args[0]
+                        } else {
+                            new_value(
+                                body,
+                                &mut out,
+                                InstData::Cast {
+                                    op: CastOp::Bitcast,
+                                    to: Type::I64,
+                                    arg: args[0],
+                                },
+                                Type::I64,
+                            )
+                        };
                         let lo = new_value(
                             body,
                             &mut out,
                             InstData::Cast {
                                 op: CastOp::Trunc,
                                 to: Type::I32,
-                                arg: args[0],
+                                arg: val64,
                             },
                             Type::I32,
                         );
@@ -2064,7 +2093,7 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &
                             &mut out,
                             InstData::Binary {
                                 op: BinaryOp::Ushr,
-                                args: [args[0], sh],
+                                args: [val64, sh],
                             },
                             Type::I64,
                         );
@@ -4216,7 +4245,14 @@ fn adopt(body: &Body, a: &mut Analysis, to: u32, at: u32, from: u32, start: u32,
     let fields = &mut a.fields[to as usize];
     let before = fields.len();
     for &field in incoming.iter() {
-        if !fields.iter().any(|known| known.offset == field.offset && known.size == field.size) {
+        if let Some(known) = fields
+            .iter_mut()
+            .find(|known| known.offset == field.offset && known.size == field.size)
+        {
+            if field.ty == Type::Ptr {
+                known.ty = Type::Ptr;
+            }
+        } else {
             fields.push(field);
         }
     }

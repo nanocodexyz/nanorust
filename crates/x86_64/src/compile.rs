@@ -396,6 +396,10 @@ fn peephole_minst(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
                 | MInst::VexBroadcastI128 {
                     dst: Reg::Virtual(v),
                     src: crate::minst::Amode::Label { .. },
+                }
+                | MInst::EvexBroadcastI32x4 {
+                    dst: Reg::Virtual(v),
+                    src: crate::minst::Amode::Label { .. },
                 } if ps.uses(v.index()) == 0 => {
                     ps.mark_dead(i);
                     any_dead = true;
@@ -687,6 +691,21 @@ fn classify_mem_write(
         | MInst::VexMovmsk { .. }
         | MInst::VexPtest { .. }
         | MInst::VexOnesYmm { .. }
+        | MInst::EvexLoadZmm { .. }
+        | MInst::EvexMovZmm { .. }
+        | MInst::EvexBroadcastI32x4 { .. }
+        | MInst::EvexExtractI64x4 { .. }
+        | MInst::EvexInsertI64x4 { .. }
+        | MInst::EvexPackedRR { .. }
+        | MInst::EvexPackedRM { .. }
+        | MInst::EvexRotateImm { .. }
+        | MInst::EvexShiftImm { .. }
+        | MInst::EvexShuffleImm { .. }
+        | MInst::EvexAlignD { .. }
+        | MInst::EvexFma { .. }
+        | MInst::EvexFmaMem { .. }
+        | MInst::EvexCmpMaskToGpr { .. }
+        | MInst::EvexTestMask { .. }
         | MInst::Logic { .. }
         | MInst::CmpScalar { .. }
         | MInst::FloatZero { .. }
@@ -702,12 +721,14 @@ fn classify_mem_write(
         | MInst::Movmsk { .. }
         | MInst::Crc32 { .. }
         | MInst::VectorLoad { .. }
-        | MInst::JumpTable { .. } => MemWriteKind::None,
+        | MInst::JumpTable { .. }
+        | MInst::PrefetchT0 { .. } => MemWriteKind::None,
         MInst::Store { dst, .. }
         | MInst::StoreImm { dst, .. }
         | MInst::FloatStore { dst, .. }
         | MInst::VectorStore { dst, .. }
-        | MInst::VexStoreDquYmm { dst, .. } => classify_amode(dst),
+        | MInst::VexStoreDquYmm { dst, .. }
+        | MInst::EvexStoreZmm { dst, .. } => classify_amode(dst),
         MInst::AluMemImm { .. }
         | MInst::AluMemReg { .. }
         | MInst::Xchg { .. }
@@ -1309,6 +1330,10 @@ fn hoist_loop_invariants(
                     MInst::VexBroadcastI128 {
                         dst: Reg::Virtual(d),
                         src: crate::minst::Amode::Label { .. },
+                    }
+                    | MInst::EvexBroadcastI32x4 {
+                        dst: Reg::Virtual(d),
+                        src: crate::minst::Amode::Label { .. },
                     } if ymm_budget > 0 => (d, true),
                     MInst::VexLoadDquYmm {
                         dst: Reg::Virtual(d),
@@ -1638,6 +1663,11 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratc
                         | MInst::VexShiftImm { dst: Reg::Virtual(d), .. }
                         | MInst::VexShuffleImm { dst: Reg::Virtual(d), .. }
                         | MInst::VexPblendvb { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexPackedRR { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexRotateImm { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexShiftImm { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexShuffleImm { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexAlignD { dst: Reg::Virtual(d), .. }
                             if func.vreg_classes[d] == RegClass::Float && ps.defs(d.index()) == 1 =>
                         {
                             d
@@ -1764,6 +1794,7 @@ fn is_pure_flag_setter(inst: &MInst) -> bool {
             | MInst::TestImm { .. }
             | MInst::TestMemImm { .. }
             | MInst::VexPtest { .. }
+            | MInst::EvexTestMask { .. }
             | MInst::Ucomi { .. }
             | MInst::UcomiMem { .. }
     )
@@ -1781,6 +1812,10 @@ fn inst_reads_memory(inst: &MInst) -> bool {
             | MInst::VexPackedImmRM { .. }
             | MInst::VexShuffleImmRM { .. }
             | MInst::VexFmaMem { .. }
+            | MInst::EvexLoadZmm { .. }
+            | MInst::EvexBroadcastI32x4 { .. }
+            | MInst::EvexPackedRM { .. }
+            | MInst::EvexFmaMem { .. }
             | MInst::Vex256FmaMem { .. }
             | MInst::Vex256VarShiftMem { .. }
             | MInst::AluMem { .. }
@@ -1846,6 +1881,10 @@ fn inst_latency(inst: &MInst) -> u16 {
         | MInst::VexPackedRM { .. }
         | MInst::VexPackedImmRM { .. }
         | MInst::VexShuffleImmRM { .. }
+        | MInst::EvexLoadZmm { .. }
+        | MInst::EvexBroadcastI32x4 { .. }
+        | MInst::EvexPackedRM { .. }
+        | MInst::EvexFmaMem { .. }
         | MInst::AluMem { .. }
         | MInst::SseMem { .. }
         | MInst::ImulMem { .. }
@@ -1869,6 +1908,11 @@ fn inst_latency(inst: &MInst) -> u16 {
         | MInst::VexMovToXmm { .. }
         | MInst::VexMovFromXmm { .. }
         | MInst::VexFma { .. }
+        | MInst::EvexFma { .. }
+        | MInst::EvexExtractI64x4 { .. }
+        | MInst::EvexInsertI64x4 { .. }
+        | MInst::EvexCmpMaskToGpr { .. }
+        | MInst::EvexTestMask { .. }
         | MInst::Imul { .. }
         | MInst::ImulImm { .. }
         | MInst::BitScan { .. }
@@ -2649,18 +2693,23 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &m
                     }
                 }
             }
-            let mut defined_in_region: Vec<bool> = vec![false; nv];
+            let mut seen_in_region: Vec<bool> = vec![false; nv];
+            let mut live_in_region: Vec<bool> = vec![false; nv];
             for u in 0..n {
                 let s0 = inst_ops_start[u];
                 let s1 = inst_ops_start[u + 1];
                 ps.seen_use.clear();
                 for &(lid, kind) in &inst_ops[s0..s1] {
-                    if kind != OperandKind::Use {
-                        defined_in_region[lid as usize] = true;
+                    let li = lid as usize;
+                    if !seen_in_region[li] {
+                        seen_in_region[li] = true;
+                        if kind != OperandKind::Def {
+                            live_in_region[li] = true;
+                        }
                     }
                     if kind != OperandKind::Def && !ps.seen_use.contains(&lid) {
                         ps.seen_use.push(lid);
-                        orig_rem_uses[lid as usize] += 1;
+                        orig_rem_uses[li] += 1;
                     }
                 }
             }
@@ -2668,7 +2717,7 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &m
             let mut init_live_gpr = 0i32;
             let mut init_live_ymm = 0i32;
             for lid in 0..nv {
-                if !defined_in_region[lid] {
+                if live_in_region[lid] {
                     if local_is_float[lid] {
                         init_live_ymm += 1;
                     } else {
@@ -2767,6 +2816,31 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &m
             for vec in &mut uses_since_def[..nv] {
                 vec.clear();
             }
+            let mut flags_used = false;
+            for u in 0..n {
+                if reads_flags_minst(&func.insts[start + r0 + u]) {
+                    flags_used = true;
+                    break;
+                }
+            }
+            if !flags_used {
+                let mut after_reads = false;
+                let mut killed = false;
+                for post in r1..len {
+                    let pi = &func.insts[start + post];
+                    if reads_flags_minst(pi) {
+                        after_reads = true;
+                        break;
+                    }
+                    if !pi.preserves_flags() {
+                        killed = true;
+                        break;
+                    }
+                }
+                if after_reads || !killed {
+                    flags_used = true;
+                }
+            }
             let mut last_flag_def = u16::MAX;
             flag_uses.clear();
             let mut last_store = u16::MAX;
@@ -2827,48 +2901,50 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &m
                     }
                 }
                 let inst = &func.insts[start + r0 + v_usize];
-                if reads_flags_minst(inst) {
-                    if last_flag_def != u16::MAX {
-                        add_edge(
-                            last_flag_def,
-                            v,
-                            lats[last_flag_def as usize],
-                            &mut edges_head,
-                            &mut edges_to,
-                            &mut edges_lat,
-                            &mut edges_next,
-                            &mut in_deg,
-                        );
+                if flags_used {
+                    if reads_flags_minst(inst) {
+                        if last_flag_def != u16::MAX {
+                            add_edge(
+                                last_flag_def,
+                                v,
+                                lats[last_flag_def as usize],
+                                &mut edges_head,
+                                &mut edges_to,
+                                &mut edges_lat,
+                                &mut edges_next,
+                                &mut in_deg,
+                            );
+                        }
+                        flag_uses.push(v);
                     }
-                    flag_uses.push(v);
-                }
-                if !inst.preserves_flags() {
-                    if last_flag_def != u16::MAX {
-                        add_edge(
-                            last_flag_def,
-                            v,
-                            0,
-                            &mut edges_head,
-                            &mut edges_to,
-                            &mut edges_lat,
-                            &mut edges_next,
-                            &mut in_deg,
-                        );
+                    if !inst.preserves_flags() {
+                        if last_flag_def != u16::MAX {
+                            add_edge(
+                                last_flag_def,
+                                v,
+                                0,
+                                &mut edges_head,
+                                &mut edges_to,
+                                &mut edges_lat,
+                                &mut edges_next,
+                                &mut in_deg,
+                            );
+                        }
+                        for &u in &flag_uses {
+                            add_edge(
+                                u,
+                                v,
+                                0,
+                                &mut edges_head,
+                                &mut edges_to,
+                                &mut edges_lat,
+                                &mut edges_next,
+                                &mut in_deg,
+                            );
+                        }
+                        flag_uses.clear();
+                        last_flag_def = v;
                     }
-                    for &u in &flag_uses {
-                        add_edge(
-                            u,
-                            v,
-                            0,
-                            &mut edges_head,
-                            &mut edges_to,
-                            &mut edges_lat,
-                            &mut edges_next,
-                            &mut in_deg,
-                        );
-                    }
-                    flag_uses.clear();
-                    last_flag_def = v;
                 }
                 let is_w = classify_mem_write(inst, None, &[]) != MemWriteKind::None;
                 let is_r = inst_reads_memory(inst);
@@ -3153,6 +3229,179 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &m
     }
 }
 
+fn insert_streaming_ymm_prefetches(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
+    if ps.block_loop_hdr.len() != func.blocks.len() {
+        return;
+    }
+    let mut insertions: Vec<(usize, Vec<MInst>)> = Vec::new();
+    for blk_idx in 0..func.blocks.len() {
+        if ps.block_loop_hdr[blk_idx] != blk_idx as u32 {
+            continue;
+        }
+        let start = func.blocks[blk_idx].insts_start as usize;
+        let end = func.blocks[blk_idx].insts_end as usize;
+        if end.saturating_sub(start) < 12 || end.saturating_sub(start) > 128 {
+            continue;
+        }
+        let mut ymm_loads = 0usize;
+        let mut ymm_stores = 0usize;
+        let mut first_load_pos: Option<usize> = None;
+        let mut load_streams: Vec<(nanorust_codegen::VReg, Option<(nanorust_codegen::VReg, crate::inst::Scale)>)> = Vec::new();
+        let mut store_bases: Vec<nanorust_codegen::VReg> = Vec::new();
+        let mut strided: Vec<nanorust_codegen::VReg> = Vec::new();
+
+        for (offset, inst) in func.insts[start..end].iter().enumerate() {
+            let pos = start + offset;
+            match *inst {
+                MInst::VexLoadDquYmm { src, .. } | MInst::VexPackedRM { wide: true, src2: src, .. } => {
+                    ymm_loads += 1;
+                    if first_load_pos.is_none() {
+                        first_load_pos = Some(pos);
+                    }
+                    if let crate::minst::Amode::Base {
+                        base: Reg::Virtual(b),
+                        index,
+                        ..
+                    } = src
+                    {
+                        let idx_pair = match index {
+                            None => Some(None),
+                            Some((Reg::Virtual(i), sc)) => Some(Some((i, sc))),
+                            _ => None,
+                        };
+                        if let Some(ip) = idx_pair
+                            && !load_streams.contains(&(b, ip))
+                        {
+                            load_streams.push((b, ip));
+                        }
+                    }
+                }
+                MInst::VexStoreDquYmm { dst, .. } => {
+                    ymm_stores += 1;
+                    if let crate::minst::Amode::Base { base: Reg::Virtual(b), .. } = dst
+                        && !store_bases.contains(&b)
+                    {
+                        store_bases.push(b);
+                    }
+                }
+                MInst::AluImm {
+                    op: AluOp::Add,
+                    width: Width::W64,
+                    dst: Reg::Virtual(v),
+                    imm,
+                } if imm >= 128 && !strided.contains(&v) => {
+                    strided.push(v);
+                }
+                MInst::Lea {
+                    src:
+                        crate::minst::Amode::Base {
+                            base: Reg::Virtual(v),
+                            index: None,
+                            disp,
+                        },
+                    ..
+                } if disp >= 128 && !strided.contains(&v) => {
+                    strided.push(v);
+                }
+                _ => {}
+            }
+        }
+        if ymm_loads < 4 || ymm_stores < 4 {
+            continue;
+        }
+        let Some(ins_pos) = first_load_pos else {
+            continue;
+        };
+        let mut pref: Vec<MInst> = Vec::new();
+        let mut pref_streams: Vec<(nanorust_codegen::VReg, Option<(nanorust_codegen::VReg, crate::inst::Scale)>)> = Vec::new();
+        for &(b, idx) in &load_streams {
+            if store_bases.contains(&b) {
+                continue;
+            }
+            let ok = match idx {
+                None => strided.contains(&b),
+                Some((iv, crate::inst::Scale::S1)) => strided.contains(&iv),
+                _ => false,
+            };
+            if ok && !pref_streams.contains(&(b, idx)) {
+                pref_streams.push((b, idx));
+                if pref_streams.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        for inst in &func.insts[start..end] {
+            if let MInst::VexStoreDquYmm {
+                dst:
+                    crate::minst::Amode::Base {
+                        base: Reg::Virtual(b),
+                        index,
+                        ..
+                    },
+                ..
+            } = *inst
+            {
+                let idx_pair = match index {
+                    None => Some(None),
+                    Some((Reg::Virtual(i), crate::inst::Scale::S1)) => Some(Some((i, crate::inst::Scale::S1))),
+                    _ => None,
+                };
+                if let Some(ip) = idx_pair {
+                    let ok = match ip {
+                        None => strided.contains(&b),
+                        Some((iv, _)) => strided.contains(&iv),
+                    };
+                    if ok && !pref_streams.contains(&(b, ip)) {
+                        pref_streams.push((b, ip));
+                        break;
+                    }
+                }
+            }
+        }
+        for &(b, idx) in &pref_streams {
+            let amode_idx = idx.map(|(i, sc)| (Reg::Virtual(i), sc));
+            pref.push(MInst::PrefetchT0 {
+                src: crate::minst::Amode::Base {
+                    base: Reg::Virtual(b),
+                    index: amode_idx,
+                    disp: 0x400,
+                },
+            });
+            pref.push(MInst::PrefetchT0 {
+                src: crate::minst::Amode::Base {
+                    base: Reg::Virtual(b),
+                    index: amode_idx,
+                    disp: 0x440,
+                },
+            });
+        }
+        if !pref.is_empty() {
+            insertions.push((ins_pos, pref));
+        }
+    }
+    if insertions.is_empty() {
+        return;
+    }
+    let extra: usize = insertions.iter().map(|(_, v)| v.len()).sum();
+    let mut new_insts = Vec::with_capacity(func.insts.len() + extra);
+    let mut ins_i = 0usize;
+    for blk in &mut func.blocks {
+        let old_start = blk.insts_start as usize;
+        let old_end = blk.insts_end as usize;
+        blk.insts_start = new_insts.len() as u32;
+        for (offset, &inst) in func.insts[old_start..old_end].iter().enumerate() {
+            let pos = old_start + offset;
+            if ins_i < insertions.len() && insertions[ins_i].0 == pos {
+                new_insts.extend_from_slice(&insertions[ins_i].1);
+                ins_i += 1;
+            }
+            new_insts.push(inst);
+        }
+        blk.insts_end = new_insts.len() as u32;
+    }
+    func.insts = new_insts;
+}
+
 fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &MachineEnv) -> PRegSet {
     let mut writes = PRegSet::EMPTY;
     for (index, inst) in func.insts.iter().enumerate() {
@@ -3435,6 +3684,7 @@ impl Compiler {
                 preserve_jcc_macro_fusion(&mut lowered.func, &mut s.peephole_scratch);
                 schedule_hot_loops(&mut lowered.func, lowered.has_volatile, &mut s.peephole_scratch);
                 preserve_jcc_macro_fusion(&mut lowered.func, &mut s.peephole_scratch);
+                insert_streaming_ymm_prefetches(&mut lowered.func, &mut s.peephole_scratch);
             }
         }
         let reserve_rbp = realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer);

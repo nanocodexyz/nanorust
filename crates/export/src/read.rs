@@ -52,46 +52,95 @@ impl RecordIndex {
         let mut validated_utf8 = false;
         if validate_utf8 {
             let str_bytes = record.section_bytes(S::StrBytes);
-            let Ok(text) = std::str::from_utf8(str_bytes) else {
-                return Err(RecordError::Utf8);
+            let is_ascii = str_bytes.is_ascii();
+            let text = if is_ascii {
+                unsafe { std::str::from_utf8_unchecked(str_bytes) }
+            } else {
+                let Ok(t) = std::str::from_utf8(str_bytes) else {
+                    return Err(RecordError::Utf8);
+                };
+                t
             };
             let n_ends = record.rows(S::StrEnd);
+            let (end_off, _) = record.section_header(S::StrEnd);
+            let base = unsafe { record.bytes.as_ptr().add(end_off) };
             let mut last = 0u32;
-            for row in 0..n_ends {
-                let end = record.u32(S::StrEnd, row);
-                if end < last || end as usize > str_bytes.len() || !text.is_char_boundary(end as usize) {
-                    return Err(RecordError::Csr(crate::section::NAMES[S::StrEnd as usize]));
+            if is_ascii {
+                let limit = str_bytes.len() as u32;
+                for row in 0..n_ends {
+                    let end = unsafe { u32::from_le(base.add(row * 4).cast::<u32>().read_unaligned()) };
+                    if end < last || end > limit {
+                        return Err(RecordError::Csr(crate::section::NAMES[S::StrEnd as usize]));
+                    }
+                    last = end;
                 }
-                last = end;
+            } else {
+                for row in 0..n_ends {
+                    let end = unsafe { u32::from_le(base.add(row * 4).cast::<u32>().read_unaligned()) };
+                    if end < last || end as usize > str_bytes.len() || !text.is_char_boundary(end as usize) {
+                        return Err(RecordError::Csr(crate::section::NAMES[S::StrEnd as usize]));
+                    }
+                    last = end;
+                }
             }
             validated_utf8 = true;
         }
 
-        let def_count = record.rows(S::DefByHash);
-        let mut def_by_hash: FastMap<u128, u32> = FastMap::with_capacity_and_hasher(def_count, Default::default());
-        for mid in 0..def_count {
-            let def = record.u32(S::DefByHash, mid);
-            def_by_hash.insert(record.def_hash(def), def);
+        let base_ptr = record.bytes.as_ptr();
+        let (dh_off, dh_rows) = record.section_header(S::DefHash);
+        let (dbh_off, dbh_rows) = record.section_header(S::DefByHash);
+        let mut def_by_hash: FastMap<u128, u32> = FastMap::with_capacity_and_hasher(dbh_rows, Default::default());
+        let dh_ptr = unsafe { base_ptr.add(dh_off) };
+        if dbh_rows == dh_rows {
+            for def in 0..dh_rows {
+                let hash = unsafe { u128::from_le(dh_ptr.add(def * 16).cast::<u128>().read_unaligned()) };
+                def_by_hash.insert(hash, def as u32);
+            }
+        } else {
+            let dbh_ptr = unsafe { base_ptr.add(dbh_off) };
+            for mid in 0..dbh_rows {
+                let def = unsafe { u32::from_le(dbh_ptr.add(mid * 4).cast::<u32>().read_unaligned()) };
+                assert!((def as usize) < dh_rows);
+                let hash = unsafe { u128::from_le(dh_ptr.add(def as usize * 16).cast::<u128>().read_unaligned()) };
+                def_by_hash.insert(hash, def);
+            }
         }
 
-        let impl_rows = record.rows(S::ImplOrder);
+        let (io_off, impl_rows) = record.section_header(S::ImplOrder);
+        let (it_off, it_rows) = record.section_header(S::ImplTrait);
+        let (is_off, is_rows) = record.section_header(S::ImplSimple);
         let mut trait_bloom = 0u64;
         let mut inherent_bloom = 0u64;
         let mut trait_impls: FastMap<u128, (u32, u32)> = FastMap::with_capacity_and_hasher((impl_rows / 4).max(16), Default::default());
         let mut inherent_impls: FastMap<u128, (u32, u32)> = FastMap::with_capacity_and_hasher((impl_rows / 4).max(16), Default::default());
         if impl_rows > 0 {
+            let io_ptr = unsafe { base_ptr.add(io_off) };
+            let it_ptr = unsafe { base_ptr.add(it_off) };
+            let is_ptr = unsafe { base_ptr.add(is_off) };
+            let read_order = |i: usize| -> usize { unsafe { u32::from_le(io_ptr.add(i * 4).cast::<u32>().read_unaligned()) as usize } };
+            let read_trait_hash = |row: usize| -> u128 {
+                assert!(row < it_rows);
+                let td = unsafe { u32::from_le(it_ptr.add(row * 4).cast::<u32>().read_unaligned()) };
+                if td == NONE {
+                    0
+                } else {
+                    assert!((td as usize) < dh_rows);
+                    unsafe { u128::from_le(dh_ptr.add(td as usize * 16).cast::<u128>().read_unaligned()) }
+                }
+            };
+            let read_simple = |row: usize| -> u128 {
+                assert!(row < is_rows);
+                unsafe { u128::from_le(is_ptr.add(row * 16).cast::<u128>().read_unaligned()) }
+            };
             let mut idx = 0usize;
             while idx < impl_rows {
-                let row0 = record.u32(S::ImplOrder, idx) as usize;
-                let td0 = record.u32(S::ImplTrait, row0);
-                let th0 = if td0 == NONE { 0 } else { record.def_hash(td0) };
+                let row0 = read_order(idx);
+                let th0 = read_trait_hash(row0);
                 let start = idx;
                 idx += 1;
                 while idx < impl_rows {
-                    let row = record.u32(S::ImplOrder, idx) as usize;
-                    let td = record.u32(S::ImplTrait, row);
-                    let th = if td == NONE { 0 } else { record.def_hash(td) };
-                    if th != th0 {
+                    let row = read_order(idx);
+                    if read_trait_hash(row) != th0 {
                         break;
                     }
                     idx += 1;
@@ -101,12 +150,11 @@ impl RecordIndex {
                 if th0 == 0 {
                     let mut j = start;
                     while j < idx {
-                        let s0 = record.u128(S::ImplSimple, record.u32(S::ImplOrder, j) as usize);
+                        let s0 = read_simple(read_order(j));
                         let s_start = j;
                         j += 1;
                         while j < idx {
-                            let s = record.u128(S::ImplSimple, record.u32(S::ImplOrder, j) as usize);
-                            if s != s0 {
+                            if read_simple(read_order(j)) != s0 {
                                 break;
                             }
                             j += 1;
@@ -118,15 +166,16 @@ impl RecordIndex {
             }
         }
 
-        let child_rows = record.rows(S::ChildModule);
+        let (cm_off, child_rows) = record.section_header(S::ChildModule);
         let mut children: FastMap<u32, (u32, u32)> = FastMap::with_capacity_and_hasher((child_rows / 8).max(16), Default::default());
         if child_rows > 0 {
+            let cm_ptr = unsafe { base_ptr.add(cm_off) };
             let mut idx = 0usize;
             while idx < child_rows {
-                let m0 = record.u32(S::ChildModule, idx);
+                let m0 = unsafe { u32::from_le(cm_ptr.add(idx * 4).cast::<u32>().read_unaligned()) };
                 let start = idx;
                 idx += 1;
-                while idx < child_rows && record.u32(S::ChildModule, idx) == m0 {
+                while idx < child_rows && unsafe { u32::from_le(cm_ptr.add(idx * 4).cast::<u32>().read_unaligned()) } == m0 {
                     idx += 1;
                 }
                 children.insert(m0, (start as u32, idx as u32));
@@ -294,10 +343,14 @@ impl<'a> Record<'a> {
     }
 
     fn check_monotonic(&self, section: S, bound: usize) -> Result<(), RecordError> {
+        assert!(WIDTH_BYTES[section as usize] == 4);
+        let (off, rows) = self.section_header(section);
+        let ptr = unsafe { self.bytes.as_ptr().add(off) };
+        let limit = bound as u32;
         let mut last = 0u32;
-        for row in 0..self.rows(section) {
-            let value = self.u32(section, row);
-            if value < last || value as usize > bound {
+        for row in 0..rows {
+            let value = unsafe { u32::from_le(ptr.add(row * 4).cast::<u32>().read_unaligned()) };
+            if value < last || value > limit {
                 return Err(RecordError::Csr(crate::section::NAMES[section as usize]));
             }
             last = value;
@@ -570,10 +623,40 @@ impl<'a> Record<'a> {
             return None;
         }
         let target = name.as_bytes();
-        let start = range.start + self.lower_bound(range.len(), |at| self.str_bytes(self.u32(S::ChildName, range.start + at)) < target);
-        let mut row = start;
-        while row < range.end && self.str_bytes(self.u32(S::ChildName, row)) == target {
-            if self.u8(S::ChildFlags, row) & namespace != 0 {
+        let (cn_off, _) = self.section_header(S::ChildName);
+        let (cf_off, _) = self.section_header(S::ChildFlags);
+        let (se_off, se_rows) = self.section_header(S::StrEnd);
+        let (sb_off, sb_len) = self.section_header(S::StrBytes);
+        let base = self.bytes.as_ptr();
+        let name_at = |row: usize| -> &'a [u8] {
+            let id = unsafe { u32::from_le(base.add(cn_off + row * 4).cast::<u32>().read_unaligned()) } as usize;
+            assert!(id < se_rows);
+            let (s, e) = unsafe {
+                let ep = base.add(se_off);
+                if id == 0 {
+                    (0usize, u32::from_le(ep.cast::<u32>().read_unaligned()) as usize)
+                } else {
+                    let pair = u64::from_le(ep.add((id - 1) * 4).cast::<u64>().read_unaligned());
+                    ((pair as u32) as usize, (pair >> 32) as usize)
+                }
+            };
+            assert!(s <= e && e <= sb_len);
+            unsafe { std::slice::from_raw_parts(base.add(sb_off + s), e - s) }
+        };
+        let mut lo = range.start;
+        let mut hi = range.end;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if name_at(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut row = lo;
+        while row < range.end && name_at(row) == target {
+            let flags = unsafe { *base.add(cf_off + row) };
+            if flags & namespace != 0 {
                 return Some(row);
             }
             row += 1;

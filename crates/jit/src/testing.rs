@@ -2163,9 +2163,15 @@ impl<'a> ElfTestSuite<'a> {
             pulled_archive_units: Vec::new(),
             pulled_count: 0,
             defs: if objects.len() > 1 {
-                StrMap::with_capacity(256)
+                StrMap {
+                    slots: vec![0; 512],
+                    entries: Vec::with_capacity(256),
+                }
             } else {
-                StrMap::new()
+                StrMap {
+                    slots: Vec::new(),
+                    entries: Vec::new(),
+                }
             },
             comdat_seen: StrSet::new(),
             init_nodes: Vec::new(),
@@ -3040,6 +3046,169 @@ impl<'a, 's, 'i> SuiteBuilder<'a, 's, 'i> {
     }
 }
 
+fn invoke_one_elf(module: &ElfModule, sym_name: &str, abi: TestCallAbi) -> CallOutcome {
+    let foreign_eh = module.foreign_std_eh();
+    match module.symbol_addr(sym_name) {
+        Some(addr) => match abi {
+            TestCallAbi::Void => {
+                let entry: extern "C-unwind" fn() = unsafe { std::mem::transmute::<usize, extern "C-unwind" fn()>(addr) };
+                match catch_jit_call_with_eh(foreign_eh, entry) {
+                    Ok(()) => CallOutcome::Ok,
+                    Err(msg) => CallOutcome::Panicked(msg),
+                }
+            }
+            TestCallAbi::RustTestFn => {
+                let entry: fn() -> Result<(), String> = unsafe { std::mem::transmute::<usize, fn() -> Result<(), String>>(addr) };
+                catch_jit_call_result_with_eh(foreign_eh, entry)
+            }
+        },
+        None => CallOutcome::Panicked(format!("test symbol {} was not loaded", sym_name)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_fork_child_elf(module: &ElfModule, sym_name: &str, abi: TestCallAbi) -> Result<(i32, i32), String> {
+    let _ = io::Write::flush(&mut io::stdout());
+    let _ = io::Write::flush(&mut io::stderr());
+    let mut fds = [-1i32; 2];
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+        return Err(format!("pipe2 failed: {}", io::Error::last_os_error()));
+    }
+    let pid = unsafe { fork() };
+    if pid < 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            close(fds[0]);
+            close(fds[1]);
+        }
+        return Err(format!("fork failed: {err}"));
+    }
+    if pid == 0 {
+        unsafe {
+            close(fds[0]);
+        }
+        let outcome = invoke_one_elf(module, sym_name, abi);
+        let frame = encode_fork_outcome(&outcome);
+        write_all_fd(fds[1], &frame);
+        unsafe {
+            close(fds[1]);
+            _exit(0);
+        }
+    }
+    unsafe {
+        close(fds[1]);
+    }
+    Ok((pid, fds[0]))
+}
+
+#[cfg(target_os = "linux")]
+fn run_one_forked_elf(module: &ElfModule, case: &TestCase, sym_name: &str, abi: TestCallAbi) -> TestOutcome {
+    let started = Instant::now();
+    let (pid, read_fd) = match spawn_fork_child_elf(module, sym_name, abi) {
+        Ok(pair) => pair,
+        Err(err) => return judge_outcome(case, CallOutcome::Panicked(err), started),
+    };
+    let frame = read_all_fd(read_fd, 5 + FORK_DETAIL_BYTES_MAX);
+    unsafe {
+        close(read_fd);
+    }
+    let mut status = 0i32;
+    loop {
+        let waited = unsafe { waitpid(pid, &mut status, 0) };
+        if waited == pid {
+            break;
+        }
+        if waited < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+    let outcome = decode_fork_outcome(&frame, status);
+    judge_outcome(case, outcome, started)
+}
+
+#[cfg(target_os = "linux")]
+fn run_parallel_forked_elf(
+    module: &ElfModule,
+    tests: &[TestCase],
+    test_symbols: &[String],
+    test_abis: &[TestCallAbi],
+    selected: &[usize],
+    threads: usize,
+) -> Vec<TestOutcome> {
+    let max_inflight = threads.max(1).min(selected.len());
+    if max_inflight <= 1 {
+        return selected
+            .iter()
+            .map(|&idx| run_one_forked_elf(module, &tests[idx], &test_symbols[idx], test_abis[idx]))
+            .collect();
+    }
+    struct ActiveChild {
+        pos: usize,
+        idx: usize,
+        pid: i32,
+        read_fd: i32,
+        started: Instant,
+    }
+    let mut results: Vec<Option<TestOutcome>> = vec![None; selected.len()];
+    let mut active: Vec<ActiveChild> = Vec::with_capacity(max_inflight);
+    let mut next_pos = 0usize;
+    while next_pos < selected.len() || !active.is_empty() {
+        while next_pos < selected.len() && active.len() < max_inflight {
+            let pos = next_pos;
+            let idx = selected[pos];
+            next_pos += 1;
+            let started = Instant::now();
+            match spawn_fork_child_elf(module, &test_symbols[idx], test_abis[idx]) {
+                Ok((pid, read_fd)) => {
+                    active.push(ActiveChild {
+                        pos,
+                        idx,
+                        pid,
+                        read_fd,
+                        started,
+                    });
+                }
+                Err(err) => {
+                    results[pos] = Some(judge_outcome(&tests[idx], CallOutcome::Panicked(err), started));
+                }
+            }
+        }
+        if active.is_empty() {
+            break;
+        }
+        let mut status = 0i32;
+        let waited = loop {
+            let res = unsafe { waitpid(-1, &mut status, 0) };
+            if res < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break res;
+        };
+        if waited <= 0 {
+            for child in active.drain(..) {
+                let frame = read_all_fd(child.read_fd, 5 + FORK_DETAIL_BYTES_MAX);
+                unsafe {
+                    close(child.read_fd);
+                }
+                let outcome = decode_fork_outcome(&frame, status);
+                results[child.pos] = Some(judge_outcome(&tests[child.idx], outcome, child.started));
+            }
+            break;
+        }
+        if let Some(slot_idx) = active.iter().position(|c| c.pid == waited) {
+            let child = active.swap_remove(slot_idx);
+            let frame = read_all_fd(child.read_fd, 5 + FORK_DETAIL_BYTES_MAX);
+            unsafe {
+                close(child.read_fd);
+            }
+            let outcome = decode_fork_outcome(&frame, status);
+            results[child.pos] = Some(judge_outcome(&tests[child.idx], outcome, child.started));
+        }
+    }
+    results.into_iter().map(|slot| slot.expect("forked outcome populated")).collect()
+}
+
 impl<'a> ElfTestSuite<'a> {
     pub fn load(&self, selected: &[usize], custom_symbols: &BTreeMap<String, usize>) -> Result<ElfModule, JitError> {
         self.load_ext(selected, custom_symbols, false)
@@ -3119,172 +3288,16 @@ impl<'a> ElfTestSuite<'a> {
         })
     }
 
-    fn invoke_one(module: &ElfModule, sym_name: &str, abi: TestCallAbi) -> CallOutcome {
-        let foreign_eh = module.foreign_std_eh();
-        match module.symbol_addr(sym_name) {
-            Some(addr) => match abi {
-                TestCallAbi::Void => {
-                    let entry: extern "C-unwind" fn() = unsafe { std::mem::transmute::<usize, extern "C-unwind" fn()>(addr) };
-                    match catch_jit_call_with_eh(foreign_eh, entry) {
-                        Ok(()) => CallOutcome::Ok,
-                        Err(msg) => CallOutcome::Panicked(msg),
-                    }
-                }
-                TestCallAbi::RustTestFn => {
-                    let entry: fn() -> Result<(), String> = unsafe { std::mem::transmute::<usize, fn() -> Result<(), String>>(addr) };
-                    catch_jit_call_result_with_eh(foreign_eh, entry)
-                }
-            },
-            None => CallOutcome::Panicked(format!("test symbol {} was not loaded", sym_name)),
-        }
-    }
-
     fn run_one(module: &ElfModule, case: &TestCase, sym_name: &str, abi: TestCallAbi) -> TestOutcome {
         let started = Instant::now();
-        let outcome = Self::invoke_one(module, sym_name, abi);
+        let outcome = invoke_one_elf(module, sym_name, abi);
         judge_outcome(case, outcome, started)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn spawn_fork_child(module: &ElfModule, sym_name: &str, abi: TestCallAbi) -> Result<(i32, i32), String> {
-        let _ = io::Write::flush(&mut io::stdout());
-        let _ = io::Write::flush(&mut io::stderr());
-        let mut fds = [-1i32; 2];
-        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
-            return Err(format!("pipe2 failed: {}", io::Error::last_os_error()));
-        }
-        let pid = unsafe { fork() };
-        if pid < 0 {
-            let err = io::Error::last_os_error();
-            unsafe {
-                close(fds[0]);
-                close(fds[1]);
-            }
-            return Err(format!("fork failed: {err}"));
-        }
-        if pid == 0 {
-            unsafe {
-                close(fds[0]);
-            }
-            let outcome = Self::invoke_one(module, sym_name, abi);
-            let frame = encode_fork_outcome(&outcome);
-            write_all_fd(fds[1], &frame);
-            unsafe {
-                close(fds[1]);
-                _exit(0);
-            }
-        }
-        unsafe {
-            close(fds[1]);
-        }
-        Ok((pid, fds[0]))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn run_one_forked(module: &ElfModule, case: &TestCase, sym_name: &str, abi: TestCallAbi) -> TestOutcome {
-        let started = Instant::now();
-        let (pid, read_fd) = match Self::spawn_fork_child(module, sym_name, abi) {
-            Ok(pair) => pair,
-            Err(err) => return judge_outcome(case, CallOutcome::Panicked(err), started),
-        };
-        let frame = read_all_fd(read_fd, 5 + FORK_DETAIL_BYTES_MAX);
-        unsafe {
-            close(read_fd);
-        }
-        let mut status = 0i32;
-        loop {
-            let waited = unsafe { waitpid(pid, &mut status, 0) };
-            if waited == pid {
-                break;
-            }
-            if waited < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        let outcome = decode_fork_outcome(&frame, status);
-        judge_outcome(case, outcome, started)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn run_parallel_forked(&self, module: &ElfModule, selected: &[usize], threads: usize) -> Vec<TestOutcome> {
-        let max_inflight = threads.max(1).min(selected.len());
-        if max_inflight <= 1 {
-            return selected
-                .iter()
-                .map(|&idx| Self::run_one_forked(module, &self.tests[idx], &self.test_symbols[idx], self.test_abis[idx]))
-                .collect();
-        }
-        struct ActiveChild {
-            pos: usize,
-            idx: usize,
-            pid: i32,
-            read_fd: i32,
-            started: Instant,
-        }
-        let mut results: Vec<Option<TestOutcome>> = vec![None; selected.len()];
-        let mut active: Vec<ActiveChild> = Vec::with_capacity(max_inflight);
-        let mut next_pos = 0usize;
-        while next_pos < selected.len() || !active.is_empty() {
-            while next_pos < selected.len() && active.len() < max_inflight {
-                let pos = next_pos;
-                let idx = selected[pos];
-                next_pos += 1;
-                let started = Instant::now();
-                match Self::spawn_fork_child(module, &self.test_symbols[idx], self.test_abis[idx]) {
-                    Ok((pid, read_fd)) => {
-                        active.push(ActiveChild {
-                            pos,
-                            idx,
-                            pid,
-                            read_fd,
-                            started,
-                        });
-                    }
-                    Err(err) => {
-                        results[pos] = Some(judge_outcome(&self.tests[idx], CallOutcome::Panicked(err), started));
-                    }
-                }
-            }
-            if active.is_empty() {
-                break;
-            }
-            let mut status = 0i32;
-            let waited = loop {
-                let res = unsafe { waitpid(-1, &mut status, 0) };
-                if res < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break res;
-            };
-            if waited <= 0 {
-                for child in active.drain(..) {
-                    let frame = read_all_fd(child.read_fd, 5 + FORK_DETAIL_BYTES_MAX);
-                    unsafe {
-                        close(child.read_fd);
-                    }
-                    let outcome = decode_fork_outcome(&frame, status);
-                    results[child.pos] = Some(judge_outcome(&self.tests[child.idx], outcome, child.started));
-                }
-                break;
-            }
-            if let Some(slot_idx) = active.iter().position(|c| c.pid == waited) {
-                let child = active.swap_remove(slot_idx);
-                let frame = read_all_fd(child.read_fd, 5 + FORK_DETAIL_BYTES_MAX);
-                unsafe {
-                    close(child.read_fd);
-                }
-                let outcome = decode_fork_outcome(&frame, status);
-                results[child.pos] = Some(judge_outcome(&self.tests[child.idx], outcome, child.started));
-            }
-        }
-        results.into_iter().map(|slot| slot.expect("forked outcome populated")).collect()
     }
 
     pub fn run(&self, module: &ElfModule, idx: usize) -> TestOutcome {
         #[cfg(target_os = "linux")]
         if fork_tests_enabled() {
-            return Self::run_one_forked(module, &self.tests[idx], &self.test_symbols[idx], self.test_abis[idx]);
+            return run_one_forked_elf(module, &self.tests[idx], &self.test_symbols[idx], self.test_abis[idx]);
         }
         Self::run_one(module, &self.tests[idx], &self.test_symbols[idx], self.test_abis[idx])
     }
@@ -3295,7 +3308,7 @@ impl<'a> ElfTestSuite<'a> {
         }
         #[cfg(target_os = "linux")]
         if fork_tests_enabled() {
-            return self.run_parallel_forked(module, selected, threads);
+            return run_parallel_forked_elf(module, &self.tests, &self.test_symbols, &self.test_abis, selected, threads);
         }
         let worker_count = if module.requires_main_thread() {
             1

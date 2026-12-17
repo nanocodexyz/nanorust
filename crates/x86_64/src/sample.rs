@@ -1,12 +1,13 @@
 use crate::encode::Encoder;
 use crate::inst::{
-    ALU_OPS, AluOp, BIT_COUNT_OPS, BitImmOp, DoubleShiftOp, ExtendFrom, FLOAT_PREDICATES, Inst, LOGIC_OPS, Label, Mem, SHIFT_OPS, SSE_OPS,
-    Scale, Symbol, SymbolAccess, UNARY_OPS, VEX_BROADCAST_OPS, VEX_PACKED_IMM_OPS, VEX_PACKED_OPS, VEX_SHIFT_IMM_OPS, VEX_SHUFFLE_IMM_OPS,
+    ALU_OPS, AluOp, BIT_COUNT_OPS, BitImmOp, DoubleShiftOp, EVEX_CMP_MASK_OPS, EVEX_PACKED_OPS, EVEX_WIDTHS, EvexWidth, ExtendFrom,
+    FLOAT_PREDICATES, Inst, LOGIC_OPS, Label, Mem, SHIFT_OPS, SSE_OPS, Scale, Symbol, SymbolAccess, UNARY_OPS, VEX_BROADCAST_OPS,
+    VEX_PACKED_IMM_OPS, VEX_PACKED_OPS, VEX_SHIFT_IMM_OPS, VEX_SHUFFLE_IMM_OPS,
 };
 use crate::regs::{CONDS, GPRS, Gpr, Precision, WIDTHS, Width, Xmm};
 
 pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
-pub const SAMPLE_INSTRUCTION_KINDS: u64 = 65;
+pub const SAMPLE_INSTRUCTION_KINDS: u64 = 67;
 
 pub struct Rng(u64);
 
@@ -395,13 +396,14 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             dst: mem(rng),
             src: gpr(rng),
         },
-        37 => match rng.below(14) {
+        37 => match rng.below(16) {
             8 => Inst::LockCmpxchg16b { dst: mem(rng) },
             9 => Inst::Cld,
             10 => Inst::Inc { width, dst: gpr(rng) },
             11 => Inst::Dec { width, dst: gpr(rng) },
             12 => Inst::IncM { width, dst: mem(rng) },
             13 => Inst::DecM { width, dst: mem(rng) },
+            14 => Inst::PrefetchT0 { src: mem(rng) },
             0 => Inst::Mfence,
             1 => Inst::Ret,
             2 => Inst::Ud2,
@@ -773,6 +775,131 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             _ => Inst::VexStoreXmm {
                 dst: mem(rng),
                 src: xmm(rng),
+            },
+        },
+        65 => match rng.below(9) {
+            0 => Inst::EvexLoadZmm {
+                dst: xmm(rng),
+                src: mem(rng),
+                fp: rng.chance(1, 2),
+            },
+            1 => Inst::EvexStoreZmm {
+                dst: mem(rng),
+                src: xmm(rng),
+                fp: rng.chance(1, 2),
+            },
+            2 => Inst::EvexMovZmm {
+                dst: xmm(rng),
+                src: xmm(rng),
+            },
+            3 => Inst::EvexBroadcastI32x4 {
+                dst: xmm(rng),
+                src: mem(rng),
+            },
+            4 => Inst::EvexExtractI64x4 {
+                dst: xmm(rng),
+                src: xmm(rng),
+                imm: rng.below(2) as u8,
+            },
+            5 => Inst::EvexInsertI64x4 {
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: xmm(rng),
+                imm: rng.below(2) as u8,
+            },
+            6 => Inst::EvexPackedRR {
+                op: rng.pick(&EVEX_PACKED_OPS),
+                width: EvexWidth::W512,
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: xmm(rng),
+            },
+            7 => Inst::EvexPackedRM {
+                op: rng.pick(&EVEX_PACKED_OPS),
+                width: EvexWidth::W512,
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: mem(rng),
+            },
+            _ => Inst::EvexRotateImm {
+                right: rng.chance(1, 2),
+                qword: rng.chance(1, 2),
+                width: rng.pick(&EVEX_WIDTHS),
+                dst: xmm(rng),
+                src: xmm(rng),
+                imm: rng.below(64) as u8,
+            },
+        },
+        66 => match rng.below(8) {
+            0 => Inst::EvexShiftImm {
+                op: rng.pick(&VEX_SHIFT_IMM_OPS),
+                width: EvexWidth::W512,
+                dst: xmm(rng),
+                src: xmm(rng),
+                imm: rng.below(64) as u8,
+            },
+            1 => Inst::EvexShuffleImm {
+                op: rng.pick(&VEX_SHUFFLE_IMM_OPS),
+                width: EvexWidth::W512,
+                dst: xmm(rng),
+                src: xmm(rng),
+                imm: rng.below(256) as u8,
+            },
+            2 => Inst::EvexAlignD {
+                width: rng.pick(&EVEX_WIDTHS),
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: xmm(rng),
+                imm: rng.below(16) as u8,
+            },
+            3 => Inst::EvexFma {
+                kind: rng.pick(&[
+                    crate::inst::VexFmaKind::Fmadd213,
+                    crate::inst::VexFmaKind::Fmsub213,
+                    crate::inst::VexFmaKind::Fnmadd213,
+                    crate::inst::VexFmaKind::Fnmsub213,
+                    crate::inst::VexFmaKind::Fmadd231,
+                    crate::inst::VexFmaKind::Fmsub231,
+                    crate::inst::VexFmaKind::Fnmadd231,
+                    crate::inst::VexFmaKind::Fnmsub231,
+                ]),
+                width: EvexWidth::W512,
+                precision,
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: xmm(rng),
+            },
+            4 => Inst::EvexFmaMem {
+                kind: rng.pick(&[
+                    crate::inst::VexFmaKind::Fmadd213,
+                    crate::inst::VexFmaKind::Fmsub213,
+                    crate::inst::VexFmaKind::Fnmadd213,
+                    crate::inst::VexFmaKind::Fnmsub213,
+                    crate::inst::VexFmaKind::Fmadd231,
+                    crate::inst::VexFmaKind::Fmsub231,
+                    crate::inst::VexFmaKind::Fnmadd231,
+                    crate::inst::VexFmaKind::Fnmsub231,
+                ]),
+                width: EvexWidth::W512,
+                precision,
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: mem(rng),
+            },
+            5 => Inst::EvexCmpMaskRR {
+                op: rng.pick(&EVEX_CMP_MASK_OPS),
+                width: EvexWidth::W512,
+                dst_k: 1 + rng.below(7) as u8,
+                src1: xmm(rng),
+                src2: xmm(rng),
+            },
+            6 => Inst::KmovQFromK {
+                dst: gpr(rng),
+                src_k: 1 + rng.below(7) as u8,
+            },
+            _ => Inst::KortestQ {
+                a_k: 1 + rng.below(7) as u8,
+                b_k: 1 + rng.below(7) as u8,
             },
         },
         _ => match rng.below(2) {

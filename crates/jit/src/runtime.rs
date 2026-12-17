@@ -1,4 +1,4 @@
-use nanorust_sys::{RTLD_DEFAULT, RTLD_LOCAL, RTLD_NOW, dlclose, dlerror, dlopen, dlsym};
+use nanorust_sys::{RTLD_DEFAULT, RTLD_LOCAL, RTLD_NOW, dlclose, dlerror, dlopen, dlsym, mmap, munmap, write};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_void};
@@ -204,6 +204,100 @@ extern "C" fn jit_memset(dst: *mut u8, value: i32, len: usize) -> *mut u8 {
     dst
 }
 
+extern "C" fn jit_memcmp(a: *const u8, b: *const u8, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    let sa = unsafe { std::slice::from_raw_parts(a, len) };
+    let sb = unsafe { std::slice::from_raw_parts(b, len) };
+    for (&x, &y) in sa.iter().zip(sb.iter()) {
+        if x != y {
+            return i32::from(x) - i32::from(y);
+        }
+    }
+    0
+}
+
+extern "C" fn jit_strlen(s: *const u8) -> usize {
+    let mut n = 0usize;
+    unsafe {
+        while *s.add(n) != 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+extern "C" fn jit_standalone_alloc(size: usize, align: usize) -> *mut u8 {
+    let align = align.max(1).next_power_of_two();
+    if size == 0 {
+        return align as *mut u8;
+    }
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, align) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { std::alloc::alloc(layout) }
+}
+
+extern "C" fn jit_standalone_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+    let align = align.max(1).next_power_of_two();
+    if size == 0 {
+        return align as *mut u8;
+    }
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, align) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { std::alloc::alloc_zeroed(layout) }
+}
+
+extern "C" fn jit_standalone_dealloc(ptr: *mut u8, size: usize, align: usize) {
+    if size == 0 || (ptr as usize) < 4096 {
+        return;
+    }
+    let align = align.max(1).next_power_of_two();
+    if let Ok(layout) = std::alloc::Layout::from_size_align(size, align) {
+        unsafe { std::alloc::dealloc(ptr, layout) };
+    }
+}
+
+extern "C" fn jit_standalone_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
+    let align = align.max(1).next_power_of_two();
+    if old_size == 0 || (ptr as usize) < 4096 {
+        return jit_standalone_alloc(new_size, align);
+    }
+    if new_size == 0 {
+        jit_standalone_dealloc(ptr, old_size, align);
+        return align as *mut u8;
+    }
+    let Ok(old_layout) = std::alloc::Layout::from_size_align(old_size, align) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { std::alloc::realloc(ptr, old_layout, new_size) }
+}
+
+extern "C" fn jit_standalone_write_fd(fd: usize, ptr: *const u8, len: usize) -> isize {
+    if len == 0 || ptr.is_null() {
+        return 0;
+    }
+    unsafe { write(fd as i32, ptr.cast::<std::ffi::c_void>(), len) }
+}
+
+extern "C" fn jit_standalone_write_stdout(ptr: *const u8, len: usize) -> isize {
+    jit_standalone_write_fd(1, ptr, len)
+}
+
+extern "C" fn jit_standalone_write_stderr(ptr: *const u8, len: usize) -> isize {
+    jit_standalone_write_fd(2, ptr, len)
+}
+
+extern "C" fn jit_standalone_mmap(len: usize) -> *mut u8 {
+    unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) }
+}
+
+extern "C" fn jit_standalone_munmap(ptr: *mut u8, len: usize) -> isize {
+    unsafe { munmap(ptr, len) as isize }
+}
+
 pub const TLS_KIND_LOCAL: u32 = 0;
 pub const TLS_KIND_EXTERNAL_DLSYM: u32 = 1;
 pub const TLS_KIND_EXTERNAL_TPOFF: u32 = 2;
@@ -297,6 +391,31 @@ pub fn builtin_symbol(name: &str) -> Option<usize> {
         "memcpy" => jit_memcpy as *const () as usize,
         "memmove" => jit_memmove as *const () as usize,
         "memset" => jit_memset as *const () as usize,
+        "memcmp" => jit_memcmp as *const () as usize,
+        "strlen" => jit_strlen as *const () as usize,
+        "__nanorust_alloc" => jit_standalone_alloc as *const () as usize,
+        "__nanorust_alloc_zeroed" => jit_standalone_alloc_zeroed as *const () as usize,
+        "__nanorust_dealloc" => jit_standalone_dealloc as *const () as usize,
+        "__nanorust_realloc" => jit_standalone_realloc as *const () as usize,
+        "__nanorust_write_stdout" => jit_standalone_write_stdout as *const () as usize,
+        "__nanorust_write_stderr" => jit_standalone_write_stderr as *const () as usize,
+        "__nanorust_mmap" => jit_standalone_mmap as *const () as usize,
+        "__nanorust_munmap" => jit_standalone_munmap as *const () as usize,
+        "__nanorust_panic" => crate::eh::jit_standalone_panic_hook as *const () as usize,
+        "__nanorust_panic_abort"
+        | "__nanorust_abort"
+        | "panic_bounds_check"
+        | "panic_const_add_overflow"
+        | "panic_const_sub_overflow"
+        | "panic_const_mul_overflow"
+        | "panic_const_div_overflow"
+        | "panic_const_rem_overflow"
+        | "panic_const_div_by_zero"
+        | "panic_const_rem_by_zero"
+        | "panic_const_shl_overflow"
+        | "panic_const_shr_overflow"
+        | "panic_const_neg_overflow"
+        | "panic_misaligned_pointer_dereference" => crate::eh::jit_standalone_abort_hook as *const () as usize,
         "__tls_get_addr" => jit_tls_get_addr as *const () as usize,
         "__dso_handle" => &raw const DSO_HANDLE as usize,
         "__nanorust_jit_panic" => crate::eh::jit_panic_hook as *const () as usize,

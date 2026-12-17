@@ -52,8 +52,29 @@ fn real(name: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_string())
 }
 
+fn has_function_like_define(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let def = if arg == "-D" {
+            match iter.next() {
+                Some(next) => next.as_str(),
+                None => break,
+            }
+        } else if let Some(rest) = arg.strip_prefix("-D") {
+            rest
+        } else {
+            continue;
+        };
+        let name = def.split('=').next().unwrap_or(def);
+        if name.contains('(') {
+            return true;
+        }
+    }
+    false
+}
+
 fn backgroundable(args: &[String]) -> Option<(usize, PathBuf)> {
-    if !args.iter().any(|arg| arg == "-c") {
+    if !args.iter().any(|arg| arg == "-c") || has_function_like_define(args) {
         return None;
     }
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR")?);

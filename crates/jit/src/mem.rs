@@ -16,9 +16,9 @@ pub const PAGE_BYTES_FALLBACK: usize = 4096;
 
 static CACHED_PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-const RECYCLE_POOL_MAX: usize = 4;
-const RECYCLE_ARENA_MAX_BYTES: usize = 4 * 1024 * 1024;
-const RECYCLE_SLAB_MAX_BYTES: usize = 4 * 1024 * 1024;
+const RECYCLE_POOL_MAX: usize = 8;
+const RECYCLE_ARENA_MAX_BYTES: usize = 16 * 1024 * 1024;
+const RECYCLE_SLAB_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 static RECYCLED_ARENAS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static RECYCLED_SLABS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());

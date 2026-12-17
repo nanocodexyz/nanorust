@@ -1,6 +1,9 @@
 use nanorust_syntax::builtin::{ArgRef, Count, Piece, concat_piece, parse_template, string_literal, unescape};
 use nanorust_syntax::{Edition, File, N, T};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::path::Path;
+use std::sync::OnceLock;
 
 pub type FileReader<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 
@@ -42,6 +45,54 @@ pub fn expand_only(
     expand_inner(source, path, edition, overflow_checks, cfg, &MacroEnv::default(), Some(only_fns))
 }
 
+pub fn expand_parsed(
+    mut current: String,
+    mut file: File,
+    path: &str,
+    edition: Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+) -> (String, File) {
+    let menv = MacroEnv::default();
+    for _pass in 0..6 {
+        let edits = collect_edits(&current, &file, path, overflow_checks, cfg, &menv, None);
+        if edits.is_empty() {
+            break;
+        }
+        let (next, need_more) = apply_edits(&current, edits);
+        let mut next_file = File::default();
+        if next_file.parse(&next, edition).is_some() {
+            break;
+        }
+        current = next;
+        file = next_file;
+        if !need_more {
+            break;
+        }
+    }
+    if is_standalone_mode(&current, cfg) {
+        for _rw in 0..3 {
+            let Some(rewritten) = rewrite_standalone_deref_index(&current, &file) else {
+                break;
+            };
+            let mut next_file = File::default();
+            if next_file.parse(&rewritten, edition).is_some() {
+                break;
+            }
+            current = rewritten;
+            file = next_file;
+        }
+        if let Some(injected) = inject_standalone_prelude(&current, &file, path) {
+            let mut next_file = File::default();
+            if next_file.parse(&injected, edition).is_none() {
+                current = injected;
+                file = next_file;
+            }
+        }
+    }
+    (current, file)
+}
+
 pub fn expand_only_parsed(
     mut current: String,
     mut file: File,
@@ -57,13 +108,16 @@ pub fn expand_only_parsed(
         if edits.is_empty() {
             break;
         }
-        let next = apply_edits(&current, edits);
+        let (next, need_more) = apply_edits(&current, edits);
         let mut next_file = File::default();
         if next_file.parse(&next, edition).is_some() {
             break;
         }
         current = next;
         file = next_file;
+        if !need_more {
+            break;
+        }
     }
     (current, file)
 }
@@ -87,24 +141,52 @@ fn expand_inner(
         if edits.is_empty() {
             break;
         }
-        let next = apply_edits(&current, edits);
+        let (next, need_more) = apply_edits(&current, edits);
         let mut next_file = File::default();
         if next_file.parse(&next, edition).is_some() {
             break;
         }
         current = next;
         file = next_file;
+        if !need_more {
+            break;
+        }
+    }
+    if only_fns.is_none() && is_standalone_mode(&current, cfg) {
+        for _rw in 0..3 {
+            let Some(rewritten) = rewrite_standalone_deref_index(&current, &file) else {
+                break;
+            };
+            let mut next_file = File::default();
+            if next_file.parse(&rewritten, edition).is_some() {
+                break;
+            }
+            current = rewritten;
+            file = next_file;
+        }
+        if let Some(injected) = inject_standalone_prelude(&current, &file, path) {
+            let mut next_file = File::default();
+            if next_file.parse(&injected, edition).is_none() {
+                current = injected;
+                file = next_file;
+            }
+        }
     }
     (current, file)
 }
 
-fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> (String, bool) {
     edits.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
     let mut filtered: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
     let mut last_end = 0usize;
+    let mut need_more = false;
     for (start, end, text) in edits {
         if start < last_end {
+            need_more = true;
             continue;
+        }
+        if !need_more && text.as_bytes().iter().any(|&b| b == b'!' || b == b'#') {
+            need_more = true;
         }
         last_end = end;
         filtered.push((start, end, text));
@@ -138,7 +220,7 @@ fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> String {
         cursor = end;
     }
     out.push_str(&source[cursor..]);
-    out
+    (out, need_more)
 }
 
 fn selected_fn_ranges(source: &str, file: &File, only_fns: &BTreeSet<&str>) -> Vec<(u32, u32)> {
@@ -183,11 +265,36 @@ fn collect_edits(
     let ranges = only_fns.map(|set| selected_fn_ranges(source, file, set));
     let count = file.ast.kind.len();
     let tok_len = file.tokens.kind.len();
+    let has_attr = source.contains("#[");
+    let pound_toks: Vec<u32> = if cfg.is_some() && has_attr && source.contains("cfg(") {
+        let mut out = Vec::new();
+        for i in 0..tok_len.saturating_sub(3) {
+            if file.tokens.kind[i] == T::Pound
+                && file.tokens.kind[i + 1] == T::OpenBracket
+                && file.tokens.kind[i + 3] == T::OpenParen
+                && slice_text(source, file, i + 2, i + 3) == "cfg"
+            {
+                out.push(i as u32);
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
     let mut children_buf: Vec<u32> = Vec::new();
     let mut arg_children_buf: Vec<u32> = Vec::new();
     let mut attr_spans_buf: Vec<(usize, usize)> = Vec::new();
     for node in 0..count {
         let kind = file.ast.kind[node];
+        if !matches!(
+            kind,
+            N::ExprMac | N::StmtMac | N::ItemMacCall | N::StmtLet | N::Param | N::ClosureParam | N::ExprCall | N::ExprMethod | N::Attr
+        ) {
+            continue;
+        }
+        if !has_attr && !matches!(kind, N::ExprMac | N::StmtMac | N::ItemMacCall) {
+            continue;
+        }
         if kind == N::StmtLet {
             if let Some(cfg_list) = cfg {
                 let slo = file.ast.lo[node] as usize;
@@ -277,10 +384,13 @@ fn collect_edits(
             continue;
         }
         if kind == N::ExprCall || kind == N::ExprMethod {
-            if let Some(cfg_list) = cfg {
+            if let Some(cfg_list) = cfg
+                && !pound_toks.is_empty()
+            {
                 let clo = file.ast.lo[node] as usize;
                 let chi = file.ast.hi[node] as usize;
-                if clo < chi && chi <= tok_len && file.tokens.kind[clo..chi].contains(&T::Pound) {
+                let p_idx = pound_toks.partition_point(|&p| (p as usize) < clo);
+                if clo < chi && chi <= tok_len && p_idx < pound_toks.len() && (pound_toks[p_idx] as usize) < chi {
                     children_buf.clear();
                     file.ast.children(node as u32, &mut children_buf);
                     for &arg in children_buf.iter().skip(1) {
@@ -707,10 +817,17 @@ fn expand_one(
             }
             Some(format!("(match ({expr}) {{ {pat} => true, _ => false }})"))
         }
+        "addr_of" if !inner.is_empty() => Some(format!("(&raw const ({inner}))")),
+        "addr_of_mut" if !inner.is_empty() => Some(format!("(&raw mut ({inner}))")),
         "thread_local" if is_stmt => expand_thread_local(source, file, tok_start, tok_end),
         "vec" => {
+            let standalone = is_standalone_mode(source, cfg);
             if tok_start == tok_end {
-                return Some("Vec::new()".to_string());
+                return Some(if standalone {
+                    "crate::__sa_rt::Vec::new()".to_string()
+                } else {
+                    "Vec::new()".to_string()
+                });
             }
             let semi = split_top_level(kinds, tok_start, tok_end, T::Semi);
             if semi.len() == 2 {
@@ -718,6 +835,11 @@ fn expand_one(
                 let count = slice_text(source, file, semi[1].0, semi[1].1);
                 if elem.is_empty() || count.is_empty() {
                     return None;
+                }
+                if standalone {
+                    return Some(format!(
+                        "{{ let __nr_n: usize = ({count}); let mut __nr_v = crate::__sa_rt::Vec::with_capacity(__nr_n); let mut __nr_i: usize = 0; while __nr_i < __nr_n {{ __nr_v.push(({elem})); __nr_i += 1; }} __nr_v }}"
+                    ));
                 }
                 return Some(format!("__nr_vec_elem(({elem}), ({count}))"));
             }
@@ -728,9 +850,17 @@ fn expand_one(
                 .filter(|s| !s.is_empty())
                 .collect();
             if items.is_empty() {
-                return Some("Vec::new()".to_string());
+                return Some(if standalone {
+                    "crate::__sa_rt::Vec::new()".to_string()
+                } else {
+                    "Vec::new()".to_string()
+                });
             }
-            let mut out = "{ let mut __nr_v = Vec::new();".to_string();
+            let mut out = if standalone {
+                format!("{{ let mut __nr_v = crate::__sa_rt::Vec::with_capacity({}usize);", items.len())
+            } else {
+                "{ let mut __nr_v = Vec::new();".to_string()
+            };
             for item in items {
                 out.push_str(&format!(" __nr_v.push({item});"));
             }
@@ -760,8 +890,8 @@ fn expand_one(
                 return Some(format!("{{ if !({cond}) {{ __nr_panic({msg}) }} }}"));
             }
             if standalone {
-                let raw_msg = format!("assertion failed: {cond}");
-                let abort = standalone_panic_expr(&raw_msg);
+                let abort = expand_standalone_panic_fmt(source, file, &parts[1..])
+                    .unwrap_or_else(|| standalone_panic_expr(&format!("assertion failed: {cond}")));
                 return Some(format!("{{ if !({cond}) {{ {abort} }} }}"));
             }
             let panic_call = expand_fmt_call("__nr_panic_fmt", source, file, &parts[1..], false)?;
@@ -780,11 +910,34 @@ fn expand_one(
             if lhs.is_empty() || rhs.is_empty() {
                 return None;
             }
-            let op = if name.ends_with("_eq") { "==" } else { "!=" };
+            let is_eq = name.ends_with("_eq");
+            let op = if is_eq { "==" } else { "!=" };
             let standalone = is_standalone_mode(source, cfg);
-            let fail = if standalone {
-                standalone_panic_expr(&format!("assertion failed: {lhs} {op} {rhs}"))
-            } else if parts.len() == 2 || parts[2..].iter().all(|&(a, b)| slice_text(source, file, a, b).is_empty()) {
+            if standalone {
+                let fail = if parts.len() == 2 || parts[2..].iter().all(|&(a, b)| slice_text(source, file, a, b).is_empty()) {
+                    standalone_panic_expr(&format!("assertion failed: {lhs} {op} {rhs}"))
+                } else {
+                    expand_standalone_panic_fmt(source, file, &parts[2..])
+                        .unwrap_or_else(|| standalone_panic_expr(&format!("assertion failed: {lhs} {op} {rhs}")))
+                };
+                let both_int_lits = is_plain_int_lit(kinds, parts[0]) && is_plain_int_lit(kinds, parts[1]);
+                let lhs_str_lit = is_str_lit(kinds, parts[0]);
+                let rhs_str_lit = is_str_lit(kinds, parts[1]);
+                let eq_call = if both_int_lits {
+                    "(*__nr_l == *__nr_r)".to_string()
+                } else if rhs_str_lit && !lhs_str_lit {
+                    "crate::__sa_rt::SaStrEq::sa_str_eq(__nr_l, *__nr_r)".to_string()
+                } else if lhs_str_lit && !rhs_str_lit {
+                    "crate::__sa_rt::SaStrEq::sa_str_eq(__nr_r, *__nr_l)".to_string()
+                } else {
+                    "crate::__sa_rt::SaEq::sa_eq(__nr_l, __nr_r)".to_string()
+                };
+                let cond_expr = if is_eq { eq_call } else { format!("!{eq_call}") };
+                return Some(format!(
+                    "{{ match (&({lhs}), &({rhs})) {{ (__nr_l, __nr_r) => {{ if !{cond_expr} {{ {fail} }} }} }} }}"
+                ));
+            }
+            let fail = if parts.len() == 2 || parts[2..].iter().all(|&(a, b)| slice_text(source, file, a, b).is_empty()) {
                 let msg = string_literal(&format!("assertion failed: {lhs} {op} {rhs}"));
                 format!("__nr_panic({msg})")
             } else {
@@ -833,7 +986,7 @@ fn expand_one(
                 }
             }
             if standalone {
-                return Some(standalone_panic_expr(default_msg));
+                return Some(expand_standalone_panic_fmt(source, file, &non_empty).unwrap_or_else(|| standalone_panic_expr(default_msg)));
             }
             expand_fmt_call("__nr_panic_fmt", source, file, &non_empty, false)
         }
@@ -843,6 +996,9 @@ fn expand_one(
                 .into_iter()
                 .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
                 .collect();
+            if is_standalone_mode(source, cfg) {
+                return expand_standalone_format(source, file, &non_empty, false);
+            }
             expand_fmt_call("__nr_format", source, file, &non_empty, false)
         }
         "format_args" | "format_args_nl" => {
@@ -883,12 +1039,22 @@ fn expand_one(
                 Some(pos) => source[pos + 1..span_start].chars().count() + 1,
                 None => source[..span_start].chars().count() + 1,
             };
+            let standalone = is_standalone_mode(source, cfg);
             if non_empty.is_empty() {
                 let msg = string_literal(&format!("[{path}:{line}:{col}]\n"));
+                if standalone {
+                    return Some(format!("crate::__sa_rt::sa_write_err({msg})"));
+                }
                 return Some(format!("__nr_eprint({msg})"));
             }
             if non_empty.len() == 1 {
                 let expr = slice_text(source, file, non_empty[0].0, non_empty[0].1);
+                if standalone {
+                    let prefix = string_literal(&format!("[{path}:{line}:{col}] {expr} = "));
+                    return Some(format!(
+                        "{{ let __nr_dbg = ({expr}); let mut __nr_ds = crate::__sa_rt::String::from({prefix}); crate::__sa_rt::SaDebug::sa_fmt_debug(&__nr_dbg, &mut __nr_ds); __nr_ds.push('\\n'); crate::__sa_rt::sa_write_err(__nr_ds.as_str()); __nr_ds.free(); __nr_dbg }}"
+                    ));
+                }
                 let tpl = string_literal(&format!("[{path}:{line}:{col}] {expr} = {{:#?}}\n"));
                 return Some(format!("{{ let __nr_dbg = ({expr}); __nr_eprint({tpl}, &__nr_dbg); __nr_dbg }}"));
             }
@@ -906,12 +1072,28 @@ fn expand_one(
         }
         "print" | "println" | "eprint" | "eprintln" => {
             let newline = name.ends_with("ln");
-            let helper = if name.starts_with('e') { "__nr_eprint" } else { "__nr_print" };
+            let is_err = name.starts_with('e');
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
             let non_empty: Vec<(usize, usize)> = parts
                 .into_iter()
                 .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
                 .collect();
+            if is_standalone_mode(source, cfg) {
+                let writer_fn = if is_err {
+                    "crate::__sa_rt::sa_write_err"
+                } else {
+                    "crate::__sa_rt::sa_write_out"
+                };
+                if non_empty.is_empty() {
+                    return Some(if newline {
+                        format!("{writer_fn}(\"\\n\")")
+                    } else {
+                        "{}".to_string()
+                    });
+                }
+                return expand_standalone_print(writer_fn, source, file, &non_empty, newline);
+            }
+            let helper = if is_err { "__nr_eprint" } else { "__nr_print" };
             if non_empty.is_empty() {
                 let tpl = if newline { "\"\\n\"" } else { "\"\"" };
                 return Some(format!("{helper}({tpl})"));
@@ -929,6 +1111,20 @@ fn expand_one(
                 return None;
             }
             let writer = slice_text(source, file, non_empty[0].0, non_empty[0].1);
+            if is_standalone_mode(source, cfg) {
+                if non_empty.len() == 1 {
+                    if newline {
+                        return Some(format!(
+                            "{{ ({writer}).push_str(\"\\n\"); crate::__sa_rt::Result::<(), ()>::Ok(()) }}"
+                        ));
+                    }
+                    return None;
+                }
+                let formatted = expand_standalone_format(source, file, &non_empty[1..], newline)?;
+                return Some(format!(
+                    "{{ let __nr_ws = {formatted}; ({writer}).push_str(__nr_ws.as_str()); __nr_ws.free(); crate::__sa_rt::Result::<(), ()>::Ok(()) }}"
+                ));
+            }
             if non_empty.len() == 1 {
                 if newline {
                     return Some(format!("__nr_write(({writer}), \"\\n\")"));
@@ -1037,19 +1233,1426 @@ fn expand_one(
     }
 }
 
-fn is_standalone_mode(source: &str, cfg: Option<&[(String, Option<String>)]>) -> bool {
-    cfg.is_some_and(|c| c.iter().any(|(k, _)| k == "nanorust_standalone")) || source.contains("__nanorust_panic_abort")
+fn env_indicates_standalone() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        if std::env::var("NANORUST_STANDALONE")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+        {
+            return true;
+        }
+        for arg in std::env::args_os() {
+            if arg == OsStr::new("--standalone") || arg == OsStr::new("--no-sysroot") {
+                return true;
+            }
+        }
+        if std::env::var_os("PATH").as_deref() == Some(OsStr::new("/nonexistent")) {
+            let has_export = std::env::var_os("NANORUST_HOME")
+                .map(|h| Path::new(&h).join("sysroot-export").is_dir())
+                .unwrap_or(false)
+                || std::env::var_os("HOME")
+                    .map(|h| {
+                        let p = Path::new(&h);
+                        p.join(".nanorust/sysroot-export").is_dir() || p.join(".cache/nanorust/sysroot-export").is_dir()
+                    })
+                    .unwrap_or(false);
+            if !has_export {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+pub(crate) fn is_standalone_mode(_source: &str, cfg: Option<&[(String, Option<String>)]>) -> bool {
+    cfg.is_some_and(|c| c.iter().any(|(k, _)| k == "nanorust_standalone")) || env_indicates_standalone()
+}
+
+fn is_plain_int_lit(kinds: &[T], span: (usize, usize)) -> bool {
+    let (a, b) = span;
+    (b == a + 1 && kinds[a] == T::Int) || (b == a + 2 && kinds[a] == T::Minus && kinds[a + 1] == T::Int)
+}
+
+fn is_str_lit(kinds: &[T], span: (usize, usize)) -> bool {
+    let (a, b) = span;
+    b == a + 1 && matches!(kinds[a], T::Str | T::RawStr)
 }
 
 fn standalone_panic_expr(msg: &str) -> String {
-    let mut bytes = msg.as_bytes().to_vec();
-    bytes.push(b'\n');
-    let n = bytes.len();
-    let blit = byte_string_literal(&bytes);
-    format!(
-        "{{ let __nr_pm: &[u8; {n}] = {blit}; unsafe {{ __nanorust_write_stdout(__nr_pm as *const [u8; {n}] as *const u8, {n}usize); __nanorust_panic_abort() }} }}"
-    )
+    let lit = string_literal(msg);
+    format!("crate::__sa_rt::sa_panic_str({lit})")
 }
+
+type StandaloneFmtStep = (Option<String>, Option<(String, String)>);
+type StandaloneFmtSteps = (Vec<(String, String)>, Vec<StandaloneFmtStep>);
+
+fn parse_standalone_fmt_pieces(source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<StandaloneFmtSteps> {
+    let &(t0, t1) = parts.first()?;
+    let mut template = if t1 == t0 + 1 && matches!(file.tokens.kind[t0], T::Str | T::RawStr) {
+        unescape(slice_text(source, file, t0, t1))?
+    } else if t1 > t0 + 3
+        && file.tokens.kind[t0].is_ident_like()
+        && slice_text(source, file, t0, t0 + 1) == "concat"
+        && file.tokens.kind[t0 + 1] == T::Bang
+        && file.tokens.kind[t0 + 2].is_open()
+        && let Some(close) = matching_close(&file.tokens.kind, t0 + 2, t1)
+        && close + 1 == t1
+    {
+        eval_concat_tokens(source, file, t0 + 3, close)?
+    } else {
+        return None;
+    };
+    if newline {
+        template.push('\n');
+    }
+    let pieces = parse_template(&template)?;
+    let mut positional: Vec<String> = Vec::new();
+    let mut named: Vec<(String, String)> = Vec::new();
+    for &(a, b) in &parts[1..] {
+        if a >= b {
+            continue;
+        }
+        if b > a + 1
+            && file.tokens.kind[a].is_ident_like()
+            && file.tokens.kind[a + 1] == T::Eq
+            && !(b > a + 2 && file.tokens.kind[a + 2] == T::Eq)
+        {
+            let key = slice_text(source, file, a, a + 1).to_string();
+            let val = slice_text(source, file, a + 2, b).to_string();
+            named.push((key, val));
+        } else {
+            if !named.is_empty() {
+                return None;
+            }
+            positional.push(slice_text(source, file, a, b).to_string());
+        }
+    }
+    let total = positional.len() + named.len();
+    let mut use_count = vec![0usize; total];
+    let mut next_pos = 0usize;
+    for piece in &pieces {
+        if let Piece::Argument(arg_ref, _) = piece {
+            match arg_ref {
+                ArgRef::Next => {
+                    if next_pos >= positional.len() {
+                        return None;
+                    }
+                    use_count[next_pos] += 1;
+                    next_pos += 1;
+                }
+                ArgRef::Index(idx) => {
+                    if *idx >= positional.len() {
+                        return None;
+                    }
+                    use_count[*idx] += 1;
+                }
+                ArgRef::Name(name) => {
+                    if let Some(pos) = named.iter().position(|(k, _)| k == name) {
+                        use_count[positional.len() + pos] += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    let mut bound_names: Vec<Option<String>> = vec![None; total];
+    for (idx, &count) in use_count.iter().enumerate() {
+        let expr_str = if idx < positional.len() {
+            &positional[idx]
+        } else {
+            &named[idx - positional.len()].1
+        };
+        if count > 1 && !is_simple_ident(expr_str) {
+            let var = format!("__nr_fa{}", bindings.len());
+            bindings.push((var.clone(), format!("&({expr_str})")));
+            bound_names[idx] = Some(var);
+        }
+    }
+    let mut steps: Vec<StandaloneFmtStep> = Vec::with_capacity(pieces.len());
+    next_pos = 0;
+    for piece in pieces {
+        match piece {
+            Piece::Literal(lit) => {
+                if !lit.is_empty() {
+                    steps.push((Some(lit), None));
+                }
+            }
+            Piece::Argument(arg_ref, spec) => {
+                let expr = match arg_ref {
+                    ArgRef::Next => {
+                        let idx = next_pos;
+                        next_pos += 1;
+                        bound_names[idx].clone().unwrap_or_else(|| format!("&({})", positional[idx]))
+                    }
+                    ArgRef::Index(idx) => bound_names[idx].clone().unwrap_or_else(|| format!("&({})", positional[idx])),
+                    ArgRef::Name(name) => {
+                        if let Some(pos) = named.iter().position(|(k, _)| k == &name) {
+                            let uidx = positional.len() + pos;
+                            bound_names[uidx].clone().unwrap_or_else(|| format!("&({})", named[pos].1))
+                        } else {
+                            format!("&({name})")
+                        }
+                    }
+                };
+                let call = match spec.ty.as_str() {
+                    "?" | "x?" | "X?" => "SaDebug::sa_fmt_debug",
+                    "x" => "SaHex::sa_fmt_hex",
+                    "X" => "SaHex::sa_fmt_upper_hex",
+                    _ => "SaFmt::sa_fmt_display",
+                };
+                steps.push((None, Some((expr, call.to_string()))));
+            }
+        }
+    }
+    Some((bindings, steps))
+}
+
+fn expand_standalone_format(source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<String> {
+    let (bindings, steps) = parse_standalone_fmt_pieces(source, file, parts, newline)?;
+    let has_args = steps.iter().any(|(_, a)| a.is_some());
+    if !has_args {
+        let mut lit = String::new();
+        for (l, _) in &steps {
+            if let Some(s) = l {
+                lit.push_str(s);
+            }
+        }
+        return Some(format!("crate::__sa_rt::String::from({})", string_literal(&lit)));
+    }
+    let mut block = String::from("{ ");
+    for (var, val) in bindings {
+        block.push_str(&format!("let {var} = {val}; "));
+    }
+    block.push_str("let mut __nr_fs = crate::__sa_rt::String::new(); ");
+    for (lit, arg) in steps {
+        if let Some(s) = lit {
+            block.push_str(&format!("__nr_fs.push_str({}); ", string_literal(&s)));
+        }
+        if let Some((expr, call)) = arg {
+            block.push_str(&format!("crate::__sa_rt::{call}({expr}, &mut __nr_fs); "));
+        }
+    }
+    block.push_str("__nr_fs }");
+    Some(block)
+}
+
+fn expand_standalone_print(writer_fn: &str, source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<String> {
+    let (bindings, steps) = parse_standalone_fmt_pieces(source, file, parts, newline)?;
+    let has_args = steps.iter().any(|(_, a)| a.is_some());
+    if !has_args {
+        let mut lit = String::new();
+        for (l, _) in &steps {
+            if let Some(s) = l {
+                lit.push_str(s);
+            }
+        }
+        return Some(format!("{writer_fn}({})", string_literal(&lit)));
+    }
+    let mut block = String::from("{ ");
+    for (var, val) in bindings {
+        block.push_str(&format!("let {var} = {val}; "));
+    }
+    block.push_str("let mut __nr_fs = crate::__sa_rt::String::new(); ");
+    for (lit, arg) in steps {
+        if let Some(s) = lit {
+            block.push_str(&format!("__nr_fs.push_str({}); ", string_literal(&s)));
+        }
+        if let Some((expr, call)) = arg {
+            block.push_str(&format!("crate::__sa_rt::{call}({expr}, &mut __nr_fs); "));
+        }
+    }
+    block.push_str(&format!("{writer_fn}(__nr_fs.as_str()); __nr_fs.free(); }}"));
+    Some(block)
+}
+
+fn expand_standalone_panic_fmt(source: &str, file: &File, parts: &[(usize, usize)]) -> Option<String> {
+    let (bindings, steps) = parse_standalone_fmt_pieces(source, file, parts, false)?;
+    let has_args = steps.iter().any(|(_, a)| a.is_some());
+    if !has_args {
+        let mut lit = String::new();
+        for (l, _) in &steps {
+            if let Some(s) = l {
+                lit.push_str(s);
+            }
+        }
+        return Some(standalone_panic_expr(&lit));
+    }
+    let mut block = String::from("{ ");
+    for (var, val) in bindings {
+        block.push_str(&format!("let {var} = {val}; "));
+    }
+    block.push_str("let mut __nr_fs = crate::__sa_rt::String::new(); ");
+    for (lit, arg) in steps {
+        if let Some(s) = lit {
+            block.push_str(&format!("__nr_fs.push_str({}); ", string_literal(&s)));
+        }
+        if let Some((expr, call)) = arg {
+            block.push_str(&format!("crate::__sa_rt::{call}({expr}, &mut __nr_fs); "));
+        }
+    }
+    block.push_str("crate::__sa_rt::sa_panic_str(__nr_fs.as_str()) }");
+    Some(block)
+}
+
+fn is_standalone_crate_root(path: &str, source: &str) -> bool {
+    let p = Path::new(path);
+    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(fname, "lib.rs" | "main.rs") || fname.starts_with("test_") {
+        return true;
+    }
+    if let Some(parent) = p.parent() {
+        let pname = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(pname, "tests" | "bin" | "examples" | "benches") {
+            return true;
+        }
+        if !parent.join("lib.rs").is_file() && !parent.join("main.rs").is_file() {
+            return true;
+        }
+    }
+    source.contains("fn main(")
+}
+
+fn source_needs_standalone_prelude(source: &str) -> bool {
+    source.contains("crate::__sa_rt")
+        || source.contains("Vec")
+        || source.contains("Box")
+        || source.contains("String")
+        || source.contains("Option")
+        || source.contains("Result")
+        || source.contains("Some(")
+        || source.contains("None")
+        || source.contains("Ok(")
+        || source.contains("Err(")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaVarKind {
+    Vec,
+    VecRef,
+    Box,
+    BoxRef,
+}
+
+fn sa_node_children(file: &File, node: usize) -> Vec<usize> {
+    let ast = &file.ast;
+    let first = (node + 1).saturating_sub(ast.size[node] as usize);
+    let mut kids = Vec::new();
+    let mut cur = node;
+    while cur > first {
+        let child = cur - 1;
+        kids.push(child);
+        cur = (child + 1).saturating_sub(ast.size[child] as usize);
+    }
+    kids.reverse();
+    kids
+}
+
+fn sa_node_span(file: &File, node: usize) -> Option<(usize, usize)> {
+    let lo = file.ast.lo[node] as usize;
+    let hi = file.ast.hi[node] as usize;
+    if lo < hi && hi <= file.tokens.kind.len() {
+        Some((file.tokens.start[lo] as usize, file.tokens.end[hi - 1] as usize))
+    } else {
+        None
+    }
+}
+
+fn sa_classify_type_text(raw: &str) -> Option<SaVarKind> {
+    let mut s = raw.trim();
+    let mut is_ref = false;
+    if let Some(rest) = s.strip_prefix('&') {
+        is_ref = true;
+        s = rest.trim_start();
+        if s.starts_with('\'') {
+            let after_lt = s.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '\'').unwrap_or(s.len());
+            s = s[after_lt..].trim_start();
+        }
+        if let Some(after_mut) = s.strip_prefix("mut")
+            && after_mut.starts_with(|c: char| c.is_whitespace() || c == '(')
+        {
+            s = after_mut.trim_start();
+        }
+    }
+    for prefix in [
+        "crate::__sa_rt::",
+        "self::__sa_rt::",
+        "std::vec::",
+        "alloc::vec::",
+        "std::boxed::",
+        "alloc::boxed::",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+        }
+    }
+    if s == "Vec" || s.starts_with("Vec<") {
+        return Some(if is_ref { SaVarKind::VecRef } else { SaVarKind::Vec });
+    }
+    if s == "Box" || s.starts_with("Box<") {
+        return Some(if is_ref { SaVarKind::BoxRef } else { SaVarKind::Box });
+    }
+    None
+}
+
+fn sa_classify_expr(
+    source: &str,
+    file: &File,
+    node: usize,
+    vars: &BTreeMap<String, SaVarKind>,
+    fn_rets: &BTreeMap<String, SaVarKind>,
+    fields: &BTreeMap<String, Option<SaVarKind>>,
+) -> Option<SaVarKind> {
+    let ast = &file.ast;
+    let kind = ast.kind[node];
+    match kind {
+        N::ExprParen => {
+            let kids = sa_node_children(file, node);
+            kids.first().and_then(|&c| sa_classify_expr(source, file, c, vars, fn_rets, fields))
+        }
+        N::ExprPath => {
+            let (s, e) = sa_node_span(file, node)?;
+            let txt = source[s..e].trim();
+            vars.get(txt).copied()
+        }
+        N::ExprField => {
+            let (s, e) = sa_node_span(file, node)?;
+            let txt = source[s..e].trim();
+            let field = txt.rsplit('.').next()?.trim();
+            fields.get(field).copied().flatten()
+        }
+        N::ExprCall => {
+            let kids = sa_node_children(file, node);
+            let callee = *kids.first()?;
+            let (s, e) = sa_node_span(file, callee)?;
+            let ctxt = source[s..e].trim();
+            if ctxt.starts_with("Vec::new")
+                || ctxt.starts_with("Vec::with_capacity")
+                || ctxt.starts_with("crate::__sa_rt::Vec::new")
+                || ctxt.starts_with("crate::__sa_rt::Vec::with_capacity")
+            {
+                return Some(SaVarKind::Vec);
+            }
+            if ctxt.starts_with("Box::new")
+                || ctxt.starts_with("Box::from_raw")
+                || ctxt.starts_with("crate::__sa_rt::Box::new")
+                || ctxt.starts_with("crate::__sa_rt::Box::from_raw")
+            {
+                return Some(SaVarKind::Box);
+            }
+            let base = ctxt.split("::<").next().unwrap_or(ctxt);
+            let fn_name = base.rsplit("::").next().unwrap_or(base).trim();
+            fn_rets.get(fn_name).copied()
+        }
+        N::ExprBlock => {
+            let (s, e) = sa_node_span(file, node)?;
+            let txt = source[s..e].trim();
+            if txt.contains("crate::__sa_rt::Vec::with_capacity(") && txt.ends_with("__nr_v }") {
+                return Some(SaVarKind::Vec);
+            }
+            None
+        }
+        N::ExprMethod => {
+            let (s, e) = sa_node_span(file, node)?;
+            let txt = source[s..e].trim();
+            if txt.ends_with(".clone()") {
+                let kids = sa_node_children(file, node);
+                return kids.first().and_then(|&c| sa_classify_expr(source, file, c, vars, fn_rets, fields));
+            }
+            None
+        }
+        N::ExprRef => {
+            let kids = sa_node_children(file, node);
+            match kids.first().and_then(|&c| sa_classify_expr(source, file, c, vars, fn_rets, fields)) {
+                Some(SaVarKind::Vec) => Some(SaVarKind::VecRef),
+                Some(SaVarKind::Box) => Some(SaVarKind::BoxRef),
+                _ => None,
+            }
+        }
+        N::ExprUnary => {
+            let lo = ast.lo[node] as usize;
+            if lo < file.tokens.kind.len() && file.tokens.kind[lo] == T::Star {
+                let kids = sa_node_children(file, node);
+                match kids.first().and_then(|&c| sa_classify_expr(source, file, c, vars, fn_rets, fields)) {
+                    Some(SaVarKind::BoxRef) => Some(SaVarKind::Box),
+                    Some(SaVarKind::VecRef) => Some(SaVarKind::Vec),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn sa_is_mut_context(file: &File, parents: &[usize], mut node: usize) -> bool {
+    let ast = &file.ast;
+    for _ in 0..8 {
+        let p = parents[node];
+        if p == usize::MAX {
+            return false;
+        }
+        match ast.kind[p] {
+            N::ExprAssign | N::ExprAssignOp => {
+                let kids = sa_node_children(file, p);
+                return kids.first().copied() == Some(node);
+            }
+            N::ExprRef => {
+                let lo = ast.lo[p] as usize;
+                let hi = ast.hi[p] as usize;
+                let end = (lo + 3).min(hi).min(file.tokens.kind.len());
+                return (lo..end).any(|t| file.tokens.kind[t] == T::KwMut);
+            }
+            N::ExprParen | N::ExprField | N::ExprIndex => {
+                let kids = sa_node_children(file, p);
+                if kids.first().copied() == Some(node) {
+                    node = p;
+                    continue;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn sa_extract_pat_ident(source: &str, file: &File, pat: usize) -> Option<String> {
+    let lo = file.ast.lo[pat] as usize;
+    let hi = file.ast.hi[pat] as usize;
+    let mut last_ident = None;
+    for t in lo..hi.min(file.tokens.kind.len()) {
+        let k = file.tokens.kind[t];
+        if k == T::Ident {
+            let s = file.tokens.start[t] as usize;
+            let e = file.tokens.end[t] as usize;
+            last_ident = Some(source[s..e].to_string());
+        }
+    }
+    last_ident
+}
+
+fn rewrite_standalone_deref_index(source: &str, file: &File) -> Option<String> {
+    if (!source.contains('[') && !source.contains('*')) || source.contains("mod __sa_rt") {
+        return None;
+    }
+    let ast = &file.ast;
+    let n = ast.kind.len();
+    if n == 0 {
+        return None;
+    }
+    let mut parents = vec![usize::MAX; n];
+    for node in 0..n {
+        for child in sa_node_children(file, node) {
+            parents[child] = node;
+        }
+    }
+    let mut fn_rets: BTreeMap<String, SaVarKind> = BTreeMap::new();
+    let mut fields: BTreeMap<String, Option<SaVarKind>> = BTreeMap::new();
+    for node in 0..n {
+        if ast.kind[node] == N::ItemFn {
+            let lo = ast.lo[node] as usize;
+            let hi = ast.hi[node] as usize;
+            if let Some(kw) = (lo..hi.min(file.tokens.kind.len())).find(|&t| file.tokens.kind[t] == T::KwFn)
+                && kw + 1 < hi
+                && file.tokens.kind[kw + 1] == T::Ident
+            {
+                let fname = source[file.tokens.start[kw + 1] as usize..file.tokens.end[kw + 1] as usize].to_string();
+                for child in sa_node_children(file, node) {
+                    if ast.kind[child] == N::RetTy
+                        && let Some((rs, re)) = sa_node_span(file, child)
+                    {
+                        let rtxt = source[rs..re].trim().strip_prefix("->").unwrap_or(&source[rs..re]).trim();
+                        if let Some(k) = sa_classify_type_text(rtxt) {
+                            fn_rets.insert(fname, k);
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if ast.kind[node] == N::NamedField {
+            let lo = ast.lo[node] as usize;
+            let hi = ast.hi[node] as usize;
+            if let Some(colon) = (lo..hi.min(file.tokens.kind.len())).find(|&t| file.tokens.kind[t] == T::Colon)
+                && colon > lo
+                && file.tokens.kind[colon - 1] == T::Ident
+            {
+                let name = source[file.tokens.start[colon - 1] as usize..file.tokens.end[colon - 1] as usize].to_string();
+                let ty_s = file.tokens.end[colon] as usize;
+                let ty_e = file.tokens.end[hi - 1] as usize;
+                let kind = if ty_s < ty_e {
+                    sa_classify_type_text(&source[ty_s..ty_e])
+                } else {
+                    None
+                };
+                fields
+                    .entry(name)
+                    .and_modify(|prev| {
+                        if *prev != kind {
+                            *prev = None;
+                        }
+                    })
+                    .or_insert(kind);
+            }
+        }
+    }
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen_pos: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for fn_node in 0..n {
+        if ast.kind[fn_node] != N::ItemFn {
+            continue;
+        }
+        let fn_first = (fn_node + 1).saturating_sub(ast.size[fn_node] as usize);
+        let mut vars: BTreeMap<String, SaVarKind> = BTreeMap::new();
+        for child in sa_node_children(file, fn_node) {
+            if ast.kind[child] == N::Param {
+                let pkids = sa_node_children(file, child);
+                if pkids.len() >= 2
+                    && let Some(pname) = sa_extract_pat_ident(source, file, pkids[0])
+                    && let Some((ts, te)) = sa_node_span(file, pkids[1])
+                    && let Some(k) = sa_classify_type_text(&source[ts..te])
+                {
+                    vars.insert(pname, k);
+                }
+            }
+        }
+
+        let mut stmts: Vec<usize> = Vec::new();
+        for (sub, &kind) in ast.kind.iter().enumerate().take(fn_node).skip(fn_first) {
+            if kind == N::StmtLet {
+                stmts.push(sub);
+            }
+        }
+        stmts.sort_by_key(|&s| ast.lo[s]);
+        for st in stmts {
+            let kids = sa_node_children(file, st);
+            let Some(&pat) = kids.first() else {
+                continue;
+            };
+            let Some(vname) = sa_extract_pat_ident(source, file, pat) else {
+                continue;
+            };
+            let mut found = None;
+            for &ch in &kids[1..] {
+                let ck = ast.kind[ch];
+                if ck.category() == nanorust_syntax::Category::Ty
+                    && let Some((ts, te)) = sa_node_span(file, ch)
+                {
+                    found = sa_classify_type_text(&source[ts..te]);
+                } else if ck.category() == nanorust_syntax::Category::Expr && found.is_none() {
+                    found = sa_classify_expr(source, file, ch, &vars, &fn_rets, &fields);
+                }
+            }
+            if let Some(k) = found {
+                vars.insert(vname, k);
+            }
+        }
+
+        for sub in fn_first..fn_node {
+            let k = ast.kind[sub];
+            if k == N::ExprIndex {
+                let kids = sa_node_children(file, sub);
+                if kids.len() >= 2 {
+                    let base = kids[0];
+                    if matches!(
+                        sa_classify_expr(source, file, base, &vars, &fn_rets, &fields),
+                        Some(SaVarKind::Vec | SaVarKind::VecRef)
+                    ) && let Some((bs, be)) = sa_node_span(file, base)
+                    {
+                        let btxt = source[bs..be].trim();
+                        if !btxt.ends_with(".as_slice()") && !btxt.ends_with(".as_mut_slice()") && seen_pos.insert((be, be)) {
+                            let suffix = if sa_is_mut_context(file, &parents, sub) {
+                                ".as_mut_slice()"
+                            } else {
+                                ".as_slice()"
+                            };
+                            edits.push((be, be, suffix.to_string()));
+                        }
+                    }
+                }
+            } else if k == N::ExprUnary {
+                let lo = ast.lo[sub] as usize;
+                if lo < file.tokens.kind.len() && file.tokens.kind[lo] == T::Star {
+                    let kids = sa_node_children(file, sub);
+                    if let Some(&inner) = kids.first()
+                        && sa_classify_expr(source, file, inner, &vars, &fn_rets, &fields) == Some(SaVarKind::Box)
+                        && let Some((is, ie)) = sa_node_span(file, inner)
+                    {
+                        let itxt = source[is..ie].trim();
+                        if !itxt.ends_with(".as_ref()") && !itxt.ends_with(".as_mut()") {
+                            let suffix = if sa_is_mut_context(file, &parents, sub) {
+                                ".as_mut()"
+                            } else {
+                                ".as_ref()"
+                            };
+                            if ast.kind[inner] == N::ExprUnary {
+                                if seen_pos.insert((is, ie)) {
+                                    edits.push((is, ie, format!("({itxt}){suffix}")));
+                                }
+                            } else if seen_pos.insert((ie, ie)) {
+                                edits.push((ie, ie, suffix.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return None;
+    }
+    Some(apply_edits(source, edits).0)
+}
+
+fn inject_standalone_prelude(source: &str, file: &File, path: &str) -> Option<String> {
+    if source.contains("mod __sa_rt") || !source_needs_standalone_prelude(source) {
+        return None;
+    }
+    let is_root = is_standalone_crate_root(path, source);
+    let mut mod_inserts: Vec<usize> = Vec::new();
+    let ast = &file.ast;
+    let toks = &file.tokens;
+    for node in 0..ast.kind.len() {
+        if ast.kind[node] != N::ItemMod {
+            continue;
+        }
+        let lo = ast.lo[node] as usize;
+        let hi = ast.hi[node] as usize;
+        if hi == 0 || hi > toks.kind.len() || toks.kind[hi - 1] != T::CloseBrace {
+            continue;
+        }
+        let close_pos = toks.start[hi - 1] as usize;
+        let body_start = toks.start[lo] as usize;
+        if !source[body_start..close_pos].contains("use crate::__sa_rt::*;") {
+            mod_inserts.push(close_pos);
+        }
+    }
+    mod_inserts.sort_unstable();
+    mod_inserts.dedup();
+    let mut out = String::with_capacity(source.len() + 8192);
+    let mut cursor = 0usize;
+    for pos in mod_inserts {
+        if pos >= cursor && pos <= source.len() {
+            out.push_str(&source[cursor..pos]);
+            out.push_str(" use crate::__sa_rt::*; ");
+            cursor = pos;
+        }
+    }
+    out.push_str(&source[cursor..]);
+    if is_root {
+        let need_fmt_display = out.contains("SaFmt");
+        let need_fmt_debug = out.contains("SaDebug") || out.contains("derive");
+        let need_fmt_hex = out.contains("SaHex");
+        let need_any_fmt = need_fmt_display || need_fmt_debug || need_fmt_hex;
+        let need_str_eq = out.contains("SaStrEq");
+        let need_eq = out.contains("SaEq") || need_str_eq || out.contains("derive");
+        let need_alloc = out.contains("Vec") || out.contains("Box") || out.contains("String") || need_any_fmt || need_str_eq;
+        out.push_str("\n#[allow(unused_imports)]\nuse self::__sa_rt::*;\n");
+        out.push_str("pub mod __sa_rt {\n");
+        out.push_str(STANDALONE_CORE_SRC);
+        if out.contains("sa_write_out") {
+            out.push_str(STANDALONE_WRITE_OUT_SRC);
+        }
+        if out.contains("sa_write_err") {
+            out.push_str(STANDALONE_WRITE_ERR_SRC);
+        }
+        if need_alloc {
+            out.push_str(STANDALONE_ALLOC_SRC);
+            if out.contains(".starts_with(")
+                || out.contains(".ends_with(")
+                || out.contains(".contains(")
+                || out.contains(".into_bytes(")
+                || out.contains("from_utf8(")
+                || out.contains(".clear(")
+                || out.contains(".truncate(")
+                || out.contains(".clone(")
+            {
+                out.push_str(STANDALONE_STRING_EXTRA_SRC);
+            }
+        }
+        if need_eq {
+            out.push_str(STANDALONE_EQ_PRIM_SRC);
+            if need_alloc {
+                out.push_str(STANDALONE_EQ_ALLOC_SRC);
+            }
+        }
+        if need_any_fmt {
+            emit_standalone_fmt(&mut out, need_fmt_display, need_fmt_debug, need_fmt_hex);
+        }
+        out.push_str("}\n");
+    } else {
+        out.push_str("\n#[allow(unused_imports)]\nuse crate::__sa_rt::*;\n");
+    }
+    Some(out)
+}
+
+const STANDALONE_CORE_SRC: &str = r#"
+unsafe extern "C" {
+    pub fn __nanorust_alloc(size: usize, align: usize) -> *mut u8;
+    pub fn __nanorust_alloc_zeroed(size: usize, align: usize) -> *mut u8;
+    pub fn __nanorust_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8;
+    pub fn __nanorust_dealloc(ptr: *mut u8, size: usize, align: usize);
+    pub fn __nanorust_write_stdout(ptr: *const u8, len: usize) -> isize;
+    pub fn __nanorust_write_stderr(ptr: *const u8, len: usize) -> isize;
+    pub fn __nanorust_panic_abort() -> !;
+}
+pub fn sa_size_of<T>() -> usize { 0 }
+pub fn sa_align_of<T>() -> usize { 1 }
+pub unsafe fn sa_ptr_read<T>(_p: *const T) -> T { unsafe { __nanorust_panic_abort() } }
+pub unsafe fn sa_ptr_write<T>(_p: *mut T, _v: T) {}
+pub unsafe fn sa_ptr_add<T>(p: *mut T, _n: usize) -> *mut T { p }
+pub unsafe fn sa_slice_raw<'a, T>(_p: *const T, _len: usize) -> &'a [T] { unsafe { __nanorust_panic_abort() } }
+pub unsafe fn sa_slice_raw_mut<'a, T>(_p: *mut T, _len: usize) -> &'a mut [T] { unsafe { __nanorust_panic_abort() } }
+pub unsafe fn sa_str_raw<'a>(_p: *const u8, _len: usize) -> &'a str { "" }
+pub fn sa_str_ptr(_s: &str) -> *const u8 { 0usize as *const u8 }
+pub fn sa_str_len(_s: &str) -> usize { 0 }
+pub fn sa_slice_ptr<T>(_s: &[T]) -> *const T { 0usize as *const T }
+pub fn sa_slice_len<T>(_s: &[T]) -> usize { 0 }
+pub fn sa_byte_eq(_a: *const u8, _b: *const u8, _len: usize) -> bool { false }
+pub unsafe fn sa_copy_nonoverlapping(_dst: *mut u8, _src: *const u8, _len: usize) {}
+pub fn sa_panic_str(msg: &str) -> ! {
+    let len = sa_str_len(msg);
+    if len > 0 {
+        unsafe { __nanorust_write_stdout(sa_str_ptr(msg), len); }
+    }
+    let nl = b"\n";
+    unsafe {
+        __nanorust_write_stdout(&nl[0] as *const u8, 1);
+        __nanorust_panic_abort()
+    }
+}
+pub enum Option<T> {
+    None,
+    Some(T),
+}
+pub use Option::{None, Some};
+impl<T> Option<T> {
+    pub fn is_some(&self) -> bool {
+        match self { Option::Some(_) => true, Option::None => false }
+    }
+    pub fn is_none(&self) -> bool { !self.is_some() }
+    pub fn unwrap(self) -> T {
+        match self { Option::Some(v) => v, Option::None => sa_panic_str("called Option::unwrap() on a None value") }
+    }
+    pub fn expect(self, msg: &str) -> T {
+        match self { Option::Some(v) => v, Option::None => sa_panic_str(msg) }
+    }
+    pub fn unwrap_or(self, default: T) -> T {
+        match self { Option::Some(v) => v, Option::None => default }
+    }
+    pub fn as_ref(&self) -> Option<&T> {
+        match self { Option::Some(v) => Option::Some(v), Option::None => Option::None }
+    }
+    pub fn as_mut(&mut self) -> Option<&mut T> {
+        match self { Option::Some(v) => Option::Some(v), Option::None => Option::None }
+    }
+    pub fn take(&mut self) -> Option<T> {
+        let p = self as *mut Option<T>;
+        unsafe {
+            let old = sa_ptr_read(p as *const Option<T>);
+            sa_ptr_write(p, Option::None);
+            old
+        }
+    }
+    pub fn ok_or<E>(self, err: E) -> Result<T, E> {
+        match self { Option::Some(v) => Result::Ok(v), Option::None => Result::Err(err) }
+    }
+}
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+pub use Result::{Err, Ok};
+impl<T, E> Result<T, E> {
+    pub fn is_ok(&self) -> bool {
+        match self { Result::Ok(_) => true, Result::Err(_) => false }
+    }
+    pub fn is_err(&self) -> bool { !self.is_ok() }
+    pub fn unwrap(self) -> T {
+        match self { Result::Ok(v) => v, Result::Err(_) => sa_panic_str("called Result::unwrap() on an Err value") }
+    }
+    pub fn expect(self, msg: &str) -> T {
+        match self { Result::Ok(v) => v, Result::Err(_) => sa_panic_str(msg) }
+    }
+    pub fn unwrap_err(self) -> E {
+        match self { Result::Err(e) => e, Result::Ok(_) => sa_panic_str("called Result::unwrap_err() on an Ok value") }
+    }
+    pub fn unwrap_or(self, default: T) -> T {
+        match self { Result::Ok(v) => v, Result::Err(_) => default }
+    }
+    pub fn ok(self) -> Option<T> {
+        match self { Result::Ok(v) => Option::Some(v), Result::Err(_) => Option::None }
+    }
+    pub fn err(self) -> Option<E> {
+        match self { Result::Err(e) => Option::Some(e), Result::Ok(_) => Option::None }
+    }
+    pub fn as_ref(&self) -> Result<&T, &E> {
+        match self { Result::Ok(v) => Result::Ok(v), Result::Err(e) => Result::Err(e) }
+    }
+    pub fn as_mut(&mut self) -> Result<&mut T, &mut E> {
+        match self { Result::Ok(v) => Result::Ok(v), Result::Err(e) => Result::Err(e) }
+    }
+}
+"#;
+
+const STANDALONE_ALLOC_SRC: &str = r#"
+pub struct Box<T> {
+    ptr: *mut T,
+}
+impl<T> Box<T> {
+    pub fn new(val: T) -> Box<T> {
+        let sz = sa_size_of::<T>();
+        let al = sa_align_of::<T>();
+        let raw = if sz == 0 {
+            al as *mut T
+        } else {
+            let p = unsafe { __nanorust_alloc(sz, al) };
+            if (p as usize) == 0 {
+                sa_panic_str("memory allocation failed");
+            }
+            p as *mut T
+        };
+        unsafe { sa_ptr_write(raw, val); }
+        Box { ptr: raw }
+    }
+    pub fn as_ref(&self) -> &T {
+        unsafe { &*self.ptr }
+    }
+    pub fn as_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.ptr }
+    }
+    pub fn into_inner(self) -> T {
+        let v = unsafe { sa_ptr_read(self.ptr as *const T) };
+        let sz = sa_size_of::<T>();
+        if sz > 0 {
+            let al = sa_align_of::<T>();
+            unsafe { __nanorust_dealloc(self.ptr as *mut u8, sz, al); }
+        }
+        v
+    }
+    pub fn into_raw(self) -> *mut T { self.ptr }
+    pub unsafe fn from_raw(ptr: *mut T) -> Box<T> { Box { ptr } }
+    pub fn free(self) {
+        let sz = sa_size_of::<T>();
+        if sz > 0 {
+            let al = sa_align_of::<T>();
+            unsafe { __nanorust_dealloc(self.ptr as *mut u8, sz, al); }
+        }
+    }
+}
+pub struct Vec<T> {
+    ptr: *mut T,
+    cap: usize,
+    len: usize,
+}
+impl<T> Vec<T> {
+    pub fn new() -> Vec<T> {
+        let al = sa_align_of::<T>();
+        Vec { ptr: al as *mut T, cap: 0, len: 0 }
+    }
+    pub fn with_capacity(cap: usize) -> Vec<T> {
+        let mut v = Vec::new();
+        if cap > 0 {
+            v.reserve(cap);
+        }
+        v
+    }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn capacity(&self) -> usize { self.cap }
+    pub fn as_ptr(&self) -> *const T { self.ptr as *const T }
+    pub fn as_mut_ptr(&mut self) -> *mut T { self.ptr }
+    pub fn as_slice(&self) -> &[T] {
+        unsafe { sa_slice_raw(self.ptr as *const T, self.len) }
+    }
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        unsafe { sa_slice_raw_mut(self.ptr, self.len) }
+    }
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self.len + additional;
+        if needed <= self.cap {
+            return;
+        }
+        let sz = sa_size_of::<T>();
+        if sz == 0 {
+            self.cap = needed;
+            return;
+        }
+        let al = sa_align_of::<T>();
+        let mut new_cap = if self.cap == 0 { 4usize } else { self.cap * 2 };
+        if new_cap < needed {
+            new_cap = needed;
+        }
+        let new_bytes = new_cap * sz;
+        let new_ptr = if self.cap == 0 {
+            unsafe { __nanorust_alloc(new_bytes, al) }
+        } else {
+            unsafe { __nanorust_realloc(self.ptr as *mut u8, self.cap * sz, al, new_bytes) }
+        };
+        if (new_ptr as usize) == 0 {
+            sa_panic_str("memory allocation failed");
+        }
+        self.ptr = new_ptr as *mut T;
+        self.cap = new_cap;
+    }
+    pub fn push(&mut self, value: T) {
+        if self.len == self.cap {
+            self.reserve(1);
+        }
+        unsafe {
+            let dst = sa_ptr_add(self.ptr, self.len);
+            sa_ptr_write(dst, value);
+        }
+        self.len += 1;
+    }
+    pub fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return Option::None;
+        }
+        self.len -= 1;
+        let v = unsafe {
+            let src = sa_ptr_add(self.ptr, self.len);
+            sa_ptr_read(src as *const T)
+        };
+        Option::Some(v)
+    }
+    pub fn get(&self, idx: usize) -> Option<&T> {
+        if idx < self.len {
+            Option::Some(unsafe { &*(sa_ptr_add(self.ptr, idx) as *const T) })
+        } else {
+            Option::None
+        }
+    }
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut T> {
+        if idx < self.len {
+            Option::Some(unsafe { &mut *sa_ptr_add(self.ptr, idx) })
+        } else {
+            Option::None
+        }
+    }
+    pub fn first(&self) -> Option<&T> { self.get(0) }
+    pub fn last(&self) -> Option<&T> {
+        if self.len == 0 { Option::None } else { self.get(self.len - 1) }
+    }
+    pub fn clear(&mut self) { self.len = 0; }
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len < self.len { self.len = new_len; }
+    }
+    pub fn swap_remove(&mut self, idx: usize) -> T {
+        if idx >= self.len {
+            sa_panic_str("swap_remove index out of bounds");
+        }
+        let last = self.len - 1;
+        let out = unsafe { sa_ptr_read(sa_ptr_add(self.ptr, idx) as *const T) };
+        if idx != last {
+            unsafe {
+                let tail = sa_ptr_read(sa_ptr_add(self.ptr, last) as *const T);
+                sa_ptr_write(sa_ptr_add(self.ptr, idx), tail);
+            }
+        }
+        self.len = last;
+        out
+    }
+    pub fn extend_from_slice(&mut self, other: &[T]) {
+        let n = sa_slice_len(other);
+        if n == 0 {
+            return;
+        }
+        self.reserve(n);
+        let sz = sa_size_of::<T>();
+        if sz > 0 {
+            unsafe {
+                let dst = sa_ptr_add(self.ptr, self.len) as *mut u8;
+                let src = sa_slice_ptr(other) as *const u8;
+                sa_copy_nonoverlapping(dst, src, n * sz);
+            }
+        }
+        self.len += n;
+    }
+    pub fn free(self) {
+        let sz = sa_size_of::<T>();
+        if sz > 0 && self.cap > 0 {
+            let al = sa_align_of::<T>();
+            unsafe { __nanorust_dealloc(self.ptr as *mut u8, self.cap * sz, al); }
+        }
+    }
+}
+pub struct String {
+    buf: Vec<u8>,
+}
+impl String {
+    pub fn new() -> String { String { buf: Vec::new() } }
+    pub fn with_capacity(cap: usize) -> String { String { buf: Vec::with_capacity(cap) } }
+    pub fn from(s: &str) -> String {
+        let mut out = String::with_capacity(sa_str_len(s));
+        out.push_str(s);
+        out
+    }
+    pub fn len(&self) -> usize { self.buf.len() }
+    pub fn is_empty(&self) -> bool { self.buf.is_empty() }
+    pub fn capacity(&self) -> usize { self.buf.capacity() }
+    pub fn as_ptr(&self) -> *const u8 { self.buf.as_ptr() }
+    pub fn as_bytes(&self) -> &[u8] { self.buf.as_slice() }
+    pub fn as_str(&self) -> &str {
+        unsafe { sa_str_raw(self.buf.as_ptr(), self.buf.len()) }
+    }
+    pub fn push_str(&mut self, s: &str) {
+        let len = sa_str_len(s);
+        if len == 0 {
+            return;
+        }
+        self.buf.reserve(len);
+        unsafe {
+            let dst = sa_ptr_add(self.buf.as_mut_ptr(), self.buf.len());
+            sa_copy_nonoverlapping(dst, sa_str_ptr(s), len);
+        }
+        self.buf.len += len;
+    }
+    pub fn push(&mut self, ch: char) {
+        let c = ch as u32;
+        if c < 0x80 {
+            self.buf.push(c as u8);
+        } else if c < 0x800 {
+            self.buf.push((0xc0 | (c >> 6)) as u8);
+            self.buf.push((0x80 | (c & 0x3f)) as u8);
+        } else if c < 0x10000 {
+            self.buf.push((0xe0 | (c >> 12)) as u8);
+            self.buf.push((0x80 | ((c >> 6) & 0x3f)) as u8);
+            self.buf.push((0x80 | (c & 0x3f)) as u8);
+        } else {
+            self.buf.push((0xf0 | (c >> 18)) as u8);
+            self.buf.push((0x80 | ((c >> 12) & 0x3f)) as u8);
+            self.buf.push((0x80 | ((c >> 6) & 0x3f)) as u8);
+            self.buf.push((0x80 | (c & 0x3f)) as u8);
+        }
+    }
+    pub fn free(self) { self.buf.free(); }
+}
+"#;
+
+const STANDALONE_WRITE_OUT_SRC: &str = r#"
+pub fn sa_write_out(s: &str) {
+    let len = sa_str_len(s);
+    if len > 0 {
+        unsafe { __nanorust_write_stdout(sa_str_ptr(s), len); }
+    }
+}
+"#;
+
+const STANDALONE_WRITE_ERR_SRC: &str = r#"
+pub fn sa_write_err(s: &str) {
+    let len = sa_str_len(s);
+    if len > 0 {
+        unsafe { __nanorust_write_stderr(sa_str_ptr(s), len); }
+    }
+}
+"#;
+
+const STANDALONE_STRING_EXTRA_SRC: &str = r#"
+impl String {
+    pub fn clear(&mut self) { self.buf.clear(); }
+    pub fn truncate(&mut self, new_len: usize) { self.buf.truncate(new_len); }
+    pub fn starts_with(&self, pat: &str) -> bool {
+        let pl = sa_str_len(pat);
+        if pl > self.len() { return false; }
+        sa_byte_eq(self.as_ptr(), sa_str_ptr(pat), pl)
+    }
+    pub fn ends_with(&self, pat: &str) -> bool {
+        let pl = sa_str_len(pat);
+        if pl > self.len() { return false; }
+        let off = self.len() - pl;
+        sa_byte_eq(unsafe { sa_ptr_add(self.buf.ptr, off) as *const u8 }, sa_str_ptr(pat), pl)
+    }
+    pub fn contains(&self, pat: &str) -> bool {
+        let pl = sa_str_len(pat);
+        let sl = self.len();
+        if pl == 0 { return true; }
+        if pl > sl { return false; }
+        let mut i: usize = 0;
+        let limit = sl - pl;
+        while i <= limit {
+            if sa_byte_eq(unsafe { sa_ptr_add(self.buf.ptr, i) as *const u8 }, sa_str_ptr(pat), pl) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    pub fn clone(&self) -> String { String::from(self.as_str()) }
+    pub fn into_bytes(self) -> Vec<u8> { self.buf }
+    pub fn from_utf8(bytes: Vec<u8>) -> Result<String, Vec<u8>> { Result::Ok(String { buf: bytes }) }
+}
+"#;
+
+const STANDALONE_EQ_PRIM_SRC: &str = r#"
+pub trait SaEq {
+    fn sa_eq(&self, other: &Self) -> bool;
+}
+pub trait SaStrEq {
+    fn sa_str_eq(&self, other: &str) -> bool;
+}
+impl SaEq for bool { fn sa_eq(&self, other: &bool) -> bool { *self == *other } }
+impl SaEq for char { fn sa_eq(&self, other: &char) -> bool { *self == *other } }
+impl SaEq for i8 { fn sa_eq(&self, other: &i8) -> bool { *self == *other } }
+impl SaEq for i16 { fn sa_eq(&self, other: &i16) -> bool { *self == *other } }
+impl SaEq for i32 { fn sa_eq(&self, other: &i32) -> bool { *self == *other } }
+impl SaEq for i64 { fn sa_eq(&self, other: &i64) -> bool { *self == *other } }
+impl SaEq for isize { fn sa_eq(&self, other: &isize) -> bool { *self == *other } }
+impl SaEq for u8 { fn sa_eq(&self, other: &u8) -> bool { *self == *other } }
+impl SaEq for u16 { fn sa_eq(&self, other: &u16) -> bool { *self == *other } }
+impl SaEq for u32 { fn sa_eq(&self, other: &u32) -> bool { *self == *other } }
+impl SaEq for u64 { fn sa_eq(&self, other: &u64) -> bool { *self == *other } }
+impl SaEq for usize { fn sa_eq(&self, other: &usize) -> bool { *self == *other } }
+impl SaEq for f32 { fn sa_eq(&self, other: &f32) -> bool { *self == *other } }
+impl SaEq for f64 { fn sa_eq(&self, other: &f64) -> bool { *self == *other } }
+impl SaEq for () { fn sa_eq(&self, _other: &()) -> bool { true } }
+impl SaEq for &str {
+    fn sa_eq(&self, other: &&str) -> bool {
+        let l = sa_str_len(*self);
+        if l != sa_str_len(*other) { return false; }
+        sa_byte_eq(sa_str_ptr(*self), sa_str_ptr(*other), l)
+    }
+}
+impl SaStrEq for &str {
+    fn sa_str_eq(&self, other: &str) -> bool {
+        let l = sa_str_len(*self);
+        if l != sa_str_len(other) { return false; }
+        sa_byte_eq(sa_str_ptr(*self), sa_str_ptr(other), l)
+    }
+}
+impl<T: SaEq> SaEq for &[T] {
+    fn sa_eq(&self, other: &&[T]) -> bool {
+        let l = sa_slice_len(*self);
+        if l != sa_slice_len(*other) { return false; }
+        let mut i: usize = 0;
+        let ap = sa_slice_ptr(*self) as *mut T;
+        let bp = sa_slice_ptr(*other) as *mut T;
+        while i < l {
+            let a = unsafe { &*(sa_ptr_add(ap, i) as *const T) };
+            let b = unsafe { &*(sa_ptr_add(bp, i) as *const T) };
+            if !SaEq::sa_eq(a, b) { return false; }
+            i += 1;
+        }
+        true
+    }
+}
+impl<T: SaEq> SaEq for Option<T> {
+    fn sa_eq(&self, other: &Option<T>) -> bool {
+        match self {
+            Option::None => match other { Option::None => true, Option::Some(_) => false },
+            Option::Some(a) => match other { Option::Some(b) => SaEq::sa_eq(a, b), Option::None => false },
+        }
+    }
+}
+impl<T: SaEq, E: SaEq> SaEq for Result<T, E> {
+    fn sa_eq(&self, other: &Result<T, E>) -> bool {
+        match self {
+            Result::Ok(a) => match other { Result::Ok(b) => SaEq::sa_eq(a, b), Result::Err(_) => false },
+            Result::Err(a) => match other { Result::Err(b) => SaEq::sa_eq(a, b), Result::Ok(_) => false },
+        }
+    }
+}
+impl<T: SaEq> SaEq for &T {
+    fn sa_eq(&self, other: &&T) -> bool { SaEq::sa_eq(*self, *other) }
+}
+"#;
+
+const STANDALONE_EQ_ALLOC_SRC: &str = r#"
+impl SaEq for String {
+    fn sa_eq(&self, other: &String) -> bool {
+        let l = self.len();
+        if l != other.len() { return false; }
+        sa_byte_eq(self.as_ptr(), other.as_ptr(), l)
+    }
+}
+impl SaStrEq for String {
+    fn sa_str_eq(&self, other: &str) -> bool {
+        let l = self.len();
+        if l != sa_str_len(other) { return false; }
+        sa_byte_eq(self.as_ptr(), sa_str_ptr(other), l)
+    }
+}
+impl<T: SaEq> SaEq for Box<T> {
+    fn sa_eq(&self, other: &Box<T>) -> bool {
+        SaEq::sa_eq(self.as_ref(), other.as_ref())
+    }
+}
+impl<T: SaEq> SaEq for Vec<T> {
+    fn sa_eq(&self, other: &Vec<T>) -> bool {
+        if self.len() != other.len() { return false; }
+        let mut i: usize = 0;
+        while i < self.len() {
+            let a = unsafe { &*(sa_ptr_add(self.ptr, i) as *const T) };
+            let b = unsafe { &*(sa_ptr_add(other.ptr, i) as *const T) };
+            if !SaEq::sa_eq(a, b) { return false; }
+            i += 1;
+        }
+        true
+    }
+}
+"#;
+
+fn emit_standalone_fmt(out: &mut String, need_display: bool, need_debug: bool, need_hex: bool) {
+    if need_display || need_debug {
+        out.push_str(STANDALONE_FMT_NUM_SRC);
+    }
+    if need_display {
+        out.push_str(STANDALONE_FMT_DISPLAY_SRC);
+    }
+    if need_debug {
+        out.push_str(STANDALONE_FMT_DEBUG_SRC);
+    }
+    if need_hex {
+        out.push_str(STANDALONE_FMT_HEX_SRC);
+    }
+}
+
+const STANDALONE_FMT_NUM_SRC: &str = r#"
+pub fn sa_push_u64(mut v: u64, out: &mut String) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut digits = [0u8; 20];
+    let mut n: usize = 0;
+    while v > 0 {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.buf.push(digits[n]);
+    }
+}
+pub fn sa_push_i64(v: i64, out: &mut String) {
+    if v < 0 {
+        out.push('-');
+        let mag = if v == -9223372036854775807i64 - 1 {
+            9223372036854775808u64
+        } else {
+            (-v) as u64
+        };
+        sa_push_u64(mag, out);
+    } else {
+        sa_push_u64(v as u64, out);
+    }
+}
+"#;
+
+const STANDALONE_FMT_DISPLAY_SRC: &str = r#"
+pub trait SaFmt {
+    fn sa_fmt_display(&self, out: &mut String);
+}
+impl SaFmt for bool { fn sa_fmt_display(&self, out: &mut String) { out.push_str(if *self { "true" } else { "false" }); } }
+impl SaFmt for char { fn sa_fmt_display(&self, out: &mut String) { out.push(*self); } }
+impl SaFmt for &str { fn sa_fmt_display(&self, out: &mut String) { out.push_str(*self); } }
+impl SaFmt for String { fn sa_fmt_display(&self, out: &mut String) { out.push_str(self.as_str()); } }
+impl SaFmt for i8 { fn sa_fmt_display(&self, out: &mut String) { sa_push_i64(*self as i64, out); } }
+impl SaFmt for i16 { fn sa_fmt_display(&self, out: &mut String) { sa_push_i64(*self as i64, out); } }
+impl SaFmt for i32 { fn sa_fmt_display(&self, out: &mut String) { sa_push_i64(*self as i64, out); } }
+impl SaFmt for i64 { fn sa_fmt_display(&self, out: &mut String) { sa_push_i64(*self, out); } }
+impl SaFmt for isize { fn sa_fmt_display(&self, out: &mut String) { sa_push_i64(*self as i64, out); } }
+impl SaFmt for u8 { fn sa_fmt_display(&self, out: &mut String) { sa_push_u64(*self as u64, out); } }
+impl SaFmt for u16 { fn sa_fmt_display(&self, out: &mut String) { sa_push_u64(*self as u64, out); } }
+impl SaFmt for u32 { fn sa_fmt_display(&self, out: &mut String) { sa_push_u64(*self as u64, out); } }
+impl SaFmt for u64 { fn sa_fmt_display(&self, out: &mut String) { sa_push_u64(*self, out); } }
+impl SaFmt for usize { fn sa_fmt_display(&self, out: &mut String) { sa_push_u64(*self as u64, out); } }
+impl<T: SaFmt> SaFmt for Box<T> { fn sa_fmt_display(&self, out: &mut String) { SaFmt::sa_fmt_display(self.as_ref(), out); } }
+impl<T: SaFmt> SaFmt for &T { fn sa_fmt_display(&self, out: &mut String) { SaFmt::sa_fmt_display(*self, out); } }
+"#;
+
+const STANDALONE_FMT_DEBUG_SRC: &str = r#"
+pub trait SaDebug {
+    fn sa_fmt_debug(&self, out: &mut String);
+}
+impl SaDebug for bool { fn sa_fmt_debug(&self, out: &mut String) { out.push_str(if *self { "true" } else { "false" }); } }
+impl SaDebug for char { fn sa_fmt_debug(&self, out: &mut String) { out.push('\''); out.push(*self); out.push('\''); } }
+impl SaDebug for &str { fn sa_fmt_debug(&self, out: &mut String) { out.push('"'); out.push_str(*self); out.push('"'); } }
+impl SaDebug for String { fn sa_fmt_debug(&self, out: &mut String) { out.push('"'); out.push_str(self.as_str()); out.push('"'); } }
+impl SaDebug for i8 { fn sa_fmt_debug(&self, out: &mut String) { sa_push_i64(*self as i64, out); } }
+impl SaDebug for i16 { fn sa_fmt_debug(&self, out: &mut String) { sa_push_i64(*self as i64, out); } }
+impl SaDebug for i32 { fn sa_fmt_debug(&self, out: &mut String) { sa_push_i64(*self as i64, out); } }
+impl SaDebug for i64 { fn sa_fmt_debug(&self, out: &mut String) { sa_push_i64(*self, out); } }
+impl SaDebug for isize { fn sa_fmt_debug(&self, out: &mut String) { sa_push_i64(*self as i64, out); } }
+impl SaDebug for u8 { fn sa_fmt_debug(&self, out: &mut String) { sa_push_u64(*self as u64, out); } }
+impl SaDebug for u16 { fn sa_fmt_debug(&self, out: &mut String) { sa_push_u64(*self as u64, out); } }
+impl SaDebug for u32 { fn sa_fmt_debug(&self, out: &mut String) { sa_push_u64(*self as u64, out); } }
+impl SaDebug for u64 { fn sa_fmt_debug(&self, out: &mut String) { sa_push_u64(*self, out); } }
+impl SaDebug for usize { fn sa_fmt_debug(&self, out: &mut String) { sa_push_u64(*self as u64, out); } }
+impl<T: SaDebug> SaDebug for Box<T> { fn sa_fmt_debug(&self, out: &mut String) { SaDebug::sa_fmt_debug(self.as_ref(), out); } }
+impl<T: SaDebug> SaDebug for Vec<T> {
+    fn sa_fmt_debug(&self, out: &mut String) {
+        out.push('[');
+        let mut i: usize = 0;
+        while i < self.len() {
+            if i > 0 { out.push_str(", "); }
+            let elem = unsafe { &*(sa_ptr_add(self.ptr, i) as *const T) };
+            SaDebug::sa_fmt_debug(elem, out);
+            i += 1;
+        }
+        out.push(']');
+    }
+}
+impl<T: SaDebug> SaDebug for Option<T> {
+    fn sa_fmt_debug(&self, out: &mut String) {
+        match self {
+            Option::None => out.push_str("None"),
+            Option::Some(v) => { out.push_str("Some("); SaDebug::sa_fmt_debug(v, out); out.push(')'); }
+        }
+    }
+}
+impl<T: SaDebug, E: SaDebug> SaDebug for Result<T, E> {
+    fn sa_fmt_debug(&self, out: &mut String) {
+        match self {
+            Result::Ok(v) => { out.push_str("Ok("); SaDebug::sa_fmt_debug(v, out); out.push(')'); }
+            Result::Err(e) => { out.push_str("Err("); SaDebug::sa_fmt_debug(e, out); out.push(')'); }
+        }
+    }
+}
+impl<T: SaDebug> SaDebug for &T { fn sa_fmt_debug(&self, out: &mut String) { SaDebug::sa_fmt_debug(*self, out); } }
+"#;
+
+const STANDALONE_FMT_HEX_SRC: &str = r#"
+pub fn sa_push_hex(mut v: u64, upper: bool, out: &mut String) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let alpha = if upper { b'A' } else { b'a' };
+    let mut digits = [0u8; 16];
+    let mut n: usize = 0;
+    while v > 0 {
+        let d = (v & 0xf) as u8;
+        digits[n] = if d < 10 { b'0' + d } else { alpha + (d - 10) };
+        v >>= 4;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        out.buf.push(digits[n]);
+    }
+}
+pub trait SaHex {
+    fn sa_fmt_hex(&self, out: &mut String);
+    fn sa_fmt_upper_hex(&self, out: &mut String);
+}
+impl SaHex for i8 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u8 as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u8 as u64, true, out); } }
+impl SaHex for i16 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u16 as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u16 as u64, true, out); } }
+impl SaHex for i32 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u32 as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u32 as u64, true, out); } }
+impl SaHex for i64 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
+impl SaHex for isize { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as usize as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as usize as u64, true, out); } }
+impl SaHex for u8 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
+impl SaHex for u16 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
+impl SaHex for u32 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
+impl SaHex for u64 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self, true, out); } }
+impl SaHex for usize { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
+impl<T: SaHex> SaHex for &T { fn sa_fmt_hex(&self, out: &mut String) { SaHex::sa_fmt_hex(*self, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { SaHex::sa_fmt_upper_hex(*self, out); } }
+"#;
 
 fn resolve_relative_path(base_file: &str, rel: &str) -> String {
     if rel.starts_with('/') {

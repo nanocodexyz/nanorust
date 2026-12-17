@@ -13,14 +13,15 @@ pub const AARCH64_DARWIN_O0_COMPILE_CANARY: &str = "aarch64-darwin-o0-compile";
 
 pub const ENCODED_INSTRUCTIONS: u32 = 50;
 pub const TOOL_TIMEOUT_SECONDS: u64 = 60;
-pub const LLVM_MC_NAMES: [&str; 8] = [
-    "llvm-mc-22",
+pub const LLVM_MC_NAMES: [&str; 9] = [
     "llvm-mc-23",
+    "llvm-mc-22",
     "llvm-mc-21",
     "llvm-mc-20",
     "llvm-mc-19",
     "llvm-mc-18",
     "llvm-mc",
+    "/usr/lib/llvm-23/bin/llvm-mc",
     "/usr/lib/llvm-22/bin/llvm-mc",
 ];
 

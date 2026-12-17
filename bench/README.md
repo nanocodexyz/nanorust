@@ -12,6 +12,7 @@ target/release/nanorust-bench census --markdown                # MIR feature cen
 target/release/nanorust-bench runtime --runs 2                 # run= binaries and bench= criterion targets, release, against LLVM
 target/release/nanorust-bench compare base.out new.out          # merge gate between two saved outputs of the modes above
 scripts/measure OUT_DIR --corpus-root DIR                       # everything below, for evm2 and alloy-payload, into OUT_DIR
+python3 bench/ecosystem_bench.py --repos ripgrep,harnesslang,nanoversion  # cold-front and native --no-rustc ecosystem coverage
 ```
 
 Flags: `--repos a,b`, `--compilers llvm,nanorust`, `--profiles debug,release`, `--scenarios cold,noop,edit,comment,worktree` (debug), `--release-scenarios cold` (release, default cold only), `--runs N` (default 3), `--work DIR` (default `target/nanorust-bench`), `--toolchain` (default `nightly-2026-11-13`, used for every compiler so the front end is the same), `--nanorust PATH` (the `bin/nanorust` driver, default `target/release/nanorust` when it exists, or `librustc_codegen_nanorust.so` (`.dylib` on macOS), which runs cargo with `-Zcodegen-backend`), `--timeout-seconds N`, `--jobs N` (cargo and test-harness parallelism, for shared machines), `--env NAME=VALUE` (set after the environment is cleaned, for every compiler, e.g. a component's report switch).

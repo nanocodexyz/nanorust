@@ -20,6 +20,8 @@ pub fn arm_macho_fnid_name_mismatch(armed: bool) {
     macho::arm_fnid_name_mismatch(armed);
 }
 
+pub type ParallelRunner<'a> = &'a (dyn Fn(usize, &(dyn Fn(usize, usize) + Sync)) + Sync);
+
 pub const SECTION_COUNT_MAX: usize = 1 << 24;
 pub const SYMBOL_COUNT_MAX: usize = 1 << 28;
 pub const SECTION_ALIGN_MAX_BYTES: u64 = 1 << 29;
@@ -510,10 +512,10 @@ impl Object {
 
     pub fn clear_for_target(&mut self, target: Target) {
         self.target = target;
-        const POOL_MAX: usize = 4096;
-        const BUF_MAX: usize = 16 * 1024 * 1024;
+        const POOL_MAX: usize = 16384;
+        const BUF_MAX: usize = 64 * 1024;
         for mut sec in self.sections.drain(..) {
-            if self.section_pool.len() < POOL_MAX && sec.bytes.capacity() <= BUF_MAX {
+            if self.section_pool.len() < POOL_MAX && sec.bytes.capacity() <= BUF_MAX && sec.relocations.capacity() <= 256 {
                 sec.name.clear();
                 sec.bytes.clear();
                 sec.relocations.clear();
@@ -854,10 +856,15 @@ impl Object {
     }
 
     pub fn validate(&self) -> Result<(), ObjectError> {
-        self.validate_with_overlay(&[], &[])
+        self.validate_with_overlay_borrowed(&[], &[], &[])
     }
 
-    fn validate_with_overlay(&self, extra_sections: &[Section], extra_symbols: &[Symbol]) -> Result<(), ObjectError> {
+    fn validate_with_overlay_borrowed(
+        &self,
+        extra_sections: &[Section],
+        extra_symbols: &[Symbol],
+        borrowed: &[Option<&[u8]>],
+    ) -> Result<(), ObjectError> {
         struct ValidateTable {
             buckets: Vec<(u32, u32)>,
             stamp: u32,
@@ -884,6 +891,22 @@ impl Object {
                 &self.sections[idx]
             } else {
                 &extra_sections[idx - base_secs]
+            }
+        };
+        let sec_bytes = |idx: usize| -> &[u8] {
+            if idx < borrowed.len()
+                && let Some(slice) = borrowed[idx]
+            {
+                return slice;
+            }
+            sec_at(idx).bytes.as_slice()
+        };
+        let sec_size = |idx: usize| -> u64 {
+            let sec = sec_at(idx);
+            if sec.kind.is_zero_fill() {
+                sec.zero_fill_bytes
+            } else {
+                sec_bytes(idx).len() as u64
             }
         };
         let total_syms = base_syms + extra_symbols.len();
@@ -922,7 +945,7 @@ impl Object {
                         offset_bytes,
                         size_bytes,
                     } => {
-                        let limit = sec_at(section.index()).size_bytes();
+                        let limit = sec_size(section.index());
                         if offset_bytes.checked_add(size_bytes).is_none_or(|end| end > limit) {
                             return Err(ObjectError::SymbolOutsideSection {
                                 name: symbol.name.clone(),
@@ -958,26 +981,27 @@ impl Object {
             }
             Ok(())
         })?;
-        for section in self.sections.iter().chain(extra_sections.iter()) {
-            if section.size_bytes() > SECTION_SIZE_MAX_BYTES {
+        let total_secs = base_secs + extra_sections.len();
+        for idx in 0..total_secs {
+            let section = sec_at(idx);
+            let sbytes = sec_bytes(idx);
+            let ssize = sec_size(idx);
+            if ssize > SECTION_SIZE_MAX_BYTES {
                 return Err(ObjectError::TooLarge {
                     what: format!("bytes in {}", section.name),
-                    count: section.size_bytes(),
+                    count: ssize,
                     max: SECTION_SIZE_MAX_BYTES,
                 });
             }
-            if section.kind == SectionKind::ReadOnlyStrings && section.bytes.last().is_some_and(|&b| b != 0) {
+            if section.kind == SectionKind::ReadOnlyStrings && sbytes.last().is_some_and(|&b| b != 0) {
                 return Err(ObjectError::UnterminatedStrings {
                     section: section.name.clone(),
                 });
             }
+            let sbytes_len = sbytes.len() as u64;
             for relocation in &section.relocations {
                 let width_bytes = relocation.kind.width_bytes();
-                if relocation
-                    .offset_bytes
-                    .checked_add(width_bytes)
-                    .is_none_or(|end| end > section.bytes.len() as u64)
-                {
+                if relocation.offset_bytes.checked_add(width_bytes).is_none_or(|end| end > sbytes_len) {
                     return Err(ObjectError::RelocationOutsideSection {
                         section: section.name.clone(),
                         offset_bytes: relocation.offset_bytes,
@@ -1029,7 +1053,7 @@ impl Object {
                 UNWIND_OVERLAY.with(|cell| {
                     let mut overlay = cell.borrow_mut();
                     unwind::lower_frames_overlay(self, &mut overlay)?;
-                    self.validate_with_overlay(&overlay.sections, &overlay.symbols)?;
+                    self.validate_with_overlay_borrowed(&overlay.sections, &overlay.symbols, &[])?;
                     elf::write_with_overlay(self, &overlay.sections, &overlay.symbols, &overlay.groups)
                 })
             }
@@ -1038,6 +1062,67 @@ impl Object {
                 macho::write(&lowered)
             }
         }
+    }
+
+    pub fn write_elf_borrowed_parallel(
+        &self,
+        borrowed: &[Option<&[u8]>],
+        threads: usize,
+        run_parallel: Option<ParallelRunner<'_>>,
+    ) -> Result<Vec<u8>, ObjectError> {
+        self.write_elf_borrowed_parallel_mode(borrowed, threads, run_parallel, true)
+    }
+
+    pub fn write_elf_borrowed_parallel_unchecked(
+        &self,
+        borrowed: &[Option<&[u8]>],
+        threads: usize,
+        run_parallel: Option<ParallelRunner<'_>>,
+    ) -> Result<Vec<u8>, ObjectError> {
+        self.write_elf_borrowed_parallel_mode(borrowed, threads, run_parallel, false)
+    }
+
+    fn write_elf_borrowed_parallel_mode(
+        &self,
+        borrowed: &[Option<&[u8]>],
+        threads: usize,
+        run_parallel: Option<ParallelRunner<'_>>,
+        validate: bool,
+    ) -> Result<Vec<u8>, ObjectError> {
+        assert_eq!(self.target.format(), Format::Elf);
+        if self.frames.is_empty() {
+            if validate {
+                self.validate_with_overlay_borrowed(&[], &[], borrowed)?;
+            }
+            return elf::write_with_overlay_borrowed(self, &[], &[], &[], borrowed, threads, run_parallel);
+        }
+        std::thread_local! {
+            static UNWIND_OVERLAY: std::cell::RefCell<unwind::UnwindOverlay> =
+                const { std::cell::RefCell::new(unwind::UnwindOverlay::new()) };
+        }
+        UNWIND_OVERLAY.with(|cell| {
+            let mut overlay = cell.borrow_mut();
+            let res = (|| {
+                unwind::lower_frames_overlay(self, &mut overlay)?;
+                if validate {
+                    self.validate_with_overlay_borrowed(&overlay.sections, &overlay.symbols, borrowed)?;
+                }
+                elf::write_with_overlay_borrowed(
+                    self,
+                    &overlay.sections,
+                    &overlay.symbols,
+                    &overlay.groups,
+                    borrowed,
+                    threads,
+                    run_parallel,
+                )
+            })();
+            overlay.clear();
+            if overlay.sections.capacity() > 64 {
+                *overlay = unwind::UnwindOverlay::new();
+            }
+            res
+        })
     }
 }
 
@@ -1248,12 +1333,14 @@ impl StringTable {
         let hash = str_hash32(prefix, name);
         let length = prefix.len() + name.len();
         let stamp = self.stamp;
+        let mut found_slot: Option<usize> = None;
         if !self.buckets.is_empty() {
             let mask = self.buckets.len() - 1;
             let mut slot = (hash as usize) & mask;
             loop {
                 let bucket = self.buckets[slot];
                 if bucket.stamp != stamp {
+                    found_slot = Some(slot);
                     break;
                 }
                 if bucket.hash == hash && bucket.len as usize == length {
@@ -1266,18 +1353,21 @@ impl StringTable {
                 slot = (slot + 1) & mask;
             }
         }
-        if self.used * 2 >= self.buckets.len() {
+        let slot = if self.used * 2 >= self.buckets.len() {
             self.grow_buckets();
-        }
+            let mask = self.buckets.len() - 1;
+            let mut s = (hash as usize) & mask;
+            while self.buckets[s].stamp == stamp {
+                s = (s + 1) & mask;
+            }
+            s
+        } else {
+            found_slot.expect("empty slot")
+        };
         let offset = self.bytes.len() as u32;
         self.bytes.extend_from_slice(prefix);
         self.bytes.extend_from_slice(name);
         self.bytes.push(0);
-        let mask = self.buckets.len() - 1;
-        let mut slot = (hash as usize) & mask;
-        while self.buckets[slot].stamp == stamp {
-            slot = (slot + 1) & mask;
-        }
         self.buckets[slot] = StrBucket {
             stamp,
             hash,
@@ -1297,6 +1387,15 @@ impl StringTable {
         if self.bytes.len() != prev_len {
             self.insert_alias(name, offset + prefix.len() as u32);
         }
+        offset
+    }
+
+    #[inline(always)]
+    pub fn append_raw_prefixed(&mut self, prefix: &[u8], name: &[u8]) -> u32 {
+        let offset = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(prefix);
+        self.bytes.extend_from_slice(name);
+        self.bytes.push(0);
         offset
     }
 }

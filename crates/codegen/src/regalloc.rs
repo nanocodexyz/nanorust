@@ -17,7 +17,7 @@ pub const SPILL_WEIGHT_SCALE: u64 = 1 << 16;
 const LOOP_SPAN_DENOM_CAP: u64 = 256;
 const DYN_HINT_MAX_HOPS: u8 = 3;
 const DYN_HINT_QUEUE_CAP: usize = 32;
-const SCRATCH_POOL_MAX_BYTES: usize = 8 * 1024 * 1024;
+const SCRATCH_POOL_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 #[inline(always)]
 pub fn is_remat_slot(slot: u32) -> Option<u32> {
@@ -241,7 +241,7 @@ impl BlockInfo {
 }
 
 const UNION_INLINE_CAP: usize = 8;
-const SCRATCH_POOL_CAP_MAX: usize = 4;
+const SCRATCH_POOL_CAP_MAX: usize = 2;
 
 struct UnionBuf {
     inline: [(u32, u32, u32); UNION_INLINE_CAP],

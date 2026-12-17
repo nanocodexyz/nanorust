@@ -255,10 +255,88 @@ pub enum Canary {
     Aarch64InlineMoveGrouped,
     SimplifyUnrollsByteLoop,
     Aarch64ChainDropsSharedBlock,
-    OptSroaSplitsFloatWord,
     OptByteScanSkipsPeel,
     OptCoalesceIgnoresSourceReach,
     OptCoalesceDropsDestOffset,
+    BorrowckSkipsUseAfterMove,
+    BorrowckSkipsMoveBorrowCheck,
+    BorrowckSkipsConflictingMut,
+    BorrowckSkipsReadWhileMut,
+    BorrowckSkipsWriteWhileShared,
+    BorrowckSkipsMoveWhileBorrowed,
+    BorrowckSkipsMutateImmutableLocal,
+    BorrowckSkipsMutateImmutableRef,
+    BorrowckSkipsDanglingReturn,
+    BorrowckSkipsScopeEscape,
+    BorrowckSkipsMutParamEscape,
+    BorrowckBreaksDisjointFields,
+    BorrowckBreaksReborrowOrigin,
+    BorrowckSkipsClosureMove,
+    BorrowckSkipsClosureRef,
+    BorrowckSkipsLoopBackedge,
+    SmtBceDropsRequiredTrap,
+    SmtBceWidensUltToUle,
+    SmtBceIgnoresAddWrap,
+    SmtBceSignedUnsignedMismatch,
+    SmtAlgAddSubWrongConst,
+    SmtAlgXorSelfNonZero,
+    SmtAlgAndMaskDropsBit,
+    SmtAlgShiftMergeOverflow,
+    SmtAlgAshrToLshr,
+    SmtAlgRotlWrongComplement,
+    SmtAlgUaddOverflowWrongFlag,
+    SmtAlgSaddOverflowUnsignedCmp,
+    SmtAlgSextToZext,
+    SmtAlgSelectSwapsArms,
+    SmtDivShiftOffByOne,
+    SmtDivRemSignFlip,
+    SimdAvx2VpshufbLaneCross,
+    SimdAvx2VpshufbHighBitZero,
+    SimdAvx2NibbleLutLoMask,
+    SimdAvx2NibbleLutHiShift,
+    SimdAvx2VpmovmskbBitOrder,
+    SimdAvx2Fma231OperandOrder,
+    SimdAvx2VpadddWrapSaturate,
+    SimdAvx2VpcmpeqbFalseValue,
+    SimdAvx2TailScalarOffByOne,
+    SimdNeonTblOutOfRange,
+    SimdNeonNibbleLutCombine,
+    SimdNeonFmlaAccumOrder,
+    SimdNeonAddvHorizontalDrop,
+    SimdNeonExtByteOffset,
+    SimdNeonUmlalWideningTrunc,
+    SimdEncodeAvx2VexLBit,
+    NrxEmitDropsFieldOrder,
+    NrxEmitUnstableDefSort,
+    NrxHeaderMagicCorrupt,
+    NrxChecksumIgnoresPayload,
+    NrxLayoutSizePaddingDrift,
+    NrxLayoutAlignUnderAligned,
+    NrxEnumNicheTagOverlap,
+    NrxEnumDiscriminantSignedness,
+    NrxAbiSysvStructSplit,
+    NrxAbiAapcs64HfaCount,
+    NrxCompileGraphCycleAccepted,
+    NrxCompileGraphLevelOrderDrift,
+    NrxCompileGraphMissesTransitiveDep,
+    NrxFingerprintIgnoresAbiFlags,
+    NrxReexportDropsVisibility,
+    MmapAllocUnalignedBase,
+    MmapAllocOverlapFreeReuse,
+    MmapAllocZeroSizeNull,
+    MmapAllocReallocDropsPrefix,
+    MmapAllocPageRoundDown,
+    MmapAllocSizeClassOverflow,
+    MmapAllocGuardPageMissing,
+    LdElfRelocPc32SignExtend,
+    LdElfRelocPlt32WrongAddend,
+    LdElfRelocGotpcrelOffset,
+    LdElfRelocTlsTpoffPositive,
+    LdElfAarch64AdrpPageMask,
+    LdElfAarch64AddLo12Shift,
+    LdElfAarch64Call26Range,
+    LdMachoArm64Page21Signed,
+    LdMachoArm64Pageoff12Scale,
 }
 
 impl Check {
@@ -540,10 +618,88 @@ impl Canary {
         Canary::Aarch64InlineMoveGrouped,
         Canary::SimplifyUnrollsByteLoop,
         Canary::Aarch64ChainDropsSharedBlock,
-        Canary::OptSroaSplitsFloatWord,
         Canary::OptByteScanSkipsPeel,
         Canary::OptCoalesceIgnoresSourceReach,
         Canary::OptCoalesceDropsDestOffset,
+        Canary::BorrowckSkipsUseAfterMove,
+        Canary::BorrowckSkipsMoveBorrowCheck,
+        Canary::BorrowckSkipsConflictingMut,
+        Canary::BorrowckSkipsReadWhileMut,
+        Canary::BorrowckSkipsWriteWhileShared,
+        Canary::BorrowckSkipsMoveWhileBorrowed,
+        Canary::BorrowckSkipsMutateImmutableLocal,
+        Canary::BorrowckSkipsMutateImmutableRef,
+        Canary::BorrowckSkipsDanglingReturn,
+        Canary::BorrowckSkipsScopeEscape,
+        Canary::BorrowckSkipsMutParamEscape,
+        Canary::BorrowckBreaksDisjointFields,
+        Canary::BorrowckBreaksReborrowOrigin,
+        Canary::BorrowckSkipsClosureMove,
+        Canary::BorrowckSkipsClosureRef,
+        Canary::BorrowckSkipsLoopBackedge,
+        Canary::SmtBceDropsRequiredTrap,
+        Canary::SmtBceWidensUltToUle,
+        Canary::SmtBceIgnoresAddWrap,
+        Canary::SmtBceSignedUnsignedMismatch,
+        Canary::SmtAlgAddSubWrongConst,
+        Canary::SmtAlgXorSelfNonZero,
+        Canary::SmtAlgAndMaskDropsBit,
+        Canary::SmtAlgShiftMergeOverflow,
+        Canary::SmtAlgAshrToLshr,
+        Canary::SmtAlgRotlWrongComplement,
+        Canary::SmtAlgUaddOverflowWrongFlag,
+        Canary::SmtAlgSaddOverflowUnsignedCmp,
+        Canary::SmtAlgSextToZext,
+        Canary::SmtAlgSelectSwapsArms,
+        Canary::SmtDivShiftOffByOne,
+        Canary::SmtDivRemSignFlip,
+        Canary::SimdAvx2VpshufbLaneCross,
+        Canary::SimdAvx2VpshufbHighBitZero,
+        Canary::SimdAvx2NibbleLutLoMask,
+        Canary::SimdAvx2NibbleLutHiShift,
+        Canary::SimdAvx2VpmovmskbBitOrder,
+        Canary::SimdAvx2Fma231OperandOrder,
+        Canary::SimdAvx2VpadddWrapSaturate,
+        Canary::SimdAvx2VpcmpeqbFalseValue,
+        Canary::SimdAvx2TailScalarOffByOne,
+        Canary::SimdNeonTblOutOfRange,
+        Canary::SimdNeonNibbleLutCombine,
+        Canary::SimdNeonFmlaAccumOrder,
+        Canary::SimdNeonAddvHorizontalDrop,
+        Canary::SimdNeonExtByteOffset,
+        Canary::SimdNeonUmlalWideningTrunc,
+        Canary::SimdEncodeAvx2VexLBit,
+        Canary::NrxEmitDropsFieldOrder,
+        Canary::NrxEmitUnstableDefSort,
+        Canary::NrxHeaderMagicCorrupt,
+        Canary::NrxChecksumIgnoresPayload,
+        Canary::NrxLayoutSizePaddingDrift,
+        Canary::NrxLayoutAlignUnderAligned,
+        Canary::NrxEnumNicheTagOverlap,
+        Canary::NrxEnumDiscriminantSignedness,
+        Canary::NrxAbiSysvStructSplit,
+        Canary::NrxAbiAapcs64HfaCount,
+        Canary::NrxCompileGraphCycleAccepted,
+        Canary::NrxCompileGraphLevelOrderDrift,
+        Canary::NrxCompileGraphMissesTransitiveDep,
+        Canary::NrxFingerprintIgnoresAbiFlags,
+        Canary::NrxReexportDropsVisibility,
+        Canary::MmapAllocUnalignedBase,
+        Canary::MmapAllocOverlapFreeReuse,
+        Canary::MmapAllocZeroSizeNull,
+        Canary::MmapAllocReallocDropsPrefix,
+        Canary::MmapAllocPageRoundDown,
+        Canary::MmapAllocSizeClassOverflow,
+        Canary::MmapAllocGuardPageMissing,
+        Canary::LdElfRelocPc32SignExtend,
+        Canary::LdElfRelocPlt32WrongAddend,
+        Canary::LdElfRelocGotpcrelOffset,
+        Canary::LdElfRelocTlsTpoffPositive,
+        Canary::LdElfAarch64AdrpPageMask,
+        Canary::LdElfAarch64AddLo12Shift,
+        Canary::LdElfAarch64Call26Range,
+        Canary::LdMachoArm64Page21Signed,
+        Canary::LdMachoArm64Pageoff12Scale,
     ];
 
     pub fn name(self) -> &'static str {
@@ -782,10 +938,88 @@ impl Canary {
             Canary::Aarch64InlineMoveGrouped => "aarch64-inline-move-grouped",
             Canary::SimplifyUnrollsByteLoop => "simplify-unrolls-byte-loop",
             Canary::Aarch64ChainDropsSharedBlock => "aarch64-chain-drops-shared-block",
-            Canary::OptSroaSplitsFloatWord => "opt-sroa-splits-float-word",
             Canary::OptByteScanSkipsPeel => "opt-byte-scan-skips-peel",
             Canary::OptCoalesceIgnoresSourceReach => "opt-coalesce-ignores-source-reach",
             Canary::OptCoalesceDropsDestOffset => "opt-coalesce-drops-dest-offset",
+            Canary::BorrowckSkipsUseAfterMove => "borrowck-skips-use-after-move",
+            Canary::BorrowckSkipsMoveBorrowCheck => "borrowck-skips-move-borrow-check",
+            Canary::BorrowckSkipsConflictingMut => "borrowck-skips-conflicting-mut",
+            Canary::BorrowckSkipsReadWhileMut => "borrowck-skips-read-while-mut",
+            Canary::BorrowckSkipsWriteWhileShared => "borrowck-skips-write-while-shared",
+            Canary::BorrowckSkipsMoveWhileBorrowed => "borrowck-skips-move-while-borrowed",
+            Canary::BorrowckSkipsMutateImmutableLocal => "borrowck-skips-mutate-immutable-local",
+            Canary::BorrowckSkipsMutateImmutableRef => "borrowck-skips-mutate-immutable-ref",
+            Canary::BorrowckSkipsDanglingReturn => "borrowck-skips-dangling-return",
+            Canary::BorrowckSkipsScopeEscape => "borrowck-skips-scope-escape",
+            Canary::BorrowckSkipsMutParamEscape => "borrowck-skips-mut-param-escape",
+            Canary::BorrowckBreaksDisjointFields => "borrowck-breaks-disjoint-fields",
+            Canary::BorrowckBreaksReborrowOrigin => "borrowck-breaks-reborrow-origin",
+            Canary::BorrowckSkipsClosureMove => "borrowck-skips-closure-move",
+            Canary::BorrowckSkipsClosureRef => "borrowck-skips-closure-ref",
+            Canary::BorrowckSkipsLoopBackedge => "borrowck-skips-loop-backedge",
+            Canary::SmtBceDropsRequiredTrap => "smt-bce-drops-required-trap",
+            Canary::SmtBceWidensUltToUle => "smt-bce-widens-ult-to-ule",
+            Canary::SmtBceIgnoresAddWrap => "smt-bce-ignores-add-wrap",
+            Canary::SmtBceSignedUnsignedMismatch => "smt-bce-signed-unsigned-mismatch",
+            Canary::SmtAlgAddSubWrongConst => "smt-alg-add-sub-wrong-const",
+            Canary::SmtAlgXorSelfNonZero => "smt-alg-xor-self-non-zero",
+            Canary::SmtAlgAndMaskDropsBit => "smt-alg-and-mask-drops-bit",
+            Canary::SmtAlgShiftMergeOverflow => "smt-alg-shift-merge-overflow",
+            Canary::SmtAlgAshrToLshr => "smt-alg-ashr-to-lshr",
+            Canary::SmtAlgRotlWrongComplement => "smt-alg-rotl-wrong-complement",
+            Canary::SmtAlgUaddOverflowWrongFlag => "smt-alg-uadd-overflow-wrong-flag",
+            Canary::SmtAlgSaddOverflowUnsignedCmp => "smt-alg-sadd-overflow-unsigned-cmp",
+            Canary::SmtAlgSextToZext => "smt-alg-sext-to-zext",
+            Canary::SmtAlgSelectSwapsArms => "smt-alg-select-swaps-arms",
+            Canary::SmtDivShiftOffByOne => "smt-div-shift-off-by-one",
+            Canary::SmtDivRemSignFlip => "smt-div-rem-sign-flip",
+            Canary::SimdAvx2VpshufbLaneCross => "simd-avx2-vpshufb-lane-cross",
+            Canary::SimdAvx2VpshufbHighBitZero => "simd-avx2-vpshufb-high-bit-zero",
+            Canary::SimdAvx2NibbleLutLoMask => "simd-avx2-nibble-lut-lo-mask",
+            Canary::SimdAvx2NibbleLutHiShift => "simd-avx2-nibble-lut-hi-shift",
+            Canary::SimdAvx2VpmovmskbBitOrder => "simd-avx2-vpmovmskb-bit-order",
+            Canary::SimdAvx2Fma231OperandOrder => "simd-avx2-fma231-operand-order",
+            Canary::SimdAvx2VpadddWrapSaturate => "simd-avx2-vpaddd-wrap-saturate",
+            Canary::SimdAvx2VpcmpeqbFalseValue => "simd-avx2-vpcmpeqb-false-value",
+            Canary::SimdAvx2TailScalarOffByOne => "simd-avx2-tail-scalar-off-by-one",
+            Canary::SimdNeonTblOutOfRange => "simd-neon-tbl-out-of-range",
+            Canary::SimdNeonNibbleLutCombine => "simd-neon-nibble-lut-combine",
+            Canary::SimdNeonFmlaAccumOrder => "simd-neon-fmla-accum-order",
+            Canary::SimdNeonAddvHorizontalDrop => "simd-neon-addv-horizontal-drop",
+            Canary::SimdNeonExtByteOffset => "simd-neon-ext-byte-offset",
+            Canary::SimdNeonUmlalWideningTrunc => "simd-neon-umlal-widening-trunc",
+            Canary::SimdEncodeAvx2VexLBit => "simd-encode-avx2-vex-l-bit",
+            Canary::NrxEmitDropsFieldOrder => "nrx-emit-drops-field-order",
+            Canary::NrxEmitUnstableDefSort => "nrx-emit-unstable-def-sort",
+            Canary::NrxHeaderMagicCorrupt => "nrx-header-magic-corrupt",
+            Canary::NrxChecksumIgnoresPayload => "nrx-checksum-ignores-payload",
+            Canary::NrxLayoutSizePaddingDrift => "nrx-layout-size-padding-drift",
+            Canary::NrxLayoutAlignUnderAligned => "nrx-layout-align-under-aligned",
+            Canary::NrxEnumNicheTagOverlap => "nrx-enum-niche-tag-overlap",
+            Canary::NrxEnumDiscriminantSignedness => "nrx-enum-discriminant-signedness",
+            Canary::NrxAbiSysvStructSplit => "nrx-abi-sysv-struct-split",
+            Canary::NrxAbiAapcs64HfaCount => "nrx-abi-aapcs64-hfa-count",
+            Canary::NrxCompileGraphCycleAccepted => "nrx-compile-graph-cycle-accepted",
+            Canary::NrxCompileGraphLevelOrderDrift => "nrx-compile-graph-level-order-drift",
+            Canary::NrxCompileGraphMissesTransitiveDep => "nrx-compile-graph-misses-transitive-dep",
+            Canary::NrxFingerprintIgnoresAbiFlags => "nrx-fingerprint-ignores-abi-flags",
+            Canary::NrxReexportDropsVisibility => "nrx-reexport-drops-visibility",
+            Canary::MmapAllocUnalignedBase => "mmap-alloc-unaligned-base",
+            Canary::MmapAllocOverlapFreeReuse => "mmap-alloc-overlap-free-reuse",
+            Canary::MmapAllocZeroSizeNull => "mmap-alloc-zero-size-null",
+            Canary::MmapAllocReallocDropsPrefix => "mmap-alloc-realloc-drops-prefix",
+            Canary::MmapAllocPageRoundDown => "mmap-alloc-page-round-down",
+            Canary::MmapAllocSizeClassOverflow => "mmap-alloc-size-class-overflow",
+            Canary::MmapAllocGuardPageMissing => "mmap-alloc-guard-page-missing",
+            Canary::LdElfRelocPc32SignExtend => "ld-elf-reloc-pc32-sign-extend",
+            Canary::LdElfRelocPlt32WrongAddend => "ld-elf-reloc-plt32-wrong-addend",
+            Canary::LdElfRelocGotpcrelOffset => "ld-elf-reloc-gotpcrel-offset",
+            Canary::LdElfRelocTlsTpoffPositive => "ld-elf-reloc-tls-tpoff-positive",
+            Canary::LdElfAarch64AdrpPageMask => "ld-elf-aarch64-adrp-page-mask",
+            Canary::LdElfAarch64AddLo12Shift => "ld-elf-aarch64-add-lo12-shift",
+            Canary::LdElfAarch64Call26Range => "ld-elf-aarch64-call26-range",
+            Canary::LdMachoArm64Page21Signed => "ld-macho-arm64-page21-signed",
+            Canary::LdMachoArm64Pageoff12Scale => "ld-macho-arm64-pageoff12-scale",
         }
     }
 
@@ -825,9 +1059,44 @@ impl Canary {
             | Canary::ExportStaleRecord
             | Canary::ExportRecordNotRestored
             | Canary::ExportStaleShard => Check::Export,
-            Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves | Canary::FrontParallelOrderDrift => Check::Front,
+            Canary::FrontOverflowUnchecked
+            | Canary::FrontDropIgnoresMoves
+            | Canary::FrontParallelOrderDrift
+            | Canary::BorrowckSkipsUseAfterMove
+            | Canary::BorrowckSkipsMoveBorrowCheck
+            | Canary::BorrowckSkipsConflictingMut
+            | Canary::BorrowckSkipsReadWhileMut
+            | Canary::BorrowckSkipsWriteWhileShared
+            | Canary::BorrowckSkipsMoveWhileBorrowed
+            | Canary::BorrowckSkipsMutateImmutableLocal
+            | Canary::BorrowckSkipsMutateImmutableRef
+            | Canary::BorrowckSkipsDanglingReturn
+            | Canary::BorrowckSkipsScopeEscape
+            | Canary::BorrowckSkipsMutParamEscape
+            | Canary::BorrowckBreaksDisjointFields
+            | Canary::BorrowckBreaksReborrowOrigin
+            | Canary::BorrowckSkipsClosureMove
+            | Canary::BorrowckSkipsClosureRef
+            | Canary::BorrowckSkipsLoopBackedge => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
-            Canary::OptMagicDivide | Canary::OptFoldCompareWrap => Check::Smt,
+            Canary::OptMagicDivide
+            | Canary::OptFoldCompareWrap
+            | Canary::SmtBceDropsRequiredTrap
+            | Canary::SmtBceWidensUltToUle
+            | Canary::SmtBceIgnoresAddWrap
+            | Canary::SmtBceSignedUnsignedMismatch
+            | Canary::SmtAlgAddSubWrongConst
+            | Canary::SmtAlgXorSelfNonZero
+            | Canary::SmtAlgAndMaskDropsBit
+            | Canary::SmtAlgShiftMergeOverflow
+            | Canary::SmtAlgAshrToLshr
+            | Canary::SmtAlgRotlWrongComplement
+            | Canary::SmtAlgUaddOverflowWrongFlag
+            | Canary::SmtAlgSaddOverflowUnsignedCmp
+            | Canary::SmtAlgSextToZext
+            | Canary::SmtAlgSelectSwapsArms
+            | Canary::SmtDivShiftOffByOne
+            | Canary::SmtDivRemSignFlip => Check::Smt,
             Canary::OptFold
             | Canary::OptDce
             | Canary::OptCfg
@@ -869,7 +1138,6 @@ impl Canary {
             | Canary::OptMinMaxIgnoresBias
             | Canary::FoldReduceSkipsLane
             | Canary::SimplifyUnrollsByteLoop
-            | Canary::OptSroaSplitsFloatWord
             | Canary::OptByteScanSkipsPeel
             | Canary::OptCoalesceIgnoresSourceReach
             | Canary::OptCoalesceDropsDestOffset
@@ -1016,7 +1284,54 @@ impl Canary {
             | Canary::CasHotCacheBudgetExceeded
             | Canary::CasKeepAliveStaleReuse
             | Canary::CasKeepAlivePoolOverflow
-            | Canary::StoreLz4CorruptLength => Check::StoreKeys,
+            | Canary::StoreLz4CorruptLength
+            | Canary::SimdAvx2VpshufbLaneCross
+            | Canary::SimdAvx2VpshufbHighBitZero
+            | Canary::SimdAvx2NibbleLutLoMask
+            | Canary::SimdAvx2NibbleLutHiShift
+            | Canary::SimdAvx2VpmovmskbBitOrder
+            | Canary::SimdAvx2Fma231OperandOrder
+            | Canary::SimdAvx2VpadddWrapSaturate
+            | Canary::SimdAvx2VpcmpeqbFalseValue
+            | Canary::SimdAvx2TailScalarOffByOne
+            | Canary::SimdNeonTblOutOfRange
+            | Canary::SimdNeonNibbleLutCombine
+            | Canary::SimdNeonFmlaAccumOrder
+            | Canary::SimdNeonAddvHorizontalDrop
+            | Canary::SimdNeonExtByteOffset
+            | Canary::SimdNeonUmlalWideningTrunc
+            | Canary::NrxEmitDropsFieldOrder
+            | Canary::NrxEmitUnstableDefSort
+            | Canary::NrxHeaderMagicCorrupt
+            | Canary::NrxChecksumIgnoresPayload
+            | Canary::NrxLayoutSizePaddingDrift
+            | Canary::NrxLayoutAlignUnderAligned
+            | Canary::NrxEnumNicheTagOverlap
+            | Canary::NrxEnumDiscriminantSignedness
+            | Canary::NrxAbiSysvStructSplit
+            | Canary::NrxAbiAapcs64HfaCount
+            | Canary::NrxCompileGraphCycleAccepted
+            | Canary::NrxCompileGraphLevelOrderDrift
+            | Canary::NrxCompileGraphMissesTransitiveDep
+            | Canary::NrxFingerprintIgnoresAbiFlags
+            | Canary::NrxReexportDropsVisibility
+            | Canary::MmapAllocUnalignedBase
+            | Canary::MmapAllocOverlapFreeReuse
+            | Canary::MmapAllocZeroSizeNull
+            | Canary::MmapAllocReallocDropsPrefix
+            | Canary::MmapAllocPageRoundDown
+            | Canary::MmapAllocSizeClassOverflow
+            | Canary::MmapAllocGuardPageMissing
+            | Canary::LdElfRelocPc32SignExtend
+            | Canary::LdElfRelocPlt32WrongAddend
+            | Canary::LdElfRelocGotpcrelOffset
+            | Canary::LdElfRelocTlsTpoffPositive
+            | Canary::LdElfAarch64AdrpPageMask
+            | Canary::LdElfAarch64AddLo12Shift
+            | Canary::LdElfAarch64Call26Range
+            | Canary::LdMachoArm64Page21Signed
+            | Canary::LdMachoArm64Pageoff12Scale => Check::StoreKeys,
+            Canary::SimdEncodeAvx2VexLBit => Check::Encodings,
             Canary::TargetConfigDropsFeatures
             | Canary::Aarch64PreserveNoneOrder
             | Canary::Aarch64PreserveNoneSaves

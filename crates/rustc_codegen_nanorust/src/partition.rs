@@ -67,27 +67,43 @@ fn partition<'tcx>(tcx: TyCtxt<'tcx>, key: ()) -> MonoItemPartitions<'tcx> {
     }
     let clock = std::time::Instant::now();
     let log = std::env::var_os("NANORUST_MONO_CACHE_LOG").is_some();
-    let cache = match crate::monocache::load(tcx) {
-        Ok(cache) => Some(cache),
-        Err(reason) => {
+    let (expected_session, expected_upstream, outcome) = tcx.dep_graph.with_ignore(|| {
+        let sess = crate::monocache::session(tcx);
+        let up = crate::monocache::upstream(tcx);
+        let outcome = crate::monocache::load_matching(tcx, sess, &up);
+        (sess, up, outcome)
+    });
+    let loaded = clock.elapsed();
+    let cache = match outcome {
+        crate::monocache::LoadOutcome::Matched(cache) => Some(cache),
+        crate::monocache::LoadOutcome::UpstreamChanged => {
+            if log {
+                eprintln!("nanorust: mono cache skipped: upstream crates changed ({}ms)", loaded.as_millis());
+            }
+            return split_partition(tcx, key);
+        }
+        crate::monocache::LoadOutcome::Miss(reason) => {
             if log {
                 eprintln!("nanorust: mono cache not loaded: {reason}");
             }
             None
         }
     };
-    let loaded = clock.elapsed();
-    let owners = crate::monocache::current_owners(tcx, cache.as_ref().map(|cache| &cache.owners));
+    let owners = tcx
+        .dep_graph
+        .with_ignore(|| crate::monocache::current_owners(tcx, cache.as_ref().map(|cache| &cache.owners)));
     let hashed = clock.elapsed();
     if let Some(cache) = cache {
-        let verdict = crate::monocache::judge(tcx, &cache, &owners);
+        let verdict = tcx.dep_graph.with_ignore(|| crate::monocache::judge(tcx, &cache, &owners));
         let decided = clock.elapsed();
         match verdict {
             crate::monocache::Verdict::Reuse(edited) => {
                 let partitions = crate::monocache::partitions(tcx, &cache, &edited);
                 let judged = clock.elapsed();
-                let next = crate::monocache::refreshed(tcx, cache, owners, &edited);
-                crate::monocache::store(tcx, &next);
+                tcx.dep_graph.with_ignore(|| {
+                    let next = crate::monocache::refreshed(tcx, cache, owners, &edited);
+                    crate::monocache::store(tcx, &next);
+                });
                 if log {
                     eprintln!(
                         "nanorust: mono cache reused ({} edited functions): loaded {}ms, owners {}ms, judged {}ms, built {}ms, stored {}ms",
@@ -110,8 +126,10 @@ fn partition<'tcx>(tcx: TyCtxt<'tcx>, key: ()) -> MonoItemPartitions<'tcx> {
     }
     let partitions = split_partition(tcx, key);
     let collected = clock.elapsed();
-    let next = crate::monocache::from_partitions(tcx, &partitions, owners);
-    crate::monocache::store(tcx, &next);
+    tcx.dep_graph.with_ignore(|| {
+        let next = crate::monocache::from_partitions_with(tcx, &partitions, owners, expected_session, expected_upstream);
+        crate::monocache::store(tcx, &next);
+    });
     if log {
         eprintln!(
             "nanorust: mono cache filled: collected in {}ms, stored in {}ms",
@@ -419,12 +437,12 @@ fn dedup_cold_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>
         cgu_loads[idx] = load;
     }
     dup_items.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-    let mut to_remove: Vec<Vec<MonoItem<'tcx>>> = vec![Vec::new(); units.len()];
+    let mut to_remove: Vec<rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>>> = vec![Default::default(); units.len()];
     let mut to_promote: Vec<Vec<MonoItem<'tcx>>> = vec![Vec::new(); units.len()];
     for &idx in &order {
         for (&item, &data) in units[idx].items() {
             if data.inlined && data.linkage == Linkage::Internal && redundant_with_primary.contains(&item) {
-                to_remove[idx].push(item);
+                to_remove[idx].insert(item);
             }
         }
     }
@@ -441,7 +459,7 @@ fn dedup_cold_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>
         to_promote[best].push(item);
         for cand in holders {
             if cand != best {
-                to_remove[cand].push(item);
+                to_remove[cand].insert(item);
             }
         }
     }
@@ -449,8 +467,9 @@ fn dedup_cold_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUnit<'tcx>
     for idx in 0..units.len() {
         if !to_remove[idx].is_empty() || !to_promote[idx].is_empty() {
             let items = units[idx].items_mut();
-            for item in &to_remove[idx] {
-                items.swap_remove(item);
+            if !to_remove[idx].is_empty() {
+                let remove_set = &to_remove[idx];
+                items.retain(|item, _| !remove_set.contains(item));
             }
             for item in &to_promote[idx] {
                 if let Some(data) = items.get_mut(item) {
@@ -595,7 +614,7 @@ fn dedup_incremental_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUni
             }
         }
     }
-    let mut to_remove: Vec<Vec<MonoItem<'tcx>>> = vec![Vec::new(); units.len()];
+    let mut to_remove: Vec<rustc_data_structures::fx::FxHashSet<MonoItem<'tcx>>> = vec![Default::default(); units.len()];
     let mut to_promote: Vec<Vec<MonoItem<'tcx>>> = vec![Vec::new(); units.len()];
     for (item, holders) in item_units {
         if holders.len() < 2 {
@@ -604,15 +623,16 @@ fn dedup_incremental_inlined<'tcx>(tcx: TyCtxt<'tcx>, units: &mut Vec<CodegenUni
         let owner = holders[0];
         to_promote[owner].push(item);
         for &cand in holders.iter().skip(1) {
-            to_remove[cand].push(item);
+            to_remove[cand].insert(item);
         }
     }
     let mut changed = false;
     for idx in 0..units.len() {
         if !to_remove[idx].is_empty() || !to_promote[idx].is_empty() {
             let items = units[idx].items_mut();
-            for item in &to_remove[idx] {
-                items.swap_remove(item);
+            if !to_remove[idx].is_empty() {
+                let remove_set = &to_remove[idx];
+                items.retain(|item, _| !remove_set.contains(item));
             }
             for item in &to_promote[idx] {
                 if let Some(data) = items.get_mut(item) {

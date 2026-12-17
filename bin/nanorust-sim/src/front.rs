@@ -1391,7 +1391,201 @@ front: exit {ours_code} stdout {ours_stdout:?}"
     Ok(())
 }
 
+fn run_borrowck_src(seed: u64, src: &str) -> Result<(nanorust_front::world::World, Vec<nanorust_front::borrowck::BorrowError>), Violation> {
+    let sf = parse_file("bc_sim.rs", src.to_string()).map_err(|e| violation("BorrowckParse", seed, e, src))?;
+    let mut world = nanorust_front::world::World::new();
+    let mut items = nanorust_front::collect::Items {
+        skip_keys: true,
+        ..nanorust_front::collect::Items::default()
+    };
+    let root_node = sf.file.ast.root();
+    items.push_file(sf, String::new());
+    let mut no_load = |_: &str, _: &str, _: &str| None;
+    nanorust_front::collect::collect(&mut world, &mut items, 0, root_node, 0, &mut no_load)
+        .map_err(|e| violation("BorrowckCollect", seed, format!("{e:?}"), src))?;
+    nanorust_front::collect::lower_signatures(&mut world, &mut items)
+        .map_err(|e| violation("BorrowckSigs", seed, format!("{e:?}"), src))?;
+    let mut checked = Vec::new();
+    for def in items.bodies.clone() {
+        let mut cx = nanorust_front::check::Cx::new(&mut world, &items, def);
+        let res = cx.check_fn();
+        let (t, _) = cx.into_parts();
+        res.map_err(|e| violation("BorrowckTypeck", seed, format!("{}: {e:?}", world.name(def)), src))?;
+        checked.push(t);
+    }
+    let errs = nanorust_front::borrowck::check_world_bodies(&world, &items.files, &checked);
+    Ok((world, errs))
+}
+
+fn check_borrowck_soundness(seed: u64) -> Result<(), Violation> {
+    use nanorust_front::borrowck::BorrowErrorKind;
+    let k = (seed % 31) + 1;
+    let valid_src = format!(
+        "struct NonCopy {{ v: i32 }}
+struct Pair {{ a: NonCopy, b: NonCopy }}
+fn take_mut(r: &mut i32) {{ *r += {k}; }}
+fn ok_disjoint() -> i32 {{
+    let mut p = Pair {{ a: NonCopy {{ v: 1 }}, b: NonCopy {{ v: 2 }} }};
+    let ra = &mut p.a;
+    let rb = &mut p.b;
+    ra.v += {k};
+    rb.v += {k};
+    p.a.v + p.b.v
+}}
+fn ok_reborrow(r: &mut i32) {{
+    take_mut(r);
+    take_mut(r);
+    *r += 1;
+}}
+fn ok_scope(p: &i32) -> i32 {{
+    let mut r = p;
+    {{
+        let x = {k};
+        let t = &x;
+        let _ = *t;
+    }}
+    *r
+}}
+"
+    );
+    let (wv, verrs) = run_borrowck_src(seed, &valid_src)?;
+    if !verrs.is_empty() {
+        return Err(violation(
+            "BorrowckFalsePositive",
+            seed,
+            format!(
+                "valid code rejected: {:?}",
+                verrs.iter().map(|e| (wv.name(e.def), e.kind, &e.message)).collect::<Vec<_>>()
+            ),
+            &valid_src,
+        ));
+    }
+
+    let bad_src = format!(
+        "struct NonCopy {{ v: i32 }}
+struct Pair {{ a: NonCopy, b: NonCopy }}
+fn consume(_x: NonCopy) {{}}
+fn bad_uam() {{
+    let s = NonCopy {{ v: {k} }};
+    consume(s);
+    consume(s);
+}}
+fn bad_borrow_moved() -> i32 {{
+    let s = NonCopy {{ v: {k} }};
+    consume(s);
+    let r = &s;
+    r.v
+}}
+fn bad_two_mut() {{
+    let mut x = {k};
+    let r1 = &mut x;
+    let r2 = &mut x;
+    *r1 = 1;
+    *r2 = 2;
+}}
+fn bad_read_while_mut() -> i32 {{
+    let mut x = {k};
+    let r = &mut x;
+    let y = x;
+    *r = 2;
+    y
+}}
+fn bad_write_while_shared() -> i32 {{
+    let mut x = {k};
+    let r = &x;
+    x = 2;
+    *r
+}}
+fn bad_move_while_borrowed() -> i32 {{
+    let s = NonCopy {{ v: {k} }};
+    let r = &s;
+    consume(s);
+    r.v
+}}
+fn bad_mut_local() {{
+    let x = {k};
+    x = 2;
+}}
+fn bad_mut_ref(r: &i32) {{
+    *r = {k};
+}}
+fn bad_dangling_ret(x: i32) -> &'static i32 {{
+    let _ = {k};
+    &x
+}}
+fn bad_scope_escape() -> i32 {{
+    let r: &i32;
+    {{
+        let x = {k};
+        r = &x;
+    }}
+    *r
+}}
+fn bad_mut_param_escape<'a>(out: &mut &'a i32) {{
+    let x = {k};
+    *out = &x;
+}}
+fn bad_reborrow_escape() -> &'static i32 {{
+    let mut x = {k};
+    let r1 = &mut x;
+    let r2 = &*r1;
+    r2
+}}
+fn bad_closure_move() {{
+    let s = NonCopy {{ v: {k} }};
+    let f = move || consume(s);
+    consume(s);
+    f();
+}}
+fn bad_closure_ref() -> i32 {{
+    let mut x = {k};
+    let f = || x;
+    x = 99;
+    f()
+}}
+fn bad_loop_uam() {{
+    let s = NonCopy {{ v: {k} }};
+    let mut i = 0;
+    while i < 3 {{
+        consume(s);
+        i += 1;
+    }}
+}}
+"
+    );
+    let (wb, berrs) = run_borrowck_src(seed, &bad_src)?;
+    let expected: [(&str, BorrowErrorKind); 15] = [
+        ("bad_uam", BorrowErrorKind::UseAfterMove),
+        ("bad_borrow_moved", BorrowErrorKind::UseAfterMove),
+        ("bad_two_mut", BorrowErrorKind::ConflictingBorrow),
+        ("bad_read_while_mut", BorrowErrorKind::ConflictingBorrow),
+        ("bad_write_while_shared", BorrowErrorKind::ConflictingBorrow),
+        ("bad_move_while_borrowed", BorrowErrorKind::ConflictingBorrow),
+        ("bad_mut_local", BorrowErrorKind::MutateImmutable),
+        ("bad_mut_ref", BorrowErrorKind::MutateImmutable),
+        ("bad_dangling_ret", BorrowErrorKind::DanglingLocalRef),
+        ("bad_scope_escape", BorrowErrorKind::DanglingLocalRef),
+        ("bad_mut_param_escape", BorrowErrorKind::DanglingLocalRef),
+        ("bad_reborrow_escape", BorrowErrorKind::DanglingLocalRef),
+        ("bad_closure_move", BorrowErrorKind::UseAfterMove),
+        ("bad_closure_ref", BorrowErrorKind::ConflictingBorrow),
+        ("bad_loop_uam", BorrowErrorKind::UseAfterMove),
+    ];
+    for (fname, kind) in expected {
+        if !berrs.iter().any(|e| wb.name(e.def) == fname && e.kind == kind) {
+            return Err(violation(
+                "BorrowckMissedSoundnessBug",
+                seed,
+                format!("expected {kind:?} in {fname}"),
+                &bad_src,
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Violation> {
+    check_borrowck_soundness(seed)?;
     let source = generate(seed);
     let dir = settings.work.join(format!("front-{seed}"));
     let result = check_source(seed, settings, &dir, &source, stats)

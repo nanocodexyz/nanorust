@@ -5,8 +5,8 @@ use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, Inst, InstData, IntC
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 
-const FACTS_MAX: usize = 96;
-const TRANSITIVE_FACTS_MAX: usize = 72;
+const FACTS_MAX: usize = 384;
+const TRANSITIVE_FACTS_MAX: usize = 320;
 const DIFF_HOPS_MAX: usize = 16;
 
 fn mask_covering(value: u128) -> u128 {
@@ -499,10 +499,19 @@ impl Facts {
             InstData::Binary { op: BinaryOp::Band, args } => {
                 let ra = self.eval_range(body, args[0], depth + 1);
                 let rb = self.eval_range(body, args[1], depth + 1);
-                Range {
-                    lo: 0,
-                    hi: ra.hi.min(rb.hi),
+                let mut lo = 0u128;
+                if self.is_nonzero(value)
+                    && let Some(m) = iconst_of(body, args[1]).or_else(|| iconst_of(body, args[0]))
+                {
+                    let km = m & mask;
+                    if km != 0 {
+                        let tz = km.trailing_zeros();
+                        if tz < ty.bits() {
+                            lo = 1u128 << tz;
+                        }
+                    }
                 }
+                Range { lo, hi: ra.hi.min(rb.hi) }
             }
             InstData::Binary { op: BinaryOp::Bor, args } => {
                 let ra = self.eval_range(body, args[0], depth + 1);
@@ -765,8 +774,8 @@ impl Facts {
     }
 
     fn bfs_le(&self, start: Value, target: Value) -> Option<bool> {
-        const BFS_MAX_NODES: usize = 24;
-        const BFS_MAX_DEPTH: u8 = 6;
+        const BFS_MAX_NODES: usize = 48;
+        const BFS_MAX_DEPTH: u8 = 16;
         let step_from = |f: &Fact, src: Value| -> Option<(Value, bool)> {
             match f.cond {
                 IntCC::Ult if f.a == src => Some((f.b, true)),
@@ -843,7 +852,7 @@ impl Facts {
                 cond: IntCC::Ule,
             },
         );
-        let mut extra: [(Value, bool); 12] = [(res, false); 12];
+        let mut extra: [(Value, bool); 32] = [(res, false); 32];
         let mut extra_len = 0usize;
         let mut record_bound = |u: Value, strict: bool| {
             if u == res || u == t || u == f {
@@ -880,12 +889,14 @@ impl Facts {
                 record_bound(u, strict);
             }
         }
-        let mut stack: [(Value, u8); 8] = [(t, 0), (f, 0), (res, 0), (res, 0), (res, 0), (res, 0), (res, 0), (res, 0)];
+        let mut stack: [(Value, u8); 32] = [(res, 0); 32];
+        stack[0] = (t, 0);
+        stack[1] = (f, 0);
         let mut sp = 2usize;
         while sp > 0 {
             sp -= 1;
             let (cur, depth) = stack[sp];
-            if depth >= 4 {
+            if depth >= 24 {
                 continue;
             }
             if let Some(InstData::Select { args: sargs }) = def_data(body, cur)
@@ -906,6 +917,9 @@ impl Facts {
             }
         }
         for &(u, strict) in &extra[..extra_len] {
+            if !strict && self.known_ule_direct(res, u) {
+                continue;
+            }
             let cond = if strict { IntCC::Ult } else { IntCC::Ule };
             self.push_fact(body, Fact { a: res, b: u, cond });
         }
@@ -928,7 +942,7 @@ impl Facts {
                 cond: IntCC::Ule,
             },
         );
-        let mut extra: [(Value, bool); 12] = [(res, false); 12];
+        let mut extra: [(Value, bool); 32] = [(res, false); 32];
         let mut extra_len = 0usize;
         let mut record_bound = |l: Value, strict: bool| {
             if l == res || l == t || l == f {
@@ -996,6 +1010,57 @@ impl Facts {
             }
         }
         None
+    }
+
+    fn midpoint_of(body: &Body, v: Value) -> Option<(Value, Value)> {
+        let InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [x, y],
+        } = def_data(body, v)?
+        else {
+            return None;
+        };
+        for (lo, half) in [(x, y), (y, x)] {
+            let lo = body.resolve(lo);
+            if let Some(InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: [diff, sh],
+            }) = def_data(body, half)
+                && iconst_of(body, sh) == Some(1)
+                && let Some(InstData::Binary {
+                    op: BinaryOp::Isub,
+                    args: [hi, sub_lo],
+                }) = def_data(body, diff)
+                && body.resolve(sub_lo) == lo
+            {
+                return Some((lo, body.resolve(hi)));
+            }
+        }
+        None
+    }
+
+    fn query_midpoint_bound(&self, body: &Body, cond: IntCC, a: Value, b: Value) -> Option<bool> {
+        let check_lt = |mid: Value, bound: Value| -> bool {
+            if let Some((lo, hi)) = Self::midpoint_of(body, mid)
+                && (hi == bound || self.known_ule(hi, bound))
+            {
+                for fact in self.list.iter().rev() {
+                    if (fact.a == lo && fact.b == hi && implies(fact.cond, IntCC::Ult) == Some(true))
+                        || (fact.a == hi && fact.b == lo && implies(fact.cond, IntCC::Ugt) == Some(true))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        match cond {
+            IntCC::Ult => check_lt(a, b).then_some(true),
+            IntCC::Uge => check_lt(a, b).then_some(false),
+            IntCC::Ugt => check_lt(b, a).then_some(true),
+            IntCC::Ule => check_lt(b, a).then_some(false),
+            _ => None,
+        }
     }
 
     fn query(&self, body: &Body, cond: IntCC, a: Value, b: Value) -> Option<bool> {
@@ -1097,7 +1162,7 @@ impl Facts {
                 return Some(ans);
             }
         }
-        if a_imm.is_none() && b_imm.is_none() && self.list.len() <= 64 {
+        if a_imm.is_none() && b_imm.is_none() && self.list.len() <= TRANSITIVE_FACTS_MAX {
             if let Some(ans) = self.query_transitive(cond, a, b) {
                 return Some(ans);
             }
@@ -1134,6 +1199,9 @@ impl Facts {
             }
         }
         if let Some(ans) = self.query_bitwise_bound(body, cond, a, b) {
+            return Some(ans);
+        }
+        if let Some(ans) = self.query_midpoint_bound(body, cond, a, b) {
             return Some(ans);
         }
         None
@@ -2574,6 +2642,84 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
         }
     }
     if params.len() <= 16 {
+        for (ilo, &plo) in params.iter().enumerate() {
+            let ty = body.value_type(plo);
+            if !ty.is_int() || ty == Type::Ptr {
+                continue;
+            }
+            for (ihi, &phi) in params.iter().enumerate() {
+                if ilo == ihi || body.value_type(phi) != ty {
+                    continue;
+                }
+                let mut all_lt = true;
+                let mut entry_hi_bound: Option<Value> = None;
+                let mut hi_bounded = true;
+                let mut has_entry_edge = false;
+                for p_i in 0..np {
+                    let vlo = repl.get(body.block_call_args(calls[p_i])[ilo]);
+                    let vhi = repl.get(body.block_call_args(calls[p_i])[ihi]);
+                    let p_cmps = &cmps_flat[cmps_start[p_i]..cmps_start[p_i + 1]];
+                    let is_back = cfg.dominates(block, preds[p_i]);
+                    let edge_lt = p_cmps.iter().any(|&cmp| {
+                        edge_rel_for(body, cmp, vlo).is_some_and(|(cc, rhs)| rhs == vhi && cc == IntCC::Ult)
+                            || (iconst_of(body, vlo) == Some(0)
+                                && edge_rel_for(body, cmp, vhi)
+                                    .is_some_and(|(cc, rhs)| iconst_of(body, rhs) == Some(0) && matches!(cc, IntCC::Ne | IntCC::Ugt)))
+                    }) || (iconst_of(body, vlo) == Some(0) && is_nonzero_branch(body, preds[p_i], block, vhi))
+                        || (!is_back && facts.query(body, IntCC::Ult, vlo, vhi) == Some(true));
+                    if !edge_lt {
+                        all_lt = false;
+                        break;
+                    }
+                    if !is_back {
+                        has_entry_edge = true;
+                        let bnd = if value_dominates(body, cfg, inst_block, vhi, block) {
+                            Some(vhi)
+                        } else {
+                            None
+                        };
+                        match (entry_hi_bound, bnd) {
+                            (None, Some(b)) => entry_hi_bound = Some(b),
+                            (Some(prev), Some(b)) if prev == b => {}
+                            _ => hi_bounded = false,
+                        }
+                    } else if vhi != phi {
+                        let preserves_hi = match def_data(body, vhi) {
+                            Some(InstData::Select { args: [_, t, f] }) => {
+                                let t = repl.get(t);
+                                let f = repl.get(f);
+                                (t == phi && Facts::midpoint_of(body, f) == Some((plo, phi)))
+                                    || (f == phi && Facts::midpoint_of(body, t) == Some((plo, phi)))
+                            }
+                            _ => Facts::midpoint_of(body, vhi) == Some((plo, phi)),
+                        };
+                        if !preserves_hi {
+                            hi_bounded = false;
+                        }
+                    }
+                }
+                if all_lt && has_entry_edge {
+                    facts.push_fact(
+                        body,
+                        Fact {
+                            a: plo,
+                            b: phi,
+                            cond: IntCC::Ult,
+                        },
+                    );
+                    if hi_bounded && let Some(bnd) = entry_hi_bound {
+                        facts.push_fact(
+                            body,
+                            Fact {
+                                a: phi,
+                                b: bnd,
+                                cond: IntCC::Ule,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         for (ia, &pa) in params.iter().enumerate() {
             let ty = body.value_type(pa);
             if !ty.is_int() || ty == Type::Ptr {
