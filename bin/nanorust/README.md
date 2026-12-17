@@ -97,7 +97,8 @@ the wrapper claims the same action at the server it would upload to: `POST /v1/l
 a body `claim|renew|release <holder> <ttl ms>`, the holder a random id per wrapper. The server grants
 one holder at a time (200), tells the others it is held (409, with a retry hint) and forgets a lease whose
 holder stops renewing: the TTL is 30 s and the holder renews every 10 s from a thread, and the detached
-record and push inherit it through `NANORUST_REMOTE_LEASE`. The push uploads before it releases, so a
+record and push inherit it through `NANORUST_REMOTE_LEASE`. Only a claim can create a lease. A renewal
+returns `lost` (410) unless the same holder still has a live lease. The push uploads before it releases, so a
 released key is stored. A waiter polls (20 ms, doubling to 250 ms) and on each grant or release looks the
 key up again: a matching manifest is restored and logged `coalesced` with detail `remote waited=<ms>`;
 otherwise the holder's result does not restore here (it pins another checkout) or the holder died, so the

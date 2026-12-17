@@ -83,7 +83,8 @@ enum Event {
     Step(usize),
     Compiled(usize),
     Uploaded(usize),
-    Renew(usize),
+    SendRenew(usize),
+    DeliverRenew(usize),
     Jump(usize, u64),
 }
 
@@ -194,6 +195,13 @@ impl World {
         let live = shadow.get(&key).copied().filter(|(_, expires_ms)| *expires_ms > server_ms);
         match answer {
             Answer::Granted { ttl_ms } => {
+                if wire.verb == Verb::Renew && live.is_none() {
+                    return Err(violation(
+                        "MeetRenewRecreatesLease",
+                        seed,
+                        format!("table {table} granted unit {index} a renewal without a live lease at {server_ms} ms"),
+                    ));
+                }
                 if let Some((other, expires_ms)) = live
                     && other != wire.holder
                 {
@@ -352,8 +360,7 @@ impl World {
         unit.leased = leased && granted;
         unit.holding = unit.leased;
         if unit.holding {
-            let delay_ms = MEET_RENEW_MILLISECONDS + self.prng.below(RENEW_DELAY_MILLISECONDS_MAX);
-            self.schedule(now_ms + delay_ms, Event::Renew(index));
+            self.schedule(now_ms + MEET_RENEW_MILLISECONDS, Event::SendRenew(index));
         }
         if self.nesting && self.units[index].holding && self.prng.chance(150) {
             let machine = self.units[index].machine;
@@ -431,21 +438,6 @@ impl World {
         }
     }
 
-    fn renew(&mut self, index: usize, now_ms: u64) -> Result<(), Violation> {
-        if !self.units[index].holding {
-            return Ok(());
-        }
-        let table = self.units[index].table.expect("a holding unit has a table");
-        match self.decide(index, Verb::Renew, table, now_ms)? {
-            Answer::Granted { .. } => {
-                let delay_ms = MEET_RENEW_MILLISECONDS + self.prng.below(RENEW_DELAY_MILLISECONDS_MAX);
-                self.schedule(now_ms + delay_ms, Event::Renew(index));
-            }
-            _ => self.units[index].holding = false,
-        }
-        Ok(())
-    }
-
     fn drain(&mut self) -> Result<(), Violation> {
         while let Some(((now_ms, _), event)) = self.queue.pop_first() {
             self.events += 1;
@@ -458,7 +450,21 @@ impl World {
                     self.stored.insert((unit.key, unit.version));
                     self.advance(index, now_ms)?;
                 }
-                Event::Renew(index) => self.renew(index, now_ms)?,
+                Event::SendRenew(index) => {
+                    if self.units[index].holding {
+                        let delay_ms = self.io_ms() + self.prng.below(RENEW_DELAY_MILLISECONDS_MAX);
+                        self.schedule(now_ms + delay_ms, Event::DeliverRenew(index));
+                    }
+                }
+                Event::DeliverRenew(index) => {
+                    let table = self.units[index].table.expect("a sent renewal has a table");
+                    let answer = self.decide(index, Verb::Renew, table, now_ms)?;
+                    if !matches!(answer, Answer::Granted { .. }) {
+                        self.units[index].holding = false;
+                    } else if self.units[index].holding {
+                        self.schedule(now_ms + MEET_RENEW_MILLISECONDS, Event::SendRenew(index));
+                    }
+                }
                 Event::Jump(table, millis) => self.offsets[table] += millis,
             }
         }

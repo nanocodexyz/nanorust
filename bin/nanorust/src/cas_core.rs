@@ -1314,6 +1314,7 @@ impl LeaseShard {
                 Answer::Released
             }
             (Verb::Release, _) => Answer::Released,
+            (Verb::Renew, None) if !armed(Canary::MeetRenewRecreatesLease) => Answer::Lost,
             (Verb::Claim | Verb::Renew, Some((_, _, entry))) if entry.holder != ask.holder && !armed(Canary::MeetTwoLiveHolders) => {
                 match ask.verb {
                     Verb::Claim => Answer::Held {
