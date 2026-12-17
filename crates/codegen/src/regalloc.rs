@@ -10,7 +10,7 @@ pub const VREG_NONE: u32 = u32::MAX;
 pub const REMAT_SLOT_BASE: u32 = 0x8000_0000;
 const INST_NONE: u32 = u32::MAX;
 pub const HOT_BASE_WEIGHT: u64 = 16;
-pub const LOOP_DEPTH_WEIGHTED_MAX: u32 = 7;
+pub const LOOP_DEPTH_WEIGHTED_MAX: u32 = 5;
 pub const LOOP_USE_WEIGHT: u64 = 16;
 pub const SPILL_WEIGHT_SCALE: u64 = 1 << 16;
 const LOOP_SPAN_DENOM_CAP: u64 = 256;
@@ -3328,12 +3328,22 @@ impl RegallocScratch {
                     } else {
                         bw.min(self.block_weight(edge.block as usize))
                     };
-                    for arg in func.edge_args_of(edge) {
-                        let idx = arg.index();
-                        let slot = &mut self.use_weight[idx];
-                        *slot = slot.saturating_add(ew);
-                        if bdepth > self.vreg_max_depth[idx] {
-                            self.vreg_max_depth[idx] = bdepth;
+                    let target_params = func.block_params(edge.block);
+                    for (param, arg) in target_params.iter().zip(func.edge_args_of(edge)) {
+                        if param == arg {
+                            continue;
+                        }
+                        let aidx = arg.index();
+                        let aslot = &mut self.use_weight[aidx];
+                        *aslot = aslot.saturating_add(ew);
+                        if bdepth > self.vreg_max_depth[aidx] {
+                            self.vreg_max_depth[aidx] = bdepth;
+                        }
+                        let pidx = param.index();
+                        let pslot = &mut self.use_weight[pidx];
+                        *pslot = pslot.saturating_add(ew);
+                        if bdepth > self.vreg_max_depth[pidx] {
+                            self.vreg_max_depth[pidx] = bdepth;
                         }
                     }
                 }
@@ -3807,7 +3817,101 @@ impl RegallocScratch {
                     } else {
                         HOT_BASE_WEIGHT
                     };
-                    bi.loop_weight = base << (4 * depth);
+                    bi.loop_weight = base << (5 * depth);
+                }
+            }
+            if self.preds_built {
+                for b in 1..block_count {
+                    let bi = self.block_info[b];
+                    if bi.cold || bi.loop_depth == 0 {
+                        continue;
+                    }
+                    let ps = self.preds_start[b] as usize;
+                    let pe = self.preds_start[b + 1] as usize;
+                    if pe - ps != 1 {
+                        continue;
+                    }
+                    let pred = self.preds[ps];
+                    if pred as usize == b || self.block_info[pred as usize].loop_depth != bi.loop_depth {
+                        continue;
+                    }
+                    let pred_edges = func.block_edges(pred);
+                    if pred_edges.len() != 2 {
+                        continue;
+                    }
+                    let other = if pred_edges[0].block == b as u32 {
+                        pred_edges[1].block
+                    } else if pred_edges[1].block == b as u32 {
+                        pred_edges[0].block
+                    } else {
+                        continue;
+                    };
+                    if other == b as u32 || self.block_info[other as usize].cold {
+                        continue;
+                    }
+                    let other_stays = self.block_info[other as usize].loop_depth >= bi.loop_depth;
+                    if !other_stays {
+                        continue;
+                    }
+                    let mut chain = [0u32; 8];
+                    let mut chain_len = 0usize;
+                    let mut cur = b as u32;
+                    let mut discount = 0u8;
+                    while chain_len < chain.len() {
+                        chain[chain_len] = cur;
+                        chain_len += 1;
+                        let edges = func.block_edges(cur);
+                        let mut hot0 = u32::MAX;
+                        let mut hot1 = u32::MAX;
+                        let mut hot_cnt = 0usize;
+                        for e in edges {
+                            if !self.block_info[e.block as usize].cold {
+                                if hot_cnt == 0 {
+                                    hot0 = e.block;
+                                } else if hot_cnt == 1 {
+                                    hot1 = e.block;
+                                }
+                                hot_cnt += 1;
+                            }
+                        }
+                        if hot_cnt == 1 {
+                            if hot0 == other {
+                                discount = 1;
+                                break;
+                            }
+                            let next = hot0 as usize;
+                            if next == b
+                                || self.block_info[next].loop_depth != bi.loop_depth
+                                || (self.preds_start[next + 1] - self.preds_start[next]) != 1
+                                || self.preds[self.preds_start[next] as usize] != cur
+                            {
+                                break;
+                            }
+                            cur = hot0;
+                        } else if hot_cnt == 2 {
+                            let e0 = self.block_info[hot0 as usize].loop_depth < bi.loop_depth;
+                            let e1 = self.block_info[hot1 as usize].loop_depth < bi.loop_depth;
+                            let r0 = hot0 == other;
+                            let r1 = hot1 == other;
+                            if (e0 && r1) || (e1 && r0) {
+                                discount = 2;
+                            }
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                    if discount == 2 {
+                        for &cb in &chain[..chain_len] {
+                            let w = self.block_info[cb as usize].loop_weight;
+                            self.block_info[cb as usize].loop_weight = (w / 2).max(HOT_BASE_WEIGHT);
+                        }
+                    } else if discount == 1 {
+                        for &cb in &chain[..chain_len] {
+                            let w = self.block_info[cb as usize].loop_weight;
+                            self.block_info[cb as usize].loop_weight = (w * 3 / 4).max(HOT_BASE_WEIGHT);
+                        }
+                    }
                 }
             }
             if !self.call_clobbers.is_empty() && self.preds_built {
@@ -3857,7 +3961,9 @@ impl RegallocScratch {
                     }
                     let pred_edges = func.block_edges(pred);
                     let b_edges = func.block_edges(b as u32);
-                    if pred_edges.len() == 2 && b_edges.len() == 1 {
+                    if pred_edges.len() >= 4 {
+                        self.block_info[b].loop_weight = (bi.loop_weight / 4).max(HOT_BASE_WEIGHT);
+                    } else if pred_edges.len() == 2 && b_edges.len() == 1 {
                         let merge = b_edges[0].block;
                         let other = if pred_edges[0].block == b as u32 {
                             pred_edges[1].block
@@ -5994,7 +6100,8 @@ impl RegallocScratch {
         } else {
             self.ranges[self.vreg_ranges(vreg)].iter().map(|&(s, e)| u64::from(e - s) + 1).sum()
         };
-        let own_denom = spill_span_denom(own_len);
+        let own_eff_len = if own_depth > 0 { own_len.min(LOOP_SPAN_DENOM_CAP) } else { own_len };
+        let own_denom = spill_span_denom(own_eff_len);
         let mut call_save_cache: Option<Option<u64>> = if !self.current_crosses_call { Some(Some(0)) } else { None };
         let mut skip_caller = false;
         let no_non_call_clobbers = self.clobber_touched.is_empty();

@@ -1335,11 +1335,42 @@ impl Lower<'_> {
             }
         }
         if count >= JUMP_TABLE_CASES_MIN {
-            let low = ty.sign_extend(data.cases[0].0);
-            let high = ty.sign_extend(data.cases[data.cases.len() - 1].0);
-            let span = if high >= low { (high - low) as u128 + 1 } else { u128::MAX };
-            if span <= u128::from(count) * JUMP_TABLE_DENSITY && span <= u128::from(JUMP_TABLE_ENTRIES_MAX) && i32::try_from(low).is_ok() {
-                return self.lower_jump_table(ty, reg, low as i32, span as u32, data);
+            let ulow = data.cases[0].0;
+            let uhigh = data.cases[data.cases.len() - 1].0;
+            let uspan = if uhigh >= ulow {
+                (uhigh - ulow).saturating_add(1)
+            } else {
+                u128::MAX
+            };
+            if uspan <= u128::from(count) * JUMP_TABLE_DENSITY && uspan <= u128::from(JUMP_TABLE_ENTRIES_MAX) && ulow <= i32::MAX as u128 {
+                return self.lower_jump_table(
+                    ty,
+                    reg,
+                    false,
+                    ulow as i32,
+                    uspan as u32,
+                    &data.cases,
+                    data.default,
+                    default_unreachable,
+                );
+            }
+            let mut slow = i128::MAX;
+            let mut shigh = i128::MIN;
+            for &(case, _) in &data.cases {
+                let s = ty.sign_extend(case);
+                if s < slow {
+                    slow = s;
+                }
+                if s > shigh {
+                    shigh = s;
+                }
+            }
+            let sspan = if shigh >= slow { (shigh - slow) as u128 + 1 } else { u128::MAX };
+            if sspan <= u128::from(count) * JUMP_TABLE_DENSITY && sspan <= u128::from(JUMP_TABLE_ENTRIES_MAX) && i32::try_from(slow).is_ok()
+            {
+                let mut sorted = data.cases.clone();
+                sorted.sort_unstable_by_key(|&(case, _)| ty.sign_extend(case));
+                return self.lower_jump_table(ty, reg, true, slow as i32, sspan as u32, &sorted, data.default, default_unreachable);
             }
         }
         if count >= 8 {
@@ -2272,48 +2303,71 @@ impl Lower<'_> {
             )
     }
 
-    fn lower_jump_table(&mut self, ty: Type, reg: VReg, low: i32, span: u32, data: &nanorust_ir::JumpTableData) -> Lowered<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn lower_jump_table(
+        &mut self,
+        ty: Type,
+        reg: VReg,
+        signed: bool,
+        low: i32,
+        span: u32,
+        cases_slice: &[(u128, nanorust_ir::BlockCall)],
+        default_call: nanorust_ir::BlockCall,
+        default_unreachable: bool,
+    ) -> Lowered<()> {
         let index = self.int();
-        let signed = ty.sign_extend(data.cases[0].0) < 0;
         let wide = self.widen(signed, ty, reg);
         self.copy(RegClass::Int, index, wide);
+        let cmp_width = if !signed && matches!(ty, Type::I8 | Type::I16 | Type::I32) {
+            Width::W32
+        } else {
+            Width::W64
+        };
         if low != 0 {
             self.push(MInst::AluImm {
                 op: AluOp::Sub,
-                width: Width::W64,
+                width: cmp_width,
                 dst: virt(index),
                 imm: low,
             });
         }
-        let default = self.block_target(data.default, false)?;
-        let dispatch = self.new_block_id();
-        self.s.func.edge(dispatch, &[]);
-        self.push(MInst::AluImm {
-            op: AluOp::Cmp,
-            width: Width::W64,
-            dst: virt(index),
-            imm: span as i32 - 1,
-        });
-        self.push(MInst::Jcc {
-            cond: Cond::A,
-            taken: default,
-            not_taken: dispatch,
-        });
-        self.end();
-        self.begin(dispatch, &[]);
+        let omit_bounds = default_unreachable || (!signed && ty == Type::I8 && low == 0 && span == 256);
+        if !omit_bounds {
+            let default = self.block_target(default_call, false)?;
+            let dispatch = self.new_block_id();
+            self.s.func.edge(dispatch, &[]);
+            self.push(MInst::AluImm {
+                op: AluOp::Cmp,
+                width: cmp_width,
+                dst: virt(index),
+                imm: span as i32 - 1,
+            });
+            self.push(MInst::Jcc {
+                cond: Cond::A,
+                taken: default,
+                not_taken: dispatch,
+            });
+            self.end();
+            self.begin(dispatch, &[]);
+        }
         let mut entries = self.s.table_pool.pop().unwrap_or_default();
         entries.clear();
         entries.reserve(span as usize);
         let mut targets = std::mem::take(&mut self.s.switch_targets);
         targets.clear();
-        let mut cases = data.cases.iter().peekable();
-        let default_direct = match self.block_target(data.default, false) {
-            Ok(target) => target,
-            Err(err) => {
-                self.s.switch_targets = targets;
-                self.s.table_pool.push(entries);
-                return Err(err);
+        let mut cases = cases_slice.iter().peekable();
+        let has_holes = span as usize > cases_slice.len();
+        let default_direct = if has_holes {
+            match self.block_target(default_call, false) {
+                Ok(target) => target,
+                Err(err) => {
+                    self.s.switch_targets = targets;
+                    self.s.table_pool.push(entries);
+                    return Err(err);
+                }
             }
+        } else {
+            0
         };
         for offset in 0..span {
             let value = (i128::from(low) + i128::from(offset)) as u128 & ty.mask();
@@ -4908,13 +4962,17 @@ impl Lower<'_> {
                         w
                     };
                     self.push(MInst::BitScan {
-                        op: BitCountOp::Bsf,
+                        op: if nonzero || (self.features & nanorust_ir::features::BMI1 != 0) {
+                            BitCountOp::Tzcnt
+                        } else {
+                            BitCountOp::Bsf
+                        },
                         width: Width::W32,
                         dst: virt(dst),
                         src: virt(wide),
                     });
                 } else {
-                    if self.features & nanorust_ir::features::BMI1 != 0 {
+                    if nonzero || (self.features & nanorust_ir::features::BMI1 != 0) {
                         self.push(MInst::BitScan {
                             op: BitCountOp::Tzcnt,
                             width,

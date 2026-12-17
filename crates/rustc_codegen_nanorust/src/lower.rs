@@ -115,8 +115,16 @@ impl<'tcx> BodyScan<'_, 'tcx> {
                 NonMutatingUseContext::SharedBorrow | NonMutatingUseContext::FakeBorrow | NonMutatingUseContext::RawBorrow
             ) | PlaceContext::MutatingUse(MutatingUseContext::Borrow | MutatingUseContext::RawBorrow)
         );
-        if borrowed || matches!(context, PlaceContext::MutatingUse(MutatingUseContext::SetDiscriminant)) {
+        if borrowed {
             self.needs_addr[local] = true;
+            return;
+        }
+        if matches!(context, PlaceContext::MutatingUse(MutatingUseContext::SetDiscriminant)) {
+            if place.projection.is_empty() {
+                self.field_checks.push((local, None, FieldIdx::MAX));
+            } else {
+                self.needs_addr[local] = true;
+            }
             return;
         }
         if place.projection.is_empty() {
@@ -126,7 +134,13 @@ impl<'tcx> BodyScan<'_, 'tcx> {
             [PlaceElem::Field(field, _)] => {
                 self.field_checks.push((local, None, *field));
             }
-            [PlaceElem::Downcast(_, variant), PlaceElem::Field(field, _)] if !context.is_mutating_use() => {
+            [PlaceElem::Downcast(_, variant), PlaceElem::Field(field, _)]
+                if !context.is_mutating_use()
+                    || matches!(
+                        context,
+                        PlaceContext::MutatingUse(MutatingUseContext::Store | MutatingUseContext::Call)
+                    ) =>
+            {
                 self.field_checks.push((local, Some(*variant), *field));
             }
             _ => {
@@ -1104,9 +1118,21 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 continue;
             }
             let layout = layouts[local];
-            let container = match variant {
-                Some(variant) => self.mcx.variant_layout(layout, variant),
-                None => layout,
+            let (container, field) = if field == FieldIdx::MAX {
+                match layout.variants {
+                    Variants::Single { .. } => continue,
+                    Variants::Multiple { tag_field, .. } => (layout, tag_field),
+                    Variants::Empty => {
+                        needs_addr[local] = true;
+                        continue;
+                    }
+                }
+            } else {
+                let container = match variant {
+                    Some(variant) => self.mcx.variant_layout(layout, variant),
+                    None => layout,
+                };
+                (container, field)
             };
             let field_layout = self.mcx.field_layout(container, field.index());
             let offset = container.fields.offset(field.index());
@@ -1913,15 +1939,42 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             } => {
                 let tag = if tag_ty == Type::Ptr { self.convert(tag, Type::I64)? } else { tag };
                 let tag_ty = self.b.body.value_type(tag);
+                let niche_start_masked = niche_start & tag_ty.mask();
                 let relative_max = u128::from(niche_variants.last.as_u32() - niche_variants.start.as_u32());
-                let start = self.b.iconst(tag_ty, niche_start & tag_ty.mask());
-                let relative = self.b.binary(BinaryOp::Isub, tag, start);
+                let niche_first = u128::from(niche_variants.start.as_u32());
+                let untagged_idx = u128::from(untagged_variant.as_u32());
+                if relative_max == 0 {
+                    let start = self.b.iconst(tag_ty, niche_start_masked);
+                    let result = if niche_first == 0 && untagged_idx == 1 {
+                        let is_untagged = self.b.icmp(IntCC::Ne, tag, start);
+                        self.convert_int(is_untagged, cast_to, false)?
+                    } else if niche_first == 1 && untagged_idx == 0 {
+                        let is_niche = self.b.icmp(IntCC::Eq, tag, start);
+                        self.convert_int(is_niche, cast_to, false)?
+                    } else {
+                        let is_niche = self.b.icmp(IntCC::Eq, tag, start);
+                        let tagged = self.b.iconst(cast_to, niche_first);
+                        let untagged = self.b.iconst(cast_to, untagged_idx);
+                        self.b.select(is_niche, tagged, untagged)
+                    };
+                    return Ok(CValue::by_val(result, dest_layout));
+                }
+                let relative = if niche_start_masked == 0 {
+                    tag
+                } else {
+                    let start = self.b.iconst(tag_ty, niche_start_masked);
+                    self.b.binary(BinaryOp::Isub, tag, start)
+                };
                 let max = self.b.iconst(tag_ty, relative_max & tag_ty.mask());
                 let is_niche = self.b.icmp(IntCC::Ule, relative, max);
                 let relative_cast = self.convert_int(relative, cast_to, false)?;
-                let first = self.b.iconst(cast_to, u128::from(niche_variants.start.as_u32()));
-                let tagged = self.b.binary(BinaryOp::Iadd, relative_cast, first);
-                let untagged = self.b.iconst(cast_to, u128::from(untagged_variant.as_u32()));
+                let tagged = if niche_first == 0 {
+                    relative_cast
+                } else {
+                    let first = self.b.iconst(cast_to, niche_first);
+                    self.b.binary(BinaryOp::Iadd, relative_cast, first)
+                };
+                let untagged = self.b.iconst(cast_to, untagged_idx);
                 let result = self.b.select(is_niche, tagged, untagged);
                 Ok(CValue::by_val(result, dest_layout))
             }

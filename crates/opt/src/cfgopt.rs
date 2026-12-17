@@ -1179,6 +1179,19 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Op
         edges_valid = false;
         remove_unreachable(body);
     }
+    if widen_unsigned_narrow_switches(body) {
+        changed = true;
+    }
+    if !repair && fold_switch_to_linear_select(body, &mut sc, &mut edges_valid) {
+        changed = true;
+        edges_valid = false;
+        remove_unreachable(body);
+    }
+    if !repair && fold_switch_to_linear_range(body, &mut sc, &mut edges_valid) {
+        changed = true;
+        edges_valid = false;
+        remove_unreachable(body);
+    }
     if !repair && allow_thread && fold_switch_to_branchless(body, &mut sc, &mut edges_valid) {
         changed = true;
         edges_valid = false;
@@ -2097,7 +2110,22 @@ fn simple_brif_arm(body: &Body, edges_in: &[usize], used_elsewhere: &[bool], blo
     let insts = &body.blocks[block.index()].insts;
     let (term, rest) = insts.split_last()?;
     if rest.len() > 2 {
-        return None;
+        let non_const = rest
+            .iter()
+            .filter(|&&i| !matches!(body.insts[i.index()], InstData::Iconst { .. }))
+            .count();
+        let has_bool_logic = rest.iter().any(|&i| {
+            matches!(
+                body.insts[i.index()],
+                InstData::Binary {
+                    op: BinaryOp::Band | BinaryOp::Bor,
+                    ..
+                }
+            ) && body.inst_results(i).first().is_some_and(|&r| body.value_type(r) == Type::I8)
+        });
+        if has_bool_logic || non_const > 3 || rest.len() > 6 {
+            return None;
+        }
     }
     for &inst in rest {
         if !safe_short_circuit_inst(body.insts[inst.index()]) {
@@ -2251,7 +2279,22 @@ fn brif_matches_if_plausible(body: &Body, edges_in: &[usize], entry: Block, bloc
         return false;
     };
     if rest.len() > 2 {
-        return false;
+        let non_const = rest
+            .iter()
+            .filter(|&&i| !matches!(body.insts[i.index()], InstData::Iconst { .. }))
+            .count();
+        let has_bool_logic = rest.iter().any(|&i| {
+            matches!(
+                body.insts[i.index()],
+                InstData::Binary {
+                    op: BinaryOp::Band | BinaryOp::Bor,
+                    ..
+                }
+            ) && body.inst_results(i).first().is_some_and(|&r| body.value_type(r) == Type::I8)
+        });
+        if has_bool_logic || non_const > 3 || rest.len() > 6 {
+            return false;
+        }
     }
     let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] else {
         return false;
@@ -4483,12 +4526,16 @@ fn fold_eq_chains_to_switch(body: &mut Body, sc: &mut CfgOptScratch, edges_valid
         let table_ok = !absorbed.is_empty()
             && (count >= 8
                 || (count >= 4 && {
-                    let low = ty.sign_extend(ulow);
-                    let high = ty.sign_extend(uhigh);
-                    high >= low
-                        && ((high - low) as u128) < u128::from(count) * 4
-                        && ((high - low) as u128) < 256
-                        && i32::try_from(low).is_ok()
+                    let signed_ok = {
+                        let low = ty.sign_extend(ulow);
+                        let high = ty.sign_extend(uhigh);
+                        high >= low
+                            && ((high - low) as u128) < u128::from(count) * 4
+                            && ((high - low) as u128) < 256
+                            && i32::try_from(low).is_ok()
+                    };
+                    let unsigned_ok = matches!(ty, Type::I8 | Type::I16) && uspan <= u128::from(count) * 4 && uspan <= 256;
+                    signed_ok || unsigned_ok
                 }));
         if !bitmask_ok && !table_ok {
             continue;
@@ -4505,6 +4552,621 @@ fn fold_eq_chains_to_switch(body: &mut Body, sc: &mut CfgOptScratch, edges_valid
     if any_removed {
         let consumed = &sc.consumed;
         body.layout.retain(|b| !consumed[b.index()]);
+    }
+    changed
+}
+
+fn fold_switch_to_linear_select(body: &mut Body, sc: &mut CfgOptScratch, edges_valid: &mut bool) -> bool {
+    let has_switch = body.layout.iter().any(|&b| {
+        body.terminator(b)
+            .is_some_and(|t| matches!(body.insts[t.index()], InstData::Switch { .. }))
+    });
+    if !has_switch {
+        return false;
+    }
+    if !*edges_valid {
+        fill_edge_counts(body, &mut sc.edges_in);
+        *edges_valid = true;
+    }
+    let entry = body.entry();
+    sc.consumed.clear();
+    sc.consumed.resize(body.blocks.len(), false);
+    sc.layout_buf.clear();
+    sc.layout_buf.extend_from_slice(&body.layout);
+    let mut changed = false;
+    let mut any_removed = false;
+
+    for i in 0..sc.layout_buf.len() {
+        let block = sc.layout_buf[i];
+        if sc.consumed[block.index()] || body.blocks[block.index()].cold {
+            continue;
+        }
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        let InstData::Switch { arg, table } = body.insts[term.index()] else {
+            continue;
+        };
+        let arg = body.resolve(arg);
+        let arg_ty = body.value_type(arg);
+        if !matches!(arg_ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            continue;
+        }
+        let default_call = body.jump_tables[table.index()].default;
+        let cases_raw = body.jump_tables[table.index()].cases.clone();
+        if cases_raw.len() < 3 || cases_raw.len() > 32 {
+            continue;
+        }
+        let mut switch_in: std::collections::BTreeMap<Block, usize> = std::collections::BTreeMap::new();
+        *switch_in.entry(body.block_call(default_call).block).or_insert(0) += 1;
+        for &(_, call) in &cases_raw {
+            *switch_in.entry(body.block_call(call).block).or_insert(0) += 1;
+        }
+        let resolve_target = |call: BlockCall| -> Option<(Block, Vec<Value>, Option<Block>)> {
+            let bc = body.block_call(call);
+            let tb = bc.block;
+            let args = body.list(bc.args);
+            if args.is_empty()
+                && tb != entry
+                && tb != block
+                && !sc.consumed[tb.index()]
+                && !body.blocks[tb.index()].cold
+                && !body.blocks[tb.index()].catch
+                && body.blocks[tb.index()].params.is_empty()
+                && switch_in.get(&tb).copied().unwrap_or(0) == sc.edges_in[tb.index()]
+                && switch_arm_is_pure_const_or_inc(body, tb)
+            {
+                let arm_term = body.terminator(tb)?;
+                let InstData::Jump { dest } = body.insts[arm_term.index()] else {
+                    return None;
+                };
+                let mc = body.block_call(dest);
+                return Some((mc.block, body.list(mc.args).to_vec(), Some(tb)));
+            }
+            Some((tb, args.to_vec(), None))
+        };
+        let Some((def_merge, def_args, def_arm)) = resolve_target(default_call) else {
+            continue;
+        };
+        if def_merge == block || body.blocks[def_merge.index()].cold || def_args.is_empty() {
+            continue;
+        }
+        let mut resolved: Vec<(u128, Vec<Value>, Option<Block>)> = Vec::with_capacity(cases_raw.len());
+        let mut merge_ok = true;
+        for &(k, call) in &cases_raw {
+            let Some((m, margs, marm)) = resolve_target(call) else {
+                merge_ok = false;
+                break;
+            };
+            if m != def_merge || margs.len() != def_args.len() {
+                merge_ok = false;
+                break;
+            }
+            resolved.push((k, margs, marm));
+        }
+        if !merge_ok {
+            continue;
+        }
+        let mut arm_blocks: Vec<Block> = Vec::new();
+        if let Some(ab) = def_arm {
+            arm_blocks.push(ab);
+        }
+        for (_, _, ab) in &resolved {
+            if let Some(ab) = *ab
+                && !arm_blocks.contains(&ab)
+            {
+                arm_blocks.push(ab);
+            }
+        }
+        if !arm_blocks.is_empty() {
+            values_used_elsewhere_into(body, &arm_blocks, &mut sc.used_elsewhere, &mut sc.val_owner);
+            if arm_blocks.iter().any(|&ab| sc.used_elsewhere[ab.index()]) {
+                continue;
+            }
+        }
+        let mut diff_param: Option<usize> = None;
+        let mut ok = true;
+        for pi in 0..def_args.len() {
+            let dv = body.resolve(def_args[pi]);
+            if resolved.iter().all(|(_, margs, _)| body.resolve(margs[pi]) == dv) {
+                continue;
+            }
+            if diff_param.is_some() {
+                ok = false;
+                break;
+            }
+            diff_param = Some(pi);
+        }
+        let Some(pi) = diff_param else {
+            continue;
+        };
+        let dv = body.resolve(def_args[pi]);
+        let dst_ty = body.value_type(dv);
+        if !dst_ty.is_int() || dst_ty == Type::Ptr || dst_ty.bits() < arg_ty.bits() {
+            continue;
+        }
+        let Some(def_imm) = crate::util::iconst_of(body, dv).map(|c| c & dst_ty.mask()) else {
+            continue;
+        };
+        let lo = resolved[0].0;
+        let hi = resolved[resolved.len() - 1].0;
+        if hi < lo || (hi - lo + 1) != resolved.len() as u128 {
+            continue;
+        }
+        let mut offset: Option<u128> = None;
+        for (idx, &(k, ref margs, _)) in resolved.iter().enumerate() {
+            if k != lo + idx as u128 {
+                ok = false;
+                break;
+            }
+            let Some(imm) = crate::util::iconst_of(body, body.resolve(margs[pi])).map(|c| c & dst_ty.mask()) else {
+                ok = false;
+                break;
+            };
+            let cur_off = imm.wrapping_sub(k) & dst_ty.mask();
+            match offset {
+                None => offset = Some(cur_off),
+                Some(prev) if prev != cur_off => {
+                    ok = false;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (true, Some(off)) = (ok, offset) else {
+            continue;
+        };
+        let saved_term = body.blocks[block.index()].insts.pop().expect("switch terminator");
+        let in_range = if lo == 0 {
+            let hi_v = body.append_inst(block, InstData::Iconst { ty: arg_ty, imm: hi }, &[arg_ty]);
+            let hi_v = body.inst_results(hi_v)[0];
+            let cmp = body.append_inst(
+                block,
+                InstData::Icmp {
+                    cond: IntCC::Ule,
+                    args: [arg, hi_v],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(cmp)[0]
+        } else {
+            let lo_v = body.append_inst(block, InstData::Iconst { ty: arg_ty, imm: lo }, &[arg_ty]);
+            let lo_v = body.inst_results(lo_v)[0];
+            let diff = body.append_inst(
+                block,
+                InstData::Binary {
+                    op: BinaryOp::Isub,
+                    args: [arg, lo_v],
+                },
+                &[arg_ty],
+            );
+            let diff = body.inst_results(diff)[0];
+            let span_v = body.append_inst(block, InstData::Iconst { ty: arg_ty, imm: hi - lo }, &[arg_ty]);
+            let span_v = body.inst_results(span_v)[0];
+            let cmp = body.append_inst(
+                block,
+                InstData::Icmp {
+                    cond: IntCC::Ule,
+                    args: [diff, span_v],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(cmp)[0]
+        };
+        let ext = if dst_ty == arg_ty {
+            arg
+        } else {
+            let z = body.append_inst(
+                block,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: dst_ty,
+                    arg,
+                },
+                &[dst_ty],
+            );
+            body.inst_results(z)[0]
+        };
+        let linear = if off == 0 {
+            ext
+        } else {
+            let off_v = body.append_inst(block, InstData::Iconst { ty: dst_ty, imm: off }, &[dst_ty]);
+            let off_v = body.inst_results(off_v)[0];
+            let add = body.append_inst(
+                block,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [ext, off_v],
+                },
+                &[dst_ty],
+            );
+            body.inst_results(add)[0]
+        };
+        let def_v = body.append_inst(block, InstData::Iconst { ty: dst_ty, imm: def_imm }, &[dst_ty]);
+        let def_v = body.inst_results(def_v)[0];
+        let sel = body.append_inst(
+            block,
+            InstData::Select {
+                args: [in_range, linear, def_v],
+            },
+            &[dst_ty],
+        );
+        let sel = body.inst_results(sel)[0];
+        let mut new_args = def_args.clone();
+        new_args[pi] = sel;
+        let dest = body.make_block_call(def_merge, &new_args);
+        body.blocks[block.index()].insts.push(saved_term);
+        body.insts[term.index()] = InstData::Jump { dest };
+        for ab in arm_blocks {
+            sc.consumed[ab.index()] = true;
+            clear_block_inline(body, ab);
+            any_removed = true;
+        }
+        changed = true;
+    }
+    if any_removed {
+        let consumed = &sc.consumed;
+        body.layout.retain(|b| !consumed[b.index()]);
+    }
+    changed
+}
+
+fn fold_switch_to_linear_range(body: &mut Body, sc: &mut CfgOptScratch, edges_valid: &mut bool) -> bool {
+    let has_switch = body.layout.iter().any(|&b| {
+        body.terminator(b)
+            .is_some_and(|t| matches!(body.insts[t.index()], InstData::Switch { .. }))
+    });
+    if !has_switch {
+        return false;
+    }
+    if !*edges_valid {
+        fill_edge_counts(body, &mut sc.edges_in);
+        *edges_valid = true;
+    }
+    let entry = body.entry();
+    sc.consumed.clear();
+    sc.consumed.resize(body.blocks.len(), false);
+    sc.layout_buf.clear();
+    sc.layout_buf.extend_from_slice(&body.layout);
+    let mut changed = false;
+    let mut any_removed = false;
+
+    for i in 0..sc.layout_buf.len() {
+        let block = sc.layout_buf[i];
+        if sc.consumed[block.index()] || body.blocks[block.index()].cold {
+            continue;
+        }
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        let InstData::Switch { arg, table } = body.insts[term.index()] else {
+            continue;
+        };
+        let arg = body.resolve(arg);
+        let arg_ty = body.value_type(arg);
+        if !matches!(arg_ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+            continue;
+        }
+        let arg_mask = arg_ty.mask();
+        let default_call = body.jump_tables[table.index()].default;
+        let default_block = body.block_call(default_call).block;
+        let mut cases_raw: Vec<(u128, BlockCall)> = body.jump_tables[table.index()]
+            .cases
+            .iter()
+            .map(|&(k, c)| (k & arg_mask, c))
+            .collect();
+        if cases_raw.len() < 4 {
+            continue;
+        }
+        cases_raw.sort_unstable_by_key(|&(k, _)| k);
+        let lo = cases_raw[0].0;
+        let hi = cases_raw[cases_raw.len() - 1].0;
+        if hi < lo {
+            continue;
+        }
+        let span = hi - lo;
+        if span == arg_mask || span + 1 != cases_raw.len() as u128 {
+            continue;
+        }
+        if cases_raw.iter().enumerate().any(|(idx, &(k, _))| k != lo + idx as u128) {
+            continue;
+        }
+        let mut switch_in: std::collections::BTreeMap<Block, usize> = std::collections::BTreeMap::new();
+        *switch_in.entry(default_block).or_insert(0) += 1;
+        for &(_, call) in &cases_raw {
+            *switch_in.entry(body.block_call(call).block).or_insert(0) += 1;
+        }
+        let resolve_case = |call: BlockCall| -> Option<(Block, Vec<Value>, Option<Block>)> {
+            let bc = body.block_call(call);
+            let tb = bc.block;
+            let args = body.list(bc.args);
+            if args.is_empty()
+                && tb != entry
+                && tb != block
+                && tb != default_block
+                && !sc.consumed[tb.index()]
+                && !body.blocks[tb.index()].cold
+                && !body.blocks[tb.index()].catch
+                && body.blocks[tb.index()].params.is_empty()
+                && switch_in.get(&tb).copied().unwrap_or(0) == sc.edges_in[tb.index()]
+                && switch_arm_is_pure_const_or_inc(body, tb)
+            {
+                let arm_term = body.terminator(tb)?;
+                let InstData::Jump { dest } = body.insts[arm_term.index()] else {
+                    return None;
+                };
+                let mc = body.block_call(dest);
+                return Some((mc.block, body.list(mc.args).to_vec(), Some(tb)));
+            }
+            Some((tb, args.to_vec(), None))
+        };
+        let mut resolved: Vec<(u128, Vec<Value>, Option<Block>)> = Vec::with_capacity(cases_raw.len());
+        let mut merge_block: Option<Block> = None;
+        let mut n_args = 0usize;
+        let mut merge_ok = true;
+        for &(k, call) in &cases_raw {
+            let Some((m, margs, marm)) = resolve_case(call) else {
+                merge_ok = false;
+                break;
+            };
+            match merge_block {
+                None => {
+                    if m == block || body.blocks[m.index()].cold || margs.len() > 4 {
+                        merge_ok = false;
+                        break;
+                    }
+                    merge_block = Some(m);
+                    n_args = margs.len();
+                }
+                Some(prev) if prev != m || margs.len() != n_args => {
+                    merge_ok = false;
+                    break;
+                }
+                _ => {}
+            }
+            resolved.push((k, margs, marm));
+        }
+        if !merge_ok {
+            continue;
+        }
+        let Some(merge) = merge_block else {
+            continue;
+        };
+        let mut arm_blocks: Vec<Block> = Vec::new();
+        for (_, _, ab) in &resolved {
+            if let Some(ab) = *ab
+                && !arm_blocks.contains(&ab)
+            {
+                arm_blocks.push(ab);
+            }
+        }
+        if arm_blocks.contains(&merge) {
+            continue;
+        }
+        if !arm_blocks.is_empty() {
+            values_used_elsewhere_into(body, &arm_blocks, &mut sc.used_elsewhere, &mut sc.val_owner);
+            if arm_blocks.iter().any(|&ab| sc.used_elsewhere[ab.index()]) {
+                continue;
+            }
+        }
+        enum RangeArg {
+            Const(Type, u128),
+            Same(Value),
+            Linear(Type, u128),
+        }
+        let mut plans: Vec<RangeArg> = Vec::with_capacity(n_args);
+        let mut plans_ok = true;
+        for pi in 0..n_args {
+            let v0 = body.resolve(resolved[0].1[pi]);
+            let ty = body.value_type(v0);
+            if let Some(c0) = crate::util::iconst_of(body, v0).map(|c| c & ty.mask()) {
+                if resolved
+                    .iter()
+                    .all(|(_, margs, _)| crate::util::iconst_of(body, body.resolve(margs[pi])).map(|c| c & ty.mask()) == Some(c0))
+                {
+                    plans.push(RangeArg::Const(ty, c0));
+                    continue;
+                }
+                if matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) {
+                    let out_base = c0;
+                    let is_lin = resolved.iter().all(|&(k, ref margs, _)| {
+                        crate::util::iconst_of(body, body.resolve(margs[pi])).map(|c| c & ty.mask())
+                            == Some((k - lo).wrapping_add(out_base) & ty.mask())
+                    });
+                    if is_lin {
+                        plans.push(RangeArg::Linear(ty, out_base));
+                        continue;
+                    }
+                }
+                plans_ok = false;
+                break;
+            }
+            let in_arm = match body.values[v0.index()].def {
+                nanorust_ir::ValueDef::Result(inst, _) => arm_blocks.iter().any(|&ab| body.blocks[ab.index()].insts.contains(&inst)),
+                _ => false,
+            };
+            if !in_arm && resolved.iter().all(|(_, margs, _)| body.resolve(margs[pi]) == v0) {
+                plans.push(RangeArg::Same(v0));
+                continue;
+            }
+            plans_ok = false;
+            break;
+        }
+        if !plans_ok {
+            continue;
+        }
+        let saved_term = body.blocks[block.index()].insts.pop().expect("switch terminator");
+        let u = if lo == 0 {
+            arg
+        } else {
+            let lo_v = body.append_inst(block, InstData::Iconst { ty: arg_ty, imm: lo }, &[arg_ty]);
+            let lo_v = body.inst_results(lo_v)[0];
+            let sub = body.append_inst(
+                block,
+                InstData::Binary {
+                    op: BinaryOp::Isub,
+                    args: [arg, lo_v],
+                },
+                &[arg_ty],
+            );
+            body.inst_results(sub)[0]
+        };
+        let span_v = body.append_inst(block, InstData::Iconst { ty: arg_ty, imm: span }, &[arg_ty]);
+        let span_v = body.inst_results(span_v)[0];
+        let in_range = body.append_inst(
+            block,
+            InstData::Icmp {
+                cond: IntCC::Ule,
+                args: [u, span_v],
+            },
+            &[Type::I8],
+        );
+        let in_range = body.inst_results(in_range)[0];
+        let linear_blk = body.make_block();
+        sc.consumed.resize(body.blocks.len(), false);
+        let mut out_args: Vec<Value> = Vec::with_capacity(n_args);
+        for plan in plans {
+            match plan {
+                RangeArg::Const(ty, c) => {
+                    let ci = body.append_inst(linear_blk, InstData::Iconst { ty, imm: c }, &[ty]);
+                    out_args.push(body.inst_results(ci)[0]);
+                }
+                RangeArg::Same(v) => out_args.push(v),
+                RangeArg::Linear(ty, out_base) => {
+                    let conv = if ty == arg_ty {
+                        u
+                    } else if ty.bits() < arg_ty.bits() {
+                        let c = body.append_inst(
+                            linear_blk,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to: ty,
+                                arg: u,
+                            },
+                            &[ty],
+                        );
+                        body.inst_results(c)[0]
+                    } else {
+                        let c = body.append_inst(
+                            linear_blk,
+                            InstData::Cast {
+                                op: CastOp::Zext,
+                                to: ty,
+                                arg: u,
+                            },
+                            &[ty],
+                        );
+                        body.inst_results(c)[0]
+                    };
+                    let val = if out_base == 0 {
+                        conv
+                    } else {
+                        let ob = body.append_inst(linear_blk, InstData::Iconst { ty, imm: out_base }, &[ty]);
+                        let ob = body.inst_results(ob)[0];
+                        let add = body.append_inst(
+                            linear_blk,
+                            InstData::Binary {
+                                op: BinaryOp::Iadd,
+                                args: [conv, ob],
+                            },
+                            &[ty],
+                        );
+                        body.inst_results(add)[0]
+                    };
+                    out_args.push(val);
+                }
+            }
+        }
+        let to_merge = body.make_block_call(merge, &out_args);
+        body.append_inst(linear_blk, InstData::Jump { dest: to_merge }, &[]);
+        let to_linear = body.make_block_call(linear_blk, &[]);
+        body.blocks[block.index()].insts.push(saved_term);
+        body.insts[term.index()] = InstData::Brif {
+            cond: in_range,
+            then_dest: to_linear,
+            else_dest: default_call,
+        };
+        if let Some(pos) = body.layout.iter().position(|&b| b == block) {
+            body.layout.insert(pos + 1, linear_blk);
+        } else {
+            body.layout.push(linear_blk);
+        }
+        for ab in arm_blocks {
+            sc.consumed[ab.index()] = true;
+            clear_block_inline(body, ab);
+            any_removed = true;
+        }
+        changed = true;
+    }
+    if any_removed {
+        let consumed = &sc.consumed;
+        body.layout.retain(|b| !consumed[b.index()]);
+    }
+    changed
+}
+
+fn widen_unsigned_narrow_switches(body: &mut Body) -> bool {
+    let mut changed = false;
+    for i in 0..body.layout.len() {
+        let block = body.layout[i];
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        let InstData::Switch { arg, table } = body.insts[term.index()] else {
+            continue;
+        };
+        let arg = body.resolve(arg);
+        let ty = body.value_type(arg);
+        if !matches!(ty, Type::I8 | Type::I16) {
+            continue;
+        }
+        let jt = &body.jump_tables[table.index()];
+        let count = jt.cases.len() as u64;
+        if count < 4 {
+            continue;
+        }
+        let ulow = jt.cases[0].0;
+        let uhigh = jt.cases[jt.cases.len() - 1].0;
+        let sign_bit = 1u128 << (ty.bits() - 1);
+        if !(ulow < sign_bit && uhigh >= sign_bit) {
+            continue;
+        }
+        let uspan = uhigh - ulow + 1;
+        if uspan > u128::from(count) * 4 || uspan > 4096 {
+            continue;
+        }
+        if ty == Type::I8 {
+            let default = jt.default;
+            let mut groups: Vec<BlockCall> = Vec::new();
+            for &(_, call) in &jt.cases {
+                if same_block_call(body, call, default) {
+                    continue;
+                }
+                if !groups.iter().any(|&g| same_block_call(body, g, call)) {
+                    groups.push(call);
+                    if groups.len() > 8 {
+                        break;
+                    }
+                }
+            }
+            if groups.len() <= 8 {
+                continue;
+            }
+        }
+        let saved_term = body.blocks[block.index()].insts.pop().expect("switch terminator");
+        let wide_inst = body.append_inst(
+            block,
+            InstData::Cast {
+                op: CastOp::Zext,
+                to: Type::I32,
+                arg,
+            },
+            &[Type::I32],
+        );
+        let wide = body.inst_results(wide_inst)[0];
+        body.blocks[block.index()].insts.push(saved_term);
+        body.insts[term.index()] = InstData::Switch { arg: wide, table };
+        changed = true;
     }
     changed
 }

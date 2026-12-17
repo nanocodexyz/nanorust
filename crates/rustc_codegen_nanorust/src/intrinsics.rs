@@ -255,16 +255,43 @@ pub fn lower_intrinsic<'tcx>(
             let elem = ptr_size(fx, 0);
             let count = fx.convert_int(v[2], Type::Ptr, false)?;
             if elem != 0 {
-                let bytes = if elem == 1 {
-                    count
-                } else if elem.is_power_of_two() {
-                    let shift = fx.b.iconst(Type::Ptr, u128::from(elem.trailing_zeros()));
-                    fx.b.binary(BinaryOp::Ishl, count, shift)
+                if let Some(c) = fx.const_u64(count)
+                    && let Some(total) = c.checked_mul(elem)
+                    && let Some(fill_bits) = fx.const_u64(v[1])
+                    && total <= if fx.mcx.fast_debug { 16 } else { 32 }
+                {
+                    if total > 0 {
+                        let fill_byte = fill_bits as u8;
+                        let fill64 = u64::from_ne_bytes([fill_byte; 8]);
+                        let mut off = 0u64;
+                        while off < total {
+                            let rem = total - off;
+                            let (ty, step, bits) = if rem >= 8 {
+                                (Type::I64, 8, u128::from(fill64))
+                            } else if rem >= 4 {
+                                (Type::I32, 4, u128::from(fill64 as u32))
+                            } else if rem >= 2 {
+                                (Type::I16, 2, u128::from(fill64 as u16))
+                            } else {
+                                (Type::I8, 1, u128::from(fill_byte))
+                            };
+                            let val = fx.b.iconst(ty, bits);
+                            fx.b.store(MemFlags::aligned(1), val, v[0], off as i32);
+                            off += step;
+                        }
+                    }
                 } else {
-                    let size = fx.b.iconst(Type::Ptr, u128::from(elem));
-                    fx.b.binary(BinaryOp::Imul, count, size)
-                };
-                fx.b.memset(v[0], v[1], bytes);
+                    let bytes = if elem == 1 {
+                        count
+                    } else if elem.is_power_of_two() {
+                        let shift = fx.b.iconst(Type::Ptr, u128::from(elem.trailing_zeros()));
+                        fx.b.binary(BinaryOp::Ishl, count, shift)
+                    } else {
+                        let size = fx.b.iconst(Type::Ptr, u128::from(elem));
+                        fx.b.binary(BinaryOp::Imul, count, size)
+                    };
+                    fx.b.memset(v[0], v[1], bytes);
+                }
             }
             None
         }
@@ -902,11 +929,11 @@ pub fn emit_inline_copy(fx: &mut FunctionCx<'_, '_>, src: Value, dst: Value, tot
     if total == 0 {
         return true;
     }
-    if matches!(
+    let has_v128 = matches!(
         fx.tcx.sess.target.arch,
         rustc_target::spec::Arch::X86_64 | rustc_target::spec::Arch::AArch64
-    ) && matches!(total, 16 | 32 | 64)
-    {
+    );
+    if has_v128 && matches!(total, 16 | 32 | 48 | 64) {
         let chunks = (total / 16) as usize;
         let flags = MemFlags::aligned(1);
         let mut loaded = [Value::new(0); 4];
@@ -915,6 +942,34 @@ pub fn emit_inline_copy(fx: &mut FunctionCx<'_, '_>, src: Value, dst: Value, tot
         }
         for (chunk, &val) in loaded.iter().take(chunks).enumerate() {
             fx.b.store(flags, val, dst, (chunk * 16) as i32);
+        }
+        return true;
+    }
+    let max_scalar = if fx.mcx.fast_debug { 16 } else { 32 };
+    if total <= max_scalar {
+        let flags = MemFlags::aligned(1);
+        let mut loaded = [Value::new(0); 6];
+        let mut offs = [0i32; 6];
+        let mut count = 0usize;
+        let mut off = 0u64;
+        while off < total {
+            let rem = total - off;
+            let (ty, step) = if rem >= 8 {
+                (Type::I64, 8)
+            } else if rem >= 4 {
+                (Type::I32, 4)
+            } else if rem >= 2 {
+                (Type::I16, 2)
+            } else {
+                (Type::I8, 1)
+            };
+            loaded[count] = fx.b.load(ty, flags, src, off as i32);
+            offs[count] = off as i32;
+            count += 1;
+            off += step;
+        }
+        for i in 0..count {
+            fx.b.store(flags, loaded[i], dst, offs[i]);
         }
         return true;
     }

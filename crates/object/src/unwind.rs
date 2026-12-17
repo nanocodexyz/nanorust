@@ -657,6 +657,8 @@ impl<'a> UnwindSink<'a> {
                         relocations: Vec::new(),
                         group: None,
                         retain: false,
+                        rodata_pieces: Vec::new(),
+                        rodata_pieces_valid: false,
                     }
                 };
                 extra.sections.push(sec);

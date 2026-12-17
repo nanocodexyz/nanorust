@@ -67,9 +67,9 @@ const THIN_COLD_BLOCK_COST_MAX: u32 = 2;
 const THIN_INVOKE_NONLEAF_PENALTY: u32 = 16;
 const THIN_SLOTS_BYTES_MAX: u32 = 512;
 const THIN_ALWAYS_SLOTS_BYTES_MAX: u32 = 4_096;
-const THIN_CALLER_GROWTH_MAX: u32 = 1_200;
-const THIN_CALLER_TOTAL_MAX: u32 = 2_400;
-const THIN_CALLER_TINY_TOTAL_MAX: u32 = 2_400;
+const THIN_CALLER_GROWTH_MAX: u32 = 1_600;
+const THIN_CALLER_TOTAL_MAX: u32 = 3_200;
+const THIN_CALLER_TINY_TOTAL_MAX: u32 = 3_200;
 const THIN_CALLER_ALWAYS_TOTAL_MAX: u32 = 10_000;
 const THIN_CALLER_ROUNDS_MAX: usize = 6;
 const THIN_SPEC_CLONES_MAX: usize = 128;
@@ -531,16 +531,15 @@ fn summary_export_budget(func: &Function, base_budget: u32, flags: u8, const_par
     if func.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret)) {
         budget = budget.saturating_add(BONUS_SRET_SLOT);
     }
-    if func.linkage == Linkage::Local {
-        budget = budget.saturating_add(BONUS_SINGLE_CALLER);
-    }
+    budget = budget.saturating_add(BONUS_SINGLE_CALLER);
     if const_param_mask != 0 {
         let arg_bonus = if (flags & THIN_FLAG_HAS_CONST_BRANCH) != 0 {
             BONUS_CONST_BRANCH_ARG
         } else {
             BONUS_CONST_ARG
         };
-        budget = budget.saturating_add(arg_bonus);
+        let count = const_param_mask.count_ones();
+        budget = budget.saturating_add(arg_bonus.saturating_mul(count).min(BONUS_CONST_ARGS_CAP));
     }
     budget
 }
@@ -2622,11 +2621,91 @@ fn should_inline_site(
     summary.cost <= budget
 }
 
-fn can_inline_callee(caller_func: &Function, callee_func: &Function, caller_body: &Body, callee_body: &Body, is_invoke: bool) -> bool {
+fn expand_features(mut f: u64) -> u64 {
+    use nanorust_ir::features::*;
+    if f & (AVX2 | FMA) != 0 {
+        f |= AVX;
+    }
+    if f & AVX != 0 {
+        f |= SSE42;
+    }
+    if f & SSE42 != 0 {
+        f |= SSE41;
+    }
+    if f & SSE41 != 0 {
+        f |= SSSE3;
+    }
+    if f & SSSE3 != 0 {
+        f |= SSE3;
+    }
+    f
+}
+
+fn find_resume_func(funcs: &[Function], upstream_funcs: Option<&[ShellFunc]>) -> Option<FuncId> {
+    for (index, function) in funcs.iter().enumerate() {
+        if func_name(funcs, upstream_funcs, index) == "_Unwind_Resume"
+            && function.linkage == Linkage::Import
+            && function.sig.params.len() == 1
+            && function.sig.params[0].ty == Type::Ptr
+            && function.sig.returns.is_empty()
+        {
+            return Some(FuncId(index as u32));
+        }
+    }
+    None
+}
+
+fn has_unwind(body: &Body) -> bool {
+    body.layout.iter().any(|block| {
+        body.blocks[block.index()].catch
+            || body.blocks[block.index()]
+                .insts
+                .iter()
+                .any(|inst| matches!(body.insts[inst.index()], InstData::Invoke { .. }))
+    })
+}
+
+fn can_inline_unwind(callee: &Body, resume: Option<FuncId>) -> bool {
+    for &block in &callee.layout {
+        let data = &callee.blocks[block.index()];
+        if data.catch {
+            return false;
+        }
+        for (pos, &inst) in data.insts.iter().enumerate() {
+            if let InstData::Call {
+                callee: Callee::Direct(func),
+                args,
+            } = callee.insts[inst.index()]
+                && Some(func) == resume
+            {
+                let list = callee.list(args);
+                if list.len() != 1
+                    || !callee.inst_results(inst).is_empty()
+                    || callee.value_type(list[0]) != Type::Ptr
+                    || pos + 2 != data.insts.len()
+                    || !matches!(callee.insts[data.insts[pos + 1].index()], InstData::Trap | InstData::Unreachable)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_inline_callee(
+    caller_func: &Function,
+    callee_func: &Function,
+    caller_body: &Body,
+    callee_body: &Body,
+    invoke_targets: Option<(BlockCall, BlockCall)>,
+    resume: Option<FuncId>,
+) -> bool {
     if callee_body.layout.is_empty() {
         return false;
     }
-    if callee_func.target_features & !caller_func.target_features != 0 {
+    if callee_func.target_features & !expand_features(caller_func.target_features) != 0 {
         return false;
     }
     if callee_func.sig.variadic.is_some() {
@@ -2635,12 +2714,18 @@ fn can_inline_callee(caller_func: &Function, callee_func: &Function, caller_body
     if callee_func.sig.params.iter().any(|p| matches!(p.kind, ParamKind::ByVal { .. })) {
         return false;
     }
-    if is_invoke {
-        for &b in &callee_body.layout {
-            for &inst in &callee_body.blocks[b.index()].insts {
-                if matches!(callee_body.insts[inst.index()], InstData::Invoke { .. }) {
-                    return false;
-                }
+    if let Some((_, cleanup)) = invoke_targets {
+        let cleanup_data = caller_body.block_call(cleanup);
+        let cleanup_block = cleanup_data.block;
+        let cleanup_args = caller_body.list(cleanup_data.args);
+        if has_unwind(callee_body) {
+            let params = &caller_body.blocks[cleanup_block.index()].params;
+            if caller_body.blocks[cleanup_block.index()].catch
+                || params.len() != 1 + cleanup_args.len()
+                || caller_body.values[params[0].index()].ty != Type::Ptr
+                || !can_inline_unwind(callee_body, resume)
+            {
+                return false;
             }
         }
     }
@@ -2660,6 +2745,11 @@ fn splice_callee(
     summary_sig_map: &[SigId],
     remap_summary_sigs: bool,
     invoke_targets: Option<(BlockCall, BlockCall)>,
+    resume: Option<FuncId>,
+    upstream_summaries: &[ThinSummary],
+    upstream_by_func: &[u32],
+    own_summaries: &[ThinSummary],
+    own_by_func: &[u32],
     scratch: &mut InlineScratch,
 ) -> bool {
     let entry_block = callee.layout[0];
@@ -2855,8 +2945,13 @@ fn splice_callee(
     scratch.new_blocks.clear();
     let mut prev_nb = Block(u32::MAX);
     let mut cur_block = Block(u32::MAX);
+    let mut skip_next = false;
     for ci_idx in 0..scratch.cloned_inst_ids.len() {
         let (nb, ci, new_inst) = scratch.cloned_inst_ids[ci_idx];
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         if nb != prev_nb {
             prev_nb = nb;
             cur_block = nb;
@@ -2937,31 +3032,55 @@ fn splice_callee(
                     Callee::Direct(f) => Callee::Direct(f),
                     Callee::Indirect(s) => Callee::Indirect(if remap_summary_sigs { summary_sig_map[s.index()] } else { s }),
                 };
-                let mapped_args = map_list(args, callee, caller, &scratch.val_map);
-                if invoke_targets.is_some() {
-                    let b_after = caller.make_block();
-                    caller.blocks[b_after.index()].cold = caller.blocks[cur_block.index()].cold;
-                    let after_bc = caller.make_block_call(b_after, &[]);
-                    let fresh_cleanup = caller.make_block_call(invoke_cleanup_block, &scratch.invoke_cleanup_args);
+                if invoke_targets.is_some()
+                    && let Callee::Direct(f) = target
+                    && Some(f) == resume
+                {
+                    let exn = map_val(callee.list(args)[0], callee, &scratch.val_map);
+                    scratch.dest_args.clear();
+                    scratch.dest_args.push(exn);
+                    scratch.dest_args.extend_from_slice(&scratch.invoke_cleanup_args);
+                    let dest = caller.make_block_call(invoke_cleanup_block, &scratch.dest_args);
                     let pos_in_cur = caller.blocks[cur_block.index()]
                         .insts
                         .iter()
                         .position(|&x| x == new_inst)
                         .expect("inst in block");
-                    let tail = caller.blocks[cur_block.index()].insts.split_off(pos_in_cur + 1);
-                    caller.blocks[b_after.index()].insts = tail;
-                    scratch.new_blocks.push(b_after);
-                    cur_block = b_after;
-                    InstData::Invoke {
-                        callee: target,
-                        args: mapped_args,
-                        normal: after_bc,
-                        cleanup: fresh_cleanup,
-                    }
+                    caller.blocks[cur_block.index()].insts.truncate(pos_in_cur + 1);
+                    skip_next = true;
+                    InstData::Jump { dest }
                 } else {
-                    InstData::Call {
-                        callee: target,
-                        args: mapped_args,
+                    let mapped_args = map_list(args, callee, caller, &scratch.val_map);
+                    let is_nounwind = match target {
+                        Callee::Direct(f) => lookup_summary(f, upstream_summaries, upstream_by_func, own_summaries, own_by_func)
+                            .is_some_and(|s| (s.attrs & THIN_ATTR_NOUNWIND) != 0),
+                        Callee::Indirect(_) => false,
+                    };
+                    if invoke_targets.is_some() && !is_nounwind {
+                        let b_after = caller.make_block();
+                        caller.blocks[b_after.index()].cold = caller.blocks[cur_block.index()].cold;
+                        let after_bc = caller.make_block_call(b_after, &[]);
+                        let fresh_cleanup = caller.make_block_call(invoke_cleanup_block, &scratch.invoke_cleanup_args);
+                        let pos_in_cur = caller.blocks[cur_block.index()]
+                            .insts
+                            .iter()
+                            .position(|&x| x == new_inst)
+                            .expect("inst in block");
+                        let tail = caller.blocks[cur_block.index()].insts.split_off(pos_in_cur + 1);
+                        caller.blocks[b_after.index()].insts = tail;
+                        scratch.new_blocks.push(b_after);
+                        cur_block = b_after;
+                        InstData::Invoke {
+                            callee: target,
+                            args: mapped_args,
+                            normal: after_bc,
+                            cleanup: fresh_cleanup,
+                        }
+                    } else {
+                        InstData::Call {
+                            callee: target,
+                            args: mapped_args,
+                        }
                     }
                 }
             }
@@ -3200,6 +3319,7 @@ fn inline_into_body(
     own_by_func: &[u32],
     summary_sig_map: &[SigId],
     call_counts: &[u32],
+    resume: Option<FuncId>,
     profile: ThinProfile,
     scratch: &mut InlineScratch,
 ) -> usize {
@@ -3320,7 +3440,7 @@ fn inline_into_body(
                     }
                 }
             };
-            if !can_inline_callee(caller_func, callee_func, body, callee_body, invoke_targets.is_some()) {
+            if !can_inline_callee(caller_func, callee_func, body, callee_body, invoke_targets, resume) {
                 pos += 1;
                 continue;
             }
@@ -3365,6 +3485,11 @@ fn inline_into_body(
                 summary_sig_map,
                 remap_sigs,
                 invoke_targets,
+                resume,
+                upstream_summaries,
+                upstream_by_func,
+                own_summaries,
+                own_by_func,
                 scratch,
             ) {
                 total_inlined += 1;
@@ -3982,6 +4107,7 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
     let summaries_ref: &[ThinSummary] = input.summaries;
     let own_func_ids = input.own_func_ids;
     let own_count = own_func_ids.len();
+    let resume = find_resume_func(funcs_ref, upstream_funcs_ref);
 
     let process_one = |pos: usize, body: &mut Body, scratch: &mut InlineScratch| -> (usize, usize, bool, Vec<SpecSite>) {
         let has_call = body.layout.iter().any(|&b| {
@@ -4057,6 +4183,7 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
                 &own_by_func,
                 &summary_sig_map,
                 &call_counts,
+                resume,
                 profile,
                 scratch,
             );

@@ -5,6 +5,7 @@ pub const SYM_BYTES: usize = 24;
 pub const RELA_BYTES: usize = 24;
 
 pub const ET_REL: u16 = 1;
+pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 pub const EM_X86_64: u16 = 62;
 

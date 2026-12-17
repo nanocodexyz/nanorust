@@ -536,8 +536,31 @@ pub struct CachePool<'tcx> {
     incremental: bool,
 }
 
+fn is_host_dev_opt(tcx: TyCtxt<'_>) -> bool {
+    if tcx.sess.opts.optimize != rustc_session::config::OptLevel::More
+        || !tcx.sess.opts.debug_assertions
+        || tcx.sess.opts.cg.debuginfo != rustc_session::config::DebugInfo::None
+        || !matches!(
+            tcx.sess.opts.cg.lto,
+            rustc_session::config::LtoCli::No | rustc_session::config::LtoCli::Unspecified
+        )
+        || std::env::var_os("NANORUST_FNCACHE").is_some()
+    {
+        return false;
+    }
+    let Ok(host_crates) = std::env::var("NANORUST_HOST_CRATES") else {
+        return false;
+    };
+    let crate_name = tcx.crate_name(rustc_span::def_id::LOCAL_CRATE);
+    let name = crate_name.as_str();
+    name == "build_script_build"
+        || tcx.crate_types().contains(&rustc_structures::CrateType::ProcMacro)
+        || host_crates.split(',').any(|entry| entry == name)
+}
+
 impl<'tcx> CachePool<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> Self {
+        nanorust_backend::set_host_fast_opt(is_host_dev_opt(tcx));
         let incremental = tcx.dep_graph.is_fully_enabled();
         let mut base_features = 0u64;
         for feature in tcx.sess.internal_target_features.iter() {
@@ -800,6 +823,8 @@ impl<'tcx> ModuleCx<'tcx> {
         let func_origins = std::mem::take(&mut cache.func_origins);
         let data_origins = std::mem::take(&mut cache.data_origins);
         let sig_ids = std::mem::take(&mut cache.sig_ids);
+        let host_dev_opt = is_host_dev_opt(tcx);
+        nanorust_backend::set_host_fast_opt(host_dev_opt);
         let incremental = tcx.dep_graph.is_fully_enabled();
         let dep_epoch = cache.dep_epoch;
         ModuleCx {
@@ -817,7 +842,7 @@ impl<'tcx> ModuleCx<'tcx> {
             sig_ids,
             shared_funcs: Vec::new(),
             unwind: tcx.sess.panic_strategy().unwinds(),
-            fast_debug: tcx.sess.opts.optimize == rustc_session::config::OptLevel::No,
+            fast_debug: tcx.sess.opts.optimize == rustc_session::config::OptLevel::No || host_dev_opt,
             incremental,
             dep_epoch,
             base_features,

@@ -144,6 +144,129 @@ fn fold_overflow_bound(body: &mut Body, out: &mut Vec<Inst>, op: BinaryOp, a: Va
     None
 }
 
+fn extract_bitfield_cmp(body: &Body, v: Value, want_eq: bool) -> Option<(Value, Type, u128, u128)> {
+    let InstData::Icmp { cond, args } = def_data(body, v)? else {
+        return None;
+    };
+    let expected = if want_eq { IntCC::Eq } else { IntCC::Ne };
+    if cond != expected {
+        return None;
+    }
+    let (expr, raw_c) = if let Some(c) = iconst_of(body, args[1]) {
+        (body.resolve(args[0]), c)
+    } else {
+        let c = iconst_of(body, args[0])?;
+        (body.resolve(args[1]), c)
+    };
+    let mut cur = expr;
+    let mut cur_ty = body.value_type(cur);
+    if !cur_ty.is_int() || cur_ty == Type::Ptr {
+        return None;
+    }
+    let mut mask = cur_ty.mask();
+    let mut val = raw_c & mask;
+    let mut shift = 0u32;
+    for _ in 0..4 {
+        match def_data(body, cur) {
+            Some(InstData::Binary {
+                op: BinaryOp::Band,
+                args: bargs,
+            }) => {
+                let (other, m) = if let Some(m) = iconst_of(body, bargs[1]) {
+                    (body.resolve(bargs[0]), m & cur_ty.mask())
+                } else if let Some(m) = iconst_of(body, bargs[0]) {
+                    (body.resolve(bargs[1]), m & cur_ty.mask())
+                } else {
+                    break;
+                };
+                if (val & !m) != 0 {
+                    return None;
+                }
+                mask &= m;
+                cur = other;
+            }
+            Some(InstData::Cast {
+                op: CastOp::Trunc, arg, ..
+            }) => {
+                let src = body.resolve(arg);
+                let src_ty = body.value_type(src);
+                if !src_ty.is_int() || src_ty == Type::Ptr || src_ty.bits() <= cur_ty.bits() {
+                    break;
+                }
+                cur = src;
+                cur_ty = src_ty;
+            }
+            Some(InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: sargs,
+            }) => {
+                let Some(s_raw) = iconst_of(body, sargs[1]) else {
+                    break;
+                };
+                let s = (s_raw & cur_ty.mask()) as u32;
+                if s == 0 || s >= cur_ty.bits() {
+                    break;
+                }
+                let shifted_mask = mask.checked_shl(s)?;
+                if (shifted_mask & !cur_ty.mask()) != 0 {
+                    return None;
+                }
+                let shifted_val = val.checked_shl(s)?;
+                if (shifted_val & !cur_ty.mask()) != 0 {
+                    return None;
+                }
+                mask = shifted_mask & cur_ty.mask();
+                val = shifted_val & cur_ty.mask();
+                shift = shift.saturating_add(s);
+                cur = body.resolve(sargs[0]);
+            }
+            _ => break,
+        }
+    }
+    if mask == 0 {
+        return None;
+    }
+    Some((cur, cur_ty, mask, val))
+}
+
+fn fold_bitfield_checks(body: &mut Body, out: &mut Vec<Inst>, op: BinaryOp, a: Value, b: Value) -> Option<Result<InstData, u128>> {
+    let want_eq = match op {
+        BinaryOp::Band => true,
+        BinaryOp::Bor => false,
+        _ => return None,
+    };
+    let (xa, ta, ma, va) = extract_bitfield_cmp(body, a, want_eq)?;
+    let (xb, tb, mb, vb) = extract_bitfield_cmp(body, b, want_eq)?;
+    if xa != xb || ta != tb || !matches!(ta, Type::I16 | Type::I32 | Type::I64) {
+        return None;
+    }
+    let overlap = ma & mb;
+    if (va & overlap) != (vb & overlap) {
+        return Some(Err(if want_eq { 0 } else { 1 }));
+    }
+    let comb_mask = (ma | mb) & ta.mask();
+    let comb_val = (va | vb) & ta.mask();
+    let lhs = if comb_mask == ta.mask() {
+        xa
+    } else {
+        let m_val = iconst(body, out, ta, comb_mask);
+        crate::util::new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Band,
+                args: [xa, m_val],
+            },
+            ta,
+        )
+    };
+    let c_val = iconst(body, out, ta, comb_val);
+    Some(Ok(InstData::Icmp {
+        cond: if want_eq { IntCC::Eq } else { IntCC::Ne },
+        args: [lhs, c_val],
+    }))
+}
+
 fn abi_param_compat(a: nanorust_ir::AbiParam, b: nanorust_ir::AbiParam) -> bool {
     a.ty == b.ty
         && match (a.kind, b.kind) {
@@ -2088,7 +2211,7 @@ impl Folder<'_> {
                 BinaryOp::Bor | BinaryOp::Bxor => {
                     if op == BinaryOp::Bor
                         && ty == Type::I8
-                        && let Some(folded) = fold_overflow_bound(body, out, op, a, b)
+                        && let Some(folded) = fold_overflow_bound(body, out, op, a, b).or_else(|| fold_bitfield_checks(body, out, op, a, b))
                     {
                         return match folded {
                             Ok(data) => self.mutate(body, inst, data),
@@ -2191,7 +2314,7 @@ impl Folder<'_> {
                 }
                 BinaryOp::Band => {
                     if ty == Type::I8
-                        && let Some(folded) = fold_overflow_bound(body, out, op, a, b)
+                        && let Some(folded) = fold_overflow_bound(body, out, op, a, b).or_else(|| fold_bitfield_checks(body, out, op, a, b))
                     {
                         return match folded {
                             Ok(data) => self.mutate(body, inst, data),

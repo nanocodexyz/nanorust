@@ -27,7 +27,7 @@ pub const INLINE_SCC_SITES_MAX: usize = 4;
 pub const INLINE_COLD_INSTS_MAX: usize = 4;
 pub const INLINE_COLD_BLOCK_COST_MAX: u32 = 2;
 pub const CALLER_INSTS_MAX: usize = 3_200;
-pub const CALLER_ALWAYS_INSTS_MAX: usize = 24_000;
+pub const CALLER_ALWAYS_INSTS_MAX: usize = 36_000;
 pub const CALLER_GROWTH_FACTOR: usize = 4;
 pub const CALLER_GROWTH_SLACK: usize = 700;
 pub const INLINE_BIG_CALLER_COST_MAX: u32 = 96;
@@ -2543,7 +2543,13 @@ fn inline_into(
                 let added = crate::util::placed_insts(callee_body);
                 let added_hot = hot_insts(callee_body);
                 let callee_cost = source.cost(callee);
-                let tiny_callee = added_hot <= 14 && callee_cost <= 16;
+                let tiny_callee = (added_hot <= 14 && callee_cost <= 16)
+                    || (!profile.is_size()
+                        && !has_loop(callee_body)
+                        && hot_call_count(callee_body) == 0
+                        && callee_cost <= 22
+                        && added_hot <= 40
+                        && slot_bytes(callee_body) <= 16);
                 let single_local = graph.sites[callee.index()] == 1
                     && !graph.address_taken[callee.index()]
                     && module.func(callee).linkage == Linkage::Local;
@@ -2621,7 +2627,14 @@ fn inline_into(
                     (original + 900).min(6_000)
                 } else {
                     let mut c = budget;
-                    if small_loop_callee || large_sret_wrapper || const_folded_callee {
+                    if small_loop_callee
+                        || large_sret_wrapper
+                        || const_folded_callee
+                        || (!profile.is_size()
+                            && single_local
+                            && (has_slot_arg_here || sret_slot_arg || block_loop_size > 0)
+                            && added_hot <= 480)
+                    {
                         c = c.max((original + INLINE_BIG_CALLER_GROWTH).min(CALLER_ALWAYS_INSTS_MAX));
                     }
                     if leaf_hint_round {
@@ -3105,7 +3118,10 @@ fn should_inline(
                     if !single && cost > leaf_loop_cap {
                         return false;
                     }
-                    let single_loop_block = if !callee_has_hot_call {
+                    let single_slot_override = (has_slot_arg || has_sret_slot_arg) && cost <= 480;
+                    let single_loop_block = if single_slot_override {
+                        false
+                    } else if !callee_has_hot_call {
                         caller_loop_size > 240 && cost > 320
                     } else {
                         caller_loop_size > 32 && cost > 160
@@ -3129,7 +3145,9 @@ fn should_inline(
                     }
                     let (loop_limit, hot_limit) = if sroa_const_leaf {
                         (1_024, 96)
-                    } else if !callee_has_hot_call && (single || callee_function.inline == nanorust_ir::InlineHint::Hint) {
+                    } else if single {
+                        (1_024, 320)
+                    } else if !callee_has_hot_call && callee_function.inline == nanorust_ir::InlineHint::Hint {
                         (768, 64)
                     } else {
                         (480, 48)
@@ -3171,11 +3189,20 @@ fn should_inline(
                     && (in_loop || has_slot_arg || has_sret_slot_arg))
                     || const_folded_small
                     || leaf_hint_small;
-                if caller_size > 2_000 && (cost > 48 || callee_hot > 32 || callee_has_loop) && !small_callee_bypass {
+                if caller_size > 2_000
+                    && (cost > 48 || callee_hot > 32 || callee_has_loop)
+                    && !small_callee_bypass
+                    && !(single && in_loop && (has_slot_arg || has_sret_slot_arg) && cost <= 480)
+                {
                     return false;
                 }
                 let med_loop_cap = if !callee_has_hot_call && sites <= 4 { 110 } else { 64 };
-                if caller_size > 1_200 && callee_has_loop && cost > med_loop_cap && !leaf_hint_small {
+                if caller_size > 1_200
+                    && callee_has_loop
+                    && cost > med_loop_cap
+                    && !leaf_hint_small
+                    && !(single && (has_slot_arg || has_sret_slot_arg) && cost <= 480)
+                {
                     return false;
                 }
             }
@@ -3348,6 +3375,8 @@ fn should_inline(
             crate::OptProfile::Speed => {
                 if !callee_has_hot_call {
                     480
+                } else if has_slot_arg || has_sret_slot_arg || in_loop {
+                    640
                 } else {
                     160
                 }

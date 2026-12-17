@@ -1142,18 +1142,55 @@ fn split_shared_tail(body: &mut Body) -> bool {
 }
 
 fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: Vec<Block>, in_loop: &[bool]) -> Option<Plan> {
-    let mut exits: Vec<Block> = Vec::new();
     let header_tests = body.terminator(header).is_some_and(|term| match body.insts[term.index()] {
         InstData::Brif { then_dest, else_dest, .. } => {
             in_loop[body.block_call(then_dest).block.index()] != in_loop[body.block_call(else_dest).block.index()]
         }
         _ => false,
     });
-    let latch_exit = if header_tests {
-        None
+    if header_tests {
+        if let Some(plan) = plan_loop_with_exit(body, cfg, header, latches, blocks.clone(), in_loop, None) {
+            return Some(plan);
+        }
+        if !latches.contains(&header)
+            && let Some(le) = latch_test(body, header, latches, in_loop)
+        {
+            return plan_loop_with_exit(body, cfg, header, latches, blocks, in_loop, Some(le));
+        }
+        return None;
+    }
+    let latch_exit = latch_test(body, header, latches, in_loop);
+    plan_loop_with_exit(body, cfg, header, latches, blocks, in_loop, latch_exit)
+}
+
+fn plan_loop_with_exit(
+    body: &Body,
+    cfg: &Cfg,
+    header: Block,
+    latches: &[Block],
+    blocks: Vec<Block>,
+    in_loop: &[bool],
+    latch_exit: Option<(Block, BlockCall)>,
+) -> Option<Plan> {
+    let mut exits: Vec<Block> = Vec::new();
+    let main_exit_block = if let Some((_, exit)) = latch_exit {
+        Some(body.block_call(exit).block)
+    } else if let Some(term) = body.terminator(header)
+        && let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()]
+    {
+        let tb = body.block_call(then_dest).block;
+        let eb = body.block_call(else_dest).block;
+        if in_loop[tb.index()] && !in_loop[eb.index()] {
+            Some(eb)
+        } else if !in_loop[tb.index()] && in_loop[eb.index()] {
+            Some(tb)
+        } else {
+            None
+        }
     } else {
-        latch_test(body, header, latches, in_loop)
+        None
     };
+    let mut has_shared_early_exit = false;
     for block in &blocks {
         for inst in &body.blocks[block.index()].insts {
             if matches!(body.insts[inst.index()], InstData::Invoke { .. }) {
@@ -1176,10 +1213,53 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
                 }
                 return;
             }
+            if main_exit_block == Some(target) && body.blocks[target.index()].params.is_empty() && body.block_call_args(call).is_empty() {
+                has_shared_early_exit = true;
+                return;
+            }
             leaves = true;
         });
         if leaves || body.blocks[block.index()].catch {
             return None;
+        }
+    }
+    if has_shared_early_exit {
+        for &b in &body.layout {
+            if in_loop[b.index()] || exits.contains(&b) {
+                continue;
+            }
+            for &inst in &body.blocks[b.index()].insts {
+                for v in body.inst_args(inst) {
+                    let def_blk = match body.values[body.resolve(v).index()].def {
+                        ValueDef::Param(db, _) => Some(db),
+                        ValueDef::Result(di, _) => blocks.iter().copied().find(|&lb| body.blocks[lb.index()].insts.contains(&di)),
+                        _ => None,
+                    };
+                    if let Some(db) = def_blk
+                        && in_loop[db.index()]
+                    {
+                        return None;
+                    }
+                }
+                let mut esc = false;
+                crate::cfg::for_each_successor(body, inst, |call| {
+                    for &v in body.block_call_args(call) {
+                        let def_blk = match body.values[body.resolve(v).index()].def {
+                            ValueDef::Param(db, _) => Some(db),
+                            ValueDef::Result(di, _) => blocks.iter().copied().find(|&lb| body.blocks[lb.index()].insts.contains(&di)),
+                            _ => None,
+                        };
+                        if let Some(db) = def_blk
+                            && in_loop[db.index()]
+                        {
+                            esc = true;
+                        }
+                    }
+                });
+                if esc {
+                    return None;
+                }
+            }
         }
     }
     let test_block = latch_exit.map_or(header, |(latch, _)| latch);

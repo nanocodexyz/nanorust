@@ -825,6 +825,13 @@ impl Mirrors {
                 self.cmp_flags = None;
                 self.setcc_flags = None;
             }
+            MInst::Lea {
+                dst: Reg::Physical(d),
+                src: Amode::Label { label, addend },
+            } => {
+                self.forget(d);
+                self.set_sym(d, label.0, addend, 2);
+            }
             MInst::Lea { dst: Reg::Physical(d), .. }
             | MInst::FloatLoad { dst: Reg::Physical(d), .. }
             | MInst::VectorLoad { dst: Reg::Physical(d), .. }
@@ -9059,6 +9066,61 @@ impl Emitter<'_> {
                     }
                 }
             }
+            MInst::Lea {
+                src: Amode::Label { label, addend },
+                ..
+            } => match to {
+                Location::Reg(to_p) => {
+                    if let Some(held) = mirrors.as_deref().and_then(|m| m.find_sym(label.0, addend, 2)) {
+                        if held != to_p {
+                            self.put(Inst::MovRR {
+                                width: Width::W64,
+                                dst: preg_gpr(to_p),
+                                src: preg_gpr(held),
+                            });
+                            if let Some(m) = mirrors {
+                                m.record_copy(to_p, held);
+                            }
+                        }
+                        return;
+                    }
+                    let src_mem = self.mem(&Amode::Label { label, addend });
+                    self.put(Inst::Lea {
+                        width: Width::W64,
+                        dst: preg_gpr(to_p),
+                        src: src_mem,
+                    });
+                    if let Some(m) = mirrors {
+                        m.forget(to_p);
+                        m.set_sym(to_p, label.0, addend, 2);
+                    }
+                }
+                Location::Slot(dst_slot) => {
+                    let tmp = [Gpr::Rax, Gpr::Rcx, Gpr::Rdx, Gpr::R11]
+                        .into_iter()
+                        .find(|g| (self.frame.anchor_mask & (1u16 << g.number())) == 0)
+                        .unwrap_or(Gpr::Rax);
+                    let src_mem = self.mem(&Amode::Label { label, addend });
+                    let dst_mem = shift_rsp_mem(self.frame.spill_mem(dst_slot), 8);
+                    self.put(Inst::Push { src: tmp });
+                    self.adjust_cfa(8);
+                    self.put(Inst::Lea {
+                        width: Width::W64,
+                        dst: tmp,
+                        src: src_mem,
+                    });
+                    self.put(Inst::Store {
+                        width: Width::W64,
+                        dst: dst_mem,
+                        src: tmp,
+                    });
+                    self.put(Inst::Pop { dst: tmp });
+                    self.adjust_cfa(-8);
+                    if let Some(m) = mirrors {
+                        m.forget_slot(dst_slot);
+                    }
+                }
+            },
             _ => unreachable!("non-rematerializable instruction"),
         }
     }

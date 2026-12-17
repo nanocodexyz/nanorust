@@ -298,7 +298,13 @@ fn write_with_scratch(
             &extra_sections[i - base_secs]
         }
     };
+    let rodata_compact = build_rodata_compact(object, extra_sections, extra_symbols, borrowed);
     let sec_bytes = |i: usize| -> &[u8] {
+        if let Some(ref rc) = rodata_compact
+            && i == rc.section_idx
+        {
+            return rc.bytes.as_slice();
+        }
         if i < borrowed.len()
             && let Some(slice) = borrowed[i]
         {
@@ -773,16 +779,21 @@ fn write_with_scratch(
             }
             BodyKind::Rela(idx) => {
                 let relocs = &sec_at(idx).relocations;
+                let remap_for = rodata_compact.as_ref();
                 if machine == EM_X86_64 {
                     for (slot, relocation) in dst.as_chunks_mut::<24>().0.iter_mut().zip(relocs) {
                         let Some(kind) = x86_64_type(relocation.kind) else {
                             bad_reloc.store(true, Ordering::Relaxed);
                             return;
                         };
+                        let addend = match remap_for {
+                            Some(rc) if relocation.symbol.index() == rc.base_sym_idx => rc.remap(relocation.kind, relocation.addend),
+                            _ => relocation.addend,
+                        };
                         let info = (u64::from(sym_index_slice[relocation.symbol.index()]) << 32) | u64::from(kind);
                         slot[0..8].copy_from_slice(&relocation.offset_bytes.to_le_bytes());
                         slot[8..16].copy_from_slice(&info.to_le_bytes());
-                        slot[16..24].copy_from_slice(&relocation.addend.to_le_bytes());
+                        slot[16..24].copy_from_slice(&addend.to_le_bytes());
                     }
                 } else {
                     for (slot, relocation) in dst.as_chunks_mut::<24>().0.iter_mut().zip(relocs) {
@@ -790,10 +801,14 @@ fn write_with_scratch(
                             bad_reloc.store(true, Ordering::Relaxed);
                             return;
                         };
+                        let addend = match remap_for {
+                            Some(rc) if relocation.symbol.index() == rc.base_sym_idx => rc.remap(relocation.kind, relocation.addend),
+                            _ => relocation.addend,
+                        };
                         let info = (u64::from(sym_index_slice[relocation.symbol.index()]) << 32) | u64::from(kind);
                         slot[0..8].copy_from_slice(&relocation.offset_bytes.to_le_bytes());
                         slot[8..16].copy_from_slice(&info.to_le_bytes());
-                        slot[16..24].copy_from_slice(&relocation.addend.to_le_bytes());
+                        slot[16..24].copy_from_slice(&addend.to_le_bytes());
                     }
                 }
             }
@@ -827,6 +842,12 @@ fn write_with_scratch(
                             offset_bytes,
                             size_bytes,
                         } => {
+                            let offset_bytes = match rodata_compact.as_ref() {
+                                Some(rc) if section.index() == rc.section_idx && index != rc.base_sym_idx => {
+                                    rc.remap_offset(offset_bytes as u32)
+                                }
+                                _ => offset_bytes,
+                            };
                             let at = sec_index_slice[section.index()];
                             if at >= SECTION_INDEX_RESERVED_MIN {
                                 (SHN_XINDEX, offset_bytes, size_bytes)
@@ -947,4 +968,303 @@ fn write_with_scratch(
     }
     assert_eq!(bytes.len(), total_usize);
     Ok(bytes)
+}
+
+const RODATA_SUBSTR_TABLE_BITS: usize = 14;
+const RODATA_SUBSTR_TABLE_LEN: usize = 1 << RODATA_SUBSTR_TABLE_BITS;
+const RODATA_SUBSTR_MAX_INDEX_BLOB: usize = 65536;
+
+struct RodataCompact {
+    section_idx: usize,
+    base_sym_idx: usize,
+    bytes: Vec<u8>,
+    orig_offs: Vec<u32>,
+    new_offs: Vec<u32>,
+}
+
+impl RodataCompact {
+    #[inline]
+    fn remap_offset(&self, old_target: u32) -> u64 {
+        let idx = self.orig_offs.partition_point(|&o| o <= old_target) - 1;
+        let delta = old_target - self.orig_offs[idx];
+        u64::from(self.new_offs[idx] + delta)
+    }
+
+    #[inline]
+    fn remap(&self, kind: RelocKind, addend: i64) -> i64 {
+        let bias = if kind == RelocKind::Pc32 { 4i64 } else { 0i64 };
+        let old_target = (addend + bias) as u32;
+        self.remap_offset(old_target) as i64 - bias
+    }
+}
+
+struct RodataSubstrIndex {
+    slots: Vec<[u32; 4]>,
+}
+
+impl RodataSubstrIndex {
+    fn new() -> Self {
+        Self {
+            slots: vec![[u32::MAX; 4]; RODATA_SUBSTR_TABLE_LEN],
+        }
+    }
+
+    #[inline]
+    fn key(buf: &[u8], pos: usize) -> usize {
+        let word = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        ((word.wrapping_mul(0x9e37_79b1)) >> (32 - RODATA_SUBSTR_TABLE_BITS)) as usize
+    }
+
+    #[inline]
+    fn insert(&mut self, buf: &[u8], pos: usize) {
+        let bucket = &mut self.slots[Self::key(buf, pos)];
+        bucket[3] = bucket[2];
+        bucket[2] = bucket[1];
+        bucket[1] = bucket[0];
+        bucket[0] = pos as u32;
+    }
+
+    fn index_span(&mut self, buf: &[u8], start: usize, end: usize) {
+        if end < start + 4 {
+            return;
+        }
+        let limit = (end - 3).min(start + RODATA_SUBSTR_MAX_INDEX_BLOB);
+        for pos in start..limit {
+            self.insert(buf, pos);
+        }
+    }
+
+    fn find(&self, buf: &[u8], needle: &[u8], align: u16) -> Option<u32> {
+        let nlen = needle.len();
+        if nlen < 4 || buf.len() < nlen {
+            return None;
+        }
+        let mask = u32::from(align.max(1) - 1);
+        let bucket = &self.slots[Self::key(needle, 0)];
+        for &pos in bucket {
+            if pos == u32::MAX {
+                break;
+            }
+            if (pos & mask) != 0 {
+                continue;
+            }
+            let p = pos as usize;
+            if p + nlen <= buf.len() && &buf[p..p + nlen] == needle {
+                return Some(pos);
+            }
+        }
+        None
+    }
+}
+
+fn rodata_reloc_bias(arch: Arch, kind: RelocKind, sec_bytes: &[u8], off: u64) -> Option<i64> {
+    match kind {
+        RelocKind::Abs64
+        | RelocKind::Abs32
+        | RelocKind::Abs32Signed
+        | RelocKind::A64AdrPage21
+        | RelocKind::A64AddLo12
+        | RelocKind::A64Ldst8Lo12
+        | RelocKind::A64Ldst16Lo12
+        | RelocKind::A64Ldst32Lo12
+        | RelocKind::A64Ldst64Lo12
+        | RelocKind::A64Ldst128Lo12 => Some(0),
+        RelocKind::Pc32 if arch == Arch::X86_64 => {
+            let o = off as usize;
+            if o >= 2
+                && o <= sec_bytes.len()
+                && (sec_bytes[o - 1] & 0xc7) == 0x05
+                && sec_bytes[o - 2] == 0x8d
+                && (o < 3 || sec_bytes[o - 3] != 0x0f)
+            {
+                Some(4)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn build_rodata_compact(
+    object: &Object,
+    extra_sections: &[crate::Section],
+    extra_symbols: &[crate::Symbol],
+    borrowed: &[Option<&[u8]>],
+) -> Option<RodataCompact> {
+    let base_secs = object.sections.len();
+    let base_syms = object.symbols.len();
+    let sec_len = base_secs + extra_sections.len();
+    let sym_len = base_syms + extra_symbols.len();
+    let sec_at = |i: usize| -> &crate::Section {
+        if i < base_secs {
+            &object.sections[i]
+        } else {
+            &extra_sections[i - base_secs]
+        }
+    };
+    let sec_bytes = |i: usize| -> &[u8] {
+        if i < borrowed.len()
+            && let Some(slice) = borrowed[i]
+        {
+            return slice;
+        }
+        sec_at(i).bytes.as_slice()
+    };
+    let sym_at = |i: usize| -> &crate::Symbol {
+        if i < base_syms {
+            &object.symbols[i]
+        } else {
+            &extra_symbols[i - base_syms]
+        }
+    };
+    let mut rodata_idx: Option<usize> = None;
+    for (i, sec) in object.sections.iter().enumerate().take(base_secs) {
+        if sec.kind == SectionKind::ReadOnly
+            && sec.name == ".rodata"
+            && sec.relocations.is_empty()
+            && sec.rodata_pieces_valid
+            && sec.rodata_pieces.len() >= 2
+            && borrowed.get(i).and_then(|x| *x).is_none()
+        {
+            rodata_idx = Some(i);
+            break;
+        }
+    }
+    let section_idx = rodata_idx?;
+    let rodata = &object.sections[section_idx];
+    let pieces = &rodata.rodata_pieces;
+    let raw = rodata.bytes.as_slice();
+    let mut prev_end = 0usize;
+    for &(off, len, align) in pieces {
+        if len == 0 || align == 0 || !align.is_power_of_two() {
+            return None;
+        }
+        let start = off as usize;
+        let end = start.checked_add(len as usize)?;
+        if start < prev_end || end > raw.len() {
+            return None;
+        }
+        prev_end = end;
+    }
+    if prev_end != raw.len() {
+        return None;
+    }
+    let orig_offs: Vec<u32> = pieces.iter().map(|&(o, _, _)| o).collect();
+    let mut base_sym: Option<usize> = None;
+    let mut pinned = vec![false; pieces.len()];
+    for i in 0..sym_len {
+        let sym = sym_at(i);
+        if let Definition::Defined {
+            section,
+            offset_bytes,
+            size_bytes,
+        } = sym.definition
+            && section.index() == section_idx
+        {
+            if sym.binding == Binding::Local && offset_bytes == 0 && size_bytes == 0 && sym.name == ".L__rodata" {
+                if base_sym.is_some() {
+                    return None;
+                }
+                base_sym = Some(i);
+                continue;
+            }
+            let off_u32 = u32::try_from(offset_bytes).ok()?;
+            let end = offset_bytes.checked_add(size_bytes)?;
+            let pidx = orig_offs.partition_point(|&o| o <= off_u32);
+            if pidx == 0 {
+                return None;
+            }
+            let (poff, plen, _) = pieces[pidx - 1];
+            if off_u32 < poff || end > u64::from(poff) + u64::from(plen) {
+                return None;
+            }
+            pinned[pidx - 1] = true;
+        }
+    }
+    let base_sym_idx = base_sym?;
+    let arch = object.target.arch();
+    for sidx in 0..sec_len {
+        let sec = sec_at(sidx);
+        if sec.relocations.is_empty() {
+            continue;
+        }
+        let sb = sec_bytes(sidx);
+        for reloc in &sec.relocations {
+            if reloc.symbol.index() != base_sym_idx {
+                continue;
+            }
+            let bias = rodata_reloc_bias(arch, reloc.kind, sb, reloc.offset_bytes)?;
+            let target = reloc.addend.checked_add(bias)?;
+            if target < 0 || (target as usize) >= raw.len() {
+                return None;
+            }
+            let t = target as u32;
+            let pidx = orig_offs.partition_point(|&o| o <= t);
+            if pidx == 0 {
+                return None;
+            }
+            let (poff, plen, _) = pieces[pidx - 1];
+            if t < poff || (t - poff) >= plen {
+                return None;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..pieces.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let pa = pieces[a];
+        let pb = pieces[b];
+        pb.2.cmp(&pa.2).then_with(|| pb.1.cmp(&pa.1)).then_with(|| pa.0.cmp(&pb.0))
+    });
+    let mut new_bytes = Vec::with_capacity(raw.len());
+    let mut new_offs = vec![0u32; pieces.len()];
+    let mut index = RodataSubstrIndex::new();
+    let mut folded = false;
+    for idx in order {
+        let (off, len, align) = pieces[idx];
+        let slice = &raw[off as usize..off as usize + len as usize];
+        let found = if pinned[idx] {
+            None
+        } else if slice.len() >= 4 {
+            index.find(&new_bytes, slice, align)
+        } else {
+            let mask = usize::from(align.max(1) - 1);
+            let limit = new_bytes.len().saturating_sub(slice.len() - 1).min(4096);
+            let mut hit = None;
+            let mut p = 0usize;
+            while p < limit {
+                if (p & mask) == 0 && &new_bytes[p..p + slice.len()] == slice {
+                    hit = Some(p as u32);
+                    break;
+                }
+                p += 1;
+            }
+            hit
+        };
+        if let Some(pos) = found {
+            new_offs[idx] = pos;
+            folded = true;
+        } else {
+            let aligned = align_up(new_bytes.len() as u64, u64::from(align)) as usize;
+            if aligned > new_bytes.len() {
+                new_bytes.resize(aligned, 0);
+            }
+            let pos = new_bytes.len();
+            new_bytes.extend_from_slice(slice);
+            new_offs[idx] = pos as u32;
+            if slice.len() >= 4 {
+                index.index_span(&new_bytes, pos, new_bytes.len());
+            }
+        }
+    }
+    if !folded || new_bytes.len() >= raw.len() {
+        return None;
+    }
+    Some(RodataCompact {
+        section_idx,
+        base_sym_idx,
+        bytes: new_bytes,
+        orig_offs,
+        new_offs,
+    })
 }

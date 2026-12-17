@@ -162,6 +162,7 @@ pub trait CodeGenerator {
 }
 
 static FULL_TIER: AtomicBool = AtomicBool::new(false);
+static HOST_FAST_OPT: AtomicBool = AtomicBool::new(false);
 
 pub fn set_full_tier(full: bool) {
     FULL_TIER.store(full, Ordering::Relaxed);
@@ -169,6 +170,23 @@ pub fn set_full_tier(full: bool) {
 
 pub fn full_tier() -> bool {
     FULL_TIER.load(Ordering::Relaxed)
+}
+
+pub fn set_host_fast_opt(fast: bool) {
+    HOST_FAST_OPT.store(fast, Ordering::Relaxed);
+}
+
+pub fn host_fast_opt() -> bool {
+    HOST_FAST_OPT.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn effective_opt(opt: OptLevel) -> OptLevel {
+    if opt == OptLevel::Speed && host_fast_opt() {
+        OptLevel::Template
+    } else {
+        opt
+    }
 }
 
 #[inline]
@@ -711,10 +729,11 @@ impl X86Generator {
 
     #[inline]
     fn compile_into_slab(&mut self, module: &Module, func: FuncId, opt: OptLevel, slab: &mut CompiledSlab) -> Result<u32, BackendError> {
+        let opt = effective_opt(opt);
         let f = module.func(func);
         let symbol = f.name.as_str();
         let cold = f.cold;
-        let compute_hash = opt != OptLevel::None;
+        let compute_hash = opt.is_optimized();
         if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
             let debug = opt == OptLevel::None;
             if let Ok(res) =
@@ -752,6 +771,7 @@ impl X86Generator {
 
     #[inline]
     fn compile(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        let opt = effective_opt(opt);
         if opt == OptLevel::Template || (opt == OptLevel::None && !full_tier()) {
             let debug = opt == OptLevel::None;
             if let Ok(compiled) =
@@ -853,11 +873,12 @@ impl Aarch64Generator {
 
     #[inline]
     fn compile_into_slab(&mut self, module: &Module, func: FuncId, opt: OptLevel, slab: &mut CompiledSlab) -> Result<u32, BackendError> {
+        let opt = effective_opt(opt);
         let f = module.func(func);
         let symbol = f.name.as_str();
         let cold = f.cold;
         let align = opt.default_function_align(Target::Aarch64Linux);
-        let compute_hash = opt != OptLevel::None;
+        let compute_hash = opt.is_optimized();
         if opt == OptLevel::Template
             && let Some(template) = self.template.as_mut()
             && let Ok(res) = template.compile_into_borrowed(module, func, |code, raw_relocs, cfi| {
@@ -878,6 +899,7 @@ impl Aarch64Generator {
 
     #[inline]
     fn compile(&mut self, module: &Module, func: FuncId, opt: OptLevel) -> Result<CompiledFunction, BackendError> {
+        let opt = effective_opt(opt);
         let templated = match (&mut self.template, opt) {
             (Some(template), OptLevel::Template) => template.compile_function(module, func).ok(),
             _ => None,
@@ -1334,6 +1356,7 @@ fn compile_module_precompiled_mode(
     precompiled: &BTreeMap<String, Precompiled>,
     verify: bool,
 ) -> Result<Vec<u8>, BackendError> {
+    let opt = effective_opt(opt);
     if target == Target::Aarch64Darwin && opt == OptLevel::None && ARM_DARWIN_O0_REFUSE.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(BackendError::Unsupported {
             symbol: String::new(),
@@ -1649,6 +1672,7 @@ fn compile_module_threads_mode(
     verify: bool,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(threads >= 1);
+    let opt = effective_opt(opt);
     if threads == 1 {
         return compile_module_precompiled_mode(module, target, opt, precompiled, verify);
     }
@@ -1757,6 +1781,7 @@ pub fn optimize_module_marked(
     threads: usize,
     after_inline: &mut dyn FnMut(),
 ) -> Result<(), BackendError> {
+    let opt = effective_opt(opt);
     nanorust_ir::verify_module_threads(module, threads).map_err(BackendError::Verify)?;
     if opt.is_optimized() {
         let plan = dedup::dedup_before_opt(module);
@@ -1768,6 +1793,7 @@ pub fn optimize_module_marked(
 }
 
 pub fn optimize_module_unchecked(module: &mut Module, opt: OptLevel, threads: usize, after_inline: &mut dyn FnMut()) {
+    let opt = effective_opt(opt);
     if opt.is_optimized() {
         let plan = dedup::dedup_before_opt(module);
         run_optimizer_threads_marked(module, opt, threads, after_inline);
@@ -1784,6 +1810,7 @@ pub fn compile_module_in_place(
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(threads >= 1);
+    let opt = effective_opt(opt);
     let stats = stats_enabled();
     let t0 = stats.then(Instant::now);
     if verify {
@@ -1852,6 +1879,7 @@ pub fn generate_module_threads(
     precompiled: &BTreeMap<String, Precompiled>,
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
+    let opt = effective_opt(opt);
     let (mut slabs, map) = generate_slabs_threads(module, target, opt, threads)?;
     let res = write_object_core(
         module,
@@ -2055,6 +2083,7 @@ fn compile_module_inner(
     generator: &mut dyn CodeGenerator,
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
+    let opt = effective_opt(opt);
     verify_module(module).map_err(BackendError::Verify)?;
     let optimized;
     let module = if opt.is_optimized() {
@@ -2626,6 +2655,7 @@ pub fn write_object_owned_for_opt(
     opt: OptLevel,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
+    let opt = effective_opt(opt);
     write_object_core(
         module,
         target,
@@ -2671,6 +2701,7 @@ pub fn write_object_for_opt(
     opt: OptLevel,
     extra: &[(&str, &[u8])],
 ) -> Result<Vec<u8>, BackendError> {
+    let opt = effective_opt(opt);
     write_object_core(
         module,
         target,

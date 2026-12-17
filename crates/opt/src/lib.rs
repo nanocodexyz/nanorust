@@ -420,10 +420,13 @@ fn early(
     }
     if dirty && branchy(body) && (!module.func(func).cold || body.blocks.len() <= 64) {
         cfgopt::mark_cold_with_flags(module, body, cold_funcs);
-        if profile.is_size() {
-            cfgopt::run_for_size(module, body, noalias);
+        let cfg_changed = if profile.is_size() {
+            cfgopt::run_for_size(module, body, noalias)
         } else {
-            step(module, body, Pass::Cfg, observer, noalias);
+            step(module, body, Pass::Cfg, observer, noalias)
+        };
+        if cfg_changed && step(module, body, Pass::Fold, observer, noalias) {
+            step(module, body, Pass::Dce, observer, noalias);
         }
     }
     if branchy(body) && escape_nc.has_alloc_call_fast(module, body) && (!module.func(func).cold || body.blocks.len() <= 64) {
@@ -621,6 +624,11 @@ fn late(
     let mut cyc = has_cycle(body);
     let mut ran_thread_cleanup = false;
     let mut loop_changed = false;
+    if is_cold && cyc && step_ro(module, body, Pass::Fill, observer, noalias, readonly) {
+        changed = true;
+        loop_changed = true;
+        cyc = has_cycle(body);
+    }
     if !is_cold {
         let byte_loop_max = if size_opt { 32 } else { memcmp::BYTE_LOOP_MAX_BYTES };
         if cyc {
@@ -931,6 +939,14 @@ fn late(
                 step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+        }
+        if has_cycle(body) && step_ro(module, body, Pass::Fill, observer, noalias, readonly) {
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            if size_opt {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+            }
         }
         if !is_cold && !size_opt && has_cycle(body) && unroll::run_fixed(body) {
             early(

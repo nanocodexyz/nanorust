@@ -1,11 +1,11 @@
 use crate::emit::{EmitScratch, Frame, STACK_ALIGN_BYTES, emit_function};
 use crate::encode::{Encoder, RelocKind};
-use crate::inst::{AluOp, Label};
+use crate::inst::{AluOp, Label, ShiftOp};
 use crate::lower::{
     ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, XMM_COUNT, callee_saved_for, classify_params, classify_returns,
     int_arg_regs_for, unsupported,
 };
-use crate::minst::{Amode, LANDING_PAD_NONE, MInst};
+use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
 use crate::regs::{Cond, Width};
@@ -270,6 +270,14 @@ struct PeepholeScratch {
     local_last_use: Vec<u32>,
     local_seen: Vec<u32>,
     block_loop_hdr: Vec<u32>,
+    zext_bits: Vec<u8>,
+    zext_copies: Vec<(u32, u32)>,
+    zext_in_edges: Vec<u32>,
+    ssa_def_blk: Vec<u32>,
+    ssa_def_pos: Vec<u32>,
+    ssa_def_cnt: Vec<u8>,
+    ssa_subst: Vec<u32>,
+    ssa_used_before: Vec<u32>,
 }
 
 impl PeepholeScratch {
@@ -596,6 +604,509 @@ enum MemWriteKind {
     SafeLocal,
     ParamBase(nanorust_codegen::VReg),
     Unknown,
+}
+
+fn width_bits(width: Width) -> u8 {
+    match width {
+        Width::W8 => 8,
+        Width::W16 => 16,
+        Width::W32 => 32,
+        Width::W64 => 64,
+    }
+}
+
+fn eliminate_redundant_zext(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
+    let vreg_count = func.vreg_classes.len();
+    if vreg_count == 0 || func.insts.is_empty() {
+        return;
+    }
+    let has_zext = func.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            MInst::Extend {
+                signed: false,
+                from: Width::W8 | Width::W16 | Width::W32,
+                src: Reg::Virtual(_),
+                ..
+            }
+        )
+    });
+    if !has_zext {
+        return;
+    }
+    ps.zext_bits.clear();
+    ps.zext_bits.resize(vreg_count, 0);
+    ps.zext_copies.clear();
+    let block_count = func.blocks.len();
+    ps.zext_in_edges.clear();
+    ps.zext_in_edges.resize(block_count, 0);
+    for b in 0..block_count as u32 {
+        for edge in func.block_edges(b) {
+            ps.zext_in_edges[edge.block as usize] = ps.zext_in_edges[edge.block as usize].saturating_add(1);
+        }
+    }
+    for &p in func.block_params(0) {
+        ps.zext_bits[p.index()] = 64;
+    }
+    for b in 1..block_count {
+        if ps.zext_in_edges[b] == 0 {
+            for &p in func.block_params(b as u32) {
+                ps.zext_bits[p.index()] = 64;
+            }
+        }
+    }
+    for inst in &func.insts {
+        match *inst {
+            MInst::Load {
+                width,
+                extend,
+                dst: Reg::Virtual(d),
+                ..
+            } => {
+                let bits = if extend != Extend::Sign { width_bits(width) } else { 64 };
+                let slot = &mut ps.zext_bits[d.index()];
+                if bits > *slot {
+                    *slot = bits;
+                }
+            }
+            MInst::Extend {
+                signed: false,
+                from,
+                dst: Reg::Virtual(d),
+                ..
+            } => {
+                let bits = width_bits(from);
+                let slot = &mut ps.zext_bits[d.index()];
+                if bits > *slot {
+                    *slot = bits;
+                }
+            }
+            MInst::MovImm {
+                width,
+                dst: Reg::Virtual(d),
+                imm,
+            } => {
+                let v = if width == Width::W32 { u64::from(imm as u32) } else { imm as u64 };
+                let bits = if v <= 0xff {
+                    8
+                } else if v <= 0xffff {
+                    16
+                } else if v <= 0xffff_ffff {
+                    32
+                } else {
+                    64
+                };
+                let slot = &mut ps.zext_bits[d.index()];
+                if bits > *slot {
+                    *slot = bits;
+                }
+            }
+            MInst::Lea32 { dst: Reg::Virtual(d), .. } => {
+                let slot = &mut ps.zext_bits[d.index()];
+                if 32 > *slot {
+                    *slot = 32;
+                }
+            }
+            MInst::AluImm { op: AluOp::Cmp, .. } | MInst::Alu { op: AluOp::Cmp, .. } | MInst::AluMem { op: AluOp::Cmp, .. } => {}
+            MInst::AluImm {
+                op: AluOp::And,
+                width: width @ (Width::W32 | Width::W64),
+                dst: Reg::Virtual(d),
+                imm,
+            } => {
+                let bits = if imm >= 0 {
+                    if imm <= 0xff {
+                        8
+                    } else if imm <= 0xffff {
+                        16
+                    } else {
+                        32
+                    }
+                } else if width == Width::W32 {
+                    32
+                } else {
+                    64
+                };
+                let slot = &mut ps.zext_bits[d.index()];
+                if bits > *slot {
+                    *slot = bits;
+                }
+            }
+            MInst::Alu {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::AluImm {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::AluMem {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::ShiftCl {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::BitScan {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::Imul {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::ImulImm {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::ImulMem {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::ImulMemImm {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::Unary {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::Bswap {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+            }
+            | MInst::DoubleShift {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::DoubleShiftCl {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            } => {
+                let slot = &mut ps.zext_bits[d.index()];
+                if 32 > *slot {
+                    *slot = 32;
+                }
+            }
+            MInst::Shift {
+                op,
+                width,
+                dst: Reg::Virtual(d),
+                amount,
+            } => {
+                let bits = match (op, width) {
+                    (ShiftOp::Shr, Width::W32) if (amount & 31) != 0 => {
+                        let rem = 32u8.saturating_sub(amount & 31);
+                        if rem <= 8 {
+                            8
+                        } else if rem <= 16 {
+                            16
+                        } else {
+                            32
+                        }
+                    }
+                    (ShiftOp::Shr, Width::W64) if (amount & 63) != 0 => {
+                        let rem = 64u8.saturating_sub(amount & 63);
+                        if rem <= 8 {
+                            8
+                        } else if rem <= 16 {
+                            16
+                        } else if rem <= 32 {
+                            32
+                        } else {
+                            64
+                        }
+                    }
+                    (_, Width::W32) => 32,
+                    _ => 64,
+                };
+                let slot = &mut ps.zext_bits[d.index()];
+                if bits > *slot {
+                    *slot = bits;
+                }
+            }
+            MInst::Copy {
+                class: RegClass::Int,
+                dst: Reg::Virtual(d),
+                src: Reg::Virtual(s),
+            } => {
+                ps.zext_copies.push((d.0, s.0));
+            }
+            _ => {
+                ps.ops.clear();
+                inst.collect_operands(&mut ps.ops);
+                for k in 0..ps.ops.len() {
+                    let op = ps.ops[k];
+                    if op.kind != OperandKind::Use
+                        && let Reg::Virtual(v) = op.reg
+                    {
+                        ps.zext_bits[v.index()] = 64;
+                    }
+                }
+            }
+        }
+    }
+    let has_edges = block_count > 1 && !func.edge_args.is_empty();
+    let mut converged = false;
+    for _ in 0..32 {
+        let mut changed = false;
+        for &(d, s) in &ps.zext_copies {
+            let sb = ps.zext_bits[s as usize];
+            let db = &mut ps.zext_bits[d as usize];
+            if sb > *db {
+                *db = sb;
+                changed = true;
+            }
+        }
+        if has_edges {
+            for b in 0..block_count as u32 {
+                for edge in func.block_edges(b) {
+                    let params = func.block_params(edge.block);
+                    if params.is_empty() {
+                        continue;
+                    }
+                    for (param, arg) in params.iter().zip(func.edge_args_of(edge)) {
+                        let ab = ps.zext_bits[arg.index()];
+                        let pb = &mut ps.zext_bits[param.index()];
+                        if ab > *pb {
+                            *pb = ab;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return;
+    }
+    for b in &mut ps.zext_bits {
+        if *b == 0 {
+            *b = 64;
+        }
+    }
+    for inst in &mut func.insts {
+        if let MInst::Extend {
+            signed: false,
+            from: from @ (Width::W8 | Width::W16 | Width::W32),
+            dst,
+            src: Reg::Virtual(sv),
+            ..
+        } = *inst
+            && ps.zext_bits[sv.index()] <= width_bits(from)
+        {
+            *inst = MInst::Copy {
+                class: RegClass::Int,
+                dst,
+                src: Reg::Virtual(sv),
+            };
+        }
+    }
+}
+
+fn propagate_ssa_copies(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
+    let vreg_count = func.vreg_classes.len();
+    let block_count = func.blocks.len();
+    if vreg_count == 0 || block_count == 0 || func.insts.is_empty() {
+        return;
+    }
+    let has_vcopy = func.insts.iter().any(|inst| {
+        matches!(
+            inst,
+            MInst::Copy {
+                dst: Reg::Virtual(d),
+                src: Reg::Virtual(s),
+                ..
+            } if d != s
+        )
+    });
+    if !has_vcopy {
+        return;
+    }
+    const NO_BLK: u32 = u32::MAX;
+    ps.ssa_def_blk.clear();
+    ps.ssa_def_blk.resize(vreg_count, NO_BLK);
+    ps.ssa_def_pos.clear();
+    ps.ssa_def_pos.resize(vreg_count, 0);
+    ps.ssa_def_cnt.clear();
+    ps.ssa_def_cnt.resize(vreg_count, 0);
+    ps.ssa_used_before.clear();
+    ps.ssa_used_before.resize(vreg_count, u32::MAX);
+    let mut entry_has_in_edge = false;
+    for b in 0..block_count as u32 {
+        for edge in func.block_edges(b) {
+            if edge.block == 0 {
+                entry_has_in_edge = true;
+            }
+        }
+        for &p in func.block_params(b) {
+            let vi = p.index();
+            ps.ssa_def_cnt[vi] = ps.ssa_def_cnt[vi].saturating_add(1);
+            ps.ssa_def_blk[vi] = b;
+            ps.ssa_def_pos[vi] = 0;
+        }
+    }
+    for b in 0..block_count {
+        let start = func.blocks[b].insts_start as usize;
+        let end = func.blocks[b].insts_end as usize;
+        for (off, inst) in func.insts[start..end].iter().enumerate() {
+            ps.ops.clear();
+            inst.collect_operands(&mut ps.ops);
+            let rel_pos = off as u32 + 1;
+            for k in 0..ps.ops.len() {
+                let op = ps.ops[k];
+                if let Reg::Virtual(v) = op.reg {
+                    let vi = v.index();
+                    match op.kind {
+                        OperandKind::Use => {
+                            if ps.ssa_def_blk[vi] == b as u32 && rel_pos < ps.ssa_used_before[vi] {
+                                ps.ssa_used_before[vi] = rel_pos;
+                            } else if ps.ssa_def_blk[vi] == NO_BLK {
+                                ps.ssa_used_before[vi] = 0;
+                            }
+                        }
+                        OperandKind::Def => {
+                            ps.ssa_def_cnt[vi] = ps.ssa_def_cnt[vi].saturating_add(1);
+                            ps.ssa_def_blk[vi] = b as u32;
+                            ps.ssa_def_pos[vi] = rel_pos;
+                        }
+                        OperandKind::Mod => {
+                            ps.ssa_def_cnt[vi] = ps.ssa_def_cnt[vi].saturating_add(2);
+                            ps.ssa_def_blk[vi] = b as u32;
+                            ps.ssa_def_pos[vi] = rel_pos;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ps.ssa_subst.clear();
+    ps.ssa_subst.reserve(vreg_count);
+    for i in 0..vreg_count {
+        ps.ssa_subst.push(i as u32);
+    }
+    let mut any_subst = false;
+    for b in 0..block_count {
+        let start = func.blocks[b].insts_start as usize;
+        let end = func.blocks[b].insts_end as usize;
+        let mut last_unwind_pos = 0u32;
+        for (off, inst) in func.insts[start..end].iter().enumerate() {
+            let rel_pos = off as u32 + 1;
+            if let MInst::Call { landing_pad, .. } = *inst
+                && landing_pad != LANDING_PAD_NONE
+            {
+                last_unwind_pos = rel_pos;
+                continue;
+            }
+            if let MInst::Copy {
+                class,
+                dst: Reg::Virtual(d),
+                src: Reg::Virtual(s),
+            } = *inst
+                && d != s
+            {
+                let di = d.index();
+                let si = s.index();
+                if ps.ssa_def_cnt[di] == 1
+                    && ps.ssa_def_cnt[si] == 1
+                    && func.vreg_classes[di] == class
+                    && func.vreg_classes[si] == class
+                    && ps.ssa_used_before[di] >= rel_pos
+                {
+                    let same_block =
+                        ps.ssa_def_blk[si] == b as u32 && ps.ssa_def_pos[si] < rel_pos && last_unwind_pos <= ps.ssa_def_pos[si];
+                    let entry_def = !entry_has_in_edge && ps.ssa_def_blk[si] == 0;
+                    if same_block || entry_def {
+                        let mut root = s.0;
+                        let mut steps = 0u32;
+                        while ps.ssa_subst[root as usize] != root && steps < 32 {
+                            root = ps.ssa_subst[root as usize];
+                            steps += 1;
+                        }
+                        if root != d.0 {
+                            ps.ssa_subst[di] = root;
+                            any_subst = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !any_subst {
+        return;
+    }
+    for i in 0..vreg_count {
+        let mut cur = ps.ssa_subst[i];
+        let mut steps = 0u32;
+        while ps.ssa_subst[cur as usize] != cur && steps < 32 {
+            cur = ps.ssa_subst[cur as usize];
+            steps += 1;
+        }
+        ps.ssa_subst[i] = cur;
+    }
+    let mut any_dead = false;
+    ps.reset(vreg_count, func.insts.len());
+    for (idx, inst) in func.insts.iter_mut().enumerate() {
+        if let MInst::Copy { dst: Reg::Virtual(d), .. } = *inst
+            && ps.ssa_subst[d.index()] != d.0
+        {
+            ps.mark_dead(idx);
+            any_dead = true;
+            continue;
+        }
+        inst.visit(&mut |reg, kind| {
+            if kind == OperandKind::Use
+                && let Reg::Virtual(v) = *reg
+            {
+                let repl = ps.ssa_subst[v.index()];
+                if repl != v.0 {
+                    *reg = Reg::Virtual(nanorust_codegen::VReg(repl));
+                }
+            }
+        });
+    }
+    for arg in &mut func.edge_args {
+        let repl = ps.ssa_subst[arg.index()];
+        if repl != arg.0 {
+            *arg = nanorust_codegen::VReg(repl);
+        }
+    }
+    if !any_dead {
+        return;
+    }
+    let mut write = 0usize;
+    for block in &mut func.blocks {
+        let old_start = block.insts_start as usize;
+        let old_end = block.insts_end as usize;
+        block.insts_start = write as u32;
+        for read in old_start..old_end {
+            if !ps.is_dead(read) {
+                if write != read {
+                    func.insts[write] = func.insts[read];
+                }
+                write += 1;
+            }
+        }
+        block.insts_end = write as u32;
+    }
+    func.insts.truncate(write);
 }
 
 fn classify_mem_write(
@@ -3659,6 +4170,8 @@ impl Compiler {
         }
         if !use_local {
             peephole_minst(&mut lowered.func, &mut s.peephole_scratch);
+            eliminate_redundant_zext(&mut lowered.func, &mut s.peephole_scratch);
+            propagate_ssa_copies(&mut lowered.func, &mut s.peephole_scratch);
             if stencil.is_none() {
                 eliminate_dead_sret_stores(
                     &mut lowered.func,

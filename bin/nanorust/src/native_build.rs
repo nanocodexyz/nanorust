@@ -1854,28 +1854,125 @@ fn standalone_sysroot() -> SysrootPaths {
     }
 }
 
+fn extract_std_disambiguator(bytes: &[u8]) -> Option<String> {
+    for prefix in [
+        b"_RNvNtNtCs".as_slice(),
+        b"_RNvNvNtCs".as_slice(),
+        b"_RNvNtCs".as_slice(),
+        b"_RNvCs".as_slice(),
+    ] {
+        let mut from = 0usize;
+        while let Some(rel) = bytes[from..].windows(prefix.len()).position(|w| w == prefix) {
+            let tag_start = from + rel + prefix.len();
+            let mut tag_end = tag_start;
+            while tag_end < bytes.len() && bytes[tag_end].is_ascii_alphanumeric() && tag_end - tag_start <= 20 {
+                tag_end += 1;
+            }
+            if tag_end > tag_start
+                && bytes[tag_end..].starts_with(b"_3std")
+                && let Ok(tag) = std::str::from_utf8(&bytes[tag_start..tag_end])
+            {
+                return Some(tag.to_string());
+            }
+            from = tag_start;
+        }
+    }
+    None
+}
+
+fn nrx_dir_std_disambiguator(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let std_nrx = entries.flatten().map(|e| e.path()).find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| (n.starts_with("std-") || n == "std.nrx") && n.ends_with(".nrx"))
+    })?;
+    let bytes = fs::read(std_nrx).ok()?;
+    extract_std_disambiguator(&bytes)
+}
+
 fn discover_sysroot(opts: &NativeOpts, config: &Config) -> Result<SysrootPaths, String> {
     if opts.standalone {
         return Ok(standalone_sysroot());
     }
     let host = invocation::host_triple();
-    let Some(lib_dir) = find_sysroot_lib_dir(opts.sysroot.as_deref(), host) else {
+    let lib_dirs = find_sysroot_lib_dirs(opts.sysroot.as_deref(), host);
+    if lib_dirs.is_empty() {
         if opts.sysroot.is_some() {
             return Err("cannot locate Rust sysroot lib directory at specified --sysroot path".to_string());
         }
         return Ok(standalone_sysroot());
-    };
-    let Some(nrx_dir) = find_sysroot_nrx_dir(opts.sysroot_nrx.as_deref(), config) else {
+    }
+    let nrx_dirs = find_sysroot_nrx_dirs(opts.sysroot_nrx.as_deref(), config);
+    if nrx_dirs.is_empty() {
         if opts.sysroot_nrx.is_some() {
             return Err("cannot locate sysroot .nrx export directory at specified --sysroot-nrx path".to_string());
         }
         return Ok(standalone_sysroot());
-    };
-    let rlibs = ordered_sysroot_rlibs(&lib_dir);
-    if rlibs.is_empty() {
-        return Ok(standalone_sysroot());
     }
-    let (alloc_prefix, catch_unwind_cleanup) = load_or_discover_std_symbols(&lib_dir, &config.home);
+    let nrx_tags: Vec<(PathBuf, Option<String>)> = nrx_dirs
+        .into_iter()
+        .map(|d| {
+            let tag = nrx_dir_std_disambiguator(&d);
+            (d, tag)
+        })
+        .collect();
+    struct SysrootCandidate {
+        lib_dir: PathBuf,
+        nrx_dir: PathBuf,
+        rlibs: Vec<PathBuf>,
+        alloc_prefix: Option<String>,
+        catch_unwind_cleanup: Option<String>,
+    }
+    let mut first_valid: Option<SysrootCandidate> = None;
+    let mut chosen: Option<SysrootCandidate> = None;
+    for lib_dir in &lib_dirs {
+        let rlibs = ordered_sysroot_rlibs(lib_dir);
+        if rlibs.is_empty() {
+            continue;
+        }
+        let (alloc_prefix, catch_unwind_cleanup) = load_or_discover_std_symbols(lib_dir, &config.home);
+        let lib_tag = catch_unwind_cleanup
+            .as_deref()
+            .and_then(|s| extract_std_disambiguator(s.as_bytes()));
+        if first_valid.is_none() {
+            first_valid = Some(SysrootCandidate {
+                lib_dir: lib_dir.clone(),
+                nrx_dir: nrx_tags[0].0.clone(),
+                rlibs: rlibs.clone(),
+                alloc_prefix: alloc_prefix.clone(),
+                catch_unwind_cleanup: catch_unwind_cleanup.clone(),
+            });
+        }
+        if let Some(ref ltag) = lib_tag
+            && let Some((ndir, _)) = nrx_tags.iter().find(|(_, ntag)| ntag.as_deref() == Some(ltag.as_str()))
+        {
+            chosen = Some(SysrootCandidate {
+                lib_dir: lib_dir.clone(),
+                nrx_dir: ndir.clone(),
+                rlibs,
+                alloc_prefix,
+                catch_unwind_cleanup,
+            });
+            break;
+        }
+    }
+    let Some(SysrootCandidate {
+        lib_dir,
+        nrx_dir,
+        rlibs,
+        alloc_prefix,
+        catch_unwind_cleanup,
+    }) = chosen.or_else(|| {
+        if opts.sysroot.is_none() && opts.sysroot_nrx.is_none() && nrx_tags.iter().any(|(_, t)| t.is_some()) {
+            None
+        } else {
+            first_valid
+        }
+    })
+    else {
+        return Ok(standalone_sysroot());
+    };
     Ok(SysrootPaths {
         standalone: false,
         lib_dir,
@@ -1958,7 +2055,7 @@ fn load_or_discover_std_symbols(syslib: &Path, home: &Path) -> (Option<String>, 
     (alloc, cleanup)
 }
 
-fn find_sysroot_lib_dir(explicit: Option<&Path>, host: &str) -> Option<PathBuf> {
+fn find_sysroot_lib_dirs(explicit: Option<&Path>, host: &str) -> Vec<PathBuf> {
     let resolve_candidate = |p: &Path| -> Option<PathBuf> {
         if has_libstd_rlib(p) {
             return Some(p.to_path_buf());
@@ -1969,46 +2066,65 @@ fn find_sysroot_lib_dir(explicit: Option<&Path>, host: &str) -> Option<PathBuf> 
         }
         None
     };
-    if let Some(p) = explicit
-        && let Some(found) = resolve_candidate(p)
-    {
-        return Some(found);
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    if let Some(p) = explicit {
+        if let Some(found) = resolve_candidate(p) {
+            push_unique(found);
+        }
+        return out;
     }
+    let mut tc_dirs: Vec<PathBuf> = Vec::new();
     for var in ["NANORUST_SYSROOT", "NANORUST_CACHED_SYSROOT"] {
         if let Ok(val) = env::var(var)
             && !val.is_empty()
-            && let Some(found) = resolve_candidate(Path::new(&val))
         {
-            return Some(found);
+            let raw = Path::new(&val);
+            if let Some(found) = resolve_candidate(raw) {
+                push_unique(found);
+            }
+            for anc in raw.ancestors() {
+                if anc.file_name().and_then(|n| n.to_str()) == Some("toolchains") {
+                    tc_dirs.push(anc.to_path_buf());
+                    break;
+                }
+            }
         }
     }
-    let mut rustup_homes: Vec<PathBuf> = Vec::new();
     if let Ok(rh) = env::var("RUSTUP_HOME")
         && !rh.is_empty()
     {
-        rustup_homes.push(PathBuf::from(rh));
+        tc_dirs.push(PathBuf::from(rh).join("toolchains"));
     }
     if let Ok(home) = env::var("HOME") {
-        rustup_homes.push(PathBuf::from(home).join(".rustup"));
+        tc_dirs.push(PathBuf::from(home).join(".rustup").join("toolchains"));
     }
-    rustup_homes.push(PathBuf::from("/opt/hand-tools/.rustup"));
-    for rh in rustup_homes {
-        let tc_dir = rh.join("toolchains");
+    tc_dirs.push(PathBuf::from("/opt/hand-tools/.rustup/toolchains"));
+    let mut visited_tc: HashSet<PathBuf> = HashSet::new();
+    for tc_dir in tc_dirs {
+        if !visited_tc.insert(tc_dir.clone()) {
+            continue;
+        }
         let pinned = tc_dir.join(format!("{}-{host}", crate::config::PINNED_TOOLCHAIN));
         if let Some(found) = resolve_candidate(&pinned) {
-            return Some(found);
+            push_unique(found);
         }
         if let Ok(entries) = fs::read_dir(&tc_dir) {
             let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             dirs.sort();
             for d in dirs.into_iter().rev() {
                 if let Some(found) = resolve_candidate(&d) {
-                    return Some(found);
+                    push_unique(found);
                 }
             }
         }
     }
-    None
+    out
 }
 
 fn has_libstd_rlib(dir: &Path) -> bool {
@@ -2022,7 +2138,7 @@ fn has_libstd_rlib(dir: &Path) -> bool {
     })
 }
 
-fn find_sysroot_nrx_dir(explicit: Option<&Path>, config: &Config) -> Option<PathBuf> {
+fn find_sysroot_nrx_dirs(explicit: Option<&Path>, config: &Config) -> Vec<PathBuf> {
     let has_core_std = |dir: &Path| -> bool {
         let Ok(entries) = fs::read_dir(dir) else {
             return false;
@@ -2043,40 +2159,49 @@ fn find_sysroot_nrx_dir(explicit: Option<&Path>, config: &Config) -> Option<Path
         }
         has_core && has_std
     };
-    if let Some(p) = explicit
-        && has_core_std(p)
-    {
-        return Some(p.to_path_buf());
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    if let Some(p) = explicit {
+        if has_core_std(p) {
+            push_unique(p.to_path_buf());
+        }
+        return out;
     }
     if let Ok(val) = env::var("NANORUST_SYSROOT_NRX")
         && !val.is_empty()
     {
         let p = PathBuf::from(val);
         if has_core_std(&p) {
-            return Some(p);
+            push_unique(p);
         }
     }
-    let base = config.home.join("sysroot-export");
-    if let Ok(entries) = fs::read_dir(&base) {
-        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| has_core_std(p)).collect();
-        dirs.sort();
-        if let Some(last) = dirs.pop() {
-            return Some(last);
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        let fallback = PathBuf::from(home).join(".nanorust").join("sysroot-export");
-        if fallback != base
-            && let Ok(entries) = fs::read_dir(&fallback)
-        {
+    let mut push_base = |base: &Path| {
+        if let Ok(entries) = fs::read_dir(base) {
             let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| has_core_std(p)).collect();
             dirs.sort();
-            if let Some(last) = dirs.pop() {
-                return Some(last);
+            for d in dirs.into_iter().rev() {
+                push_unique(d);
             }
         }
+    };
+    let base = config.home.join("sysroot-export");
+    push_base(&base);
+    if let Ok(home) = env::var("HOME") {
+        let fallback = PathBuf::from(home).join(".nanorust").join("sysroot-export");
+        if fallback != base {
+            push_base(&fallback);
+        }
     }
-    None
+    out
+}
+
+fn find_sysroot_nrx_dir(explicit: Option<&Path>, config: &Config) -> Option<PathBuf> {
+    find_sysroot_nrx_dirs(explicit, config).into_iter().next()
 }
 
 fn load_nrx_dir(dir: &Path) -> Result<Vec<&'static [u8]>, String> {

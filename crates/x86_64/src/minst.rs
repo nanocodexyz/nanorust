@@ -1972,6 +1972,7 @@ impl MachInst for MInst {
                 | MInst::Lea {
                     dst: Reg::Virtual(_),
                     src: Amode::Slot { .. }
+                        | Amode::Label { .. }
                         | Amode::Symbol {
                             access: SymbolAccess::Direct,
                             ..
