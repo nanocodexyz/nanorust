@@ -12,7 +12,7 @@ use std::time::Instant;
 
 const BIN_MAGIC: &[u8; 8] = b"NRU2\0\0\0\0";
 const IDX_MAGIC: &[u8; 8] = b"NRI1\0\0\0\0";
-pub const DROPPED: [&str; 13] = [
+pub const DROPPED: [&str; 14] = [
     "NANORUST_UNITS_DIR",
     "NANORUST_BUILD_LOG",
     "CARGO_MAKEFLAGS",
@@ -26,6 +26,7 @@ pub const DROPPED: [&str; 13] = [
     "NANORUST_CACHED_LINKER_ID",
     "NANORUST_DRIVER_RETRY",
     "NANORUST_RETRY_LLVM_CRATES",
+    "NANORUST_RECORD_SPOOL",
 ];
 pub const JOBS_MAX: usize = 256;
 
@@ -695,55 +696,100 @@ fn metadata_artifact(unit: &Unit, line: &[u8]) -> bool {
         .any(|output| output.ends_with(".rmeta") && resolve(output, &unit.cwd) == resolved)
 }
 
-fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, String)], on_metadata: &dyn Fn()) -> Option<i32> {
-    for out in &unit.outputs {
-        if let Ok(meta) = fs::metadata(out)
-            && meta.nlink() > 1
-        {
-            let _ = fs::remove_file(out);
-        }
-    }
-    let mut cold_tried = false;
-    if unit.argv.len() >= 2
-        && let Ok(invocation) = nanorust::invocation::parse(&unit.argv[1..])
-        && invocation.generates_code()
-    {
+struct DirectRunCtx {
+    no_store: bool,
+    config: crate::config::Config,
+    rustc: Option<String>,
+    toolchain: Option<crate::toolchain::Toolchain>,
+    backend_argument: Option<String>,
+    cached_env: Vec<(String, String)>,
+    spool_dir: Option<PathBuf>,
+}
+
+impl DirectRunCtx {
+    fn build(plan: &Plan, units: &Units, log: &Path, spool_dir: Option<PathBuf>) -> Self {
         let mut config = crate::config::Config::from_env();
         config.build_log = Some(log.to_path_buf());
-        let skip_large_cold_front = !config.no_rustc
-            && !config.trace_rustc
-            && !config.cold_front
-            && invocation.incremental.is_some()
-            && invocation.externs.len() >= crate::wrapper::SMALL_CRATE_EXTERNS_MAX;
-        if skip_large_cold_front {
-            cold_tried = true;
-        } else if crate::wrapper::should_try_cold_front(&config, &invocation) {
-            cold_tried = true;
-            match crate::wrapper::try_cold_front(&config, &invocation, &unit.argv[1..], &unit.cwd, &unit.argv[0]) {
-                crate::wrapper::ColdFrontOutcome::Compiled {
-                    elapsed_ms,
-                    bodies,
-                    lowered,
-                    monomorphized,
-                    ..
-                } => {
-                    let detail = format!("cold-front bodies={bodies} lowered={lowered} mono={monomorphized}");
-                    crate::wrapper::log_event_backend(&config, None, "direct", &invocation.crate_name, "cold-front", elapsed_ms, &detail);
-                    return None;
-                }
-                crate::wrapper::ColdFrontOutcome::Skipped {
-                    crate_name,
-                    source,
-                    reason,
-                } => {
-                    crate::wrapper::enforce_rustc_policy(&config, &crate_name, &source, &reason);
-                }
+        if plan.llvm {
+            config.mode = nanorust::policy::Mode::Llvm;
+        }
+        if plan.no_store {
+            config.store = None;
+        }
+        let rustc = units.units.iter().find_map(|u| u.argv.first().cloned());
+        let toolchain = rustc
+            .as_deref()
+            .and_then(|r| crate::toolchain::identify(&config.home, Path::new(r)).ok());
+        let store = (!plan.no_store)
+            .then_some(config.store.as_deref())
+            .flatten()
+            .and_then(|root| crate::store::Store::open(root).ok());
+        let backend_argument = config
+            .backend
+            .as_deref()
+            .map(|path| crate::toolchain::backend_argument(store.as_ref(), toolchain.as_ref(), path));
+        let mut cached_env = Vec::new();
+        if let (Some(r), Some(tc)) = (&rustc, &toolchain) {
+            cached_env.push(("NANORUST_CACHED_RUSTC".to_string(), r.clone()));
+            cached_env.push(("NANORUST_CACHED_SYSROOT".to_string(), tc.sysroot.clone()));
+            cached_env.push(("NANORUST_CACHED_VERSION".to_string(), tc.version.clone()));
+        }
+        if let Some(st) = store.as_ref() {
+            if let Some(backend) = &config.backend
+                && let Ok(digest) = st.file_digest(backend)
+            {
+                cached_env.push(("NANORUST_CACHED_BACKEND_PATH".to_string(), backend.to_string_lossy().into_owned()));
+                cached_env.push(("NANORUST_CACHED_BACKEND_DIGEST".to_string(), digest.hex()));
+            }
+            if let Ok(linker_id) = crate::toolchain::linker_identity(st, None) {
+                cached_env.push(("NANORUST_CACHED_LINKER_KEY".to_string(), "cc".to_string()));
+                cached_env.push(("NANORUST_CACHED_LINKER_ID".to_string(), linker_id));
             }
         }
+        Self {
+            no_store: plan.no_store || config.store.is_none(),
+            config,
+            rustc,
+            toolchain,
+            backend_argument,
+            cached_env,
+            spool_dir,
+        }
     }
-    let mut command = Command::new(wrapper);
+}
+
+fn try_run_rustc_direct(
+    unit: &Unit,
+    invocation: &nanorust::invocation::Invocation,
+    ctx: &DirectRunCtx,
+    log: &Path,
+    driver_env: &[(String, String)],
+    skip_api_digest: bool,
+    on_metadata: &dyn Fn(),
+) -> Option<Option<i32>> {
+    if !ctx.no_store || ctx.config.no_rustc || ctx.config.trace_rustc || unit.argv.len() < 2 {
+        return None;
+    }
+    if ctx.rustc.as_deref() != Some(unit.argv[0].as_str()) {
+        return None;
+    }
+    let tc = ctx.toolchain.as_ref()?;
+    let crate::wrapper::DirectRustcExtra {
+        extra,
+        extra_env,
+        backend: backend_kind,
+        strip_lto,
+    } = crate::wrapper::direct_rustc_extra(&ctx.config, tc, invocation, ctx.backend_argument.as_deref())?;
+    let start = Instant::now();
+    let mut command = Command::new(&unit.argv[0]);
+    if strip_lto && backend_kind == nanorust::key::Backend::Llvm {
+        let stripped = nanorust::invocation::without_lto(&unit.argv[1..]);
+        command.args(&stripped);
+    } else {
+        command.args(&unit.argv[1..]);
+    }
     command
-        .args(&unit.argv)
+        .args(&extra)
         .current_dir(&unit.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
@@ -760,6 +806,155 @@ fn run_unit(unit: &Unit, wrapper: &str, log: &Path, driver_env: &[(String, Strin
         || std::env::var_os("NANORUST_EXPORT").is_some_and(|value| !value.is_empty());
     if !has_export_env {
         command.env("NANORUST_EXPORT", "").env_remove("NANORUST_EXPORT_EXTERN");
+    }
+    if skip_api_digest && std::env::var_os("NANORUST_API_DIGEST").is_none() {
+        command.env("NANORUST_API_DIGEST", "0");
+    }
+    for (name, value) in &extra_env {
+        command.env(name, value);
+    }
+    command
+        .env("NANORUST_BUILD_LOG", log)
+        .env_remove("NANORUST_UNITS_DIR")
+        .env_remove("CARGO_MAKEFLAGS");
+    let mut child = command.spawn().ok()?;
+    let mut stderr = Vec::new();
+    if let Some(pipe) = child.stderr.take() {
+        let mut reader = std::io::BufReader::new(pipe);
+        let mut line = Vec::new();
+        let mut announced = false;
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if !announced && metadata_artifact(unit, &line) {
+                announced = true;
+                on_metadata();
+            }
+            stderr.extend_from_slice(&line);
+        }
+    }
+    let status = child.wait().ok()?;
+    if status.success() {
+        render_stderr(&stderr);
+        let unit_tag = crate::wrapper::unit_id(invocation)
+            .map(|id| format!("store disabled  unit={id}"))
+            .unwrap_or_else(|| "store disabled".to_string());
+        crate::wrapper::log_event_backend(
+            &ctx.config,
+            None,
+            "uncacheable",
+            &invocation.crate_name,
+            backend_kind.name(),
+            start.elapsed().as_millis(),
+            &unit_tag,
+        );
+        return Some(None);
+    }
+    if backend_kind == nanorust::key::Backend::Llvm || crate::wrapper::is_source_failure(status.code(), &stderr) {
+        render_stderr(&stderr);
+        return Some(Some(status.code().unwrap_or(101)));
+    }
+    None
+}
+
+fn run_unit(
+    unit: &Unit,
+    wrapper: &str,
+    ctx: &DirectRunCtx,
+    log: &Path,
+    driver_env: &[(String, String)],
+    skip_api_digest: bool,
+    on_metadata: &dyn Fn(),
+) -> Option<i32> {
+    for out in &unit.outputs {
+        if let Ok(meta) = fs::metadata(out)
+            && meta.nlink() > 1
+        {
+            let _ = fs::remove_file(out);
+        }
+    }
+    let mut cold_tried = false;
+    let parsed_invocation = (unit.argv.len() >= 2)
+        .then(|| nanorust::invocation::parse(&unit.argv[1..]).ok())
+        .flatten();
+    if let Some(invocation) = &parsed_invocation
+        && invocation.generates_code()
+    {
+        let skip_large_cold_front = !ctx.config.no_rustc
+            && !ctx.config.trace_rustc
+            && !ctx.config.cold_front
+            && invocation.incremental.is_some()
+            && invocation.externs.len() >= crate::wrapper::SMALL_CRATE_EXTERNS_MAX;
+        if skip_large_cold_front {
+            cold_tried = true;
+        } else if crate::wrapper::should_try_cold_front(&ctx.config, invocation) {
+            cold_tried = true;
+            match crate::wrapper::try_cold_front(&ctx.config, invocation, &unit.argv[1..], &unit.cwd, &unit.argv[0]) {
+                crate::wrapper::ColdFrontOutcome::Compiled {
+                    elapsed_ms,
+                    bodies,
+                    lowered,
+                    monomorphized,
+                    ..
+                } => {
+                    let detail = format!("cold-front bodies={bodies} lowered={lowered} mono={monomorphized}");
+                    crate::wrapper::log_event_backend(
+                        &ctx.config,
+                        None,
+                        "direct",
+                        &invocation.crate_name,
+                        "cold-front",
+                        elapsed_ms,
+                        &detail,
+                    );
+                    return None;
+                }
+                crate::wrapper::ColdFrontOutcome::Skipped {
+                    crate_name,
+                    source,
+                    reason,
+                } => {
+                    crate::wrapper::enforce_rustc_policy(&ctx.config, &crate_name, &source, &reason);
+                }
+            }
+        }
+    }
+    if let Some(invocation) = &parsed_invocation
+        && let Some(outcome) = try_run_rustc_direct(unit, invocation, ctx, log, driver_env, skip_api_digest, on_metadata)
+    {
+        return outcome;
+    }
+    let mut command = Command::new(wrapper);
+    command
+        .args(&unit.argv)
+        .current_dir(&unit.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::piped());
+    for (name, value) in driver_env.iter().chain(unit.env.iter()) {
+        if !DROPPED.contains(&name.as_str()) {
+            command.env(name, value);
+        }
+    }
+    for (name, value) in &ctx.cached_env {
+        command.env(name, value);
+    }
+    if let Some(spool_dir) = &ctx.spool_dir {
+        command.env(crate::wrapper::ENV_RECORD_SPOOL, spool_dir);
+    }
+    let has_export_env = driver_env
+        .iter()
+        .chain(unit.env.iter())
+        .any(|(name, value)| name == "NANORUST_EXPORT" && !value.is_empty())
+        || std::env::var_os("NANORUST_EXPORT").is_some_and(|value| !value.is_empty());
+    if !has_export_env {
+        command.env("NANORUST_EXPORT", "").env_remove("NANORUST_EXPORT_EXTERN");
+    }
+    if skip_api_digest && std::env::var_os("NANORUST_API_DIGEST").is_none() {
+        command.env("NANORUST_API_DIGEST", "0");
     }
     command
         .env("NANORUST_BUILD_LOG", log)
@@ -1130,9 +1325,18 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     let skip_dependents_canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents);
     let mut gates: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
     for &index in &dirty {
-        let externs = units.units[index].externs();
-        let metadata_only = externs.iter().all(|path| path.ends_with(".rmeta"));
-        let gate: Vec<(usize, bool)> = if metadata_only {
+        let unit = &units.units[index];
+        let externs = unit.externs();
+        let non_rmeta_externs: BTreeSet<String> = externs
+            .iter()
+            .filter(|path| !path.ends_with(".rmeta"))
+            .map(|path| resolve(path, &unit.cwd))
+            .collect();
+        let needs_full_closure = !unit_is_rlib_only(unit)
+            || deps[index]
+                .iter()
+                .any(|&dep| dirty.contains(&dep) && units.units[dep].outputs.iter().any(|o| non_rmeta_externs.contains(o)));
+        let gate: Vec<(usize, bool)> = if !needs_full_closure {
             deps[index]
                 .iter()
                 .copied()
@@ -1157,6 +1361,60 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
         };
         gates.insert(index, gate);
     }
+    let unit_weight: BTreeMap<usize, u64> = dirty
+        .iter()
+        .map(|&index| {
+            let bytes: u64 = units.units[index]
+                .outputs
+                .iter()
+                .filter(|o| !o.ends_with(".d"))
+                .filter_map(|o| fs::metadata(o).ok().map(|m| m.len()))
+                .sum();
+            let dep_bonus = (dependents[index].len() as u64) * 16_384;
+            (index, bytes.max(65_536).saturating_add(dep_bonus))
+        })
+        .collect();
+    let mut crit_path: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut remaining_children: BTreeMap<usize, usize> = dirty
+        .iter()
+        .map(|&u| (u, dependents[u].iter().filter(|d| dirty.contains(d)).count()))
+        .collect();
+    let mut cp_queue: std::collections::VecDeque<usize> =
+        remaining_children.iter().filter_map(|(&u, &cnt)| (cnt == 0).then_some(u)).collect();
+    while let Some(u) = cp_queue.pop_front() {
+        let child_max = dependents[u]
+            .iter()
+            .filter(|d| dirty.contains(d))
+            .filter_map(|d| crit_path.get(d).copied())
+            .max()
+            .unwrap_or(0);
+        crit_path.insert(u, unit_weight.get(&u).copied().unwrap_or(65_536).saturating_add(child_max));
+        for &p in &deps[u] {
+            if let Some(cnt) = remaining_children.get_mut(&p) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    cp_queue.push_back(p);
+                }
+            }
+        }
+    }
+    let mut dirty_order: Vec<usize> = dirty.iter().copied().collect();
+    dirty_order.sort_by(|a, b| {
+        let ca = crit_path
+            .get(a)
+            .copied()
+            .unwrap_or_else(|| unit_weight.get(a).copied().unwrap_or(0));
+        let cb = crit_path
+            .get(b)
+            .copied()
+            .unwrap_or_else(|| unit_weight.get(b).copied().unwrap_or(0));
+        cb.cmp(&ca).then_with(|| a.cmp(b))
+    });
+    let spool = (!plan.no_store)
+        .then(|| crate::config::Config::from_env().store)
+        .flatten()
+        .and_then(|root| crate::wrapper::start_spool_worker(&root));
+    let run_ctx = DirectRunCtx::build(plan, &units, &log, spool.as_ref().map(|s| s.dir().to_path_buf()));
     let mut done: BTreeSet<usize> = BTreeSet::new();
     let mut rebuilt: BTreeSet<usize> = BTreeSet::new();
     let mut rmeta_propagates_change: BTreeSet<usize> = BTreeSet::new();
@@ -1184,7 +1442,7 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
             let mut progressed = failure.is_none();
             while progressed {
                 progressed = false;
-                for &index in &dirty {
+                for &index in &dirty_order {
                     if started.contains(&index) || done.contains(&index) {
                         continue;
                     }
@@ -1235,11 +1493,12 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     before.insert(index, snap);
                     started.insert(index);
                     running += 1;
-                    let (wrapper, log, driver_env) = (&wrapper, &log, &units.driver_env);
+                    let (wrapper, run_ctx, log, driver_env) = (&wrapper, &run_ctx, &log, &units.driver_env);
+                    let skip_api_digest = dependents[index].is_empty();
                     let finished = sender.clone();
                     let announce = sender.clone();
                     scope.spawn(move || {
-                        let result = run_unit(unit, wrapper, log, driver_env, &|| {
+                        let result = run_unit(unit, wrapper, run_ctx, log, driver_env, skip_api_digest, &|| {
                             let _ = announce.send((index, None));
                         });
                         let _ = finished.send((index, Some(result)));
@@ -1304,6 +1563,9 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
             }
         }
     });
+    if let Some(spool_handle) = spool {
+        spool_handle.finish();
+    }
     if let Err(reason) = scheduled {
         let _ = fs::remove_file(&log);
         return Outcome::Cargo(reason);

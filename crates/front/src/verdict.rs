@@ -58,6 +58,7 @@ enum CachedRes {
     SliceEq(bool),
     ArrayMap(u32),
     ConstParam(u32),
+    Await,
 }
 
 #[derive(Clone, Debug)]
@@ -1128,6 +1129,7 @@ fn record_verdict_inner(
             Res::SliceEq(b) => CachedRes::SliceEq(b),
             Res::ArrayMap(n) => CachedRes::ArrayMap(n),
             Res::ConstParam(n) => CachedRes::ConstParam(n),
+            Res::Await => CachedRes::Await,
         };
         res.push(cr);
     }
@@ -1268,6 +1270,7 @@ fn record_verdict_inner(
                 ClosureKind::Fn => 0,
                 ClosureKind::FnMut => 1,
                 ClosureKind::FnOnce => 2,
+                ClosureKind::Async => 3,
             },
             is_move: info.is_move,
             captures,
@@ -1528,6 +1531,7 @@ pub fn try_replay_verdict(cache: &ItemVerdictCache, world: &mut World, items: &I
             CachedRes::SliceEq(b) => Res::SliceEq(b),
             CachedRes::ArrayMap(n) => Res::ArrayMap(n),
             CachedRes::ConstParam(n) => Res::ConstParam(n),
+            CachedRes::Await => Res::Await,
         };
         res_vec.push(r);
     }
@@ -1636,6 +1640,7 @@ pub fn try_replay_verdict(cache: &ItemVerdictCache, world: &mut World, items: &I
                 0 => ClosureKind::Fn,
                 1 => ClosureKind::FnMut,
                 2 => ClosureKind::FnOnce,
+                3 => ClosureKind::Async,
                 _ => return None,
             },
             is_move: cc.is_move,
@@ -2090,6 +2095,7 @@ impl ItemVerdict {
                     w.u8(17);
                     w.u32(n);
                 }
+                CachedRes::Await => w.u8(18),
             }
         }
         w.u32_vec(&c.args);
@@ -2336,6 +2342,7 @@ impl ItemVerdict {
                 15 => CachedRes::SliceEq(r.bool()?),
                 16 => CachedRes::ArrayMap(r.u32()?),
                 17 => CachedRes::ConstParam(r.u32()?),
+                18 => CachedRes::Await,
                 _ => return None,
             };
             res.push(cr);

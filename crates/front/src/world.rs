@@ -494,6 +494,41 @@ pub enum ClosureKind {
     Fn,
     FnMut,
     FnOnce,
+    Async,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsyncAwaitMeta {
+    pub expr: u32,
+    pub inner: u32,
+    pub fut_ty: Ty,
+    pub out_ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsyncBodyMeta {
+    pub owner_def: u32,
+    pub body_node: u32,
+    pub param_count: usize,
+    pub local_tys: Vec<Ty>,
+    pub local_ids: Vec<u32>,
+    pub awaits: Vec<AsyncAwaitMeta>,
+    pub extra_slots: Vec<(u32, Ty)>,
+    pub output_ty: Ty,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsyncFrameLayout {
+    pub size: u64,
+    pub align: u32,
+    pub local_offs: Vec<(u64, Ty)>,
+    pub local_ids: Vec<u32>,
+    pub await_offs: Vec<(u32, u32, u64, Ty, Ty)>,
+    pub extra_offs: FastMap<u32, (u64, Ty)>,
+    pub flags_off: u64,
+    pub flags_len: usize,
+    pub param_count: usize,
+    pub output_ty: Ty,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -587,6 +622,11 @@ pub struct World {
     pub opaque_bounds: OpaqueBoundsMap,
     pub opaque_proj: OpaqueProjMap,
     pub async_fns: std::sync::Arc<FastSet<u32>>,
+    pub async_opaque: std::sync::Arc<FastMap<u32, u32>>,
+    pub async_output: std::sync::Arc<FastMap<u32, Ty>>,
+    pub async_meta: std::sync::Arc<FastMap<u32, AsyncBodyMeta>>,
+    pub async_block_meta: std::sync::Arc<FastMap<u32, AsyncBodyMeta>>,
+    pub async_frames: FastMap<Ty, std::sync::Arc<AsyncFrameLayout>>,
     pub def_param_kinds: std::sync::Arc<FastMap<u32, Vec<u8>>>,
     pub nrx_meta_consts_len: usize,
     pub nrx_meta_opaques_len: usize,
@@ -1359,6 +1399,7 @@ impl World {
                     ClosureKind::Fn => 0,
                     ClosureKind::FnMut => 1,
                     ClosureKind::FnOnce => 2,
+                    ClosureKind::Async => 3,
                 };
                 out.push('L');
                 push_u32_str(out, kind_code);
@@ -1965,6 +2006,10 @@ pub struct WorldSnapshot {
     opaque_bounds: OpaqueBoundsMap,
     opaque_proj: OpaqueProjMap,
     async_fns: std::sync::Arc<FastSet<u32>>,
+    async_opaque: std::sync::Arc<FastMap<u32, u32>>,
+    async_output: std::sync::Arc<FastMap<u32, Ty>>,
+    async_meta: std::sync::Arc<FastMap<u32, AsyncBodyMeta>>,
+    async_block_meta: std::sync::Arc<FastMap<u32, AsyncBodyMeta>>,
     def_param_kinds: std::sync::Arc<FastMap<u32, Vec<u8>>>,
     ext_recs: Vec<nanorust_export::Record<'static>>,
     ext_universe: Option<std::sync::Arc<nanorust_export::Universe<'static>>>,
@@ -2068,6 +2113,10 @@ impl WorldSnapshot {
             opaque_bounds: world.opaque_bounds.clone(),
             opaque_proj: world.opaque_proj.clone(),
             async_fns: world.async_fns.clone(),
+            async_opaque: world.async_opaque.clone(),
+            async_output: world.async_output.clone(),
+            async_meta: world.async_meta.clone(),
+            async_block_meta: world.async_block_meta.clone(),
             def_param_kinds: world.def_param_kinds.clone(),
             ext_recs: world.ext.recs.clone(),
             ext_universe: world.ext.universe.as_ref().map(std::sync::Arc::clone),
@@ -2166,6 +2215,11 @@ impl WorldSnapshot {
             opaque_bounds: self.opaque_bounds.clone(),
             opaque_proj: self.opaque_proj.clone(),
             async_fns: self.async_fns.clone(),
+            async_opaque: self.async_opaque.clone(),
+            async_output: self.async_output.clone(),
+            async_meta: self.async_meta.clone(),
+            async_block_meta: self.async_block_meta.clone(),
+            async_frames: FastMap::default(),
             def_param_kinds: self.def_param_kinds.clone(),
             nrx_meta_consts_len: self.nrx_meta_consts_len,
             nrx_meta_opaques_len: self.nrx_meta_opaques_len,
@@ -2294,6 +2348,11 @@ impl World {
             opaque_bounds: std::sync::Arc::clone(&self.opaque_bounds),
             opaque_proj: std::sync::Arc::clone(&self.opaque_proj),
             async_fns: std::sync::Arc::clone(&self.async_fns),
+            async_opaque: std::sync::Arc::clone(&self.async_opaque),
+            async_output: std::sync::Arc::clone(&self.async_output),
+            async_meta: std::sync::Arc::clone(&self.async_meta),
+            async_block_meta: std::sync::Arc::clone(&self.async_block_meta),
+            async_frames: FastMap::default(),
             def_param_kinds: std::sync::Arc::clone(&self.def_param_kinds),
             nrx_meta_consts_len: self.nrx_meta_consts_len,
             nrx_meta_opaques_len: self.nrx_meta_opaques_len,

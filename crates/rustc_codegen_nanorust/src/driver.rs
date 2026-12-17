@@ -1975,6 +1975,272 @@ fn api_hash_layout<'tcx, H: rustc_data_structures::stable_hash::StableHashCtxt>(
     }
 }
 
+const NRAPI_CACHE_MAGIC: &[u8; 8] = b"NRAC01\0\0";
+const NRAPI_CACHE_FILE: &str = "nrapi-cache.bin";
+
+#[derive(Clone)]
+struct CachedApiMir {
+    opt_fp: Option<rustc_data_structures::fingerprint::Fingerprint>,
+    ctfe_fp: Option<rustc_data_structures::fingerprint::Fingerprint>,
+    refs: Vec<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct ApiDigestCache {
+    mir: rustc_data_structures::fx::FxHashMap<(u64, u64), CachedApiMir>,
+    hir: rustc_data_structures::fx::FxHashMap<
+        (u64, u64),
+        (
+            rustc_data_structures::fingerprint::Fingerprint,
+            rustc_data_structures::fingerprint::Fingerprint,
+        ),
+    >,
+}
+
+fn read_nrapi_cache(path: &std::path::Path) -> ApiDigestCache {
+    use rustc_data_structures::fingerprint::Fingerprint;
+    let Ok(bytes) = std::fs::read(path) else {
+        return ApiDigestCache::default();
+    };
+    if bytes.len() < 16 || &bytes[..8] != NRAPI_CACHE_MAGIC {
+        return ApiDigestCache::default();
+    }
+    let mut at = 8usize;
+    let read_u8 = |at: &mut usize| -> Option<u8> {
+        let b = *bytes.get(*at)?;
+        *at += 1;
+        Some(b)
+    };
+    let read_u32 = |at: &mut usize| -> Option<u32> {
+        let sl: [u8; 4] = bytes.get(*at..*at + 4)?.try_into().ok()?;
+        *at += 4;
+        Some(u32::from_le_bytes(sl))
+    };
+    let read_u64 = |at: &mut usize| -> Option<u64> {
+        let sl: [u8; 8] = bytes.get(*at..*at + 8)?.try_into().ok()?;
+        *at += 8;
+        Some(u64::from_le_bytes(sl))
+    };
+    let read_fp = |at: &mut usize| -> Option<Fingerprint> {
+        let hi = read_u64(at)?;
+        let lo = read_u64(at)?;
+        Some(Fingerprint::new(hi, lo))
+    };
+    let mut cache = ApiDigestCache::default();
+    let Some(mir_len) = read_u32(&mut at) else {
+        return ApiDigestCache::default();
+    };
+    cache.mir.reserve(mir_len as usize);
+    for _ in 0..mir_len {
+        let (Some(hi), Some(lo), Some(flags)) = (read_u64(&mut at), read_u64(&mut at), read_u8(&mut at)) else {
+            return ApiDigestCache::default();
+        };
+        let opt_fp = if flags & 1 != 0 {
+            let Some(fp) = read_fp(&mut at) else {
+                return ApiDigestCache::default();
+            };
+            Some(fp)
+        } else {
+            None
+        };
+        let ctfe_fp = if flags & 2 != 0 {
+            let Some(fp) = read_fp(&mut at) else {
+                return ApiDigestCache::default();
+            };
+            Some(fp)
+        } else {
+            None
+        };
+        let Some(ref_len) = read_u32(&mut at) else {
+            return ApiDigestCache::default();
+        };
+        let mut refs = Vec::with_capacity(ref_len as usize);
+        for _ in 0..ref_len {
+            let (Some(rhi), Some(rlo)) = (read_u64(&mut at), read_u64(&mut at)) else {
+                return ApiDigestCache::default();
+            };
+            refs.push((rhi, rlo));
+        }
+        cache.mir.insert((hi, lo), CachedApiMir { opt_fp, ctfe_fp, refs });
+    }
+    let Some(hir_len) = read_u32(&mut at) else {
+        return ApiDigestCache::default();
+    };
+    cache.hir.reserve(hir_len as usize);
+    for _ in 0..hir_len {
+        let (Some(hi), Some(lo), Some(ofp), Some(bfp)) = (read_u64(&mut at), read_u64(&mut at), read_fp(&mut at), read_fp(&mut at)) else {
+            return ApiDigestCache::default();
+        };
+        cache.hir.insert((hi, lo), (ofp, bfp));
+    }
+    cache
+}
+
+fn write_nrapi_cache(path: &std::path::Path, cache: &ApiDigestCache) {
+    let mut out = Vec::with_capacity(16 + cache.mir.len() * 64 + cache.hir.len() * 48);
+    out.extend_from_slice(NRAPI_CACHE_MAGIC);
+    out.extend_from_slice(&(cache.mir.len() as u32).to_le_bytes());
+    for (&(hi, lo), entry) in &cache.mir {
+        out.extend_from_slice(&hi.to_le_bytes());
+        out.extend_from_slice(&lo.to_le_bytes());
+        let flags = u8::from(entry.opt_fp.is_some()) | (u8::from(entry.ctfe_fp.is_some()) << 1);
+        out.push(flags);
+        if let Some(fp) = entry.opt_fp {
+            let (fhi, flo) = fp.split();
+            out.extend_from_slice(&fhi.as_u64().to_le_bytes());
+            out.extend_from_slice(&flo.as_u64().to_le_bytes());
+        }
+        if let Some(fp) = entry.ctfe_fp {
+            let (fhi, flo) = fp.split();
+            out.extend_from_slice(&fhi.as_u64().to_le_bytes());
+            out.extend_from_slice(&flo.as_u64().to_le_bytes());
+        }
+        out.extend_from_slice(&(entry.refs.len() as u32).to_le_bytes());
+        for &(rhi, rlo) in &entry.refs {
+            out.extend_from_slice(&rhi.to_le_bytes());
+            out.extend_from_slice(&rlo.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&(cache.hir.len() as u32).to_le_bytes());
+    for (&(hi, lo), &(ofp, bfp)) in &cache.hir {
+        out.extend_from_slice(&hi.to_le_bytes());
+        out.extend_from_slice(&lo.to_le_bytes());
+        let (ohi, olo) = ofp.split();
+        out.extend_from_slice(&ohi.as_u64().to_le_bytes());
+        out.extend_from_slice(&olo.as_u64().to_le_bytes());
+        let (bhi, blo) = bfp.split();
+        out.extend_from_slice(&bhi.as_u64().to_le_bytes());
+        out.extend_from_slice(&blo.as_u64().to_le_bytes());
+    }
+    let tmp = path.with_extension(format!("nrapi-cache.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, &out).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn api_hash_owner_hir<'tcx, H: rustc_data_structures::stable_hash::StableHashCtxt>(
+    info: &rustc_hir::OwnerInfo<'tcx>,
+    dph_key: (u64, u64),
+    prev: &ApiDigestCache,
+    next: &mut ApiDigestCache,
+    hcx: &mut H,
+    h: &mut rustc_data_structures::stable_hash::StableHasher,
+) {
+    use rustc_data_structures::fingerprint::Fingerprint;
+    use rustc_data_structures::stable_hash::{StableHash, StableHasher};
+    let owner_fp = (info.nodes.opt_hash.is_some() && info.attrs.opt_hash.is_some()).then(|| info.fingerprint());
+    let body_fp = if let Some(ofp) = owner_fp
+        && let Some(&(prev_ofp, prev_bfp)) = prev.hir.get(&dph_key)
+        && prev_ofp == ofp
+    {
+        prev_bfp
+    } else {
+        let mut bh = StableHasher::new();
+        info.node().stable_hash(hcx, &mut bh);
+        info.attrs.map.stable_hash(hcx, &mut bh);
+        info.nodes.bodies.stable_hash(hcx, &mut bh);
+        bh.finish::<Fingerprint>()
+    };
+    if let Some(ofp) = owner_fp {
+        next.hir.insert(dph_key, (ofp, body_fp));
+    }
+    body_fp.stable_hash(hcx, h);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn api_hash_mir<'tcx, H: rustc_data_structures::stable_hash::StableHashCtxt>(
+    tcx: TyCtxt<'tcx>,
+    def_id: rustc_hir::def_id::DefId,
+    dph: rustc_hir::def_id::DefPathHash,
+    dph_key: (u64, u64),
+    want_opt: bool,
+    want_ctfe: bool,
+    incremental: bool,
+    prev: &ApiDigestCache,
+    next: &mut ApiDigestCache,
+    hcx: &mut H,
+    h: &mut rustc_data_structures::stable_hash::StableHasher,
+    collector: &mut ApiDefCollector,
+) {
+    use rustc_data_structures::fingerprint::Fingerprint;
+    use rustc_data_structures::stable_hash::{StableHash, StableHasher};
+    use rustc_hir::def_id::DefPathHash;
+    use rustc_middle::dep_graph::{DepKind, DepNode};
+    use rustc_type_ir::TypeVisitable;
+
+    if !want_opt && !want_ctfe {
+        return;
+    }
+    let can_reuse = incremental
+        && prev.mir.get(&dph_key).is_some_and(|cached| {
+            (!want_opt || cached.opt_fp.is_some())
+                && (!want_ctfe || cached.ctfe_fp.is_some())
+                && (!want_opt
+                    || tcx
+                        .dep_graph
+                        .try_mark_green(tcx, &DepNode::from_def_path_hash(tcx, dph, DepKind::optimized_mir))
+                        .is_some())
+                && (!want_ctfe
+                    || tcx
+                        .dep_graph
+                        .try_mark_green(tcx, &DepNode::from_def_path_hash(tcx, dph, DepKind::mir_for_ctfe))
+                        .is_some())
+        });
+    if can_reuse && let Some(cached) = prev.mir.get(&dph_key) {
+        if want_opt && let Some(fp) = cached.opt_fp {
+            fp.stable_hash(hcx, h);
+        }
+        if want_ctfe && let Some(fp) = cached.ctfe_fp {
+            fp.stable_hash(hcx, h);
+        }
+        for &(rhi, rlo) in &cached.refs {
+            let ref_dph = DefPathHash(Fingerprint::new(rhi, rlo));
+            if let Some(local) = tcx.def_path_hash_to_def_id(ref_dph).and_then(|d| d.as_local()) {
+                collector.out.push(local);
+            }
+        }
+        next.mir.insert(dph_key, cached.clone());
+        return;
+    }
+    let mut mir_col = ApiDefCollector { out: Vec::new() };
+    let opt_fp = if want_opt {
+        let mir = tcx.optimized_mir(def_id);
+        let mut mh = StableHasher::new();
+        mir.stable_hash(hcx, &mut mh);
+        mir.visit_with(&mut mir_col);
+        let fp = mh.finish::<Fingerprint>();
+        fp.stable_hash(hcx, h);
+        Some(fp)
+    } else {
+        None
+    };
+    let ctfe_fp = if want_ctfe {
+        let mir = tcx.mir_for_ctfe(def_id);
+        let mut mh = StableHasher::new();
+        mir.stable_hash(hcx, &mut mh);
+        mir.visit_with(&mut mir_col);
+        let fp = mh.finish::<Fingerprint>();
+        fp.stable_hash(hcx, h);
+        Some(fp)
+    } else {
+        None
+    };
+    let mut refs = Vec::new();
+    if !mir_col.out.is_empty() {
+        mir_col.out.sort_unstable_by_key(|d| d.local_def_index);
+        mir_col.out.dedup();
+        refs.reserve(mir_col.out.len());
+        for local in mir_col.out {
+            collector.out.push(local);
+            let (rhi, rlo) = tcx.def_path_hash(local.to_def_id()).0.split();
+            refs.push((rhi.as_u64(), rlo.as_u64()));
+        }
+    }
+    next.mir.insert(dph_key, CachedApiMir { opt_fp, ctfe_fp, refs });
+}
+
 fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
     use rustc_data_structures::fingerprint::Fingerprint;
     use rustc_data_structures::fx::FxHashSet;
@@ -1999,6 +2265,16 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
         rustc_session::config::OutFileName::Real(path) => path.with_extension("nrapi"),
         rustc_session::config::OutFileName::Stdout => return,
     };
+    let incremental = tcx.dep_graph.is_fully_enabled();
+    let prev_cache = if incremental
+        && let Some(inc) = tcx.incr_comp_session
+        && let Some(old) = inc.old_session_directory.as_deref()
+    {
+        read_nrapi_cache(&old.join(NRAPI_CACHE_FILE))
+    } else {
+        ApiDigestCache::default()
+    };
+    let mut next_cache = ApiDigestCache::default();
 
     let mut digest = [0u8; 32];
     tcx.with_stable_hashing_context(|mut hcx| {
@@ -2267,6 +2543,7 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
                         }
                     }
                     DefKind::Fn | DefKind::AssocFn => {
+                        let dph_key = (dph_hi.as_u64(), dph_lo.as_u64());
                         let generics = tcx.generics_of(def_id);
                         generics.stable_hash(hcx, &mut h);
                         let penv = tcx.param_env(def_id);
@@ -2290,23 +2567,28 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
                             if hir_owners.contains(&local)
                                 && let Some(info) = tcx.lower_to_hir(local).as_owner()
                             {
-                                info.node().stable_hash(hcx, &mut h);
-                                info.attrs.map.stable_hash(hcx, &mut h);
-                                info.nodes.bodies.stable_hash(hcx, &mut h);
+                                api_hash_owner_hir(info, dph_key, &prev_cache, &mut next_cache, hcx, &mut h);
                             }
                             if tcx.is_mir_available(def_id) {
-                                let mir = tcx.optimized_mir(def_id);
-                                mir.stable_hash(hcx, &mut h);
-                                mir.visit_with(&mut collector);
-                            }
-                            if is_const && tcx.is_mir_available(def_id) {
-                                let mir = tcx.mir_for_ctfe(def_id);
-                                mir.stable_hash(hcx, &mut h);
-                                mir.visit_with(&mut collector);
+                                api_hash_mir(
+                                    tcx,
+                                    def_id,
+                                    dph,
+                                    dph_key,
+                                    true,
+                                    is_const,
+                                    incremental,
+                                    &prev_cache,
+                                    &mut next_cache,
+                                    hcx,
+                                    &mut h,
+                                    &mut collector,
+                                );
                             }
                         }
                     }
                     DefKind::Const | DefKind::AssocConst | DefKind::AnonConst => {
+                        let dph_key = (dph_hi.as_u64(), dph_lo.as_u64());
                         let generics = tcx.generics_of(def_id);
                         generics.stable_hash(hcx, &mut h);
                         tcx.param_env(def_id).stable_hash(hcx, &mut h);
@@ -2322,9 +2604,7 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
                             if hir_owners.contains(&local)
                                 && let Some(info) = tcx.lower_to_hir(local).as_owner()
                             {
-                                info.node().stable_hash(hcx, &mut h);
-                                info.attrs.map.stable_hash(hcx, &mut h);
-                                info.nodes.bodies.stable_hash(hcx, &mut h);
+                                api_hash_owner_hir(info, dph_key, &prev_cache, &mut next_cache, hcx, &mut h);
                             }
                             if !generics.requires_monomorphization(tcx)
                                 && matches!(kind, DefKind::Const | DefKind::AssocConst)
@@ -2332,13 +2612,25 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
                             {
                                 val.stable_hash(hcx, &mut h);
                             } else if tcx.is_mir_available(def_id) {
-                                let mir = tcx.mir_for_ctfe(def_id);
-                                mir.stable_hash(hcx, &mut h);
-                                mir.visit_with(&mut collector);
+                                api_hash_mir(
+                                    tcx,
+                                    def_id,
+                                    dph,
+                                    dph_key,
+                                    false,
+                                    true,
+                                    incremental,
+                                    &prev_cache,
+                                    &mut next_cache,
+                                    hcx,
+                                    &mut h,
+                                    &mut collector,
+                                );
                             }
                         }
                     }
                     DefKind::Static { nested: false, .. } => {
+                        let dph_key = (dph_hi.as_u64(), dph_lo.as_u64());
                         let ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
                         ty.stable_hash(hcx, &mut h);
                         ty.visit_with(&mut collector);
@@ -2347,9 +2639,7 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
                         if hir_owners.contains(&local)
                             && let Some(info) = tcx.lower_to_hir(local).as_owner()
                         {
-                            info.node().stable_hash(hcx, &mut h);
-                            info.attrs.map.stable_hash(hcx, &mut h);
-                            info.nodes.bodies.stable_hash(hcx, &mut h);
+                            api_hash_owner_hir(info, dph_key, &prev_cache, &mut next_cache, hcx, &mut h);
                         }
                         if !tcx.is_foreign_item(def_id)
                             && let Ok(alloc) = tcx.eval_static_initializer(def_id)
@@ -2358,12 +2648,24 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
                         }
                     }
                     DefKind::Closure | DefKind::SyntheticCoroutineBody => {
+                        let dph_key = (dph_hi.as_u64(), dph_lo.as_u64());
                         let generics = tcx.generics_of(def_id);
                         generics.stable_hash(hcx, &mut h);
                         if (generics.requires_monomorphization(tcx) || tcx.cross_crate_inlinable(def_id)) && tcx.is_mir_available(def_id) {
-                            let mir = tcx.optimized_mir(def_id);
-                            mir.stable_hash(hcx, &mut h);
-                            mir.visit_with(&mut collector);
+                            api_hash_mir(
+                                tcx,
+                                def_id,
+                                dph,
+                                dph_key,
+                                true,
+                                false,
+                                incremental,
+                                &prev_cache,
+                                &mut next_cache,
+                                hcx,
+                                &mut h,
+                                &mut collector,
+                            );
                         }
                     }
                     DefKind::Ctor(..) | DefKind::Variant | DefKind::Field => {
@@ -2374,12 +2676,11 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
                         }
                     }
                     _ => {
+                        let dph_key = (dph_hi.as_u64(), dph_lo.as_u64());
                         if hir_owners.contains(&local)
                             && let Some(info) = tcx.lower_to_hir(local).as_owner()
                         {
-                            info.node().stable_hash(hcx, &mut h);
-                            info.attrs.map.stable_hash(hcx, &mut h);
-                            info.nodes.bodies.stable_hash(hcx, &mut h);
+                            api_hash_owner_hir(info, dph_key, &prev_cache, &mut next_cache, hcx, &mut h);
                         }
                     }
                 }
@@ -2411,6 +2712,10 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
         });
     });
 
+    if incremental && let Some(inc) = tcx.incr_comp_session {
+        write_nrapi_cache(&inc.new_session_directory.join(NRAPI_CACHE_FILE), &next_cache);
+    }
+
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0u128, |d| d.as_nanos());
@@ -2428,13 +2733,14 @@ fn write_public_api_digest<'tcx>(tcx: TyCtxt<'tcx>) {
 }
 
 pub fn with_crate_pool<'tcx, T>(tcx: TyCtxt<'tcx>, f: impl FnOnce() -> T) -> T {
-    tcx.dep_graph.with_ignore(|| write_public_api_digest(tcx));
     let pool = CachePool::new(tcx);
     let crate_id = tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64();
     let ptr = (&pool as *const CachePool<'tcx>).cast::<()>();
     let prev = CRATE_POOL.with(|slot| slot.replace(Some((ptr, crate_id))));
     let _guard = CratePoolGuard { prev };
-    f()
+    let out = f();
+    tcx.dep_graph.with_ignore(|| write_public_api_digest(tcx));
+    out
 }
 
 fn with_active_pool<'tcx, T>(tcx: TyCtxt<'tcx>, f: impl FnOnce(Option<&CachePool<'tcx>>) -> T) -> T {

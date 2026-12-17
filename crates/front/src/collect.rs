@@ -1814,36 +1814,44 @@ impl TyCx<'_> {
     }
 
     pub fn lower_ty(&self, world: &mut World, node: u32) -> R<Ty> {
+        self.lower_ty_inner(world, node, false)
+    }
+
+    pub fn lower_ty_in_ret(&self, world: &mut World, node: u32) -> R<Ty> {
+        self.lower_ty_inner(world, node, true)
+    }
+
+    fn lower_ty_inner(&self, world: &mut World, node: u32, in_ret: bool) -> R<Ty> {
         let src = self.items.files[self.file as usize].src();
         match src.kind(node) {
-            N::TyParen => self.lower_ty(world, src.children(node)[0]),
+            N::TyParen => self.lower_ty_inner(world, src.children(node)[0], in_ret),
             N::TyNever => Ok(Tys::NEVER),
             N::TyTuple => {
                 let mut elems = Vec::new();
                 for child in src.children(node) {
-                    elems.push(self.lower_ty(world, child)?);
+                    elems.push(self.lower_ty_inner(world, child, in_ret)?);
                 }
                 Ok(world.tys.tuple(&elems))
             }
             N::TyRef => {
                 let children = src.children(node);
-                let inner = self.lower_ty(world, *children.last().expect("reference pointee"))?;
+                let inner = self.lower_ty_inner(world, *children.last().expect("reference pointee"), in_ret)?;
                 let mutable = (src.lo(node)..src.lo(*children.last().expect("pointee"))).any(|token| src.tok(token) == T::KwMut);
                 Ok(world.tys.reference(inner, mutable))
             }
             N::TyPtr => {
                 let children = src.children(node);
-                let inner = self.lower_ty(world, children[0])?;
+                let inner = self.lower_ty_inner(world, children[0], in_ret)?;
                 let mutable = src.tok(src.lo(node) + 1) == T::KwMut;
                 Ok(world.tys.ptr(inner, mutable))
             }
             N::TySlice => {
-                let inner = self.lower_ty(world, src.children(node)[0])?;
+                let inner = self.lower_ty_inner(world, src.children(node)[0], in_ret)?;
                 Ok(world.tys.slice(inner))
             }
             N::TyArray => {
                 let children = src.children(node);
-                let inner = self.lower_ty(world, children[0])?;
+                let inner = self.lower_ty_inner(world, children[0], in_ret)?;
                 let len = children[1];
                 if src.kind(len) == N::ExprPath {
                     let path_node = src.children(len).first().copied().unwrap_or(len);
@@ -1992,7 +2000,7 @@ impl TyCx<'_> {
                         if src.kind(arg).category() != nanorust_syntax::Category::Ty {
                             return unsupported("generic argument kind", arg);
                         }
-                        args.push(self.lower_ty(world, arg)?);
+                        args.push(self.lower_ty_inner(world, arg, in_ret)?);
                     }
                 }
                 match res {
@@ -2066,7 +2074,7 @@ impl TyCx<'_> {
                                         let Some(default) = world.param_default(def, index) else {
                                             return unsupported("missing generic argument of an extern type", node);
                                         };
-                                        let default = world.tys.subst(default, &full);
+                                        let default = world.subst_ty(default, &full);
                                         full.push(default);
                                     }
                                 },
@@ -2124,7 +2132,7 @@ impl TyCx<'_> {
                                 _ => return unsupported("const generic argument", node),
                             }
                         }
-                        Ok(world.tys.subst(aliased, &full))
+                        Ok(world.subst_ty(aliased, &full))
                     }
                     PathRes::Def(def) if world.kind(def) == DefKind::TyAlias => {
                         let ty = world.def_ty[def as usize];
@@ -2261,6 +2269,39 @@ impl TyCx<'_> {
                     return unsupported("empty dyn trait type", node);
                 }
                 Ok(world.intern_dyn(preds))
+            }
+            N::TyImplTrait if in_ret && self.owner != NONE && matches!(world.kind(self.owner), DefKind::Fn | DefKind::AssocFn) => {
+                let def = self.owner;
+                let name = world.syms.intern(&format!("__opaque_{def}_{node}"));
+                let opaque_def = world.add_def(DefKind::Opaque, name, def, node);
+                world.tys.opaque_defs.insert(opaque_def);
+                let pcount = world.def_params[def as usize];
+                world.def_params[opaque_def as usize] = pcount;
+                let p_args: Vec<Ty> = (0..pcount).map(|i| world.tys.param(i)).collect();
+                let opaque_ty = world.tys.adt(opaque_def, &p_args);
+                let mut obounds = Vec::new();
+                let mut oproj = Vec::new();
+                for bchild in src.children(node) {
+                    if src.kind(bchild) != N::TraitBound {
+                        continue;
+                    }
+                    let Some(path) = src.children(bchild).into_iter().find(|c| src.kind(*c) == N::Path) else {
+                        continue;
+                    };
+                    let Some((trait_def, last_seg)) = resolve_bound_trait(world, self, &src, path) else {
+                        return unsupported("unresolved impl Trait bound", bchild);
+                    };
+                    let mut proj_tmp = Vec::new();
+                    let bargs = lower_trait_bound_args(world, self, &src, last_seg, opaque_ty, trait_def, &mut proj_tmp)?;
+                    obounds.push((trait_def, bargs));
+                    for (_, td, asym, eq_ty) in proj_tmp {
+                        oproj.push((td, asym, eq_ty));
+                    }
+                }
+                std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
+                std::sync::Arc::make_mut(&mut world.opaque_bounds).insert(opaque_def, obounds);
+                std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, oproj);
+                Ok(opaque_ty)
             }
             N::TyImplTrait | N::TyBareTrait => unsupported("trait object or impl trait type", node),
             N::TyInfer => unsupported("inferred type in an item signature", node),
@@ -2433,6 +2474,9 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
             if !want {
                 continue;
             }
+            if world.ext.def_src.contains_key(def) && matches!(kind, DefKind::Fn | DefKind::AssocFn) && !world.ext_def_ty(*def).is_none() {
+                continue;
+            }
             if let Err(error) = lower_signature(world, items, *def, *file) {
                 if collect_strict() && !world.ext.recs.is_empty() {
                     let path = items.files.get(*file as usize).map(|f| f.path.as_str()).unwrap_or("<unknown>");
@@ -2477,9 +2521,15 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         for &imp in impls {
             if let Some(&self_ty) = world.impl_self.get(&imp) {
                 if world.tys.kind(self_ty) == K::Adt {
-                    by_adt.entry((trait_def, world.tys.a(self_ty))).or_default().push(imp);
+                    let v = by_adt.entry((trait_def, world.tys.a(self_ty))).or_default();
+                    if !v.contains(&imp) {
+                        v.push(imp);
+                    }
                 } else {
-                    non_adt.entry(trait_def).or_default().push(imp);
+                    let v = non_adt.entry(trait_def).or_default();
+                    if !v.contains(&imp) {
+                        v.push(imp);
+                    }
                 }
             }
         }
@@ -2600,13 +2650,13 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                             std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, oproj);
                             output = opaque_ty;
                         } else {
-                            output = cx.lower_ty(world, ret_node)?;
+                            output = cx.lower_ty_in_ret(world, ret_node)?;
                         }
                     }
                     _ => {}
                 }
             }
-            if src.has_token(node, T::KwAsync, 8) {
+            if src.has_token(node, T::KwAsync, 8) && !world.ext.def_src.contains_key(&def) {
                 std::sync::Arc::make_mut(&mut world.async_fns).insert(def);
                 let name = world.syms.intern(&format!("__async_{def}"));
                 let opaque_def = world.add_def(DefKind::Opaque, name, def, node);
@@ -2625,6 +2675,8 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                     std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, vec![(future_def, out_sym, output)]);
                 }
                 std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
+                std::sync::Arc::make_mut(&mut world.async_opaque).insert(def, opaque_def);
+                std::sync::Arc::make_mut(&mut world.async_output).insert(def, output);
                 output = opaque_ty;
             }
             inputs.push(output);
@@ -2753,6 +2805,13 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             if world.tys.kind(ty) == K::Adt {
                 let adt = world.tys.a(ty);
                 std::sync::Arc::make_mut(&mut world.inherent).entry(adt).or_default().push(def);
+            } else if world.tys.kind(ty) == K::Dyn {
+                if let Some((principal, _)) = world.dyn_principal_trait(world.tys.a(ty)) {
+                    std::sync::Arc::make_mut(&mut world.inherent)
+                        .entry(principal)
+                        .or_default()
+                        .push(def);
+                }
             } else {
                 return unsupported("inherent impl on a non-ADT type", node);
             }
@@ -2848,7 +2907,58 @@ fn try_eval_const_def(world: &mut World, items: &Items, def: u32, file: u32) -> 
     } else {
         Ty::NONE
     };
-    let Some(val) = eval_const_with_self(world, items, file, module, self_ty, expr, 0) else {
+    let val = if let Some(v) = eval_const_with_self(world, items, file, module, self_ty, expr, 0) {
+        v
+    } else if src.kind(expr) == N::ExprCall
+        && !world.def_ty[def as usize].is_none()
+        && world.tys.kind(world.def_ty[def as usize]) == K::Array
+    {
+        let expected_len = world.tys.b(world.def_ty[def as usize]) as u128;
+        let children = src.children(expr);
+        let Some(callee) = children.first().copied() else { return false };
+        if src.kind(callee) != N::ExprPath {
+            return false;
+        }
+        let Some(path) = src.children(callee).first().copied() else {
+            return false;
+        };
+        let Some(fn_def) = resolve_const_path_def(world, items, module, self_ty, &src, path, false) else {
+            return false;
+        };
+        if world.kind(fn_def) != DefKind::Fn {
+            return false;
+        }
+        let mut args = Vec::with_capacity(children.len() - 1);
+        for &arg in &children[1..] {
+            let Some(av) = eval_const_with_self(world, items, file, module, self_ty, arg, 1) else {
+                return false;
+            };
+            args.push(av);
+        }
+        let fn_file = match items.def_file.get(&fn_def) {
+            Some(&f) => f,
+            None => return false,
+        };
+        let fn_src = items.files[fn_file as usize].src();
+        let fn_node = world.def_node[fn_def as usize];
+        let mut const_param_name: Option<String> = None;
+        for c in fn_src.children(fn_node) {
+            if fn_src.kind(c) == N::Generics {
+                for p in fn_src.children(c) {
+                    if fn_src.kind(p) == N::ConstParam {
+                        const_param_name = Some(fn_src.ident(fn_src.lo(p) + 1).to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(cname) = const_param_name else { return false };
+        let mut budget = 500_000u32;
+        let Some(v) = eval_const_fn_with_consts(world, items, fn_def, args, &[(cname, ConstVal::Int(expected_len))], 1, &mut budget) else {
+            return false;
+        };
+        v
+    } else {
         return false;
     };
     std::sync::Arc::make_mut(&mut world.const_values).insert(def, val);
@@ -3331,7 +3441,9 @@ pub fn eval_const_with_self(
                     }
                 }
             }
-            None
+            let mut env = Vec::new();
+            let mut budget = 500_000u32;
+            ctfe_val(ctfe_expr(world, items, file, module, node, &mut env, depth + 1, &mut budget)?)
         }
         N::ExprCall => {
             let children = src.children(node);
@@ -3763,6 +3875,18 @@ enum CtfeCtrl {
 }
 
 pub fn eval_const_fn(world: &mut World, items: &Items, def: u32, args: Vec<ConstVal>, depth: u32, budget: &mut u32) -> Option<ConstVal> {
+    eval_const_fn_with_consts(world, items, def, args, &[], depth, budget)
+}
+
+fn eval_const_fn_with_consts(
+    world: &mut World,
+    items: &Items,
+    def: u32,
+    args: Vec<ConstVal>,
+    const_bindings: &[(String, ConstVal)],
+    depth: u32,
+    budget: &mut u32,
+) -> Option<ConstVal> {
     if depth > 64 || *budget == 0 {
         return None;
     }
@@ -3774,6 +3898,9 @@ pub fn eval_const_fn(world: &mut World, items: &Items, def: u32, args: Vec<Const
     let mut body = NONE;
     for child in src.children(fn_node) {
         match src.kind(child) {
+            N::SelfParam => {
+                param_pats.push(NONE);
+            }
             N::Param => {
                 if let Some(pat) = src.children(child).first().copied() {
                     param_pats.push(pat);
@@ -3786,9 +3913,16 @@ pub fn eval_const_fn(world: &mut World, items: &Items, def: u32, args: Vec<Const
     if body == NONE || param_pats.len() != args.len() {
         return None;
     }
-    let mut env: Vec<(String, ConstVal)> = Vec::with_capacity(args.len() + 8);
+    let mut env: Vec<(String, ConstVal)> = Vec::with_capacity(const_bindings.len() + args.len() + 8);
+    for (name, val) in const_bindings {
+        env.push((name.clone(), val.clone()));
+    }
     for (pat, val) in param_pats.into_iter().zip(args) {
-        ctfe_bind_pat(&src, pat, val, &mut env)?;
+        if pat == NONE {
+            env.push(("self".to_string(), val));
+        } else {
+            ctfe_bind_pat(&src, pat, val, &mut env)?;
+        }
     }
     match ctfe_expr(world, items, file, module, body, &mut env, depth + 1, budget)? {
         CtfeCtrl::Val(v) | CtfeCtrl::Ret(v) => Some(v),
@@ -3918,7 +4052,18 @@ fn ctfe_pat_matches(world: &mut World, items: &Items, file: u32, module: u32, pa
         }
         N::PatPath => {
             let path = src.children(pat).first().copied()?;
-            let def = resolve_const_path_def(world, items, module, Ty::NONE, &src, path, false)?;
+            let pat_self = match scrut {
+                ConstVal::Struct(d, _) => {
+                    let adt = if world.kind(*d) == DefKind::Variant {
+                        world.def_parent[*d as usize]
+                    } else {
+                        *d
+                    };
+                    if adt != NONE { world.tys.adt(adt, &[]) } else { Ty::NONE }
+                }
+                _ => Ty::NONE,
+            };
+            let def = resolve_const_path_def(world, items, module, pat_self, &src, path, false)?;
             let v = if let Some(val) = world.const_values.get(&def) {
                 val.clone()
             } else if matches!(world.kind(def), DefKind::Variant | DefKind::Struct) {
@@ -4182,7 +4327,14 @@ fn ctfe_expr(
                         return None;
                     }
                     let name = seg_name(&src, segs[0]);
-                    let ConstVal::Array(arr) = ctfe_lookup_mut(env, name)? else {
+                    let slot = ctfe_lookup_mut(env, name)?;
+                    if let ConstVal::Repeat(elem, count) = slot {
+                        if *count > 4096 {
+                            return None;
+                        }
+                        *slot = ConstVal::Array(vec![(**elem).clone(); *count]);
+                    }
+                    let ConstVal::Array(arr) = slot else {
                         return None;
                     };
                     if idx >= arr.len() {
@@ -4451,6 +4603,64 @@ fn ctfe_expr(
                     let b = ctfe_as_int(world, &bv)? as u64;
                     Some(CtfeCtrl::Val(ConstVal::Int(u128::from(a.wrapping_sub(b)))))
                 }
+                _ => {
+                    let adt_def = match &recv {
+                        ConstVal::Struct(d, _) => {
+                            if world.kind(*d) == DefKind::Variant {
+                                Some(world.def_parent[*d as usize])
+                            } else {
+                                Some(*d)
+                            }
+                        }
+                        _ => None,
+                    }?;
+                    let msym = world.syms.intern(name);
+                    let imps = world.inherent.get(&adt_def).cloned().unwrap_or_default();
+                    let mut mdef = None;
+                    for imp in imps {
+                        if let Some(&item) = world.impl_items.get(&(imp, msym))
+                            && world.kind(item) == DefKind::AssocFn
+                        {
+                            mdef = Some(item);
+                            break;
+                        }
+                    }
+                    let mdef = mdef?;
+                    let mut margs = Vec::with_capacity(kids.len());
+                    margs.push(recv);
+                    for &arg in &kids[1..] {
+                        margs.push(ctfe_val(ctfe_expr(world, items, file, module, arg, env, depth + 1, budget)?)?);
+                    }
+                    Some(CtfeCtrl::Val(eval_const_fn(world, items, mdef, margs, depth + 1, budget)?))
+                }
+            }
+        }
+        N::ExprField => {
+            let kids = src.children(node);
+            let recv_node = *kids.first()?;
+            let mut recv = ctfe_val(ctfe_expr(world, items, file, module, recv_node, env, depth + 1, budget)?)?;
+            while let ConstVal::Ref(inner) = recv {
+                recv = *inner;
+            }
+            let tok = src.hi(recv_node) + 1;
+            if src.tok(tok - 1) != T::Dot || tok >= src.hi(node) {
+                return None;
+            }
+            let fname = src.text(tok);
+            match recv {
+                ConstVal::Struct(def, vals) => {
+                    let fields = &world.def_fields[def as usize];
+                    if let Ok(idx) = fname.parse::<usize>() {
+                        return Some(CtfeCtrl::Val(vals.get(idx)?.clone()));
+                    }
+                    let fsym = world.syms.get(fname)?;
+                    let idx = fields.iter().position(|f| f.name == fsym)?;
+                    Some(CtfeCtrl::Val(vals.get(idx)?.clone()))
+                }
+                ConstVal::Tuple(vals) => {
+                    let idx = fname.parse::<usize>().ok()?;
+                    Some(CtfeCtrl::Val(vals.get(idx)?.clone()))
+                }
                 _ => None,
             }
         }
@@ -4711,8 +4921,19 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         let Some((trait_def, last_seg)) = resolve_bound_trait(world, &cx, &src, path) else {
             return Ok(());
         };
-        let args = lower_trait_bound_args(world, &cx, &src, last_seg, ty, trait_def, &mut found_proj)?;
-        found.push((ty, trait_def, args));
+        let mut local_proj = Vec::new();
+        let args = lower_trait_bound_args(world, &cx, &src, last_seg, ty, trait_def, &mut local_proj)?;
+        std::sync::Arc::make_mut(&mut world.bounds)
+            .entry(def)
+            .or_default()
+            .push((ty, trait_def, args.clone()));
+        if !local_proj.is_empty() {
+            std::sync::Arc::make_mut(&mut world.proj_bounds)
+                .entry(def)
+                .or_default()
+                .extend(local_proj.iter().copied());
+        }
+        let _ = (&mut found, &mut found_proj);
         Ok(())
     };
     for child in src.children(node) {

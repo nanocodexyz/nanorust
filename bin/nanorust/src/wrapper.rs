@@ -1383,6 +1383,7 @@ fn compile(
 struct Prepared {
     neutral: std::collections::BTreeSet<String>,
     syntax: Vec<u8>,
+    deferred_neutral: Option<(String, &'static str, String)>,
     args: Vec<String>,
     roots: Roots,
     cwd: String,
@@ -1798,13 +1799,28 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         None
     };
     let root_file = nanorust_syntax::crate_table::normalize(&absolute(cwd, &invocation.source));
-    let syntax = match roots.get(Root::Ws) {
-        Some(ws) if under(&root_file, ws) => crate::neutral::analyze(&root_file, crate::neutral::edition_of(&invocation.args), ws),
-        _ => crate::neutral::Syntax::default(),
+    let edition = crate::neutral::edition_of(&invocation.args);
+    let edition_str = match edition {
+        nanorust_syntax::Edition::E2015 => "2015",
+        nanorust_syntax::Edition::E2018 => "2018",
+        nanorust_syntax::Edition::E2021 => "2021",
+        nanorust_syntax::Edition::E2024 => "2024",
+    };
+    let defer_neutral = !store.has_manifests(&derived.pre_key) && std::env::var_os(ENV_RECORD_SPOOL).is_some_and(|v| !v.is_empty());
+    let (syntax, deferred_neutral) = match roots.get(Root::Ws) {
+        Some(ws) if under(&root_file, ws) => {
+            if defer_neutral {
+                (crate::neutral::Syntax::default(), Some((root_file, edition_str, ws.to_string())))
+            } else {
+                (crate::neutral::analyze(&root_file, edition, ws), None)
+            }
+        }
+        _ => (crate::neutral::Syntax::default(), None),
     };
     Ok(Prepared {
         neutral: syntax.eligible,
         syntax: syntax.record,
+        deferred_neutral,
         args: derived.args,
         roots,
         cwd: cwd.to_string(),
@@ -2192,6 +2208,17 @@ fn record(
     started: SystemTime,
 ) -> Result<(String, Digest, Digest), String> {
     let clock = Instant::now();
+    let mut rec = recording(invocation, prepared, compiled, started);
+    if rec.neutral.is_empty()
+        && let Some((root_file, edition_str, ws)) = &prepared.deferred_neutral
+    {
+        let edition = nanorust_syntax::Edition::parse(edition_str).unwrap_or(nanorust_syntax::Edition::E2015);
+        let syntax = crate::neutral::analyze(root_file, edition, ws);
+        if !syntax.record.is_empty() {
+            let _ = write_atomic(&syntax_table_path(store, prepared), &syntax.record, 0o644);
+        }
+        rec.neutral = syntax.eligible;
+    }
     let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
     let mut held = [false; Root::COUNT];
     let mut outputs = Vec::new();
@@ -2230,14 +2257,7 @@ fn record(
         });
     }
     let dep_info_text = dep_info_text.ok_or("no dep-info")?;
-    conclude(
-        store,
-        &recording(invocation, prepared, compiled, started),
-        outputs,
-        held,
-        &dep_info_text,
-        clock,
-    )
+    conclude(store, &rec, outputs, held, &dep_info_text, clock)
 }
 
 fn conclude(
@@ -2310,7 +2330,91 @@ fn conclude(
 pub const DETACHED_RECORD_BYTES_MIN: u64 = 64 * 1024 * 1024;
 pub const DETACHED_RECORD_HINT: &str = "nanorust-record";
 pub const DETACHED_RECORD_SCHEMA: &str = "nanorust-detached-record-v2";
+pub const DETACHED_RECORD_SCHEMA_V3: &str = "nanorust-detached-record-v3";
 pub const DETACHED_OUTPUTS_MAX: usize = 64;
+pub(crate) const ENV_RECORD_SPOOL: &str = "NANORUST_RECORD_SPOOL";
+static SPOOL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) struct SpoolHandle {
+    root: PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SpoolHandle {
+    pub(crate) fn dir(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Drop for SpoolHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+pub(crate) fn start_spool_worker(store_root: &Path) -> Option<SpoolHandle> {
+    if std::env::var("NANORUST_DETACHED_RECORD").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    let store = Store::open(store_root).ok()?;
+    let root = store.layout.tmp().join(crate::store::temporary_name("spool"));
+    let staging = root.join("staging");
+    let ready = root.join("ready");
+    if fs::create_dir_all(&staging).is_err() || fs::create_dir_all(&ready).is_err() {
+        let _ = fs::remove_dir_all(&root);
+        return None;
+    }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_worker = stop.clone();
+    let ready_worker = ready;
+    let worker = std::thread::spawn(move || {
+        let drain_once = |store: &Store, ready_dir: &Path| -> usize {
+            let Ok(entries) = fs::read_dir(ready_dir) else {
+                return 0;
+            };
+            let mut jobs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            if jobs.is_empty() {
+                return 0;
+            }
+            jobs.sort();
+            let count = jobs.len();
+            for job in jobs {
+                let _ = recorded_job_with_store(store, &job);
+                let _ = fs::remove_dir_all(&job);
+            }
+            count
+        };
+        loop {
+            let processed = drain_once(&store, &ready_worker);
+            if processed > 0 {
+                continue;
+            }
+            if stop_worker.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = drain_once(&store, &ready_worker);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+    Some(SpoolHandle {
+        root,
+        stop,
+        worker: Some(worker),
+    })
+}
 
 fn collect_split_dwo_outputs(invocation: &Invocation, out_dir: &Path) -> Vec<String> {
     if invocation.split_debuginfo.as_deref() != Some("unpacked") || invocation.os() != invocation::Os::Linux {
@@ -2549,12 +2653,121 @@ pub fn run_record(args: &[String]) -> i32 {
     code
 }
 
+fn enqueue_spool_record(
+    spool_dir: &Path,
+    invocation: &Invocation,
+    prepared: &Prepared,
+    compiled: &Compiled,
+    started: SystemTime,
+) -> Result<(), String> {
+    if invocation.is_build_script() || std::env::var("NANORUST_DETACHED_RECORD").is_ok_and(|v| v == "0") {
+        return Err("spool disabled".to_string());
+    }
+    let out_dir = PathBuf::from(absolute(&prepared.cwd, &invocation.out_dir));
+    let seq = SPOOL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!(
+        "{:08}-{}-{seq}",
+        std::process::id(),
+        crate::store::temporary_name(DETACHED_RECORD_HINT)
+    );
+    let staging = spool_dir.join("staging").join(&id);
+    let ready = spool_dir.join("ready").join(&id);
+    fs::create_dir(&staging).map_err(|error| io_at(&staging)(error).to_string())?;
+    let written = (|| -> Result<(), String> {
+        let recording = recording(invocation, prepared, compiled, started);
+        let mut text = format!(
+            "{DETACHED_RECORD_SCHEMA_V3}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            recording.cwd,
+            recording.pre_key.hex(),
+            recording.relocatable.hex(),
+            u8::from(recording.hold_all),
+            recording.backend.name(),
+            recording.started_nanos,
+            recording.fallback.as_deref().unwrap_or("").replace('\n', " "),
+        );
+        text.push_str(&format!("{}\n", u8::from(recording.fallback.is_some())));
+        text.push_str(&format!("{}\n", recording.roots.entries().len()));
+        for (root, path) in recording.roots.entries() {
+            text.push_str(&format!("{} {path}\n", root.name()));
+        }
+        text.push_str(&format!("{}\n", recording.neutral.len()));
+        for path in &recording.neutral {
+            if path.contains('\n') {
+                return Err(format!("source path {path:?}"));
+            }
+            text.push_str(&format!("{path}\n"));
+        }
+        match &prepared.deferred_neutral {
+            Some((root_file, edition_str, ws)) if !root_file.contains('\n') && !ws.contains('\n') => {
+                text.push_str(&format!("1\n{root_file}\n{edition_str}\n{ws}\n"));
+            }
+            _ => text.push_str("0\n"),
+        }
+        match &recording.check_index {
+            Some((check_key, build_stem, build_out_dir)) => {
+                text.push_str(&format!("1\n{}\n{build_stem}\n{build_out_dir}\n", check_key.hex()));
+            }
+            None => text.push_str("0\n"),
+        }
+        let mut dep_info = false;
+        let mut produced = invocation.outputs();
+        if let Some(name) = fresh_record(invocation, &out_dir, started) {
+            produced.push((Emit::Metadata, name));
+        }
+        for name in collect_split_dwo_outputs(invocation, &out_dir) {
+            produced.push((Emit::Metadata, name));
+        }
+        for (emit, name) in produced {
+            let path = out_dir.join(&name);
+            if !plain_file_name(&name) {
+                return Err(format!("output name {name:?}"));
+            }
+            if emit == Emit::DepInfo {
+                fs::copy(&path, staging.join("dep-info")).map_err(|error| io_at(&path)(error).to_string())?;
+                dep_info = true;
+                continue;
+            }
+            let pinned = staging.join(format!("o-{name}"));
+            if fs::hard_link(&path, &pinned).is_err() {
+                crate::store::copy_file_fast(&path, &pinned).map_err(|error| io_at(&path)(error).to_string())?;
+            }
+            let metadata = fs::metadata(&pinned).map_err(|error| io_at(&pinned)(error).to_string())?;
+            text.push_str(&format!(
+                "{} {} {} {name}\n",
+                u8::from(metadata.permissions().mode() & 0o111 != 0),
+                metadata.len(),
+                mtime_nanos(&metadata)
+            ));
+        }
+        if !dep_info {
+            return Err("no dep-info".to_string());
+        }
+        fs::write(staging.join("stdout"), &recording.stdout).map_err(|error| error.to_string())?;
+        fs::write(staging.join("stderr"), &recording.stderr).map_err(|error| error.to_string())?;
+        fs::write(staging.join("job"), text).map_err(|error| error.to_string())?;
+        fs::rename(&staging, &ready).map_err(|error| io_at(&ready)(error).to_string())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    written
+}
+
 fn recorded_job(job: &Path) -> Result<(), String> {
+    let config = Config::from_env();
+    let root = config.store.ok_or("store disabled")?;
+    let store = Store::open_existing(&root).map_err(|error| error.to_string())?;
+    recorded_job_with_store(&store, job)
+}
+
+fn recorded_job_with_store(store: &Store, job: &Path) -> Result<(), String> {
     let clock = Instant::now();
     let text = fs::read_to_string(job.join("job")).map_err(|error| error.to_string())?;
     let mut lines = text.lines();
     let mut next = || lines.next().ok_or_else(|| "short job".to_string());
-    if next()? != DETACHED_RECORD_SCHEMA {
+    let schema = next()?;
+    let is_v3 = schema == DETACHED_RECORD_SCHEMA_V3;
+    if !is_v3 && schema != DETACHED_RECORD_SCHEMA {
         return Err("job schema".to_string());
     }
     let cwd = next()?.to_string();
@@ -2581,6 +2794,14 @@ fn recorded_job(job: &Path) -> Result<(), String> {
     for _ in 0..neutral_count.min(crate::neutral::SOURCES_MAX) {
         neutral.insert(next()?.to_string());
     }
+    let deferred_neutral = if is_v3 && next()? == "1" {
+        let root_file = next()?.to_string();
+        let edition_str = next()?.to_string();
+        let ws = next()?.to_string();
+        Some((root_file, edition_str, ws))
+    } else {
+        None
+    };
     let check_index = if next()? == "1" {
         let check_key = Digest::from_hex(next()?).ok_or("check-key")?;
         let build_stem = next()?.to_string();
@@ -2605,9 +2826,16 @@ fn recorded_job(job: &Path) -> Result<(), String> {
             name.to_string(),
         ));
     }
-    let config = Config::from_env();
-    let root = config.store.ok_or("store disabled")?;
-    let store = Store::open_existing(&root).map_err(|error| error.to_string())?;
+    if neutral.is_empty()
+        && let Some((root_file, edition_str, ws)) = &deferred_neutral
+    {
+        let edition = nanorust_syntax::Edition::parse(edition_str).unwrap_or(nanorust_syntax::Edition::E2015);
+        let syntax = crate::neutral::analyze(root_file, edition, ws);
+        if !syntax.record.is_empty() {
+            let _ = write_atomic(&store.layout.root.join("tables").join(pre_key.hex()), &syntax.record, 0o644);
+        }
+        neutral = syntax.eligible;
+    }
     let mut held = [false; Root::COUNT];
     let mut outputs = Vec::with_capacity(pinned.len());
     for (executable, bytes, mtime, name) in pinned {
@@ -2662,7 +2890,7 @@ fn recorded_job(job: &Path) -> Result<(), String> {
         stderr: fs::read(job.join("stderr")).map_err(|error| error.to_string())?,
         started_nanos,
     };
-    let (_, _, manifest) = conclude(&store, &recording, outputs, held, &dep_info_text, clock)?;
+    let (_, _, manifest) = conclude(store, &recording, outputs, held, &dep_info_text, clock)?;
     crate::mirror::spawn_push(&pre_key, &manifest);
     Ok(())
 }
@@ -3003,7 +3231,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     if std::env::var_os("NANORUST_EXPORT_EXTERN").is_none() {
                         std::env::set_var("NANORUST_EXPORT_EXTERN", "missing");
                     }
-                    if store.is_none() && std::env::var_os("NANORUST_EXPORT_SHARDS").is_none() {
+                    if std::env::var_os("NANORUST_EXPORT_SHARDS").is_none() {
                         std::env::set_var("NANORUST_EXPORT_SHARDS", "0");
                     }
                 }
@@ -3365,6 +3593,20 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             if !prepared.syntax.is_empty() {
                 let _ = write_atomic(&tables, &prepared.syntax, 0o644);
             }
+            if let Some(spool_dir) = std::env::var_os(ENV_RECORD_SPOOL).filter(|v| !v.is_empty()).map(PathBuf::from)
+                && enqueue_spool_record(&spool_dir, &invocation, prepared, &compiled, started).is_ok()
+            {
+                log_event(
+                    &config,
+                    Some(store),
+                    "miss",
+                    &invocation,
+                    compiled.backend,
+                    elapsed,
+                    &format!("store=spooled{edit_detail} {fallback}"),
+                );
+                return 0;
+            }
             if detachable(&invocation, prepared) && detach_record(store, &invocation, prepared, &compiled, started, lease.as_mut()).is_ok()
             {
                 log_event(
@@ -3540,7 +3782,7 @@ fn cold_front_explicitly_disabled() -> bool {
 }
 
 pub(crate) fn is_default_cold_front_eligible(invocation: &Invocation) -> bool {
-    if !is_cold_front_eligible(invocation) {
+    if !is_cold_front_eligible(invocation) || invocation.externs.len() >= SMALL_CRATE_EXTERNS_MAX {
         return false;
     }
     let is_bin = invocation.crate_types.is_empty() || invocation.crate_types.contains(&CrateType::Bin);
@@ -3548,6 +3790,77 @@ pub(crate) fn is_default_cold_front_eligible(invocation: &Invocation) -> bool {
         return true;
     }
     !invocation.emits.contains(&Emit::Metadata)
+}
+
+pub(crate) struct DirectRustcExtra {
+    pub extra: Vec<String>,
+    pub extra_env: Vec<(&'static str, String)>,
+    pub backend: Backend,
+    pub strip_lto: bool,
+}
+
+pub(crate) fn direct_rustc_extra(
+    config: &Config,
+    toolchain: &Toolchain,
+    invocation: &Invocation,
+    backend_argument: Option<&str>,
+) -> Option<DirectRustcExtra> {
+    if WORKSPACE_WRAPPER.get().is_some()
+        || invocation.codegen_backend.is_some()
+        || std::env::var("NANORUST_HOST_CRATES").is_ok_and(|v| !v.is_empty())
+        || std::env::var("NANORUST_NATIVE_PENDING").is_ok_and(|v| v == "1")
+        || retry_llvm_crate(&invocation.crate_name)
+    {
+        return None;
+    }
+    let nightly = crate::config::is_nightly_rustc(&toolchain.version);
+    let backend_matches = match &config.backend_commit {
+        Some(commit) => nightly && crate::config::commit_of(&toolchain.version) == Some(commit.as_str()),
+        None => nightly,
+    };
+    let backend_ok = config.backend.as_ref().is_some_and(|path| path.is_file()) && backend_matches;
+    let choice = policy::choose(invocation, config.mode, backend_ok, &config.llvm_crates, config.host_units_llvm);
+    let backend_active = config.mode == policy::Mode::Auto && backend_ok;
+    let strip_lto = backend_active && (invocation.lto || invocation.bitcode_only);
+    let mut extra = if choice == Choice::Nanorust {
+        frontend_flags(invocation)
+    } else if matches!(choice, Choice::Llvm(LlvmReason::Requested | LlvmReason::NoBackend))
+        && crate::config::env_flag("NANORUST_LLVM_LINKER")
+    {
+        linker_flags(invocation)
+    } else {
+        Vec::new()
+    };
+    let backend_kind = if choice == Choice::Nanorust {
+        let arg = backend_argument?;
+        extra.push(format!("-Zcodegen-backend={arg}"));
+        Backend::Nanorust
+    } else {
+        Backend::Llvm
+    };
+    let mut extra_env: Vec<(&'static str, String)> = Vec::new();
+    if disable_incremental_linker(invocation) {
+        extra_env.push(("NANORUST_LD_INCREMENTAL", "0".to_string()));
+    }
+    if !crate::fnstore::identities_supported(invocation.target.as_deref()) {
+        extra_env.push((crate::fnstore::ENV_IDENTITIES, "0".to_string()));
+    }
+    if !crate::driver::thp_allowed() && std::env::var_os("MIMALLOC_ALLOW_THP").is_none() {
+        extra_env.push(("MIMALLOC_ALLOW_THP", "0".to_string()));
+    }
+    if let Some(sysroot) = sysroot_records() {
+        extra_env.push(("NANORUST_RECORDS_SYSROOT", sysroot.to_string_lossy().into_owned()));
+    }
+    Some(DirectRustcExtra {
+        extra,
+        extra_env,
+        backend: backend_kind,
+        strip_lto,
+    })
+}
+
+pub(crate) fn is_source_failure(raw: Option<i32>, stderr: &[u8]) -> bool {
+    matches!(classify_backend_failure(raw, &String::from_utf8_lossy(stderr)), Failure::Source)
 }
 
 pub(crate) fn should_try_cold_front(config: &Config, invocation: &Invocation) -> bool {
@@ -4140,7 +4453,7 @@ fn cold_manifest_dep_paths(
                     _ => {}
                 }
             }
-        } else if section == "[dependencies]"
+        } else if (section == "[dependencies]" || (section.starts_with('[') && section.ends_with(".dependencies]")))
             && let Some((lhs, rhs)) = trimmed.split_once('=')
         {
             let key = lhs.trim().trim_matches('"');
@@ -4928,18 +5241,57 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
     let cfg = parse_cold_cfgs(args);
     let ws_specs = cold_workspace_deps(&root_path);
     let ws_dep_names: std::collections::BTreeSet<String> = ws_specs.iter().map(|(name, _)| name.clone()).collect();
-    let (dep_records, loaded_dep_names, extern_aliases) = load_cold_dep_records(&config.home, cwd, invocation, &ws_dep_names, true);
-    let missing_deps: Vec<String> = invocation
-        .externs
-        .iter()
-        .filter(|ext| {
-            !ext.path
-                .as_deref()
-                .is_some_and(|p| p.ends_with(".so") || p.ends_with(".dylib") || p.ends_with(".dll"))
-        })
-        .map(|ext| ext.name.clone())
-        .filter(|name| !loaded_dep_names.contains(name) && !ws_dep_names.contains(name))
-        .collect();
+    let (mut dep_records, mut loaded_dep_names, mut extern_aliases) =
+        load_cold_dep_records(&config.home, cwd, invocation, &ws_dep_names, true);
+    let compute_missing = |loaded: &std::collections::BTreeSet<String>| -> Vec<String> {
+        invocation
+            .externs
+            .iter()
+            .filter(|ext| {
+                !ext.path
+                    .as_deref()
+                    .is_some_and(|p| p.ends_with(".so") || p.ends_with(".dylib") || p.ends_with(".dll"))
+            })
+            .map(|ext| ext.name.clone())
+            .filter(|name| !loaded.contains(name) && !ws_dep_names.contains(name))
+            .collect()
+    };
+    let mut missing_deps = compute_missing(&loaded_dep_names);
+    if !missing_deps.is_empty() {
+        let pending_rmetas: Vec<(String, PathBuf)> = invocation
+            .externs
+            .iter()
+            .filter(|ext| missing_deps.iter().any(|m| m == &ext.name))
+            .filter_map(|ext| {
+                let p = ext.path.as_deref()?;
+                p.ends_with(".rmeta").then(|| (ext.name.clone(), PathBuf::from(absolute(cwd, p))))
+            })
+            .collect();
+        if !pending_rmetas.is_empty() {
+            let wait_start = Instant::now();
+            let wait_limit = std::time::Duration::from_millis(3000);
+            while !missing_deps.is_empty() && wait_start.elapsed() < wait_limit {
+                let still_in_flight = pending_rmetas.iter().any(|(name, rmeta)| {
+                    if !missing_deps.iter().any(|m| m == name) {
+                        return false;
+                    }
+                    let rlib_done = rmeta.with_extension("rlib").is_file();
+                    let nrx_beside = rmeta.with_extension("nrx").is_file();
+                    !rlib_done && !nrx_beside
+                });
+                if !still_in_flight {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                (dep_records, loaded_dep_names, extern_aliases) = load_cold_dep_records(&config.home, cwd, invocation, &ws_dep_names, true);
+                missing_deps = compute_missing(&loaded_dep_names);
+            }
+            if !missing_deps.is_empty() {
+                (dep_records, loaded_dep_names, extern_aliases) = load_cold_dep_records(&config.home, cwd, invocation, &ws_dep_names, true);
+                missing_deps = compute_missing(&loaded_dep_names);
+            }
+        }
+    }
     if !missing_deps.is_empty() && !config.no_rustc {
         return skip(format!("missing_deps=[{}]", missing_deps.join(", ")));
     }
@@ -5262,6 +5614,12 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
     if program.signature_errors > 0 || !program.refused.is_empty() || program.unresolved_extern_calls > 0 {
         return skip(format_cold_refusals(&program, &missing_deps));
     }
+    if is_lib && !config.no_rustc && invocation.emits.contains(&Emit::Metadata) {
+        return skip(format!(
+            "cold-front compiled cleanly (bodies={} lowered={} mono={}), deferred to rustc for .rmeta compatibility with downstream rustc crates (set NANORUST_NO_RUSTC=1 to force pure cold-front)",
+            program.bodies, program.lowered, program.monomorphized
+        ));
+    }
     if is_bin {
         wrap_void_main_for_bin(&mut program.module);
     }
@@ -5270,15 +5628,6 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         Ok(_) => return skip("nanorust-front emitted invalid ELF object".to_string()),
         Err(error) => return skip(format!("compile_object failed: {error}")),
     };
-    if is_lib && !config.no_rustc && invocation.emits.contains(&Emit::Metadata) {
-        return skip(format!(
-            "cold-front compiled cleanly (bodies={} lowered={} mono={} obj={}B), deferred to rustc for .rmeta compatibility with downstream rustc crates (set NANORUST_NO_RUSTC=1 to force pure cold-front)",
-            program.bodies,
-            program.lowered,
-            program.monomorphized,
-            obj_bytes.len()
-        ));
-    }
     let explicit_out = parse_explicit_output(args).map(|p| PathBuf::from(absolute(cwd, &p)));
     let out_dir = if !invocation.out_dir.is_empty() {
         PathBuf::from(absolute(cwd, &invocation.out_dir))

@@ -1856,36 +1856,6 @@ fn prepare_and_check_impl_with_aliases(
             overflow_checks_cfg,
             cfg_for_bridge.as_deref(),
         );
-    } else {
-        for &def in &items.bodies[..local_bodies_end] {
-            let node = world.def_node[def as usize];
-            if node != crate::world::NONE
-                && let Some(&file_idx) = items.def_file.get(&def)
-            {
-                let src = items.files[file_idx as usize].src();
-                if src.has_token(node, nanorust_syntax::T::KwAsync, 8) {
-                    let async_path = world.path(def);
-                    return Ok(PreparedCrate {
-                        world,
-                        items,
-                        checked_map: Vec::new(),
-                        checked_count: 0,
-                        bodies: local_bodies_end,
-                        signature_errors: 0,
-                        refused: vec![(async_path, Error::Unsupported("async fn body", node))],
-                        verdict_hits: 0,
-                        verdict_misses: 0,
-                        local_defs_end,
-                        dep_records,
-                        impls_index,
-                        crate_name: crate_name_for_diag,
-                        fail_fast,
-                        timings,
-                        early_stop: true,
-                    });
-                }
-            }
-        }
     }
     collect_adt_reprs(&mut world, &items);
     let t2 = std::time::Instant::now();
@@ -2312,6 +2282,9 @@ fn prepare_and_check_impl_with_aliases(
     opaque_owners.sort_unstable();
     opaque_owners.dedup();
     for owner in opaque_owners {
+        if owner >= local_defs_end && world.async_fns.contains(&owner) {
+            continue;
+        }
         let idx = owner as usize;
         if checked_map.get(idx).and_then(|o| o.as_ref()).is_none() && items.def_file.contains_key(&owner) {
             let scratch = crate::pool::take_check_scratch();
@@ -2340,6 +2313,8 @@ fn prepare_and_check_impl_with_aliases(
     let early_stop = fail_fast && (signature_errors > 0 || !refused.is_empty());
     if fail_fast && !early_stop {
         let defs_before = world.def_kind.len();
+        let impls_before = world.impl_self.len();
+        let files_before = items.files.len();
         bridge_external_rlib_crates(
             &mut world,
             &mut items,
@@ -2347,10 +2322,13 @@ fn prepare_and_check_impl_with_aliases(
             overflow_checks_cfg,
             cfg_for_bridge.as_deref(),
         );
-        if world.def_kind.len() > defs_before {
+        if world.def_kind.len() > defs_before || world.impl_self.len() > impls_before || items.files.len() > files_before {
             collect_adt_reprs(&mut world, &items);
             lower_signatures(&mut world, &mut items)?;
         }
+    }
+    if !early_stop {
+        populate_async_meta(&mut world, &items, &checked_map);
     }
     Ok(PreparedCrate {
         world,
@@ -2504,6 +2482,9 @@ fn lower_and_finish_impl(
             continue;
         }
         let def = idx as u32;
+        if def >= local_defs_end && (world.async_fns.contains(&def) || !ctx.fns.contains_key(&def)) {
+            continue;
+        }
         if pre_lowered.contains(&def) {
             continue;
         }
@@ -3830,7 +3811,176 @@ fn has_opaque_return(world: &World, def: u32) -> bool {
     let Some(&ret) = inputs.last() else {
         return false;
     };
-    world.tys.kind(ret) == K::Adt && world.kind(world.tys.a(ret)) == DefKind::Opaque
+    world.tys.has_alias_or_opaque(ret) && ty_contains_owned_opaque(world, ret, def)
+}
+
+fn ty_contains_owned_opaque(world: &World, ty: Ty, owner: u32) -> bool {
+    if world.tys.kind(ty) == K::Adt {
+        let d = world.tys.a(ty);
+        if world.kind(d) == DefKind::Opaque
+            && !world.async_fns.contains(&owner)
+            && (world.opaque_owner.get(&d).copied() == Some(owner) || world.def_parent[d as usize] == owner)
+        {
+            return true;
+        }
+    }
+    world.tys.args_of(ty).iter().any(|&a| ty_contains_owned_opaque(world, a, owner))
+}
+
+fn subtree_has_await(src: &Src<'_>, node: u32) -> bool {
+    use nanorust_syntax::N;
+    match src.kind(node) {
+        N::ExprAwait => true,
+        N::ExprClosure | N::ExprAsync | N::ItemFn | N::ItemStruct | N::ItemEnum | N::ItemImpl | N::ItemTrait => false,
+        _ => src.children(node).into_iter().any(|c| subtree_has_await(src, c)),
+    }
+}
+
+fn collect_async_body_nodes(
+    world: &mut World,
+    src: &Src<'_>,
+    t: &Typeck,
+    node: u32,
+    awaits: &mut Vec<crate::world::AsyncAwaitMeta>,
+    extra_slots: &mut Vec<(u32, Ty)>,
+) {
+    use nanorust_syntax::N;
+    let kind = src.kind(node);
+    if matches!(
+        kind,
+        N::ExprClosure | N::ExprAsync | N::ItemFn | N::ItemStruct | N::ItemEnum | N::ItemImpl | N::ItemTrait
+    ) {
+        return;
+    }
+    if kind == N::ExprAwait {
+        if let Some(&inner) = src.children(node).first() {
+            collect_async_body_nodes(world, src, t, inner, awaits, extra_slots);
+            let fut_ty = t.ty(inner);
+            let out_ty = t.ty(node);
+            if !fut_ty.is_none() && !out_ty.is_none() {
+                awaits.push(crate::world::AsyncAwaitMeta {
+                    expr: node,
+                    inner,
+                    fut_ty,
+                    out_ty,
+                });
+            }
+        }
+        return;
+    }
+    let children = src.children(node);
+    if kind == N::ExprFor {
+        let rest: Vec<u32> = children.iter().copied().filter(|c| src.kind(*c) != N::Label).collect();
+        if rest.len() >= 3 && subtree_has_await(src, rest[2]) {
+            let iter_ty = t.ty(rest[1]);
+            if !iter_ty.is_none()
+                && !world.tys.has_param(iter_ty)
+                && let Some((into_iter_ty, _)) = world.for_types(iter_ty)
+            {
+                extra_slots.push((node, into_iter_ty));
+            } else if !iter_ty.is_none() {
+                extra_slots.push((node, iter_ty));
+            }
+        }
+    }
+    if matches!(
+        kind,
+        N::ExprCall | N::ExprMethod | N::ExprBinary | N::ExprTuple | N::ExprArray | N::ExprStruct | N::ExprAssign
+    ) {
+        let mut suffix_has_await = false;
+        let mut need_spill = vec![false; children.len()];
+        for idx in (0..children.len()).rev() {
+            if suffix_has_await {
+                let ck = src.kind(children[idx]);
+                if ck.category() == nanorust_syntax::Category::Expr {
+                    need_spill[idx] = true;
+                }
+            }
+            if subtree_has_await(src, children[idx]) {
+                suffix_has_await = true;
+            }
+        }
+        for (idx, &ch) in children.iter().enumerate() {
+            if need_spill[idx] {
+                let cty = t.ty(ch);
+                if !cty.is_none() {
+                    extra_slots.push((ch, cty));
+                }
+            }
+        }
+    }
+    for ch in children {
+        collect_async_body_nodes(world, src, t, ch, awaits, extra_slots);
+    }
+}
+
+fn populate_async_meta(world: &mut World, items: &Items, checked_map: &[Option<Typeck>]) {
+    let async_defs: Vec<(u32, u32)> = world.async_opaque.iter().map(|(&d, &o)| (d, o)).collect();
+    for (def, opaque_def) in async_defs {
+        let Some(t) = checked_map.get(def as usize).and_then(|o| o.as_ref()) else {
+            continue;
+        };
+        let Some(&file_idx) = items.def_file.get(&def) else {
+            continue;
+        };
+        let src = items.files[file_idx as usize].src();
+        let mut awaits = Vec::new();
+        let mut extra_slots = Vec::new();
+        collect_async_body_nodes(world, &src, t, t.body, &mut awaits, &mut extra_slots);
+        let local_tys: Vec<Ty> = t.locals.iter().map(|l| l.ty).collect();
+        let local_ids: Vec<u32> = (0..t.locals.len() as u32).collect();
+        let output_ty = world.async_output.get(&def).copied().unwrap_or(t.ret);
+        let meta = crate::world::AsyncBodyMeta {
+            owner_def: def,
+            body_node: t.body,
+            param_count: t.params.len(),
+            local_tys,
+            local_ids,
+            awaits,
+            extra_slots,
+            output_ty,
+        };
+        std::sync::Arc::make_mut(&mut world.async_meta).insert(opaque_def, meta);
+    }
+    let closure_count = world.closures.len();
+    for cid in 0..closure_count {
+        let info = world.closures[cid].clone();
+        if info.kind != crate::world::ClosureKind::Async {
+            continue;
+        }
+        let parent_def = info.parent_def;
+        let Some(t) = checked_map.get(parent_def as usize).and_then(|o| o.as_ref()) else {
+            continue;
+        };
+        let Some(&file_idx) = items.def_file.get(&parent_def) else {
+            continue;
+        };
+        let src = items.files[file_idx as usize].src();
+        let mut awaits = Vec::new();
+        let mut extra_slots = Vec::new();
+        collect_async_body_nodes(world, &src, t, info.body, &mut awaits, &mut extra_slots);
+        let body_first = src.first(info.body);
+        let mut local_tys: Vec<Ty> = info.captures.iter().map(|c| c.ty).collect();
+        let mut local_ids: Vec<u32> = info.captures.iter().map(|c| c.local).collect();
+        let cap_count = local_tys.len();
+        for (idx, loc) in t.locals.iter().enumerate() {
+            if loc.node >= body_first && loc.node <= info.body && !local_ids.contains(&(idx as u32)) {
+                local_tys.push(loc.ty);
+                local_ids.push(idx as u32);
+            }
+        }
+        let meta = crate::world::AsyncBodyMeta {
+            owner_def: parent_def,
+            body_node: info.body,
+            param_count: cap_count,
+            local_tys,
+            local_ids,
+            awaits,
+            extra_slots,
+            output_ty: info.ret,
+        };
+        std::sync::Arc::make_mut(&mut world.async_block_meta).insert(cid as u32, meta);
+    }
 }
 
 fn translate_const_val_from_delta(world: &mut World, delta: &WorkerWorldDelta, val: &mut crate::world::ConstVal) {

@@ -902,13 +902,25 @@ pub fn record(
         .min(input_items.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
     let in_next = AtomicUsize::new(0);
     let zero = Digest([0; 32]);
+    #[cfg(target_os = "linux")]
+    let ws_dir_fd = DirFd::open(ws);
     let input_rows: Vec<Row> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(in_threads);
         for _ in 0..in_threads {
             let (input_items, in_next, failed, set_error) = (&input_items, &in_next, &failed, &set_error);
+            #[cfg(target_os = "linux")]
+            let ws_fd_ref = ws_dir_fd.as_ref();
             handles.push(scope.spawn(move || {
                 let mut local: Vec<Row> = Vec::new();
                 let mut dir_scratch = ListingScratch::default();
+                #[cfg(target_os = "linux")]
+                let mut fd_cache = ws_fd_ref.map(ParentFdCache::new);
+                #[cfg(target_os = "linux")]
+                let mut cbuf: Vec<u8> = Vec::with_capacity(128);
+                #[cfg(target_os = "linux")]
+                let mut dir_raw: Vec<u8> = Vec::new();
+                #[cfg(target_os = "linux")]
+                let mut dir_spans: Vec<(usize, usize)> = Vec::new();
                 loop {
                     if failed.load(Ordering::Relaxed) {
                         return local;
@@ -925,6 +937,68 @@ pub fn record(
                         let full = Path::new(path);
                         if let Ok(relative) = full.strip_prefix(ws) {
                             let relative_str = relative.to_string_lossy().into_owned();
+                            #[cfg(target_os = "linux")]
+                            if let Some(ref mut cache) = fd_cache {
+                                let rel_bytes = relative_str.as_bytes();
+                                let stat_rel = if rel_bytes.is_empty() { b"." as &[u8] } else { rel_bytes };
+                                match cache.stat(stat_rel, &mut cbuf) {
+                                    Some(st) if st.is_dir() => {
+                                        let digest = cache
+                                            .listing_sha256(rel_bytes, &mut cbuf, &mut dir_raw, &mut dir_spans)
+                                            .unwrap_or_else(|| listing_with_scratch(full, &mut dir_scratch));
+                                        local.push(Row {
+                                            kind: KIND_DIRECTORY,
+                                            path: relative_str,
+                                            digest,
+                                            stamp: Stamp {
+                                                size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
+                                                mtime: st.mtime_ns,
+                                                ctime: st.ctime_ns,
+                                                inode: st.ino,
+                                            },
+                                        });
+                                        continue;
+                                    }
+                                    Some(st) if st.is_file() => {
+                                        let digest =
+                                            if let Some(cached) = store.file_digest_cached_stat(st.dev, st.ino, st.size, st.mtime_ns) {
+                                                cached
+                                            } else {
+                                                let Ok(metadata) = fs::metadata(full) else {
+                                                    set_error(format!("{path}: could not stat"));
+                                                    return local;
+                                                };
+                                                let Ok(d) = store.file_digest_with_meta(full, &metadata) else {
+                                                    set_error(format!("{path}: could not hash"));
+                                                    return local;
+                                                };
+                                                d
+                                            };
+                                        local.push(Row {
+                                            kind: KIND_FILE,
+                                            path: relative_str,
+                                            digest,
+                                            stamp: Stamp {
+                                                size: st.size,
+                                                mtime: st.mtime_ns,
+                                                ctime: st.ctime_ns,
+                                                inode: st.ino,
+                                            },
+                                        });
+                                        continue;
+                                    }
+                                    None => {
+                                        local.push(Row {
+                                            kind: KIND_ABSENT,
+                                            path: relative_str,
+                                            digest: zero,
+                                            stamp: Stamp::ABSENT,
+                                        });
+                                        continue;
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
                             match fs::metadata(full) {
                                 Ok(metadata) if metadata.is_dir() => {
                                     let digest = listing_with_scratch(full, &mut dir_scratch);

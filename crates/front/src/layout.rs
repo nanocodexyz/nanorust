@@ -2,42 +2,55 @@ use crate::ty::{K, Ty, Tys};
 use crate::world::{AdtRepr, Encoding, Layout, NONE, Pass, Prim, Repr, Scalar, World};
 use crate::{R, unsupported};
 
+thread_local! {
+    static LAYOUT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub fn layout(world: &mut World, orig_ty: Ty) -> R<u32> {
     if let Some(id) = world.layout_id(orig_ty) {
         return Ok(id);
     }
-    let ty = if world.tys.has_alias_or_opaque(orig_ty) {
-        world.normalize_deep(orig_ty)
-    } else {
-        orig_ty
-    };
-    if ty != orig_ty
-        && let Some(id) = world.layout_id(ty)
-    {
-        return Ok(id);
+    let depth = LAYOUT_DEPTH.with(|c| c.get());
+    if depth > 48 {
+        return unsupported("recursive layout", NONE);
     }
-    if world.exported && !exact_without_export(world, ty) {
-        if let Some(id) = crate::import::lookup_layout(world, ty) {
+    LAYOUT_DEPTH.with(|c| c.set(depth + 1));
+    let res = (|| {
+        let ty = if world.tys.has_alias_or_opaque(orig_ty) {
+            world.normalize_deep(orig_ty)
+        } else {
+            orig_ty
+        };
+        if ty != orig_ty
+            && let Some(id) = world.layout_id(ty)
+        {
             return Ok(id);
         }
-        if world.tys.kind(ty) != K::Array {
-            return Err(crate::Error::Missing(format!(
-                "layout missing from the export: {}",
-                world.ty_name(ty)
-            )));
+        if world.exported && !exact_without_export(world, ty) {
+            if let Some(id) = crate::import::lookup_layout(world, ty) {
+                return Ok(id);
+            }
+            if world.tys.kind(ty) != K::Array {
+                return Err(crate::Error::Missing(format!(
+                    "layout missing from the export: {}",
+                    world.ty_name(ty)
+                )));
+            }
+        } else if !world.ext.layout_recs.is_empty()
+            && !exact_without_export(world, ty)
+            && !cannot_be_in_upstream_export(world, ty)
+            && let Some(id) = crate::import::lookup_layout(world, ty)
+        {
+            return Ok(id);
         }
-    } else if !world.ext.layout_recs.is_empty()
-        && !exact_without_export(world, ty)
-        && !cannot_be_in_upstream_export(world, ty)
-        && let Some(id) = crate::import::lookup_layout(world, ty)
-    {
-        return Ok(id);
-    }
-    let computed = compute(world, ty)?;
-    let id = world.layouts.len() as u32;
-    world.layouts.push(std::sync::Arc::new(computed));
-    world.set_layout_id(ty, id);
-    Ok(id)
+        let computed = compute(world, ty)?;
+        let id = world.layouts.len() as u32;
+        world.layouts.push(std::sync::Arc::new(computed));
+        world.set_layout_id(ty, id);
+        Ok(id)
+    })();
+    LAYOUT_DEPTH.with(|c| c.set(depth));
+    res
 }
 
 #[inline]
@@ -349,6 +362,22 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
         K::Closure => {
             let id = world.tys.a(ty) as usize;
             let args = world.tys.args_small(ty);
+            if id < world.closures.len()
+                && world.closures[id].kind == crate::world::ClosureKind::Async
+                && let Some(meta) = world.async_block_meta.get(&(id as u32)).cloned()
+            {
+                let frame = compute_async_frame(world, ty, &meta, &args)?;
+                return Ok(Layout {
+                    size: frame.size,
+                    align: frame.align,
+                    repr: Repr::Memory,
+                    offsets: Vec::new(),
+                    variant: NONE,
+                    tag: None,
+                    variants: Vec::new(),
+                    flags: None,
+                });
+            }
             let mut fields: Vec<Ty> = world.closures[id].captures.iter().map(|c| c.ty).collect();
             if !args.is_empty() {
                 for f in &mut fields {
@@ -429,6 +458,19 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                     }
                 }
                 crate::world::DefKind::Opaque => {
+                    if let Some(meta) = world.async_meta.get(&def).cloned() {
+                        let frame = compute_async_frame(world, ty, &meta, &args)?;
+                        return Ok(Layout {
+                            size: frame.size,
+                            align: frame.align,
+                            repr: Repr::Memory,
+                            offsets: Vec::new(),
+                            variant: NONE,
+                            tag: None,
+                            variants: Vec::new(),
+                            flags: None,
+                        });
+                    }
                     if let Some(&concrete) = world.opaque_concrete.get(&def) {
                         let sub = world.subst_ty(concrete, &args);
                         let resolved = world.normalize_deep(sub);
@@ -447,7 +489,14 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                     }
                     return unsupported("layout of an unsupported adt", NONE);
                 }
-                _ => return unsupported("layout of an unsupported adt", NONE),
+                _ => {
+                    if world.tys.ext_closure_defs.contains(&def) {
+                        let upvars = args.last().copied().unwrap_or(Tys::UNIT);
+                        let id = layout(world, upvars)?;
+                        return Ok((*world.layouts[id as usize]).clone());
+                    }
+                    return unsupported("layout of an unsupported adt", NONE);
+                }
             }
         }
         K::FnPtr => Layout::scalar(ptr_scalar(true)),
@@ -990,4 +1039,74 @@ pub fn ty_is_zst(world: &mut World, ty: Ty) -> R<bool> {
 
 pub fn unit() -> Ty {
     Tys::UNIT
+}
+
+pub fn compute_async_frame(
+    world: &mut World,
+    fut_ty: Ty,
+    meta: &crate::world::AsyncBodyMeta,
+    args: &[Ty],
+) -> R<std::sync::Arc<crate::world::AsyncFrameLayout>> {
+    if let Some(existing) = world.async_frames.get(&fut_ty) {
+        return Ok(std::sync::Arc::clone(existing));
+    }
+    let mut offset = 4u64;
+    let mut align = 4u32;
+    let mut local_offs = Vec::with_capacity(meta.local_tys.len());
+    for &raw_ty in &meta.local_tys {
+        let sub = world.subst_ty(raw_ty, args);
+        let ty = world.normalize_deep(sub);
+        let lid = layout(world, ty)?;
+        let (sz, al) = (world.layouts[lid as usize].size, world.layouts[lid as usize].align.max(1));
+        offset = align_to(offset, al);
+        local_offs.push((offset, ty));
+        offset += sz;
+        align = align.max(al);
+    }
+    let mut await_offs = Vec::with_capacity(meta.awaits.len());
+    for aw in &meta.awaits {
+        let f_sub = world.subst_ty(aw.fut_ty, args);
+        let f_ty = world.normalize_deep(f_sub);
+        let o_sub = world.subst_ty(aw.out_ty, args);
+        let o_ty = world.normalize_deep(o_sub);
+        let lid = layout(world, f_ty)?;
+        let (sz, al) = (world.layouts[lid as usize].size, world.layouts[lid as usize].align.max(1));
+        offset = align_to(offset, al);
+        await_offs.push((aw.expr, aw.inner, offset, f_ty, o_ty));
+        offset += sz;
+        align = align.max(al);
+    }
+    let mut extra_offs = nanorust_ir::FastMap::default();
+    for &(node, raw_ty) in &meta.extra_slots {
+        let sub = world.subst_ty(raw_ty, args);
+        let ty = world.normalize_deep(sub);
+        let lid = layout(world, ty)?;
+        let (sz, al) = (world.layouts[lid as usize].size, world.layouts[lid as usize].align.max(1));
+        offset = align_to(offset, al);
+        extra_offs.insert(node, (offset, ty));
+        offset += sz;
+        align = align.max(al);
+    }
+    let flags_len = meta.local_tys.len() + 64;
+    let flags_off = offset;
+    offset += flags_len as u64;
+    let size = align_to(offset, align);
+    let out_sub = world.subst_ty(meta.output_ty, args);
+    let output_ty = world.normalize_deep(out_sub);
+    let frame = std::sync::Arc::new(crate::world::AsyncFrameLayout {
+        size,
+        align,
+        local_offs,
+        local_ids: meta.local_ids.clone(),
+        await_offs,
+        extra_offs,
+        flags_off,
+        flags_len,
+        param_count: meta.param_count,
+        output_ty,
+    });
+    if !fut_ty.is_scratch() {
+        world.async_frames.insert(fut_ty, std::sync::Arc::clone(&frame));
+    }
+    Ok(frame)
 }

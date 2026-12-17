@@ -819,6 +819,10 @@ fn expand_one(
         }
         "addr_of" if !inner.is_empty() => Some(format!("(&raw const ({inner}))")),
         "addr_of_mut" if !inner.is_empty() => Some(format!("(&raw mut ({inner}))")),
+        "pin" if !inner.is_empty() => Some(format!("(unsafe {{ ::core::pin::Pin::new_unchecked(&mut {{ {inner} }}) }})")),
+        "ready" if !inner.is_empty() => Some(format!(
+            "(match ({inner}) {{ ::core::task::Poll::Ready(t) => t, ::core::task::Poll::Pending => return ::core::task::Poll::Pending }})"
+        )),
         "thread_local" if is_stmt => expand_thread_local(source, file, tok_start, tok_end),
         "vec" => {
             let standalone = is_standalone_mode(source, cfg);

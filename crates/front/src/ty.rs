@@ -407,6 +407,8 @@ pub struct Tys {
     buckets: Vec<u32>,
     ref_cache: Vec<(Ty, Ty)>,
     pub opaque_defs: FastSet<u32>,
+    pub ext_closure_defs: FastSet<u32>,
+    pub coroutine_defs: FastSet<u32>,
     scratch: Option<Box<ScratchTys>>,
 }
 
@@ -424,6 +426,8 @@ impl Clone for Tys {
             buckets: self.buckets.clone(),
             ref_cache: self.ref_cache.clone(),
             opaque_defs: self.opaque_defs.clone(),
+            ext_closure_defs: self.ext_closure_defs.clone(),
+            coroutine_defs: self.coroutine_defs.clone(),
             scratch: None,
         }
     }
@@ -451,6 +455,8 @@ impl Default for Tys {
             buckets: vec![u32::MAX; 4096],
             ref_cache: Vec::new(),
             opaque_defs: FastSet::default(),
+            ext_closure_defs: FastSet::default(),
+            coroutine_defs: FastSet::default(),
             scratch: None,
         };
         for kind in [

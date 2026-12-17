@@ -130,6 +130,7 @@ const _: () = assert!(std::mem::size_of::<Statx>() == 256);
 #[derive(Clone, Copy)]
 pub struct StatxLite {
     pub mode: u16,
+    pub dev: u64,
     pub ino: u64,
     pub size: u64,
     pub mtime_ns: i64,
@@ -258,8 +259,12 @@ impl DirFd {
             return None;
         }
         let stx = unsafe { stx.assume_init() };
+        let major = u64::from(stx.stx_dev_major);
+        let minor = u64::from(stx.stx_dev_minor);
+        let dev = ((major & 0xffff_f000) << 32) | ((major & 0x0000_0fff) << 8) | ((minor & 0xffff_ff00) << 12) | (minor & 0x0000_00ff);
         Some(StatxLite {
             mode: stx.stx_mode,
+            dev,
             ino: stx.stx_ino,
             size: stx.stx_size,
             mtime_ns: stx
@@ -2075,6 +2080,14 @@ impl Store {
         self.file_digest_with_meta(path, &metadata)
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn file_digest_cached_stat(&self, dev: u64, ino: u64, size: u64, mtime_ns: i64) -> Option<Digest> {
+        let table = self.stat_mmap()?;
+        table
+            .get(dev, ino, size, i128::from(mtime_ns), 0)
+            .and_then(|(tag, digest)| (tag == 1).then_some(digest))
+    }
+
     pub fn file_digest_with_meta(&self, path: &Path, metadata: &fs::Metadata) -> Result<Digest, StoreError> {
         let dev = metadata.dev();
         let ino = metadata.ino();
@@ -3438,6 +3451,10 @@ impl Store {
         self.write_immutable_atomic_checked(&self.layout.action(key), &encoded, 0o444)?;
         self.note_stored_bytes(encoded.len() as u64);
         Ok(())
+    }
+
+    pub fn has_manifests(&self, pre_key: &Digest) -> bool {
+        self.layout.manifest_dir(pre_key).is_dir()
     }
 
     pub fn manifests(&self, pre_key: &Digest) -> Vec<(Digest, PathBuf)> {

@@ -888,6 +888,13 @@ impl<'a> Lower<'a> {
         {
             return Ok(true);
         }
+        if q_inner == Tys::STR
+            && self.world.tys.kind(k_ty) == K::Adt
+            && self.world.lang_def("owned_box") == Some(self.world.tys.a(k_ty))
+            && self.world.tys.args_of(k_ty).first().copied() == Some(Tys::STR)
+        {
+            return Ok(true);
+        }
         if self.world.tys.kind(q_inner) == K::Slice
             && let Some((_, _, _, elem_ty)) = self.vec_field_offsets(k_ty)?
             && elem_ty == self.world.tys.inner(q_inner)
@@ -944,6 +951,18 @@ impl<'a> Lower<'a> {
         {
             let k_data = self.b.load(Type::Ptr, MemFlags::aligned(8), k_ptr, ptr_off as i32);
             let k_len = self.b.load(Type::I64, MemFlags::aligned(8), k_ptr, len_off as i32);
+            let str_ref = self.world.tys.reference(Tys::STR, false);
+            if let Some(ord_v) = self.try_inline_cmp((V::Pair(k_data, k_len), str_ref), (qv, str_ref), ord_ty, expr)? {
+                return self.scalar(ord_v, ord_ty).map(Some);
+            }
+        }
+        if q_inner == Tys::STR
+            && self.world.tys.kind(k_ty) == K::Adt
+            && self.world.lang_def("owned_box") == Some(self.world.tys.a(k_ty))
+            && self.world.tys.args_of(k_ty).first().copied() == Some(Tys::STR)
+        {
+            let k_data = self.b.load(Type::Ptr, MemFlags::aligned(8), k_ptr, 0);
+            let k_len = self.b.load(Type::I64, MemFlags::aligned(8), k_ptr, 8);
             let str_ref = self.world.tys.reference(Tys::STR, false);
             if let Some(ord_v) = self.try_inline_cmp((V::Pair(k_data, k_len), str_ref), (qv, str_ref), ord_ty, expr)? {
                 return self.scalar(ord_v, ord_ty).map(Some);

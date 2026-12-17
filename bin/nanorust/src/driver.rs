@@ -1778,6 +1778,13 @@ pub fn cargo(args: &[String]) -> i32 {
             prepared.command.env("NANORUST_UNITS_DIR", directory);
         }
     }
+    let spool = (!no_store)
+        .then(|| Config::from_env().store)
+        .flatten()
+        .and_then(|root| crate::wrapper::start_spool_worker(&root));
+    if let Some(spool_ref) = &spool {
+        prepared.command.env(crate::wrapper::ENV_RECORD_SPOOL, spool_ref.dir());
+    }
     prepared.command.env("NANORUST_DRIVER_RETRY", "1");
     let (mut status, mut units) = match run_collecting(&mut prepared.command) {
         Ok(outcome) => outcome,
@@ -1820,6 +1827,9 @@ pub fn cargo(args: &[String]) -> i32 {
                     if let Some(directory) = &units_dir {
                         rebuilt.command.env("NANORUST_UNITS_DIR", directory);
                     }
+                }
+                if let Some(spool_ref) = &spool {
+                    rebuilt.command.env(crate::wrapper::ENV_RECORD_SPOOL, spool_ref.dir());
                 }
                 rebuilt.command.env("NANORUST_DRIVER_RETRY", "1");
                 rebuilt.log = prepared.log.clone();
@@ -1897,6 +1907,9 @@ pub fn cargo(args: &[String]) -> i32 {
             let retry_crates: Vec<&str> = seen_fallback_crates.iter().map(String::as_str).collect();
             prepared.command.env("NANORUST_RETRY_LLVM_CRATES", retry_crates.join(","));
         }
+        if let Some(spool_ref) = &spool {
+            prepared.command.env(crate::wrapper::ENV_RECORD_SPOOL, spool_ref.dir());
+        }
         prepared.command.env("NANORUST_PIPELINE", "0");
         (status, units) = match run_collecting(&mut prepared.command) {
             Ok(outcome) => outcome,
@@ -1918,6 +1931,9 @@ pub fn cargo(args: &[String]) -> i32 {
         {
             let _ = crate::store::write_atomic(marker, b"an LTO crate of this build links through LLVM\n", 0o644);
         }
+    }
+    if let Some(spool_handle) = spool {
+        spool_handle.finish();
     }
     if let Some(plan) = &journal
         && status.success()

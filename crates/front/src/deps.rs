@@ -392,6 +392,40 @@ fn rec_ty_fp(rec: &Record<'_>, id: u32, depth: u32) -> Option<u64> {
             }
             h
         }
+        schema::Ty::Alias if a == schema::ALIAS_OPAQUE => {
+            if b == NONE {
+                return None;
+            }
+            let def_hash = rec.def_hash(b);
+            let mut h = fp_mix(fp_mix128(fp_mix(FP_SEED, 16), def_hash), rec.list_len(list) as u64);
+            for item in rec.list(list) {
+                let (tag, tid) = untag(item);
+                let elem = match tag {
+                    TAG_TY => rec_ty_fp(rec, tid, depth + 1)?,
+                    TAG_REGION => fp_mix(FP_SEED, 8),
+                    _ => return None,
+                };
+                h = fp_mix(h, elem);
+            }
+            h
+        }
+        schema::Ty::Closure | schema::Ty::Coroutine | schema::Ty::CoroutineWitness => {
+            if a == NONE {
+                return None;
+            }
+            let def_hash = rec.def_hash(a);
+            let mut h = fp_mix(fp_mix128(fp_mix(FP_SEED, 16), def_hash), rec.list_len(list) as u64);
+            for item in rec.list(list) {
+                let (tag, tid) = untag(item);
+                let elem = match tag {
+                    TAG_TY => rec_ty_fp(rec, tid, depth + 1)?,
+                    TAG_REGION => fp_mix(FP_SEED, 8),
+                    _ => return None,
+                };
+                h = fp_mix(h, elem);
+            }
+            h
+        }
         _ => return None,
     })
 }
@@ -433,6 +467,11 @@ impl World {
     }
 
     pub(crate) fn refresh_marker_hashes(&mut self) {
+        if !self.ext.lang.contains_key("send")
+            && let Some(h) = self.trait_hash_of("core::marker::Send")
+        {
+            Arc::make_mut(&mut self.ext.lang).insert("send".to_string(), h);
+        }
         let mut out = [0u128; 7];
         let mut len = 0usize;
         for name in ["sized", "meta_sized", "pointee_sized", "send", "sync", "unpin", "freeze"] {
@@ -1429,6 +1468,20 @@ impl World {
         if let Some(ty) = self.ext.ty_memo.get(&(rec_id, id)) {
             return Some(*ty);
         }
+        thread_local! {
+            static REC_TY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let d = REC_TY_DEPTH.with(|c| c.get());
+        if d > 64 {
+            return None;
+        }
+        REC_TY_DEPTH.with(|c| c.set(d + 1));
+        let res = self.rec_ty_inner(rec_id, id);
+        REC_TY_DEPTH.with(|c| c.set(d));
+        res
+    }
+
+    fn rec_ty_inner(&mut self, rec_id: u16, id: u32) -> Option<Ty> {
         let rec = self.ext.recs[rec_id as usize];
         let [a, b, _c] = rec.ty_ops(id);
         let list = rec.ty_list(id);
@@ -1527,13 +1580,33 @@ impl World {
                 self.intern_dyn(preds)
             }
             schema::Ty::Closure => {
+                let def = self.def_for_rec_def(rec_id, a)?;
                 let args = self.rec_args(rec_id, list)?;
-                args.last().copied().unwrap_or(Tys::UNIT)
+                self.tys.ext_closure_defs.insert(def);
+                self.tys.adt(def, &args)
             }
             schema::Ty::Alias if a == schema::ALIAS_PROJECTION => {
                 let def = self.def_for_hash(rec.def_hash(b))?;
                 let args = self.rec_args(rec_id, list)?;
                 self.tys.intern(K::Alias, def, 0, &args)
+            }
+            schema::Ty::Alias if a == schema::ALIAS_OPAQUE => {
+                let def = self.def_for_rec_def(rec_id, b)?;
+                let args = self.rec_args(rec_id, list)?;
+                self.tys.opaque_defs.insert(def);
+                self.load_ext_opaque_meta(def);
+                self.tys.adt(def, &args)
+            }
+            schema::Ty::Coroutine => {
+                let def = self.def_for_rec_def(rec_id, a)?;
+                let args = self.rec_args(rec_id, list)?;
+                self.tys.coroutine_defs.insert(def);
+                self.tys.adt(def, &args)
+            }
+            schema::Ty::CoroutineWitness => {
+                let def = self.def_for_rec_def(rec_id, a)?;
+                let args = self.rec_args(rec_id, list)?;
+                self.tys.adt(def, &args)
             }
             _ => return None,
         };
@@ -2282,6 +2355,65 @@ impl World {
             return;
         };
         let Some(payload) = self.nrx_meta_payload(rec_id, row, b'o') else {
+            let rec = self.ext.recs[rec_id as usize];
+            let bounds_list = rec.def_extra(row);
+            let mut bounds: Vec<(u32, Vec<Ty>)> = Vec::new();
+            let mut projs: Vec<(u32, u32, Ty)> = Vec::new();
+            if bounds_list != 0 && bounds_list != NONE {
+                let items: Vec<u32> = rec.list(bounds_list).collect();
+                for item in items {
+                    let (tag, pid) = untag(item);
+                    if tag != schema::TAG_PRED {
+                        continue;
+                    }
+                    let pid = pid as usize;
+                    let pkind = rec.u8(S::PredKind, pid);
+                    if pkind == schema::Pred::Trait as u8 {
+                        let trow = rec.u32(S::PredDef, pid);
+                        if let Some(tdef) = self.def_for_hash(rec.def_hash(trow)) {
+                            let plist = rec.u32(S::PredList, pid);
+                            let mut bargs = Vec::new();
+                            if plist != 0
+                                && let Some(pargs) = self.rec_args(rec_id, plist)
+                            {
+                                for arg in pargs.into_iter().skip(1) {
+                                    if self.tys.kind(arg) != K::Region {
+                                        bargs.push(arg);
+                                    }
+                                }
+                            }
+                            bounds.push((tdef, bargs));
+                        }
+                    } else if pkind == schema::Pred::Projection as u8 {
+                        let arow = rec.u32(S::PredDef, pid);
+                        if let Some(adef) = self.def_for_hash(rec.def_hash(arow)) {
+                            let tdef = self.def_parent[adef as usize];
+                            if tdef != NONE {
+                                let (ttag, tid) = untag(rec.u32(S::PredTerm, pid));
+                                if ttag == TAG_TY
+                                    && let Some(eq_ty) = self.rec_ty(rec_id, tid)
+                                {
+                                    let asym = self.def_name[adef as usize];
+                                    projs.push((tdef, asym, eq_ty));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let ty_id = rec.def_type(row);
+            if ty_id != NONE
+                && let Some(cty) = self.rec_ty(rec_id, ty_id)
+                && cty != Tys::ERROR
+            {
+                Arc::make_mut(&mut self.opaque_concrete).insert(def, cty);
+            }
+            if !bounds.is_empty() {
+                Arc::make_mut(&mut self.opaque_bounds).insert(def, bounds);
+            }
+            if !projs.is_empty() {
+                Arc::make_mut(&mut self.opaque_proj).insert(def, projs);
+            }
             return;
         };
         let mut cur = NrxDec::new(payload.as_bytes());
@@ -3527,14 +3659,18 @@ impl World {
     }
 
     pub fn normalize_deep(&mut self, ty: Ty) -> Ty {
-        if !self.tys.has_alias_or_opaque(ty) {
+        self.normalize_deep_inner(ty, 0)
+    }
+
+    fn normalize_deep_inner(&mut self, ty: Ty, depth: u32) -> Ty {
+        if depth > 48 || !self.tys.has_alias_or_opaque(ty) {
             return ty;
         }
         let kind = self.tys.kind(ty);
         match kind {
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
                 let old = self.tys.inner(ty);
-                let inner = self.normalize_deep(old);
+                let inner = self.normalize_deep_inner(old, depth + 1);
                 if inner == old {
                     return ty;
                 }
@@ -3544,8 +3680,8 @@ impl World {
             K::ArrayConst => {
                 let old_inner = self.tys.inner(ty);
                 let old_len = Ty(self.tys.b(ty));
-                let inner = self.normalize_deep(old_inner);
-                let len = self.normalize_deep(old_len);
+                let inner = self.normalize_deep_inner(old_inner, depth + 1);
+                let len = self.normalize_deep_inner(old_len, depth + 1);
                 if inner == old_inner && len == old_len {
                     return ty;
                 }
@@ -3560,7 +3696,7 @@ impl World {
                 let mut changed = false;
                 let norm_args: &[Ty] = if count <= 8 {
                     for i in 0..count {
-                        let na = self.normalize_deep(orig[i]);
+                        let na = self.normalize_deep_inner(orig[i], depth + 1);
                         changed |= na != orig[i];
                         stack_buf[i] = na;
                     }
@@ -3568,7 +3704,7 @@ impl World {
                 } else {
                     heap_buf.reserve(count);
                     for &arg in orig.iter() {
-                        let na = self.normalize_deep(arg);
+                        let na = self.normalize_deep_inner(arg, depth + 1);
                         changed |= na != arg;
                         heap_buf.push(na);
                     }
@@ -3577,15 +3713,17 @@ impl World {
                 if kind == K::Adt
                     && let Some(&concrete) = self.opaque_concrete.get(&a)
                 {
-                    let sub = self.tys.subst(concrete, norm_args);
-                    return self.normalize_deep(sub);
+                    let sub = self.subst_ty(concrete, norm_args);
+                    if sub != ty {
+                        return self.normalize_deep_inner(sub, depth + 1);
+                    }
                 }
                 let rebuilt = if changed { self.tys.intern(kind, a, b, norm_args) } else { ty };
                 if kind == K::Alias && !self.tys.has_param(rebuilt) {
                     if let Some(norm) = self.normalize_assoc(a, norm_args)
                         && norm != rebuilt
                     {
-                        return self.normalize_deep(norm);
+                        return self.normalize_deep_inner(norm, depth + 1);
                     }
                     return rebuilt;
                 }
@@ -3647,9 +3785,20 @@ impl World {
     }
 
     fn normalize_with_uncached(&mut self, trait_hash: u128, ty: Ty, trait_args: &[Ty], assoc: &str) -> Option<Ty> {
-        if self.tys.kind(ty).is_infer() {
+        thread_local! {
+            static NORM_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let d = NORM_DEPTH.with(|c| c.get());
+        if d > 48 || self.tys.kind(ty).is_infer() {
             return None;
         }
+        NORM_DEPTH.with(|c| c.set(d + 1));
+        let res = self.normalize_with_uncached_body(trait_hash, ty, trait_args, assoc);
+        NORM_DEPTH.with(|c| c.set(d));
+        res
+    }
+
+    fn normalize_with_uncached_body(&mut self, trait_hash: u128, ty: Ty, trait_args: &[Ty], assoc: &str) -> Option<Ty> {
         if self.tys.kind(ty) == K::Dyn {
             let dyn_id = self.tys.a(ty);
             if assoc == "Output"
@@ -3690,8 +3839,120 @@ impl World {
                 }
             }
         }
+        if self.tys.kind(ty) == K::Closure {
+            let cid = self.tys.a(ty) as usize;
+            if cid < self.closures.len() && self.closures[cid].kind == crate::world::ClosureKind::Async {
+                let is_future = self.ext.lang.get("future_trait").copied() == Some(trait_hash)
+                    || self.trait_hash_of("core::future::future::Future") == Some(trait_hash)
+                    || self.trait_hash_of("core::future::Future") == Some(trait_hash);
+                let is_into_future = self.ext.lang.get("into_future").copied() == Some(trait_hash)
+                    || self.trait_hash_of("core::future::into_future::IntoFuture") == Some(trait_hash)
+                    || self.trait_hash_of("core::future::IntoFuture") == Some(trait_hash);
+                if (is_future || is_into_future) && assoc == "Output" {
+                    let cargs = self.tys.args_of(ty).to_vec();
+                    let ret = self.closures[cid].ret;
+                    return Some(self.tys.subst(ret, &cargs));
+                }
+                if is_into_future && assoc == "IntoFuture" {
+                    return Some(ty);
+                }
+            }
+        }
         if self.tys.kind(ty) == K::Adt {
             let def = self.tys.a(ty);
+            let is_future = self.ext.lang.get("future_trait").copied() == Some(trait_hash)
+                || self.trait_hash_of("core::future::future::Future") == Some(trait_hash)
+                || self.trait_hash_of("core::future::Future") == Some(trait_hash);
+            let is_into_future = self.ext.lang.get("into_future").copied() == Some(trait_hash)
+                || self.trait_hash_of("core::future::into_future::IntoFuture") == Some(trait_hash)
+                || self.trait_hash_of("core::future::IntoFuture") == Some(trait_hash);
+            if is_future || is_into_future {
+                if self.tys.coroutine_defs.contains(&def) {
+                    if assoc == "Output" {
+                        let cargs = self.tys.args_of(ty);
+                        if cargs.len() >= 2 {
+                            return Some(cargs[cargs.len() - 2]);
+                        }
+                    }
+                    if is_into_future && assoc == "IntoFuture" {
+                        return Some(ty);
+                    }
+                }
+                let p = self.path_small(def);
+                if p == "core::future::ready::Ready" && !self.tys.args_of(ty).is_empty() {
+                    if assoc == "Output" {
+                        return Some(self.tys.arg(ty, 0));
+                    }
+                    if is_into_future && assoc == "IntoFuture" {
+                        return Some(ty);
+                    }
+                }
+                if p == "core::future::poll_fn::PollFn" && !self.tys.args_of(ty).is_empty() {
+                    if assoc == "Output" {
+                        let f_ty = self.normalize_deep(self.tys.arg(ty, 0));
+                        let ret = match self.tys.kind(f_ty) {
+                            K::Closure => {
+                                let cid = self.tys.a(f_ty) as usize;
+                                if cid < self.closures.len() {
+                                    let cargs = self.tys.args_of(f_ty).to_vec();
+                                    let r = self.closures[cid].ret;
+                                    Some(self.subst_ty(r, &cargs))
+                                } else {
+                                    None
+                                }
+                            }
+                            K::FnPtr => self.tys.args_of(f_ty).last().copied(),
+                            _ => None,
+                        };
+                        if let Some(r) = ret {
+                            let r = self.normalize_deep(r);
+                            if self.tys.kind(r) == K::Adt
+                                && self.path_small(self.tys.a(r)) == "core::task::poll::Poll"
+                                && !self.tys.args_of(r).is_empty()
+                            {
+                                return Some(self.tys.arg(r, 0));
+                            }
+                        }
+                    }
+                    if is_into_future && assoc == "IntoFuture" {
+                        return Some(ty);
+                    }
+                }
+                if p.ends_with("::Pin") && self.tys.args_of(ty).len() == 1 {
+                    let inner = self.normalize_deep(self.tys.arg(ty, 0));
+                    let target = if self.tys.kind(inner).is_ref() {
+                        Some(self.normalize_deep(self.tys.inner(inner)))
+                    } else if self.tys.kind(inner) == K::Adt
+                        && self.lang_def("owned_box") == Some(self.tys.a(inner))
+                        && !self.tys.args_of(inner).is_empty()
+                    {
+                        Some(self.normalize_deep(self.tys.arg(inner, 0)))
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        if assoc == "Output"
+                            && let Some(out) = self.normalize_with(trait_hash, target, &[], "Output")
+                        {
+                            return Some(out);
+                        }
+                        if is_into_future && assoc == "IntoFuture" {
+                            return Some(ty);
+                        }
+                    }
+                }
+                if self.lang_def("owned_box") == Some(def) && !self.tys.args_of(ty).is_empty() {
+                    let target = self.normalize_deep(self.tys.arg(ty, 0));
+                    if assoc == "Output"
+                        && let Some(out) = self.normalize_with(trait_hash, target, &[], "Output")
+                    {
+                        return Some(out);
+                    }
+                    if is_into_future && assoc == "IntoFuture" {
+                        return Some(ty);
+                    }
+                }
+            }
             if self.kind(def) == DefKind::Opaque {
                 let oargs = self.tys.args_of(ty).to_vec();
                 let assoc_sym = self.syms.intern(assoc);
@@ -3699,7 +3960,33 @@ impl World {
                     if let Some(projs) = self.opaque_proj.get(&def).cloned() {
                         for (td, asym, eq_ty) in &projs {
                             if *td == trait_def && *asym == assoc_sym {
-                                return Some(self.tys.subst(*eq_ty, &oargs));
+                                return Some(self.subst_ty(*eq_ty, &oargs));
+                            }
+                        }
+                    }
+                    let is_into_future = self.ext.lang.get("into_future").copied() == Some(trait_hash)
+                        || self.path(trait_def) == "core::future::into_future::IntoFuture"
+                        || self.path(trait_def) == "core::future::IntoFuture";
+                    if is_into_future {
+                        let fut_def = self
+                            .lang_def("future_trait")
+                            .or_else(|| self.path_def("core::future::future::Future"))
+                            .or_else(|| self.path_def("core::future::Future"));
+                        let has_fut =
+                            fut_def.is_some_and(|fd| self.opaque_bounds.get(&def).is_some_and(|b| b.iter().any(|(td, _)| *td == fd)));
+                        if has_fut {
+                            if assoc == "IntoFuture" {
+                                return Some(ty);
+                            }
+                            if assoc == "Output"
+                                && let Some(fd) = fut_def
+                                && let Some(projs) = self.opaque_proj.get(&def).cloned()
+                            {
+                                for (td, asym, eq_ty) in &projs {
+                                    if *td == fd && *asym == assoc_sym {
+                                        return Some(self.tys.subst(*eq_ty, &oargs));
+                                    }
+                                }
                             }
                         }
                     }
@@ -4141,6 +4428,29 @@ impl World {
         if def == result && args.len() == 2 {
             let residual = self.tys.adt(result, &[never, args[1]]);
             return Some((args[0], residual));
+        }
+        if self.path_small(def) == "core::task::poll::Poll" && args.len() == 1 {
+            let inner = args[0];
+            if self.tys.kind(inner) == K::Adt {
+                let idef = self.tys.a(inner);
+                let iargs = self.tys.args_of(inner).to_vec();
+                if idef == result && iargs.len() == 2 {
+                    let out = self.tys.adt(def, &[iargs[0]]);
+                    let residual = self.tys.adt(result, &[never, iargs[1]]);
+                    return Some((out, residual));
+                }
+                if idef == option && iargs.len() == 1 {
+                    let oinner = iargs[0];
+                    if self.tys.kind(oinner) == K::Adt && self.tys.a(oinner) == result && self.tys.args_of(oinner).len() == 2 {
+                        let ok_t = self.tys.arg(oinner, 0);
+                        let err_t = self.tys.arg(oinner, 1);
+                        let opt_ok = self.tys.adt(option, &[ok_t]);
+                        let out = self.tys.adt(def, &[opt_ok]);
+                        let residual = self.tys.adt(result, &[never, err_t]);
+                        return Some((out, residual));
+                    }
+                }
+            }
         }
         None
     }
@@ -4650,7 +4960,11 @@ impl World {
                     let (tag, payload) = untag(first_item);
                     if tag == schema::TAG_TY {
                         let tk = rec.ty_kind(payload);
-                        if !matches!(tk, schema::Ty::Adt | schema::Ty::Closure) || rec.ty_ops(payload)[0] != rd {
+                        if !matches!(
+                            tk,
+                            schema::Ty::Adt | schema::Ty::Closure | schema::Ty::Coroutine | schema::Ty::CoroutineWitness
+                        ) || rec.ty_ops(payload)[0] != rd
+                        {
                             continue;
                         }
                     }
@@ -4774,6 +5088,20 @@ impl World {
     }
 
     pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
+        thread_local! {
+            static DROP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let d = DROP_DEPTH.with(|c| c.get());
+        if d > 48 {
+            return Some(true);
+        }
+        DROP_DEPTH.with(|c| c.set(d + 1));
+        let res = self.needs_drop_inner(ty);
+        DROP_DEPTH.with(|c| c.set(d));
+        res
+    }
+
+    fn needs_drop_inner(&mut self, ty: Ty) -> Option<bool> {
         let kind0 = self.tys.kind(ty);
         if kind0.is_scalar_prim()
             || matches!(
@@ -4830,10 +5158,20 @@ impl World {
             }
             K::Adt => {
                 let def = self.tys.a(ty);
+                if self.tys.ext_closure_defs.contains(&def) {
+                    let upvars = self.tys.args_of(ty).last().copied().unwrap_or(Tys::UNIT);
+                    let res = self.needs_drop(upvars);
+                    if let Some(v) = res {
+                        self.set_drop_memo(ty, if v { 2 } else { 1 });
+                    } else {
+                        self.set_drop_memo(ty, 0);
+                    }
+                    return res;
+                }
                 if self.kind(def) == DefKind::Opaque {
                     if let Some(&concrete) = self.opaque_concrete.get(&def) {
                         let args = self.tys.args_of(ty).to_vec();
-                        let sub = self.tys.subst(concrete, &args);
+                        let sub = self.subst_ty(concrete, &args);
                         let res = self.needs_drop(sub);
                         if let Some(v) = res {
                             self.set_drop_memo(ty, if v { 2 } else { 1 });
