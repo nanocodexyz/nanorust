@@ -10,6 +10,7 @@ pub const UNROLLED_INSTS_MAX: usize = 1536;
 pub const ROUNDS_MAX: u32 = 8;
 pub const EXITS_MAX: usize = 8;
 pub const EARLY_UNROLLED_INSTS_MAX: usize = 160;
+pub const UNROLLED_CALLS_MAX: usize = 64;
 const RUNTIME_UNROLL_FACTOR: usize = 4;
 const RUNTIME_BODY_INSTS_MAX: usize = 48;
 const RUNTIME_BODY_INSTS_X4_MAX: usize = 32;
@@ -22,6 +23,7 @@ struct Plan {
     entry_calls: Vec<BlockCall>,
     exit_call: BlockCall,
     latch: Option<Block>,
+    stays_then: bool,
     trips: u64,
 }
 
@@ -715,6 +717,11 @@ fn find(body: &Body, cfg: &Cfg, max_insts: usize, size_opt: bool) -> Option<Plan
         if size > max_insts {
             continue;
         }
+        let calls = blocks
+            .iter()
+            .flat_map(|block| &body.blocks[*block].insts)
+            .filter(|inst| body.callee_of(**inst).is_some())
+            .count();
         if let Some(plan) = plan_loop(body, cfg, *header, &latches, blocks, &in_loop) {
             let limit = if size_opt {
                 max_insts
@@ -726,7 +733,7 @@ fn find(body: &Body, cfg: &Cfg, max_insts: usize, size_opt: bool) -> Option<Plan
                 max_insts
             };
             let unrolled = size * plan.trips as usize;
-            if unrolled <= limit {
+            if unrolled <= limit && calls * plan.trips as usize <= UNROLLED_CALLS_MAX {
                 plans.push(plan);
             }
         }
@@ -743,19 +750,36 @@ fn dead_end(body: &Body, block: Block) -> bool {
             .is_some_and(|term| matches!(body.insts[term], InstData::Trap | InstData::Unreachable))
 }
 
-fn latch_test(body: &Body, header: Block, latches: &[Block], in_loop: &DenseBitSet<Block>) -> Option<(Block, BlockCall)> {
+fn latch_test(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], in_loop: &DenseBitSet<Block>) -> Option<(Block, BlockCall)> {
     let [latch] = latches else { return None };
     if *latch == header {
         return None;
     }
-    let term = body.terminator(*latch)?;
-    let InstData::Brif { then_dest, else_dest, .. } = body.insts[term] else {
+    let (test, stay) = match body.insts[body.terminator(*latch)?] {
+        InstData::Brif { .. } => (*latch, header),
+        InstData::Jump { .. } => {
+            let pred = match cfg.preds(*latch) {
+                [pred] => *pred,
+                preds if armed(Canary::OptUnrollSkipsLatchPreds) => *preds.iter().find(|pred| {
+                    body.terminator(**pred)
+                        .is_some_and(|term| matches!(body.insts[term], InstData::Brif { .. }))
+                })?,
+                _ => return None,
+            };
+            if pred == header {
+                return None;
+            }
+            (pred, *latch)
+        }
+        _ => return None,
+    };
+    let InstData::Brif { then_dest, else_dest, .. } = body.insts[body.terminator(test)?] else {
         return None;
     };
     let (then_block, else_block) = (body.block_call(then_dest).block, body.block_call(else_dest).block);
-    match (then_block == header, else_block == header) {
-        (true, false) if !in_loop.contains(else_block) => Some((*latch, else_dest)),
-        (false, true) if !in_loop.contains(then_block) => Some((*latch, then_dest)),
+    match (then_block == stay, else_block == stay) {
+        (true, false) if !in_loop.contains(else_block) => Some((test, else_dest)),
+        (false, true) if !in_loop.contains(then_block) => Some((test, then_dest)),
         _ => None,
     }
 }
@@ -1130,7 +1154,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     let latch_exit = if header_tests {
         None
     } else {
-        latch_test(body, header, latches, in_loop)
+        latch_test(body, cfg, header, latches, in_loop)
     };
     let mut side_exits = 0usize;
     for block in &blocks {
@@ -1176,30 +1200,40 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         return None;
     }
     let exit_call = if then_in { else_dest } else { then_dest };
-    let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
-        return None;
+    let (cc, lhs, rhs, ty) = match def_data(body, cond) {
+        Some(InstData::Icmp { cond: cc, args }) => (cc, affine(body, args[0]), Some(affine(body, args[1])), body.value_type(args[0])),
+        _ if body.value_type(cond).is_int() => {
+            let ty = if armed(Canary::OptUnrollNarrowsRawTest) {
+                Type::I8
+            } else {
+                body.value_type(cond)
+            };
+            (IntCC::Ne, affine(body, cond), None, ty)
+        }
+        _ => return None,
     };
     let defined = loop_values(body, &blocks);
     if side_exits > 0 && !armed(Canary::OptUnrollSideExitEscapes) && escapes(body, in_loop, &defined) {
         return None;
     }
     let header_param = |value: Value| matches!(body.values[value].def, ValueDef::Param(owner, _) if owner == header);
-    let (lhs, rhs) = (affine(body, args[0]), affine(body, args[1]));
-    let ((iv, bias), (bound, offset), cc) = if header_param(lhs.0) && !header_param(rhs.0) {
-        (lhs, rhs, cc)
-    } else if header_param(rhs.0) && !header_param(lhs.0) {
-        (rhs, lhs, crate::fold::swap_cond(cc))
-    } else {
-        return None;
+    let ((iv, bias), bound, cc) = match rhs {
+        Some(rhs) if header_param(lhs.0) && !header_param(rhs.0) => (lhs, Some(rhs), cc),
+        Some(rhs) if header_param(rhs.0) && !header_param(lhs.0) => (rhs, Some(lhs), crate::fold::swap_cond(cc)),
+        None if header_param(lhs.0) => (lhs, None, cc),
+        _ => return None,
     };
     let ValueDef::Param(_, index) = body.values[iv].def else {
         return None;
     };
-    let (base, limit) = match iconst_of(body, bound) {
-        Some(imm) => (None, imm.wrapping_add(offset)),
-        None if defined.contains(bound) => return None,
-        None if matches!(cc, IntCC::Eq | IntCC::Ne) || armed(Canary::OptUnrollRelativeOrder) => (Some(bound), offset),
-        None => return None,
+    let (base, limit) = match bound {
+        None => (None, 0),
+        Some((bound, offset)) => match iconst_of(body, bound) {
+            Some(imm) => (None, imm.wrapping_add(offset)),
+            None if defined.contains(bound) => return None,
+            None if matches!(cc, IntCC::Eq | IntCC::Ne) || armed(Canary::OptUnrollRelativeOrder) => (Some(bound), offset),
+            None => return None,
+        },
     };
     let outside: Vec<Block> = cfg.preds(header).iter().copied().filter(|pred| !in_loop.contains(*pred)).collect();
     if outside.is_empty() {
@@ -1246,7 +1280,6 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     if steps.iter().any(|candidate| *candidate != Some(step)) {
         return None;
     }
-    let ty = body.value_type(args[0]);
     let mut value = start;
     let mut trips: u64 = 0;
     loop {
@@ -1275,6 +1308,7 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
         entry_calls,
         exit_call,
         latch: latch_exit.map(|(latch, _)| latch),
+        stays_then: then_in,
         trips,
     })
 }
@@ -1303,8 +1337,11 @@ fn apply(body: &mut Body, plan: &Plan) {
         if let Some(latch) = copy_latch {
             let term = body.terminator(latch).expect("latch terminator");
             if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term] {
-                let stays = body.block_call(then_dest).block == copy_header;
-                let (stay, leave) = if stays { (then_dest, else_dest) } else { (else_dest, then_dest) };
+                let (stay, leave) = if plan.stays_then {
+                    (then_dest, else_dest)
+                } else {
+                    (else_dest, then_dest)
+                };
                 let dest = if trip + 1 == plan.trips { leave } else { stay };
                 body.insts[term] = InstData::Jump { dest };
             }

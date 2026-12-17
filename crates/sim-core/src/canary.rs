@@ -337,6 +337,8 @@ pub enum Canary {
     LdElfAarch64Call26Range,
     LdMachoArm64Page21Signed,
     LdMachoArm64Pageoff12Scale,
+    OptUnrollSkipsLatchPreds,
+    OptUnrollNarrowsRawTest,
 }
 
 impl Check {
@@ -700,6 +702,8 @@ impl Canary {
         Canary::LdElfAarch64Call26Range,
         Canary::LdMachoArm64Page21Signed,
         Canary::LdMachoArm64Pageoff12Scale,
+        Canary::OptUnrollSkipsLatchPreds,
+        Canary::OptUnrollNarrowsRawTest,
     ];
 
     pub fn name(self) -> &'static str {
@@ -1020,6 +1024,8 @@ impl Canary {
             Canary::LdElfAarch64Call26Range => "ld-elf-aarch64-call26-range",
             Canary::LdMachoArm64Page21Signed => "ld-macho-arm64-page21-signed",
             Canary::LdMachoArm64Pageoff12Scale => "ld-macho-arm64-pageoff12-scale",
+            Canary::OptUnrollSkipsLatchPreds => "opt-unroll-skips-latch-preds",
+            Canary::OptUnrollNarrowsRawTest => "opt-unroll-narrows-raw-test",
         }
     }
 
@@ -1141,6 +1147,8 @@ impl Canary {
             | Canary::OptByteScanSkipsPeel
             | Canary::OptCoalesceIgnoresSourceReach
             | Canary::OptCoalesceDropsDestOffset
+            | Canary::OptUnrollSkipsLatchPreds
+            | Canary::OptUnrollNarrowsRawTest
             | Canary::OptParallelOrderDrift => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir

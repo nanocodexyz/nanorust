@@ -172,6 +172,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_specialized_site_inline(seed, stats)?;
     check_byte_scan_peel(seed, stats)?;
     check_coalesce_sibling(seed, stats)?;
+    check_unroll_pre_latch(seed, stats)?;
     check_lpt_parallel_determinism(seed, module, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
@@ -2257,6 +2258,142 @@ fn check_coalesce_sibling(seed: u64, stats: &mut Stats) -> Result<(), Violation>
             format!("fill_sibling keeps {copies} memcpy"),
             &optimized,
         ));
+    }
+    stats.ir_modules += 1;
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const UNROLL_PRE_LATCH_MODULE: &str = r#"func f0 "mix" local default c (i64, i64) -> (i64) inline_never {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 2654435761
+    v3 = imul.i64 v0, v2
+    v4 = bxor.i64 v3, v1
+    return v4
+}
+func f1 "pre_latch" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 3
+    v2 = iconst.i64 0
+    jump block1(v1, v2)
+block1(v3: i64, v4: i64):
+    v5 = ushr.i64 v0, v3
+    v6 = iconst.i64 1
+    v7 = band.i64 v5, v6
+    brif v7, block2, block3(v4)
+block2:
+    v8 = call f0(v4, v3)
+    jump block3(v8)
+block3(v9: i64):
+    v10 = iconst.i64 31
+    v11 = imul.i64 v9, v10
+    v12 = iadd.i64 v11, v3
+    brif v3, block4, block5
+block4:
+    v13 = iconst.i64 -1
+    v14 = iadd.i64 v3, v13
+    jump block1(v14, v12)
+block5:
+    return v12
+}
+func f2 "latch_preds" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    jump block1(v1, v1)
+block1(v3: i64, v4: i64):
+    v5 = ushr.i64 v0, v3
+    v6 = iconst.i64 1
+    v7 = band.i64 v5, v6
+    v8 = iconst.i64 6
+    v9 = icmp ult v3, v8
+    v10 = zext.i64 v9
+    v11 = band.i64 v7, v10
+    brif v11, block2, block3
+block2:
+    v12 = call f0(v4, v3)
+    jump block4(v12)
+block3:
+    v13 = iconst.i64 1
+    v14 = iadd.i64 v3, v13
+    v15 = iconst.i64 4
+    v16 = icmp ult v14, v15
+    v17 = iconst.i64 31
+    v18 = imul.i64 v4, v17
+    v19 = iadd.i64 v18, v3
+    brif v16, block4(v19), block5
+block4(v20: i64):
+    v21 = iconst.i64 1
+    v22 = iadd.i64 v3, v21
+    jump block1(v22, v20)
+block5:
+    return v19
+}
+func f3 "raw_step" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 768
+    v2 = iconst.i64 0
+    jump block1(v1, v2)
+block1(v3: i64, v4: i64):
+    v5 = band.i64 v0, v3
+    brif v5, block2, block3(v4)
+block2:
+    v6 = call f0(v4, v3)
+    jump block3(v6)
+block3(v7: i64):
+    v8 = iconst.i64 31
+    v9 = imul.i64 v7, v8
+    v10 = iadd.i64 v9, v3
+    brif v3, block4, block5
+block4:
+    v11 = iconst.i64 -256
+    v12 = iadd.i64 v3, v11
+    jump block1(v12, v10)
+block5:
+    return v10
+}
+"#;
+
+fn check_unroll_pre_latch(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(UNROLL_PRE_LATCH_MODULE).expect("valid unroll pre-latch module");
+    verify_module(&module).expect("unroll pre-latch module verifies");
+    let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let calls: Vec<(String, Vec<u128>)> = ["pre_latch", "latch_preds", "raw_step"]
+        .iter()
+        .flat_map(|name| [r, r | 8, r & !8, r | 0x300, 0, u64::MAX].map(|x| (name.to_string(), vec![u128::from(x)])))
+        .collect();
+    let expected = interpret(&module, &calls);
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "unroll-pre-latch", &module, &optimized, &calls, &expected)?;
+    for name in ["pre_latch", "raw_step"] {
+        let body = optimized
+            .funcs
+            .iter()
+            .find(|function| function.name == name)
+            .and_then(|function| function.body.as_ref())
+            .expect("unrolled function keeps its body");
+        let cyclic = body.layout.iter().any(|&start| {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut work = Vec::new();
+            body.for_each_successor_block(start, |next| work.push(next));
+            while let Some(block) = work.pop() {
+                if block == start {
+                    return true;
+                }
+                if seen.insert(block) {
+                    body.for_each_successor_block(block, |next| work.push(next));
+                }
+            }
+            false
+        });
+        if cyclic {
+            return Err(violation(
+                "UnrollPreLatchKeepsLoop",
+                seed,
+                format!("{name} keeps its loop"),
+                &optimized,
+            ));
+        }
     }
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
