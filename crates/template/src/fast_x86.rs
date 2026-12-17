@@ -3028,6 +3028,55 @@ pub(crate) fn emit_memcpy_direct(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32
 pub(crate) fn buf_memcpy_direct(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, dst: CopyAddr, src: CopyAddr, len: usize) {
     emit_memcpy_direct_fast(buf.as_fast_mut(), use_rsp, rsp_bias, dst, src, len);
 }
+fn emit_memset_direct_fast(
+    code: &mut FastBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    dst: CopyAddr,
+    val_imm: Option<u8>,
+    val_slot: i32,
+    len: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    if let (CopyAddr::Stack(dd), Some(0)) = (dst, val_imm) {
+        match len {
+            1 => {
+                emit_store_imm_mem(code, use_rsp, rsp_bias, 0, dd, 0);
+                return;
+            }
+            2 => {
+                emit_store_imm_mem(code, use_rsp, rsp_bias, 1, dd, 0);
+                return;
+            }
+            4 => {
+                emit_zero_store_buf(code, use_rsp, rsp_bias, 2, dd, false);
+                return;
+            }
+            8 => {
+                emit_zero_store_buf(code, use_rsp, rsp_bias, 3, dd, false);
+                return;
+            }
+            16 => {
+                code.extend_from_slice(&[0x0f, 0x57, 0xc0, 0x0f, 0x11]);
+                push_base_disp(code, use_rsp, rsp_bias, 0, dd);
+                return;
+            }
+            _ => {}
+        }
+    }
+    emit_load_copy_addr(code, use_rsp, rsp_bias, RDI, dst);
+    match val_imm {
+        Some(0) => code.extend_from_slice(&[0x31, 0xc0]),
+        Some(b) => code.extend_from_slice(&[0xb0, b]),
+        None => emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 0, val_slot),
+    }
+    code.push(0xb9);
+    code.extend_from_slice(&(len as u32).to_le_bytes());
+    code.extend_from_slice(&[0xf3, 0xaa]);
+}
+
 pub(crate) fn emit_memset_direct(
     out: &mut Vec<u8>,
     use_rsp: bool,
@@ -3038,45 +3087,21 @@ pub(crate) fn emit_memset_direct(
     len: usize,
 ) {
     FastBuf::with(out, 64, |code| {
-        if len == 0 {
-            return;
-        }
-        if let (CopyAddr::Stack(dd), Some(0)) = (dst, val_imm) {
-            match len {
-                1 => {
-                    emit_store_imm_mem(code, use_rsp, rsp_bias, 0, dd, 0);
-                    return;
-                }
-                2 => {
-                    emit_store_imm_mem(code, use_rsp, rsp_bias, 1, dd, 0);
-                    return;
-                }
-                4 => {
-                    emit_zero_store_buf(code, use_rsp, rsp_bias, 2, dd, false);
-                    return;
-                }
-                8 => {
-                    emit_zero_store_buf(code, use_rsp, rsp_bias, 3, dd, false);
-                    return;
-                }
-                16 => {
-                    code.extend_from_slice(&[0x0f, 0x57, 0xc0, 0x0f, 0x11]);
-                    push_base_disp(code, use_rsp, rsp_bias, 0, dd);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        emit_load_copy_addr(code, use_rsp, rsp_bias, RDI, dst);
-        match val_imm {
-            Some(0) => code.extend_from_slice(&[0x31, 0xc0]),
-            Some(b) => code.extend_from_slice(&[0xb0, b]),
-            None => emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 0, val_slot),
-        }
-        code.push(0xb9);
-        code.extend_from_slice(&(len as u32).to_le_bytes());
-        code.extend_from_slice(&[0xf3, 0xaa]);
+        emit_memset_direct_fast(code, use_rsp, rsp_bias, dst, val_imm, val_slot, len);
     })
+}
+
+#[inline(always)]
+pub(crate) fn buf_memset_direct(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    dst: CopyAddr,
+    val_imm: Option<u8>,
+    val_slot: i32,
+    len: usize,
+) {
+    emit_memset_direct_fast(buf.as_fast_mut(), use_rsp, rsp_bias, dst, val_imm, val_slot, len);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3427,6 +3452,44 @@ pub(crate) fn emit_debug_copy128(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32
     })
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn emit_debug_select_fast(
+    code: &mut FastBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    cond_width: usize,
+    cond_disp: i32,
+    true_disp: i32,
+    false_disp: i32,
+    dst_disp: i32,
+    cond_in_rax: bool,
+    keep: bool,
+) {
+    if cond_in_rax {
+        match cond_width {
+            0 => code.extend_from_slice(&[0x84, 0xc0]),
+            1 => code.extend_from_slice(&[0x66, 0x85, 0xc0]),
+            2 => code.extend_from_slice(&[0x85, 0xc0]),
+            _ => code.extend_from_slice(&[0x48, 0x85, 0xc0]),
+        }
+    } else {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RCX, 3, cond_disp);
+        match cond_width {
+            0 => code.extend_from_slice(&[0x84, 0xc9]),
+            1 => code.extend_from_slice(&[0x66, 0x85, 0xc9]),
+            2 => code.extend_from_slice(&[0x85, 0xc9]),
+            _ => code.extend_from_slice(&[0x48, 0x85, 0xc9]),
+        }
+    }
+    emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, true_disp);
+    code.extend_from_slice(&[0x48, 0x0f, 0x44]);
+    push_base_disp(code, use_rsp, rsp_bias, RAX, false_disp);
+    if !keep {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_debug_select(
@@ -3442,29 +3505,107 @@ pub(crate) fn emit_debug_select(
     keep: bool,
 ) {
     FastBuf::with(out, 48, |code| {
-        if cond_in_rax {
-            match cond_width {
-                0 => code.extend_from_slice(&[0x84, 0xc0]),
-                1 => code.extend_from_slice(&[0x66, 0x85, 0xc0]),
-                2 => code.extend_from_slice(&[0x85, 0xc0]),
-                _ => code.extend_from_slice(&[0x48, 0x85, 0xc0]),
-            }
-        } else {
-            emit_load_plain_mem(code, use_rsp, rsp_bias, RCX, 3, cond_disp);
-            match cond_width {
-                0 => code.extend_from_slice(&[0x84, 0xc9]),
-                1 => code.extend_from_slice(&[0x66, 0x85, 0xc9]),
-                2 => code.extend_from_slice(&[0x85, 0xc9]),
-                _ => code.extend_from_slice(&[0x48, 0x85, 0xc9]),
-            }
-        }
-        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, true_disp);
-        code.extend_from_slice(&[0x48, 0x0f, 0x44]);
-        push_base_disp(code, use_rsp, rsp_bias, RAX, false_disp);
-        if !keep {
-            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
-        }
+        emit_debug_select_fast(
+            code,
+            use_rsp,
+            rsp_bias,
+            cond_width,
+            cond_disp,
+            true_disp,
+            false_disp,
+            dst_disp,
+            cond_in_rax,
+            keep,
+        );
     })
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_select(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    cond_width: usize,
+    cond_disp: i32,
+    true_disp: i32,
+    false_disp: i32,
+    dst_disp: i32,
+    cond_in_rax: bool,
+    keep: bool,
+) {
+    emit_debug_select_fast(
+        buf.as_fast_mut(),
+        use_rsp,
+        rsp_bias,
+        cond_width,
+        cond_disp,
+        true_disp,
+        false_disp,
+        dst_disp,
+        cond_in_rax,
+        keep,
+    );
+}
+
+#[inline(always)]
+pub(crate) fn buf_load_rax(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, width: usize, disp: i32) {
+    emit_load_plain_mem(buf.as_fast_mut(), use_rsp, rsp_bias, RAX, width, disp);
+}
+
+#[inline(always)]
+pub(crate) fn buf_switch_cmp(buf: &mut DebugBuf, key: i64) -> u32 {
+    let code = buf.as_fast_mut();
+    if let Ok(v8) = i8::try_from(key) {
+        code.extend_from_slice(&[0x48, 0x83, 0xf8, v8 as u8]);
+    } else if let Ok(v32) = i32::try_from(key) {
+        code.extend_from_slice(&[0x48, 0x3d]);
+        code.extend_from_slice(&v32.to_le_bytes());
+    } else {
+        code.extend_from_slice(&[0x48, 0xb9]);
+        code.extend_from_slice(&key.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x39, 0xc8]);
+    }
+    code.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]);
+    code.len() as u32 - 4
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_zext_to_i128(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    w: usize,
+    src_disp: i32,
+    dst_disp: i32,
+    in_rax: bool,
+    rcx_zero: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax || w < 3 {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, w, src_disp);
+    }
+    emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    emit_zero_store_buf(code, use_rsp, rsp_bias, 3, dst_disp + 8, rcx_zero);
+}
+
+#[inline(always)]
+pub(crate) fn buf_sext_to_i128(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, w: usize, src_disp: i32, dst_disp: i32) {
+    let code = buf.as_fast_mut();
+    emit_load_signed_mem(code, use_rsp, rsp_bias, RAX, w, src_disp);
+    emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    code.extend_from_slice(&[0x48, 0x99]);
+    emit_store64_mem(code, use_rsp, rsp_bias, RDX, dst_disp + 8);
+}
+
+#[inline(always)]
+pub(crate) fn buf_trunc_from_i128(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, src_disp: i32, dst_disp: i32, keep: bool) {
+    let code = buf.as_fast_mut();
+    emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, src_disp);
+    if !keep {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    }
 }
 
 #[inline]

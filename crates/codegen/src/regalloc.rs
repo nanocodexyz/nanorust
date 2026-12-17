@@ -223,6 +223,7 @@ impl VRegHint {
 #[derive(Clone, Copy)]
 struct BlockInfo {
     loop_weight: u64,
+    save_weight: u64,
     dfs_stamp: u32,
     loop_depth: u16,
     cold: bool,
@@ -232,6 +233,7 @@ struct BlockInfo {
 impl BlockInfo {
     const EMPTY: BlockInfo = BlockInfo {
         loop_weight: HOT_BASE_WEIGHT,
+        save_weight: HOT_BASE_WEIGHT,
         dfs_stamp: 0,
         loop_depth: 0,
         cold: false,
@@ -438,8 +440,9 @@ pub struct RegallocScratch {
     preg_vregs_built: bool,
     preg_vregs_start: [u32; PREG_COUNT + 1],
     preg_vregs: Vec<(u32, u32, u32)>,
-    fixed_raw: Vec<(u8, u32, u32)>,
+    fixed_raw: Vec<(u8, u32, u32, u32, u32)>,
     fixed_data: Vec<(u32, u32)>,
+    fixed_meta: Vec<(u32, u32)>,
     fixed_span: [(u32, u32); PREG_COUNT],
     clobber_raw: Vec<(u8, u32, u32)>,
     clobber_data: Vec<(u32, u32)>,
@@ -472,9 +475,10 @@ pub struct RegallocScratch {
     saved_order_len: [usize; REG_CLASSES.len()],
     saved_order_clobbers: PRegSet,
     saved_order_sets: [PRegSet; REG_CLASSES.len()],
-    call_saves: Vec<(u32, u32)>,
+    call_saves: Vec<(u32, u32, u32)>,
     use_weight: Vec<u64>,
     fixed_open: [(u32, u32); PREG_COUNT],
+    fixed_open_inst: [(u32, u32); PREG_COUNT],
     hints: Vec<VRegHint>,
     avoid_vreg: Vec<u32>,
     avoid_dirty: Vec<u32>,
@@ -607,6 +611,7 @@ impl Default for RegallocScratch {
             preg_vregs: Vec::new(),
             fixed_raw: Vec::new(),
             fixed_data: Vec::new(),
+            fixed_meta: Vec::new(),
             fixed_span: [(0, 0); PREG_COUNT],
             clobber_raw: Vec::new(),
             clobber_data: Vec::new(),
@@ -642,6 +647,7 @@ impl Default for RegallocScratch {
             call_saves: Vec::new(),
             use_weight: Vec::new(),
             fixed_open: [(POSITION_NONE, 0); PREG_COUNT],
+            fixed_open_inst: [(INST_NONE, INST_NONE); PREG_COUNT],
             hints: Vec::new(),
             avoid_vreg: Vec::new(),
             avoid_dirty: Vec::new(),
@@ -848,6 +854,15 @@ impl RegallocScratch {
             HOT_BASE_WEIGHT
         } else {
             self.block_info[block].loop_weight
+        }
+    }
+
+    #[inline(always)]
+    fn block_save_weight(&self, block: usize) -> u64 {
+        if self.uniform_weights {
+            HOT_BASE_WEIGHT
+        } else {
+            self.block_info[block].save_weight
         }
     }
 
@@ -3254,7 +3269,7 @@ impl RegallocScratch {
             let denom = spill_span_denom(eff_len);
             let mut w = uses.saturating_mul(SPILL_WEIGHT_SCALE) / denom;
             if self.remat_def[vreg] != INST_NONE {
-                w /= 3;
+                w /= 16;
             }
             self.weight[vreg] = if uses > 0 { w.max(1) } else { 0 };
         }
@@ -3425,6 +3440,7 @@ impl RegallocScratch {
         }
         self.fixed_raw.clear();
         self.fixed_data.clear();
+        self.fixed_meta.clear();
         self.clobber_raw.clear();
         self.clobber_data.clear();
         self.fixed_touched = PRegSet::EMPTY;
@@ -3466,22 +3482,27 @@ impl RegallocScratch {
             if operand.kind != OperandKind::Def {
                 if self.fixed_open[slot].0 == POSITION_NONE {
                     self.fixed_open[slot] = (entry, use_at);
+                    self.fixed_open_inst[slot] = (INST_NONE, inst);
                 }
                 if use_at > self.fixed_open[slot].1 {
                     self.fixed_open[slot].1 = use_at;
+                    self.fixed_open_inst[slot].1 = inst;
                 }
             }
             if operand.kind != OperandKind::Use {
                 if operand.kind == OperandKind::Def && self.fixed_open[slot].0 != POSITION_NONE {
                     let range = self.fixed_open[slot];
-                    self.fixed_raw.push((slot as u8, range.0, range.1));
+                    let insts = self.fixed_open_inst[slot];
+                    self.fixed_raw.push((slot as u8, range.0, range.1, insts.0, insts.1));
                     self.fixed_touched.insert(preg);
                 }
                 if operand.kind == OperandKind::Def || self.fixed_open[slot].0 == POSITION_NONE {
                     self.fixed_open[slot] = (def_at, def_at);
+                    self.fixed_open_inst[slot] = (inst, inst);
                 }
                 if def_at > self.fixed_open[slot].1 {
                     self.fixed_open[slot].1 = def_at;
+                    self.fixed_open_inst[slot].1 = inst;
                 }
             }
         }
@@ -3522,7 +3543,7 @@ impl RegallocScratch {
                         self.clobber_raw.push((preg.index() as u8, def_at, inst));
                         self.clobber_touched.insert(preg);
                     } else {
-                        self.fixed_raw.push((preg.index() as u8, def_at, def_at));
+                        self.fixed_raw.push((preg.index() as u8, def_at, def_at, INST_NONE, INST_NONE));
                         self.fixed_touched.insert(preg);
                         non_uniform_pad = true;
                     }
@@ -3536,15 +3557,17 @@ impl RegallocScratch {
             let raw_len = self.fixed_raw.len();
             if raw_len == self.fixed_touched.0.count_ones() as usize {
                 resize_dirty(&mut self.fixed_data, raw_len, (0, 0));
-                for (i, &(p, from, to)) in self.fixed_raw.iter().enumerate() {
+                resize_dirty(&mut self.fixed_meta, raw_len, (INST_NONE, INST_NONE));
+                for (i, &(p, from, to, fi, li)) in self.fixed_raw.iter().enumerate() {
                     let idx = p as usize;
                     self.fixed_data[i] = (from, to);
+                    self.fixed_meta[i] = (fi, li);
                     self.fixed_span[idx] = (i as u32, i as u32 + 1);
                     self.fixed_end[idx] = to;
                 }
             } else {
                 let mut counts = [0u32; PREG_COUNT];
-                for &(p, _, _) in &self.fixed_raw {
+                for &(p, _, _, _, _) in &self.fixed_raw {
                     counts[p as usize] += 1;
                 }
                 let mut cursor = [0u32; PREG_COUNT];
@@ -3556,36 +3579,62 @@ impl RegallocScratch {
                     total += counts[idx];
                 }
                 resize_dirty(&mut self.fixed_data, total as usize, (0, 0));
-                for &(p, from, to) in &self.fixed_raw {
+                resize_dirty(&mut self.fixed_meta, total as usize, (INST_NONE, INST_NONE));
+                for &(p, from, to, fi, li) in &self.fixed_raw {
                     let at = &mut cursor[p as usize];
                     self.fixed_data[*at as usize] = (from, to);
+                    self.fixed_meta[*at as usize] = (fi, li);
                     *at += 1;
                 }
                 for preg in self.fixed_touched.iter() {
                     let idx = preg.index();
                     let (s, e) = self.fixed_span[idx];
-                    let ranges = &mut self.fixed_data[s as usize..e as usize];
-                    if ranges.len() == 1 {
-                        self.fixed_end[idx] = ranges[0].1;
+                    let start = s as usize;
+                    let end = e as usize;
+                    let len = end - start;
+                    if len == 1 {
+                        self.fixed_end[idx] = self.fixed_data[start].1;
                         continue;
                     }
-                    if !ranges.is_sorted() {
-                        ranges.sort_unstable();
+                    if !self.fixed_data[start..end].is_sorted() {
+                        let mut combined: Vec<(u32, u32, u32, u32)> = (start..end)
+                            .map(|k| {
+                                (
+                                    self.fixed_data[k].0,
+                                    self.fixed_data[k].1,
+                                    self.fixed_meta[k].0,
+                                    self.fixed_meta[k].1,
+                                )
+                            })
+                            .collect();
+                        combined.sort_unstable();
+                        for (k, &(a, b, fi, li)) in combined.iter().enumerate() {
+                            self.fixed_data[start + k] = (a, b);
+                            self.fixed_meta[start + k] = (fi, li);
+                        }
                     }
                     let mut merged = 0usize;
-                    for index in 0..ranges.len() {
-                        let range = ranges[index];
-                        if merged > 0 && range.0 <= ranges[merged - 1].1 {
-                            if range.1 > ranges[merged - 1].1 {
-                                ranges[merged - 1].1 = range.1;
+                    for index in 0..len {
+                        let range = self.fixed_data[start + index];
+                        let meta = self.fixed_meta[start + index];
+                        if merged > 0 && range.0 <= self.fixed_data[start + merged - 1].1 {
+                            if range.1 > self.fixed_data[start + merged - 1].1 {
+                                self.fixed_data[start + merged - 1].1 = range.1;
+                            }
+                            let pm = self.fixed_meta[start + merged - 1];
+                            if pm.0 == INST_NONE || meta.0 == INST_NONE || self.inst_block_of(pm.0) != self.inst_block_of(meta.0) {
+                                self.fixed_meta[start + merged - 1] = (INST_NONE, INST_NONE);
+                            } else {
+                                self.fixed_meta[start + merged - 1] = (pm.0.min(meta.0), pm.1.max(meta.1));
                             }
                         } else {
-                            ranges[merged] = range;
+                            self.fixed_data[start + merged] = range;
+                            self.fixed_meta[start + merged] = meta;
                             merged += 1;
                         }
                     }
                     self.fixed_span[idx] = (s, s + merged as u32);
-                    self.fixed_end[idx] = if merged > 0 { ranges[merged - 1].1 } else { 0 };
+                    self.fixed_end[idx] = if merged > 0 { self.fixed_data[start + merged - 1].1 } else { 0 };
                 }
             }
         }
@@ -3623,9 +3672,11 @@ impl RegallocScratch {
             let slot = preg.index();
             if self.fixed_open[slot].0 != POSITION_NONE {
                 let range = self.fixed_open[slot];
-                self.fixed_raw.push((slot as u8, range.0, range.1));
+                let insts = self.fixed_open_inst[slot];
+                self.fixed_raw.push((slot as u8, range.0, range.1, insts.0, insts.1));
                 self.fixed_touched.insert(preg);
                 self.fixed_open[slot] = (POSITION_NONE, 0);
+                self.fixed_open_inst[slot] = (INST_NONE, INST_NONE);
             }
         }
     }
@@ -3810,6 +3861,7 @@ impl RegallocScratch {
             for bi in &mut self.block_info[..block_count] {
                 if bi.cold {
                     bi.loop_weight = 1;
+                    bi.save_weight = 1;
                 } else {
                     let depth = u32::from(bi.loop_depth).min(LOOP_DEPTH_WEIGHTED_MAX);
                     let base = if depth > 0 {
@@ -3817,7 +3869,9 @@ impl RegallocScratch {
                     } else {
                         HOT_BASE_WEIGHT
                     };
-                    bi.loop_weight = base << (5 * depth);
+                    let w = base << (5 * depth);
+                    bi.loop_weight = w;
+                    bi.save_weight = w;
                 }
             }
             if self.preds_built {
@@ -3903,13 +3957,15 @@ impl RegallocScratch {
                     }
                     if discount == 2 {
                         for &cb in &chain[..chain_len] {
-                            let w = self.block_info[cb as usize].loop_weight;
-                            self.block_info[cb as usize].loop_weight = (w / 2).max(HOT_BASE_WEIGHT);
+                            let w = (self.block_info[cb as usize].loop_weight / 2).max(HOT_BASE_WEIGHT);
+                            self.block_info[cb as usize].loop_weight = w;
+                            self.block_info[cb as usize].save_weight = self.block_info[cb as usize].save_weight.min(w);
                         }
                     } else if discount == 1 {
                         for &cb in &chain[..chain_len] {
-                            let w = self.block_info[cb as usize].loop_weight;
-                            self.block_info[cb as usize].loop_weight = (w * 3 / 4).max(HOT_BASE_WEIGHT);
+                            let w = (self.block_info[cb as usize].loop_weight * 3 / 4).max(HOT_BASE_WEIGHT);
+                            self.block_info[cb as usize].loop_weight = w;
+                            self.block_info[cb as usize].save_weight = self.block_info[cb as usize].save_weight.min(w);
                         }
                     }
                 }
@@ -3931,6 +3987,100 @@ impl RegallocScratch {
                 for &(_, call_inst) in &self.call_clobbers {
                     let b = self.inst_block[call_inst as usize] as usize;
                     self.block_marks[b][2] = call_stamp;
+                }
+                for s in 0..block_count {
+                    let sbi = self.block_info[s];
+                    if sbi.cold || sbi.loop_depth == 0 {
+                        continue;
+                    }
+                    let s_edges = func.block_edges(s as u32);
+                    if s_edges.len() < 4 {
+                        continue;
+                    }
+                    if self.loop_stamp > u32::MAX - 8 {
+                        for m in &mut self.block_marks[..block_count] {
+                            m[3] = 0;
+                        }
+                        self.loop_stamp = 0;
+                    }
+                    self.loop_stamp += 1;
+                    let arm_stamp = self.loop_stamp;
+                    let mut distinct_arms = 0u64;
+                    for e in s_edges {
+                        let t = e.block as usize;
+                        if t == s
+                            || self.block_info[t].cold
+                            || self.block_info[t].loop_depth < sbi.loop_depth
+                            || self.block_marks[t][3] == arm_stamp
+                        {
+                            continue;
+                        }
+                        let ps = self.preds_start[t] as usize;
+                        let pe = self.preds_start[t + 1] as usize;
+                        if ps < pe
+                            && self.preds[ps..pe]
+                                .iter()
+                                .all(|&p| p as usize == s || self.block_info[p as usize].cold)
+                        {
+                            self.block_marks[t][3] = arm_stamp;
+                            distinct_arms += 1;
+                        }
+                    }
+                    if distinct_arms < 4 {
+                        continue;
+                    }
+                    self.loop_stamp += 1;
+                    let pre_stamp = self.loop_stamp;
+                    self.loop_queue.clear();
+                    self.block_marks[0][3] = pre_stamp;
+                    self.loop_queue.push(0);
+                    let mut q_idx = 0usize;
+                    while q_idx < self.loop_queue.len() {
+                        let cur = self.loop_queue[q_idx] as usize;
+                        q_idx += 1;
+                        if cur == s {
+                            continue;
+                        }
+                        for e in func.block_edges(cur as u32) {
+                            let nxt = e.block as usize;
+                            if !self.block_info[nxt].cold && self.block_marks[nxt][3] != pre_stamp {
+                                self.block_marks[nxt][3] = pre_stamp;
+                                self.loop_queue.push(nxt as u32);
+                            }
+                        }
+                    }
+                    let arm_div = distinct_arms.min(64);
+                    let inner_div = distinct_arms.min(64);
+                    let call_div = distinct_arms.min(16);
+                    let merge_thresh = (distinct_arms as usize / 2).max(4);
+                    let hdr_w = sbi.loop_weight;
+                    for b in 1..block_count {
+                        if b == s
+                            || self.block_info[b].cold
+                            || self.block_info[b].loop_depth < sbi.loop_depth
+                            || self.block_marks[b][3] == pre_stamp
+                        {
+                            continue;
+                        }
+                        let is_call_blk = self.block_marks[b][2] == call_stamp;
+                        let ps = self.preds_start[b] as usize;
+                        let pe = self.preds_start[b + 1] as usize;
+                        if !is_call_blk && pe - ps >= merge_thresh {
+                            continue;
+                        }
+                        if self.block_info[b].loop_depth > sbi.loop_depth {
+                            let scaled = (self.block_info[b].loop_weight / inner_div).max(hdr_w / 2);
+                            self.block_info[b].loop_weight = scaled;
+                        } else if distinct_arms >= 8 {
+                            let scaled = (self.block_info[b].loop_weight / 4).max(HOT_BASE_WEIGHT);
+                            self.block_info[b].loop_weight = scaled;
+                        }
+                        if is_call_blk {
+                            self.block_info[b].save_weight = (hdr_w / call_div).max(2);
+                        } else {
+                            self.block_info[b].save_weight = (hdr_w / arm_div).max(4);
+                        }
+                    }
                 }
                 self.loop_stamp = self.loop_stamp.wrapping_add(1);
                 if self.loop_stamp == 0 {
@@ -3961,10 +4111,18 @@ impl RegallocScratch {
                     }
                     let pred_edges = func.block_edges(pred);
                     let b_edges = func.block_edges(b as u32);
+                    let mut hot_target = u32::MAX;
+                    let mut hot_count = 0usize;
+                    for e in b_edges {
+                        if !self.block_info[e.block as usize].cold {
+                            hot_target = e.block;
+                            hot_count += 1;
+                        }
+                    }
                     if pred_edges.len() >= 4 {
-                        self.block_info[b].loop_weight = (bi.loop_weight / 4).max(HOT_BASE_WEIGHT);
-                    } else if pred_edges.len() == 2 && b_edges.len() == 1 {
-                        let merge = b_edges[0].block;
+                        self.block_info[b].save_weight = (self.block_info[b].save_weight / 4).max(2);
+                    } else if pred_edges.len() == 2 && hot_count == 1 {
+                        let merge = hot_target;
                         let other = if pred_edges[0].block == b as u32 {
                             pred_edges[1].block
                         } else if pred_edges[1].block == b as u32 {
@@ -3977,17 +4135,21 @@ impl RegallocScratch {
                         }
                         let is_side_arm = other == merge || {
                             let oe = func.block_edges(other);
-                            oe.len() == 1 && oe[0].block == merge
+                            oe.iter().filter(|e| !self.block_info[e.block as usize].cold).count() == 1
+                                && oe.iter().any(|e| e.block == merge)
                         };
                         if is_side_arm {
                             self.block_info[b].loop_weight = (bi.loop_weight / 4).max(HOT_BASE_WEIGHT);
+                            self.block_info[b].save_weight = (self.block_info[b].save_weight / 4).max(2);
                         }
                     }
                 }
             }
         } else {
             for bi in &mut self.block_info[..block_count] {
-                bi.loop_weight = if bi.cold { 1 } else { HOT_BASE_WEIGHT };
+                let w = if bi.cold { 1 } else { HOT_BASE_WEIGHT };
+                bi.loop_weight = w;
+                bi.save_weight = w;
             }
         }
         if !self.call_clobbers.is_empty() {
@@ -5217,6 +5379,7 @@ impl RegallocScratch {
             return Some(0);
         }
         let mut cost = 0u64;
+        let mut hits = 0u32;
         let mut scan = start_hint;
         if scan > points.len() || (scan > 0 && points[scan - 1].0 >= first_from) {
             scan = 0;
@@ -5228,7 +5391,11 @@ impl RegallocScratch {
                 if position == from || position == to {
                     return None;
                 }
-                cost = cost.saturating_add(2 * self.block_weight(self.inst_block_of(inst) as usize));
+                hits += 1;
+                if hits > 12 {
+                    return None;
+                }
+                cost = cost.saturating_add(2 * self.block_save_weight(self.inst_block_of(inst) as usize));
                 scan += 1;
             }
         }
@@ -5247,6 +5414,7 @@ impl RegallocScratch {
             return Some(0);
         }
         let mut cost = 0u64;
+        let mut hits = 0u32;
         let mut scan = self.call_clobber_cursor;
         if scan > self.call_clobbers.len() || (scan > 0 && self.call_clobbers[scan - 1].0 >= first_from) {
             scan = 0;
@@ -5260,9 +5428,71 @@ impl RegallocScratch {
                 if position == from || position == to {
                     return None;
                 }
-                cost = cost.saturating_add(2 * self.block_weight(self.inst_block_of(inst) as usize));
+                hits += 1;
+                if hits > 12 {
+                    return None;
+                }
+                cost = cost.saturating_add(2 * self.block_save_weight(self.inst_block_of(inst) as usize));
                 cost = cost.saturating_add(self.invoke_pad_save_cost(func, position)?);
                 scan += 1;
+            }
+        }
+        Some(cost)
+    }
+
+    fn fixed_save_cost<I: MachInst>(&mut self, func: &MachFunction<I>, vreg: u32, preg: PReg, budget: u64) -> Option<u64> {
+        if !self.fixed_conflict(preg) {
+            return Some(0);
+        }
+        if !self.call_clobber_set.contains(preg) {
+            return None;
+        }
+        if !self.refs_built {
+            self.ensure_refs(func);
+        }
+        let p_idx = preg.index();
+        let (fs, fe) = self.fixed_span[p_idx];
+        let fs = fs as usize;
+        let fe = fe as usize;
+        let ref_first = self.refs_start[vreg as usize] as usize;
+        let ref_last = self.refs_start[vreg as usize + 1] as usize;
+        let cur_len = self.current_slice().len();
+        let mut cost = 0u64;
+        let mut at = fs;
+        for ci in 0..cur_len {
+            let (from, to) = self.current_slice()[ci];
+            if at < fe {
+                at += self.fixed_data[at..fe].partition_point(|r| r.1 < from);
+            }
+            while at < fe && self.fixed_data[at].0 <= to {
+                let (f_from, f_to) = self.fixed_data[at];
+                let (fi, li) = self.fixed_meta[at];
+                if fi == INST_NONE || fi > li || from >= f_from || f_to >= to {
+                    return None;
+                }
+                let blk = self.inst_block_of(fi);
+                if self.inst_block_of(li) != blk || func.insts[li as usize].is_terminator() {
+                    return None;
+                }
+                let r_pos = self.refs[ref_first..ref_last].partition_point(|&op_idx| self.operand_inst[op_idx as usize] < fi);
+                if r_pos < ref_last - ref_first && self.operand_inst[self.refs[ref_first + r_pos] as usize] <= li {
+                    return None;
+                }
+                let p_lo = use_position(fi, blk);
+                let p_hi = use_position(li, blk) + 1;
+                let has_call = if self.call_clobbers.is_empty() {
+                    false
+                } else {
+                    let c_at = self.call_clobbers.partition_point(|p| p.0 < p_lo);
+                    c_at < self.call_clobbers.len() && self.call_clobbers[c_at].0 <= p_hi
+                };
+                if !has_call {
+                    cost = cost.saturating_add(2 * self.block_save_weight(blk as usize));
+                    if cost >= budget {
+                        return None;
+                    }
+                }
+                at += 1;
             }
         }
         Some(cost)
@@ -5355,6 +5585,9 @@ impl RegallocScratch {
         let len = if single { 1 } else { self.cur_end - self.cur_start };
         let p_idx = preg.index();
         let is_call_clobbered = self.call_clobber_set.contains(preg);
+        let (fs, fe) = self.fixed_span[p_idx];
+        let fs = fs as usize;
+        let fe = fe as usize;
         for offset in 0..len {
             let (from, to) = if single {
                 self.cur_tiny[0]
@@ -5366,15 +5599,27 @@ impl RegallocScratch {
                 let points = &self.clobber_data[cs as usize..ce as usize];
                 let mut at = points.partition_point(|point| point.0 < from);
                 while at < points.len() && points[at].0 <= to {
-                    self.call_saves.push((vreg, points[at].1));
+                    let inst = points[at].1;
+                    self.call_saves.push((vreg, inst, inst));
                     at += 1;
                 }
             }
             if is_call_clobbered {
                 let mut at = self.call_clobbers.partition_point(|point| point.0 < from);
                 while at < self.call_clobbers.len() && self.call_clobbers[at].0 <= to {
-                    self.call_saves.push((vreg, self.call_clobbers[at].1));
+                    let inst = self.call_clobbers[at].1;
+                    self.call_saves.push((vreg, inst, inst));
                     at += 1;
+                }
+                if self.fixed_end[p_idx] >= from && fs < fe {
+                    let mut at = fs + self.fixed_data[fs..fe].partition_point(|r| r.1 < from);
+                    while at < fe && self.fixed_data[at].0 <= to {
+                        let (fi, li) = self.fixed_meta[at];
+                        if fi != INST_NONE {
+                            self.call_saves.push((vreg, fi, li));
+                        }
+                        at += 1;
+                    }
                 }
             }
         }
@@ -6105,15 +6350,15 @@ impl RegallocScratch {
         let mut call_save_cache: Option<Option<u64>> = if !self.current_crosses_call { Some(Some(0)) } else { None };
         let mut skip_caller = false;
         let no_non_call_clobbers = self.clobber_touched.is_empty();
-        let mut saved: Option<(u64, bool, PReg)> = None;
-        let mut best_evict: Option<(u64, u64, bool, PReg, bool)> = None;
+        let mut saved: Option<(u64, bool, bool, PReg)> = None;
+        let mut best_evict: Option<(u64, u64, bool, PReg, bool, bool)> = None;
         for &preg in order {
             let call_clob = self.current_crosses_call && self.call_clobber_set.contains(preg);
             if call_clob && skip_caller {
                 continue;
             }
             let p_idx = preg.index();
-            let limit = best_evict.map_or(own_weight, |(lowest, _, _, _, _)| lowest.saturating_add(1));
+            let limit = best_evict.map_or(own_weight, |(lowest, _, _, _, _, _)| lowest.saturating_add(1));
             if self.active_end[p_idx] >= from {
                 let owner = self.active_owner[p_idx];
                 if owner == OWNER_TINY || (owner != VREG_NONE && self.weight[owner as usize] >= limit) {
@@ -6146,38 +6391,51 @@ impl RegallocScratch {
                         skip_caller = true;
                         continue;
                     };
-                    if c_cost >= own_uses {
+                    let save_budget = own_uses.saturating_mul(2) / 3;
+                    if c_cost >= save_budget {
                         skip_caller = true;
                         continue;
                     }
-                    if self.fixed_conflict(preg) {
+                    let Some(f_cost) = self.fixed_save_cost(func, vreg, preg, save_budget.saturating_sub(c_cost)) else {
+                        continue;
+                    };
+                    let base_call = c_cost.saturating_add(f_cost);
+                    if base_call >= save_budget {
                         continue;
                     }
                     clobbered = true;
                     if no_non_call_clobbers {
-                        save_raw = Some(c_cost);
+                        save_raw = Some(base_call);
                     } else {
-                        let Some(sc) = self.save_cost_with_call(preg, Some(c_cost)) else {
+                        let Some(sc) = self.save_cost_with_call(preg, Some(base_call)) else {
                             continue;
                         };
-                        if sc >= own_uses {
+                        if sc >= save_budget {
                             continue;
                         }
                         save_raw = Some(sc);
                     }
                 } else {
-                    if self.fixed_conflict(preg) {
-                        continue;
-                    }
-                    clobbered = !no_non_call_clobbers && self.clobber_conflict(preg);
+                    let has_fixed = self.fixed_conflict(preg);
+                    let f_cost = if has_fixed {
+                        let Some(fc) = self.fixed_save_cost(func, vreg, preg, own_uses) else {
+                            continue;
+                        };
+                        fc
+                    } else {
+                        0
+                    };
+                    let non_call = !no_non_call_clobbers && self.clobber_conflict(preg);
+                    clobbered = has_fixed || non_call;
                     save_raw = if clobbered {
                         let Some(sc) = self.save_cost_with_call(preg, Some(0)) else {
                             continue;
                         };
-                        if sc >= own_uses {
+                        let total = sc.saturating_add(f_cost);
+                        if total >= own_uses {
                             continue;
                         }
-                        Some(sc)
+                        Some(total)
                     } else {
                         None
                     };
@@ -6187,8 +6445,12 @@ impl RegallocScratch {
             if self.victims.is_empty() {
                 if let Some(sc) = save_raw {
                     let hinted = hints.contains(&Some(preg));
-                    if saved.is_none_or(|(lowest, was_hinted, _)| sc < lowest || (sc == lowest && hinted && !was_hinted)) {
-                        saved = Some((sc, hinted, preg));
+                    let no_fixed = !self.fixed_conflict(preg);
+                    if saved.is_none_or(|(lowest, was_hinted, was_no_fixed, _)| {
+                        sc < lowest
+                            || (sc == lowest && ((no_fixed && !was_no_fixed) || (no_fixed == was_no_fixed && hinted && !was_hinted)))
+                    }) {
+                        saved = Some((sc, hinted, no_fixed, preg));
                     }
                 }
                 continue;
@@ -6202,6 +6464,8 @@ impl RegallocScratch {
             }
             let mut cost = save_penalty;
             let mut raw_cost = save_raw.unwrap_or(0);
+            let mut loop_victim_uses = 0u64;
+            let mut all_remat = true;
             let mut evictable = true;
             let check_mod = (from & 1) != 0;
             for idx_v in 0..self.victims.len() {
@@ -6212,11 +6476,29 @@ impl RegallocScratch {
                 }
                 cost = cost.saturating_add(self.weight[owner as usize]);
                 let oidx = owner as usize;
-                if self.vreg_max_depth[oidx] > own_depth && self.remat_def[oidx] == INST_NONE && self.use_weight[oidx] > own_uses {
-                    evictable = false;
-                    break;
+                let owner_remat = self.remat_def[oidx] != INST_NONE;
+                if !owner_remat {
+                    all_remat = false;
                 }
-                raw_cost = raw_cost.saturating_add(self.use_weight[oidx]);
+                if !owner_remat && self.vreg_max_depth[oidx] > 0 {
+                    if self.vreg_max_depth[oidx] > own_depth && self.use_weight[oidx] > own_uses {
+                        evictable = false;
+                        break;
+                    }
+                    if self.vreg_max_depth[oidx] == own_depth {
+                        loop_victim_uses = loop_victim_uses.saturating_add(self.use_weight[oidx]);
+                        if loop_victim_uses > own_uses.saturating_mul(3) {
+                            evictable = false;
+                            break;
+                        }
+                    }
+                }
+                let owner_raw = if owner_remat {
+                    self.use_weight[oidx] / 4
+                } else {
+                    self.use_weight[oidx]
+                };
+                raw_cost = raw_cost.saturating_add(owner_raw);
                 if cost >= limit {
                     evictable = false;
                     break;
@@ -6233,17 +6515,25 @@ impl RegallocScratch {
             }
             if evictable && cost < own_weight {
                 let hinted = hints.contains(&Some(preg));
-                if best_evict.is_none_or(|(lowest, _, was_hinted, _, _)| cost < lowest || (cost == lowest && hinted && !was_hinted)) {
-                    best_evict = Some((cost, raw_cost, hinted, preg, clobbered));
+                let prefer_clean_remat = all_remat && !clobbered;
+                if best_evict.is_none_or(|(lowest, _, was_hinted, _, was_clob, was_remat)| {
+                    let prev_clean = was_remat && !was_clob;
+                    if prefer_clean_remat != prev_clean {
+                        prefer_clean_remat
+                    } else {
+                        cost < lowest || (cost == lowest && hinted && !was_hinted)
+                    }
+                }) {
+                    best_evict = Some((cost, raw_cost, hinted, preg, clobbered, all_remat));
                     self.best_victims.clear();
                     self.best_victims.extend_from_slice(&self.victims);
                 }
             }
         }
-        let saved_candidate = saved.map(|(raw_sc, _, preg)| (raw_sc, raw_sc.saturating_mul(SPILL_WEIGHT_SCALE) / own_denom, preg));
+        let saved_candidate = saved.map(|(raw_sc, _, _, preg)| (raw_sc, raw_sc.saturating_mul(SPILL_WEIGHT_SCALE) / own_denom, preg));
         match (saved_candidate, best_evict) {
-            (Some((save_raw, save_penalty, save_preg)), Some((evict_cost, evict_raw, _, _, _)))
-                if save_raw <= evict_raw || save_penalty <= evict_cost =>
+            (Some((save_raw, save_penalty, save_preg)), Some((evict_cost, evict_raw, _, _, evict_clob, evict_remat)))
+                if !(evict_remat && !evict_clob) && (save_raw <= evict_raw || save_penalty <= evict_cost) =>
             {
                 self.record_saves(vreg, save_preg);
                 self.assign(vreg, save_preg, first_to);
@@ -6252,7 +6542,7 @@ impl RegallocScratch {
                 self.record_saves(vreg, save_preg);
                 self.assign(vreg, save_preg, first_to);
             }
-            (_, Some((_, _, _, preg, needs_save))) => {
+            (_, Some((_, _, _, preg, needs_save, _))) => {
                 self.evict_cached(func, out, from);
                 if needs_save {
                     self.record_saves(vreg, preg);
@@ -6699,9 +6989,9 @@ impl RegallocScratch {
         let mut saves = std::mem::take(&mut self.call_saves);
         let mut write = 0usize;
         for read in 0..saves.len() {
-            let (vreg, inst) = saves[read];
+            let (vreg, first_inst, last_inst) = saves[read];
             if matches!(self.homes[vreg as usize], Home::Reg(_)) {
-                saves[write] = (vreg, inst);
+                saves[write] = (vreg, first_inst, last_inst);
                 write += 1;
             }
         }
@@ -6718,10 +7008,12 @@ impl RegallocScratch {
                     let vreg = saves[si].0;
                     self.vreg_reload_pads.clear();
                     while si < saves.len() && saves[si].0 == vreg {
-                        let inst = saves[si].1;
-                        let pos = use_position(inst, self.inst_block_of(inst)) + 1;
-                        let mut ip = self.invoke_pads.partition_point(|e| e.0 < pos);
-                        while ip < self.invoke_pads.len() && self.invoke_pads[ip].0 == pos {
+                        let (_, fi, li) = saves[si];
+                        let blk = self.inst_block_of(fi);
+                        let p_lo = use_position(fi, blk);
+                        let p_hi = use_position(li, blk) + 1;
+                        let mut ip = self.invoke_pads.partition_point(|e| e.0 < p_lo);
+                        while ip < self.invoke_pads.len() && self.invoke_pads[ip].0 <= p_hi {
                             let pad = self.invoke_pads[ip].1;
                             if self.vreg_contains_pos(vreg, self.block_pos[pad as usize].0) && !self.vreg_reload_pads.contains(&pad) {
                                 self.vreg_reload_pads.push(pad);
@@ -6776,52 +7068,59 @@ impl RegallocScratch {
             while i < saves.len() {
                 let vreg = saves[i].0;
                 let mut chain_first = saves[i].1;
-                let mut cur_last = chain_first;
+                let mut cur_last = saves[i].2;
                 let mut cur_block = self.inst_block_of(chain_first);
                 let mut sub_start = sub_runs.len() as u32;
                 i += 1;
                 while i < saves.len() && saves[i].0 == vreg {
-                    let next_inst = saves[i].1;
-                    let next_block = self.inst_block_of(next_inst);
+                    let (_, next_first, next_last) = saves[i];
+                    let next_block = self.inst_block_of(next_first);
                     let mut mode = 0u8;
                     if next_block == cur_block {
-                        if !self.refs_built {
-                            self.ensure_refs(func);
-                        }
-                        let ref_first = self.refs_start[vreg as usize] as usize;
-                        let ref_last = self.refs_start[vreg as usize + 1] as usize;
-                        let at = self.refs[ref_first..ref_last].partition_point(|&op_idx| self.operand_inst[op_idx as usize] <= cur_last);
-                        if at >= ref_last - ref_first || self.operand_inst[self.refs[ref_first + at] as usize] > next_inst {
+                        if next_first <= cur_last {
                             mode = 1;
                         } else {
-                            let mut read_only = true;
-                            let mut k = ref_first + at;
-                            while k < ref_last {
-                                let op_idx = self.refs[k] as usize;
-                                if self.operand_inst[op_idx] > next_inst {
-                                    break;
-                                }
-                                if self.operands[op_idx].kind != OperandKind::Use {
-                                    read_only = false;
-                                    break;
-                                }
-                                k += 1;
+                            if !self.refs_built {
+                                self.ensure_refs(func);
                             }
-                            if read_only {
-                                mode = 2;
+                            let ref_first = self.refs_start[vreg as usize] as usize;
+                            let ref_last = self.refs_start[vreg as usize + 1] as usize;
+                            let at =
+                                self.refs[ref_first..ref_last].partition_point(|&op_idx| self.operand_inst[op_idx as usize] <= cur_last);
+                            if at >= ref_last - ref_first || self.operand_inst[self.refs[ref_first + at] as usize] > next_first {
+                                mode = 1;
+                            } else {
+                                let mut read_only = true;
+                                let mut k = ref_first + at;
+                                while k < ref_last {
+                                    let op_idx = self.refs[k] as usize;
+                                    if self.operand_inst[op_idx] > next_first {
+                                        break;
+                                    }
+                                    if self.operands[op_idx].kind != OperandKind::Use {
+                                        read_only = false;
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                                if read_only {
+                                    mode = 2;
+                                }
                             }
                         }
                     }
                     if mode == 1 {
-                        cur_last = next_inst;
+                        if next_last > cur_last {
+                            cur_last = next_last;
+                        }
                     } else if mode == 2 {
                         sub_runs.push(cur_last);
-                        cur_last = next_inst;
+                        cur_last = next_last;
                     } else {
                         sub_runs.push(cur_last);
                         runs_buf.push((chain_first, cur_last, vreg, sub_start, sub_runs.len() as u32));
-                        chain_first = next_inst;
-                        cur_last = next_inst;
+                        chain_first = next_first;
+                        cur_last = next_last;
                         cur_block = next_block;
                         sub_start = sub_runs.len() as u32;
                     }
@@ -6836,7 +7135,7 @@ impl RegallocScratch {
                     continue;
                 };
                 let class = func.vreg_classes[vreg as usize];
-                let from_pos = use_position(first_inst, self.inst_block_of(first_inst)) + 1;
+                let from_pos = use_position(first_inst, self.inst_block_of(first_inst));
                 let to_pos = use_position(last_inst, self.inst_block_of(last_inst)) + 1;
                 let dedicated = if self.vreg_dedicated_slots.is_empty() {
                     None

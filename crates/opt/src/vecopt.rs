@@ -4964,6 +4964,24 @@ fn match_slp_load(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, lane_byt
     }
     let min_lp = *load_positions[..count].iter().min().unwrap();
     let max_lp = *load_positions[..count].iter().max().unwrap();
+    for op in ctx.mem_ops.iter().rev() {
+        if op.pos >= max_lp {
+            continue;
+        }
+        if op.is_barrier {
+            break;
+        }
+        if !op.is_load
+            && let Some((skey, slen)) = op.mem_key
+            && slen < vec_bytes
+        {
+            for i in 0..count {
+                if op.pos < load_positions[i] && !slp_ranges_disjoint(ctx.body, ctx.noalias, skey, slen, keys[i], lane_bytes) {
+                    return None;
+                }
+            }
+        }
+    }
     if min_lp < max_lp && slp_has_intervening_conflict(ctx.body, ctx.noalias, ctx.mem_ops, min_lp, max_lp, keys[0], vec_bytes, &[]) {
         let mut group_pos = [0usize; 4];
         for (idx, &(spos, _, _)) in ctx.group_store_keys.iter().enumerate() {
@@ -5309,6 +5327,57 @@ fn slp_tree_is_profitable(node: &SlpNode) -> bool {
             | SlpNode::RotateImm { .. }
             | SlpNode::IntUnary { .. }
     )
+}
+
+fn slp_tree_has_overlapping_loads(body: &Body, node: &SlpNode, vec_bytes: i64) -> bool {
+    fn gather(body: &Body, node: &SlpNode, out: &mut Vec<SlpAddrKey>) {
+        match node {
+            SlpNode::Load { addr0, offset0, .. } => {
+                if let Some(k) = decompose_slp_addr(body, *addr0, *offset0) {
+                    out.push(k);
+                }
+            }
+            SlpNode::Splat(_) | SlpNode::Const(_) => {}
+            SlpNode::SignOp { arg, .. }
+            | SlpNode::MulSmallConst { arg, .. }
+            | SlpNode::ShiftImm { arg, .. }
+            | SlpNode::RotateImm { arg, .. }
+            | SlpNode::IntUnary { arg, .. } => gather(body, arg, out),
+            SlpNode::BinOp { lhs, rhs, .. } | SlpNode::FMinMax { lhs, rhs, .. } => {
+                gather(body, lhs, out);
+                gather(body, rhs, out);
+            }
+            SlpNode::FcmpSelect {
+                cmp_a,
+                cmp_b,
+                when_true,
+                when_false,
+                ..
+            } => {
+                gather(body, cmp_a, out);
+                gather(body, cmp_b, out);
+                gather(body, when_true, out);
+                gather(body, when_false, out);
+            }
+        }
+    }
+    let mut keys = Vec::new();
+    gather(body, node, &mut keys);
+    for i in 0..keys.len() {
+        for j in (i + 1)..keys.len() {
+            let a = keys[i];
+            let b = keys[j];
+            if a.base == b.base
+                && a.index == b.index
+                && a.byte_offset != b.byte_offset
+                && a.byte_offset < b.byte_offset + vec_bytes
+                && b.byte_offset < a.byte_offset + vec_bytes
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn collect_slp_loads(node: &SlpNode, out: &mut BTreeMap<u32, (Value, i32, u32)>) {
@@ -6013,6 +6082,7 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     };
                     if let Some(tree) = match_slp_node(&ctx, &vals[..count], lanes, 0)
                         && slp_tree_is_profitable(&tree)
+                        && (lanes.is_float() || !slp_tree_has_overlapping_loads(body, &tree, vec_bytes))
                     {
                         for e in slice {
                             claimed_stores.push(e.inst);

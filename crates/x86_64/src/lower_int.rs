@@ -138,6 +138,57 @@ impl Lower<'_> {
                 return Ok(());
             }
         }
+        if op == BinaryOp::Band && (self.features & nanorust_ir::features::BMI1 != 0) && matches!(ty, Type::I32 | Type::I64) {
+            let all_ones = ty.mask();
+            let extract_bnot = |val: Value| -> Option<Value> {
+                let rv = self.body.resolve(val);
+                let nanorust_ir::ValueDef::Result(b_inst, 0) = self.body.values[rv.index()].def else {
+                    return None;
+                };
+                if !self.is_absorbed(b_inst) {
+                    return None;
+                }
+                match self.body.insts[b_inst.index()] {
+                    InstData::Unary { op: UnaryOp::Bnot, arg } => Some(arg),
+                    InstData::Binary {
+                        op: BinaryOp::Bxor,
+                        args: xargs,
+                    } if self.const_of(xargs[1]) == Some(all_ones) => Some(xargs[0]),
+                    InstData::Binary {
+                        op: BinaryOp::Bxor,
+                        args: xargs,
+                    } if self.const_of(xargs[0]) == Some(all_ones) => Some(xargs[1]),
+                    _ => None,
+                }
+            };
+            let matched = if let Some(x) = extract_bnot(args[0]) {
+                Some((x, args[1]))
+            } else {
+                extract_bnot(args[1]).map(|x| (x, args[0]))
+            };
+            if let Some((inv_arg, other_arg)) = matched {
+                let width = op_width(ty);
+                let src1 = self.get_one(inv_arg)?;
+                if let Some((offset, addr)) = self.folded_load_of(other_arg) {
+                    let src2 = self.amode(addr, offset)?;
+                    self.push(MInst::AndnMem {
+                        width,
+                        dst: virt(dst),
+                        src1: virt(src1),
+                        src2,
+                    });
+                } else {
+                    let src2 = self.get_one(other_arg)?;
+                    self.push(MInst::Andn {
+                        width,
+                        dst: virt(dst),
+                        src1: virt(src1),
+                        src2: virt(src2),
+                    });
+                }
+                return Ok(());
+            }
+        }
         if let Some(alu) = alu_of(op) {
             let commutative = alu != AluOp::Sub;
             let folded_left = commutative && self.folded_load_of(args[0]).is_some();
@@ -1084,6 +1135,16 @@ impl Lower<'_> {
                         index: Some((virt(prepared), Scale::S1)),
                         disp: 0,
                     },
+                });
+                return Ok(());
+            }
+            if rotate && amount != 0 && (self.features & nanorust_ir::features::BMI2 != 0) && matches!(width, Width::W32 | Width::W64) {
+                let ror_amount = if op == BinaryOp::Rotl { (bits as u8) - amount } else { amount };
+                self.push(MInst::Rorx {
+                    width,
+                    dst: virt(dst),
+                    src: virt(prepared),
+                    amount: ror_amount,
                 });
                 return Ok(());
             }

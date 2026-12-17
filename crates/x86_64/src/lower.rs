@@ -1401,6 +1401,72 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if lower.features & nanorust_ir::features::BMI1 != 0 {
+            for &block in &body.layout {
+                for &inst in &body.blocks[block.index()].insts {
+                    if (lower.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
+                        continue;
+                    }
+                    let InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Band,
+                        args,
+                    } = body.insts[inst.index()]
+                    else {
+                        continue;
+                    };
+                    let res_val = body.inst_results(inst)[0];
+                    let ty = lower.value_type(res_val);
+                    if !matches!(ty, Type::I32 | Type::I64) {
+                        continue;
+                    }
+                    if lower.const_of(args[0]).is_some() || lower.const_of(args[1]).is_some() {
+                        continue;
+                    }
+                    let all_ones = ty.mask();
+                    let bnot_candidate = |val: Value| -> Option<Inst> {
+                        let rv = body.resolve(val);
+                        if lower.use_count(rv) != 1 || (lower.s.val_flags[rv.index()] & VAL_PLAN_OPERAND) != 0 {
+                            return None;
+                        }
+                        let ValueDef::Result(b_inst, 0) = body.values[rv.index()].def else {
+                            return None;
+                        };
+                        if (lower.s.inst_flags[b_inst.index()] & INST_ABSORBED) != 0 || !body.blocks[block.index()].insts.contains(&b_inst)
+                        {
+                            return None;
+                        }
+                        let inner = match body.insts[b_inst.index()] {
+                            InstData::Unary {
+                                op: nanorust_ir::UnaryOp::Bnot,
+                                arg,
+                            } => Some(arg),
+                            InstData::Binary {
+                                op: nanorust_ir::BinaryOp::Bxor,
+                                args: xargs,
+                            } if lower.const_of(xargs[1]) == Some(all_ones) => Some(xargs[0]),
+                            InstData::Binary {
+                                op: nanorust_ir::BinaryOp::Bxor,
+                                args: xargs,
+                            } if lower.const_of(xargs[0]) == Some(all_ones) => Some(xargs[1]),
+                            _ => None,
+                        };
+                        inner.filter(|&x| lower.folded_load_of(x).is_none()).map(|_| b_inst)
+                    };
+                    let chosen = if let Some(b1) = bnot_candidate(args[1])
+                        && lower.folded_load_of(args[0]).is_some()
+                    {
+                        Some(b1)
+                    } else if let Some(b0) = bnot_candidate(args[0]) {
+                        Some(b0)
+                    } else {
+                        bnot_candidate(args[1])
+                    };
+                    if let Some(b_inst) = chosen {
+                        lower.s.inst_flags[b_inst.index()] |= INST_ABSORBED;
+                    }
+                }
+            }
+        }
         let mut dead_shift_uses = std::mem::take(&mut lower.s.dead_shift_uses);
         dead_shift_uses.clear();
         for (idx, &flags) in lower.s.inst_flags.iter().enumerate() {

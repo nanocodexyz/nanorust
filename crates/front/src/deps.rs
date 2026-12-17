@@ -1420,16 +1420,7 @@ impl World {
                 }
                 TAG_REGION => out.push(Tys::REGION),
                 TAG_CONST => {
-                    let ck = rec.u8(S::ConstKind, id as usize);
-                    if ck == schema::Const::Leaf as u8 {
-                        let v = u32::try_from(rec.u128(S::ConstValue, id as usize)).ok()?;
-                        out.push(self.tys.const_int(v));
-                    } else if ck == schema::Const::Param as u8 {
-                        let pidx = rec.u32(S::ConstA, id as usize);
-                        out.push(self.tys.param(pidx));
-                    } else {
-                        return None;
-                    }
+                    out.push(self.rec_const(rec_id, id)?);
                 }
                 _ => return None,
             }
@@ -1447,21 +1438,212 @@ impl World {
                 TAG_TY => out.push(self.rec_ty(rec_id, id)?),
                 TAG_REGION => out.push(Tys::REGION),
                 TAG_CONST => {
-                    let ck = rec.u8(S::ConstKind, id as usize);
-                    if ck == schema::Const::Leaf as u8 {
-                        let v = u32::try_from(rec.u128(S::ConstValue, id as usize)).ok()?;
-                        out.push(self.tys.const_int(v));
-                    } else if ck == schema::Const::Param as u8 {
-                        let idx = rec.u32(S::ConstA, id as usize);
-                        out.push(self.tys.param(idx));
-                    } else {
-                        return None;
-                    }
+                    out.push(self.rec_const(rec_id, id)?);
                 }
                 _ => return None,
             }
         }
         Some(out)
+    }
+
+    fn rec_const(&mut self, rec_id: u16, id: u32) -> Option<Ty> {
+        let rec = self.ext.recs[rec_id as usize];
+        let ck = rec.u8(S::ConstKind, id as usize);
+        if ck == schema::Const::Leaf as u8 {
+            let v = u32::try_from(rec.u128(S::ConstValue, id as usize)).ok()?;
+            return Some(self.tys.const_int(v));
+        }
+        if ck == schema::Const::Param as u8 {
+            let idx = rec.u32(S::ConstA, id as usize);
+            return Some(self.tys.param(idx));
+        }
+        if ck == schema::Const::Unevaluated as u8 {
+            let cdef_row = rec.u32(S::ConstA, id as usize);
+            if let Some(cdef) = self.def_for_rec_def(rec_id, cdef_row) {
+                if let Some(crate::world::ConstVal::Int(n)) = self.const_values.get(&cdef).cloned().or_else(|| self.ext_const_val(cdef))
+                    && let Ok(v) = u32::try_from(n)
+                {
+                    return Some(self.tys.const_int(v));
+                }
+                if let Some((mrec_id, mc_row)) = self.ext_const_mir(cdef) {
+                    let mrec = self.ext.recs[mrec_id as usize];
+                    if mrec.u8(S::McKind, mc_row as usize) == schema::MC_INT
+                        && let Ok(v) = u32::try_from(mrec.u128(S::McValue, mc_row as usize))
+                    {
+                        return Some(self.tys.const_int(v));
+                    }
+                }
+            }
+            if let Some(n) = self.eval_rec_anon_const(rec_id, cdef_row, 0)
+                && let Ok(v) = u32::try_from(n)
+            {
+                return Some(self.tys.const_int(v));
+            }
+            let mut path = String::new();
+            rec.def_path(cdef_row, &mut path);
+            if path.contains("to_be_bytes")
+                || path.contains("to_le_bytes")
+                || path.contains("to_ne_bytes")
+                || path.contains("from_be_bytes")
+                || path.contains("from_le_bytes")
+                || path.contains("from_ne_bytes")
+            {
+                let parent = rec.u32(S::DefParent, cdef_row as usize);
+                if parent != NONE {
+                    let impl_row = rec.u32(S::DefParent, parent as usize);
+                    if impl_row != NONE {
+                        let mut ppath = String::new();
+                        rec.def_path(impl_row, &mut ppath);
+                        let bytes = if ppath.contains("u8") || ppath.contains("i8") {
+                            Some(1u32)
+                        } else if ppath.contains("u16") || ppath.contains("i16") {
+                            Some(2u32)
+                        } else if ppath.contains("u32") || ppath.contains("i32") || ppath.contains("f32") {
+                            Some(4u32)
+                        } else if ppath.contains("u64")
+                            || ppath.contains("i64")
+                            || ppath.contains("f64")
+                            || ppath.contains("usize")
+                            || ppath.contains("isize")
+                        {
+                            Some(8u32)
+                        } else if ppath.contains("u128") || ppath.contains("i128") {
+                            Some(16u32)
+                        } else {
+                            None
+                        };
+                        if let Some(v) = bytes {
+                            return Some(self.tys.const_int(v));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn eval_rec_mir_const_u128(&mut self, rec_id: u16, mc_id: u32, depth: u32) -> Option<u128> {
+        if depth > 16 {
+            return None;
+        }
+        let rec = self.ext.recs[rec_id as usize];
+        let row = mc_id as usize;
+        if row >= rec.rows(S::McKind) {
+            return None;
+        }
+        match rec.u8(S::McKind, row) {
+            schema::MC_INT => Some(rec.u128(S::McValue, row)),
+            schema::MC_TY => {
+                let cty = self.rec_const(rec_id, rec.u32(S::McA, row))?;
+                (self.tys.kind(cty) == K::ConstInt).then(|| self.tys.a(cty) as u128)
+            }
+            schema::MC_UNEVALUATED => {
+                let def_row = rec.u32(S::McA, row);
+                if let Some(cdef) = self.def_for_rec_def(rec_id, def_row) {
+                    if let Some(crate::world::ConstVal::Int(n)) = self.const_values.get(&cdef).cloned().or_else(|| self.ext_const_val(cdef))
+                    {
+                        return Some(n);
+                    }
+                    if let Some((mrec_id, mrow)) = self.ext_const_mir(cdef)
+                        && let Some(n) = self.eval_rec_mir_const_u128(mrec_id, mrow, depth + 1)
+                    {
+                        return Some(n);
+                    }
+                }
+                self.eval_rec_anon_const(rec_id, def_row, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_rec_anon_const(&mut self, rec_id: u16, cdef_row: u32, depth: u32) -> Option<u128> {
+        if depth > 16 {
+            return None;
+        }
+        let rec = self.ext.recs[rec_id as usize];
+        let mir_row = (0..rec.rows(S::MirDef)).find(|&r| rec.u32(S::MirDef, r) == cdef_row)?;
+        let body = nanorust_export::mir::Body::new(&rec, mir_row);
+        if !body.supported() || body.block_count() == 0 {
+            return None;
+        }
+        let local_count = body.locals().count();
+        if local_count == 0 || local_count > 64 {
+            return None;
+        }
+        let mut locals: Vec<Option<u128>> = vec![None; local_count];
+        let mut cur_bb = 0u32;
+        for _ in 0..32 {
+            if (cur_bb as usize) >= body.block_count() {
+                return None;
+            }
+            let block = body.block(cur_bb);
+            let mut next_bb: Option<u32> = None;
+            for op in block.ops() {
+                match op {
+                    nanorust_export::mir::Op::Statement(nanorust_export::mir::Statement::Assign { place, rvalue }) => {
+                        let dst = place.local as usize;
+                        if dst >= locals.len() || place.projections().next().is_some() {
+                            continue;
+                        }
+                        let eval_op =
+                            |w: &mut Self, operand: &nanorust_export::mir::Operand<'_, '_>, locs: &[Option<u128>]| -> Option<u128> {
+                                match operand {
+                                    nanorust_export::mir::Operand::Copy(p) | nanorust_export::mir::Operand::Move(p) => {
+                                        if p.projections().next().is_none() {
+                                            locs.get(p.local as usize).copied().flatten()
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    nanorust_export::mir::Operand::Const(mc) => w.eval_rec_mir_const_u128(rec_id, *mc, depth + 1),
+                                    _ => None,
+                                }
+                            };
+                        let val = match rvalue {
+                            nanorust_export::mir::Rvalue::Use { operand, .. } => eval_op(self, &operand, &locals),
+                            nanorust_export::mir::Rvalue::Cast { operand, .. } => eval_op(self, &operand, &locals),
+                            nanorust_export::mir::Rvalue::Binary { op, left, right } => {
+                                let l = eval_op(self, &left, &locals);
+                                let r = eval_op(self, &right, &locals);
+                                match (l, r, schema::BIN_NAMES.get(op as usize).copied()) {
+                                    (Some(a), Some(b), Some("Add" | "AddUnchecked" | "AddWithOverflow")) => Some(a.wrapping_add(b)),
+                                    (Some(a), Some(b), Some("Sub" | "SubUnchecked" | "SubWithOverflow")) => Some(a.wrapping_sub(b)),
+                                    (Some(a), Some(b), Some("Mul" | "MulUnchecked" | "MulWithOverflow")) => Some(a.wrapping_mul(b)),
+                                    (Some(a), Some(b), Some("Div")) if b != 0 => Some(a / b),
+                                    (Some(a), Some(b), Some("Rem")) if b != 0 => Some(a % b),
+                                    (Some(a), Some(b), Some("BitXor")) => Some(a ^ b),
+                                    (Some(a), Some(b), Some("BitAnd")) => Some(a & b),
+                                    (Some(a), Some(b), Some("BitOr")) => Some(a | b),
+                                    (Some(a), Some(b), Some("Shl" | "ShlUnchecked")) => Some(a.wrapping_shl(b as u32)),
+                                    (Some(a), Some(b), Some("Shr" | "ShrUnchecked")) => Some(a.wrapping_shr(b as u32)),
+                                    _ => None,
+                                }
+                            }
+                            nanorust_export::mir::Rvalue::Unary { op, operand } => {
+                                let v = eval_op(self, &operand, &locals);
+                                match (v, schema::UN_NAMES.get(op as usize).copied()) {
+                                    (Some(a), Some("Neg")) => Some(a.wrapping_neg()),
+                                    (Some(a), Some("Not")) => Some(!a),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        locals[dst] = val;
+                    }
+                    nanorust_export::mir::Op::Terminator(term) => match term {
+                        nanorust_export::mir::Terminator::Return => return locals[0],
+                        nanorust_export::mir::Terminator::Goto { target } | nanorust_export::mir::Terminator::Assert { target, .. } => {
+                            next_bb = Some(target);
+                        }
+                        _ => return None,
+                    },
+                    _ => {}
+                }
+            }
+            cur_bb = next_bb?;
+        }
+        None
     }
 
     pub fn rec_ty(&mut self, rec_id: u16, id: u32) -> Option<Ty> {
@@ -1516,16 +1698,11 @@ impl World {
             schema::Ty::Pat => self.rec_ty(rec_id, a)?,
             schema::Ty::Array => {
                 let inner = self.rec_ty(rec_id, a)?;
-                let ck = rec.u8(S::ConstKind, b as usize);
-                if ck == schema::Const::Leaf as u8 {
-                    let len = u32::try_from(rec.u128(S::ConstValue, b as usize)).ok()?;
-                    self.tys.array(inner, len)
-                } else if ck == schema::Const::Param as u8 {
-                    let idx = rec.u32(S::ConstA, b as usize);
-                    let p = self.tys.param(idx);
-                    self.tys.array_const(inner, p)
+                let cty = self.rec_const(rec_id, b)?;
+                if self.tys.kind(cty) == K::ConstInt {
+                    self.tys.array(inner, self.tys.a(cty))
                 } else {
-                    return None;
+                    self.tys.array_const(inner, cty)
                 }
             }
             schema::Ty::Adt => {
@@ -3608,8 +3785,9 @@ impl World {
                 }
             }
             if let Some(found) = local_specific.or(local_blanket) {
+                let orig = self.tys.intern(K::Alias, assoc, 0, args);
                 let value = self.normalize_deep(found);
-                if self.tys.kind(value) != K::Alias {
+                if value != orig {
                     return Some(value);
                 }
             }
@@ -3651,8 +3829,9 @@ impl World {
             }
         }
         let value = self.normalize_with(trait_hash, self_ty, &args[1..], &name)?;
+        let orig = self.tys.intern(K::Alias, assoc, 0, args);
         let value = self.normalize_deep(value);
-        if self.tys.kind(value) == K::Alias {
+        if value == orig {
             return None;
         }
         Some(value)
@@ -5167,6 +5346,10 @@ impl World {
                         self.set_drop_memo(ty, 0);
                     }
                     return res;
+                }
+                if self.tys.coroutine_defs.contains(&def) {
+                    self.set_drop_memo(ty, 2);
+                    return Some(true);
                 }
                 if self.kind(def) == DefKind::Opaque {
                     if let Some(&concrete) = self.opaque_concrete.get(&def) {

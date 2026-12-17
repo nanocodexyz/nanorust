@@ -801,6 +801,21 @@ impl Mirrors {
                 self.forget(d);
                 self.zext32.insert(d);
             }
+            MInst::Rorx {
+                width,
+                dst: Reg::Physical(d),
+                ..
+            }
+            | MInst::RorxMem {
+                width,
+                dst: Reg::Physical(d),
+                ..
+            } => {
+                self.forget(d);
+                if width == Width::W32 {
+                    self.zext32.insert(d);
+                }
+            }
             MInst::ImulMem {
                 width,
                 dst: Reg::Physical(d),
@@ -1253,6 +1268,16 @@ impl Mirrors {
                 dst: Reg::Physical(d),
                 ..
             }
+            | MInst::Andn {
+                width,
+                dst: Reg::Physical(d),
+                ..
+            }
+            | MInst::AndnMem {
+                width,
+                dst: Reg::Physical(d),
+                ..
+            }
             | MInst::Crc32 {
                 width,
                 dst: Reg::Physical(d),
@@ -1577,6 +1602,8 @@ impl BlockLiveness {
                     | MInst::Imul { .. }
                     | MInst::ImulImm { .. }
                     | MInst::BitScan { .. }
+                    | MInst::Andn { .. }
+                    | MInst::AndnMem { .. }
                     | MInst::LockXadd { .. }
                     | MInst::LockCmpxchg { .. }
                     | MInst::LockAlu { .. }
@@ -2074,6 +2101,8 @@ fn flags_dead_after(insts: &[MInst], allocation: &Allocation, start: u32, end: u
             | MInst::Imul { .. }
             | MInst::ImulImm { .. }
             | MInst::BitScan { .. }
+            | MInst::Andn { .. }
+            | MInst::AndnMem { .. }
             | MInst::LockXadd { .. }
             | MInst::LockCmpxchg { .. }
             | MInst::LockAlu { .. }
@@ -2152,6 +2181,8 @@ fn flags_no_cf_after(insts: &[MInst], start: u32, end: u32) -> bool {
             | MInst::ImulMem { .. }
             | MInst::ImulMemImm { .. }
             | MInst::BitScan { .. }
+            | MInst::Andn { .. }
+            | MInst::AndnMem { .. }
             | MInst::LockXadd { .. }
             | MInst::LockCmpxchg { .. }
             | MInst::LockAlu { .. }
@@ -2408,7 +2439,11 @@ fn pure_def_gpr(inst: &MInst) -> Option<PReg> {
         | MInst::Extend { dst: Reg::Physical(p), .. }
         | MInst::Setcc { dst: Reg::Physical(p), .. }
         | MInst::ImulImm { dst: Reg::Physical(p), .. }
-        | MInst::BitScan { dst: Reg::Physical(p), .. } => Some(p),
+        | MInst::BitScan { dst: Reg::Physical(p), .. }
+        | MInst::Andn { dst: Reg::Physical(p), .. }
+        | MInst::AndnMem { dst: Reg::Physical(p), .. }
+        | MInst::Rorx { dst: Reg::Physical(p), .. }
+        | MInst::RorxMem { dst: Reg::Physical(p), .. } => Some(p),
         _ => None,
     }
 }
@@ -2423,7 +2458,11 @@ fn rewrite_pure_def_gpr(inst: &mut MInst, new_dst: PReg) {
         | MInst::Extend { dst, .. }
         | MInst::Setcc { dst, .. }
         | MInst::ImulImm { dst, .. }
-        | MInst::BitScan { dst, .. } => *dst = reg,
+        | MInst::BitScan { dst, .. }
+        | MInst::Andn { dst, .. }
+        | MInst::AndnMem { dst, .. }
+        | MInst::Rorx { dst, .. }
+        | MInst::RorxMem { dst, .. } => *dst = reg,
         _ => unreachable!(),
     }
 }
@@ -2676,6 +2715,17 @@ fn emit_insts(
                             src: Reg::Virtual(_),
                             ..
                         }
+                        | MInst::Andn {
+                            dst: Reg::Virtual(_),
+                            src1: Reg::Virtual(_),
+                            src2: Reg::Virtual(_),
+                            ..
+                        }
+                        | MInst::Rorx {
+                            dst: Reg::Virtual(_),
+                            src: Reg::Virtual(_),
+                            ..
+                        }
                         | MInst::Extend {
                             dst: Reg::Virtual(_),
                             src: Reg::Virtual(_),
@@ -2716,17 +2766,20 @@ fn emit_insts(
                             !later.after
                                 && (later.from == Location::Reg(reg) || later.to == Location::Reg(reg) || later.to == Location::Slot(slot))
                         });
-                        let overwritten_by_def = matches!(
-                            code.func.insts[inst as usize],
+                        let overwritten_by_def = match code.func.insts[inst as usize] {
                             MInst::ImulImm { .. }
-                                | MInst::Extend { .. }
-                                | MInst::PackedImm {
-                                    op: crate::packed::PackedImmOp::Pshufd
-                                        | crate::packed::PackedImmOp::Pshuflw
-                                        | crate::packed::PackedImmOp::Pshufhw,
-                                    ..
-                                }
-                        ) && allocation.inst_pregs(inst)[1] == reg;
+                            | MInst::Extend { .. }
+                            | MInst::Rorx { .. }
+                            | MInst::PackedImm {
+                                op:
+                                    crate::packed::PackedImmOp::Pshufd
+                                    | crate::packed::PackedImmOp::Pshuflw
+                                    | crate::packed::PackedImmOp::Pshufhw,
+                                ..
+                            } => allocation.inst_pregs(inst)[1] == reg,
+                            MInst::Andn { .. } => allocation.inst_pregs(inst)[2] == reg,
+                            _ => false,
+                        };
                         let read_by_after = !overwritten_by_def && inst_edits.iter().any(|e| e.after && e.from == Location::Reg(reg));
                         if !clobbered
                             && !read_by_after
@@ -2930,6 +2983,73 @@ fn emit_insts(
                             mirrors.flags = None;
                             mirrors.cmp_flags = None;
                             mirrors.setcc_flags = None;
+                            folded_done = true;
+                        }
+                    }
+                    MInst::Andn {
+                        width,
+                        dst: Reg::Virtual(_),
+                        src1: Reg::Virtual(_),
+                        src2: Reg::Virtual(_),
+                    } if fclass == RegClass::Int => {
+                        let pregs = allocation.inst_pregs(inst);
+                        if pregs[1] == freg && pregs[0] != freg {
+                            emit_other_before(emitter, mirrors, fidx);
+                            if let Some(holder) = mirrors.holder(fslot, RegClass::Int) {
+                                emitter.put(Inst::AndnRR {
+                                    width,
+                                    dst: preg_gpr(pregs[2]),
+                                    src1: preg_gpr(pregs[0]),
+                                    src2: preg_gpr(holder),
+                                });
+                            } else {
+                                let src2 = emitter.spill_mem_mirrored(fslot, 0, mirrors);
+                                emitter.put(Inst::AndnRM {
+                                    width,
+                                    dst: preg_gpr(pregs[2]),
+                                    src1: preg_gpr(pregs[0]),
+                                    src2,
+                                });
+                            }
+                            mirrors.forget(pregs[2]);
+                            if width == Width::W32 {
+                                mirrors.zext32.insert(pregs[2]);
+                            }
+                            mirrors.flags = None;
+                            mirrors.cmp_flags = None;
+                            mirrors.setcc_flags = None;
+                            folded_done = true;
+                        }
+                    }
+                    MInst::Rorx {
+                        width,
+                        dst: Reg::Virtual(_),
+                        src: Reg::Virtual(_),
+                        amount,
+                    } if fclass == RegClass::Int => {
+                        let pregs = allocation.inst_pregs(inst);
+                        if pregs[0] == freg {
+                            emit_other_before(emitter, mirrors, fidx);
+                            if let Some(holder) = mirrors.holder(fslot, RegClass::Int) {
+                                emitter.put(Inst::RorxRI {
+                                    width,
+                                    dst: preg_gpr(pregs[1]),
+                                    src: preg_gpr(holder),
+                                    amount,
+                                });
+                            } else {
+                                let src = emitter.spill_mem_mirrored(fslot, 0, mirrors);
+                                emitter.put(Inst::RorxMI {
+                                    width,
+                                    dst: preg_gpr(pregs[1]),
+                                    src,
+                                    amount,
+                                });
+                            }
+                            mirrors.forget(pregs[1]);
+                            if width == Width::W32 {
+                                mirrors.zext32.insert(pregs[1]);
+                            }
                             folded_done = true;
                         }
                     }
@@ -4701,7 +4821,7 @@ fn emit_insts(
                 dst: Reg::Physical(dst_p),
                 src: Amode::Slot { slot, offset },
             } if !emitter.stencil => {
-                let rsp_off = emitter.frame.slot_offsets[slot as usize] as i32 + offset;
+                let rsp_off = emitter.frame.slot_rsp_offset(slot, offset);
                 if let Some(held) = mirrors.find_exact_stack_addr(rsp_off) {
                     if held != dst_p && !mirrors.is_alias(dst_p, held) {
                         emitter.put(Inst::MovRR {
@@ -5740,6 +5860,32 @@ fn emit_insts(
                 mirrors.cmp_flags = None;
                 mirrors.setcc_flags = None;
             }
+            MInst::Rorx {
+                width,
+                dst: Reg::Physical(d),
+                src: Reg::Physical(s),
+                amount,
+            } if d == s && live.flags_dead_after(inst, &code.func.insts, allocation, d) => {
+                let bits = if width == Width::W32 { 32u8 } else { 64u8 };
+                let (op, imm) = if amount >= bits / 2 {
+                    (ShiftOp::Rol, bits - amount)
+                } else {
+                    (ShiftOp::Ror, amount)
+                };
+                emitter.put(Inst::ShiftRI {
+                    op,
+                    width,
+                    dst: preg_gpr(d),
+                    amount: imm,
+                });
+                mirrors.forget(d);
+                if width == Width::W32 {
+                    mirrors.zext32.insert(d);
+                }
+                mirrors.flags = None;
+                mirrors.cmp_flags = None;
+                mirrors.setcc_flags = None;
+            }
             MInst::Lea32 {
                 dst: Reg::Physical(d),
                 src:
@@ -6295,7 +6441,7 @@ fn emit_insts(
                     } = default_mem
                         && disp != 0
                     {
-                        let rsp_off = emitter.frame.slot_offsets[slot as usize] as i32 + offset;
+                        let rsp_off = emitter.frame.slot_rsp_offset(slot, offset);
                         if let Some((base_gpr, delta)) = mirrors.find_near_stack_addr(rsp_off, disp >= 128) {
                             *amode = Amode::Base {
                                 base: Reg::Physical(crate::minst::gpr_preg(base_gpr)),
@@ -7081,6 +7227,7 @@ pub struct Frame {
     pub float_spill_bytes: u32,
     pub align_max: u32,
     pub frame_bytes: u32,
+    pub red_zone_bias: i32,
     pub frame_pointer: bool,
     pub base_anchor: Option<(Gpr, i32)>,
     pub base_anchor2: Option<(Gpr, i32)>,
@@ -7113,6 +7260,7 @@ impl Frame {
             outgoing_align,
             used,
             leaf,
+            false,
             callee_saved,
             &mut wide_slot,
             &mut slot_order,
@@ -7134,6 +7282,7 @@ impl Frame {
         outgoing_align: u32,
         used: PRegSet,
         leaf: bool,
+        allow_red_zone: bool,
         callee_saved: &[Gpr],
         float_spill_bytes: u32,
         scratch: &mut EmitScratch,
@@ -7148,6 +7297,7 @@ impl Frame {
             outgoing_align,
             used,
             leaf,
+            allow_red_zone,
             callee_saved,
             &mut wide_slot,
             &mut slot_order,
@@ -7168,6 +7318,7 @@ impl Frame {
         outgoing_align: u32,
         used: PRegSet,
         leaf: bool,
+        allow_red_zone: bool,
         callee_saved: &[Gpr],
         wide_slot: &mut Vec<bool>,
         slot_order: &mut Vec<usize>,
@@ -7268,10 +7419,31 @@ impl Frame {
             !frame_pointer || !self.saved.contains(&Gpr::Rbp) || nanorust_sim_core::armed(Canary::X86RbpUnderFramePointer),
             "rbp is allocated only without a frame pointer"
         );
+        let has_slot_to_slot = edits
+            .iter()
+            .any(|e| matches!((e.from, e.to), (Location::Slot(_), Location::Slot(_))));
+        let mut red_zone_bias = 0i32;
         let frame_bytes = if frame_pointer {
             (cursor + saved_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES)) - saved_bytes
         } else if leaf && cursor == 0 {
             0
+        } else if allow_red_zone && leaf && outgoing_bytes == 0 && !has_slot_to_slot {
+            let needs_16 = wide_slot.iter().any(|&w| w) || slots.iter().any(|&(_, a)| a > 8);
+            let rz = if needs_16 {
+                (cursor + saved_bytes + RETURN_ADDRESS_BYTES).next_multiple_of(u64::from(STACK_ALIGN_BYTES))
+                    - saved_bytes
+                    - RETURN_ADDRESS_BYTES
+            } else {
+                cursor.next_multiple_of(8)
+            };
+            if rz <= 128 {
+                red_zone_bias = -(rz as i32);
+                0
+            } else {
+                (cursor + saved_bytes + RETURN_ADDRESS_BYTES).next_multiple_of(u64::from(STACK_ALIGN_BYTES))
+                    - saved_bytes
+                    - RETURN_ADDRESS_BYTES
+            }
         } else {
             (cursor + saved_bytes + RETURN_ADDRESS_BYTES).next_multiple_of(u64::from(STACK_ALIGN_BYTES))
                 - saved_bytes
@@ -7283,6 +7455,7 @@ impl Frame {
         self.spill_slots = spill_slots;
         self.align_max = align_max;
         self.frame_bytes = frame_bytes as u32;
+        self.red_zone_bias = red_zone_bias;
         self.frame_pointer = frame_pointer;
         self.base_anchor = None;
         self.base_anchor2 = None;
@@ -7329,6 +7502,8 @@ impl Frame {
             }
         }
         if fast || (quick_est <= 128 && (slots.len() + spill_slots as usize) <= 16) {
+            let allow_red_zone =
+                leaf && !stencil && !fast && outgoing_bytes == 0 && !insts.iter().any(|inst| matches!(inst, MInst::TailCall { .. }));
             return self.layout_with_scratch(
                 slots,
                 spill_slots,
@@ -7337,6 +7512,7 @@ impl Frame {
                 outgoing_align,
                 used,
                 leaf,
+                allow_red_zone,
                 callee_saved,
                 float_spill_bytes,
                 scratch,
@@ -7491,10 +7667,31 @@ impl Frame {
             !frame_pointer || !self.saved.contains(&Gpr::Rbp) || nanorust_sim_core::armed(Canary::X86RbpUnderFramePointer),
             "rbp is allocated only without a frame pointer"
         );
+        let has_slot_to_slot = edits
+            .iter()
+            .any(|e| matches!((e.from, e.to), (Location::Slot(_), Location::Slot(_))));
+        let mut red_zone_bias = 0i32;
         let mut frame_bytes = if frame_pointer {
             (cursor + saved_bytes).next_multiple_of(u64::from(STACK_ALIGN_BYTES)) - saved_bytes
         } else if leaf && cursor == 0 {
             0
+        } else if leaf && tail_call_count == 0 && !stencil && outgoing_bytes == 0 && !has_slot_to_slot {
+            let needs_16 = wide_slot.iter().any(|&w| w) || slots.iter().any(|&(_, a)| a > 8);
+            let rz = if needs_16 {
+                (cursor + saved_bytes + RETURN_ADDRESS_BYTES).next_multiple_of(u64::from(STACK_ALIGN_BYTES))
+                    - saved_bytes
+                    - RETURN_ADDRESS_BYTES
+            } else {
+                cursor.next_multiple_of(8)
+            };
+            if rz <= 128 {
+                red_zone_bias = -(rz as i32);
+                0
+            } else {
+                (cursor + saved_bytes + RETURN_ADDRESS_BYTES).next_multiple_of(u64::from(STACK_ALIGN_BYTES))
+                    - saved_bytes
+                    - RETURN_ADDRESS_BYTES
+            }
         } else {
             (cursor + saved_bytes + RETURN_ADDRESS_BYTES).next_multiple_of(u64::from(STACK_ALIGN_BYTES))
                 - saved_bytes
@@ -7808,6 +8005,7 @@ impl Frame {
         self.spill_slots = spill_slots;
         self.align_max = align_max;
         self.frame_bytes = frame_bytes as u32;
+        self.red_zone_bias = red_zone_bias;
         self.frame_pointer = frame_pointer;
         let has_uncovered_disp32 = !stencil
             && !frame_pointer
@@ -7860,15 +8058,18 @@ impl Frame {
         self.spill_mem_at(slot, 0)
     }
 
+    pub fn slot_rsp_offset(&self, slot: u32, offset: i32) -> i32 {
+        self.slot_offsets[slot as usize] as i32 + offset + self.red_zone_bias
+    }
+
     pub fn spill_mem_at(&self, slot: u32, offset: u32) -> Mem {
         assert!(slot < self.spill_slots);
         assert!(offset < self.float_spill_bytes.max(SPILL_SLOT_BYTES));
-        self.rsp_mem((self.spill_offsets[slot as usize] + offset) as i32)
+        self.rsp_mem((self.spill_offsets[slot as usize] + offset) as i32 + self.red_zone_bias)
     }
 
     pub fn slot_mem(&self, slot: u32, offset: i32) -> Mem {
-        let base = self.slot_offsets[slot as usize] as i32;
-        self.rsp_mem(base + offset)
+        self.rsp_mem(self.slot_rsp_offset(slot, offset))
     }
 }
 
@@ -7893,6 +8094,8 @@ fn inst_kills_flags(inst: &MInst) -> bool {
             | MInst::BtImm { .. }
             | MInst::BitImm { .. }
             | MInst::BitScan { .. }
+            | MInst::Andn { .. }
+            | MInst::AndnMem { .. }
             | MInst::Imul { .. }
             | MInst::ImulImm { .. }
             | MInst::ImulMem { .. }
@@ -8028,6 +8231,8 @@ fn inst_amode_mut(inst: &mut MInst) -> Option<&mut Amode> {
         | MInst::AluMem { src, .. }
         | MInst::ImulMem { src, .. }
         | MInst::ImulMemImm { src, .. }
+        | MInst::AndnMem { src2: src, .. }
+        | MInst::RorxMem { src, .. }
         | MInst::CmovMem { src, .. }
         | MInst::SseMem { src, .. }
         | MInst::VexLoadDquYmm { src, .. }
@@ -8069,6 +8274,8 @@ fn inst_amode(inst: &MInst) -> Option<&Amode> {
         | MInst::AluMem { src, .. }
         | MInst::ImulMem { src, .. }
         | MInst::ImulMemImm { src, .. }
+        | MInst::AndnMem { src2: src, .. }
+        | MInst::RorxMem { src, .. }
         | MInst::CmovMem { src, .. }
         | MInst::SseMem { src, .. }
         | MInst::VexLoadDquYmm { src, .. }
@@ -8165,7 +8372,7 @@ impl Emitter<'_> {
             } = default_mem
                 && disp != 0
             {
-                let rsp_off = self.frame.slot_offsets[slot as usize] as i32 + offset;
+                let rsp_off = self.frame.slot_rsp_offset(slot, offset);
                 if let Some((base_gpr, delta)) = mirrors.find_near_stack_addr(rsp_off, disp >= 128) {
                     return Mem::base(base_gpr, delta);
                 }
@@ -8951,7 +9158,7 @@ impl Emitter<'_> {
                 src: Amode::Slot { slot, offset },
                 ..
             } => {
-                let sp_off = self.frame.slot_offsets[slot as usize] as i32 + offset;
+                let sp_off = self.frame.slot_rsp_offset(slot, offset);
                 match to {
                     Location::Reg(to_p) => {
                         if let Some(held) = mirrors.as_deref().and_then(|m| m.find_exact_stack_addr(sp_off)) {
@@ -9636,6 +9843,36 @@ impl Emitter<'_> {
                 dst: gpr(dst),
                 src: gpr(src),
             }),
+            MInst::Andn { width, dst, src1, src2 } => self.put(Inst::AndnRR {
+                width,
+                dst: gpr(dst),
+                src1: gpr(src1),
+                src2: gpr(src2),
+            }),
+            MInst::AndnMem { width, dst, src1, src2 } => {
+                let src2 = self.mem(&src2);
+                self.put(Inst::AndnRM {
+                    width,
+                    dst: gpr(dst),
+                    src1: gpr(src1),
+                    src2,
+                });
+            }
+            MInst::Rorx { width, dst, src, amount } => self.put(Inst::RorxRI {
+                width,
+                dst: gpr(dst),
+                src: gpr(src),
+                amount,
+            }),
+            MInst::RorxMem { width, dst, src, amount } => {
+                let src = self.mem(&src);
+                self.put(Inst::RorxMI {
+                    width,
+                    dst: gpr(dst),
+                    src,
+                    amount,
+                });
+            }
             MInst::Bswap { width, dst } => self.put(Inst::Bswap { width, dst: gpr(dst) }),
             MInst::Xchg { width, src, dst } => {
                 let dst = self.mem(&dst);

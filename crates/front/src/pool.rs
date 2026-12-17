@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const WORKERS_MAX: usize = 128;
-pub const WORKER_STACK_BYTES_MAX: usize = 16 * 1024 * 1024;
+pub const WORKER_STACK_BYTES_MAX: usize = 32 * 1024 * 1024;
 pub const SPIN_ITERS_MAX: usize = 64;
 pub const MIN_ITEMS_PER_WORKER_PARSE: usize = 2;
 pub const MIN_ITEMS_PER_WORKER_CHECK: usize = 8;

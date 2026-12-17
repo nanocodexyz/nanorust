@@ -1093,6 +1093,7 @@ pub fn compute_async_frame(
     let size = align_to(offset, align);
     let out_sub = world.subst_ty(meta.output_ty, args);
     let output_ty = world.normalize_deep(out_sub);
+    let clamped_param_count = meta.param_count.min(meta.local_ids.len()).min(local_offs.len());
     let frame = std::sync::Arc::new(crate::world::AsyncFrameLayout {
         size,
         align,
@@ -1102,7 +1103,7 @@ pub fn compute_async_frame(
         extra_offs,
         flags_off,
         flags_len,
-        param_count: meta.param_count,
+        param_count: clamped_param_count,
         output_ty,
     });
     if !fut_ty.is_scratch() {

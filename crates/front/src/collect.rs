@@ -355,6 +355,18 @@ pub fn resolve_module_path(world: &mut World, items: &Items, module: u32, src: &
 }
 
 fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: u32, module: u32, enclosing_def: u32) {
+    collect_body_items_nested(world, items, file, fn_node, module, enclosing_def, &[]);
+}
+
+fn collect_body_items_nested(
+    world: &mut World,
+    items: &mut Items,
+    file: u32,
+    fn_node: u32,
+    module: u32,
+    enclosing_def: u32,
+    parent_scope: &[(u32, u32, bool)],
+) {
     let found: Vec<(u32, N, Option<String>)> = {
         let src = items.files[file as usize].src();
         let first_fn = src.ast.first_descendant(fn_node);
@@ -441,8 +453,9 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
         }
         out
     };
-    let mut scope: Vec<(u32, u32, bool)> = Vec::new();
+    let mut scope: Vec<(u32, u32, bool)> = parent_scope.to_vec();
     let mut collected_defs: Vec<u32> = Vec::new();
+    let mut nested_fns: Vec<(u32, u32)> = Vec::new();
     let mut body_uses: Vec<u32> = Vec::new();
     for (node, kind, name_opt) in found {
         match kind {
@@ -557,6 +570,7 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                     items.pending.push((mdef, file));
                     if ck == N::ItemFn {
                         items.bodies.push(mdef);
+                        nested_fns.push((child, mdef));
                     }
                 }
             }
@@ -626,6 +640,9 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
         for def in collected_defs {
             items.body_uses.insert(def, body_uses.clone());
         }
+    }
+    for (fn_child, mdef) in nested_fns {
+        collect_body_items_nested(world, items, file, fn_child, module, mdef, &scope);
     }
 }
 
@@ -929,7 +946,7 @@ pub fn collect(
                     }
                 }
                 if kind == N::ItemTrait {
-                    let members: Vec<(u32, N, Option<String>)> = {
+                    let members: Vec<(u32, N, Option<String>, bool)> = {
                         let src = items.files[file as usize].src();
                         src.children(node)
                             .into_iter()
@@ -941,11 +958,18 @@ pub fn collect(
                                     N::ItemType => T::KwType,
                                     _ => T::KwConst,
                                 };
-                                (child, ck, src.keyword_ident(child, kw).map(|token| src.ident(token).to_string()))
+                                let has_body =
+                                    ck == N::ItemFn && src.children(child).iter().any(|&c| matches!(src.kind(c), N::Block | N::ExprBlock));
+                                (
+                                    child,
+                                    ck,
+                                    src.keyword_ident(child, kw).map(|token| src.ident(token).to_string()),
+                                    has_body,
+                                )
                             })
                             .collect()
                     };
-                    for (child, ck, child_name) in members {
+                    for (child, ck, child_name, has_body) in members {
                         let Some(child_name) = child_name else { continue };
                         let sym = world.syms.intern(&child_name);
                         let mk = match ck {
@@ -958,6 +982,9 @@ pub fn collect(
                         std::sync::Arc::make_mut(&mut world.impl_items).insert((def, sym), member_def);
                         std::sync::Arc::make_mut(&mut world.trait_items).insert((def, sym), member_def);
                         items.pending.push((member_def, file));
+                        if has_body {
+                            items.bodies.push(member_def);
+                        }
                     }
                 }
                 if kind == N::ItemEnum {
@@ -1943,18 +1970,18 @@ impl TyCx<'_> {
                             if let Some(&assoc_def) = world.trait_items.get(&(td, assoc_sym))
                                 && world.kind(assoc_def) == DefKind::AssocTy
                             {
-                                let alias = world.tys.intern(K::Alias, assoc_def, 0, &[qself]);
+                                let alias = intern_assoc_alias(world, assoc_def, qself);
                                 return Ok(world.normalize_deep(alias));
                             }
                             if let Some((assoc_def, _)) = world.trait_item(td, assoc_name)
                                 && world.kind(assoc_def) == DefKind::AssocTy
                             {
-                                let alias = world.tys.intern(K::Alias, assoc_def, 0, &[qself]);
+                                let alias = intern_assoc_alias(world, assoc_def, qself);
                                 return Ok(world.normalize_deep(alias));
                             }
                         }
                         if let Some(assoc_def) = resolve_assoc_ty_on_ty(world, self.owner, qself, assoc_name) {
-                            let alias = world.tys.intern(K::Alias, assoc_def, 0, &[qself]);
+                            let alias = intern_assoc_alias(world, assoc_def, qself);
                             return Ok(world.normalize_deep(alias));
                         }
                     }
@@ -2013,7 +2040,7 @@ impl TyCx<'_> {
                             let assoc_name = seg_name(&src, segs[1]);
                             let pty = world.tys.param(index);
                             if let Some(assoc_def) = resolve_assoc_ty_on_ty(world, self.owner, pty, assoc_name) {
-                                return Ok(world.tys.intern(K::Alias, assoc_def, 0, &[pty]));
+                                return Ok(intern_assoc_alias(world, assoc_def, pty));
                             }
                         }
                         unsupported("type path kind", node)
@@ -2050,7 +2077,7 @@ impl TyCx<'_> {
                                 return Ok(t);
                             }
                             if let Some(assoc_def) = resolve_assoc_ty_on_ty(world, self.owner, self.self_ty, assoc_name) {
-                                return Ok(world.tys.intern(K::Alias, assoc_def, 0, &[self.self_ty]));
+                                return Ok(intern_assoc_alias(world, assoc_def, self.self_ty));
                             }
                         }
                         unsupported("type path kind", node)
@@ -2387,6 +2414,9 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         }
         world.def_params[*def as usize] = params.len() as u32;
         if kinds.iter().any(|&k| k != nanorust_export::schema::PARAM_TYPE) {
+            let start = world.ext.param_kinds_pool.len() as u32;
+            world.ext.param_kinds_pool.extend_from_slice(&kinds);
+            world.ext.param_kinds_ranges.insert(*def, (start, kinds.len() as u16));
             std::sync::Arc::make_mut(&mut world.def_param_kinds).insert(*def, kinds);
         }
         items.params.insert(*def, params);
@@ -2494,7 +2524,15 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         if pass == 0 {
             for (def, file) in &pending {
                 let k = world.kind(*def);
-                if matches!(k, DefKind::Impl | DefKind::Trait | DefKind::AssocTy) {
+                if matches!(k, DefKind::Trait | DefKind::AssocTy) {
+                    std::sync::Arc::make_mut(&mut world.bounds).remove(def);
+                    std::sync::Arc::make_mut(&mut world.proj_bounds).remove(def);
+                    let _ = collect_bounds(world, items, *def, *file);
+                }
+            }
+            for (def, file) in &pending {
+                let k = world.kind(*def);
+                if matches!(k, DefKind::Impl) {
                     std::sync::Arc::make_mut(&mut world.bounds).remove(def);
                     std::sync::Arc::make_mut(&mut world.proj_bounds).remove(def);
                     let _ = collect_bounds(world, items, *def, *file);
@@ -2787,6 +2825,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                 if let Some(generic) = seg_generic_args(&src, *segs.last().expect("segment")) {
                     for arg in src.children(generic) {
                         if src.kind(arg) == N::Lifetime {
+                            args.push(Tys::REGION);
                             continue;
                         }
                         if src.kind(arg).category() != nanorust_syntax::Category::Ty {
@@ -4884,8 +4923,16 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
     {
         return Ok(());
     }
-    let params = items.params.get(&def).cloned().unwrap_or_default();
-    let self_ty = if world.kind(def) == DefKind::Trait {
+    let is_trait_assoc = world.kind(def) == DefKind::AssocTy
+        && world.def_parent[def as usize] != NONE
+        && world.kind(world.def_parent[def as usize]) == DefKind::Trait;
+    let params = if is_trait_assoc {
+        let parent = world.def_parent[def as usize];
+        items.params.get(&parent).cloned().unwrap_or_default()
+    } else {
+        items.params.get(&def).cloned().unwrap_or_default()
+    };
+    let self_ty = if world.kind(def) == DefKind::Trait || is_trait_assoc {
         world.tys.param(0)
     } else {
         world
@@ -4912,9 +4959,7 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         body_scope,
         owner: def,
     };
-    let mut found: Vec<(Ty, u32, Vec<Ty>)> = Vec::new();
-    let mut found_proj: Vec<(Ty, u32, u32, Ty)> = Vec::new();
-    let mut add = |world: &mut World, ty: Ty, bound: u32| -> R<()> {
+    let add = |world: &mut World, ty: Ty, bound: u32| -> R<()> {
         let Some(path) = src.children(bound).into_iter().find(|child| src.kind(*child) == N::Path) else {
             return Ok(());
         };
@@ -4933,7 +4978,9 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
                 .or_default()
                 .extend(local_proj.iter().copied());
         }
-        let _ = (&mut found, &mut found_proj);
+        if !matches!(world.kind(def), DefKind::Trait | DefKind::AssocTy) {
+            propagate_trait_assoc_bounds(world, def, ty, trait_def, &args);
+        }
         Ok(())
     };
     for child in src.children(node) {
@@ -4978,18 +5025,75 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
     }
     if world.kind(def) == DefKind::Trait {
         let self_param = world.tys.param(0);
-        found.push((self_param, def, Vec::new()));
+        std::sync::Arc::make_mut(&mut world.bounds)
+            .entry(def)
+            .or_default()
+            .push((self_param, def, Vec::new()));
     }
-    if !found.is_empty() {
-        std::sync::Arc::make_mut(&mut world.bounds).entry(def).or_default().extend(found);
+    Ok(())
+}
+
+fn intern_assoc_alias(world: &mut World, assoc_def: u32, self_ty: Ty) -> Ty {
+    let parent = world.def_parent[assoc_def as usize];
+    if parent != NONE && world.kind(parent) == DefKind::Trait {
+        let total = world.def_params[parent as usize] as usize;
+        if total > 1 {
+            let kinds = world.param_kinds(parent);
+            let all_extra_lt = kinds
+                .as_ref()
+                .is_some_and(|ks| ks.len() == total && ks[1..].iter().all(|&k| k == nanorust_export::schema::PARAM_LIFETIME));
+            if all_extra_lt {
+                let mut args = Vec::with_capacity(total);
+                args.push(self_ty);
+                args.resize(total, Tys::REGION);
+                return world.tys.intern(K::Alias, assoc_def, 0, &args);
+            }
+        }
     }
-    if !found_proj.is_empty() {
+    world.tys.intern(K::Alias, assoc_def, 0, &[self_ty])
+}
+
+fn propagate_trait_assoc_bounds(world: &mut World, def: u32, self_ty: Ty, trait_def: u32, trait_args: &[Ty]) {
+    let assoc_defs: Vec<u32> = world
+        .trait_items
+        .iter()
+        .filter_map(|(&(td, _), &mdef)| (td == trait_def && world.kind(mdef) == DefKind::AssocTy).then_some(mdef))
+        .collect();
+    if assoc_defs.is_empty() {
+        return;
+    }
+    let mut subst = Vec::with_capacity(1 + trait_args.len());
+    subst.push(self_ty);
+    subst.extend_from_slice(trait_args);
+    let mut add_bounds: Vec<(Ty, u32, Vec<Ty>)> = Vec::new();
+    let mut add_projs: Vec<(Ty, u32, u32, Ty)> = Vec::new();
+    for assoc_def in assoc_defs {
+        let alias_ty = intern_assoc_alias(world, assoc_def, self_ty);
+        if let Some(blist) = world.bounds.get(&assoc_def).cloned() {
+            for (_, b_trait, b_args) in blist {
+                let sub_args: Vec<Ty> = b_args.iter().map(|&a| world.subst_ty(a, &subst)).collect();
+                add_bounds.push((alias_ty, b_trait, sub_args));
+            }
+        }
+        if let Some(plist) = world.proj_bounds.get(&assoc_def).cloned() {
+            for (_, b_trait, b_sym, eq_ty) in plist {
+                let sub_eq = world.subst_ty(eq_ty, &subst);
+                add_projs.push((alias_ty, b_trait, b_sym, sub_eq));
+            }
+        }
+    }
+    if !add_bounds.is_empty() {
+        std::sync::Arc::make_mut(&mut world.bounds)
+            .entry(def)
+            .or_default()
+            .extend(add_bounds);
+    }
+    if !add_projs.is_empty() {
         std::sync::Arc::make_mut(&mut world.proj_bounds)
             .entry(def)
             .or_default()
-            .extend(found_proj);
+            .extend(add_projs);
     }
-    Ok(())
 }
 
 pub fn eval_ext_std_const(world: &World, def: u32) -> Option<ConstVal> {

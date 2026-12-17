@@ -986,6 +986,34 @@ impl Encoder {
                 self.put_slice(width_prefix(width));
                 self.op_rr(rep, width == Width::W64, &[0x0f, opcode], dst.number(), src.number(), false);
             }
+            Inst::AndnRR { width, dst, src1, src2 } => {
+                assert!(width == Width::W32 || width == Width::W64, "andn is 32 or 64 bits");
+                self.vex3_rr(2, 0, width == Width::W64, false, 0xf2, dst.number(), src1.number(), src2.number());
+            }
+            Inst::AndnRM {
+                width,
+                dst,
+                src1,
+                ref src2,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64, "andn is 32 or 64 bits");
+                self.vex3_rm(2, 0, width == Width::W64, false, 0xf2, dst.number(), src1.number(), src2);
+            }
+            Inst::RorxRI { width, dst, src, amount } => {
+                assert!(width == Width::W32 || width == Width::W64, "rorx is 32 or 64 bits");
+                self.vex3_rr(3, 3, width == Width::W64, false, 0xf0, dst.number(), 0, src.number());
+                self.put(amount);
+            }
+            Inst::RorxMI {
+                width,
+                dst,
+                ref src,
+                amount,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64, "rorx is 32 or 64 bits");
+                self.vex3_rm_imm_bytes(3, 3, width == Width::W64, false, 0xf0, dst.number(), 0, src, 1);
+                self.put(amount);
+            }
             Inst::Bswap { width, dst } => {
                 assert!(width == Width::W32 || width == Width::W64, "bswap is 32 or 64 bits");
                 self.rex(width == Width::W64, 0, 0, dst.number(), false);

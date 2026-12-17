@@ -2911,6 +2911,15 @@ impl Folder<'_> {
             let r = matches!(cond, IntCC::Eq | IntCC::Sle | IntCC::Sge | IntCC::Ule | IntCC::Uge);
             return self.const_result(body, inst, Type::I8, u128::from(r));
         }
+        if matches!(cond, IntCC::Eq | IntCC::Ne) && ty.bits() <= 64 {
+            let (b0, o0) = address_base(body, args[0], 0);
+            let (b1, o1) = address_base(body, args[1], 0);
+            if b0 == b1 {
+                let same = ((o0 as u128) & ty.mask()) == ((o1 as u128) & ty.mask());
+                let r = if cond == IntCC::Eq { same } else { !same };
+                return self.const_result(body, inst, Type::I8, u128::from(r));
+            }
+        }
         if ca.is_some() {
             return self.mutate(
                 body,

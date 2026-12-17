@@ -7,7 +7,7 @@ use crate::inst::{
 use crate::regs::{CONDS, GPRS, Gpr, Precision, WIDTHS, Width, Xmm};
 
 pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
-pub const SAMPLE_INSTRUCTION_KINDS: u64 = 67;
+pub const SAMPLE_INSTRUCTION_KINDS: u64 = 68;
 
 pub struct Rng(u64);
 
@@ -902,6 +902,35 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 b_k: 1 + rng.below(7) as u8,
             },
         },
+        67 => {
+            let w = if rng.below(2) == 0 { Width::W64 } else { Width::W32 };
+            match rng.below(4) {
+                0 => Inst::AndnRR {
+                    width: w,
+                    dst: gpr(rng),
+                    src1: gpr(rng),
+                    src2: gpr(rng),
+                },
+                1 => Inst::AndnRM {
+                    width: w,
+                    dst: gpr(rng),
+                    src1: gpr(rng),
+                    src2: mem(rng),
+                },
+                2 => Inst::RorxRI {
+                    width: w,
+                    dst: gpr(rng),
+                    src: gpr(rng),
+                    amount: rng.below(if w == Width::W64 { 64 } else { 32 }) as u8,
+                },
+                _ => Inst::RorxMI {
+                    width: w,
+                    dst: gpr(rng),
+                    src: mem(rng),
+                    amount: rng.below(if w == Width::W64 { 64 } else { 32 }) as u8,
+                },
+            }
+        }
         _ => match rng.below(2) {
             0 => Inst::Logic {
                 op: rng.pick(&LOGIC_OPS),

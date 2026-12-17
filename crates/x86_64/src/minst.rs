@@ -323,6 +323,30 @@ pub enum MInst {
         dst: Reg,
         src: Reg,
     },
+    Andn {
+        width: Width,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+    },
+    AndnMem {
+        width: Width,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+    },
+    Rorx {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+        amount: u8,
+    },
+    RorxMem {
+        width: Width,
+        dst: Reg,
+        src: Amode,
+        amount: u8,
+    },
     Bswap {
         width: Width,
         dst: Reg,
@@ -926,8 +950,22 @@ impl MInst {
                     fixed(f, Gpr::Rdx, if divides { Mod } else { Def });
                 }
             }
-            MInst::BitScan { dst, src, .. } => {
+            MInst::BitScan { dst, src, .. } | MInst::Rorx { dst, src, .. } => {
                 f(src, Use);
+                f(dst, Def);
+            }
+            MInst::RorxMem { dst, src, .. } => {
+                src.visit(f);
+                f(dst, Def);
+            }
+            MInst::Andn { dst, src1, src2, .. } => {
+                f(src1, Use);
+                f(src2, Use);
+                f(dst, Def);
+            }
+            MInst::AndnMem { dst, src1, src2, .. } => {
+                f(src1, Use);
+                src2.visit(f);
                 f(dst, Def);
             }
             MInst::Punpcklqdq { dst, src } | MInst::Movhlps { dst, src } | MInst::RoundScalarVec { dst, src, .. } => {
@@ -1191,6 +1229,8 @@ impl MInst {
             | MInst::Lea { .. }
             | MInst::Lea32 { .. }
             | MInst::Extend { .. }
+            | MInst::Rorx { .. }
+            | MInst::RorxMem { .. }
             | MInst::FloatZero { .. }
             | MInst::MovToXmm { .. }
             | MInst::MovFromXmm { .. }
@@ -1534,6 +1574,7 @@ impl MInst {
             | MInst::RoundPacked { .. }
             | MInst::ImulImm { .. }
             | MInst::BitScan { .. }
+            | MInst::Rorx { .. }
             | MInst::Pextrw { .. }
             | MInst::Pextr { .. }
             | MInst::Movmsk { .. } => (gpr_bit(pregs[0]), gpr_bit(pregs[1])),
@@ -1542,7 +1583,8 @@ impl MInst {
             | MInst::Lea { ref src, .. }
             | MInst::Lea32 { ref src, .. }
             | MInst::VectorLoad { ref src, .. }
-            | MInst::ImulMemImm { ref src, .. } => {
+            | MInst::ImulMemImm { ref src, .. }
+            | MInst::RorxMem { ref src, .. } => {
                 let mut cursor = 0usize;
                 let used = src.gpr_use_mask(pregs, &mut cursor);
                 (used, gpr_bit(pregs[cursor]))
@@ -1635,10 +1677,21 @@ impl MachInst for MInst {
             | MInst::RoundPacked { dst, src, .. }
             | MInst::ImulImm { dst, src, .. }
             | MInst::BitScan { dst, src, .. }
+            | MInst::Rorx { dst, src, .. }
             | MInst::Pextrw { dst, src, .. }
             | MInst::Pextr { dst, src, .. }
             | MInst::Movmsk { dst, src, .. } => {
                 operands.push(Operand::use_of(src));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::Andn { dst, src1, src2, .. } => {
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::AndnMem { dst, src1, ref src2, .. } => {
+                operands.push(Operand::use_of(src1));
+                src2.push_operands(operands);
                 operands.push(Operand::def_of(dst));
             }
             MInst::MovImm { dst, .. } | MInst::Setcc { dst, .. } | MInst::FloatZero { dst } => {
@@ -1649,7 +1702,8 @@ impl MachInst for MInst {
             | MInst::Lea { dst, ref src }
             | MInst::Lea32 { dst, ref src }
             | MInst::VectorLoad { dst, ref src }
-            | MInst::ImulMemImm { dst, ref src, .. } => {
+            | MInst::ImulMemImm { dst, ref src, .. }
+            | MInst::RorxMem { dst, ref src, .. } => {
                 src.push_operands(operands);
                 operands.push(Operand::def_of(dst));
             }

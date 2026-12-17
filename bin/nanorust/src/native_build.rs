@@ -6,8 +6,8 @@ use nanorust_front::collect::SourceFile;
 use nanorust_front::lower::{cold_fn_symbol, fn_abi};
 use nanorust_front::macros::MacroEnv;
 use nanorust_front::program::{
-    ColdConfig, ColdProgram, SharedBaseDeps, SharedDepRecord, build_crate_with_deps_timed, build_crate_with_shared_deps_timed,
-    expand_file_with_library, max_threads, parse_file,
+    ColdConfig, ColdProgram, SharedBaseDeps, SharedDepRecord, build_crate_with_deps_timed, build_crate_with_deps_timed_aliases,
+    build_crate_with_shared_deps_timed, expand_file_with_library, max_threads, parse_file,
 };
 use nanorust_front::ty::{K as FrontK, Ty as FrontTy};
 use nanorust_front::world::{
@@ -28,7 +28,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_FEATURE_ROUNDS: usize = 64;
-const MAX_GRAPH_NODES: usize = 2048;
+const MAX_GRAPH_NODES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NativeAction {
@@ -93,11 +93,22 @@ struct DepSpec {
     dep_key: String,
     package: Option<String>,
     path: Option<String>,
+    resolved_path: Option<PathBuf>,
     version: Option<String>,
+    git: Option<String>,
+    rev: Option<String>,
+    branch: Option<String>,
+    tag: Option<String>,
     workspace: bool,
     optional: bool,
-    default_features: bool,
+    default_features: Option<bool>,
     features: Vec<String>,
+}
+
+impl DepSpec {
+    fn effective_default_features(&self) -> bool {
+        self.default_features.unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -106,7 +117,7 @@ struct BinTarget {
     path: PathBuf,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct PackageManifest {
     name: String,
     version: String,
@@ -117,19 +128,58 @@ struct PackageManifest {
     build_disabled: bool,
     lib_name: Option<String>,
     lib_path: Option<String>,
+    lib_proc_macro: bool,
+    has_lib_table: bool,
+    autolib: bool,
+    autobins: bool,
     bins: Vec<(String, String)>,
     deps: Vec<DepSpec>,
     build_deps: Vec<DepSpec>,
     features: BTreeMap<String, Vec<String>>,
 }
 
+impl Default for PackageManifest {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            version: String::new(),
+            edition: None,
+            edition_workspace: false,
+            version_workspace: false,
+            build_script: None,
+            build_disabled: false,
+            lib_name: None,
+            lib_path: None,
+            lib_proc_macro: false,
+            has_lib_table: false,
+            autolib: true,
+            autobins: true,
+            bins: Vec::new(),
+            deps: Vec::new(),
+            build_deps: Vec::new(),
+            features: BTreeMap::new(),
+        }
+    }
+}
+
+impl PackageManifest {
+    fn needs_workspace(&self) -> bool {
+        self.edition_workspace
+            || self.version_workspace
+            || self.deps.iter().any(|d| d.workspace)
+            || self.build_deps.iter().any(|d| d.workspace)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct WorkspaceManifest {
     members: Vec<String>,
+    default_members: Vec<String>,
     exclude: Vec<String>,
     edition: Option<Edition>,
     version: Option<String>,
     deps: BTreeMap<String, DepSpec>,
+    patches: BTreeMap<String, BTreeMap<String, DepSpec>>,
     has_workspace: bool,
 }
 
@@ -149,11 +199,13 @@ struct ResolvedPackage {
     dir: PathBuf,
     manifest_path: PathBuf,
     lib_target: Option<(String, PathBuf)>,
+    is_proc_macro: bool,
     bin_targets: Vec<BinTarget>,
     build_script: Option<PathBuf>,
     deps: Vec<DepSpec>,
     build_deps: Vec<DepSpec>,
     features_table: BTreeMap<String, Vec<String>>,
+    explicit_dep_features: BTreeSet<String>,
     is_workspace_member: bool,
 }
 
@@ -168,11 +220,22 @@ struct DagNode {
     root: PathBuf,
     manifest_dir: PathBuf,
     deps: Vec<usize>,
+    dep_aliases: BTreeMap<String, String>,
     active_features: BTreeSet<String>,
     extra_cfgs: Vec<(String, Option<String>)>,
     extra_env: BTreeMap<String, String>,
     link_libs: Vec<String>,
     link_search: Vec<PathBuf>,
+}
+
+struct ResolvedGraph {
+    ws_root: PathBuf,
+    packages: Vec<ResolvedPackage>,
+    selected_roots: Vec<usize>,
+    visited_list: Vec<usize>,
+    pkg_features: Vec<BTreeSet<String>>,
+    resolved_edges: Vec<Vec<(String, usize)>>,
+    resolved_build_edges: Vec<Vec<(String, usize)>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -474,193 +537,16 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
     }
     let config_owned = Config::from_env();
     let config = &config_owned;
-    let (ws_root, ws_manifest, member_dirs) = load_workspace(&manifest_file)?;
-    let mut lock_pkgs: Option<Vec<LockPackage>> = None;
-    let mut registry_roots: Option<Vec<PathBuf>> = None;
+    let ResolvedGraph {
+        ws_root,
+        packages,
+        selected_roots,
+        visited_list,
+        pkg_features,
+        resolved_edges,
+        resolved_build_edges,
+    } = resolve_workspace_graph(opts, &manifest_file, cwd, true)?;
     let sysroot = discover_sysroot(opts, config)?;
-
-    let mut packages: Vec<ResolvedPackage> = Vec::new();
-    let mut pkg_by_dir: HashMap<PathBuf, usize> = HashMap::new();
-    let mut member_by_name: BTreeMap<String, usize> = BTreeMap::new();
-
-    for dir in &member_dirs {
-        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        if pkg_by_dir.contains_key(&canon) {
-            continue;
-        }
-        let mpath = canon.join("Cargo.toml");
-        let Ok(text) = fs::read_to_string(&mpath) else {
-            continue;
-        };
-        let pm = parse_package_manifest(&text);
-        if pm.name.is_empty() {
-            continue;
-        }
-        let resolved = resolve_package(&canon, &mpath, pm, &ws_manifest, true);
-        let idx = packages.len();
-        member_by_name.insert(resolved.name.clone(), idx);
-        pkg_by_dir.insert(canon, idx);
-        packages.push(resolved);
-    }
-
-    if packages.is_empty() {
-        return Err(format!("no packages found under {}", ws_root.display()));
-    }
-
-    let root_pkg_dir =
-        fs::canonicalize(manifest_file.parent().unwrap_or(cwd)).unwrap_or_else(|_| manifest_file.parent().unwrap_or(cwd).to_path_buf());
-    let selected_roots: Vec<usize> = if !opts.packages.is_empty() {
-        let mut out = Vec::new();
-        for name in &opts.packages {
-            let idx = member_by_name
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("package '{name}' not found in workspace {}", ws_root.display()))?;
-            if !out.contains(&idx) {
-                out.push(idx);
-            }
-        }
-        out
-    } else if !opts.bins.is_empty() {
-        let mut out = Vec::new();
-        for bname in &opts.bins {
-            let found = packages
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.is_workspace_member && p.bin_targets.iter().any(|b| b.name == *bname))
-                .map(|(i, _)| i)
-                .ok_or_else(|| format!("binary target '{bname}' not found in workspace"))?;
-            if !out.contains(&found) {
-                out.push(found);
-            }
-        }
-        out
-    } else if let Some(&idx) = pkg_by_dir.get(&root_pkg_dir) {
-        vec![idx]
-    } else {
-        (0..packages.len()).filter(|&i| packages[i].is_workspace_member).collect()
-    };
-
-    let mut pkg_features: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
-    for &root_idx in &selected_roots {
-        if opts.all_features {
-            for k in packages[root_idx].features_table.keys() {
-                pkg_features[root_idx].insert(k.clone());
-            }
-        } else {
-            if !opts.no_default_features && packages[root_idx].features_table.contains_key("default") {
-                pkg_features[root_idx].insert("default".to_string());
-            }
-            for feat in &opts.features {
-                pkg_features[root_idx].insert(feat.clone());
-            }
-        }
-    }
-
-    let mut resolved_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
-    let mut resolved_build_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
-    let mut visited_pkgs: HashSet<usize> = HashSet::new();
-    let mut queue: Vec<usize> = selected_roots.clone();
-
-    while let Some(pkg_idx) = queue.pop() {
-        if !visited_pkgs.insert(pkg_idx) {
-            continue;
-        }
-        expand_local_features(&packages[pkg_idx], &mut pkg_features[pkg_idx]);
-        let active_feats = pkg_features[pkg_idx].clone();
-        let pkg_dir = packages[pkg_idx].dir.clone();
-        let deps = packages[pkg_idx].deps.clone();
-        let bdeps = packages[pkg_idx].build_deps.clone();
-
-        for dep in &deps {
-            if dep.optional && !is_optional_dep_enabled(dep, &active_feats) {
-                continue;
-            }
-            let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
-            let rr = registry_roots.get_or_insert_with(discover_registry_roots);
-            let dep_idx = resolve_dep_package(
-                dep,
-                &pkg_dir,
-                &ws_root,
-                &ws_manifest,
-                lp,
-                rr,
-                &mut packages,
-                &mut pkg_by_dir,
-                &member_by_name,
-            )?;
-            while pkg_features.len() < packages.len() {
-                pkg_features.push(BTreeSet::new());
-                resolved_edges.push(Vec::new());
-                resolved_build_edges.push(Vec::new());
-            }
-            apply_dep_features(dep, &active_feats, &packages[dep_idx], &mut pkg_features[dep_idx]);
-            if !resolved_edges[pkg_idx].iter().any(|(_, idx)| *idx == dep_idx) {
-                resolved_edges[pkg_idx].push((dep.dep_key.clone(), dep_idx));
-            }
-            if !visited_pkgs.contains(&dep_idx) {
-                queue.push(dep_idx);
-            }
-        }
-        for bdep in &bdeps {
-            if bdep.optional {
-                continue;
-            }
-            let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
-            let rr = registry_roots.get_or_insert_with(discover_registry_roots);
-            let dep_idx = resolve_dep_package(
-                bdep,
-                &pkg_dir,
-                &ws_root,
-                &ws_manifest,
-                lp,
-                rr,
-                &mut packages,
-                &mut pkg_by_dir,
-                &member_by_name,
-            )?;
-            while pkg_features.len() < packages.len() {
-                pkg_features.push(BTreeSet::new());
-                resolved_edges.push(Vec::new());
-                resolved_build_edges.push(Vec::new());
-            }
-            apply_dep_features(bdep, &active_feats, &packages[dep_idx], &mut pkg_features[dep_idx]);
-            if !resolved_build_edges[pkg_idx].iter().any(|(_, idx)| *idx == dep_idx) {
-                resolved_build_edges[pkg_idx].push((bdep.dep_key.clone(), dep_idx));
-            }
-            if !visited_pkgs.contains(&dep_idx) {
-                queue.push(dep_idx);
-            }
-        }
-    }
-
-    for _ in 0..MAX_FEATURE_ROUNDS {
-        let mut changed = false;
-        for pkg_idx in 0..packages.len() {
-            if !visited_pkgs.contains(&pkg_idx) {
-                continue;
-            }
-            let before = pkg_features[pkg_idx].len();
-            expand_local_features(&packages[pkg_idx], &mut pkg_features[pkg_idx]);
-            if pkg_features[pkg_idx].len() > before {
-                changed = true;
-            }
-            let active = pkg_features[pkg_idx].clone();
-            let deps_copy = packages[pkg_idx].deps.clone();
-            for (dep_key, dep_idx) in resolved_edges[pkg_idx].clone() {
-                if let Some(dep_spec) = deps_copy.iter().find(|d| d.dep_key == dep_key) {
-                    let b2 = pkg_features[dep_idx].len();
-                    apply_dep_features(dep_spec, &active, &packages[dep_idx], &mut pkg_features[dep_idx]);
-                    if pkg_features[dep_idx].len() > b2 {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
 
     let target_dir = opts
         .target_dir
@@ -680,11 +566,14 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
 
     let mut nodes: Vec<DagNode> = Vec::new();
     let mut lib_node_for_pkg: HashMap<usize, usize> = HashMap::new();
-    let mut visited_list: Vec<usize> = visited_pkgs.iter().copied().collect();
-    visited_list.sort_unstable();
+    let mut proc_macro_count = 0usize;
 
     for &pkg_idx in &visited_list {
         let pkg = &packages[pkg_idx];
+        if pkg.is_proc_macro {
+            proc_macro_count += 1;
+            continue;
+        }
         if let Some((crate_name, root)) = &pkg.lib_target {
             let nid = nodes.len();
             lib_node_for_pkg.insert(pkg_idx, nid);
@@ -698,6 +587,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                 root: root.clone(),
                 manifest_dir: pkg.dir.clone(),
                 deps: Vec::new(),
+                dep_aliases: BTreeMap::new(),
                 active_features: pkg_features[pkg_idx].clone(),
                 extra_cfgs: Vec::new(),
                 extra_env: BTreeMap::new(),
@@ -707,12 +597,19 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         }
     }
 
+    let node_crate_names: Vec<String> = nodes.iter().map(|n| n.crate_name.clone()).collect();
     for node in &mut nodes {
         let pkg_idx = node.pkg_idx;
-        let mut dep_ids: Vec<usize> = resolved_edges[pkg_idx]
-            .iter()
-            .filter_map(|(_, dep_pkg)| lib_node_for_pkg.get(dep_pkg).copied())
-            .collect();
+        let mut dep_ids: Vec<usize> = Vec::new();
+        for (dep_key, dep_pkg) in &resolved_edges[pkg_idx] {
+            if let Some(&dnid) = lib_node_for_pkg.get(dep_pkg) {
+                dep_ids.push(dnid);
+                let alias = dep_key.replace('-', "_");
+                if alias != node_crate_names[dnid] {
+                    node.dep_aliases.insert(alias, node_crate_names[dnid].clone());
+                }
+            }
+        }
         dep_ids.sort_unstable();
         dep_ids.dedup();
         node.deps = dep_ids;
@@ -726,10 +623,17 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                 if !opts.bins.is_empty() && !opts.bins.iter().any(|b| b == &bin.name) {
                     continue;
                 }
-                let mut dep_ids: Vec<usize> = resolved_edges[pkg_idx]
-                    .iter()
-                    .filter_map(|(_, dep_pkg)| lib_node_for_pkg.get(dep_pkg).copied())
-                    .collect();
+                let mut dep_ids: Vec<usize> = Vec::new();
+                let mut dep_aliases: BTreeMap<String, String> = BTreeMap::new();
+                for (dep_key, dep_pkg) in &resolved_edges[pkg_idx] {
+                    if let Some(&dnid) = lib_node_for_pkg.get(dep_pkg) {
+                        dep_ids.push(dnid);
+                        let alias = dep_key.replace('-', "_");
+                        if alias != node_crate_names[dnid] {
+                            dep_aliases.insert(alias, node_crate_names[dnid].clone());
+                        }
+                    }
+                }
                 if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
                     dep_ids.push(own_lib);
                 }
@@ -747,6 +651,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                     root: bin.path.clone(),
                     manifest_dir: pkg.dir.clone(),
                     deps: dep_ids,
+                    dep_aliases,
                     active_features: pkg_features[pkg_idx].clone(),
                     extra_cfgs: Vec::new(),
                     extra_env: BTreeMap::new(),
@@ -761,6 +666,18 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         return Err(format!("crate graph exceeds bound ({MAX_GRAPH_NODES})"));
     }
 
+    let bs_total = visited_list
+        .iter()
+        .filter(|&&i| !packages[i].is_proc_macro && packages[i].build_script.is_some())
+        .count();
+    if opts.verbose {
+        eprintln!(
+            "nanorust-native: resolved {} packages ({} targets, {bs_total} build-scripts, {proc_macro_count} proc-macros)",
+            visited_list.len(),
+            nodes.len()
+        );
+    }
+
     if nodes.iter().any(|n| !n.deps.is_empty()) {
         let _ = topo_sort_levels(&nodes)?;
     }
@@ -769,113 +686,32 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
     let mut build_scripts_run = 0usize;
     let mut pkg_build_results: HashMap<usize, BuildScriptResult> = HashMap::new();
     let mut compiled: Vec<Option<CompiledUnit>> = (0..nodes.len()).map(|_| None).collect();
-    let mut cached_count = 0usize;
-    let mut compiled_count = 0usize;
+    let mut bs_in_progress: HashSet<usize> = HashSet::new();
 
     for &pkg_idx in &visited_list {
-        let Some(bs_path) = packages[pkg_idx].build_script.clone() else {
+        if packages[pkg_idx].is_proc_macro || packages[pkg_idx].build_script.is_none() {
             continue;
-        };
-        if !resolved_build_edges[pkg_idx].is_empty() {
-            let bdep_nids: Vec<usize> = resolved_build_edges[pkg_idx]
-                .iter()
-                .filter_map(|(_, p)| lib_node_for_pkg.get(p).copied())
-                .collect();
-            for &bnid in &bdep_nids {
-                if compiled[bnid].is_none() {
-                    let sub_trans = &transitive_deps[bnid];
-                    for &dep_id in sub_trans {
-                        if compiled[dep_id].is_none() {
-                            let unit = compile_unit(
-                                &nodes[dep_id],
-                                &nodes,
-                                &transitive_deps[dep_id],
-                                &compiled,
-                                &sysroot,
-                                &cache_dir,
-                                opts.release,
-                                opts.jobs,
-                                None,
-                                None,
-                            )
-                            .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
-                            if unit.cached {
-                                cached_count += 1;
-                            } else {
-                                compiled_count += 1;
-                            }
-                            compiled[dep_id] = Some(unit);
-                        }
-                    }
-                    let unit = compile_unit(
-                        &nodes[bnid],
-                        &nodes,
-                        &transitive_deps[bnid],
-                        &compiled,
-                        &sysroot,
-                        &cache_dir,
-                        opts.release,
-                        opts.jobs,
-                        None,
-                        None,
-                    )
-                    .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
-                    if unit.cached {
-                        cached_count += 1;
-                    } else {
-                        compiled_count += 1;
-                    }
-                    compiled[bnid] = Some(unit);
-                }
-            }
         }
-        let bdep_rlibs: Vec<PathBuf> = resolved_build_edges[pkg_idx]
-            .iter()
-            .filter_map(|(_, p)| lib_node_for_pkg.get(p).copied())
-            .flat_map(|nid| {
-                let mut v: Vec<usize> = transitive_deps[nid].clone();
-                v.push(nid);
-                v
-            })
-            .filter_map(|nid| compiled[nid].as_ref().map(|u| u.rlib_path.clone()))
-            .collect();
-        let bdep_nrx: Vec<&'static [u8]> = resolved_build_edges[pkg_idx]
-            .iter()
-            .filter_map(|(_, p)| lib_node_for_pkg.get(p).copied())
-            .flat_map(|nid| {
-                let mut v: Vec<usize> = transitive_deps[nid].clone();
-                v.push(nid);
-                v
-            })
-            .filter_map(|nid| compiled[nid].as_ref().map(|u| u.nrx))
-            .collect();
-        let bs_res = run_native_build_script(
-            &packages[pkg_idx],
-            &bs_path,
-            &pkg_features[pkg_idx],
-            &bdep_nrx,
-            &bdep_rlibs,
+        ensure_pkg_build_script(
+            pkg_idx,
+            &packages,
+            &pkg_features,
+            &resolved_build_edges,
+            &lib_node_for_pkg,
+            &mut nodes,
+            &transitive_deps,
+            &mut compiled,
+            &mut pkg_build_results,
+            &mut bs_in_progress,
+            &mut build_scripts_run,
             &sysroot,
+            &cache_dir,
             &build_dir,
             config,
             opts.release,
             opts.jobs,
+            opts.verbose,
         )?;
-        if bs_res.ran {
-            build_scripts_run += 1;
-        }
-        pkg_build_results.insert(pkg_idx, bs_res);
-    }
-
-    for node in &mut nodes {
-        if let Some(bs) = pkg_build_results.get(&node.pkg_idx) {
-            node.extra_cfgs.extend(bs.cfgs.iter().cloned());
-            for (k, v) in &bs.envs {
-                node.extra_env.insert(k.clone(), v.clone());
-            }
-            node.link_libs.extend(bs.link_libs.iter().cloned());
-            node.link_search.extend(bs.link_search.iter().cloned());
-        }
     }
 
     let heights = compute_node_heights(&nodes);
@@ -1058,12 +894,14 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         if let Some(err) = st.first_err {
             return Err(format!("crate '{}': {}", err.crate_name, err.message));
         }
-        for unit in compiled.iter().flatten() {
-            if unit.cached {
-                cached_count += 1;
-            } else {
-                compiled_count += 1;
-            }
+    }
+    let mut cached_count = 0usize;
+    let mut compiled_count = 0usize;
+    for unit in compiled.iter().flatten() {
+        if unit.cached {
+            cached_count += 1;
+        } else {
+            compiled_count += 1;
         }
     }
 
@@ -1404,8 +1242,21 @@ fn compile_unit(
         workspace_deps: Vec::new(),
     };
 
-    let (mut built, _) = build_crate_with_shared_deps_timed(root_sf, &mut load, base_deps, &extra_deps, cold_cfg, worker_cap, pool_lock)
-        .map_err(|err| fail(format!("front error: {err:?}")))?;
+    let (mut built, _) = if node.dep_aliases.is_empty() {
+        build_crate_with_shared_deps_timed(root_sf, &mut load, base_deps, &extra_deps, cold_cfg, worker_cap, pool_lock)
+            .map_err(|err| fail(format!("front error: {err:?}")))?
+    } else {
+        let sys_nrx = sysroot.nrx_records().map_err(fail)?;
+        let mut all_nrx: Vec<&'static [u8]> = Vec::with_capacity(sys_nrx.len() + dep_entries.len());
+        all_nrx.extend_from_slice(sys_nrx);
+        for (_, dep_id) in &dep_entries {
+            if let Some(du) = compiled[*dep_id].as_ref() {
+                all_nrx.push(du.nrx);
+            }
+        }
+        build_crate_with_deps_timed_aliases(root_sf, &mut load, all_nrx, cold_cfg, &node.dep_aliases, true)
+            .map_err(|err| fail(format!("front error: {err:?}")))?
+    };
 
     if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
         return Err(fail(format_refusal_summary(&built)));
@@ -1472,12 +1323,171 @@ fn format_refusal_summary(built: &ColdProgram) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn ensure_pkg_build_script(
+    pkg_idx: usize,
+    packages: &[ResolvedPackage],
+    pkg_features: &[BTreeSet<String>],
+    resolved_build_edges: &[Vec<(String, usize)>],
+    lib_node_for_pkg: &HashMap<usize, usize>,
+    nodes: &mut [DagNode],
+    transitive_deps: &[Vec<usize>],
+    compiled: &mut [Option<CompiledUnit>],
+    pkg_build_results: &mut HashMap<usize, BuildScriptResult>,
+    bs_in_progress: &mut HashSet<usize>,
+    build_scripts_run: &mut usize,
+    sysroot: &SysrootPaths,
+    cache_dir: &Path,
+    build_dir: &Path,
+    config: &Config,
+    release: bool,
+    jobs: usize,
+    verbose: bool,
+) -> Result<(), String> {
+    if pkg_build_results.contains_key(&pkg_idx) {
+        return Ok(());
+    }
+    let Some(bs_path) = packages[pkg_idx].build_script.clone() else {
+        return Ok(());
+    };
+    if !bs_in_progress.insert(pkg_idx) {
+        return Ok(());
+    }
+
+    let bdep_edges = resolved_build_edges[pkg_idx].clone();
+    let mut bdep_aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut bdep_all_nids: Vec<usize> = Vec::new();
+    for (dep_key, bpkg) in &bdep_edges {
+        let Some(&bnid) = lib_node_for_pkg.get(bpkg) else {
+            continue;
+        };
+        let alias = dep_key.replace('-', "_");
+        if alias != nodes[bnid].crate_name {
+            bdep_aliases.insert(alias, nodes[bnid].crate_name.clone());
+        }
+        let mut needed = transitive_deps[bnid].clone();
+        needed.push(bnid);
+        for &nid in &needed {
+            let dep_pkg_idx = nodes[nid].pkg_idx;
+            if packages[dep_pkg_idx].build_script.is_some() && !pkg_build_results.contains_key(&dep_pkg_idx) {
+                ensure_pkg_build_script(
+                    dep_pkg_idx,
+                    packages,
+                    pkg_features,
+                    resolved_build_edges,
+                    lib_node_for_pkg,
+                    nodes,
+                    transitive_deps,
+                    compiled,
+                    pkg_build_results,
+                    bs_in_progress,
+                    build_scripts_run,
+                    sysroot,
+                    cache_dir,
+                    build_dir,
+                    config,
+                    release,
+                    jobs,
+                    verbose,
+                )?;
+            }
+            if compiled[nid].is_none() {
+                let unit = compile_unit(
+                    &nodes[nid],
+                    nodes,
+                    &transitive_deps[nid],
+                    compiled,
+                    sysroot,
+                    cache_dir,
+                    release,
+                    jobs,
+                    None,
+                    None,
+                )
+                .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
+                compiled[nid] = Some(unit);
+            }
+            if !bdep_all_nids.contains(&nid) {
+                bdep_all_nids.push(nid);
+            }
+        }
+    }
+    bdep_all_nids.sort_unstable();
+
+    let mut bdep_rlibs: Vec<PathBuf> = Vec::new();
+    let mut bdep_recs: Vec<Arc<SharedDepRecord>> = Vec::new();
+    let mut bdep_nrx: Vec<&'static [u8]> = Vec::new();
+    let mut bdep_hashes: Vec<String> = Vec::new();
+    let mut bdep_link_libs: Vec<String> = Vec::new();
+    let mut bdep_link_search: Vec<PathBuf> = Vec::new();
+    for &nid in &bdep_all_nids {
+        if let Some(u) = compiled[nid].as_ref() {
+            bdep_rlibs.push(u.rlib_path.clone());
+            bdep_nrx.push(u.nrx);
+            bdep_hashes.push(u.nrx_hash.clone());
+            if let Some(rec) = &u.dep_rec {
+                bdep_recs.push(Arc::clone(rec));
+            }
+        }
+        bdep_link_libs.extend(nodes[nid].link_libs.iter().cloned());
+        bdep_link_search.extend(nodes[nid].link_search.iter().cloned());
+    }
+
+    let bs_res = run_native_build_script(
+        &packages[pkg_idx],
+        &bs_path,
+        &pkg_features[pkg_idx],
+        &bdep_recs,
+        &bdep_nrx,
+        &bdep_hashes,
+        &bdep_rlibs,
+        &bdep_link_libs,
+        &bdep_link_search,
+        &bdep_aliases,
+        sysroot,
+        build_dir,
+        config,
+        release,
+        jobs,
+    )?;
+    if bs_res.ran {
+        *build_scripts_run += 1;
+        if verbose {
+            eprintln!(
+                "  [build-script] {} (cfgs={} envs={} libs={})",
+                packages[pkg_idx].name,
+                bs_res.cfgs.len(),
+                bs_res.envs.len(),
+                bs_res.link_libs.len()
+            );
+        }
+    }
+    for node in nodes.iter_mut() {
+        if node.pkg_idx == pkg_idx {
+            node.extra_cfgs.extend(bs_res.cfgs.iter().cloned());
+            for (k, v) in &bs_res.envs {
+                node.extra_env.insert(k.clone(), v.clone());
+            }
+            node.link_libs.extend(bs_res.link_libs.iter().cloned());
+            node.link_search.extend(bs_res.link_search.iter().cloned());
+        }
+    }
+    pkg_build_results.insert(pkg_idx, bs_res);
+    bs_in_progress.remove(&pkg_idx);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_native_build_script(
     pkg: &ResolvedPackage,
     bs_path: &Path,
     active_features: &BTreeSet<String>,
+    bdep_recs: &[Arc<SharedDepRecord>],
     bdep_nrx: &[&'static [u8]],
+    bdep_hashes: &[String],
     bdep_rlibs: &[PathBuf],
+    bdep_link_libs: &[String],
+    bdep_link_search: &[PathBuf],
+    bdep_aliases: &BTreeMap<String, String>,
     sysroot: &SysrootPaths,
     build_dir: &Path,
     config: &Config,
@@ -1486,13 +1496,17 @@ fn run_native_build_script(
 ) -> Result<BuildScriptResult, String> {
     let source = fs::read_to_string(bs_path).map_err(|e| format!("read {}: {e}", bs_path.display()))?;
     let mut kh = Hasher::new();
-    kh.field("v", b"nanorust-native-bs-v1");
+    kh.field("v", b"nanorust-native-bs-v2");
     kh.field("pkg", pkg.name.as_bytes());
     kh.field("ver", pkg.version.as_bytes());
+    kh.field("edition", format!("{:?}", pkg.edition).as_bytes());
     kh.field("release", &[u8::from(release)]);
     kh.field("src", source.as_bytes());
     for f in active_features {
         kh.field("feat", f.as_bytes());
+    }
+    for bh in bdep_hashes {
+        kh.field("bdep", bh.as_bytes());
     }
     let key = &kh.finish().hex()[..20];
     let pkg_build_dir = build_dir.join(format!("{}-{key}", pkg.name));
@@ -1501,6 +1515,7 @@ fn run_native_build_script(
     fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
 
     if stamp_path.is_file()
+        && out_dir.is_dir()
         && let Ok(stdout) = fs::read_to_string(&stamp_path)
     {
         let mut parsed = parse_build_script_stdout(&stdout, &out_dir);
@@ -1515,18 +1530,59 @@ fn run_native_build_script(
         env_vars.insert("CARGO_MANIFEST_DIR".to_string(), pkg.dir.to_string_lossy().into_owned());
         env_vars.insert("CARGO_PKG_NAME".to_string(), pkg.name.clone());
         env_vars.insert("CARGO_PKG_VERSION".to_string(), pkg.version.clone());
+        let mut vparts = pkg.version.split('.');
+        env_vars.insert("CARGO_PKG_VERSION_MAJOR".to_string(), vparts.next().unwrap_or("0").to_string());
+        env_vars.insert("CARGO_PKG_VERSION_MINOR".to_string(), vparts.next().unwrap_or("0").to_string());
+        env_vars.insert(
+            "CARGO_PKG_VERSION_PATCH".to_string(),
+            vparts.next().unwrap_or("0").split('-').next().unwrap_or("0").to_string(),
+        );
+        env_vars.insert("CARGO_PKG_VERSION_PRE".to_string(), String::new());
         let disk_read = |p: &str| fs::read(p).ok();
         let menv = MacroEnv {
             env: Some(&env_vars),
             read_file: Some(&disk_read),
         };
+        let mut macro_lib = nanorust_syntax::expand::Library::default();
+        if source.contains("macro_rules!") {
+            macro_lib.add_crate_source_edition("crate", "", &source, pkg.edition);
+        }
+        let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
         let bs_str = bs_path.to_string_lossy().into_owned();
-        let root_sf = expand_file_with_library(&bs_str, &source, pkg.edition, true, Some(&cfg), &menv, None);
-        let mut load = |_: &str, _: &str, _: &str| -> Option<SourceFile> { None };
-        let sys_nrx = sysroot.nrx_records()?;
-        let mut deps = Vec::with_capacity(sys_nrx.len() + bdep_nrx.len());
-        deps.extend_from_slice(sys_nrx);
-        deps.extend_from_slice(bdep_nrx);
+        let root_sf = expand_file_with_library(&bs_str, &source, pkg.edition, true, Some(&cfg), &menv, lib_ref);
+        let cfg_clone = cfg.clone();
+        let env_clone = env_vars.clone();
+        let edition = pkg.edition;
+        let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+            let parent_path = Path::new(parent);
+            let dir = parent_path.parent()?;
+            let stem = parent_path.file_stem()?.to_str()?;
+            let candidates = if matches!(stem, "build" | "lib" | "main" | "mod") {
+                [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+            } else {
+                [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+            };
+            for candidate in candidates {
+                if let Ok(text) = fs::read_to_string(&candidate) {
+                    let ps = candidate.to_string_lossy().into_owned();
+                    let mod_read = |p: &str| fs::read(p).ok();
+                    let mod_env = MacroEnv {
+                        env: Some(&env_clone),
+                        read_file: Some(&mod_read),
+                    };
+                    return Some(expand_file_with_library(
+                        &ps,
+                        &text,
+                        edition,
+                        true,
+                        Some(&cfg_clone),
+                        &mod_env,
+                        lib_ref,
+                    ));
+                }
+            }
+            None
+        };
         let cold_cfg = ColdConfig {
             crate_name: "build_script_build".to_string(),
             cfg: Some(cfg),
@@ -1534,8 +1590,18 @@ fn run_native_build_script(
             panic_symbols: build_panic_symbols(sysroot),
             workspace_deps: Vec::new(),
         };
-        let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, deps, cold_cfg)
-            .map_err(|e| format!("build.rs {} front error: {e:?}", bs_path.display()))?;
+        let (mut built, _) = if bdep_aliases.is_empty() && bdep_recs.len() == bdep_nrx.len() {
+            let base_deps = sysroot.base_deps(jobs)?;
+            build_crate_with_shared_deps_timed(root_sf, &mut load, base_deps, bdep_recs, cold_cfg, None, None)
+                .map_err(|e| format!("build.rs {} front error: {e:?}", bs_path.display()))?
+        } else {
+            let sys_nrx = sysroot.nrx_records()?;
+            let mut deps = Vec::with_capacity(sys_nrx.len() + bdep_nrx.len());
+            deps.extend_from_slice(sys_nrx);
+            deps.extend_from_slice(bdep_nrx);
+            build_crate_with_deps_timed_aliases(root_sf, &mut load, deps, cold_cfg, bdep_aliases, true)
+                .map_err(|e| format!("build.rs {} front error: {e:?}", bs_path.display()))?
+        };
         if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
             return Err(format!("build.rs {}: {}", bs_path.display(), format_refusal_summary(&built)));
         }
@@ -1544,10 +1610,23 @@ fn run_native_build_script(
             nanorust_front::patch::compile_object(&built.module).map_err(|e| format!("build.rs {} codegen: {e}", bs_path.display()))?;
         let obj_path = pkg_build_dir.join("build_script_build.o");
         write_atomic(&obj_path, &obj, 0o644)?;
-        link_native_executable(&obj_path, bdep_rlibs, &[], &[], sysroot, config, &bs_bin, &pkg_build_dir)?;
+        link_native_executable(
+            &obj_path,
+            bdep_rlibs,
+            bdep_link_libs,
+            bdep_link_search,
+            sysroot,
+            config,
+            &bs_bin,
+            &pkg_build_dir,
+        )?;
     }
 
     let host = invocation::host_triple();
+    let mut vparts = pkg.version.split('.');
+    let ver_major = vparts.next().unwrap_or("0").to_string();
+    let ver_minor = vparts.next().unwrap_or("0").to_string();
+    let ver_patch = vparts.next().unwrap_or("0").split('-').next().unwrap_or("0").to_string();
     let mut cmd = Command::new(&bs_bin);
     cmd.current_dir(&pkg.dir)
         .env("CARGO_MANIFEST_DIR", &pkg.dir)
@@ -1555,6 +1634,10 @@ fn run_native_build_script(
         .env("OUT_DIR", &out_dir)
         .env("CARGO_PKG_NAME", &pkg.name)
         .env("CARGO_PKG_VERSION", &pkg.version)
+        .env("CARGO_PKG_VERSION_MAJOR", ver_major)
+        .env("CARGO_PKG_VERSION_MINOR", ver_minor)
+        .env("CARGO_PKG_VERSION_PATCH", ver_patch)
+        .env("CARGO_PKG_VERSION_PRE", "")
         .env("TARGET", host)
         .env("HOST", host)
         .env("OPT_LEVEL", if release { "3" } else { "0" })
@@ -1562,6 +1645,17 @@ fn run_native_build_script(
         .env("DEBUG", if release { "false" } else { "true" })
         .env("NUM_JOBS", jobs.to_string())
         .stdin(Stdio::null());
+    let mut cfg_env: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in default_host_cfg() {
+        let env_key = format!("CARGO_CFG_{}", k.to_ascii_uppercase().replace('-', "_"));
+        let entry = cfg_env.entry(env_key).or_default();
+        if let Some(val) = v {
+            entry.push(val);
+        }
+    }
+    for (k, vals) in cfg_env {
+        cmd.env(k, vals.join(","));
+    }
     for feat in active_features {
         let key_name = format!("CARGO_FEATURE_{}", feat.to_ascii_uppercase().replace('-', "_"));
         cmd.env(key_name, "1");
@@ -1607,13 +1701,28 @@ fn parse_build_script_stdout(stdout: &str, out_dir: &Path) -> BuildScriptResult 
                 res.envs.insert(k.trim().to_string(), v.to_string());
             }
         } else if let Some(lib_raw) = rest.strip_prefix("rustc-link-lib=") {
-            let name = lib_raw.rsplit_once('=').map_or(lib_raw, |(_, n)| n).trim();
+            let (kind_spec, raw_name) = lib_raw.rsplit_once('=').map_or(("", lib_raw), |(k, n)| (k.trim(), n));
+            let name = raw_name.trim();
             if !name.is_empty() {
-                res.link_libs.push(name.to_string());
+                let is_framework = kind_spec.starts_with("framework");
+                if !(cfg!(target_os = "linux") && is_framework) {
+                    if kind_spec.contains("+verbatim") {
+                        res.link_libs.push(format!(":{name}"));
+                    } else {
+                        res.link_libs.push(name.to_string());
+                    }
+                }
             }
         } else if let Some(search_raw) = rest.strip_prefix("rustc-link-search=") {
-            let path = search_raw.rsplit_once('=').map_or(search_raw, |(_, p)| p).trim();
-            if !path.is_empty() {
+            let (kind_spec, raw_path) = search_raw.split_once('=').map_or(("", search_raw), |(k, p)| {
+                if matches!(k.trim(), "dependency" | "crate" | "native" | "framework" | "all") {
+                    (k.trim(), p)
+                } else {
+                    ("", search_raw)
+                }
+            });
+            let path = raw_path.trim();
+            if !path.is_empty() && !(cfg!(target_os = "linux") && kind_spec == "framework") {
                 res.link_search.push(PathBuf::from(path));
             }
         }
@@ -2652,11 +2761,13 @@ fn default_host_cfg() -> Vec<(String, Option<String>)> {
         cfg.push(("target_os".to_string(), Some("linux".to_string())));
         cfg.push(("target_family".to_string(), Some("unix".to_string())));
         cfg.push(("target_env".to_string(), Some("gnu".to_string())));
+        cfg.push(("target_vendor".to_string(), Some("unknown".to_string())));
     } else if cfg!(target_os = "macos") {
         cfg.push(("unix".to_string(), None));
         cfg.push(("target_os".to_string(), Some("macos".to_string())));
         cfg.push(("target_family".to_string(), Some("unix".to_string())));
         cfg.push(("target_env".to_string(), Some(String::new())));
+        cfg.push(("target_vendor".to_string(), Some("apple".to_string())));
     }
     if cfg!(target_arch = "x86_64") {
         cfg.push(("target_arch".to_string(), Some("x86_64".to_string())));
@@ -2751,6 +2862,7 @@ fn load_workspace(manifest_file: &Path) -> Result<(PathBuf, WorkspaceManifest, V
             break;
         }
     }
+    ws_dir = fs::canonicalize(&ws_dir).unwrap_or(ws_dir);
 
     let mut members: Vec<PathBuf> = Vec::new();
     if ws_manifest.has_workspace {
@@ -2763,8 +2875,22 @@ fn load_workspace(manifest_file: &Path) -> Result<(PathBuf, WorkspaceManifest, V
         for pat in &ws_manifest.members {
             for dir in expand_member_pattern(&ws_dir, pat) {
                 let canon = fs::canonicalize(&dir).unwrap_or(dir);
-                if !excluded.contains(&canon) && canon.join("Cargo.toml").is_file() {
+                if !excluded.iter().any(|ex| canon == *ex || canon.starts_with(ex)) && canon.join("Cargo.toml").is_file() {
                     members.push(canon);
+                }
+            }
+        }
+        for wspec in ws_manifest.deps.values() {
+            if let Some(rel) = &wspec.path {
+                let dir = ws_dir.join(rel);
+                if dir.join("Cargo.toml").is_file() {
+                    let canon = fs::canonicalize(&dir).unwrap_or(dir);
+                    if canon.starts_with(&ws_dir)
+                        && !excluded.iter().any(|ex| canon == *ex || canon.starts_with(ex))
+                        && !members.contains(&canon)
+                    {
+                        members.push(canon);
+                    }
                 }
             }
         }
@@ -2785,23 +2911,147 @@ fn load_workspace(manifest_file: &Path) -> Result<(PathBuf, WorkspaceManifest, V
     Ok((ws_dir, ws_manifest, members))
 }
 
+fn find_owning_workspace(
+    dir: &Path,
+    root_ws_root: &Path,
+    root_ws_manifest: &WorkspaceManifest,
+    ws_cache: &mut HashMap<PathBuf, Option<(PathBuf, WorkspaceManifest)>>,
+) -> Option<(PathBuf, WorkspaceManifest)> {
+    let mut cur = dir.to_path_buf();
+    let stop_at_root = dir.starts_with(root_ws_root);
+    loop {
+        if cur == root_ws_root {
+            return Some((root_ws_root.to_path_buf(), root_ws_manifest.clone()));
+        }
+        if let Some(cached) = ws_cache.get(&cur) {
+            if cached.is_some() {
+                return cached.clone();
+            }
+        } else {
+            let cand = cur.join("Cargo.toml");
+            let found = if cand.is_file()
+                && let Ok(text) = fs::read_to_string(&cand)
+            {
+                let parsed = parse_workspace_manifest(&text);
+                if parsed.has_workspace { Some((cur.clone(), parsed)) } else { None }
+            } else {
+                None
+            };
+            ws_cache.insert(cur.clone(), found.clone());
+            if found.is_some() {
+                return found;
+            }
+        }
+        if let Some(fname) = cur.file_name().and_then(|s| s.to_str())
+            && matches!(fname, "src" | "checkouts")
+            && cur
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .is_some_and(|p| matches!(p, "registry" | "git"))
+        {
+            return None;
+        }
+        if !cur.pop() {
+            return None;
+        }
+        if stop_at_root && !cur.starts_with(root_ws_root) {
+            return Some((root_ws_root.to_path_buf(), root_ws_manifest.clone()));
+        }
+    }
+}
+
+fn inherit_dep_from_workspace(
+    dep: &mut DepSpec,
+    pkg_dir: &Path,
+    ws_root: &Path,
+    ws: &WorkspaceManifest,
+    fallback_ws: Option<(&Path, &WorkspaceManifest)>,
+) {
+    if dep.workspace {
+        let target_name = dep.package.as_deref().unwrap_or(&dep.dep_key);
+        let found = ws
+            .deps
+            .get(&dep.dep_key)
+            .or_else(|| ws.deps.get(target_name))
+            .map(|w| (ws_root, w))
+            .or_else(|| fallback_ws.and_then(|(fr, fw)| fw.deps.get(&dep.dep_key).or_else(|| fw.deps.get(target_name)).map(|w| (fr, w))));
+        if let Some((wr, wspec)) = found {
+            if dep.package.is_none() {
+                dep.package = wspec.package.clone();
+            }
+            if dep.path.is_none()
+                && dep.resolved_path.is_none()
+                && let Some(wp) = &wspec.path
+            {
+                dep.resolved_path = Some(wr.join(wp));
+            }
+            if dep.version.is_none() {
+                dep.version = wspec.version.clone();
+            }
+            if dep.git.is_none() {
+                dep.git = wspec.git.clone();
+                if dep.rev.is_none() {
+                    dep.rev = wspec.rev.clone();
+                }
+                if dep.branch.is_none() {
+                    dep.branch = wspec.branch.clone();
+                }
+                if dep.tag.is_none() {
+                    dep.tag = wspec.tag.clone();
+                }
+            }
+            dep.default_features = match (wspec.default_features, dep.default_features) {
+                (Some(false), Some(true)) => Some(true),
+                (Some(false), _) => Some(false),
+                (_, Some(false)) => Some(false),
+                _ => Some(true),
+            };
+            for wf in &wspec.features {
+                if !dep.features.contains(wf) {
+                    dep.features.push(wf.clone());
+                }
+            }
+        }
+    }
+    if dep.resolved_path.is_none()
+        && let Some(rel) = &dep.path
+    {
+        dep.resolved_path = Some(pkg_dir.join(rel));
+    }
+}
+
 fn resolve_package(
     dir: &Path,
     manifest_path: &Path,
-    pm: PackageManifest,
+    mut pm: PackageManifest,
+    ws_root: &Path,
     ws: &WorkspaceManifest,
+    fallback_ws: Option<(&Path, &WorkspaceManifest)>,
     is_workspace_member: bool,
 ) -> ResolvedPackage {
     let edition = if pm.edition_workspace {
-        ws.edition.unwrap_or(Edition::E2021)
+        ws.edition
+            .or_else(|| fallback_ws.and_then(|(_, fw)| fw.edition))
+            .unwrap_or(Edition::E2021)
     } else {
-        pm.edition.or(ws.edition).unwrap_or(Edition::E2021)
+        pm.edition.unwrap_or(Edition::E2021)
     };
     let version = if pm.version_workspace || pm.version.is_empty() {
-        ws.version.clone().unwrap_or_else(|| "0.1.0".to_string())
+        ws.version
+            .clone()
+            .or_else(|| fallback_ws.and_then(|(_, fw)| fw.version.clone()))
+            .unwrap_or_else(|| "0.1.0".to_string())
     } else {
         pm.version
     };
+
+    for dep in &mut pm.deps {
+        inherit_dep_from_workspace(dep, dir, ws_root, ws, fallback_ws);
+    }
+    for bdep in &mut pm.build_deps {
+        inherit_dep_from_workspace(bdep, dir, ws_root, ws, fallback_ws);
+    }
 
     let lib_target = if let Some(lp) = &pm.lib_path {
         let p = dir.join(lp);
@@ -2811,7 +3061,7 @@ fn resolve_package(
         } else {
             None
         }
-    } else {
+    } else if pm.has_lib_table || pm.autolib {
         let p = dir.join("src/lib.rs");
         if p.is_file() {
             let name = pm.lib_name.clone().unwrap_or_else(|| pm.name.replace('-', "_"));
@@ -2819,6 +3069,8 @@ fn resolve_package(
         } else {
             None
         }
+    } else {
+        None
     };
 
     let mut bin_targets: Vec<BinTarget> = Vec::new();
@@ -2831,38 +3083,40 @@ fn resolve_package(
             });
         }
     }
-    if bin_targets.is_empty() {
-        let main_rs = dir.join("src/main.rs");
-        if main_rs.is_file() {
-            bin_targets.push(BinTarget {
-                name: pm.name.clone(),
-                path: main_rs,
-            });
+    if pm.autobins {
+        if bin_targets.is_empty() {
+            let main_rs = dir.join("src/main.rs");
+            if main_rs.is_file() {
+                bin_targets.push(BinTarget {
+                    name: pm.name.clone(),
+                    path: main_rs,
+                });
+            }
         }
-    }
-    let src_bin = dir.join("src/bin");
-    if let Ok(entries) = fs::read_dir(&src_bin) {
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for p in paths {
-            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        let src_bin = dir.join("src/bin");
+        if let Ok(entries) = fs::read_dir(&src_bin) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                        && !bin_targets.iter().any(|b| b.name == stem)
+                    {
+                        bin_targets.push(BinTarget {
+                            name: stem.to_string(),
+                            path: p,
+                        });
+                    }
+                } else if p.is_dir()
+                    && p.join("main.rs").is_file()
+                    && let Some(stem) = p.file_name().and_then(|s| s.to_str())
                     && !bin_targets.iter().any(|b| b.name == stem)
                 {
                     bin_targets.push(BinTarget {
                         name: stem.to_string(),
-                        path: p,
+                        path: p.join("main.rs"),
                     });
                 }
-            } else if p.is_dir()
-                && p.join("main.rs").is_file()
-                && let Some(stem) = p.file_name().and_then(|s| s.to_str())
-                && !bin_targets.iter().any(|b| b.name == stem)
-            {
-                bin_targets.push(BinTarget {
-                    name: stem.to_string(),
-                    path: p.join("main.rs"),
-                });
             }
         }
     }
@@ -2877,6 +3131,15 @@ fn resolve_package(
         p.is_file().then_some(p)
     };
 
+    let mut explicit_dep_features = BTreeSet::new();
+    for items in pm.features.values() {
+        for item in items {
+            if let Some(dk) = item.strip_prefix("dep:") {
+                explicit_dep_features.insert(dk.to_string());
+            }
+        }
+    }
+
     ResolvedPackage {
         name: pm.name,
         version,
@@ -2884,68 +3147,476 @@ fn resolve_package(
         dir: dir.to_path_buf(),
         manifest_path: manifest_path.to_path_buf(),
         lib_target,
+        is_proc_macro: pm.lib_proc_macro,
         bin_targets,
         build_script,
         deps: pm.deps,
         build_deps: pm.build_deps,
         features_table: pm.features,
+        explicit_dep_features,
         is_workspace_member,
     }
+}
+
+fn resolve_workspace_graph(opts: &NativeOpts, manifest_file: &Path, cwd: &Path, include_build_deps: bool) -> Result<ResolvedGraph, String> {
+    let (ws_root, ws_manifest, member_dirs) = load_workspace(manifest_file)?;
+    let mut lock_pkgs: Option<Vec<LockPackage>> = None;
+    let mut registry_roots: Option<Vec<PathBuf>> = None;
+    let mut git_index: Option<GitCheckoutIndex> = None;
+    let mut ws_cache: HashMap<PathBuf, Option<(PathBuf, WorkspaceManifest)>> = HashMap::new();
+    ws_cache.insert(ws_root.clone(), Some((ws_root.clone(), ws_manifest.clone())));
+
+    let mut packages: Vec<ResolvedPackage> = Vec::new();
+    let mut pkg_by_dir: HashMap<PathBuf, usize> = HashMap::new();
+    let mut member_by_name: BTreeMap<String, usize> = BTreeMap::new();
+
+    for dir in &member_dirs {
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if pkg_by_dir.contains_key(&canon) {
+            continue;
+        }
+        let mpath = canon.join("Cargo.toml");
+        let Ok(text) = fs::read_to_string(&mpath) else {
+            continue;
+        };
+        let pm = parse_package_manifest(&text);
+        if pm.name.is_empty() {
+            continue;
+        }
+        let resolved = resolve_package(&canon, &mpath, pm, &ws_root, &ws_manifest, None, true);
+        let idx = packages.len();
+        member_by_name.insert(resolved.name.clone(), idx);
+        pkg_by_dir.insert(canon, idx);
+        packages.push(resolved);
+    }
+
+    if packages.is_empty() {
+        return Err(format!("no packages found under {}", ws_root.display()));
+    }
+
+    let root_pkg_dir =
+        fs::canonicalize(manifest_file.parent().unwrap_or(cwd)).unwrap_or_else(|_| manifest_file.parent().unwrap_or(cwd).to_path_buf());
+    let selected_roots: Vec<usize> = if !opts.packages.is_empty() {
+        let mut out = Vec::new();
+        for name in &opts.packages {
+            let idx = if let Some(&m) = member_by_name.get(name) {
+                m
+            } else if let Some(rel) = ws_manifest
+                .deps
+                .get(name)
+                .or_else(|| ws_manifest.deps.values().find(|d| d.package.as_deref() == Some(name.as_str())))
+                .and_then(|d| d.path.as_deref())
+                .or_else(|| find_workspace_patch(&ws_manifest, name, None).and_then(|p| p.path.as_deref()))
+            {
+                let abs = ws_root.join(rel);
+                load_or_get_package(&abs, &ws_root, &ws_manifest, &mut ws_cache, &mut packages, &mut pkg_by_dir)?
+            } else {
+                return Err(format!("package '{name}' not found in workspace {}", ws_root.display()));
+            };
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+        out
+    } else if !opts.bins.is_empty() {
+        let mut out = Vec::new();
+        for bname in &opts.bins {
+            let found = packages
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.is_workspace_member && p.bin_targets.iter().any(|b| b.name == *bname))
+                .map(|(i, _)| i)
+                .ok_or_else(|| format!("binary target '{bname}' not found in workspace"))?;
+            if !out.contains(&found) {
+                out.push(found);
+            }
+        }
+        out
+    } else if let Some(&idx) = pkg_by_dir.get(&root_pkg_dir) {
+        vec![idx]
+    } else if !ws_manifest.default_members.is_empty() {
+        let mut out = Vec::new();
+        for pat in &ws_manifest.default_members {
+            for d in expand_member_pattern(&ws_root, pat) {
+                let canon = fs::canonicalize(&d).unwrap_or(d);
+                if let Some(&idx) = pkg_by_dir.get(&canon)
+                    && !out.contains(&idx)
+                {
+                    out.push(idx);
+                }
+            }
+        }
+        if out.is_empty() {
+            (0..packages.len()).filter(|&i| packages[i].is_workspace_member).collect()
+        } else {
+            out
+        }
+    } else {
+        (0..packages.len()).filter(|&i| packages[i].is_workspace_member).collect()
+    };
+
+    let mut pkg_features: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
+    let mut pkg_opt_deps: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
+    let mut pkg_dep_feats: Vec<BTreeMap<String, BTreeSet<String>>> = vec![BTreeMap::new(); packages.len()];
+    let mut resolved_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
+    let mut resolved_build_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
+    let mut active_pkgs: BTreeSet<usize> = BTreeSet::new();
+
+    for &root_idx in &selected_roots {
+        active_pkgs.insert(root_idx);
+        if opts.all_features {
+            for k in packages[root_idx].features_table.keys() {
+                pkg_features[root_idx].insert(k.clone());
+            }
+            for dep in packages[root_idx].deps.iter().chain(packages[root_idx].build_deps.iter()) {
+                if dep.optional {
+                    pkg_opt_deps[root_idx].insert(dep.dep_key.clone());
+                    if !packages[root_idx].explicit_dep_features.contains(&dep.dep_key) {
+                        pkg_features[root_idx].insert(dep.dep_key.clone());
+                    }
+                }
+            }
+        } else {
+            if !opts.no_default_features && packages[root_idx].features_table.contains_key("default") {
+                pkg_features[root_idx].insert("default".to_string());
+            }
+            for feat in &opts.features {
+                if let Some((pkg_prefix, sub_feat)) = feat.split_once('/') {
+                    if pkg_prefix == packages[root_idx].name {
+                        pkg_features[root_idx].insert(sub_feat.to_string());
+                    } else {
+                        pkg_dep_feats[root_idx]
+                            .entry(pkg_prefix.to_string())
+                            .or_default()
+                            .insert(sub_feat.to_string());
+                        if packages[root_idx].deps.iter().any(|d| d.optional && d.dep_key == pkg_prefix) {
+                            pkg_opt_deps[root_idx].insert(pkg_prefix.to_string());
+                            if !packages[root_idx].explicit_dep_features.contains(pkg_prefix) {
+                                pkg_features[root_idx].insert(pkg_prefix.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    pkg_features[root_idx].insert(feat.clone());
+                }
+            }
+        }
+    }
+
+    for _ in 0..MAX_FEATURE_ROUNDS {
+        let mut changed = false;
+        let active_snap: Vec<usize> = active_pkgs.iter().copied().collect();
+        for pkg_idx in active_snap {
+            if expand_local_features_full(
+                &packages[pkg_idx],
+                &mut pkg_features[pkg_idx],
+                &mut pkg_opt_deps[pkg_idx],
+                &mut pkg_dep_feats[pkg_idx],
+            ) {
+                changed = true;
+            }
+            let parent_name = packages[pkg_idx].name.clone();
+            let parent_ver = packages[pkg_idx].version.clone();
+            let deps = packages[pkg_idx].deps.clone();
+            let bdeps = if include_build_deps && packages[pkg_idx].build_script.is_some() {
+                packages[pkg_idx].build_deps.clone()
+            } else {
+                Vec::new()
+            };
+            let enabled_opts = pkg_opt_deps[pkg_idx].clone();
+            let forwarded = pkg_dep_feats[pkg_idx].clone();
+
+            for dep in &deps {
+                if dep.optional && !enabled_opts.contains(&dep.dep_key) {
+                    continue;
+                }
+                let dep_idx = if let Some(&(_, existing)) = resolved_edges[pkg_idx].iter().find(|(k, _)| k == &dep.dep_key) {
+                    existing
+                } else {
+                    let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
+                    let rr = registry_roots.get_or_insert_with(discover_registry_roots);
+                    let gi = git_index.get_or_insert_with(GitCheckoutIndex::new);
+                    let idx = resolve_dep_package(
+                        dep,
+                        &parent_name,
+                        &parent_ver,
+                        &ws_root,
+                        &ws_manifest,
+                        lp,
+                        rr,
+                        gi,
+                        &mut ws_cache,
+                        &mut packages,
+                        &mut pkg_by_dir,
+                        &member_by_name,
+                    )?;
+                    while pkg_features.len() < packages.len() {
+                        pkg_features.push(BTreeSet::new());
+                        pkg_opt_deps.push(BTreeSet::new());
+                        pkg_dep_feats.push(BTreeMap::new());
+                        resolved_edges.push(Vec::new());
+                        resolved_build_edges.push(Vec::new());
+                    }
+                    resolved_edges[pkg_idx].push((dep.dep_key.clone(), idx));
+                    active_pkgs.insert(idx);
+                    changed = true;
+                    idx
+                };
+                let extra_from_parent = forwarded.get(&dep.dep_key);
+                if apply_dep_features_full(dep, extra_from_parent, &packages[dep_idx], &mut pkg_features[dep_idx]) {
+                    changed = true;
+                }
+            }
+
+            for bdep in &bdeps {
+                if bdep.optional && !enabled_opts.contains(&bdep.dep_key) {
+                    continue;
+                }
+                let dep_idx = if let Some(&(_, existing)) = resolved_build_edges[pkg_idx].iter().find(|(k, _)| k == &bdep.dep_key) {
+                    existing
+                } else {
+                    let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
+                    let rr = registry_roots.get_or_insert_with(discover_registry_roots);
+                    let gi = git_index.get_or_insert_with(GitCheckoutIndex::new);
+                    let idx = resolve_dep_package(
+                        bdep,
+                        &parent_name,
+                        &parent_ver,
+                        &ws_root,
+                        &ws_manifest,
+                        lp,
+                        rr,
+                        gi,
+                        &mut ws_cache,
+                        &mut packages,
+                        &mut pkg_by_dir,
+                        &member_by_name,
+                    )?;
+                    while pkg_features.len() < packages.len() {
+                        pkg_features.push(BTreeSet::new());
+                        pkg_opt_deps.push(BTreeSet::new());
+                        pkg_dep_feats.push(BTreeMap::new());
+                        resolved_edges.push(Vec::new());
+                        resolved_build_edges.push(Vec::new());
+                    }
+                    resolved_build_edges[pkg_idx].push((bdep.dep_key.clone(), idx));
+                    active_pkgs.insert(idx);
+                    changed = true;
+                    idx
+                };
+                let extra_from_parent = forwarded.get(&bdep.dep_key);
+                if apply_dep_features_full(bdep, extra_from_parent, &packages[dep_idx], &mut pkg_features[dep_idx]) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let visited_list: Vec<usize> = active_pkgs.into_iter().collect();
+    Ok(ResolvedGraph {
+        ws_root,
+        packages,
+        selected_roots,
+        visited_list,
+        pkg_features,
+        resolved_edges,
+        resolved_build_edges,
+    })
+}
+
+fn normalize_patch_source(src: &str) -> String {
+    let trimmed = src.trim().trim_end_matches('/');
+    trimmed.strip_suffix(".git").unwrap_or(trimmed).to_string()
+}
+
+fn find_workspace_patch<'a>(ws_manifest: &'a WorkspaceManifest, target_name: &str, dep_git: Option<&str>) -> Option<&'a DepSpec> {
+    if ws_manifest.patches.is_empty() {
+        return None;
+    }
+    let primary_key = if let Some(git_url) = dep_git {
+        normalize_patch_source(git_url)
+    } else {
+        "crates-io".to_string()
+    };
+    if let Some(table) = ws_manifest.patches.get(&primary_key) {
+        if let Some(spec) = table.get(target_name) {
+            return Some(spec);
+        }
+        if let Some(spec) = table.values().find(|s| s.package.as_deref() == Some(target_name)) {
+            return Some(spec);
+        }
+    }
+    for (src_key, table) in &ws_manifest.patches {
+        if *src_key == primary_key {
+            continue;
+        }
+        if let Some(git_url) = dep_git
+            && normalize_patch_source(src_key) == normalize_patch_source(git_url)
+        {
+            if let Some(spec) = table.get(target_name) {
+                return Some(spec);
+            }
+            if let Some(spec) = table.values().find(|s| s.package.as_deref() == Some(target_name)) {
+                return Some(spec);
+            }
+        }
+    }
+    None
+}
+
+fn find_lock_package<'a>(
+    lock_pkgs: &'a [LockPackage],
+    parent_name: &str,
+    parent_ver: &str,
+    target_name: &str,
+    version_req: Option<&str>,
+    prefer_git: Option<&str>,
+) -> Option<&'a LockPackage> {
+    if lock_pkgs.is_empty() {
+        return None;
+    }
+    let parent = lock_pkgs
+        .iter()
+        .find(|lp| lp.name == parent_name && lp.version == parent_ver)
+        .or_else(|| lock_pkgs.iter().find(|lp| lp.name == parent_name));
+    if let Some(p) = parent {
+        let mut candidates: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+        for dep_entry in &p.deps {
+            let mut parts = dep_entry.splitn(3, ' ');
+            let Some(dname) = parts.next() else {
+                continue;
+            };
+            if dname != target_name {
+                continue;
+            }
+            let dver = parts.next();
+            let dsrc = parts.next().map(|s| s.trim_matches(|c| c == '(' || c == ')'));
+            candidates.push((dver, dsrc));
+        }
+        for (dver, dsrc) in candidates {
+            if let Some(lp) = lock_pkgs.iter().find(|lp| {
+                lp.name == target_name && dver.is_none_or(|v| lp.version == v) && dsrc.is_none_or(|s| lp.source.as_deref() == Some(s))
+            }) {
+                return Some(lp);
+            }
+        }
+    }
+    let mut matching: Vec<&LockPackage> = lock_pkgs.iter().filter(|lp| lp.name == target_name).collect();
+    if matching.is_empty() {
+        return None;
+    }
+    if matching.len() == 1 {
+        return Some(matching[0]);
+    }
+    if let Some(git_url) = prefer_git {
+        let norm = normalize_patch_source(git_url);
+        if let Some(lp) = matching.iter().copied().find(|lp| {
+            lp.source.as_deref().is_some_and(|s| {
+                s.starts_with("git+") && normalize_patch_source(s.trim_start_matches("git+").split(['?', '#']).next().unwrap_or("")) == norm
+            })
+        }) {
+            return Some(lp);
+        }
+    }
+    if let Some(req) = version_req
+        && let Some(lp) = matching.iter().copied().find(|lp| version_matches_req(&lp.version, req))
+    {
+        return Some(lp);
+    }
+    matching.sort_by_key(|a| parse_semver_tuple(&a.version));
+    matching.pop()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_dep_package(
     dep: &DepSpec,
-    pkg_dir: &Path,
-    ws_root: &Path,
-    ws_manifest: &WorkspaceManifest,
+    parent_name: &str,
+    parent_ver: &str,
+    root_ws_root: &Path,
+    root_ws_manifest: &WorkspaceManifest,
     lock_pkgs: &[LockPackage],
     registry_roots: &[PathBuf],
+    git_index: &mut GitCheckoutIndex,
+    ws_cache: &mut HashMap<PathBuf, Option<(PathBuf, WorkspaceManifest)>>,
     packages: &mut Vec<ResolvedPackage>,
     pkg_by_dir: &mut HashMap<PathBuf, usize>,
     member_by_name: &BTreeMap<String, usize>,
 ) -> Result<usize, String> {
     let target_name = dep.package.as_deref().unwrap_or(&dep.dep_key);
-    let path_rel = dep.path.clone();
-    let mut version_req = dep.version.clone();
-    if dep.workspace
-        && let Some(wspec) = ws_manifest.deps.get(&dep.dep_key).or_else(|| ws_manifest.deps.get(target_name))
-    {
-        if path_rel.is_none()
-            && let Some(wp) = &wspec.path
-        {
-            let abs = ws_root.join(wp);
+    if let Some(abs) = &dep.resolved_path {
+        let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.clone());
+        return load_or_get_package(&canon, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
+    }
+    if let Some(patch) = find_workspace_patch(root_ws_manifest, target_name, dep.git.as_deref()) {
+        if let Some(rel) = &patch.path {
+            let abs = root_ws_root.join(rel);
             let canon = fs::canonicalize(&abs).unwrap_or(abs);
-            return load_or_get_package(&canon, ws_manifest, packages, pkg_by_dir);
+            return load_or_get_package(&canon, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
         }
-        if version_req.is_none() {
-            version_req = wspec.version.clone();
+        if let Some(git_url) = &patch.git
+            && let Some(git_dir) = git_index.find_by_git_spec(target_name, git_url, patch.rev.as_deref())
+        {
+            return load_or_get_package(&git_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
         }
     }
-    if let Some(rel) = path_rel {
-        let abs = pkg_dir.join(rel);
-        let canon = fs::canonicalize(&abs).unwrap_or(abs);
-        return load_or_get_package(&canon, ws_manifest, packages, pkg_by_dir);
+    let locked = find_lock_package(
+        lock_pkgs,
+        parent_name,
+        parent_ver,
+        target_name,
+        dep.version.as_deref(),
+        dep.git.as_deref(),
+    );
+    if let Some(lp) = locked {
+        match lp.source.as_deref() {
+            None => {
+                if let Some(&idx) = member_by_name.get(target_name) {
+                    return Ok(idx);
+                }
+            }
+            Some(src) if src.starts_with("registry+") => {
+                if let Some(reg_dir) = find_registry_package_dir(registry_roots, target_name, Some(&lp.version), dep.version.as_deref()) {
+                    return load_or_get_package(&reg_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
+                }
+            }
+            Some(src) if src.starts_with("git+") => {
+                if let Some(git_dir) = git_index.find_by_lock_source(target_name, src) {
+                    return load_or_get_package(&git_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
+                }
+            }
+            _ => {}
+        }
     }
-    if let Some(&idx) = member_by_name.get(target_name) {
+    if dep.git.is_none()
+        && let Some(&idx) = member_by_name.get(target_name)
+    {
         return Ok(idx);
     }
-    let locked_ver = lock_pkgs
-        .iter()
-        .find(|lp| lp.name == target_name && lp.source.as_deref().is_some_and(|s| s.starts_with("registry+")))
+    if let Some(git_url) = &dep.git
+        && let Some(git_dir) = git_index.find_by_git_spec(target_name, git_url, dep.rev.as_deref())
+    {
+        return load_or_get_package(&git_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
+    }
+    let locked_ver = locked
+        .filter(|lp| lp.source.as_deref().is_some_and(|s| s.starts_with("registry+")))
         .map(|lp| lp.version.as_str());
-    if let Some(reg_dir) = find_registry_package_dir(registry_roots, target_name, locked_ver, version_req.as_deref()) {
-        return load_or_get_package(&reg_dir, ws_manifest, packages, pkg_by_dir);
+    if let Some(reg_dir) = find_registry_package_dir(registry_roots, target_name, locked_ver, dep.version.as_deref()) {
+        return load_or_get_package(&reg_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
     }
     Err(format!(
-        "cannot resolve dependency '{target_name}' (version {:?}) from workspace or local cargo registry",
-        locked_ver.or(version_req.as_deref())
+        "cannot resolve dependency '{target_name}' (version {:?}) from workspace, patches, git checkouts, or local cargo registry",
+        locked_ver.or(dep.version.as_deref())
     ))
 }
 
 fn load_or_get_package(
     dir: &Path,
-    ws_manifest: &WorkspaceManifest,
+    root_ws_root: &Path,
+    root_ws_manifest: &WorkspaceManifest,
+    ws_cache: &mut HashMap<PathBuf, Option<(PathBuf, WorkspaceManifest)>>,
     packages: &mut Vec<ResolvedPackage>,
     pkg_by_dir: &mut HashMap<PathBuf, usize>,
 ) -> Result<usize, String> {
@@ -2956,20 +3627,37 @@ fn load_or_get_package(
     let mpath = canon.join("Cargo.toml");
     let text = fs::read_to_string(&mpath).map_err(|e| format!("read {}: {e}", mpath.display()))?;
     let pm = parse_package_manifest(&text);
-    let resolved = resolve_package(&canon, &mpath, pm, ws_manifest, false);
+    let owned_ws = if pm.needs_workspace() {
+        find_owning_workspace(&canon, root_ws_root, root_ws_manifest, ws_cache)
+    } else {
+        None
+    };
+    let resolved = if let Some((own_root, own_ws)) = &owned_ws {
+        let fallback = if own_root != root_ws_root {
+            Some((root_ws_root, root_ws_manifest))
+        } else {
+            None
+        };
+        resolve_package(&canon, &mpath, pm, own_root, own_ws, fallback, false)
+    } else {
+        resolve_package(&canon, &mpath, pm, root_ws_root, root_ws_manifest, None, false)
+    };
     let idx = packages.len();
     pkg_by_dir.insert(canon, idx);
     packages.push(resolved);
     Ok(idx)
 }
 
-fn discover_registry_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let cargo_home = env::var_os("CARGO_HOME")
+fn cargo_home_dir() -> Option<PathBuf> {
+    env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
-    if let Some(ch) = cargo_home {
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+}
+
+fn discover_registry_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(ch) = cargo_home_dir() {
         let src_dir = ch.join("registry").join("src");
         if let Ok(entries) = fs::read_dir(&src_dir) {
             let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -2978,6 +3666,190 @@ fn discover_registry_roots() -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+struct GitCheckoutIndex {
+    checkouts_dir: Option<PathBuf>,
+    scanned_revs: HashMap<PathBuf, HashMap<String, PathBuf>>,
+}
+
+impl GitCheckoutIndex {
+    fn new() -> Self {
+        let checkouts_dir = cargo_home_dir().map(|ch| ch.join("git").join("checkouts")).filter(|p| p.is_dir());
+        Self {
+            checkouts_dir,
+            scanned_revs: HashMap::new(),
+        }
+    }
+
+    fn scan_rev_dir(&mut self, rev_dir: &Path) -> &HashMap<String, PathBuf> {
+        if !self.scanned_revs.contains_key(rev_dir) {
+            let mut map = HashMap::new();
+            let mut stack = vec![rev_dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let toml = dir.join("Cargo.toml");
+                if toml.is_file()
+                    && let Ok(text) = fs::read_to_string(&toml)
+                {
+                    let pm = parse_package_manifest(&text);
+                    if !pm.name.is_empty() {
+                        map.entry(pm.name).or_insert_with(|| dir.clone());
+                    }
+                }
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    let mut kids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                    kids.sort();
+                    for kid in kids {
+                        if kid.is_dir()
+                            && let Some(name) = kid.file_name().and_then(|s| s.to_str())
+                            && !matches!(name, ".git" | "target" | "node_modules")
+                        {
+                            stack.push(kid);
+                        }
+                    }
+                }
+            }
+            self.scanned_revs.insert(rev_dir.to_path_buf(), map);
+        }
+        &self.scanned_revs[rev_dir]
+    }
+
+    fn find_by_lock_source(&mut self, pkg_name: &str, lock_source: &str) -> Option<PathBuf> {
+        let body = lock_source.strip_prefix("git+").unwrap_or(lock_source);
+        let (url_part, rev_hash) = match body.split_once('#') {
+            Some((u, h)) => (u, Some(h)),
+            None => (body, None),
+        };
+        let clean_url = url_part.split('?').next().unwrap_or(url_part);
+        self.find_by_git_spec(pkg_name, clean_url, rev_hash)
+    }
+
+    fn find_by_git_spec(&mut self, pkg_name: &str, git_url: &str, rev: Option<&str>) -> Option<PathBuf> {
+        let checkouts = self.checkouts_dir.clone()?;
+        let norm = normalize_patch_source(git_url);
+        let repo_stem = norm.rsplit('/').next().unwrap_or("");
+        let repo_prefix = format!("{repo_stem}-");
+        let Ok(entries) = fs::read_dir(&checkouts) else {
+            return None;
+        };
+        let mut repo_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| repo_stem.is_empty() || n.starts_with(&repo_prefix))
+            })
+            .collect();
+        repo_dirs.sort();
+        for repo_dir in repo_dirs {
+            let Ok(revs) = fs::read_dir(&repo_dir) else {
+                continue;
+            };
+            let mut rev_dirs: Vec<PathBuf> = revs.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            rev_dirs.sort();
+            if let Some(target_rev) = rev {
+                let short = &target_rev[..target_rev.len().min(7)];
+                for rdir in &rev_dirs {
+                    if rdir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| target_rev.starts_with(n) || n.starts_with(short))
+                        && let Some(found) = self.scan_rev_dir(rdir).get(pkg_name)
+                    {
+                        return Some(found.clone());
+                    }
+                }
+            }
+            for rdir in &rev_dirs {
+                if let Some(found) = self.scan_rev_dir(rdir).get(pkg_name) {
+                    return Some(found.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn parse_semver_tuple(ver: &str) -> (u64, u64, u64) {
+    let core = ver.split(['-', '+']).next().unwrap_or(ver);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn parse_req_parts(raw: &str) -> (u64, Option<u64>, Option<u64>) {
+    let core = raw.trim().split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok());
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok());
+    (major, minor, patch)
+}
+
+fn version_matches_clause(ver: (u64, u64, u64), clause: &str) -> bool {
+    let c = clause.trim();
+    if c.is_empty() || c == "*" {
+        return true;
+    }
+    if let Some(rest) = c.strip_prefix(">=") {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return ver >= (maj, min.unwrap_or(0), pat.unwrap_or(0));
+    }
+    if let Some(rest) = c.strip_prefix("<=") {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return match (min, pat) {
+            (None, _) => ver.0 <= maj,
+            (Some(mi), None) => (ver.0, ver.1) <= (maj, mi),
+            (Some(mi), Some(pa)) => ver <= (maj, mi, pa),
+        };
+    }
+    if let Some(rest) = c.strip_prefix('>') {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return ver > (maj, min.unwrap_or(0), pat.unwrap_or(0));
+    }
+    if let Some(rest) = c.strip_prefix('<') {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return ver < (maj, min.unwrap_or(0), pat.unwrap_or(0));
+    }
+    if let Some(rest) = c.strip_prefix('=') {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return ver.0 == maj && min.is_none_or(|m| ver.1 == m) && pat.is_none_or(|p| ver.2 == p);
+    }
+    if let Some(rest) = c.strip_prefix('~') {
+        let (maj, min, pat) = parse_req_parts(rest);
+        let lo = (maj, min.unwrap_or(0), pat.unwrap_or(0));
+        let hi = match min {
+            None => (maj + 1, 0, 0),
+            Some(mi) => (maj, mi + 1, 0),
+        };
+        return ver >= lo && ver < hi;
+    }
+    let rest = c.strip_prefix('^').unwrap_or(c);
+    let (maj, min, pat) = parse_req_parts(rest);
+    let lo = (maj, min.unwrap_or(0), pat.unwrap_or(0));
+    let hi = if maj > 0 {
+        (maj + 1, 0, 0)
+    } else if let Some(mi) = min {
+        if mi > 0 {
+            (0, mi + 1, 0)
+        } else if let Some(pa) = pat {
+            (0, 0, pa + 1)
+        } else {
+            (0, 1, 0)
+        }
+    } else {
+        (1, 0, 0)
+    };
+    ver >= lo && ver < hi
+}
+
+fn version_matches_req(ver: &str, req: &str) -> bool {
+    let v = parse_semver_tuple(ver);
+    req.split(',').all(|clause| version_matches_clause(v, clause))
 }
 
 fn find_registry_package_dir(roots: &[PathBuf], name: &str, locked_ver: Option<&str>, version_req: Option<&str>) -> Option<PathBuf> {
@@ -2991,8 +3863,7 @@ fn find_registry_package_dir(roots: &[PathBuf], name: &str, locked_ver: Option<&
         }
     }
     let prefix = format!("{name}-");
-    let clean_req = version_req.map(|r| r.trim_start_matches(['^', '~', '=', '>', '<', ' ']));
-    let mut matches: Vec<PathBuf> = Vec::new();
+    let mut matches: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
     for root in roots {
         if let Ok(entries) = fs::read_dir(root) {
             for e in entries.flatten() {
@@ -3001,15 +3872,15 @@ fn find_registry_package_dir(roots: &[PathBuf], name: &str, locked_ver: Option<&
                     && let Some(ver) = fname.strip_prefix(&prefix)
                     && ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
                     && p.join("Cargo.toml").is_file()
-                    && clean_req.is_none_or(|req| ver.starts_with(req))
+                    && version_req.is_none_or(|req| version_matches_req(ver, req))
                 {
-                    matches.push(p);
+                    matches.push((parse_semver_tuple(ver), p));
                 }
             }
         }
     }
-    matches.sort();
-    matches.pop()
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches.pop().map(|(_, p)| p)
 }
 
 fn load_cargo_lock(ws_root: &Path) -> Vec<LockPackage> {
@@ -3077,49 +3948,92 @@ fn load_cargo_lock(ws_root: &Path) -> Vec<LockPackage> {
     out
 }
 
-fn expand_local_features(pkg: &ResolvedPackage, active: &mut BTreeSet<String>) {
+fn expand_local_features_full(
+    pkg: &ResolvedPackage,
+    active_features: &mut BTreeSet<String>,
+    enabled_opt_deps: &mut BTreeSet<String>,
+    dep_forwarded: &mut BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let mut any_changed = false;
     for _ in 0..MAX_FEATURE_ROUNDS {
-        let snapshot: Vec<String> = active.iter().cloned().collect();
-        let before = active.len();
+        let mut round_changed = false;
+        let snapshot: Vec<String> = active_features.iter().cloned().collect();
         for f in snapshot {
+            if pkg.deps.iter().chain(pkg.build_deps.iter()).any(|d| d.optional && d.dep_key == f)
+                && !pkg.explicit_dep_features.contains(&f)
+                && enabled_opt_deps.insert(f.clone())
+            {
+                round_changed = true;
+            }
             if let Some(items) = pkg.features_table.get(&f) {
                 for item in items {
-                    if !item.contains('/') {
-                        let clean = item.strip_prefix("dep:").unwrap_or(item);
-                        active.insert(clean.to_string());
+                    if let Some(dk) = item.strip_prefix("dep:") {
+                        if enabled_opt_deps.insert(dk.to_string()) {
+                            round_changed = true;
+                        }
+                    } else if let Some((dk, sub)) = item.split_once("?/") {
+                        if dep_forwarded.entry(dk.to_string()).or_default().insert(sub.to_string()) {
+                            round_changed = true;
+                        }
+                    } else if let Some((dk, sub)) = item.split_once('/') {
+                        let is_opt = pkg.deps.iter().chain(pkg.build_deps.iter()).any(|d| d.optional && d.dep_key == dk);
+                        if is_opt {
+                            if enabled_opt_deps.insert(dk.to_string()) {
+                                round_changed = true;
+                            }
+                            if !pkg.explicit_dep_features.contains(dk) && active_features.insert(dk.to_string()) {
+                                round_changed = true;
+                            }
+                        }
+                        if dep_forwarded.entry(dk.to_string()).or_default().insert(sub.to_string()) {
+                            round_changed = true;
+                        }
+                    } else {
+                        if active_features.insert(item.clone()) {
+                            round_changed = true;
+                        }
+                        if pkg
+                            .deps
+                            .iter()
+                            .chain(pkg.build_deps.iter())
+                            .any(|d| d.optional && d.dep_key == *item)
+                            && !pkg.explicit_dep_features.contains(item)
+                            && enabled_opt_deps.insert(item.clone())
+                        {
+                            round_changed = true;
+                        }
                     }
                 }
             }
         }
-        if active.len() == before {
+        if round_changed {
+            any_changed = true;
+        } else {
             break;
         }
     }
+    any_changed
 }
 
-fn is_optional_dep_enabled(dep: &DepSpec, active: &BTreeSet<String>) -> bool {
-    if active.contains(&dep.dep_key) {
-        return true;
-    }
-    let dep_prefix = format!("{}/", dep.dep_key);
-    let q_prefix = format!("{}?/", dep.dep_key);
-    active.iter().any(|f| f.starts_with(&dep_prefix) || f.starts_with(&q_prefix))
-}
-
-fn apply_dep_features(dep: &DepSpec, parent_active: &BTreeSet<String>, dep_pkg: &ResolvedPackage, dep_active: &mut BTreeSet<String>) {
-    if dep.default_features && dep_pkg.features_table.contains_key("default") {
+fn apply_dep_features_full(
+    dep: &DepSpec,
+    forwarded_from_parent: Option<&BTreeSet<String>>,
+    dep_pkg: &ResolvedPackage,
+    dep_active: &mut BTreeSet<String>,
+) -> bool {
+    let before = dep_active.len();
+    if dep.effective_default_features() && dep_pkg.features_table.contains_key("default") {
         dep_active.insert("default".to_string());
     }
     for f in &dep.features {
         dep_active.insert(f.clone());
     }
-    let slash_prefix = format!("{}/", dep.dep_key);
-    let q_prefix = format!("{}?/", dep.dep_key);
-    for pf in parent_active {
-        if let Some(sub) = pf.strip_prefix(&slash_prefix).or_else(|| pf.strip_prefix(&q_prefix)) {
-            dep_active.insert(sub.to_string());
+    if let Some(subs) = forwarded_from_parent {
+        for sub in subs {
+            dep_active.insert(sub.clone());
         }
     }
+    dep_active.len() > before
 }
 
 fn topo_sort_levels(nodes: &[DagNode]) -> Result<Vec<Vec<usize>>, String> {
@@ -3241,37 +4155,272 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn strip_toml_comment(line: &str) -> &str {
+fn split_toml_statements(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
     let mut in_dq = false;
     let mut in_sq = false;
+    let mut in_ml_dq = false;
+    let mut in_ml_sq = false;
     let mut esc = false;
-    for (idx, b) in line.bytes().enumerate() {
-        if esc {
-            esc = false;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_ml_dq {
+            if esc {
+                esc = false;
+                cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                esc = true;
+                cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'"' && bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+                in_ml_dq = false;
+                cur.push_str("\"\"\"");
+                i += 3;
+                continue;
+            }
+            cur.push(b as char);
+            i += 1;
             continue;
         }
-        if b == b'\\' && in_dq {
-            esc = true;
+        if in_ml_sq {
+            if b == b'\'' && bytes.get(i + 1) == Some(&b'\'') && bytes.get(i + 2) == Some(&b'\'') {
+                in_ml_sq = false;
+                cur.push_str("'''");
+                i += 3;
+                continue;
+            }
+            cur.push(b as char);
+            i += 1;
             continue;
         }
-        if b == b'"' && !in_sq {
-            in_dq = !in_dq;
-        } else if b == b'\'' && !in_dq {
-            in_sq = !in_sq;
-        } else if b == b'#' && !in_dq && !in_sq {
-            return &line[..idx];
+        if in_dq {
+            if esc {
+                esc = false;
+                cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                esc = true;
+                cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            cur.push(b as char);
+            i += 1;
+            continue;
         }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' && bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+            in_ml_dq = true;
+            cur.push_str("\"\"\"");
+            i += 3;
+            continue;
+        }
+        if b == b'\'' && bytes.get(i + 1) == Some(&b'\'') && bytes.get(i + 2) == Some(&b'\'') {
+            in_ml_sq = true;
+            cur.push_str("'''");
+            i += 3;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            cur.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            cur.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'[' || b == b'{' {
+            depth += 1;
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b']' || b == b'}' {
+            depth = depth.saturating_sub(1);
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\n' || b == b'\r' {
+            if depth == 0 {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                cur.clear();
+            } else {
+                cur.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(b as char);
+        i += 1;
     }
-    line
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
 }
 
 fn unquote_toml_str(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
-        Some(t[1..t.len() - 1].to_string())
-    } else {
-        None
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return Some(t[1..t.len() - 1].to_string());
     }
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        if !inner.contains('\\') {
+            return Some(inner.to_string());
+        }
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {}
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn parse_toml_dotted_segments(raw: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut start = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b'.' {
+            let part = raw[start..i].trim();
+            if !part.is_empty() {
+                segs.push(unquote_toml_str(part).unwrap_or_else(|| part.to_string()));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        segs.push(unquote_toml_str(tail).unwrap_or_else(|| tail.to_string()));
+    }
+    segs
+}
+
+fn split_toml_kv(stmt: &str) -> Option<(&str, &str)> {
+    let bytes = stmt.as_bytes();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b'=' {
+            return Some((stmt[..i].trim(), stmt[i + 1..].trim()));
+        }
+        i += 1;
+    }
+    None
 }
 
 fn extract_quoted_strings(text: &str, out: &mut Vec<String>) {
@@ -3311,28 +4460,104 @@ fn parse_edition_str(s: &str) -> Option<Edition> {
     }
 }
 
-fn parse_inline_dep(dep_key: &str, val: &str) -> DepSpec {
-    let mut spec = DepSpec {
-        dep_key: dep_key.to_string(),
-        default_features: true,
-        ..DepSpec::default()
-    };
+fn apply_dep_field(spec: &mut DepSpec, k: &str, v: &str) {
+    match k {
+        "path" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.path = Some(s);
+            }
+        }
+        "version" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.version = Some(s);
+            }
+        }
+        "package" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.package = Some(s);
+            }
+        }
+        "git" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.git = Some(s);
+            }
+        }
+        "rev" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.rev = Some(s);
+            }
+        }
+        "branch" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.branch = Some(s);
+            }
+        }
+        "tag" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.tag = Some(s);
+            }
+        }
+        "workspace" => spec.workspace = v.trim() == "true",
+        "optional" => spec.optional = v.trim() == "true",
+        "default-features" | "default_features" => {
+            let tv = v.trim();
+            if tv == "false" {
+                spec.default_features = Some(false);
+            } else if tv == "true" {
+                spec.default_features = Some(true);
+            }
+        }
+        "features" => {
+            let mut feats = Vec::new();
+            extract_quoted_strings(v, &mut feats);
+            for f in feats {
+                if !spec.features.contains(&f) {
+                    spec.features.push(f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_inline_dep_into(spec: &mut DepSpec, val: &str) {
     let trimmed = val.trim();
     if let Some(ver) = unquote_toml_str(trimmed) {
         spec.version = Some(ver);
-        return spec;
+        return;
     }
     let inner = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(trimmed);
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
-    let mut in_q = false;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
     for (i, b) in inner.bytes().enumerate() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            continue;
+        }
         match b {
-            b'"' | b'\'' => in_q = !in_q,
-            b'[' | b'{' if !in_q => depth += 1,
-            b']' | b'}' if !in_q => depth = depth.saturating_sub(1),
-            b',' if !in_q && depth == 0 => {
+            b'"' => in_dq = true,
+            b'\'' => in_sq = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
                 parts.push(&inner[start..i]);
                 start = i + 1;
             }
@@ -3343,87 +4568,159 @@ fn parse_inline_dep(dep_key: &str, val: &str) -> DepSpec {
         parts.push(&inner[start..]);
     }
     for part in parts {
-        let Some((k, v)) = part.split_once('=') else {
+        let Some((k, v)) = split_toml_kv(part) else {
             continue;
         };
-        let k = k.trim();
-        let v = v.trim();
-        match k {
-            "path" => spec.path = unquote_toml_str(v),
-            "version" => spec.version = unquote_toml_str(v),
-            "package" => spec.package = unquote_toml_str(v),
-            "workspace" => spec.workspace = v == "true",
-            "optional" => spec.optional = v == "true",
-            "default-features" | "default_features" => spec.default_features = v != "false",
-            "features" => extract_quoted_strings(v, &mut spec.features),
-            _ => {}
+        let key = unquote_toml_str(k).unwrap_or_else(|| k.to_string());
+        apply_dep_field(spec, &key, v);
+    }
+}
+
+fn merge_dep_spec_into(dst: &mut DepSpec, src: DepSpec) {
+    if dst.package.is_none() {
+        dst.package = src.package;
+    }
+    if dst.path.is_none() {
+        dst.path = src.path;
+    }
+    if dst.version.is_none() {
+        dst.version = src.version;
+    }
+    if dst.git.is_none() {
+        dst.git = src.git;
+        if dst.rev.is_none() {
+            dst.rev = src.rev;
+        }
+        if dst.branch.is_none() {
+            dst.branch = src.branch;
+        }
+        if dst.tag.is_none() {
+            dst.tag = src.tag;
         }
     }
-    spec
+    dst.workspace = dst.workspace || src.workspace;
+    dst.optional = dst.optional && src.optional;
+    dst.default_features = match (dst.default_features, src.default_features) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    };
+    for f in src.features {
+        if !dst.features.contains(&f) {
+            dst.features.push(f);
+        }
+    }
+}
+
+fn apply_dep_list_entry(list: &mut Vec<DepSpec>, lhs: &str, v: &str) {
+    let segs = parse_toml_dotted_segments(lhs);
+    let Some(dep_key) = segs.first() else {
+        return;
+    };
+    if segs.len() >= 2 {
+        update_subtable_dep(list, dep_key, &segs[1], v);
+        return;
+    }
+    let mut parsed = DepSpec {
+        dep_key: dep_key.clone(),
+        ..DepSpec::default()
+    };
+    apply_inline_dep_into(&mut parsed, v);
+    if let Some(existing) = list.iter_mut().find(|d| d.dep_key == *dep_key) {
+        merge_dep_spec_into(existing, parsed);
+    } else {
+        list.push(parsed);
+    }
+}
+
+fn apply_dep_map_entry(map: &mut BTreeMap<String, DepSpec>, lhs: &str, v: &str) {
+    let segs = parse_toml_dotted_segments(lhs);
+    let Some(dep_key) = segs.first() else {
+        return;
+    };
+    let spec = map.entry(dep_key.clone()).or_insert_with(|| DepSpec {
+        dep_key: dep_key.clone(),
+        ..DepSpec::default()
+    });
+    if segs.len() >= 2 {
+        apply_dep_field(spec, &segs[1], v);
+    } else {
+        apply_inline_dep_into(spec, v);
+    }
 }
 
 fn parse_workspace_manifest(text: &str) -> WorkspaceManifest {
     let mut ws = WorkspaceManifest::default();
-    let mut section = String::new();
-    let mut in_array: Option<&str> = None;
-    for raw in text.lines() {
-        let line = strip_toml_comment(raw).trim();
-        if line.is_empty() {
+    let mut sec_segs: Vec<String> = Vec::new();
+    for stmt in split_toml_statements(text) {
+        if stmt.starts_with("[[") && stmt.ends_with("]]") {
+            let hdr = stmt[2..stmt.len() - 2].trim();
+            sec_segs = parse_toml_dotted_segments(hdr);
             continue;
         }
-        if let Some(arr) = in_array {
-            match arr {
-                "members" => extract_quoted_strings(line, &mut ws.members),
-                "exclude" => extract_quoted_strings(line, &mut ws.exclude),
-                _ => {}
-            }
-            if line.contains(']') {
-                in_array = None;
-            }
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line.trim_matches(|c| c == '[' || c == ']').trim().to_string();
-            if section == "workspace" || section.starts_with("workspace.") {
+        if stmt.starts_with('[') && stmt.ends_with(']') {
+            let hdr = stmt[1..stmt.len() - 1].trim();
+            sec_segs = parse_toml_dotted_segments(hdr);
+            if sec_segs.first().map(String::as_str) == Some("workspace") {
                 ws.has_workspace = true;
             }
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else {
+        let Some((lhs, v)) = split_toml_kv(&stmt) else {
             continue;
         };
-        let k = k.trim();
-        let v = v.trim();
-        match section.as_str() {
-            "workspace" => match k {
-                "members" => {
-                    extract_quoted_strings(v, &mut ws.members);
-                    if v.contains('[') && !v.contains(']') {
-                        in_array = Some("members");
+        let s0 = sec_segs.first().map(String::as_str);
+        let s1 = sec_segs.get(1).map(String::as_str);
+        let s2 = sec_segs.get(2).map(String::as_str);
+        match (s0, s1, s2) {
+            (Some("workspace"), None, None) => {
+                let ksegs = parse_toml_dotted_segments(lhs);
+                match ksegs.first().map(String::as_str) {
+                    Some("members") => extract_quoted_strings(v, &mut ws.members),
+                    Some("default-members") => extract_quoted_strings(v, &mut ws.default_members),
+                    Some("exclude") => extract_quoted_strings(v, &mut ws.exclude),
+                    _ => {}
+                }
+            }
+            (Some("workspace"), Some("package"), None) => {
+                let ksegs = parse_toml_dotted_segments(lhs);
+                match ksegs.first().map(String::as_str) {
+                    Some("edition") => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            ws.edition = parse_edition_str(&s);
+                        }
                     }
-                }
-                "exclude" => {
-                    extract_quoted_strings(v, &mut ws.exclude);
-                    if v.contains('[') && !v.contains(']') {
-                        in_array = Some("exclude");
+                    Some("version") => {
+                        ws.version = unquote_toml_str(v);
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
-            "workspace.package" => match k {
-                "edition" => {
-                    if let Some(s) = unquote_toml_str(v) {
-                        ws.edition = parse_edition_str(&s);
-                    }
-                }
-                "version" => {
-                    ws.version = unquote_toml_str(v);
-                }
-                _ => {}
-            },
-            "workspace.dependencies" => {
-                let spec = parse_inline_dep(k, v);
-                ws.deps.insert(k.to_string(), spec);
+            }
+            (Some("workspace"), Some("dependencies"), None) => {
+                apply_dep_map_entry(&mut ws.deps, lhs, v);
+            }
+            (Some("workspace"), Some("dependencies"), Some(dep_key)) => {
+                let spec = ws.deps.entry(dep_key.to_string()).or_insert_with(|| DepSpec {
+                    dep_key: dep_key.to_string(),
+                    ..DepSpec::default()
+                });
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                apply_dep_field(spec, &key, v);
+            }
+            (Some("patch"), Some(src), None) => {
+                let norm = normalize_patch_source(src);
+                let table = ws.patches.entry(norm).or_default();
+                apply_dep_map_entry(table, lhs, v);
+            }
+            (Some("patch"), Some(src), Some(dep_key)) => {
+                let norm = normalize_patch_source(src);
+                let table = ws.patches.entry(norm).or_default();
+                let spec = table.entry(dep_key.to_string()).or_insert_with(|| DepSpec {
+                    dep_key: dep_key.to_string(),
+                    ..DepSpec::default()
+                });
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                apply_dep_field(spec, &key, v);
             }
             _ => {}
         }
@@ -3431,29 +4728,145 @@ fn parse_workspace_manifest(text: &str) -> WorkspaceManifest {
     ws
 }
 
-fn target_cfg_matches_host(section: &str) -> bool {
-    let lower = section.to_ascii_lowercase();
-    if lower.contains("windows")
-        || lower.contains("macos")
-        || lower.contains("apple")
-        || lower.contains("wasm")
-        || lower.contains("freebsd")
-    {
-        if lower.contains("not(") {
-            return true;
+enum CfgTok {
+    Ident(String),
+    Str(String),
+    LParen,
+    RParen,
+    Comma,
+    Eq,
+}
+
+fn tokenize_cfg(input: &str) -> Vec<CfgTok> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
         }
+        match b {
+            b'(' => {
+                out.push(CfgTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(CfgTok::RParen);
+                i += 1;
+            }
+            b',' => {
+                out.push(CfgTok::Comma);
+                i += 1;
+            }
+            b'=' => {
+                out.push(CfgTok::Eq);
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let q = b;
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    if bytes[i] == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                    out.push(CfgTok::Str(s.to_string()));
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            _ if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                    out.push(CfgTok::Ident(s.to_string()));
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn eval_cfg_expr(toks: &[CfgTok], pos: &mut usize, host_cfg: &[(String, Option<String>)]) -> bool {
+    let Some(CfgTok::Ident(name)) = toks.get(*pos) else {
+        return false;
+    };
+    let name = name.as_str();
+    *pos += 1;
+    if matches!(toks.get(*pos), Some(CfgTok::LParen)) {
+        *pos += 1;
+        let mut args = Vec::new();
+        while *pos < toks.len() && !matches!(toks.get(*pos), Some(CfgTok::RParen)) {
+            args.push(eval_cfg_expr(toks, pos, host_cfg));
+            if matches!(toks.get(*pos), Some(CfgTok::Comma)) {
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        if matches!(toks.get(*pos), Some(CfgTok::RParen)) {
+            *pos += 1;
+        }
+        return match name {
+            "all" => args.into_iter().all(|v| v),
+            "any" => args.into_iter().any(|v| v),
+            "not" => !args.first().copied().unwrap_or(false),
+            _ => false,
+        };
+    }
+    if matches!(toks.get(*pos), Some(CfgTok::Eq)) {
+        *pos += 1;
+        let val = match toks.get(*pos) {
+            Some(CfgTok::Str(s)) => {
+                *pos += 1;
+                s.as_str()
+            }
+            Some(CfgTok::Ident(s)) => {
+                *pos += 1;
+                s.as_str()
+            }
+            _ => return false,
+        };
+        return host_cfg.iter().any(|(k, v)| k == name && v.as_deref() == Some(val));
+    }
+    if name == "true" {
+        return true;
+    }
+    if name == "false" {
         return false;
     }
-    true
+    host_cfg.iter().any(|(k, v)| k == name && v.is_none())
+}
+
+fn target_spec_matches_host(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    if let Some(inner) = trimmed.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
+        let toks = tokenize_cfg(inner);
+        let host_cfg = default_host_cfg();
+        let mut pos = 0usize;
+        return eval_cfg_expr(&toks, &mut pos, &host_cfg);
+    }
+    trimmed == invocation::host_triple()
 }
 
 fn parse_package_manifest(text: &str) -> PackageManifest {
     let mut pm = PackageManifest::default();
-    let mut section = String::new();
+    let mut sec_segs: Vec<String> = Vec::new();
     let mut is_array_table = false;
     let mut cur_bin_name = String::new();
     let mut cur_bin_path = String::new();
-    let mut in_feature: Option<String> = None;
 
     let flush_bin = |pm: &mut PackageManifest, name: &mut String, path: &mut String| {
         if !name.is_empty() {
@@ -3467,42 +4880,34 @@ fn parse_package_manifest(text: &str) -> PackageManifest {
         }
     };
 
-    for raw in text.lines() {
-        let line = strip_toml_comment(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(feat_key) = in_feature.as_ref() {
-            let entry = pm.features.entry(feat_key.clone()).or_default();
-            extract_quoted_strings(line, entry);
-            if line.contains(']') {
-                in_feature = None;
-            }
-            continue;
-        }
-        if line.starts_with("[[") && line.ends_with("]]") {
-            if is_array_table && section == "bin" {
+    for stmt in split_toml_statements(text) {
+        if stmt.starts_with("[[") && stmt.ends_with("]]") {
+            if is_array_table && sec_segs.first().map(String::as_str) == Some("bin") && sec_segs.len() == 1 {
                 flush_bin(&mut pm, &mut cur_bin_name, &mut cur_bin_path);
             }
-            section = line[2..line.len() - 2].trim().to_string();
+            let hdr = stmt[2..stmt.len() - 2].trim();
+            sec_segs = parse_toml_dotted_segments(hdr);
             is_array_table = true;
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            if is_array_table && section == "bin" {
+        if stmt.starts_with('[') && stmt.ends_with(']') {
+            if is_array_table && sec_segs.first().map(String::as_str) == Some("bin") && sec_segs.len() == 1 {
                 flush_bin(&mut pm, &mut cur_bin_name, &mut cur_bin_path);
             }
-            section = line[1..line.len() - 1].trim().to_string();
+            let hdr = stmt[1..stmt.len() - 1].trim();
+            sec_segs = parse_toml_dotted_segments(hdr);
             is_array_table = false;
+            if sec_segs.len() == 1 && sec_segs[0] == "lib" {
+                pm.has_lib_table = true;
+            }
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else {
+        let Some((lhs, v)) = split_toml_kv(&stmt) else {
             continue;
         };
-        let k = k.trim();
-        let v = v.trim();
-        if is_array_table && section == "bin" {
-            match k {
+        if is_array_table && sec_segs.len() == 1 && sec_segs[0] == "bin" {
+            let k = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+            match k.as_str() {
                 "name" => {
                     if let Some(s) = unquote_toml_str(v) {
                         cur_bin_name = s;
@@ -3517,80 +4922,107 @@ fn parse_package_manifest(text: &str) -> PackageManifest {
             }
             continue;
         }
-        match section.as_str() {
-            "package" => match k {
-                "name" => {
-                    if let Some(s) = unquote_toml_str(v) {
-                        pm.name = s;
+        let s0 = sec_segs.first().map(String::as_str);
+        let s1 = sec_segs.get(1).map(String::as_str);
+        let s2 = sec_segs.get(2).map(String::as_str);
+        let s3 = sec_segs.get(3).map(String::as_str);
+        match (s0, s1, s2, s3) {
+            (Some("package"), None, None, None) => {
+                let ksegs = parse_toml_dotted_segments(lhs);
+                match (ksegs.first().map(String::as_str), ksegs.get(1).map(String::as_str)) {
+                    (Some("name"), None) => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            pm.name = s;
+                        }
                     }
-                }
-                "version" => {
-                    if let Some(s) = unquote_toml_str(v) {
-                        pm.version = s;
-                    } else if v.contains("workspace") && v.contains("true") {
-                        pm.version_workspace = true;
+                    (Some("version"), None) => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            pm.version = s;
+                        } else if v.contains("workspace") && v.contains("true") {
+                            pm.version_workspace = true;
+                        }
                     }
-                }
-                "version.workspace" => {
-                    if v == "true" {
-                        pm.version_workspace = true;
+                    (Some("version"), Some("workspace")) => {
+                        if v.trim() == "true" {
+                            pm.version_workspace = true;
+                        }
                     }
-                }
-                "edition" => {
-                    if let Some(s) = unquote_toml_str(v) {
-                        pm.edition = parse_edition_str(&s);
-                    } else if v.contains("workspace") && v.contains("true") {
-                        pm.edition_workspace = true;
+                    (Some("edition"), None) => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            pm.edition = parse_edition_str(&s);
+                        } else if v.contains("workspace") && v.contains("true") {
+                            pm.edition_workspace = true;
+                        }
                     }
-                }
-                "edition.workspace" => {
-                    if v == "true" {
-                        pm.edition_workspace = true;
+                    (Some("edition"), Some("workspace")) => {
+                        if v.trim() == "true" {
+                            pm.edition_workspace = true;
+                        }
                     }
-                }
-                "build" => {
-                    if v == "false" {
-                        pm.build_disabled = true;
-                    } else if let Some(s) = unquote_toml_str(v) {
-                        pm.build_script = Some(s);
+                    (Some("build"), None) => {
+                        if v.trim() == "false" {
+                            pm.build_disabled = true;
+                        } else if let Some(s) = unquote_toml_str(v) {
+                            pm.build_script = Some(s);
+                        }
                     }
+                    (Some("autolib"), None) => {
+                        if v.trim() == "false" {
+                            pm.autolib = false;
+                        }
+                    }
+                    (Some("autobins"), None) if v.trim() == "false" => {
+                        pm.autobins = false;
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            "lib" => match k {
-                "name" => pm.lib_name = unquote_toml_str(v),
-                "path" => pm.lib_path = unquote_toml_str(v),
-                _ => {}
-            },
-            "features" => {
-                let fkey = unquote_toml_str(k).unwrap_or_else(|| k.to_string());
-                let entry = pm.features.entry(fkey.clone()).or_default();
+            }
+            (Some("lib"), None, None, None) => {
+                let k = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                match k.as_str() {
+                    "name" => pm.lib_name = unquote_toml_str(v),
+                    "path" => pm.lib_path = unquote_toml_str(v),
+                    "proc-macro" | "proc_macro" => pm.lib_proc_macro = v.trim() == "true",
+                    _ => {}
+                }
+            }
+            (Some("features"), None, None, None) => {
+                let fkey = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                let entry = pm.features.entry(fkey).or_default();
                 extract_quoted_strings(v, entry);
-                if v.contains('[') && !v.contains(']') {
-                    in_feature = Some(fkey);
-                }
             }
-            "dependencies" => {
-                pm.deps.push(parse_inline_dep(k, v));
+            (Some("dependencies"), None, None, None) => {
+                apply_dep_list_entry(&mut pm.deps, lhs, v);
             }
-            "build-dependencies" => {
-                pm.build_deps.push(parse_inline_dep(k, v));
+            (Some("build-dependencies"), None, None, None) => {
+                apply_dep_list_entry(&mut pm.build_deps, lhs, v);
             }
-            other if other.starts_with("dependencies.") => {
-                let dep_key = &other["dependencies.".len()..];
-                update_subtable_dep(&mut pm.deps, dep_key, k, v);
+            (Some("dependencies"), Some(dep_key), None, None) => {
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                update_subtable_dep(&mut pm.deps, dep_key, &key, v);
             }
-            other if other.starts_with("build-dependencies.") => {
-                let dep_key = &other["build-dependencies.".len()..];
-                update_subtable_dep(&mut pm.build_deps, dep_key, k, v);
+            (Some("build-dependencies"), Some(dep_key), None, None) => {
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                update_subtable_dep(&mut pm.build_deps, dep_key, &key, v);
             }
-            other if other.starts_with("target.") && other.ends_with(".dependencies") && target_cfg_matches_host(other) => {
-                pm.deps.push(parse_inline_dep(k, v));
+            (Some("target"), Some(spec), Some("dependencies"), None) if target_spec_matches_host(spec) => {
+                apply_dep_list_entry(&mut pm.deps, lhs, v);
+            }
+            (Some("target"), Some(spec), Some("dependencies"), Some(dep_key)) if target_spec_matches_host(spec) => {
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                update_subtable_dep(&mut pm.deps, dep_key, &key, v);
+            }
+            (Some("target"), Some(spec), Some("build-dependencies"), None) if target_spec_matches_host(spec) => {
+                apply_dep_list_entry(&mut pm.build_deps, lhs, v);
+            }
+            (Some("target"), Some(spec), Some("build-dependencies"), Some(dep_key)) if target_spec_matches_host(spec) => {
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                update_subtable_dep(&mut pm.build_deps, dep_key, &key, v);
             }
             _ => {}
         }
     }
-    if is_array_table && section == "bin" {
+    if is_array_table && sec_segs.len() == 1 && sec_segs[0] == "bin" {
         flush_bin(&mut pm, &mut cur_bin_name, &mut cur_bin_path);
     }
     pm
@@ -3602,21 +5034,11 @@ fn update_subtable_dep(list: &mut Vec<DepSpec>, dep_key: &str, k: &str, v: &str)
     } else {
         list.push(DepSpec {
             dep_key: dep_key.to_string(),
-            default_features: true,
             ..DepSpec::default()
         });
         list.last_mut().expect("pushed dep")
     };
-    match k {
-        "path" => spec.path = unquote_toml_str(v),
-        "version" => spec.version = unquote_toml_str(v),
-        "package" => spec.package = unquote_toml_str(v),
-        "workspace" => spec.workspace = v == "true",
-        "optional" => spec.optional = v == "true",
-        "default-features" | "default_features" => spec.default_features = v != "false",
-        "features" => extract_quoted_strings(v, &mut spec.features),
-        _ => {}
-    }
+    apply_dep_field(spec, k, v);
 }
 
 fn hash_bytes(bytes: &[u8]) -> String {
@@ -6042,6 +7464,9 @@ fn collect_fast_inputs(
         if let Some((_, lib_p)) = &pkg.lib_target {
             add(lib_p.clone(), false);
         }
+        if let Some(bs) = &pkg.build_script {
+            add(bs.clone(), false);
+        }
         for bin in &pkg.bin_targets {
             add(bin.path.clone(), false);
         }
@@ -6467,129 +7892,16 @@ pub(crate) fn compile_single_standalone_bin_obj(
 }
 
 pub(crate) fn compile_standalone_for_daemon(opts: &NativeOpts, manifest_file: &Path, cwd: &Path) -> Result<DaemonCompilePlan, String> {
-    let (ws_root, ws_manifest, member_dirs) = load_workspace(manifest_file)?;
-    let mut lock_pkgs: Option<Vec<LockPackage>> = None;
-    let mut registry_roots: Option<Vec<PathBuf>> = None;
+    let ResolvedGraph {
+        ws_root,
+        packages,
+        selected_roots,
+        visited_list,
+        pkg_features,
+        resolved_edges,
+        ..
+    } = resolve_workspace_graph(opts, manifest_file, cwd, false)?;
     let sysroot = standalone_sysroot();
-
-    let mut packages: Vec<ResolvedPackage> = Vec::new();
-    let mut pkg_by_dir: HashMap<PathBuf, usize> = HashMap::new();
-    let mut member_by_name: BTreeMap<String, usize> = BTreeMap::new();
-
-    for dir in &member_dirs {
-        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        if pkg_by_dir.contains_key(&canon) {
-            continue;
-        }
-        let mpath = canon.join("Cargo.toml");
-        let Ok(text) = fs::read_to_string(&mpath) else {
-            continue;
-        };
-        let pm = parse_package_manifest(&text);
-        if pm.name.is_empty() {
-            continue;
-        }
-        let resolved = resolve_package(&canon, &mpath, pm, &ws_manifest, true);
-        let idx = packages.len();
-        member_by_name.insert(resolved.name.clone(), idx);
-        pkg_by_dir.insert(canon, idx);
-        packages.push(resolved);
-    }
-    if packages.is_empty() {
-        return Err(format!("no packages found under {}", ws_root.display()));
-    }
-
-    let root_pkg_dir =
-        fs::canonicalize(manifest_file.parent().unwrap_or(cwd)).unwrap_or_else(|_| manifest_file.parent().unwrap_or(cwd).to_path_buf());
-    let selected_roots: Vec<usize> = if !opts.packages.is_empty() {
-        let mut out = Vec::new();
-        for name in &opts.packages {
-            let idx = member_by_name
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("package '{name}' not found in workspace {}", ws_root.display()))?;
-            if !out.contains(&idx) {
-                out.push(idx);
-            }
-        }
-        out
-    } else if !opts.bins.is_empty() {
-        let mut out = Vec::new();
-        for bname in &opts.bins {
-            let found = packages
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.is_workspace_member && p.bin_targets.iter().any(|b| b.name == *bname))
-                .map(|(i, _)| i)
-                .ok_or_else(|| format!("binary target '{bname}' not found in workspace"))?;
-            if !out.contains(&found) {
-                out.push(found);
-            }
-        }
-        out
-    } else if let Some(&idx) = pkg_by_dir.get(&root_pkg_dir) {
-        vec![idx]
-    } else {
-        (0..packages.len()).filter(|&i| packages[i].is_workspace_member).collect()
-    };
-
-    let mut pkg_features: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
-    for &root_idx in &selected_roots {
-        if opts.all_features {
-            for k in packages[root_idx].features_table.keys() {
-                pkg_features[root_idx].insert(k.clone());
-            }
-        } else {
-            if !opts.no_default_features && packages[root_idx].features_table.contains_key("default") {
-                pkg_features[root_idx].insert("default".to_string());
-            }
-            for feat in &opts.features {
-                pkg_features[root_idx].insert(feat.clone());
-            }
-        }
-    }
-
-    let mut resolved_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
-    let mut visited_pkgs: HashSet<usize> = HashSet::new();
-    let mut queue: Vec<usize> = selected_roots.clone();
-    while let Some(pkg_idx) = queue.pop() {
-        if !visited_pkgs.insert(pkg_idx) {
-            continue;
-        }
-        expand_local_features(&packages[pkg_idx], &mut pkg_features[pkg_idx]);
-        let active_feats = pkg_features[pkg_idx].clone();
-        let pkg_dir = packages[pkg_idx].dir.clone();
-        let deps = packages[pkg_idx].deps.clone();
-        for dep in &deps {
-            if dep.optional && !is_optional_dep_enabled(dep, &active_feats) {
-                continue;
-            }
-            let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
-            let rr = registry_roots.get_or_insert_with(discover_registry_roots);
-            let dep_idx = resolve_dep_package(
-                dep,
-                &pkg_dir,
-                &ws_root,
-                &ws_manifest,
-                lp,
-                rr,
-                &mut packages,
-                &mut pkg_by_dir,
-                &member_by_name,
-            )?;
-            while pkg_features.len() < packages.len() {
-                pkg_features.push(BTreeSet::new());
-                resolved_edges.push(Vec::new());
-            }
-            apply_dep_features(dep, &active_feats, &packages[dep_idx], &mut pkg_features[dep_idx]);
-            if !resolved_edges[pkg_idx].iter().any(|(_, idx)| *idx == dep_idx) {
-                resolved_edges[pkg_idx].push((dep.dep_key.clone(), dep_idx));
-            }
-            if !visited_pkgs.contains(&dep_idx) {
-                queue.push(dep_idx);
-            }
-        }
-    }
 
     let target_dir = opts
         .target_dir
@@ -6602,10 +7914,11 @@ pub(crate) fn compile_standalone_for_daemon(opts: &NativeOpts, manifest_file: &P
 
     let mut nodes: Vec<DagNode> = Vec::new();
     let mut lib_node_for_pkg: HashMap<usize, usize> = HashMap::new();
-    let mut visited_list: Vec<usize> = visited_pkgs.iter().copied().collect();
-    visited_list.sort_unstable();
     for &pkg_idx in &visited_list {
         let pkg = &packages[pkg_idx];
+        if pkg.is_proc_macro {
+            continue;
+        }
         if let Some((crate_name, root)) = &pkg.lib_target {
             let nid = nodes.len();
             lib_node_for_pkg.insert(pkg_idx, nid);
@@ -6619,6 +7932,7 @@ pub(crate) fn compile_standalone_for_daemon(opts: &NativeOpts, manifest_file: &P
                 root: root.clone(),
                 manifest_dir: pkg.dir.clone(),
                 deps: Vec::new(),
+                dep_aliases: BTreeMap::new(),
                 active_features: pkg_features[pkg_idx].clone(),
                 extra_cfgs: Vec::new(),
                 extra_env: BTreeMap::new(),
@@ -6627,11 +7941,18 @@ pub(crate) fn compile_standalone_for_daemon(opts: &NativeOpts, manifest_file: &P
             });
         }
     }
+    let node_crate_names: Vec<String> = nodes.iter().map(|n| n.crate_name.clone()).collect();
     for node in &mut nodes {
-        let mut dep_ids: Vec<usize> = resolved_edges[node.pkg_idx]
-            .iter()
-            .filter_map(|(_, dep_pkg)| lib_node_for_pkg.get(dep_pkg).copied())
-            .collect();
+        let mut dep_ids: Vec<usize> = Vec::new();
+        for (dep_key, dep_pkg) in &resolved_edges[node.pkg_idx] {
+            if let Some(&dnid) = lib_node_for_pkg.get(dep_pkg) {
+                dep_ids.push(dnid);
+                let alias = dep_key.replace('-', "_");
+                if alias != node_crate_names[dnid] {
+                    node.dep_aliases.insert(alias, node_crate_names[dnid].clone());
+                }
+            }
+        }
         dep_ids.sort_unstable();
         dep_ids.dedup();
         node.deps = dep_ids;
@@ -6697,6 +8018,15 @@ pub(crate) fn compile_standalone_for_daemon(opts: &NativeOpts, manifest_file: &P
             let obj = compile_single_standalone_bin_obj(&crate_name, &bin.path, &src_text, pkg.edition, opts.release)?;
             (obj, Vec::new())
         } else {
+            let mut bin_aliases = BTreeMap::new();
+            for (dep_key, dep_pkg) in &resolved_edges[pkg_idx] {
+                if let Some(&dnid) = lib_node_for_pkg.get(dep_pkg) {
+                    let alias = dep_key.replace('-', "_");
+                    if alias != node_crate_names[dnid] {
+                        bin_aliases.insert(alias, node_crate_names[dnid].clone());
+                    }
+                }
+            }
             let bin_node = DagNode {
                 pkg_idx,
                 pkg_name: pkg.name.clone(),
@@ -6707,6 +8037,7 @@ pub(crate) fn compile_standalone_for_daemon(opts: &NativeOpts, manifest_file: &P
                 root: bin.path.clone(),
                 manifest_dir: pkg.dir.clone(),
                 deps: dep_ids.clone(),
+                dep_aliases: bin_aliases,
                 active_features: pkg_features[pkg_idx].clone(),
                 extra_cfgs: Vec::new(),
                 extra_env: BTreeMap::new(),

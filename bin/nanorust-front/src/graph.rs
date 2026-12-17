@@ -1,8 +1,9 @@
 use crate::{enforce_strict_cold, nrx, rlib};
 use nanorust_front::macros::MacroEnv;
 use nanorust_front::program::{
-    ColdConfig, PreparedCrate, SharedBaseDeps, SharedDepRecord, expand_file_with_library, has_macro_invocation, lower_and_finish_crate,
-    parse_edition, prepare_and_check_crate, upgrade_prepared_deps, verify_and_prune_cold_program,
+    ColdConfig, LazyConfig, PreparedCrate, SharedBaseDeps, SharedDepRecord, WorkspaceDep, build_crate_with_shared_deps_timed_lazy,
+    expand_file_with_library, has_macro_invocation, lower_and_finish_crate, parse_edition, prepare_and_check_crate_lazy,
+    upgrade_prepared_deps, verify_and_prune_cold_program,
 };
 use nanorust_syntax::{Edition, File};
 use std::cmp::Reverse;
@@ -723,6 +724,9 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     let mut workspace_arg: Option<PathBuf> = None;
     let mut dep_paths: Vec<PathBuf> = Vec::new();
     let mut packages: Vec<String> = Vec::new();
+    let mut bin_target: Option<String> = None;
+    let mut lazy = ColdConfig::lazy_bin();
+    let mut lazy_roots: Vec<String> = Vec::new();
     let mut emit_dir: Option<PathBuf> = None;
     let mut emit_obj = false;
     let mut strict = std::env::var("NANORUST_FRONT_STRICT").ok().as_deref() == Some("1");
@@ -749,6 +753,20 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     packages.push(p.clone());
+                }
+            }
+            "--bin" => {
+                i += 1;
+                if let Some(b) = args.get(i) {
+                    bin_target = Some(b.clone());
+                }
+            }
+            "--lazy" => lazy = true,
+            "--lazy-root" => {
+                i += 1;
+                if let Some(r) = args.get(i) {
+                    lazy = true;
+                    lazy_roots.push(r.clone());
                 }
             }
             "--jobs" => {
@@ -782,7 +800,11 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     }
 
     let workspace_path = workspace_arg.unwrap_or_else(|| PathBuf::from("."));
-    let graph = match load_workspace_graph(&workspace_path, &packages) {
+    let graph = match if let Some(ref bin_name) = bin_target {
+        load_workspace_graph_for_bin(&workspace_path, bin_name)
+    } else {
+        load_workspace_graph(&workspace_path, &packages)
+    } {
         Ok(g) => g,
         Err(err) => {
             if strict {
@@ -850,6 +872,20 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if lazy && bin_target.is_some() {
+        return run_whole_graph_lazy_bin(
+            &graph,
+            &shared_base,
+            &lazy_roots,
+            emit_dir.as_deref(),
+            emit_obj,
+            strict,
+            verbose,
+            jobs,
+            total_start,
+        );
+    }
+    let lazy_roots_ref = &lazy_roots;
     let transitive_deps = compute_transitive_deps(&graph.nodes);
     let CriticalPriorities {
         dependents,
@@ -1245,19 +1281,53 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                     let mut on_early = |rec: Option<Arc<SharedDepRecord>>| {
                         publish_early(node_id, rec);
                     };
-                    let s12_res = run_stage12(
-                        node,
-                        preload_ref,
-                        base_ref,
-                        &extra_deps,
-                        emit_early_for_node,
-                        host_cfg_ref,
-                        strict,
-                        abort_ref,
-                        &cg_cap,
-                        intra_lock_ref,
-                        &mut on_early,
-                    );
+                    let node_lazy = lazy.then(|| LazyConfig {
+                        enabled: true,
+                        whole_workspace: false,
+                        include_pub_roots: node.kind == CrateKind::Lib,
+                        roots: lazy_roots_ref.clone(),
+                    });
+                    let s12_res = if strict {
+                        run_stage12(
+                            node,
+                            preload_ref,
+                            base_ref,
+                            &extra_deps,
+                            emit_early_for_node,
+                            host_cfg_ref,
+                            strict,
+                            abort_ref,
+                            &cg_cap,
+                            intra_lock_ref,
+                            node_lazy.as_ref(),
+                            &mut on_early,
+                        )
+                    } else {
+                        let s12_start = Instant::now();
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_stage12(
+                                node,
+                                preload_ref,
+                                base_ref,
+                                &extra_deps,
+                                emit_early_for_node,
+                                host_cfg_ref,
+                                strict,
+                                abort_ref,
+                                &cg_cap,
+                                intra_lock_ref,
+                                node_lazy.as_ref(),
+                                &mut on_early,
+                            )
+                        })) {
+                            Ok(r) => r,
+                            Err(payload) => Err(Box::new(fail_outcome(
+                                node,
+                                s12_start,
+                                format!("panic in stage12: {}", panic_payload_msg(&payload)),
+                            ))),
+                        }
+                    };
                     preload_ref.release(node_id);
                     match s12_res {
                         Ok(entry) => {
@@ -1323,32 +1393,71 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                 let mut on_final = |rec: Option<Arc<SharedDepRecord>>| {
                                     publish_final(node_id, rec);
                                 };
-                                let s3_res = run_stage3(
-                                    node,
-                                    entry,
-                                    base_ref,
-                                    &final_deps,
-                                    has_dependents,
-                                    is_giant,
-                                    worker_count,
-                                    emit_dir_ref,
-                                    strict,
-                                    abort_ref,
-                                    jobs,
-                                    my_weight,
-                                    w_lo,
-                                    w_be,
-                                    busy_ref,
-                                    giant_s3_ref,
-                                    cvar_ref,
-                                    rem_weight_ref,
-                                    budget_ref,
-                                    &cg_cap,
-                                    intra_lock_ref,
-                                    io_queue_ref,
-                                    drop_queue_ref,
-                                    &mut on_final,
-                                );
+                                let s3_res = if strict {
+                                    run_stage3(
+                                        node,
+                                        entry,
+                                        base_ref,
+                                        &final_deps,
+                                        has_dependents,
+                                        is_giant,
+                                        worker_count,
+                                        emit_dir_ref,
+                                        strict,
+                                        abort_ref,
+                                        jobs,
+                                        my_weight,
+                                        w_lo,
+                                        w_be,
+                                        busy_ref,
+                                        giant_s3_ref,
+                                        cvar_ref,
+                                        rem_weight_ref,
+                                        budget_ref,
+                                        &cg_cap,
+                                        intra_lock_ref,
+                                        io_queue_ref,
+                                        drop_queue_ref,
+                                        &mut on_final,
+                                    )
+                                } else {
+                                    let s3_start = entry.started;
+                                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        run_stage3(
+                                            node,
+                                            entry,
+                                            base_ref,
+                                            &final_deps,
+                                            has_dependents,
+                                            is_giant,
+                                            worker_count,
+                                            emit_dir_ref,
+                                            strict,
+                                            abort_ref,
+                                            jobs,
+                                            my_weight,
+                                            w_lo,
+                                            w_be,
+                                            busy_ref,
+                                            giant_s3_ref,
+                                            cvar_ref,
+                                            rem_weight_ref,
+                                            budget_ref,
+                                            &cg_cap,
+                                            intra_lock_ref,
+                                            io_queue_ref,
+                                            drop_queue_ref,
+                                            &mut on_final,
+                                        )
+                                    })) {
+                                        Ok(r) => r,
+                                        Err(payload) => Err(Box::new(fail_outcome(
+                                            node,
+                                            s3_start,
+                                            format!("panic in stage3: {}", panic_payload_msg(&payload)),
+                                        ))),
+                                    }
+                                };
                                 match s3_res {
                                     Ok(s4_job) => {
                                         let mut st = lock_ref.lock().expect("dag lock");
@@ -1406,21 +1515,45 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                     let node_id = job.node_id;
                     let w_be = job.w_be;
                     let node = &nodes_ref[node_id];
-                    let outcome = run_stage4(
-                        node,
-                        *job,
-                        emit_dir_ref,
-                        emit_obj,
-                        strict,
-                        abort_ref,
-                        jobs,
-                        busy_ref,
-                        giant_s3_ref,
-                        rem_weight_ref,
-                        budget_ref,
-                        io_queue_ref,
-                        drop_queue_ref,
-                    );
+                    let outcome = if strict {
+                        run_stage4(
+                            node,
+                            *job,
+                            emit_dir_ref,
+                            emit_obj,
+                            strict,
+                            abort_ref,
+                            jobs,
+                            busy_ref,
+                            giant_s3_ref,
+                            rem_weight_ref,
+                            budget_ref,
+                            io_queue_ref,
+                            drop_queue_ref,
+                        )
+                    } else {
+                        let s4_start = job.started;
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            run_stage4(
+                                node,
+                                *job,
+                                emit_dir_ref,
+                                emit_obj,
+                                strict,
+                                abort_ref,
+                                jobs,
+                                busy_ref,
+                                giant_s3_ref,
+                                rem_weight_ref,
+                                budget_ref,
+                                io_queue_ref,
+                                drop_queue_ref,
+                            )
+                        })) {
+                            Ok(o) => o,
+                            Err(payload) => fail_outcome(node, s4_start, format!("panic in stage4: {}", panic_payload_msg(&payload))),
+                        }
+                    };
                     rem_weight_ref.fetch_sub(w_be, Ordering::Relaxed);
                     publish_final(node_id, outcome.dep_record.clone());
                     let mut st = lock_ref.lock().expect("dag lock");
@@ -1438,6 +1571,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         let q = Arc::clone(queue);
         std::thread::Builder::new()
             .name("graph-drop".to_string())
+            .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
             .spawn(move || {
                 let (lock, cvar) = &*q;
                 loop {
@@ -1529,28 +1663,23 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         }
     }
 
-    if worker_count <= 1 {
-        run_worker(0);
-    } else {
-        let total_threads = worker_count + max_parked;
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(total_threads - 1);
-            for idx in 1..total_threads {
-                let h = std::thread::Builder::new()
-                    .name(format!("graph-dag-{idx}"))
-                    .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
-                    .spawn_scoped(scope, move || run_worker(idx))
-                    .expect("spawn dag worker");
-                handles.push(h);
+    let total_threads = if worker_count <= 1 { 1 } else { worker_count + max_parked };
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(total_threads);
+        for idx in 0..total_threads {
+            let h = std::thread::Builder::new()
+                .name(format!("graph-dag-{idx}"))
+                .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
+                .spawn_scoped(scope, move || run_worker(idx))
+                .expect("spawn dag worker");
+            handles.push(h);
+        }
+        for h in handles {
+            if let Err(payload) = h.join() {
+                std::panic::resume_unwind(payload);
             }
-            run_worker(0);
-            for h in handles {
-                if let Err(payload) = h.join() {
-                    std::panic::resume_unwind(payload);
-                }
-            }
-        });
-    }
+        }
+    });
     if let Some(ref queue) = io_queue {
         let (lock, cvar) = &**queue;
         let mut guard = lock.lock().expect("io queue close");
@@ -1758,6 +1887,7 @@ fn run_stage12(
     abort: &AtomicBool,
     worker_cap: &(dyn Fn(usize) -> usize + Sync),
     intra_pool_lock: &Mutex<()>,
+    lazy: Option<&LazyConfig>,
     publish_early: &mut dyn FnMut(Option<Arc<SharedDepRecord>>),
 ) -> Result<ParkedEntry, Box<NodeOutcome>> {
     let started = Instant::now();
@@ -1899,7 +2029,7 @@ fn run_stage12(
             publish_early(Some(Arc::new(rec)));
         }
     };
-    let prepared = match prepare_and_check_crate(
+    let prepared = match prepare_and_check_crate_lazy(
         root,
         &mut load,
         base_deps,
@@ -1908,6 +2038,7 @@ fn run_stage12(
         Some(worker_cap),
         Some(intra_pool_lock),
         emit_early.then_some(&mut early_cb as &mut dyn FnMut(&mut nanorust_front::world::World)),
+        lazy,
     ) {
         Ok(res) => res,
         Err(err) => {
@@ -2311,6 +2442,16 @@ fn run_stage4(
         elapsed_ms: started.elapsed().as_secs_f64() * 1e3,
         error: None,
         dep_record,
+    }
+}
+
+fn panic_payload_msg(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
     }
 }
 
@@ -2930,6 +3071,117 @@ fn match_kv_pair(part: &str, wanted_key: &str) -> Option<String> {
     if k.trim() == wanted_key { Some(v.trim().to_string()) } else { None }
 }
 
+fn unquote_toml_key(raw: &str) -> String {
+    unquote_toml_str(raw).unwrap_or_else(|| raw.trim().to_string())
+}
+
+fn split_dotted_toml_key(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim();
+    let mut in_quote: Option<char> = None;
+    let bytes = s.as_bytes();
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q && (idx == 0 || bytes[idx - 1] != b'\\') {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '.' => {
+                let left = unquote_toml_key(&s[..idx]);
+                let right = unquote_toml_key(&s[idx + 1..]);
+                return Some((left, right));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_cfg_args(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut start = 0usize;
+    let bytes = inner.as_bytes();
+    for (idx, ch) in inner.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q && (idx == 0 || bytes[idx - 1] != b'\\') {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let part = inner[start..idx].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn eval_cfg_predicate(expr: &str) -> bool {
+    let s = expr.trim();
+    if let Some(inner) = s.strip_prefix("cfg(").and_then(|r| r.strip_suffix(')')) {
+        return eval_cfg_predicate(inner);
+    }
+    if let Some(inner) = s.strip_prefix("not(").and_then(|r| r.strip_suffix(')')) {
+        return !eval_cfg_predicate(inner);
+    }
+    if let Some(inner) = s.strip_prefix("all(").and_then(|r| r.strip_suffix(')')) {
+        return split_cfg_args(inner).into_iter().all(eval_cfg_predicate);
+    }
+    if let Some(inner) = s.strip_prefix("any(").and_then(|r| r.strip_suffix(')')) {
+        return split_cfg_args(inner).into_iter().any(eval_cfg_predicate);
+    }
+    if let Some((k, v)) = s.split_once('=') {
+        let key = k.trim();
+        let val = unquote_toml_str(v).unwrap_or_else(|| v.trim().to_string());
+        return match key {
+            "target_os" => val == std::env::consts::OS,
+            "target_family" => val == std::env::consts::FAMILY,
+            "target_arch" => val == std::env::consts::ARCH,
+            "target_env" => val == "gnu",
+            "target_endian" => val == "little",
+            "target_pointer_width" => val == "64",
+            _ => false,
+        };
+    }
+    match s {
+        "unix" => cfg!(unix),
+        "windows" => cfg!(windows),
+        "debug_assertions" => true,
+        _ => false,
+    }
+}
+
+fn target_spec_matches_host(spec: &str) -> bool {
+    let s = unquote_toml_str(spec).unwrap_or_else(|| spec.trim().to_string());
+    if s.starts_with("cfg(") {
+        return eval_cfg_predicate(&s);
+    }
+    if s.contains("windows") || s.contains("apple") || s.contains("darwin") || s.contains("wasm") || s.contains("android") {
+        return false;
+    }
+    if s.contains("linux") {
+        return cfg!(target_os = "linux");
+    }
+    true
+}
+
 fn parse_workspace_manifest(text: &str, root_dir: &Path) -> WorkspaceManifest {
     let mut ws = WorkspaceManifest::default();
     let mut section = String::new();
@@ -2988,20 +3240,20 @@ fn parse_workspace_manifest(text: &str, root_dir: &Path) -> WorkspaceManifest {
             if let Some((k, v)) = line.split_once('=') {
                 let raw_key = k.trim();
                 let val = v.trim();
-                if let Some((dep_key, field)) = raw_key.split_once('.') {
-                    let entry = ws.deps.entry(dep_key.trim().to_string()).or_default();
-                    if field.trim() == "path"
+                if let Some((dep_key, field)) = split_dotted_toml_key(raw_key) {
+                    let entry = ws.deps.entry(dep_key).or_default();
+                    if field == "path"
                         && let Some(rel) = unquote_toml_str(val)
                     {
                         let joined = root_dir.join(rel);
                         entry.path = Some(joined.canonicalize().unwrap_or(joined));
-                    } else if field.trim() == "package"
+                    } else if field == "package"
                         && let Some(pkg) = unquote_toml_str(val)
                     {
                         entry.package = Some(pkg);
                     }
                 } else {
-                    let entry = ws.deps.entry(raw_key.to_string()).or_default();
+                    let entry = ws.deps.entry(unquote_toml_key(raw_key)).or_default();
                     if let Some(path_raw) = parse_inline_kv(val, "path")
                         && let Some(rel) = unquote_toml_str(&path_raw)
                     {
@@ -3016,7 +3268,7 @@ fn parse_workspace_manifest(text: &str, root_dir: &Path) -> WorkspaceManifest {
                 }
             }
         } else if let Some(dep_key) = section.strip_prefix("workspace.dependencies.") {
-            let entry = ws.deps.entry(dep_key.trim().to_string()).or_default();
+            let entry = ws.deps.entry(unquote_toml_key(dep_key)).or_default();
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim() == "path"
                     && let Some(rel) = unquote_toml_str(v)
@@ -3032,6 +3284,44 @@ fn parse_workspace_manifest(text: &str, root_dir: &Path) -> WorkspaceManifest {
         }
     }
     ws
+}
+
+pub(crate) fn parse_workspace_dep_paths(text: &str, root_dir: &Path) -> BTreeMap<String, PathBuf> {
+    let ws = parse_workspace_manifest(text, root_dir);
+    let mut out = BTreeMap::new();
+    for (k, spec) in ws.deps {
+        if let Some(path) = spec.path {
+            if let Some(pkg) = spec.package {
+                out.entry(pkg).or_insert_with(|| path.clone());
+            }
+            out.insert(k, path);
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_member_crate_and_dep_paths(
+    text: &str,
+    manifest_dir: &Path,
+    ws_dep_paths: &BTreeMap<String, PathBuf>,
+) -> (Option<String>, Vec<PathBuf>) {
+    let member = parse_member_manifest(text);
+    let crate_name = member.lib_name.or_else(|| member.package_name.map(|p| p.replace('-', "_")));
+    let mut dep_dirs = Vec::new();
+    for dep in member.deps {
+        if let Some(rel) = dep.path {
+            let joined = manifest_dir.join(rel);
+            if let Ok(canon) = std::fs::canonicalize(&joined) {
+                dep_dirs.push(canon);
+            }
+        } else if dep.workspace {
+            let lookup = dep.package.as_deref().unwrap_or(dep.key.as_str());
+            if let Some(path) = ws_dep_paths.get(lookup).or_else(|| ws_dep_paths.get(&dep.key)) {
+                dep_dirs.push(path.clone());
+            }
+        }
+    }
+    (crate_name, dep_dirs)
 }
 
 fn parse_member_manifest(text: &str) -> MemberManifest {
@@ -3088,22 +3378,23 @@ fn parse_member_manifest(text: &str) -> MemberManifest {
                 }
             }
         } else if is_runtime_deps_section(&section) {
-            if let Some((dep_key, field)) = key.split_once('.') {
-                let entry = dep_map.entry(dep_key.trim().to_string()).or_insert_with(|| MemberDepRef {
-                    key: dep_key.trim().to_string(),
+            if let Some((dep_key, field)) = split_dotted_toml_key(key) {
+                let entry = dep_map.entry(dep_key.clone()).or_insert_with(|| MemberDepRef {
+                    key: dep_key,
                     path: None,
                     workspace: false,
                     package: None,
                 });
-                match field.trim() {
+                match field.as_str() {
                     "workspace" if val == "true" => entry.workspace = true,
                     "path" => entry.path = unquote_toml_str(val),
                     "package" => entry.package = unquote_toml_str(val),
                     _ => {}
                 }
             } else {
-                let entry = dep_map.entry(key.to_string()).or_insert_with(|| MemberDepRef {
-                    key: key.to_string(),
+                let clean_key = unquote_toml_key(key);
+                let entry = dep_map.entry(clean_key.clone()).or_insert_with(|| MemberDepRef {
+                    key: clean_key,
                     path: None,
                     workspace: false,
                     package: None,
@@ -3119,8 +3410,9 @@ fn parse_member_manifest(text: &str) -> MemberManifest {
                 }
             }
         } else if let Some(dep_key) = runtime_dep_table_key(&section) {
-            let entry = dep_map.entry(dep_key.to_string()).or_insert_with(|| MemberDepRef {
-                key: dep_key.to_string(),
+            let clean_key = unquote_toml_key(dep_key);
+            let entry = dep_map.entry(clean_key.clone()).or_insert_with(|| MemberDepRef {
+                key: clean_key,
                 path: None,
                 workspace: false,
                 package: None,
@@ -3139,17 +3431,727 @@ fn parse_member_manifest(text: &str) -> MemberManifest {
 }
 
 fn is_runtime_deps_section(section: &str) -> bool {
-    section == "dependencies" || (section.starts_with("target.") && section.ends_with(".dependencies"))
+    if section == "dependencies" {
+        return true;
+    }
+    if let Some(rest) = section.strip_prefix("target.")
+        && let Some(target_spec) = rest.strip_suffix(".dependencies")
+    {
+        return target_spec_matches_host(target_spec);
+    }
+    false
 }
 
 fn runtime_dep_table_key(section: &str) -> Option<&str> {
     if let Some(rest) = section.strip_prefix("dependencies.") {
         return Some(rest.trim());
     }
-    if section.starts_with("target.")
-        && let Some(pos) = section.find(".dependencies.")
+    if let Some(rest) = section.strip_prefix("target.")
+        && let Some(pos) = rest.find(".dependencies.")
     {
-        return Some(section[pos + ".dependencies.".len()..].trim());
+        let target_spec = &rest[..pos];
+        if target_spec_matches_host(target_spec) {
+            return Some(rest[pos + ".dependencies.".len()..].trim());
+        }
     }
     None
+}
+
+fn resolve_member_bins(dir: &Path, pkg_name: &str, member: &MemberManifest) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    for (bin_name, bin_path) in &member.bins {
+        let candidate = if let Some(path) = bin_path {
+            dir.join(path)
+        } else if let Some(name) = bin_name {
+            let p1 = dir.join("src/bin").join(format!("{name}.rs"));
+            if p1.is_file() { p1 } else { dir.join("src/main.rs") }
+        } else {
+            dir.join("src/main.rs")
+        };
+        if candidate.is_file() {
+            let name = bin_name.clone().unwrap_or_else(|| pkg_name.to_string());
+            let canon = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
+            if seen_paths.insert(canon) {
+                out.push((name, candidate));
+            }
+        }
+    }
+    let default_bin = dir.join("src/main.rs");
+    if default_bin.is_file() {
+        let canon = default_bin.canonicalize().unwrap_or_else(|_| default_bin.clone());
+        if seen_paths.insert(canon) {
+            out.push((pkg_name.to_string(), default_bin));
+        }
+    }
+    let bin_dir = dir.join("src/bin");
+    if let Ok(rd) = std::fs::read_dir(&bin_dir) {
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+                    if seen_paths.insert(canon) {
+                        out.push((stem.to_string(), p));
+                    }
+                }
+            } else if p.is_dir()
+                && p.join("main.rs").is_file()
+                && let Some(stem) = p.file_name().and_then(|s| s.to_str())
+            {
+                let main_p = p.join("main.rs");
+                let canon = main_p.canonicalize().unwrap_or_else(|_| main_p.clone());
+                if seen_paths.insert(canon) {
+                    out.push((stem.to_string(), main_p));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn load_workspace_graph_for_bin(path: &Path, bin_name: &str) -> Result<WorkspaceGraph, String> {
+    let manifest_path = if path.is_dir() {
+        path.join("Cargo.toml")
+    } else {
+        path.to_path_buf()
+    };
+    let manifest_text = std::fs::read_to_string(&manifest_path).map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let root_dir = manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()
+        .unwrap_or_else(|_| manifest_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+
+    let ws = parse_workspace_manifest(&manifest_text, &root_dir);
+    let mut member_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut excluded_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for pattern in &ws.exclude {
+        for dir in expand_member_pattern(&root_dir, pattern) {
+            excluded_dirs.insert(dir);
+        }
+    }
+    if ws.members.is_empty() {
+        if ws.has_package {
+            member_dirs.insert(root_dir.clone());
+        }
+    } else {
+        for pattern in &ws.members {
+            for dir in expand_member_pattern(&root_dir, pattern) {
+                if !excluded_dirs.contains(&dir) {
+                    member_dirs.insert(dir);
+                }
+            }
+        }
+        if ws.has_package && !excluded_dirs.contains(&root_dir) {
+            member_dirs.insert(root_dir.clone());
+        }
+    }
+    if member_dirs.is_empty() {
+        return Err(format!("no workspace members found in {}", manifest_path.display()));
+    }
+
+    let ws_edition = ws.edition.unwrap_or(Edition::E2024);
+    let mut raw_members: Vec<(PathBuf, MemberManifest)> = Vec::with_capacity(member_dirs.len());
+    for dir in member_dirs {
+        let mpath = dir.join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&mpath) else {
+            continue;
+        };
+        let member = parse_member_manifest(&text);
+        if member.package_name.is_none() {
+            continue;
+        }
+        raw_members.push((dir, member));
+    }
+
+    let bin_ident = bin_name.replace('-', "_");
+    let mut nodes: Vec<GraphNode> = Vec::with_capacity(raw_members.len() + 1);
+    let mut parsed_deps: Vec<Vec<MemberDepRef>> = Vec::with_capacity(raw_members.len() + 1);
+    let mut by_dir: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut by_pkg: BTreeMap<String, usize> = BTreeMap::new();
+    struct MatchedBin {
+        dir: PathBuf,
+        name: String,
+        edition: Edition,
+        root: PathBuf,
+        deps: Vec<MemberDepRef>,
+        own_lib_id: Option<usize>,
+    }
+    let mut matched_bin: Option<MatchedBin> = None;
+
+    for (dir, member) in &raw_members {
+        let Some(ref pkg_name) = member.package_name else {
+            continue;
+        };
+        let edition = if member.edition_workspace {
+            ws_edition
+        } else {
+            member.edition.unwrap_or(ws_edition)
+        };
+        let lib_candidate = if let Some(p) = &member.lib_path {
+            Some(dir.join(p))
+        } else if dir.join("src/lib.rs").is_file() {
+            Some(dir.join("src/lib.rs"))
+        } else {
+            None
+        };
+        let mut own_lib_id: Option<usize> = None;
+        if let Some(lib_root) = lib_candidate
+            && lib_root.is_file()
+        {
+            let id = nodes.len();
+            let crate_name = member.lib_name.clone().unwrap_or_else(|| pkg_name.replace('-', "_"));
+            nodes.push(GraphNode {
+                id,
+                package_name: pkg_name.clone(),
+                crate_name,
+                kind: CrateKind::Lib,
+                manifest_dir: dir.clone(),
+                root: lib_root,
+                edition,
+                deps: Vec::new(),
+            });
+            parsed_deps.push(member.deps.clone());
+            by_dir.insert(dir.clone(), id);
+            by_pkg.insert(pkg_name.clone(), id);
+            own_lib_id = Some(id);
+        }
+        if matched_bin.is_none() {
+            for (bname, broot) in resolve_member_bins(dir, pkg_name, member) {
+                let bident = bname.replace('-', "_");
+                if bname == bin_name || bident == bin_ident || pkg_name == bin_name {
+                    matched_bin = Some(MatchedBin {
+                        dir: dir.clone(),
+                        name: bname,
+                        edition,
+                        root: broot,
+                        deps: member.deps.clone(),
+                        own_lib_id,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some(MatchedBin {
+        dir: bdir,
+        name: bname,
+        edition: bedition,
+        root: broot,
+        deps: bdeps,
+        own_lib_id,
+    }) = matched_bin
+    else {
+        return Err(format!("binary target {bin_name:?} not found in workspace"));
+    };
+
+    let bin_id = nodes.len();
+    nodes.push(GraphNode {
+        id: bin_id,
+        package_name: bname.clone(),
+        crate_name: bname.replace('-', "_"),
+        kind: CrateKind::Bin,
+        manifest_dir: bdir,
+        root: broot,
+        edition: bedition,
+        deps: Vec::new(),
+    });
+    parsed_deps.push(bdeps);
+
+    for (idx, dep_refs) in parsed_deps.iter().enumerate() {
+        let dir = &nodes[idx].manifest_dir;
+        let mut resolved: BTreeSet<usize> = BTreeSet::new();
+        if idx == bin_id
+            && let Some(lib_id) = own_lib_id
+        {
+            resolved.insert(lib_id);
+        }
+        for dep in dep_refs {
+            if let Some(target_id) = resolve_dep_to_node(dir, dep, &ws.deps, &by_dir, &by_pkg)
+                && target_id != idx
+            {
+                resolved.insert(target_id);
+            }
+        }
+        nodes[idx].deps = resolved.into_iter().collect();
+    }
+
+    let mut selected: BTreeSet<usize> = BTreeSet::new();
+    let mut stack = vec![bin_id];
+    selected.insert(bin_id);
+    while let Some(id) = stack.pop() {
+        for &dep in &nodes[id].deps {
+            if selected.insert(dep) {
+                stack.push(dep);
+            }
+        }
+    }
+    let old_to_new: BTreeMap<usize, usize> = selected.iter().enumerate().map(|(n, &o)| (o, n)).collect();
+    let mut final_nodes = Vec::with_capacity(selected.len());
+    for (new_id, &old_id) in selected.iter().enumerate() {
+        let mut node = nodes[old_id].clone();
+        node.id = new_id;
+        node.deps = node.deps.iter().filter_map(|d| old_to_new.get(d).copied()).collect();
+        node.deps.sort_unstable();
+        node.deps.dedup();
+        final_nodes.push(node);
+    }
+    let levels = topo_sort_levels(&final_nodes)?;
+    Ok(WorkspaceGraph {
+        root: root_dir,
+        nodes: final_nodes,
+        levels,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_whole_graph_lazy_bin(
+    graph: &WorkspaceGraph,
+    shared_base: &SharedBaseDeps,
+    lazy_roots: &[String],
+    emit_dir: Option<&Path>,
+    emit_obj: bool,
+    strict: bool,
+    verbose: bool,
+    jobs: usize,
+    total_start: Instant,
+) -> ExitCode {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("graph-lazy-bin".to_string())
+            .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
+            .spawn_scoped(scope, || {
+                run_whole_graph_lazy_bin_inner(
+                    graph,
+                    shared_base,
+                    lazy_roots,
+                    emit_dir,
+                    emit_obj,
+                    strict,
+                    verbose,
+                    jobs,
+                    total_start,
+                )
+            })
+            .expect("spawn lazy bin thread");
+        match handle.join() {
+            Ok(code) => code,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_whole_graph_lazy_bin_inner(
+    graph: &WorkspaceGraph,
+    shared_base: &SharedBaseDeps,
+    lazy_roots: &[String],
+    emit_dir: Option<&Path>,
+    emit_obj: bool,
+    strict: bool,
+    verbose: bool,
+    jobs: usize,
+    total_start: Instant,
+) -> ExitCode {
+    let Some(bin_node) = graph.nodes.iter().find(|n| n.kind == CrateKind::Bin) else {
+        eprintln!("compile-graph: no binary target in graph");
+        return ExitCode::from(1);
+    };
+    let mut dep_nodes: Vec<&GraphNode> = Vec::new();
+    for level in &graph.levels {
+        for &id in level {
+            let n = &graph.nodes[id];
+            if n.id != bin_node.id {
+                dep_nodes.push(n);
+            }
+        }
+    }
+
+    let host_cfg = default_host_cfg();
+    let bin_root_canon = std::fs::canonicalize(&bin_node.root).ok();
+    let bin_dir_canon = bin_node.root.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    let shares_dir_with_dep = bin_dir_canon.as_ref().is_some_and(|bd| {
+        dep_nodes
+            .iter()
+            .any(|d| d.root.parent().and_then(|p| std::fs::canonicalize(p).ok()).as_ref() == Some(bd))
+    });
+
+    struct RawCrateFiles {
+        crate_name: String,
+        edition: Edition,
+        env_vars: BTreeMap<String, String>,
+        root_path: PathBuf,
+        root_src: String,
+        files: Vec<(PathBuf, String)>,
+        macro_lib: nanorust_syntax::expand::Library,
+    }
+
+    let mut exported_macros: Vec<(String, String, String, Edition)> = Vec::new();
+    let mut raw_deps: Vec<RawCrateFiles> = Vec::with_capacity(dep_nodes.len());
+    for dep in &dep_nodes {
+        let Ok(root_src) = std::fs::read_to_string(&dep.root) else {
+            let msg = format!("read {}", dep.root.display());
+            if strict {
+                panic!("strict compile-graph failed on crate {}: {msg}", dep.crate_name);
+            }
+            eprintln!("compile-graph: {msg}");
+            return ExitCode::from(1);
+        };
+        let mut dep_lib = nanorust_syntax::expand::Library::default();
+        for (ecrate, emod, etext, eed) in &exported_macros {
+            dep_lib.add_crate_source_edition(ecrate, emod, etext, *eed);
+        }
+        let mut dep_files = Vec::new();
+        if let Some(dep_dir) = dep.root.parent() {
+            let mut stack = vec![dep_dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                paths.sort();
+                for p in paths {
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && bin_root_canon
+                            .as_ref()
+                            .is_none_or(|bc| std::fs::canonicalize(&p).ok().as_ref() != Some(bc))
+                        && let Ok(text) = std::fs::read_to_string(&p)
+                    {
+                        if text.contains("macro_rules!") {
+                            let rel = p.strip_prefix(dep_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                            let module = nanorust_syntax::expand::module_of(rel);
+                            dep_lib.add_crate_source_edition("crate", &module, &text, dep.edition);
+                            exported_macros.push((dep.crate_name.clone(), module, text.clone(), dep.edition));
+                        }
+                        if p != dep.root {
+                            dep_files.push((p, text));
+                        }
+                    }
+                }
+            }
+        }
+        raw_deps.push(RawCrateFiles {
+            crate_name: dep.crate_name.clone(),
+            edition: dep.edition,
+            env_vars: discover_cargo_env(&dep.root),
+            root_path: dep.root.clone(),
+            root_src,
+            files: dep_files,
+            macro_lib: dep_lib,
+        });
+    }
+
+    let bin_root_src = match std::fs::read_to_string(&bin_node.root) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("read {}: {e}", bin_node.root.display());
+            if strict {
+                panic!("strict compile-graph failed on crate {}: {msg}", bin_node.crate_name);
+            }
+            eprintln!("compile-graph: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut bin_macro_lib = nanorust_syntax::expand::Library::default();
+    for (ecrate, emod, etext, eed) in &exported_macros {
+        bin_macro_lib.add_crate_source_edition(ecrate, emod, etext, *eed);
+    }
+    let mut bin_raw_files: Vec<(PathBuf, String)> = Vec::new();
+    if !shares_dir_with_dep && let Some(root_dir) = bin_node.root.parent() {
+        let mut stack = vec![root_dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            paths.sort();
+            for p in paths {
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && let Ok(text) = std::fs::read_to_string(&p)
+                {
+                    if text.contains("macro_rules!") {
+                        let rel = p.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                        let module = nanorust_syntax::expand::module_of(rel);
+                        bin_macro_lib.add_crate_source_edition("crate", &module, &text, bin_node.edition);
+                    }
+                    if p != bin_node.root {
+                        bin_raw_files.push((p, text));
+                    }
+                }
+            }
+        }
+    } else if bin_root_src.contains("macro_rules!") {
+        bin_macro_lib.add_crate_source_edition("crate", "", &bin_root_src, bin_node.edition);
+    }
+    let bin_env = discover_cargo_env(&bin_node.root);
+
+    let bin_crate_idx = raw_deps.len();
+    let mut flat_jobs: Vec<(usize, bool, PathBuf, String)> = Vec::new();
+    for (idx, dep) in raw_deps.iter().enumerate() {
+        flat_jobs.push((idx, true, dep.root_path.clone(), dep.root_src.clone()));
+        for (p, text) in &dep.files {
+            flat_jobs.push((idx, false, p.clone(), text.clone()));
+        }
+    }
+    flat_jobs.push((bin_crate_idx, true, bin_node.root.clone(), bin_root_src.clone()));
+    for (p, text) in &bin_raw_files {
+        flat_jobs.push((bin_crate_idx, false, p.clone(), text.clone()));
+    }
+
+    let mut order: Vec<(usize, usize)> = flat_jobs.iter().enumerate().map(|(i, (_, _, _, t))| (i, t.len())).collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let workers = nanorust_front::pool::workers_for_cap(flat_jobs.len(), nanorust_front::pool::MIN_ITEMS_PER_WORKER_PARSE, jobs);
+    let mut parsed_slots: Vec<Option<nanorust_front::collect::SourceFile>> = (0..flat_jobs.len()).map(|_| None).collect();
+    if workers <= 1 {
+        let mod_read = |p: &str| std::fs::read(p).ok();
+        for (slot_idx, _) in order {
+            let (cidx, _, ref path, ref text) = flat_jobs[slot_idx];
+            let ps = path.to_string_lossy().into_owned();
+            let (ed, env_map, lib_opt) = if cidx == bin_crate_idx {
+                (bin_node.edition, &bin_env, (!bin_macro_lib.is_empty()).then_some(&bin_macro_lib))
+            } else {
+                let d = &raw_deps[cidx];
+                (d.edition, &d.env_vars, (!d.macro_lib.is_empty()).then_some(&d.macro_lib))
+            };
+            let menv = MacroEnv {
+                env: Some(env_map),
+                read_file: Some(&mod_read),
+            };
+            parsed_slots[slot_idx] = Some(expand_or_parse_source(&ps, text.clone(), ed, &host_cfg, &menv, lib_opt));
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let mut batches: Vec<Vec<(usize, nanorust_front::collect::SourceFile)>> = (0..workers).map(|_| Vec::new()).collect();
+        nanorust_front::pool::run_workers_mut(&mut batches, |_, out| {
+            let mod_read = |p: &str| std::fs::read(p).ok();
+            loop {
+                let pos = next.fetch_add(1, Ordering::Relaxed);
+                if pos >= order.len() {
+                    break;
+                }
+                let slot_idx = order[pos].0;
+                let (cidx, _, ref path, ref text) = flat_jobs[slot_idx];
+                let ps = path.to_string_lossy().into_owned();
+                let (ed, env_map, lib_opt) = if cidx == bin_crate_idx {
+                    (bin_node.edition, &bin_env, (!bin_macro_lib.is_empty()).then_some(&bin_macro_lib))
+                } else {
+                    let d = &raw_deps[cidx];
+                    (d.edition, &d.env_vars, (!d.macro_lib.is_empty()).then_some(&d.macro_lib))
+                };
+                let menv = MacroEnv {
+                    env: Some(env_map),
+                    read_file: Some(&mod_read),
+                };
+                let sf = expand_or_parse_source(&ps, text.clone(), ed, &host_cfg, &menv, lib_opt);
+                out.push((slot_idx, sf));
+            }
+        });
+        for batch in batches {
+            for (slot_idx, sf) in batch {
+                parsed_slots[slot_idx] = Some(sf);
+            }
+        }
+    }
+
+    let mut dep_roots: Vec<Option<nanorust_front::collect::SourceFile>> = (0..raw_deps.len()).map(|_| None).collect();
+    let mut dep_maps: Vec<BTreeMap<PathBuf, nanorust_front::collect::SourceFile>> = (0..raw_deps.len()).map(|_| BTreeMap::new()).collect();
+    let mut bin_root_sf: Option<nanorust_front::collect::SourceFile> = None;
+    let mut bin_preloaded: HashMap<PathBuf, nanorust_front::collect::SourceFile> = HashMap::new();
+    for ((cidx, is_root, path, _), sf_opt) in flat_jobs.into_iter().zip(parsed_slots) {
+        let Some(sf) = sf_opt else {
+            continue;
+        };
+        if cidx == bin_crate_idx {
+            if is_root {
+                bin_root_sf = Some(sf);
+            } else {
+                bin_preloaded.insert(path, sf);
+            }
+        } else if is_root {
+            dep_roots[cidx] = Some(sf);
+        } else {
+            dep_maps[cidx].insert(path, sf);
+        }
+    }
+
+    let mut workspace_deps: Vec<WorkspaceDep> = Vec::with_capacity(raw_deps.len());
+    for (dep, (r_opt, files)) in raw_deps.into_iter().zip(dep_roots.into_iter().zip(dep_maps)) {
+        if let Some(root) = r_opt {
+            workspace_deps.push(WorkspaceDep {
+                name: dep.crate_name,
+                root,
+                files,
+            });
+        }
+    }
+    let root_sf = bin_root_sf.expect("bin root source");
+    let bin_edition = bin_node.edition;
+    let bin_lib_ref = (!bin_macro_lib.is_empty()).then_some(&bin_macro_lib);
+    let mut load = |parent: &str, name: &str, _: &str| -> Option<nanorust_front::collect::SourceFile> {
+        let parent_path = Path::new(parent);
+        let dir = parent_path.parent()?;
+        let stem = parent_path.file_stem()?.to_str()?;
+        let candidates = if matches!(stem, "lib" | "main" | "mod") {
+            [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+        } else {
+            [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+        };
+        for candidate in candidates {
+            if let Some(sf) = bin_preloaded.remove(&candidate) {
+                return Some(sf);
+            }
+            if let Ok(text) = std::fs::read_to_string(&candidate) {
+                let ps = candidate.to_string_lossy().into_owned();
+                let mod_read = |p: &str| std::fs::read(p).ok();
+                let menv = MacroEnv {
+                    env: Some(&bin_env),
+                    read_file: Some(&mod_read),
+                };
+                return Some(expand_or_parse_source(&ps, text, bin_edition, &host_cfg, &menv, bin_lib_ref));
+            }
+        }
+        None
+    };
+
+    let config = ColdConfig {
+        crate_name: bin_node.crate_name.clone(),
+        cfg: Some(host_cfg.clone()),
+        overflow_checks: true,
+        panic_symbols: BTreeMap::new(),
+        workspace_deps,
+    };
+    let lazy_cfg = LazyConfig {
+        enabled: true,
+        whole_workspace: true,
+        include_pub_roots: false,
+        roots: lazy_roots.to_vec(),
+    };
+    let cap_fn = |_: usize| -> usize { jobs };
+    let (mut built, timings) =
+        match build_crate_with_shared_deps_timed_lazy(root_sf, &mut load, shared_base, &[], config, Some(&cap_fn), None, Some(&lazy_cfg)) {
+            Ok(res) => res,
+            Err(err) => {
+                let msg = format!("front error: {err:?}");
+                if strict {
+                    panic!("strict compile-graph failed on crate {}: {msg}", bin_node.crate_name);
+                }
+                eprintln!("compile-graph: {msg}");
+                return ExitCode::from(1);
+            }
+        };
+    if strict {
+        enforce_strict_cold(&bin_node.crate_name, &built);
+    }
+
+    let target = if cfg!(target_arch = "aarch64") {
+        nanorust_backend::Target::Aarch64Linux
+    } else {
+        nanorust_backend::Target::X86_64Linux
+    };
+    let empty_precompiled = BTreeMap::new();
+    let obj = match nanorust_backend::compile_verified_module_threads(
+        &built.module,
+        target,
+        nanorust_backend::OptLevel::None,
+        &empty_precompiled,
+        jobs.max(1),
+    ) {
+        Ok(obj) => obj,
+        Err(err) => {
+            let msg = format!("codegen failed: {err:?}");
+            if strict {
+                panic!("strict compile-graph failed on crate {}: {msg}", bin_node.crate_name);
+            }
+            eprintln!("compile-graph: {msg}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let obj_len = obj.len();
+    let (nrx_len, rlib_len) = if let Some(dir) = emit_dir {
+        let stem = bin_node.package_name.replace('-', "_");
+        if emit_obj {
+            let obj_path = dir.join(format!("{}.o", bin_node.crate_name));
+            if let Err(err) = std::fs::write(&obj_path, &obj) {
+                if strict {
+                    panic!("strict compile-graph failed: write {}: {err}", obj_path.display());
+                }
+                eprintln!("compile-graph: write {}: {err}", obj_path.display());
+                return ExitCode::from(1);
+            }
+        }
+        let nrx_bytes = nrx::emit_nrx(&bin_node.crate_name, &mut built);
+        let nrx_path = dir.join(format!("{stem}.nrx"));
+        if let Err(err) = std::fs::write(&nrx_path, &nrx_bytes) {
+            if strict {
+                panic!("strict compile-graph failed: write {}: {err}", nrx_path.display());
+            }
+            eprintln!("compile-graph: write {}: {err}", nrx_path.display());
+            return ExitCode::from(1);
+        }
+        let rlib_path = dir.join(format!("lib{stem}.rlib"));
+        let rlen = match rlib::write_rlib_to_file(&rlib_path, &bin_node.crate_name, &obj) {
+            Ok(l) => l,
+            Err(err) => {
+                if strict {
+                    panic!("strict compile-graph failed: write {}: {err}", rlib_path.display());
+                }
+                eprintln!("compile-graph: write {}: {err}", rlib_path.display());
+                return ExitCode::from(1);
+            }
+        };
+        (nrx_bytes.len(), rlen)
+    } else {
+        (0, 0)
+    };
+
+    let total_ms = total_start.elapsed().as_secs_f64() * 1e3;
+    if verbose {
+        println!(
+            "  [lazy-bin] ok {} bodies={} checked={} lowered={} mono={} funcs={} sig_err={} refused={} rlib={}B nrx={}B obj={}B check={:.1}ms lower={:.1}ms mono={:.1}ms total={:.1}ms",
+            bin_node.crate_name,
+            built.bodies,
+            built.checked,
+            built.lowered,
+            built.monomorphized,
+            built.module.funcs.len(),
+            built.signature_errors,
+            built.refused.len(),
+            rlib_len,
+            nrx_len,
+            obj_len,
+            timings.check_ns as f64 / 1e6,
+            timings.lower_ns as f64 / 1e6,
+            timings.mono_ns as f64 / 1e6,
+            total_ms
+        );
+    }
+    println!(
+        "compile-graph levels={} crates={} compiled={} failed=0 strict={} jobs={} lazy=true bodies={} checked={} lowered={} mono={} funcs={} sig_err={} refused={} rlib_bytes={} nrx_bytes={} obj_bytes={} total={total_ms:.1}ms",
+        graph.levels.len(),
+        graph.nodes.len(),
+        graph.nodes.len(),
+        strict,
+        jobs,
+        built.bodies,
+        built.checked,
+        built.lowered,
+        built.monomorphized,
+        built.module.funcs.len(),
+        built.signature_errors,
+        built.refused.len(),
+        rlib_len,
+        nrx_len,
+        obj_len
+    );
+    ExitCode::SUCCESS
 }

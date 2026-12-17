@@ -571,6 +571,25 @@ fn peephole_minst(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
                         break;
                     }
                 }
+                MInst::Extend {
+                    from: f1,
+                    dst: Reg::Virtual(v1),
+                    src: Reg::Virtual(sv),
+                    ..
+                } if sv != v1 && i + 1 < end && ps.defs(v1.index()) == 1 && ps.uses(v1.index()) == 1 => {
+                    if let MInst::Extend {
+                        from: f2,
+                        src: src2 @ Reg::Virtual(_),
+                        ..
+                    } = &mut func.insts[i + 1]
+                        && *src2 == Reg::Virtual(v1)
+                        && width_bits(*f2) <= width_bits(f1)
+                    {
+                        *src2 = Reg::Virtual(sv);
+                        ps.mark_dead(i);
+                        any_dead = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -753,6 +772,26 @@ fn eliminate_redundant_zext(func: &mut MachFunction<MInst>, ps: &mut PeepholeScr
                 ..
             }
             | MInst::BitScan {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::Andn {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::AndnMem {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::Rorx {
+                width: Width::W32,
+                dst: Reg::Virtual(d),
+                ..
+            }
+            | MInst::RorxMem {
                 width: Width::W32,
                 dst: Reg::Virtual(d),
                 ..
@@ -1157,6 +1196,10 @@ fn classify_mem_write(
         | MInst::Cmov { .. }
         | MInst::CmovMem { .. }
         | MInst::BitScan { .. }
+        | MInst::Andn { .. }
+        | MInst::AndnMem { .. }
+        | MInst::Rorx { .. }
+        | MInst::RorxMem { .. }
         | MInst::Bswap { .. }
         | MInst::Jmp { .. }
         | MInst::Jcc { .. }

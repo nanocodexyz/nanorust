@@ -213,6 +213,7 @@ struct SlabReloc {
 }
 
 const OWNED_NONE: u32 = u32::MAX;
+const OWNED_STANDARD_CFI: u32 = u32::MAX - 1;
 
 #[derive(Clone, Copy)]
 struct SlabFunc {
@@ -274,11 +275,11 @@ impl CompiledSlab {
         if self.funcs.capacity() < func_hint {
             self.funcs.reserve(func_hint - self.funcs.len());
         }
-        let reloc_hint = func_hint.saturating_mul(2);
+        let reloc_hint = func_hint.saturating_mul(12).min(262_144);
         if self.relocs.capacity() < reloc_hint {
             self.relocs.reserve(reloc_hint - self.relocs.len());
         }
-        let code_hint = func_hint.saturating_mul(512).min(16 * 1024 * 1024);
+        let code_hint = func_hint.saturating_mul(2048).min(16 * 1024 * 1024);
         if self.code.capacity() < code_hint {
             self.code.reserve(code_hint - self.code.len());
         }
@@ -350,11 +351,17 @@ impl CompiledSlab {
                 });
             }
         }
-        let cfi_start = self.cfi.len() as u32;
-        if !cfi.is_empty() && self.cfi.capacity() < self.cfi.len() + cfi.len() {
-            self.cfi.reserve(cfi.len().max(1024));
-        }
-        self.cfi.extend_from_slice(cfi);
+        let (cfi_start, owned_cfi) =
+            if std::ptr::eq(cfi.as_ptr(), nanorust_template::STANDARD_CFI.as_ptr()) && cfi.len() == nanorust_template::STANDARD_CFI.len() {
+                (0u32, OWNED_STANDARD_CFI)
+            } else {
+                let start = self.cfi.len() as u32;
+                if !cfi.is_empty() && self.cfi.capacity() < self.cfi.len() + cfi.len() {
+                    self.cfi.reserve(cfi.len().max(1024));
+                }
+                self.cfi.extend_from_slice(cfi);
+                (start, OWNED_NONE)
+            };
         let cs_start = self.call_sites.len() as u32;
         if !call_sites.is_empty() && self.call_sites.capacity() < self.call_sites.len() + call_sites.len() {
             self.call_sites.reserve(call_sites.len().max(512));
@@ -381,7 +388,7 @@ impl CompiledSlab {
             reloc_len: raw_relocs.len() as u32,
             cfi_start,
             cfi_len: cfi.len() as u32,
-            owned_cfi: OWNED_NONE,
+            owned_cfi,
             cs_start,
             cs_len: call_sites.len() as u32,
             align,
@@ -2487,7 +2494,9 @@ impl<'a> FuncRef<'a> {
         match self {
             FuncRef::Owned(c) => c.cfi.as_slice(),
             FuncRef::Slab { slab, func } => {
-                if func.owned_cfi != OWNED_NONE {
+                if func.owned_cfi == OWNED_STANDARD_CFI {
+                    &nanorust_template::STANDARD_CFI
+                } else if func.owned_cfi != OWNED_NONE {
                     slab.owned_cfis[func.owned_cfi as usize].as_slice()
                 } else {
                     &slab.cfi[func.cfi_start as usize..(func.cfi_start + func.cfi_len) as usize]

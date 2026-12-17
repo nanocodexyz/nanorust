@@ -1064,6 +1064,30 @@ pub enum Inst {
         dst: Gpr,
         src: Gpr,
     },
+    AndnRR {
+        width: Width,
+        dst: Gpr,
+        src1: Gpr,
+        src2: Gpr,
+    },
+    AndnRM {
+        width: Width,
+        dst: Gpr,
+        src1: Gpr,
+        src2: Mem,
+    },
+    RorxRI {
+        width: Width,
+        dst: Gpr,
+        src: Gpr,
+        amount: u8,
+    },
+    RorxMI {
+        width: Width,
+        dst: Gpr,
+        src: Mem,
+        amount: u8,
+    },
     Bswap {
         width: Width,
         dst: Gpr,

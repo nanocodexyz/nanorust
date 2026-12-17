@@ -752,7 +752,32 @@ impl Lower<'_> {
                     } else {
                         IntCC::Eq
                     };
-                    let band_width = int_width(self.value_type(band_val));
+                    let band_ty = self.value_type(band_val);
+                    if band_ty == Type::I128 {
+                        let (src_val, mask) = if let Some(c) = self.const_of(band_args[1]) {
+                            (band_args[0], c)
+                        } else {
+                            (
+                                band_args[1],
+                                self.const_of(band_args[0]).expect("absorbed wide band has const mask"),
+                            )
+                        };
+                        let (src_lo, src_hi) = self.get_two(src_val)?;
+                        let mask_lo = mask as u64;
+                        let mask_hi = (mask >> 64) as u64;
+                        let (reg, imm) = if mask_hi == 0 {
+                            (src_lo, mask_lo as i32)
+                        } else {
+                            (src_hi, mask_hi as i32)
+                        };
+                        self.push(MInst::TestImm {
+                            width: Width::W64,
+                            left: virt(reg),
+                            imm,
+                        });
+                        return Ok(int_cond(eff_cond));
+                    }
+                    let band_width = int_width(band_ty);
                     if (cmp_c == 0 || cmp_c == 1)
                         && let Some((x, bit)) = self.try_absorbed_var_bt(band_args)
                     {
@@ -1000,6 +1025,31 @@ impl Lower<'_> {
         if ty != Type::I128
             && let Some((band_val, band_args)) = self.absorbed_band_of(resolved)
         {
+            let band_ty = self.value_type(band_val);
+            if band_ty == Type::I128 {
+                let (src_val, mask) = if let Some(c) = self.const_of(band_args[1]) {
+                    (band_args[0], c)
+                } else {
+                    (
+                        band_args[1],
+                        self.const_of(band_args[0]).expect("absorbed wide band has const mask"),
+                    )
+                };
+                let (src_lo, src_hi) = self.get_two(src_val)?;
+                let mask_lo = mask as u64;
+                let mask_hi = (mask >> 64) as u64;
+                let (reg, imm) = if mask_hi == 0 {
+                    (src_lo, mask_lo as i32)
+                } else {
+                    (src_hi, mask_hi as i32)
+                };
+                self.push(MInst::TestImm {
+                    width: Width::W64,
+                    left: virt(reg),
+                    imm,
+                });
+                return Ok(Cond::Ne);
+            }
             if let Some((x, bit)) = self.try_absorbed_var_bt(band_args) {
                 self.emit_var_bt(x, bit)?;
                 return Ok(Cond::B);
@@ -1009,7 +1059,7 @@ impl Lower<'_> {
             } else {
                 (band_args[0], band_args[1])
             };
-            let width = int_width(self.value_type(band_val));
+            let width = int_width(band_ty);
             if let Some(imm) = self.imm32_of(rhs) {
                 if let Some((offset, addr)) = self.folded_load_of(lhs) {
                     let dst = self.amode(addr, offset)?;
