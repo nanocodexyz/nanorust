@@ -1,0 +1,31 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "forward"
+; CHECK: [[INT:v[0-9]+]] = load.i64 [v0 + 8]
+; CHECK: [[PTR:v[0-9]+]] = bitcast.ptr [[INT]]
+; CHECK: memcpy {{v[0-9]+}}, [[PTR]],
+; CHECK: call f1(
+func f0 "forward" export default c (ptr noalias(24)) -> (i64) {
+    ss0 = slot 1024 align 8
+    ss1 = slot 1032 align 8
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 8] align 8
+    v2 = bitcast.ptr v1
+    v3 = stack_addr ss0 + 0
+    v4 = iconst.ptr 1024
+    memcpy v3, v2, v4
+    v5 = stack_addr ss1 + 0
+    v6 = iconst.ptr 8
+    v7 = iadd.ptr v5, v6
+    memcpy v7, v3, v4
+    v8 = call f1(v5)
+    return v8
+}
+func f1 "sum" local default c (ptr) -> (i64) inline_never {
+block0(v0: ptr):
+    v1 = load.i64 [v0 + 0] align 8
+    v2 = load.i64 [v0 + 1024] align 8
+    v3 = iadd.i64 v1, v2
+    return v3
+}

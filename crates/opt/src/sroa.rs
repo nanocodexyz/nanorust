@@ -2785,7 +2785,21 @@ fn materialize_ptr(body: &mut Body, out: &mut Vec<Inst>, root: Root, off: i64) -
                 ))
             }
         }
-        Root::Value(v) => {
+        Root::Value(value) => {
+            let v = if body.value_type(value) == Type::Ptr {
+                value
+            } else {
+                new_value(
+                    body,
+                    out,
+                    InstData::Cast {
+                        op: CastOp::Bitcast,
+                        to: Type::Ptr,
+                        arg: value,
+                    },
+                    Type::Ptr,
+                )
+            };
             if off == 0 {
                 Some(v)
             } else {
