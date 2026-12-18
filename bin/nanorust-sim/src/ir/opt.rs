@@ -2351,13 +2351,47 @@ block4:
 block5:
     return v10
 }
+func f4 "two_latches" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = iconst.i64 1
+    jump block1(v1, v1, v2, v1)
+block1(v3: i64, v4: i64, v5: i64, v6: i64):
+    v7 = ushr.i64 v0, v4
+    v8 = bxor.i64 v7, v3
+    v9 = iconst.i64 1
+    v10 = band.i64 v7, v9
+    brif v10, block2, block3(v8)
+block2:
+    v11 = call f0(v8, v4)
+    jump block3(v11)
+block3(v12: i64):
+    v13 = iconst.i64 31
+    v14 = imul.i64 v6, v13
+    v15 = iadd.i64 v14, v12
+    v16 = iconst.i64 4
+    v17 = icmp ult v5, v16
+    brif v17, block4, block6
+block4:
+    v18 = iconst.i64 1
+    v19 = iadd.i64 v5, v18
+    v20 = ushr.i64 v0, v5
+    v21 = iconst.i64 2
+    v22 = band.i64 v20, v21
+    brif v22, block5, block1(v1, v5, v19, v15)
+block5:
+    v23 = call f0(v20, v5)
+    jump block1(v23, v5, v19, v15)
+block6:
+    return v15
+}
 "#;
 
 fn check_unroll_pre_latch(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let module = parse_module(UNROLL_PRE_LATCH_MODULE).expect("valid unroll pre-latch module");
     verify_module(&module).expect("unroll pre-latch module verifies");
     let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let calls: Vec<(String, Vec<u128>)> = ["pre_latch", "latch_preds", "raw_step"]
+    let calls: Vec<(String, Vec<u128>)> = ["pre_latch", "latch_preds", "raw_step", "two_latches"]
         .iter()
         .flat_map(|name| [r, r | 8, r & !8, r | 0x300, 0, u64::MAX].map(|x| (name.to_string(), vec![u128::from(x)])))
         .collect();
@@ -2365,7 +2399,7 @@ fn check_unroll_pre_latch(seed: u64, stats: &mut Stats) -> Result<(), Violation>
     let mut optimized = module.clone();
     nanorust_opt::optimize(&mut optimized);
     compare(seed, "unroll-pre-latch", &module, &optimized, &calls, &expected)?;
-    for name in ["pre_latch", "raw_step"] {
+    for name in ["pre_latch", "raw_step", "two_latches"] {
         let body = optimized
             .funcs
             .iter()

@@ -751,35 +751,44 @@ fn dead_end(body: &Body, block: Block) -> bool {
 }
 
 fn latch_test(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], in_loop: &DenseBitSet<Block>) -> Option<(Block, BlockCall)> {
-    let [latch] = latches else { return None };
-    if *latch == header {
+    let (&first, rest) = latches.split_first()?;
+    if latches.contains(&header) {
         return None;
     }
-    let (test, stay) = match body.insts[body.terminator(*latch)?] {
-        InstData::Brif { .. } => (*latch, header),
-        InstData::Jump { .. } => {
-            let pred = match cfg.preds(*latch) {
-                [pred] => *pred,
-                preds if armed(Canary::OptUnrollSkipsLatchPreds) => *preds.iter().find(|pred| {
-                    body.terminator(**pred)
-                        .is_some_and(|term| matches!(body.insts[term], InstData::Brif { .. }))
-                })?,
-                _ => return None,
-            };
-            if pred == header {
-                return None;
-            }
-            (pred, *latch)
+    if let [latch] = latches
+        && armed(Canary::OptUnrollSkipsLatchPreds)
+        && matches!(body.insts[body.terminator(*latch)?], InstData::Jump { .. })
+        && let Some(test) = cfg
+            .preds(*latch)
+            .iter()
+            .filter(|pred| **pred != header)
+            .find_map(|pred| exit_call(body, *pred, in_loop).map(|exit| (*pred, exit)))
+    {
+        return Some(test);
+    }
+    let mut test = rest.iter().fold(first, |at, latch| cfg.lca(at, *latch));
+    loop {
+        if test == header {
+            return None;
         }
-        _ => return None,
-    };
-    let InstData::Brif { then_dest, else_dest, .. } = body.insts[body.terminator(test)?] else {
+        if let Some(exit) = exit_call(body, test, in_loop) {
+            return Some((test, exit));
+        }
+        test = cfg.idom_of(test)?;
+    }
+}
+
+fn exit_call(body: &Body, block: Block, in_loop: &DenseBitSet<Block>) -> Option<BlockCall> {
+    let InstData::Brif { then_dest, else_dest, .. } = body.insts[body.terminator(block)?] else {
         return None;
     };
-    let (then_block, else_block) = (body.block_call(then_dest).block, body.block_call(else_dest).block);
-    match (then_block == stay, else_block == stay) {
-        (true, false) if !in_loop.contains(else_block) => Some((test, else_dest)),
-        (false, true) if !in_loop.contains(then_block) => Some((test, then_dest)),
+    let (then_in, else_in) = (
+        in_loop.contains(body.block_call(then_dest).block),
+        in_loop.contains(body.block_call(else_dest).block),
+    );
+    match (then_in, else_in) {
+        (true, false) => Some(else_dest),
+        (false, true) => Some(then_dest),
         _ => None,
     }
 }
