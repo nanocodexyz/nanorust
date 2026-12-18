@@ -878,6 +878,17 @@ impl Library {
                 .find_map(|krate| exact(krate, ""))
                 .or_else(|| exact("crate", "")),
             Some(krate) => exact(krate, module)
+                .or_else(|| {
+                    if module.is_empty() {
+                        None
+                    } else {
+                        let suffix = format!("::{module}");
+                        indices
+                            .iter()
+                            .map(|&idx| &self.macros[idx])
+                            .find(|candidate| candidate.krate == krate && candidate.module.ends_with(&suffix))
+                    }
+                })
                 .or_else(|| exact(krate, ""))
                 .or_else(|| {
                     indices
@@ -1626,6 +1637,13 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                     })
                 } else if segments.len() == 1 {
                     options.library.and_then(|library| library.find(None, "", name))
+                } else if matches!(segments[0], "super" | "self") {
+                    let mut start = 1;
+                    while start + 1 < segments.len() && matches!(segments[start], "super" | "self") {
+                        start += 1;
+                    }
+                    let rel_mod = segments[start..segments.len() - 1].join("::");
+                    options.library.and_then(|library| library.find(Some("crate"), &rel_mod, name))
                 } else if options.library.is_some_and(|library| library.has_crate(segments[0])) {
                     options
                         .library
@@ -2051,6 +2069,17 @@ fn imported_macro(imports: &[(String, Vec<String>)], scopes: &[u32], enclosing: 
     let visible = |at: usize| enclosing.contains(&scopes[at]);
     for (at, (local, path)) in imports.iter().enumerate() {
         if local == name && path.len() >= 2 && visible(at) {
+            if matches!(path[0].as_str(), "super" | "self") {
+                let mut start = 1;
+                while start + 1 < path.len() && matches!(path[start].as_str(), "super" | "self") {
+                    start += 1;
+                }
+                return Some((
+                    "crate".to_string(),
+                    path[start..path.len() - 1].join("::"),
+                    path[path.len() - 1].clone(),
+                ));
+            }
             let krate = if path[0].is_empty() {
                 path.get(1)?.clone()
             } else {
@@ -2061,6 +2090,13 @@ fn imported_macro(imports: &[(String, Vec<String>)], scopes: &[u32], enclosing: 
     }
     for (at, (local, path)) in imports.iter().enumerate() {
         if local == "*" && !path.is_empty() && visible(at) && !armed(Canary::SyntaxMacroGlobImportIgnored) {
+            if matches!(path[0].as_str(), "super" | "self") {
+                let mut start = 1;
+                while start < path.len() && matches!(path[start].as_str(), "super" | "self") {
+                    start += 1;
+                }
+                return Some(("crate".to_string(), path[start..].join("::"), name.to_string()));
+            }
             return Some((path[0].clone(), path[1..].join("::"), name.to_string()));
         }
     }

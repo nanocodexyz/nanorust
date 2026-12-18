@@ -122,6 +122,189 @@ pub fn expand_only_parsed(
     (current, file)
 }
 
+fn load_macro_use_mod_text(base_dir: &Path, mod_name: &str, reader: FileReader<'_>) -> Option<String> {
+    let c1 = base_dir.join(format!("{mod_name}.rs"));
+    if let Some(s) = c1.to_str()
+        && let Some(bytes) = reader(s)
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        return Some(text);
+    }
+    let c2 = base_dir.join(mod_name).join("mod.rs");
+    if let Some(s) = c2.to_str()
+        && let Some(bytes) = reader(s)
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        return Some(text);
+    }
+    None
+}
+
+fn normalize_nested_path_macro_rep(source: &str) -> Option<String> {
+    if !source.contains("macro_rules!") || !source.contains(")::+") {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if i + 3 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'(' && bytes[i + 2] == b'$' {
+            let id_start = i + 3;
+            let mut j = id_start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > id_start {
+                let ident = &source[id_start..j];
+                if source[j..].starts_with(":ident)::+") {
+                    out.push('$');
+                    out.push_str(ident);
+                    out.push_str(":path");
+                    i = j + ":ident)::+".len();
+                    changed = true;
+                    continue;
+                }
+                if source[j..].starts_with(")::+") {
+                    out.push('$');
+                    out.push_str(ident);
+                    i = j + ")::+".len();
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        let ch = source[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+fn expand_macro_use_mods(
+    source: &str,
+    path: &str,
+    edition: Edition,
+    cfg: Option<&[(String, Option<String>)]>,
+    menv: &MacroEnv<'_>,
+) -> Option<String> {
+    if !crate::program::has_macro_invocation(source) {
+        return None;
+    }
+    let norm_src = normalize_nested_path_macro_rep(source);
+    let working = norm_src.as_deref().unwrap_or(source);
+    let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+    let env_pairs: Vec<(&str, &str)> = menv
+        .env
+        .map(|m| m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
+        .unwrap_or_default();
+    let env_opt = (!env_pairs.is_empty()).then_some(env_pairs.as_slice());
+    let mut macro_lib = nanorust_syntax::expand::Library::default();
+    if let Some(reader) = menv.read_file
+        && let Some(parent) = Path::new(path).parent()
+    {
+        let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let mut loaded_keys: BTreeSet<String> = BTreeSet::new();
+        let mut add_mods_from = |dir: &Path, text: &str, lib: &mut nanorust_syntax::expand::Library| {
+            if !text.contains("macro_use") {
+                return;
+            }
+            for m in crate::program::collect_macro_use_modules(text) {
+                let key = format!("{}::{m}", dir.display());
+                if !loaded_keys.insert(key) {
+                    continue;
+                }
+                if let Some(mod_text) = load_macro_use_mod_text(dir, &m, reader)
+                    && mod_text.contains("macro_rules!")
+                {
+                    let n = normalize_nested_path_macro_rep(&mod_text);
+                    lib.add_crate_source_edition("crate", "", n.as_deref().unwrap_or(&mod_text), edition);
+                }
+            }
+        };
+        let own_dir = if matches!(stem, "lib" | "main" | "mod") {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        add_mods_from(&own_dir, working, &mut macro_lib);
+        let mut cur_dir = Some(parent);
+        for _ in 0..4 {
+            let Some(dir) = cur_dir else {
+                break;
+            };
+            let mut hit_root = false;
+            for fname in ["mod.rs", "lib.rs", "main.rs"] {
+                let cand = dir.join(fname);
+                let is_root = fname != "mod.rs";
+                if let Some(cs) = cand.to_str() {
+                    if cs == path {
+                        if is_root {
+                            hit_root = true;
+                        }
+                        continue;
+                    }
+                    if let Some(bytes) = reader(cs)
+                        && let Ok(anc_text) = String::from_utf8(bytes)
+                    {
+                        add_mods_from(dir, &anc_text, &mut macro_lib);
+                        if anc_text.contains("macro_rules!") {
+                            let n = normalize_nested_path_macro_rep(&anc_text);
+                            macro_lib.add_crate_source_edition("crate", "", n.as_deref().unwrap_or(&anc_text), edition);
+                        }
+                        if !macro_lib.is_empty() && macro_lib.any_invoked_in(&anc_text) {
+                            let anc_opts = nanorust_syntax::expand::Options {
+                                edition,
+                                file_name: cs,
+                                crate_name: "",
+                                cfg: &cfg_pairs,
+                                env: env_opt,
+                                library: Some(&macro_lib),
+                                read: None,
+                            };
+                            if let Ok(anc_exp) = nanorust_syntax::expand::expand_with(&anc_text, &anc_opts)
+                                && anc_exp.source.contains("macro_rules!")
+                            {
+                                let n = normalize_nested_path_macro_rep(&anc_exp.source);
+                                macro_lib.add_crate_source_edition("crate", "", n.as_deref().unwrap_or(&anc_exp.source), edition);
+                            }
+                        }
+                        if is_root {
+                            hit_root = true;
+                        }
+                    }
+                }
+            }
+            if hit_root {
+                break;
+            }
+            cur_dir = dir.parent();
+        }
+    }
+    let has_lib_hit = !macro_lib.is_empty() && macro_lib.any_invoked_in(working);
+    if !has_lib_hit && norm_src.is_none() {
+        return None;
+    }
+    let options = nanorust_syntax::expand::Options {
+        edition,
+        file_name: path,
+        crate_name: "",
+        cfg: &cfg_pairs,
+        env: env_opt,
+        library: (!macro_lib.is_empty()).then_some(&macro_lib),
+        read: None,
+    };
+    let Ok(exp) = nanorust_syntax::expand::expand_with(working, &options) else {
+        return None;
+    };
+    let out = if exp.source.contains("__nanorust_format_args__") {
+        exp.source.replace("__nanorust_format_args__", "format_args!")
+    } else {
+        exp.source
+    };
+    (out != source).then_some(out)
+}
+
 fn expand_inner(
     source: &str,
     path: &str,
@@ -131,7 +314,13 @@ fn expand_inner(
     menv: &MacroEnv<'_>,
     only_fns: Option<&BTreeSet<&str>>,
 ) -> (String, File) {
-    let mut current = source.to_string();
+    let mut current = if only_fns.is_none()
+        && let Some(expanded) = expand_macro_use_mods(source, path, edition, cfg, menv)
+    {
+        expanded
+    } else {
+        source.to_string()
+    };
     let mut file = File::default();
     if file.parse(&current, edition).is_some() {
         return (current, file);

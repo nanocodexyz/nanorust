@@ -1510,30 +1510,34 @@ impl<'a> Cx<'a> {
         self.t.ret = replaced_ret;
         let mut index = 0;
         let mut body = None;
-        for child in self.src.children(node) {
-            match self.src.kind(child) {
-                N::SelfParam => {
-                    let name = self.sym("self");
-                    let mutable = self.src.has_token(child, T::KwMut, 3) && self.src.tok(self.src.lo(child)) != T::And;
-                    let local = self.add_local(name, inputs[index], mutable, 0, child);
-                    self.set_res(child, Res::Local(local));
-                    self.set_ty(child, inputs[index]);
-                    self.t.params.push(child);
-                    index += 1;
+        if self.src.kind(node) == N::ExprClosure {
+            body = self.src.children(node).last().copied();
+        } else {
+            for child in self.src.children(node) {
+                match self.src.kind(child) {
+                    N::SelfParam => {
+                        let name = self.sym("self");
+                        let mutable = self.src.has_token(child, T::KwMut, 3) && self.src.tok(self.src.lo(child)) != T::And;
+                        let local = self.add_local(name, inputs[index], mutable, 0, child);
+                        self.set_res(child, Res::Local(local));
+                        self.set_ty(child, inputs[index]);
+                        self.t.params.push(child);
+                        index += 1;
+                    }
+                    N::Param => {
+                        let pat = self
+                            .src
+                            .children(child)
+                            .into_iter()
+                            .find(|c| self.src.kind(*c) != N::Attr)
+                            .expect("param pat");
+                        self.check_pat(pat, inputs[index], 0)?;
+                        self.t.params.push(pat);
+                        index += 1;
+                    }
+                    N::Block => body = Some(child),
+                    _ => {}
                 }
-                N::Param => {
-                    let pat = self
-                        .src
-                        .children(child)
-                        .into_iter()
-                        .find(|c| self.src.kind(*c) != N::Attr)
-                        .expect("param pat");
-                    self.check_pat(pat, inputs[index], 0)?;
-                    self.t.params.push(pat);
-                    index += 1;
-                }
-                N::Block => body = Some(child),
-                _ => {}
             }
         }
         let Some(body) = body else {
@@ -1544,7 +1548,11 @@ impl<'a> Cx<'a> {
         }
         self.t.body = body;
         let ret = self.t.ret;
-        let ty = self.check_block(body, Expect::Has(ret))?;
+        let ty = if self.src.kind(body) == N::Block {
+            self.check_block(body, Expect::Has(ret))?
+        } else {
+            self.check_expr(body, Expect::Has(ret))?
+        };
         self.coerce(body, ty, ret)?;
         let res = self.finish();
         if res.is_ok() && !opaque_vars.is_empty() {
@@ -3815,6 +3823,72 @@ impl<'a> Cx<'a> {
                     && let Some(index) = self.tycx.params.iter().position(|p| *p == sym)
                 {
                     self.world.tys.intern(K::Param, index as u32, 0, &[])
+                } else if prefix.len() == 2
+                    && seg_name(&self.src, prefix[0]) == "Self"
+                    && seg_generic_args(&self.src, prefix[0]).is_none()
+                    && seg_generic_args(&self.src, prefix[1]).is_none()
+                {
+                    let assoc_name = seg_name(&self.src, prefix[1]);
+                    let assoc_sym = self.sym(assoc_name);
+                    let mut resolved_assoc = None;
+                    let mut cur = self.t.def;
+                    while cur != NONE && resolved_assoc.is_none() {
+                        let ck = self.world.kind(cur);
+                        if ck == DefKind::Impl {
+                            if let Some(&item) = self.world.impl_items.get(&(cur, assoc_sym))
+                                && self.world.kind(item) == DefKind::AssocTy
+                            {
+                                let aty = self.world.def_ty[item as usize];
+                                if !aty.is_none() && aty != Tys::ERROR {
+                                    resolved_assoc = Some(self.world.normalize_deep(aty));
+                                    break;
+                                }
+                            }
+                            if let Some(&(td, _)) = self.world.impl_trait.get(&cur)
+                                && let Some(adef) = self.world.trait_assoc_ty(td, assoc_name)
+                                && !self.tycx.self_ty.is_none()
+                            {
+                                let alias_ty = self.world.tys.intern(K::Alias, adef, 0, &[self.tycx.self_ty]);
+                                resolved_assoc = Some(self.world.normalize_deep(alias_ty));
+                                break;
+                            }
+                        } else if ck == DefKind::Trait
+                            && let Some(adef) = self.world.trait_assoc_ty(cur, assoc_name)
+                            && !self.tycx.self_ty.is_none()
+                        {
+                            let alias_ty = self.world.tys.intern(K::Alias, adef, 0, &[self.tycx.self_ty]);
+                            resolved_assoc = Some(alias_ty);
+                            break;
+                        }
+                        let next = self.world.def_parent[cur as usize];
+                        if next == cur {
+                            break;
+                        }
+                        cur = next;
+                    }
+                    let Some(aty) = resolved_assoc else {
+                        return unsupported("unresolved path", path);
+                    };
+                    if self.world.tys.kind(aty) == K::Alias {
+                        let adef = self.world.tys.a(aty);
+                        let mut assoc_traits: Vec<u32> = Vec::new();
+                        if let Some(list) = self.world.bounds.get(&adef) {
+                            for &(_, td, _) in list {
+                                if !assoc_traits.contains(&td) {
+                                    assoc_traits.push(td);
+                                }
+                            }
+                        }
+                        for td in assoc_traits {
+                            if let Some(method) = self.world.trait_method(td, name_text) {
+                                return Ok(ValueRes::Assoc(method, Ty::NONE, aty));
+                            }
+                            if let Some(cdef) = self.world.trait_assoc_const(td, name_text) {
+                                return Ok(ValueRes::Def(cdef, *last));
+                            }
+                        }
+                    }
+                    aty
                 } else if prefix.len() == 2
                     && seg_generic_args(&self.src, prefix[0]).is_none()
                     && let Some(sym) = self.world.syms.get(seg_name(&self.src, prefix[0]))

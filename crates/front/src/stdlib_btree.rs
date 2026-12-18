@@ -3368,56 +3368,66 @@ impl<'a> Lower<'a> {
 
     pub(super) fn fmt_debug_thunk_fn(&mut self, inner_ty: Ty, node: u32) -> R<Option<FuncId>> {
         let sk = self.world.tys.kind(inner_ty);
-        let supported =
-            if self.btree_map_layout(inner_ty)?.is_some() || self.btree_set_layout(inner_ty)?.is_some() || self.is_hash_map(inner_ty)? {
-                true
-            } else if sk.is_ref() && self.world.tys.kind(self.world.tys.inner(inner_ty)) == K::Slice {
-                let sl = self.world.tys.inner(inner_ty);
-                !matches!(self.world.tys.kind(self.world.tys.inner(sl)), K::Slice | K::Str | K::Dyn)
-            } else if (sk.is_ref()
-                && self.world.tys.kind(self.world.tys.inner(inner_ty)) == K::Adt
-                && matches!(
-                    self.world.path_small(self.world.tys.a(self.world.tys.inner(inner_ty))).as_str(),
-                    "std::ffi::os_str::OsStr" | "std::path::Path"
-                ))
-                || sk.is_int()
-                || matches!(sk, K::Bool | K::F32 | K::F64 | K::Ptr | K::PtrMut | K::FnPtr)
+        let supported = if self.btree_map_layout(inner_ty)?.is_some()
+            || self.btree_set_layout(inner_ty)?.is_some()
+            || self.btree_iter_layout(inner_ty)?.is_some()
+            || self.is_hash_map(inner_ty)?
+        {
+            true
+        } else if sk.is_ref() && self.world.tys.kind(self.world.tys.inner(inner_ty)) == K::Slice {
+            let sl = self.world.tys.inner(inner_ty);
+            !matches!(self.world.tys.kind(self.world.tys.inner(sl)), K::Slice | K::Str | K::Dyn)
+        } else if (sk.is_ref()
+            && self.world.tys.kind(self.world.tys.inner(inner_ty)) == K::Adt
+            && matches!(
+                self.world.path_small(self.world.tys.a(self.world.tys.inner(inner_ty))).as_str(),
+                "std::ffi::os_str::OsStr" | "std::path::Path"
+            ))
+            || sk.is_int()
+            || matches!(sk, K::Bool | K::F32 | K::F64 | K::Ptr | K::PtrMut | K::FnPtr)
+        {
+            true
+        } else if sk == K::Array {
+            !matches!(self.world.tys.kind(self.world.tys.inner(inner_ty)), K::Slice | K::Str | K::Dyn)
+        } else if sk == K::Tuple {
+            !self
+                .world
+                .tys
+                .args_of(inner_ty)
+                .iter()
+                .any(|&t| matches!(self.world.tys.kind(t), K::Slice | K::Str | K::Dyn))
+        } else if sk == K::Adt {
+            let adt = self.world.tys.a(inner_ty);
+            if self.world.prelude_def("Option", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 1 {
+                !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
+            } else if self.world.prelude_def("Result", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 2 {
+                !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
+                    && !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 1)), K::Slice | K::Str | K::Dyn)
+            } else if (self.world.path_eq(adt, "core::cell::Cell") && self.world.tys.args_of(inner_ty).len() == 1)
+                || (self.world.lang_def("owned_box") == Some(adt)
+                    && self
+                        .world
+                        .tys
+                        .args_of(inner_ty)
+                        .first()
+                        .is_some_and(|&t| self.world.tys.kind(t) != K::Dyn))
+                || self.world.path_small(adt) == "alloc::io::buffered::bufwriter::BufWriter"
+                || self.world.path_small(adt) == "std::process::ExitStatus"
+                || self.world.prelude_def("String", true) == Some(adt)
             {
                 true
-            } else if sk == K::Array {
-                !matches!(self.world.tys.kind(self.world.tys.inner(inner_ty)), K::Slice | K::Str | K::Dyn)
-            } else if sk == K::Tuple {
-                !self
-                    .world
-                    .tys
-                    .args_of(inner_ty)
-                    .iter()
-                    .any(|&t| matches!(self.world.tys.kind(t), K::Slice | K::Str | K::Dyn))
-            } else if sk == K::Adt {
-                let adt = self.world.tys.a(inner_ty);
-                if self.world.prelude_def("Option", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 1 {
-                    !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
-                } else if self.world.prelude_def("Result", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 2 {
-                    !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
-                        && !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 1)), K::Slice | K::Str | K::Dyn)
-                } else if (self.world.path_eq(adt, "core::cell::Cell") && self.world.tys.args_of(inner_ty).len() == 1)
-                    || self.world.path_small(adt) == "alloc::io::buffered::bufwriter::BufWriter"
-                    || self.world.path_small(adt) == "std::process::ExitStatus"
-                    || self.world.prelude_def("String", true) == Some(adt)
-                {
-                    true
-                } else if self.world.prelude_def("String", true) != Some(adt)
-                    && let Some((_, _, _, elem_ty)) = self.vec_field_offsets(inner_ty)?
-                {
-                    !matches!(self.world.tys.kind(elem_ty), K::Slice | K::Str | K::Dyn)
-                } else if let Some(vi) = self.vec_into_iter_offsets(inner_ty)? {
-                    !matches!(self.world.tys.kind(vi.elem_ty), K::Slice | K::Str | K::Dyn)
-                } else {
-                    false
-                }
+            } else if self.world.prelude_def("String", true) != Some(adt)
+                && let Some((_, _, _, elem_ty)) = self.vec_field_offsets(inner_ty)?
+            {
+                !matches!(self.world.tys.kind(elem_ty), K::Slice | K::Str | K::Dyn)
+            } else if let Some(vi) = self.vec_into_iter_offsets(inner_ty)? {
+                !matches!(self.world.tys.kind(vi.elem_ty), K::Slice | K::Str | K::Dyn)
             } else {
                 false
-            };
+            }
+        } else {
+            false
+        };
         if !supported {
             return Ok(None);
         }
@@ -3566,6 +3576,24 @@ impl<'a> Lower<'a> {
             (bt, 0u64, false)
         } else if let Some((mo, _, bt)) = self.btree_set_layout(self_ty)? {
             (bt, mo, true)
+        } else if let Some(_il) = self.btree_iter_layout(self_ty)? {
+            let fmt_inner = self.world.tys.inner(fmt_ty);
+            let Some(&(write_str_def, _)) = self.world.ext_methods(fmt_inner, "write_str", true).first() else {
+                return Ok(None);
+            };
+            let write_str_args = if let Some(kinds) = self.world.param_kinds(write_str_def) {
+                let mut g = Vec::with_capacity(kinds.len());
+                for k in kinds {
+                    if k == nanorust_export::schema::PARAM_LIFETIME {
+                        g.push(Tys::REGION);
+                    }
+                }
+                if g.is_empty() { Tys::UNIT } else { self.world.tys.tuple(&g) }
+            } else {
+                Tys::UNIT
+            };
+            let write_str_abi = self.abi_for(write_str_def, write_str_args, expr)?;
+            return self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, "[]", ret_ty).map(Some);
         } else {
             return Ok(None);
         };
@@ -5069,6 +5097,31 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
+                }
+                _ => {}
+            }
+        }
+        if self.world.tys.kind(recv_ty).is_ref()
+            && let Some(il) = self.btree_iter_layout(self.world.tys.inner(recv_ty))?
+        {
+            match name.as_str() {
+                "len" if values.len() == 1 && ret_ty == Tys::USIZE => {
+                    let iter_ptr = self.scalar(values[0].0, recv_ty)?;
+                    let len = self.b.load(Type::I64, MemFlags::aligned(8), iter_ptr, il.length_off as i32);
+                    return Ok(Some(V::Scalar(len)));
+                }
+                "size_hint"
+                    if values.len() == 1
+                        && self.world.tys.kind(ret_ty) == K::Tuple
+                        && self.world.tys.args_of(ret_ty).len() == 2
+                        && let Some(opt_def) = self.world.prelude_def("Option", true)
+                        && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some") =>
+                {
+                    let iter_ptr = self.scalar(values[0].0, recv_ty)?;
+                    let len = self.b.load(Type::I64, MemFlags::aligned(8), iter_ptr, il.length_off as i32);
+                    let opt_ty = self.world.tys.arg(ret_ty, 1);
+                    let some_len = self.construct(opt_ty, some_v, &[V::Scalar(len)])?;
+                    return self.construct(ret_ty, NONE, &[V::Scalar(len), some_len]).map(Some);
                 }
                 _ => {}
             }

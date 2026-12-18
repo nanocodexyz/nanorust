@@ -530,6 +530,9 @@ fn collect_body_items_nested(
                 scope.push((name, def, false));
                 collected_defs.push(def);
                 items.pending.push((def, file));
+                if let Some(init_fn) = maybe_collect_lazylock_init(world, items, def, enclosing_def, file, node) {
+                    collected_defs.push(init_fn);
+                }
             }
             N::ItemImpl => {
                 let index = items.impl_counts.entry(module).or_default();
@@ -1077,6 +1080,9 @@ fn collect_in(
                 items.def_file.insert(def, file);
                 add_child(world, module, name, def, false);
                 items.pending.push((def, file));
+                if kind == N::ItemStatic {
+                    let _ = maybe_collect_lazylock_init(world, items, def, module, file, node);
+                }
             }
             N::ItemMod => {
                 let name = name.ok_or(Error::Unsupported("module without a name", node))?;
@@ -1244,6 +1250,7 @@ fn ensure_loaded_expanded(mut loaded: SourceFile, items: &Items, overflow_checks
 }
 
 pub fn cfg_off(src: &Src, cfg: Option<&[(String, Option<String>)]>, node: u32) -> bool {
+    let test_enabled = cfg.is_some_and(|list| list.iter().any(|(k, v)| k == "test" && v.is_none()));
     for child in src.children(node) {
         if !matches!(src.kind(child), N::Attr | N::InnerAttr) {
             continue;
@@ -1253,6 +1260,9 @@ pub fn cfg_off(src: &Src, cfg: Option<&[(String, Option<String>)]>, node: u32) -
         let Some(at) = (lo..hi).find(|token| src.tok(*token) == T::Ident) else {
             continue;
         };
+        if !test_enabled && src.kind(child) == N::Attr && src.text(at) == "test" && (at + 1 >= hi || src.tok(at + 1) == T::CloseBracket) {
+            return true;
+        }
         if src.text(at) != "cfg" || at + 1 >= hi || src.tok(at + 1) != T::OpenParen {
             continue;
         }
@@ -2627,6 +2637,19 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         }
     }
     for pass in 0..3 {
+        if pass == 2 {
+            for _round in 0..8 {
+                let mut progress = false;
+                for &(def, file) in &const_defs {
+                    if !world.const_values.contains_key(&def) && try_eval_const_def(world, items, def, file) {
+                        progress = true;
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+        }
         if pass == 2 && !deferred_aliases.is_empty() {
             for _round in 0..6 {
                 let mut progress = false;
@@ -3018,6 +3041,48 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                     }
                 }
             }
+            if kind == DefKind::Static {
+                let sty = world.def_ty[def as usize];
+                if world.tys.kind(sty) == K::Adt
+                    && world.path_small(world.tys.a(sty)).ends_with("::LazyLock")
+                    && !world.tys.args_of(sty).is_empty()
+                {
+                    let inner_ty = world.tys.arg(sty, 0);
+                    if let Some(ConstVal::Tuple(elems)) = world.const_values.get(&def)
+                        && elems.len() == 2
+                        && matches!(elems[0], ConstVal::StdInit(StdInitKind::OnceLock))
+                        && let ConstVal::Struct(init_fn, _) = elems[1]
+                    {
+                        world.def_ty[init_fn as usize] = world.tys.fn_ptr(&[inner_ty], 0);
+                    } else if let Some(init) = src
+                        .children(node)
+                        .into_iter()
+                        .find(|child| src.kind(*child).category() == nanorust_syntax::Category::Expr)
+                        && src.kind(init) == N::ExprCall
+                    {
+                        let call_ch = src.children(init);
+                        if call_ch.len() == 2
+                            && src.kind(call_ch[0]) == N::ExprPath
+                            && src.kind(call_ch[1]) == N::ExprPath
+                            && let Some(&callee_p) = src.children(call_ch[0]).first()
+                            && let Some(&arg_p) = src.children(call_ch[1]).first()
+                        {
+                            let csegs = segments(&src, callee_p);
+                            if csegs.len() >= 2
+                                && seg_name(&src, csegs[csegs.len() - 1]) == "new"
+                                && seg_name(&src, csegs[csegs.len() - 2]) == "LazyLock"
+                                && let Some(fdef) = resolve_const_path_def(world, items, cx.module, Ty::NONE, &src, arg_p, false)
+                                && matches!(world.kind(fdef), DefKind::Fn | DefKind::AssocFn)
+                            {
+                                std::sync::Arc::make_mut(&mut world.const_values).insert(
+                                    def,
+                                    ConstVal::Tuple(vec![ConstVal::StdInit(StdInitKind::OnceLock), ConstVal::Struct(fdef, Vec::new())]),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             items_body_const(def);
         }
         DefKind::TyAlias | DefKind::AssocTy => {
@@ -3091,6 +3156,45 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
 }
 
 fn items_body_const(_def: u32) {}
+
+fn maybe_collect_lazylock_init(world: &mut World, items: &mut Items, def: u32, enclosing_def: u32, file: u32, node: u32) -> Option<u32> {
+    let closure_node = {
+        let src = items.files[file as usize].src();
+        let init = src
+            .children(node)
+            .into_iter()
+            .find(|child| src.kind(*child).category() == nanorust_syntax::Category::Expr)?;
+        if src.kind(init) != N::ExprCall {
+            return None;
+        }
+        let call_ch = src.children(init);
+        if call_ch.len() != 2 || src.kind(call_ch[0]) != N::ExprPath || src.kind(call_ch[1]) != N::ExprClosure {
+            return None;
+        }
+        let callee_p = *src.children(call_ch[0]).first()?;
+        let csegs = segments(&src, callee_p);
+        if csegs.len() < 2 || seg_name(&src, csegs[csegs.len() - 1]) != "new" || seg_name(&src, csegs[csegs.len() - 2]) != "LazyLock" {
+            return None;
+        }
+        let has_params = src.children(call_ch[1]).into_iter().any(|c| src.kind(c) == N::Param);
+        if has_params {
+            return None;
+        }
+        call_ch[1]
+    };
+    let synth_name = world.syms.intern(&format!("__nr_lazy_init_{def}"));
+    let init_fn = world.add_def(DefKind::Fn, synth_name, enclosing_def, closure_node);
+    items.def_file.insert(init_fn, file);
+    items.bodies.push(init_fn);
+    std::sync::Arc::make_mut(&mut world.const_values).insert(
+        def,
+        ConstVal::Tuple(vec![
+            ConstVal::StdInit(StdInitKind::OnceLock),
+            ConstVal::Struct(init_fn, Vec::new()),
+        ]),
+    );
+    Some(init_fn)
+}
 
 pub fn prim_assoc_const(kind: K, name: &str) -> Option<(Ty, ConstVal)> {
     if !(kind.is_int() || kind.is_float() || kind == K::Char) {
@@ -3736,17 +3840,45 @@ pub fn eval_const_with_self(
             }
             let method = src.ident(dot + 1);
             if method == "len" && children.len() == 1 {
-                let mut recv = eval_const_with_self(world, items, file, module, self_ty, recv_node, depth + 1)?;
-                while let ConstVal::Ref(inner) = recv {
-                    recv = *inner;
+                if let Some(mut recv) = eval_const_with_self(world, items, file, module, self_ty, recv_node, depth + 1) {
+                    while let ConstVal::Ref(inner) = recv {
+                        recv = *inner;
+                    }
+                    let res = match recv {
+                        ConstVal::Array(v) => Some(ConstVal::Int(v.len() as u128)),
+                        ConstVal::Repeat(_, c) => Some(ConstVal::Int(c as u128)),
+                        ConstVal::Bytes(b) => Some(ConstVal::Int(b.len() as u128)),
+                        ConstVal::Str(s) => Some(ConstVal::Int(s.len() as u128)),
+                        _ => None,
+                    };
+                    if res.is_some() {
+                        return res;
+                    }
                 }
-                return match recv {
-                    ConstVal::Array(v) => Some(ConstVal::Int(v.len() as u128)),
-                    ConstVal::Repeat(_, c) => Some(ConstVal::Int(c as u128)),
-                    ConstVal::Bytes(b) => Some(ConstVal::Int(b.len() as u128)),
-                    ConstVal::Str(s) => Some(ConstVal::Int(s.len() as u128)),
-                    _ => None,
-                };
+                if src.kind(recv_node) == N::ExprPath
+                    && let Some(&p) = src.children(recv_node).first()
+                    && let Some(d) = resolve_const_path_def(world, items, module, self_ty, &src, p, false)
+                {
+                    let dty = world.def_ty[d as usize];
+                    if !dty.is_none() && world.tys.kind(dty) == K::Array {
+                        return Some(ConstVal::Int(world.tys.b(dty) as u128));
+                    }
+                    if let Some(&dfile) = items.def_file.get(&d) {
+                        let dnode = world.def_node[d as usize];
+                        let dsrc = items.files[dfile as usize].src();
+                        if let Some(ty_n) = dsrc
+                            .children(dnode)
+                            .into_iter()
+                            .find(|&c| dsrc.kind(c).category() == nanorust_syntax::Category::Ty)
+                            && dsrc.kind(ty_n) == N::TyArray
+                            && let Some(&len_n) = dsrc.children(ty_n).get(1)
+                            && let Some(n) = eval_const_usize(world, items, dfile, module_of(world, d), len_n, depth + 1)
+                        {
+                            return Some(ConstVal::Int(u128::from(n)));
+                        }
+                    }
+                }
+                return None;
             }
             if method == "as_bytes" && children.len() == 1 {
                 let mut recv = eval_const_with_self(world, items, file, module, self_ty, recv_node, depth + 1)?;
@@ -3916,6 +4048,13 @@ pub fn eval_const_with_self(
                                 byte_len = Some(n);
                             }
                         }
+                    } else if src.kind(recv_node) == N::ExprMethod
+                        && let Some(&inner_recv) = src.children(recv_node).first()
+                    {
+                        let rdot = src.hi(inner_recv);
+                        if src.tok(rdot) == T::Dot && src.ident(rdot + 1) == "to_bits" {
+                            byte_len = Some(8);
+                        }
                     }
                     if let Some(n) = byte_len {
                         let le = method == "to_le_bytes" || (method == "to_ne_bytes" && cfg!(target_endian = "little"));
@@ -3981,6 +4120,7 @@ pub fn eval_const_with_self(
                     match owner {
                         "Once" => return Some(ConstVal::StdInit(StdInitKind::Once)),
                         "OnceLock" => return Some(ConstVal::StdInit(StdInitKind::OnceLock)),
+                        "Condvar" => return Some(ConstVal::Int(0)),
                         "Vec" => return Some(ConstVal::StdInit(StdInitKind::VecEmpty)),
                         "BTreeMap" | "BTreeSet" => return Some(ConstVal::StdInit(StdInitKind::BTreeMapEmpty)),
                         _ => {}
@@ -4129,6 +4269,61 @@ pub fn eval_const_with_self(
         N::ExprPath | N::TyPath => {
             let path = src.children(node).first().copied()?;
             let path_kids = src.children(path);
+            if path_kids.len() >= 3
+                && src.kind(path_kids[0]).category() == nanorust_syntax::Category::Ty
+                && src.kind(path_kids[1]) == N::Path
+                && src.kind(path_kids[2]) == N::PathSeg
+            {
+                let tycx = TyCx {
+                    items,
+                    module,
+                    self_ty,
+                    params: Vec::new(),
+                    file,
+                    body_scope: &[],
+                    owner: NONE,
+                };
+                if let Ok(qself_ty) = tycx.lower_ty(world, path_kids[0])
+                    && qself_ty != Tys::ERROR
+                    && !world.tys.has_param(qself_ty)
+                    && let Some((PathRes::Def(trait_def), _)) = tycx.resolve_path(world, path_kids[1])
+                    && world.kind(trait_def) == DefKind::Trait
+                {
+                    let assoc_sym = world.syms.intern(seg_name(&src, path_kids[2]));
+                    let imps = world.trait_impls.get(&trait_def).cloned().unwrap_or_default();
+                    let mut found_def = None;
+                    for imp in imps {
+                        let Some(&imp_self) = world.impl_self.get(&imp) else { continue };
+                        if imp_self == qself_ty
+                            && let Some(&item) = world.impl_items.get(&(imp, assoc_sym))
+                            && world.kind(item) == DefKind::AssocConst
+                        {
+                            found_def = Some(item);
+                            break;
+                        }
+                    }
+                    if let Some(assoc_def) = found_def {
+                        if let Some(val) = world.const_values.get(&assoc_def) {
+                            return Some(val.clone());
+                        }
+                        if let Some(&def_file) = items.def_file.get(&assoc_def) {
+                            let def_node = world.def_node[assoc_def as usize];
+                            let def_src = items.files[def_file as usize].src();
+                            if let Some(expr) = def_src
+                                .children(def_node)
+                                .into_iter()
+                                .find(|child| def_src.kind(*child).category() == nanorust_syntax::Category::Expr)
+                            {
+                                let def_mod = module_of(world, assoc_def);
+                                if let Some(val) = eval_const_with_self(world, items, def_file, def_mod, qself_ty, expr, depth + 1) {
+                                    std::sync::Arc::make_mut(&mut world.const_values).insert(assoc_def, val.clone());
+                                    return Some(val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if path_kids.len() == 2
                 && src.kind(path_kids[0]) == N::TyPath
                 && src.kind(path_kids[1]) == N::PathSeg
@@ -4710,6 +4905,18 @@ fn ctfe_pat_match_bind(
     depth: u32,
 ) -> Option<bool> {
     let src = items.files[file as usize].src();
+    let scrut = if !matches!(
+        src.kind(pat),
+        N::PatWild | N::PatRest | N::PatParen | N::PatRef | N::PatIdent | N::PatOr
+    ) {
+        let mut s = scrut;
+        while let ConstVal::Ref(v) = s {
+            s = v.as_ref();
+        }
+        s
+    } else {
+        scrut
+    };
     match src.kind(pat) {
         N::PatWild | N::PatRest => Some(true),
         N::PatParen => {
@@ -5238,6 +5445,19 @@ fn ctfe_expr(
             }
             Some(CtfeCtrl::Val(ConstVal::Tuple(Vec::new())))
         }
+        N::ExprLet => {
+            let lkids = src.children(node);
+            if lkids.len() < 2 {
+                return None;
+            }
+            let scrut = match ctfe_expr(world, items, file, module, lkids[1], env, depth + 1, budget)? {
+                CtfeCtrl::Val(v) => v,
+                CtfeCtrl::Ret(v) => return Some(CtfeCtrl::Ret(v)),
+                _ => return None,
+            };
+            let matched = ctfe_pat_match_bind(world, items, file, module, lkids[0], &scrut, env, depth + 1)?;
+            Some(CtfeCtrl::Val(ConstVal::Bool(matched)))
+        }
         N::ExprIf => {
             let kids = src.children(node);
             if kids.len() < 2 {
@@ -5321,7 +5541,7 @@ fn ctfe_expr(
                 (T::Bang, ConstVal::Int(v)) => Some(CtfeCtrl::Val(ConstVal::Int(!v))),
                 (T::And, v) => Some(CtfeCtrl::Val(ConstVal::Ref(Box::new(v)))),
                 (T::Star, ConstVal::Ref(v)) => Some(CtfeCtrl::Val(*v)),
-                (T::Star, ConstVal::Bytes(b)) => Some(CtfeCtrl::Val(ConstVal::Bytes(b))),
+                (T::Star, v) => Some(CtfeCtrl::Val(v)),
                 _ => None,
             }
         }
@@ -5702,16 +5922,159 @@ fn ctfe_expr(
                 "len" if kids.len() == 1 => {
                     let n = match recv {
                         ConstVal::Array(a) => a.len(),
+                        ConstVal::Repeat(_, c) => c,
                         ConstVal::Bytes(b) => b.len(),
                         ConstVal::Str(s) => s.len(),
                         _ => return None,
                     };
                     Some(CtfeCtrl::Val(ConstVal::Int(n as u128)))
                 }
+                "is_empty" if kids.len() == 1 => {
+                    let empty = match recv {
+                        ConstVal::Array(a) => a.is_empty(),
+                        ConstVal::Repeat(_, c) => c == 0,
+                        ConstVal::Bytes(b) => b.is_empty(),
+                        ConstVal::Str(s) => s.is_empty(),
+                        _ => return None,
+                    };
+                    Some(CtfeCtrl::Val(ConstVal::Bool(empty)))
+                }
                 "as_bytes" if kids.len() == 1 => match recv {
                     ConstVal::Str(s) => Some(CtfeCtrl::Val(ConstVal::Bytes(s.into_bytes()))),
                     _ => None,
                 },
+                "to_le_bytes" | "to_be_bytes" | "to_ne_bytes" if kids.len() == 1 => {
+                    let v = ctfe_as_int(world, &recv)?;
+                    let mut byte_len: Option<usize> = None;
+                    if src.kind(recv_node) == N::ExprLit {
+                        let text = src.text(src.lo(recv_node));
+                        for (suf, n) in [
+                            ("u128", 16),
+                            ("i128", 16),
+                            ("u64", 8),
+                            ("i64", 8),
+                            ("usize", 8),
+                            ("isize", 8),
+                            ("u32", 4),
+                            ("i32", 4),
+                            ("u16", 2),
+                            ("i16", 2),
+                            ("u8", 1),
+                            ("i8", 1),
+                        ] {
+                            if text.ends_with(suf) {
+                                byte_len = Some(n);
+                                break;
+                            }
+                        }
+                    } else if src.kind(recv_node) == N::ExprCast
+                        && let Some(&tn) = src.children(recv_node).get(1)
+                    {
+                        let bits = ctfe_ty_bits(&src, tn) as usize;
+                        if bits >= 8 {
+                            byte_len = Some(bits / 8);
+                        }
+                    } else if src.kind(recv_node) == N::ExprPath
+                        && let Some(&p) = src.children(recv_node).first()
+                    {
+                        let segs = segments(&src, p);
+                        if segs.len() == 1 {
+                            let vname = seg_name(&src, segs[0]);
+                            let mut cur = node;
+                            for _ in 0..32 {
+                                let mut found_parent = None;
+                                for cand in (cur + 1)..src.ast.kind.len() as u32 {
+                                    if src.ast.lo[cand as usize] <= src.ast.lo[cur as usize]
+                                        && src.ast.hi[cand as usize] >= src.ast.hi[cur as usize]
+                                    {
+                                        found_parent = Some(cand);
+                                        break;
+                                    }
+                                }
+                                let Some(par) = found_parent else { break };
+                                cur = par;
+                                if src.kind(cur) == N::ItemFn {
+                                    for ch in src.children(cur) {
+                                        if src.kind(ch) == N::Param {
+                                            let pk = src.children(ch);
+                                            if pk.len() >= 2 && src.kind(pk[0]) == N::PatIdent && src.ident(src.lo(pk[0])) == vname {
+                                                let bits = ctfe_ty_bits(&src, pk[1]) as usize;
+                                                if bits >= 8 {
+                                                    byte_len = Some(bits / 8);
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if byte_len.is_none() {
+                                        let fn_lo = src.ast.lo[cur as usize];
+                                        let fn_hi = src.ast.hi[cur as usize];
+                                        for cand in 0..src.ast.kind.len() as u32 {
+                                            if src.kind(cand) == N::StmtLet
+                                                && src.ast.lo[cand as usize] >= fn_lo
+                                                && src.ast.hi[cand as usize] <= fn_hi
+                                            {
+                                                let lk = src.children(cand);
+                                                if !lk.is_empty()
+                                                    && src.kind(lk[0]) == N::PatIdent
+                                                    && src.first_ident(lk[0]).is_some_and(|t| src.ident(t) == vname)
+                                                {
+                                                    for &part in &lk[1..] {
+                                                        if src.kind(part).category() == nanorust_syntax::Category::Ty {
+                                                            let bits = ctfe_ty_bits(&src, part) as usize;
+                                                            if bits >= 8 {
+                                                                byte_len = Some(bits / 8);
+                                                                break;
+                                                            }
+                                                        } else if src.kind(part) == N::ExprLit {
+                                                            let text = src.text(src.lo(part));
+                                                            for (suf, n) in [
+                                                                ("u128", 16),
+                                                                ("i128", 16),
+                                                                ("u64", 8),
+                                                                ("i64", 8),
+                                                                ("usize", 8),
+                                                                ("isize", 8),
+                                                                ("u32", 4),
+                                                                ("i32", 4),
+                                                                ("u16", 2),
+                                                                ("i16", 2),
+                                                                ("u8", 1),
+                                                                ("i8", 1),
+                                                            ] {
+                                                                if text.ends_with(suf) {
+                                                                    byte_len = Some(n);
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if byte_len.is_some() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let n = byte_len?;
+                    let le = name == "to_le_bytes" || (name == "to_ne_bytes" && cfg!(target_endian = "little"));
+                    let mut out = Vec::with_capacity(n);
+                    if le {
+                        for i in 0..n {
+                            out.push(ConstVal::Int((v >> (8 * i)) & 0xff));
+                        }
+                    } else {
+                        for i in (0..n).rev() {
+                            out.push(ConstVal::Int((v >> (8 * i)) & 0xff));
+                        }
+                    }
+                    Some(CtfeCtrl::Val(ConstVal::Array(out)))
+                }
                 "is_ascii_alphabetic" if kids.len() == 1 => {
                     let b = ctfe_as_int(world, &recv)? as u8;
                     Some(CtfeCtrl::Val(ConstVal::Bool(b.is_ascii_alphabetic())))
@@ -6071,6 +6434,7 @@ fn ctfe_expr(
                     match owner {
                         "Once" => return Some(CtfeCtrl::Val(ConstVal::StdInit(StdInitKind::Once))),
                         "OnceLock" => return Some(CtfeCtrl::Val(ConstVal::StdInit(StdInitKind::OnceLock))),
+                        "Condvar" => return Some(CtfeCtrl::Val(ConstVal::Int(0))),
                         "Vec" => return Some(CtfeCtrl::Val(ConstVal::StdInit(StdInitKind::VecEmpty))),
                         "BTreeMap" | "BTreeSet" => return Some(CtfeCtrl::Val(ConstVal::StdInit(StdInitKind::BTreeMapEmpty))),
                         _ => {}

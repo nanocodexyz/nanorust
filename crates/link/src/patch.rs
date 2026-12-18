@@ -1700,9 +1700,46 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
         return Err("no room for new dynamic relocations".to_string());
     }
     patch.fdes.sort_unstable();
-    if header.eh_count + patch.fdes.len() as u64 > header.eh_capacity {
-        return Err("no room for new unwind entries".to_string());
-    }
+    let eh_hdr_plan = if header.eh_hdr != 0 && !patch.fdes.is_empty() {
+        let hdr = file_off(base_vaddr, header.eh_hdr)?;
+        let count = header.eh_count as usize;
+        let table_base = hdr + EH_HDR_HEADER_BYTES as usize;
+        let last_pc_rel = if count > 0 {
+            elf::u32_at(out, table_base + (count - 1) * EH_HDR_ENTRY_BYTES as usize) as i32 as i64
+        } else {
+            i64::MIN
+        };
+        let first_new_rel = patch.fdes[0].0 as i64 - header.eh_hdr as i64;
+        if first_new_rel > last_pc_rel {
+            if header.eh_count + patch.fdes.len() as u64 > header.eh_capacity {
+                return Err("no room for new unwind entries".to_string());
+            }
+            Some((hdr, None))
+        } else {
+            let mut entries: Vec<(i32, u32)> = Vec::with_capacity(count + patch.fdes.len());
+            for i in 0..count {
+                let at = table_base + i * EH_HDR_ENTRY_BYTES as usize;
+                entries.push((elf::u32_at(out, at) as i32, elf::u32_at(out, at + 4)));
+            }
+            for &(pc, fde) in &patch.fdes {
+                let pc_rel = (pc as i64 - header.eh_hdr as i64) as i32;
+                let fde_rel = (fde as i64 - header.eh_hdr as i64) as i32 as u32;
+                match entries.binary_search_by_key(&pc_rel, |&(k, _)| k) {
+                    Ok(idx) => entries[idx].1 = fde_rel,
+                    Err(idx) => entries.insert(idx, (pc_rel, fde_rel)),
+                }
+            }
+            if entries.len() as u64 > header.eh_capacity {
+                return Err("no room for new unwind entries".to_string());
+            }
+            Some((hdr, Some(entries)))
+        }
+    } else {
+        if header.eh_count + patch.fdes.len() as u64 > header.eh_capacity {
+            return Err("no room for new unwind entries".to_string());
+        }
+        None
+    };
     if !patch.reused.is_empty()
         && header.rela_dyn != 0
         && header.rela_used > 0
@@ -1797,18 +1834,32 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
         put_u64(out, relasz, header.rela_used * elf::RELA_BYTES as u64);
         touched.push((relasz, 8));
     }
-    if header.eh_hdr != 0 && !patch.fdes.is_empty() {
-        let hdr = file_off(base_vaddr, header.eh_hdr)?;
+    if let Some((hdr, merged_entries)) = eh_hdr_plan {
+        let table_base = hdr + EH_HDR_HEADER_BYTES as usize;
         touched.push((hdr + EH_HDR_COUNT_OFFSET, 4));
-        touched.push((
-            hdr + (EH_HDR_HEADER_BYTES + EH_HDR_ENTRY_BYTES * header.eh_count) as usize,
-            patch.fdes.len() * EH_HDR_ENTRY_BYTES as usize,
-        ));
-        for &(pc, fde) in &patch.fdes {
-            let at = hdr + (EH_HDR_HEADER_BYTES + EH_HDR_ENTRY_BYTES * header.eh_count) as usize;
-            put_u32(out, at, (pc as i64 - header.eh_hdr as i64) as i32 as u32);
-            put_u32(out, at + 4, (fde as i64 - header.eh_hdr as i64) as i32 as u32);
-            header.eh_count += 1;
+        match merged_entries {
+            None => {
+                touched.push((
+                    table_base + header.eh_count as usize * EH_HDR_ENTRY_BYTES as usize,
+                    patch.fdes.len() * EH_HDR_ENTRY_BYTES as usize,
+                ));
+                for &(pc, fde) in &patch.fdes {
+                    let at = table_base + header.eh_count as usize * EH_HDR_ENTRY_BYTES as usize;
+                    put_u32(out, at, (pc as i64 - header.eh_hdr as i64) as i32 as u32);
+                    put_u32(out, at + 4, (fde as i64 - header.eh_hdr as i64) as i32 as u32);
+                    header.eh_count += 1;
+                }
+            }
+            Some(entries) => {
+                let count = entries.len();
+                touched.push((table_base, count * EH_HDR_ENTRY_BYTES as usize));
+                for (i, &(pc_rel, fde_rel)) in entries.iter().enumerate() {
+                    let at = table_base + i * EH_HDR_ENTRY_BYTES as usize;
+                    put_u32(out, at, pc_rel as u32);
+                    put_u32(out, at + 4, fde_rel);
+                }
+                header.eh_count = count as u64;
+            }
         }
         put_u32(out, hdr + EH_HDR_COUNT_OFFSET, header.eh_count as u32);
     }

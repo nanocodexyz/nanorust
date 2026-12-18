@@ -1,4 +1,4 @@
-use super::stdlib::DropState;
+use super::stdlib::{DropState, StrPat};
 use super::{Lower, Place, V, ir_scalar};
 use crate::ty::{K, Ty, Tys};
 use crate::world::{DefKind, Encoding, NONE, Repr};
@@ -9396,6 +9396,110 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(done);
             return self.canonical_owned(out_slot, ret_ty).map(Some);
         }
+        if ((name == "replacen" && values.len() == 4 && values[3].1 == Tys::USIZE) || (name == "replace" && values.len() == 3))
+            && rk.is_ref()
+            && self.world.tys.inner(recv_ty) == Tys::STR
+            && rep_pat_kind == 0
+            && self.world.tys.kind(values[2].1).is_ref()
+            && self.world.tys.inner(values[2].1) == Tys::STR
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("String", true) == Some(self.world.tys.a(ret_ty))
+            && self.alloc_import("__rust_alloc").is_some()
+            && self.alloc_import("__rust_realloc").is_some()
+            && let Some((vec_off, vec_ty)) = self.adt_field_by_name(ret_ty, "vec")?
+            && let Some((ptr_off, cap_off, len_off, elem_ty)) = self.vec_field_offsets(vec_ty)?
+            && let Some(cpat) = self.classify_str_pattern(values[1], expr)?
+            && matches!(cpat, StrPat::CharSlice(_, _) | StrPat::CharPred(_, _))
+        {
+            let (s_ptr, s_len) = self.pair(values[0].0, recv_ty)?;
+            let (to_ptr, to_len) = self.pair(values[2].0, values[2].1)?;
+            let count = if name == "replace" {
+                self.b.iconst(Type::I64, usize::MAX as u128)
+            } else {
+                self.scalar(values[3].0, Tys::USIZE)?
+            };
+            let str_lay = self.lay(ret_ty)?;
+            let out_slot = self.slot(str_lay.size.max(1), str_lay.align)?;
+            let vptr = self.ptr_add(out_slot, vec_off);
+            let zero64 = self.b.iconst(Type::I64, 0);
+            let one64 = self.b.iconst(Type::I64, 1);
+            let dangling = self.b.iconst(Type::Ptr, 1);
+            self.b.store(MemFlags::aligned(8), dangling, vptr, ptr_off as i32);
+            self.b.store(MemFlags::aligned(8), zero64, vptr, cap_off as i32);
+            self.b.store(MemFlags::aligned(8), zero64, vptr, len_off as i32);
+            let pos_var = self.b.declare_var(Type::I64);
+            let rem_var = self.b.declare_var(Type::I64);
+            let w_var = self.b.declare_var(Type::I64);
+            self.b.def_var(pos_var, zero64);
+            self.b.def_var(rem_var, count);
+            let hdr = self.b.create_block();
+            let body = self.b.create_block();
+            let check_pat = self.b.create_block();
+            let do_replace = self.b.create_block();
+            let copy_char = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.jump(hdr, &[]);
+            self.b.switch_to_block(hdr);
+            let pos = self.b.use_var(pos_var);
+            let more = self.b.icmp(IntCC::Ult, pos, s_len);
+            self.b.brif(more, body, &[], done, &[]);
+            self.b.switch_to_block(body);
+            let pos_p = self.b.cast(CastOp::Bitcast, Type::Ptr, pos);
+            let p0 = self.b.binary(BinaryOp::Iadd, s_ptr, pos_p);
+            let (ch, w) = self.emit_decode_utf8_char(p0);
+            self.b.def_var(w_var, w);
+            let rem = self.b.use_var(rem_var);
+            let has_rem = self.b.icmp(IntCC::Ugt, rem, zero64);
+            self.b.brif(has_rem, check_pat, &[], copy_char, &[]);
+            self.b.switch_to_block(check_pat);
+            let m = self.emit_match_char_pat(ch, &cpat, expr)?;
+            if !self.dead() {
+                self.b.brif(m, do_replace, &[], copy_char, &[]);
+            }
+            self.b.switch_to_block(do_replace);
+            let to_ne0 = self.b.icmp(IntCC::Ugt, to_len, zero64);
+            let rep_cp = self.b.create_block();
+            let rep_after = self.b.create_block();
+            self.b.brif(to_ne0, rep_cp, &[], rep_after, &[]);
+            self.b.switch_to_block(rep_cp);
+            self.emit_vec_grow(vptr, ptr_off, cap_off, len_off, elem_ty, to_len)?;
+            let buf = self.b.load(Type::Ptr, MemFlags::aligned(8), vptr, ptr_off as i32);
+            let clen = self.b.load(Type::I64, MemFlags::aligned(8), vptr, len_off as i32);
+            let clen_p = self.b.cast(CastOp::Bitcast, Type::Ptr, clen);
+            let dst = self.b.binary(BinaryOp::Iadd, buf, clen_p);
+            self.b.memcpy(dst, to_ptr, to_len);
+            let nlen = self.b.binary(BinaryOp::Iadd, clen, to_len);
+            self.b.store(MemFlags::aligned(8), nlen, vptr, len_off as i32);
+            self.b.jump(rep_after, &[]);
+            self.b.switch_to_block(rep_after);
+            let rw = self.b.use_var(w_var);
+            let rpos = self.b.use_var(pos_var);
+            let npos = self.b.binary(BinaryOp::Iadd, rpos, rw);
+            let rrem = self.b.use_var(rem_var);
+            let nrem = self.b.binary(BinaryOp::Isub, rrem, one64);
+            self.b.def_var(pos_var, npos);
+            self.b.def_var(rem_var, nrem);
+            self.b.jump(hdr, &[]);
+            self.b.switch_to_block(copy_char);
+            let cw = self.b.use_var(w_var);
+            let cpos = self.b.use_var(pos_var);
+            self.emit_vec_grow(vptr, ptr_off, cap_off, len_off, elem_ty, cw)?;
+            let buf2 = self.b.load(Type::Ptr, MemFlags::aligned(8), vptr, ptr_off as i32);
+            let clen2 = self.b.load(Type::I64, MemFlags::aligned(8), vptr, len_off as i32);
+            let cpos_p = self.b.cast(CastOp::Bitcast, Type::Ptr, cpos);
+            let clen2_p = self.b.cast(CastOp::Bitcast, Type::Ptr, clen2);
+            let spos2 = self.b.binary(BinaryOp::Iadd, s_ptr, cpos_p);
+            let dst2 = self.b.binary(BinaryOp::Iadd, buf2, clen2_p);
+            self.b.memcpy(dst2, spos2, cw);
+            let nlen2 = self.b.binary(BinaryOp::Iadd, clen2, cw);
+            self.b.store(MemFlags::aligned(8), nlen2, vptr, len_off as i32);
+            let npos2 = self.b.binary(BinaryOp::Iadd, cpos, cw);
+            self.b.def_var(pos_var, npos2);
+            self.b.jump(hdr, &[]);
+            self.b.switch_to_block(done);
+            self.emit_drop_str_pat(&cpat)?;
+            return self.canonical_owned(out_slot, ret_ty).map(Some);
+        }
         if name == "collect"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
@@ -12036,6 +12140,14 @@ impl<'a> Lower<'a> {
             let out = self.call_args(&write_abi, &[(V::Pair(str_ptr, vtable_ptr), dyn_ty), (arguments, args_ty)], ret_ty)?;
             return Ok(Some(out));
         }
+        if let Some(vtable_id) = self.custom_fmt_write_vtable(w_inner, write_fn, expr)? {
+            let w_ptr = self.scalar(w_val, w_ty)?;
+            let vtable_ptr = self.b.data_addr(vtable_id, 0);
+            let write_abi = self.abi_for(write_fn, Tys::UNIT, expr)?;
+            let dyn_ty = self.world.tys.tuple(&[Tys::USIZE, Tys::USIZE]);
+            let out = self.call_args(&write_abi, &[(V::Pair(w_ptr, vtable_ptr), dyn_ty), (arguments, args_ty)], ret_ty)?;
+            return Ok(Some(out));
+        }
         Ok(None)
     }
 
@@ -12447,6 +12559,200 @@ impl<'a> Lower<'a> {
         bytes[16..24].copy_from_slice(&(lay.align as u64).to_le_bytes());
         let data_id = self.module.declare_data(Data {
             name: "__front_vtable_string_fmt_write".to_string(),
+            linkage: Linkage::Local,
+            visibility: Visibility::Default,
+            mutable: false,
+            tls: false,
+            align: 8,
+            section: None,
+            init: Some(DataInit::Bytes { bytes, relocs }),
+        });
+        if self.module.func(write_fmt_id).body.is_none() {
+            let mut tb = FunctionBuilder::new(&write_fmt_sig);
+            let entry = tb.entry_block();
+            let ps = tb.block_params(entry).to_vec();
+            let vt = tb.data_addr(data_id, 0);
+            let res = tb.call(write_abi.func, &[ps[0], vt, ps[1], ps[2]], &[ret_ty_ir]).to_vec();
+            tb.ret(&res);
+            self.module.funcs[write_fmt_id.index()].body = Some(tb.finish());
+        }
+        self.ctx.vtables.insert(key, data_id);
+        Ok(Some(data_id))
+    }
+
+    fn custom_fmt_write_vtable(&mut self, writer_ty: Ty, write_fn: u32, expr: u32) -> R<Option<nanorust_ir::DataId>> {
+        let Some(write_trait) = self.world.path_def("core::fmt::Write") else {
+            return Ok(None);
+        };
+        let key = (writer_ty, write_trait);
+        if let Some(&id) = self.ctx.vtables.get(&key) {
+            return Ok(Some(id));
+        }
+        let Some(ws_method) = self.world.trait_method(write_trait, "write_str") else {
+            return Ok(None);
+        };
+        let Some((ws_impl, ws_args)) = self.world.resolve_trait_call(ws_method, &[writer_ty]) else {
+            return Ok(None);
+        };
+        let ws_tuple = self.world.tys.tuple(&ws_args);
+        if self.world.ext.def_src.contains_key(&ws_impl) && self.world.ext_mono(ws_impl, ws_tuple).is_none() {
+            return Ok(None);
+        }
+        let ws_abi = self.abi_for(ws_impl, ws_tuple, expr)?;
+        let write_abi = self.abi_for(write_fn, Tys::UNIT, expr)?;
+        let ret_ir = write_abi.sig.return_types();
+        if ret_ir.len() != 1 || write_abi.sig.params.len() != 4 {
+            return Ok(None);
+        }
+        let ret_ty_ir = ret_ir[0];
+        if ws_abi.sig.params.len() != 3 || ws_abi.sig.return_types() != [ret_ty_ir] {
+            return Ok(None);
+        }
+        let args_p0 = write_abi.sig.params[2].ty;
+        let args_p1 = write_abi.sig.params[3].ty;
+        let h = self.stable_ty_hash(writer_ty);
+        let write_str_id = ws_abi.func;
+        let write_char_sig = Signature::new(&[Type::Ptr, Type::I32], &[ret_ty_ir]);
+        let write_char_id = self.ctx.get_or_declare_func(
+            self.module,
+            &format!("__front_custom_fmt_wc_{h:016x}"),
+            write_char_sig.clone(),
+            Linkage::Local,
+            Visibility::Default,
+        );
+        if self.module.func(write_char_id).body.is_none() {
+            let mut tb = FunctionBuilder::new(&write_char_sig);
+            let entry = tb.entry_block();
+            let ps = tb.block_params(entry).to_vec();
+            let (w_addr, ch) = (ps[0], ps[1]);
+            let buf_slot = tb.create_slot(4, 1);
+            let dst = tb.stack_addr(buf_slot, 0);
+            let lim1 = tb.iconst(Type::I32, 0x80);
+            let lim2 = tb.iconst(Type::I32, 0x800);
+            let lim3 = tb.iconst(Type::I32, 0x10000);
+            let b1 = tb.create_block();
+            let c2 = tb.create_block();
+            let b2 = tb.create_block();
+            let c3 = tb.create_block();
+            let b3 = tb.create_block();
+            let b4 = tb.create_block();
+            let done = tb.create_block();
+            let len_var = tb.declare_var(Type::I64);
+            let lt1 = tb.icmp(IntCC::Ult, ch, lim1);
+            tb.brif(lt1, b1, &[], c2, &[]);
+            tb.switch_to_block(b1);
+            let byte0 = tb.cast(CastOp::Trunc, Type::I8, ch);
+            tb.store(MemFlags::aligned(1), byte0, dst, 0);
+            let one64 = tb.iconst(Type::I64, 1);
+            tb.def_var(len_var, one64);
+            tb.jump(done, &[]);
+            tb.switch_to_block(c2);
+            let lt2 = tb.icmp(IntCC::Ult, ch, lim2);
+            tb.brif(lt2, b2, &[], c3, &[]);
+            tb.switch_to_block(b2);
+            let s6 = tb.iconst(Type::I32, 6);
+            let m3f = tb.iconst(Type::I32, 0x3f);
+            let c0 = tb.iconst(Type::I32, 0xc0);
+            let h80 = tb.iconst(Type::I32, 0x80);
+            let sh6 = tb.binary(BinaryOp::Ushr, ch, s6);
+            let hi = tb.binary(BinaryOp::Bor, sh6, c0);
+            let lo_m = tb.binary(BinaryOp::Band, ch, m3f);
+            let lo = tb.binary(BinaryOp::Bor, lo_m, h80);
+            let hi_b = tb.cast(CastOp::Trunc, Type::I8, hi);
+            let lo_b = tb.cast(CastOp::Trunc, Type::I8, lo);
+            tb.store(MemFlags::aligned(1), hi_b, dst, 0);
+            tb.store(MemFlags::aligned(1), lo_b, dst, 1);
+            let two64 = tb.iconst(Type::I64, 2);
+            tb.def_var(len_var, two64);
+            tb.jump(done, &[]);
+            tb.switch_to_block(c3);
+            let lt3 = tb.icmp(IntCC::Ult, ch, lim3);
+            tb.brif(lt3, b3, &[], b4, &[]);
+            tb.switch_to_block(b3);
+            let s12 = tb.iconst(Type::I32, 12);
+            let s6b = tb.iconst(Type::I32, 6);
+            let m3fb = tb.iconst(Type::I32, 0x3f);
+            let e0 = tb.iconst(Type::I32, 0xe0);
+            let h80b = tb.iconst(Type::I32, 0x80);
+            let t0 = tb.binary(BinaryOp::Ushr, ch, s12);
+            let t0b = tb.binary(BinaryOp::Bor, t0, e0);
+            let w0 = tb.cast(CastOp::Trunc, Type::I8, t0b);
+            let t1 = tb.binary(BinaryOp::Ushr, ch, s6b);
+            let t1m = tb.binary(BinaryOp::Band, t1, m3fb);
+            let t1b = tb.binary(BinaryOp::Bor, t1m, h80b);
+            let w1 = tb.cast(CastOp::Trunc, Type::I8, t1b);
+            let t2m = tb.binary(BinaryOp::Band, ch, m3fb);
+            let t2b = tb.binary(BinaryOp::Bor, t2m, h80b);
+            let w2 = tb.cast(CastOp::Trunc, Type::I8, t2b);
+            tb.store(MemFlags::aligned(1), w0, dst, 0);
+            tb.store(MemFlags::aligned(1), w1, dst, 1);
+            tb.store(MemFlags::aligned(1), w2, dst, 2);
+            let three64 = tb.iconst(Type::I64, 3);
+            tb.def_var(len_var, three64);
+            tb.jump(done, &[]);
+            tb.switch_to_block(b4);
+            let s18 = tb.iconst(Type::I32, 18);
+            let s12c = tb.iconst(Type::I32, 12);
+            let s6c = tb.iconst(Type::I32, 6);
+            let m3fc = tb.iconst(Type::I32, 0x3f);
+            let f0 = tb.iconst(Type::I32, 0xf0);
+            let h80c = tb.iconst(Type::I32, 0x80);
+            let u0 = tb.binary(BinaryOp::Ushr, ch, s18);
+            let u0b = tb.binary(BinaryOp::Bor, u0, f0);
+            let q0 = tb.cast(CastOp::Trunc, Type::I8, u0b);
+            let u1 = tb.binary(BinaryOp::Ushr, ch, s12c);
+            let u1m = tb.binary(BinaryOp::Band, u1, m3fc);
+            let u1b = tb.binary(BinaryOp::Bor, u1m, h80c);
+            let q1 = tb.cast(CastOp::Trunc, Type::I8, u1b);
+            let u2 = tb.binary(BinaryOp::Ushr, ch, s6c);
+            let u2m = tb.binary(BinaryOp::Band, u2, m3fc);
+            let u2b = tb.binary(BinaryOp::Bor, u2m, h80c);
+            let q2 = tb.cast(CastOp::Trunc, Type::I8, u2b);
+            let u3m = tb.binary(BinaryOp::Band, ch, m3fc);
+            let u3b = tb.binary(BinaryOp::Bor, u3m, h80c);
+            let q3 = tb.cast(CastOp::Trunc, Type::I8, u3b);
+            tb.store(MemFlags::aligned(1), q0, dst, 0);
+            tb.store(MemFlags::aligned(1), q1, dst, 1);
+            tb.store(MemFlags::aligned(1), q2, dst, 2);
+            tb.store(MemFlags::aligned(1), q3, dst, 3);
+            let four64 = tb.iconst(Type::I64, 4);
+            tb.def_var(len_var, four64);
+            tb.jump(done, &[]);
+            tb.switch_to_block(done);
+            let slen = tb.use_var(len_var);
+            let res = tb.call(write_str_id, &[w_addr, dst, slen], &[ret_ty_ir]).to_vec();
+            tb.ret(&res);
+            self.module.funcs[write_char_id.index()].body = Some(tb.finish());
+        }
+        let write_fmt_sig = Signature::new(&[Type::Ptr, args_p0, args_p1], &[ret_ty_ir]);
+        let write_fmt_id = self.ctx.get_or_declare_func(
+            self.module,
+            &format!("__front_custom_fmt_wf_{h:016x}"),
+            write_fmt_sig.clone(),
+            Linkage::Local,
+            Visibility::Default,
+        );
+        let methods = self.world.trait_vtable_methods(write_trait);
+        let mut relocs = Vec::new();
+        for (slot, &m) in methods.iter().enumerate() {
+            let target = match self.world.name(m) {
+                "write_str" => write_str_id,
+                "write_char" => write_char_id,
+                "write_fmt" => write_fmt_id,
+                _ => return Ok(None),
+            };
+            relocs.push(Reloc {
+                offset: ((3 + slot) * 8) as u32,
+                target: SymbolRef::Func(target),
+                addend: 0,
+            });
+        }
+        let lay = self.lay(writer_ty)?;
+        let mut bytes = vec![0u8; (3 + methods.len()) * 8];
+        bytes[8..16].copy_from_slice(&lay.size.to_le_bytes());
+        bytes[16..24].copy_from_slice(&(lay.align as u64).to_le_bytes());
+        let data_id = self.module.declare_data(Data {
+            name: format!("__front_vtable_fmt_write_{h:016x}"),
             linkage: Linkage::Local,
             visibility: Visibility::Default,
             mutable: false,

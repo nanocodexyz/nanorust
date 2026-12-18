@@ -642,6 +642,7 @@ impl World {
             ..World::default()
         };
         let name = world.syms.intern("crate");
+        world.syms.intern("Output");
         world.add_def(DefKind::Crate, name, NONE, NONE);
         world
     }
@@ -1916,12 +1917,17 @@ impl World {
                 let preds: Vec<crate::deps::DynPred> = delta.dyn_preds[drel]
                     .iter()
                     .map(|(pk, th, pargs, pty)| {
+                        let mth = if *th < (1u128 << 32) && (*th as u32) >= delta.base_syms {
+                            self.translate_sym_from_delta(delta, *th as u32) as u128
+                        } else {
+                            *th
+                        };
                         let mpargs = pargs
                             .iter()
                             .map(|&t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo))
                             .collect();
                         let mpty = pty.map(|t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo));
-                        (*pk, *th, mpargs, mpty)
+                        (*pk, mth, mpargs, mpty)
                     })
                     .collect();
                 self.intern_dyn(preds)
@@ -2537,6 +2543,10 @@ impl World {
         } else {
             FastMap::default()
         };
+        if self.ext.local_trait_methods_built {
+            world.ext.local_trait_methods_built = true;
+            world.ext.local_trait_methods = self.ext.local_trait_methods.clone();
+        }
         world.ext.param_kinds_pool = self.ext.param_kinds_pool.clone();
         world.ext.param_kinds_ranges = self.ext.param_kinds_ranges.clone();
         if self.ext.mono_index_recs_len > 0 {

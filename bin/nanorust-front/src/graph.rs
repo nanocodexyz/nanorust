@@ -913,13 +913,13 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     } = compute_critical_priorities(&graph.nodes, &graph.levels);
     let n_nodes = graph.nodes.len();
     let worker_count = jobs.min(n_nodes.max(1)).max(1);
-    let max_preloaded = worker_count.max(2);
+    let max_preloaded = (worker_count * 2).max(6);
     let preload_pool = PreloadPool::new(&graph.nodes, &graph.levels, &priorities, max_preloaded, strict);
     let host_cfg = default_host_cfg();
 
-    let max_parked = if worker_count <= 1 { 0 } else { 2usize.min(n_nodes) };
-    let max_deferred_s4: usize = if worker_count <= 1 { 0 } else { 2 };
-    let max_deferred_s4_funcs: usize = 2500;
+    let max_parked = if worker_count <= 1 { 0 } else { 4usize.min(n_nodes) };
+    let max_deferred_s4: usize = if worker_count <= 1 { 0 } else { 10 };
+    let max_deferred_s4_funcs: usize = 14_000;
     let mut init_ready: BinaryHeap<(u64, usize, Reverse<usize>)> = BinaryHeap::new();
     let mut remaining_deps = vec![0usize; n_nodes];
     for node in &graph.nodes {
@@ -1126,8 +1126,8 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                     let is_lowest_idle = (st.idle_unparked & lower_mask) == 0;
                     let giant_active = giant_s3_ref.load(Ordering::Acquire) > 0;
                     if giant_active {
-                        let max_with_giant = if worker_count >= 4 { 2 } else { 1 };
-                        let cp_floor = 1_500_000u64;
+                        let max_with_giant = if worker_count >= 4 { 3 } else { 1 };
+                        let cp_floor = 350_000u64;
                         let parked_cp_ready = st
                             .ready_stage34
                             .peek()
@@ -1193,8 +1193,8 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         let choose_s4 = match (best_s12, top_s4) {
                             (None, Some(_)) => true,
                             (Some((_, s12_id, _)), Some((s4_funcs, _, _))) => {
-                                let s12_leaf = deps_map_ref[s12_id].is_empty();
-                                s12_leaf || (s4_funcs >= 2500 && s4_pressure)
+                                let s12_small_leaf = deps_map_ref[s12_id].is_empty() && weights_ref[s12_id] < 200_000;
+                                s12_small_leaf || (s4_funcs >= 3500 && s4_pressure)
                             }
                             _ => false,
                         };
@@ -1203,7 +1203,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         } else {
                             best_s12.map_or(0, |(cp, _, _)| cp)
                         };
-                        let imm_cp = if worker_count >= 2 && st.in_flight >= worker_count - 1 {
+                        let imm_cp = if worker_count >= 2 && st.in_flight >= worker_count - 1 && cand_cp < 200_000 {
                             st.compute_imminent_cp(nodes_ref, prio_ref, weights_ref)
                         } else {
                             0
@@ -1290,6 +1290,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                     let has_dependents = !deps_map_ref[node_id].is_empty();
                     let my_weight = weights_ref[node_id];
                     let is_giant = my_weight >= 3_000_000;
+                    let is_cp_heavy = has_dependents && my_weight >= 350_000;
                     let w_s12 = my_weight / 3;
                     let w_lo = my_weight / 3;
                     let w_be = my_weight - w_s12 - w_lo;
@@ -1302,7 +1303,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         }
                         let rem = rem_weight_ref.load(Ordering::Relaxed);
                         let is_straggler = my_weight.saturating_mul(jobs as u64) >= rem;
-                        if (is_giant || is_straggler) && min_heavy >= 2 {
+                        if (is_giant || is_straggler || is_cp_heavy) && min_heavy >= 2 {
                             if is_giant && giant_s3_ref.load(Ordering::Relaxed) > 0 {
                                 return jobs;
                             }
@@ -1310,7 +1311,10 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                             if busy <= 2 || is_straggler {
                                 return jobs;
                             }
-                            return (jobs - 1).max(2);
+                            if is_giant {
+                                return (jobs - 1).max(2);
+                            }
+                            return (jobs / 2).max(2);
                         }
                         budget_ref.available_for(busy_ref, 0)
                     };
@@ -1498,14 +1502,24 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                 match s3_res {
                                     Ok(s4_job) => {
                                         let mut st = lock_ref.lock().expect("dag lock");
+                                        st.clean_s12_heaps();
                                         let own_s3_waiting = !st.ready_stage34.is_empty();
+                                        let cp_s12_waiting = st
+                                            .ready_stage12_final
+                                            .peek()
+                                            .is_some_and(|&(_, _, Reverse(id))| !deps_map_ref[id].is_empty())
+                                            || (st.parked_count + st.early_in_flight < max_parked
+                                                && st
+                                                    .ready_stage12_early
+                                                    .peek()
+                                                    .is_some_and(|&(_, _, Reverse(id))| !deps_map_ref[id].is_empty()));
                                         let slot_needed = st.in_flight >= worker_count;
                                         let has_s4_budget = worker_count >= 2
                                             && slot_needed
-                                            && s4_job.defined >= 256
+                                            && s4_job.defined >= 64
                                             && st.deferred_s4_count < max_deferred_s4
                                             && st.deferred_s4_funcs.saturating_add(s4_job.funcs_count) <= max_deferred_s4_funcs;
-                                        let should_defer = own_s3_waiting;
+                                        let should_defer = own_s3_waiting || (has_dependents && cp_s12_waiting);
                                         if has_s4_budget && should_defer {
                                             let funcs_count = s4_job.funcs_count;
                                             st.stage4_jobs[node_id] = Some(Box::new(s4_job));
@@ -1604,34 +1618,39 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         }
     };
 
-    let drop_handle: Option<std::thread::JoinHandle<()>> = drop_queue.as_ref().map(|queue| {
-        let q = Arc::clone(queue);
-        std::thread::Builder::new()
-            .name("graph-drop".to_string())
-            .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
-            .spawn(move || {
-                let (lock, cvar) = &*q;
-                loop {
-                    let item = {
-                        let mut guard = lock.lock().expect("drop queue lock");
-                        loop {
-                            if let Some(it) = guard.0.pop_front() {
-                                break Some(it);
+    let mut drop_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    if let Some(ref queue) = drop_queue {
+        let drop_workers = if worker_count >= 2 { 2 } else { 1 };
+        for di in 0..drop_workers {
+            let q = Arc::clone(queue);
+            let h = std::thread::Builder::new()
+                .name(format!("graph-drop-{di}"))
+                .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
+                .spawn(move || {
+                    let (lock, cvar) = &*q;
+                    loop {
+                        let item = {
+                            let mut guard = lock.lock().expect("drop queue lock");
+                            loop {
+                                if let Some(it) = guard.0.pop_front() {
+                                    break Some(it);
+                                }
+                                if guard.1 {
+                                    break None;
+                                }
+                                guard = cvar.wait(guard).expect("drop queue wait");
                             }
-                            if guard.1 {
-                                break None;
-                            }
-                            guard = cvar.wait(guard).expect("drop queue wait");
-                        }
-                    };
-                    let Some(item) = item else {
-                        break;
-                    };
-                    drop(item);
-                }
-            })
-            .expect("spawn graph drop thread")
-    });
+                        };
+                        let Some(item) = item else {
+                            break;
+                        };
+                        drop(item);
+                    }
+                })
+                .expect("spawn graph drop thread");
+            drop_handles.push(h);
+        }
+    }
 
     let mut io_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
     if let Some(ref queue) = io_queue {
@@ -1751,7 +1770,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     for handle in io_handles {
         let _ = handle.join();
     }
-    if let Some(handle) = drop_handle {
+    for handle in drop_handles {
         let _ = handle.join();
     }
     let io_err_opt = io_error.lock().expect("io err lock").take();
@@ -4173,7 +4192,7 @@ fn run_whole_graph_lazy_bin_inner(
         roots: lazy_roots.to_vec(),
     };
     let cap_fn = |_: usize| -> usize { jobs };
-    let (mut built, timings) =
+    let (built, timings) =
         match build_crate_with_shared_deps_timed_lazy(root_sf, &mut load, shared_base, &[], config, Some(&cap_fn), None, Some(&lazy_cfg)) {
             Ok(res) => res,
             Err(err) => {
@@ -4189,20 +4208,84 @@ fn run_whole_graph_lazy_bin_inner(
         enforce_strict_cold(&bin_node.crate_name, &built);
     }
 
+    let bodies_count = built.bodies;
+    let checked_count = built.checked;
+    let lowered_count = built.lowered;
+    let mono_count = built.monomorphized;
+    let funcs_count = built.module.funcs.len();
+    let sig_err_count = built.signature_errors;
+    let refused_count = built.refused.len();
+    let world_send = SendWorld::new(built.world);
+    let items_box = Box::new(built.items);
+    let module = built.module;
+    drop(built.precompiled);
+    drop(built.unresolved_extern_counts);
+    drop(built.refused);
+
     let target = if cfg!(target_arch = "aarch64") {
         nanorust_backend::Target::Aarch64Linux
     } else {
         nanorust_backend::Target::X86_64Linux
     };
+    let nrx_path_opt = emit_dir.filter(|_| !emit_obj).map(|dir| {
+        let stem = bin_node.package_name.replace('-', "_");
+        dir.join(format!("{stem}.nrx"))
+    });
     let t_cg = Instant::now();
     let empty_precompiled = BTreeMap::new();
-    let obj = match nanorust_backend::compile_verified_module_threads(
-        &built.module,
-        target,
-        nanorust_backend::OptLevel::None,
-        &empty_precompiled,
-        jobs.max(1),
-    ) {
+    let (obj_res, nrx_res): (Result<Vec<u8>, _>, Result<usize, String>) = if jobs >= 2 {
+        let module_ref = &module;
+        let crate_name_ref = bin_node.crate_name.as_str();
+        let nrx_path_ref = nrx_path_opt.as_deref();
+        std::thread::scope(|s| {
+            let nrx_handle = s.spawn(move || {
+                let mut ws = world_send;
+                let res = if let Some(nrx_path) = nrx_path_ref {
+                    let nrx_bytes = nrx::emit_nrx_parts(crate_name_ref, &mut ws.0, module_ref);
+                    let len = nrx_bytes.len();
+                    std::fs::write(nrx_path, &nrx_bytes)
+                        .map(|()| len)
+                        .map_err(|err| format!("write {}: {err}", nrx_path.display()))
+                } else {
+                    Ok(0)
+                };
+                drop(ws);
+                res
+            });
+            let cg_threads = if nrx_path_ref.is_some() && jobs >= 4 {
+                jobs - 1
+            } else {
+                jobs.max(1)
+            };
+            let cg = nanorust_backend::compile_verified_module_threads(
+                module_ref,
+                target,
+                nanorust_backend::OptLevel::None,
+                &empty_precompiled,
+                cg_threads,
+            );
+            let nrx_out = nrx_handle.join().expect("lazy nrx thread");
+            drop(items_box);
+            (cg, nrx_out)
+        })
+    } else {
+        drop(items_box);
+        let cg =
+            nanorust_backend::compile_verified_module_threads(&module, target, nanorust_backend::OptLevel::None, &empty_precompiled, 1);
+        let mut w = world_send.0;
+        let nrx_out = if let Some(nrx_path) = nrx_path_opt.as_deref() {
+            let nrx_bytes = nrx::emit_nrx_parts(&bin_node.crate_name, &mut w, &module);
+            let len = nrx_bytes.len();
+            std::fs::write(nrx_path, &nrx_bytes)
+                .map(|()| len)
+                .map_err(|err| format!("write {}: {err}", nrx_path.display()))
+        } else {
+            Ok(0)
+        };
+        drop(w);
+        (cg, nrx_out)
+    };
+    let obj = match obj_res {
         Ok(obj) => obj,
         Err(err) => {
             let msg = format!("codegen failed: {err:?}");
@@ -4213,11 +4296,21 @@ fn run_whole_graph_lazy_bin_inner(
             return ExitCode::from(1);
         }
     };
+    let nrx_len = match nrx_res {
+        Ok(len) => len,
+        Err(msg) => {
+            if strict {
+                panic!("strict compile-graph failed: {msg}");
+            }
+            eprintln!("compile-graph: {msg}");
+            return ExitCode::from(1);
+        }
+    };
 
     let cg_ms = t_cg.elapsed().as_secs_f64() * 1e3;
     let t_emit = Instant::now();
     let obj_len = obj.len();
-    let (nrx_len, rlib_len) = if let Some(dir) = emit_dir {
+    let rlib_len = if let Some(dir) = emit_dir {
         let stem = bin_node.package_name.replace('-', "_");
         if emit_obj {
             let obj_path = dir.join(format!("{}.o", bin_node.crate_name));
@@ -4228,19 +4321,10 @@ fn run_whole_graph_lazy_bin_inner(
                 eprintln!("compile-graph: write {}: {err}", obj_path.display());
                 return ExitCode::from(1);
             }
-            (0, 0)
+            0
         } else {
-            let nrx_bytes = nrx::emit_nrx(&bin_node.crate_name, &mut built);
-            let nrx_path = dir.join(format!("{stem}.nrx"));
-            if let Err(err) = std::fs::write(&nrx_path, &nrx_bytes) {
-                if strict {
-                    panic!("strict compile-graph failed: write {}: {err}", nrx_path.display());
-                }
-                eprintln!("compile-graph: write {}: {err}", nrx_path.display());
-                return ExitCode::from(1);
-            }
             let rlib_path = dir.join(format!("lib{stem}.rlib"));
-            let rlen = match rlib::write_rlib_to_file(&rlib_path, &bin_node.crate_name, &obj) {
+            match rlib::write_rlib_to_file(&rlib_path, &bin_node.crate_name, &obj) {
                 Ok(l) => l,
                 Err(err) => {
                     if strict {
@@ -4249,11 +4333,10 @@ fn run_whole_graph_lazy_bin_inner(
                     eprintln!("compile-graph: write {}: {err}", rlib_path.display());
                     return ExitCode::from(1);
                 }
-            };
-            (nrx_bytes.len(), rlen)
+            }
         }
     } else {
-        (0, 0)
+        0
     };
 
     let emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
@@ -4262,13 +4345,13 @@ fn run_whole_graph_lazy_bin_inner(
         println!(
             "  [lazy-bin] ok {} bodies={} checked={} lowered={} mono={} funcs={} sig_err={} refused={} rlib={}B nrx={}B obj={}B read={:.1}ms parse={:.1}ms load={:.1}ms collect={:.1}ms sigs={:.1}ms check={:.1}ms decl={:.1}ms lower={:.1}ms mono={:.1}ms verify={:.1}ms cg={:.1}ms emit={:.1}ms total={:.1}ms",
             bin_node.crate_name,
-            built.bodies,
-            built.checked,
-            built.lowered,
-            built.monomorphized,
-            built.module.funcs.len(),
-            built.signature_errors,
-            built.refused.len(),
+            bodies_count,
+            checked_count,
+            lowered_count,
+            mono_count,
+            funcs_count,
+            sig_err_count,
+            refused_count,
             rlib_len,
             nrx_len,
             obj_len,
@@ -4294,13 +4377,13 @@ fn run_whole_graph_lazy_bin_inner(
         graph.nodes.len(),
         strict,
         jobs,
-        built.bodies,
-        built.checked,
-        built.lowered,
-        built.monomorphized,
-        built.module.funcs.len(),
-        built.signature_errors,
-        built.refused.len(),
+        bodies_count,
+        checked_count,
+        lowered_count,
+        mono_count,
+        funcs_count,
+        sig_err_count,
+        refused_count,
         rlib_len,
         nrx_len,
         obj_len
