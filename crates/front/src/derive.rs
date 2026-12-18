@@ -84,34 +84,90 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
         let name = tok_text(source, file, kw_tok + 1).to_string();
         let generics = parse_generics(source, file, node as u32);
         let standalone = crate::macros::is_standalone_mode(source, cfg);
-        let has_copy = traits.iter().any(|t| t == "Copy");
+        let has_copy = traits.iter().any(|t| t.name == "Copy");
+        let has_error = traits.iter().any(|t| t.name == "Error");
         let container_attrs = collect_item_attrs(source, file, cfg, node as u32);
         let mut generated = String::with_capacity(256);
+        let mut clap_args_emitted = false;
+        let mut clap_subcmd_emitted = false;
         if kind == N::ItemStruct {
             let (fields, detail) = parse_struct_fields_detail(source, file, &src, cfg, node as u32);
             for tr in &traits {
-                match tr.as_str() {
+                match tr.name.as_str() {
                     "Serialize" => emit_serde_struct_ser(&mut generated, &name, &generics, &detail, &container_attrs),
                     "Deserialize" => emit_serde_struct_de(&mut generated, &name, &generics, &detail, &container_attrs),
                     "Error" => emit_thiserror_struct(&mut generated, &name, &generics, &detail, &container_attrs),
-                    _ if standalone => emit_standalone_struct_derive(&mut generated, tr, &name, &generics, &fields),
-                    _ => emit_struct_derive(&mut generated, tr, &name, &generics, &fields, has_copy),
+                    "From" if !has_error => emit_derive_more_from_struct(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "Into" => emit_derive_more_into_struct(&mut generated, &name, &generics, &detail),
+                    "Deref" => emit_derive_more_deref_struct(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "DerefMut" => emit_derive_more_deref_mut_struct(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "AsRef" => emit_derive_more_as_ref_struct(&mut generated, &name, &generics, &detail),
+                    "AsMut" => emit_derive_more_as_mut_struct(&mut generated, &name, &generics, &detail),
+                    "Index" => emit_derive_more_index_struct(&mut generated, &name, &generics, &detail),
+                    "IndexMut" => emit_derive_more_index_mut_struct(&mut generated, &name, &generics, &detail),
+                    "Display" => emit_derive_more_display_struct(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "RlpEncodable" => emit_rlp_encodable_struct(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "RlpDecodable" => emit_rlp_decodable_struct(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "RlpEncodableWrapper" => emit_rlp_encodable_wrapper(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "RlpDecodableWrapper" => emit_rlp_decodable_wrapper(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "Args" => {
+                        if !clap_args_emitted {
+                            clap_args_emitted = true;
+                            emit_clap_args_struct(&mut generated, &name, &generics, &detail, &container_attrs);
+                        }
+                    }
+                    "Parser" => {
+                        if !clap_args_emitted {
+                            clap_args_emitted = true;
+                            emit_clap_args_struct(&mut generated, &name, &generics, &detail, &container_attrs);
+                        }
+                        emit_clap_parser_struct(&mut generated, &name, &generics, &container_attrs);
+                    }
+                    _ if standalone => emit_standalone_struct_derive(&mut generated, &tr.name, &name, &generics, &fields),
+                    _ => emit_struct_derive(&mut generated, &tr.name, &name, &generics, &fields, has_copy),
                 }
             }
         } else if kind == N::ItemEnum {
             let variants = parse_enum_variants(source, file, &src, cfg, node as u32);
             for tr in &traits {
-                match tr.as_str() {
+                match tr.name.as_str() {
                     "Serialize" => emit_serde_enum_ser(&mut generated, &name, &generics, &variants, &container_attrs),
                     "Deserialize" => emit_serde_enum_de(&mut generated, &name, &generics, &variants, &container_attrs),
                     "Error" => emit_thiserror_enum(&mut generated, &name, &generics, &variants, &container_attrs),
-                    _ if standalone => emit_standalone_enum_derive(&mut generated, tr, &name, &generics, &variants),
-                    _ => emit_enum_derive(&mut generated, tr, &name, &generics, &variants, has_copy),
+                    "From" if !has_error => emit_derive_more_from_enum(&mut generated, &name, &generics, &variants),
+                    "TryInto" => emit_derive_more_try_into_enum(&mut generated, &name, &generics, &variants),
+                    "Display" => {
+                        if is_strum_display(&tr.raw, &container_attrs, &variants, source) {
+                            emit_strum_display(&mut generated, &name, &generics, &variants, &container_attrs);
+                        } else {
+                            emit_derive_more_display_enum(&mut generated, &name, &generics, &variants, &container_attrs);
+                        }
+                    }
+                    "EnumString" => emit_strum_enum_string(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "AsRefStr" => emit_strum_as_ref_str(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "IntoStaticStr" => emit_strum_into_static_str(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "EnumIter" => emit_strum_enum_iter(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "ValueEnum" => emit_clap_value_enum(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "Subcommand" => {
+                        if !clap_subcmd_emitted {
+                            clap_subcmd_emitted = true;
+                            emit_clap_subcommand_enum(&mut generated, &name, &generics, &variants, &container_attrs);
+                        }
+                    }
+                    "Parser" => {
+                        if !clap_subcmd_emitted {
+                            clap_subcmd_emitted = true;
+                            emit_clap_subcommand_enum(&mut generated, &name, &generics, &variants, &container_attrs);
+                        }
+                        emit_clap_parser_enum(&mut generated, &name, &generics, &container_attrs);
+                    }
+                    _ if standalone => emit_standalone_enum_derive(&mut generated, &tr.name, &name, &generics, &variants),
+                    _ => emit_enum_derive(&mut generated, &tr.name, &name, &generics, &variants, has_copy),
                 }
             }
         } else if !standalone {
             for tr in &traits {
-                match tr.as_str() {
+                match tr.name.as_str() {
                     "Copy" => {
                         let hdr = impl_header(&generics, "core::marker::Copy", &name, "core::marker::Copy");
                         generated.push_str(&format!("{hdr} {{}}\n"));
@@ -270,9 +326,15 @@ fn eval_cfg_str(pred: &str, cfg: Option<&[(String, Option<String>)]>) -> bool {
     cfg_list.iter().any(|(ck, cv)| ck == pred && cv.is_none())
 }
 
-fn push_derive_list(list_str: &str, out: &mut Vec<String>) {
+struct DeriveEntry {
+    raw: String,
+    name: String,
+}
+
+fn push_derive_list(list_str: &str, out: &mut Vec<DeriveEntry>) {
     for part in list_str.split(',') {
-        let tr = part.trim().rsplit("::").next().unwrap_or("").trim();
+        let raw = part.trim();
+        let tr = raw.rsplit("::").next().unwrap_or("").trim();
         if matches!(
             tr,
             "Clone"
@@ -287,9 +349,34 @@ fn push_derive_list(list_str: &str, out: &mut Vec<String>) {
                 | "Serialize"
                 | "Deserialize"
                 | "Error"
-        ) && !out.iter().any(|existing| existing == tr)
+                | "From"
+                | "Display"
+                | "Deref"
+                | "DerefMut"
+                | "AsRef"
+                | "AsMut"
+                | "Into"
+                | "TryInto"
+                | "Index"
+                | "IndexMut"
+                | "Parser"
+                | "Subcommand"
+                | "Args"
+                | "ValueEnum"
+                | "EnumString"
+                | "AsRefStr"
+                | "EnumIter"
+                | "IntoStaticStr"
+                | "RlpEncodable"
+                | "RlpDecodable"
+                | "RlpEncodableWrapper"
+                | "RlpDecodableWrapper"
+        ) && !out.iter().any(|existing| existing.name == tr)
         {
-            out.push(tr.to_string());
+            out.push(DeriveEntry {
+                raw: raw.to_string(),
+                name: tr.to_string(),
+            });
         }
     }
 }
@@ -331,7 +418,7 @@ fn collect_item_attrs(source: &str, file: &File, cfg: Option<&[(String, Option<S
     out
 }
 
-fn extract_derives_from_attr(inner: &str, cfg: Option<&[(String, Option<String>)]>, out: &mut Vec<String>) {
+fn extract_derives_from_attr(inner: &str, cfg: Option<&[(String, Option<String>)]>, out: &mut Vec<DeriveEntry>) {
     let inner = inner.trim();
     if let Some(rest) = inner.strip_prefix("cfg_attr")
         && let Some(open) = rest.find('(')
@@ -356,7 +443,7 @@ fn extract_derives_from_attr(inner: &str, cfg: Option<&[(String, Option<String>)
     }
 }
 
-fn collect_derive_traits(source: &str, file: &File, cfg: Option<&[(String, Option<String>)]>, node: u32) -> Vec<String> {
+fn collect_derive_traits(source: &str, file: &File, cfg: Option<&[(String, Option<String>)]>, node: u32) -> Vec<DeriveEntry> {
     let mut out = Vec::new();
     for child in children_of(file, node) {
         if file.ast.kind[child as usize] != N::Attr {
@@ -4594,4 +4681,1824 @@ fn emit_thiserror_enum(out: &mut String, name: &str, generics: &GenericSpec, var
             _ => {}
         }
     }
+}
+
+fn has_attr_flag(attrs: &[String], target: &str, flag: &str) -> bool {
+    for attr in attrs {
+        let a = attr.trim();
+        let last = a.rsplit("::").next().unwrap_or(a).trim();
+        if last == target && flag.is_empty() {
+            return true;
+        }
+        if let Some(inner) = attr_paren_inner(a, target) {
+            if flag.is_empty() {
+                return true;
+            }
+            for item in split_attr_items(inner) {
+                if item == flag {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_attr_kv(attrs: &[String], target: &str, key: &str) -> Option<String> {
+    for attr in attrs {
+        if let Some(inner) = attr_paren_inner(attr, target) {
+            for item in split_attr_items(inner) {
+                if let Some((k, v)) = parse_kv_str(item)
+                    && k == key
+                {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn generic_parts(generics: &GenericSpec) -> (String, String, Vec<String>) {
+    let gen_str = if generics.raw_params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", generics.raw_params.join(", "))
+    };
+    let args_str = if generics.arg_names.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", generics.arg_names.join(", "))
+    };
+    let mut preds = Vec::new();
+    if !generics.where_clause.is_empty() {
+        let trimmed = generics
+            .where_clause
+            .strip_prefix("where")
+            .unwrap_or(&generics.where_clause)
+            .trim()
+            .trim_end_matches(',');
+        if !trimmed.is_empty() {
+            preds.push(trimmed.to_string());
+        }
+    }
+    (gen_str, args_str, preds)
+}
+
+fn build_impl_header(generics: &GenericSpec, extra_params: &[&str], trait_path: &str, target_ty: &str, extra_preds: &[String]) -> String {
+    let mut all_params: Vec<String> = generics.raw_params.clone();
+    for p in extra_params {
+        all_params.push((*p).to_string());
+    }
+    let gen_str = if all_params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", all_params.join(", "))
+    };
+    let mut preds = Vec::new();
+    if !generics.where_clause.is_empty() {
+        let trimmed = generics
+            .where_clause
+            .strip_prefix("where")
+            .unwrap_or(&generics.where_clause)
+            .trim()
+            .trim_end_matches(',');
+        if !trimmed.is_empty() {
+            preds.push(trimmed.to_string());
+        }
+    }
+    for p in extra_preds {
+        preds.push(p.clone());
+    }
+    if preds.is_empty() {
+        format!("impl{gen_str} {trait_path} for {target_ty}")
+    } else {
+        format!("impl{gen_str} {trait_path} for {target_ty} where {}", preds.join(", "))
+    }
+}
+
+fn self_ty_str(name: &str, generics: &GenericSpec) -> String {
+    if generics.arg_names.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}<{}>", generics.arg_names.join(", "))
+    }
+}
+
+fn detail_fields(detail: &FieldsDetail) -> &[FieldDetail] {
+    match detail {
+        FieldsDetail::Unit => &[],
+        FieldsDetail::Tuple(fs) | FieldsDetail::Named(fs) => fs,
+    }
+}
+
+fn field_access_expr(detail: &FieldsDetail, idx: usize) -> String {
+    match detail {
+        FieldsDetail::Tuple(_) => format!("{idx}"),
+        FieldsDetail::Named(fs) => fs[idx].name.clone().unwrap_or_else(|| format!("{idx}")),
+        FieldsDetail::Unit => String::new(),
+    }
+}
+
+fn select_single_field<'a>(detail: &'a FieldsDetail, attr_names: &[&str]) -> Option<(usize, &'a FieldDetail)> {
+    let fs = detail_fields(detail);
+    if fs.is_empty() {
+        return None;
+    }
+    for an in attr_names {
+        if let Some((i, f)) = fs.iter().enumerate().find(|(_, f)| has_attr_flag(&f.attrs, an, "")) {
+            return Some((i, f));
+        }
+    }
+    if fs.len() == 1 {
+        return Some((0, &fs[0]));
+    }
+    None
+}
+
+type DisplaySpec = (String, Vec<String>, Vec<(String, String)>);
+
+fn parse_display_attr(attrs: &[String]) -> (Option<DisplaySpec>, RenameRule) {
+    let mut fmt_spec = None;
+    let mut rename_all = RenameRule::None;
+    for attr in attrs {
+        let Some(inner) = attr_paren_inner(attr, "display") else {
+            continue;
+        };
+        let items = split_attr_items(inner);
+        if items.is_empty() {
+            continue;
+        }
+        let mut tpl: Option<String> = None;
+        let mut start_idx = 0usize;
+        if let Some(s) = unescape(items[0]) {
+            tpl = Some(s);
+            start_idx = 1;
+        } else if let Some((k, v)) = parse_kv_str(items[0]) {
+            if k == "fmt" {
+                tpl = Some(v);
+                start_idx = 1;
+            } else if k == "rename_all" {
+                rename_all = RenameRule::from_str(&v);
+                start_idx = 1;
+            }
+        }
+        let mut positional = Vec::new();
+        let mut named = Vec::new();
+        for item in &items[start_idx..] {
+            if let Some((k, v)) = parse_kv_str(item)
+                && k == "rename_all"
+            {
+                rename_all = RenameRule::from_str(&v);
+                continue;
+            }
+            if let Some((k, v)) = item.split_once('=') {
+                let key = k.trim();
+                if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !item.contains("==") {
+                    named.push((key.to_string(), v.trim().to_string()));
+                    continue;
+                }
+            }
+            positional.push((*item).to_string());
+        }
+        if let Some(t) = tpl {
+            fmt_spec = Some((t, positional, named));
+        }
+    }
+    (fmt_spec, rename_all)
+}
+
+fn emit_display_template(template: &str, positional: &[String], named: &[(String, String)], detail: &FieldsDetail) -> String {
+    let Some(pieces) = parse_template(template) else {
+        return format!("core::fmt::Formatter::write_str(__fmt, {})", string_literal(template));
+    };
+    let mut out = String::new();
+    let mut next_pos = 0usize;
+    for piece in pieces {
+        match piece {
+            Piece::Literal(lit) => {
+                if !lit.is_empty() {
+                    out.push_str(&format!("core::fmt::Formatter::write_str(__fmt, {})?; ", string_literal(&lit)));
+                }
+            }
+            Piece::Argument(arg, spec) => {
+                let expr = match arg {
+                    ArgRef::Next => {
+                        let idx = next_pos;
+                        next_pos += 1;
+                        if let Some(p) = positional.get(idx) {
+                            format!("&({})", rewrite_thiserror_arg(p, detail))
+                        } else {
+                            format!("__f{idx}")
+                        }
+                    }
+                    ArgRef::Index(idx) => {
+                        if let Some(p) = positional.get(idx) {
+                            format!("&({})", rewrite_thiserror_arg(p, detail))
+                        } else {
+                            format!("__f{idx}")
+                        }
+                    }
+                    ArgRef::Name(n) => {
+                        if let Some((_, v)) = named.iter().find(|(k, _)| k == &n) {
+                            format!("&({})", rewrite_thiserror_arg(v, detail))
+                        } else if let Some(rest) = n.strip_prefix('_')
+                            && rest.chars().all(|c| c.is_ascii_digit())
+                            && !rest.is_empty()
+                        {
+                            format!("__f{rest}")
+                        } else {
+                            format!("__f_{}", clean_ident(&n))
+                        }
+                    }
+                };
+                let fmt_fn = match spec.ty.as_str() {
+                    "?" | "x?" | "X?" => "core::fmt::Debug::fmt",
+                    "x" => "core::fmt::LowerHex::fmt",
+                    "X" => "core::fmt::UpperHex::fmt",
+                    "o" => "core::fmt::Octal::fmt",
+                    "b" => "core::fmt::Binary::fmt",
+                    "p" => "core::fmt::Pointer::fmt",
+                    "e" => "core::fmt::LowerExp::fmt",
+                    "E" => "core::fmt::UpperExp::fmt",
+                    _ => "core::fmt::Display::fmt",
+                };
+                out.push_str(&format!("{fmt_fn}({expr}, __fmt)?; "));
+            }
+        }
+    }
+    out.push_str("core::result::Result::Ok(())");
+    out
+}
+
+fn emit_derive_more_from_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail, container_attrs: &[String]) {
+    if has_attr_flag(container_attrs, "from", "skip") || has_attr_flag(container_attrs, "from", "ignore") {
+        return;
+    }
+    let forward = has_attr_flag(container_attrs, "from", "forward");
+    let target = self_ty_str(name, generics);
+    match detail {
+        FieldsDetail::Unit => {}
+        FieldsDetail::Tuple(fs) if fs.len() == 1 => {
+            if has_attr_flag(&fs[0].attrs, "from", "skip") || has_attr_flag(&fs[0].attrs, "from", "ignore") {
+                return;
+            }
+            let f_fwd = forward || has_attr_flag(&fs[0].attrs, "from", "forward");
+            if f_fwd {
+                let hdr = build_impl_header(
+                    generics,
+                    &["__FromT"],
+                    "core::convert::From<__FromT>",
+                    &target,
+                    &[format!("__FromT: core::convert::Into<{}>", fs[0].ty)],
+                );
+                out.push_str(&format!(
+                    "{hdr} {{ fn from(__v: __FromT) -> Self {{ Self(core::convert::Into::into(__v)) }} }}\n"
+                ));
+            } else {
+                let hdr = build_impl_header(generics, &[], &format!("core::convert::From<{}>", fs[0].ty), &target, &[]);
+                out.push_str(&format!("{hdr} {{ fn from(__v: {}) -> Self {{ Self(__v) }} }}\n", fs[0].ty));
+            }
+        }
+        FieldsDetail::Named(fs) if fs.len() == 1 => {
+            if has_attr_flag(&fs[0].attrs, "from", "skip") || has_attr_flag(&fs[0].attrs, "from", "ignore") {
+                return;
+            }
+            let fnm = fs[0].name.as_deref().unwrap_or("_");
+            let f_fwd = forward || has_attr_flag(&fs[0].attrs, "from", "forward");
+            if f_fwd {
+                let hdr = build_impl_header(
+                    generics,
+                    &["__FromT"],
+                    "core::convert::From<__FromT>",
+                    &target,
+                    &[format!("__FromT: core::convert::Into<{}>", fs[0].ty)],
+                );
+                out.push_str(&format!(
+                    "{hdr} {{ fn from(__v: __FromT) -> Self {{ Self {{ {fnm}: core::convert::Into::into(__v) }} }} }}\n"
+                ));
+            } else {
+                let hdr = build_impl_header(generics, &[], &format!("core::convert::From<{}>", fs[0].ty), &target, &[]);
+                out.push_str(&format!(
+                    "{hdr} {{ fn from(__v: {}) -> Self {{ Self {{ {fnm}: __v }} }} }}\n",
+                    fs[0].ty
+                ));
+            }
+        }
+        FieldsDetail::Tuple(fs) if fs.len() > 1 => {
+            let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+            let tuple_ty = format!("({})", tys.join(", "));
+            let args: Vec<String> = (0..fs.len()).map(|i| format!("__v.{i}")).collect();
+            let hdr = build_impl_header(generics, &[], &format!("core::convert::From<{tuple_ty}>"), &target, &[]);
+            out.push_str(&format!(
+                "{hdr} {{ fn from(__v: {tuple_ty}) -> Self {{ Self({}) }} }}\n",
+                args.join(", ")
+            ));
+        }
+        FieldsDetail::Named(fs) if fs.len() > 1 => {
+            let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+            let tuple_ty = format!("({})", tys.join(", "));
+            let inits: Vec<String> = fs
+                .iter()
+                .enumerate()
+                .map(|(i, f)| format!("{}: __v.{i}", f.name.as_deref().unwrap_or("_")))
+                .collect();
+            let hdr = build_impl_header(generics, &[], &format!("core::convert::From<{tuple_ty}>"), &target, &[]);
+            out.push_str(&format!(
+                "{hdr} {{ fn from(__v: {tuple_ty}) -> Self {{ Self {{ {} }} }} }}\n",
+                inits.join(", ")
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn emit_derive_more_from_enum(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    let target = self_ty_str(name, generics);
+    let mut ty_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut candidates: Vec<(usize, String, bool)> = Vec::new();
+    for (idx, v) in variants.iter().enumerate() {
+        if has_attr_flag(&v.attrs, "from", "ignore") || has_attr_flag(&v.attrs, "from", "skip") {
+            continue;
+        }
+        let explicit = has_attr_flag(&v.attrs, "from", "");
+        let from_ty = match &v.detail {
+            FieldsDetail::Tuple(fs) if fs.len() == 1 => Some(fs[0].ty.clone()),
+            FieldsDetail::Named(fs) if fs.len() == 1 => Some(fs[0].ty.clone()),
+            FieldsDetail::Tuple(fs) if fs.len() > 1 && explicit => {
+                let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+                Some(format!("({})", tys.join(", ")))
+            }
+            FieldsDetail::Named(fs) if fs.len() > 1 && explicit => {
+                let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+                Some(format!("({})", tys.join(", ")))
+            }
+            _ => None,
+        };
+        if let Some(ft) = from_ty {
+            *ty_counts.entry(ft.clone()).or_insert(0) += 1;
+            candidates.push((idx, ft, explicit));
+        }
+    }
+    let mut emitted_tys: Vec<String> = Vec::new();
+    for (idx, ft, explicit) in candidates {
+        if ty_counts.get(&ft).copied().unwrap_or(0) > 1 && !explicit {
+            continue;
+        }
+        if emitted_tys.contains(&ft) {
+            continue;
+        }
+        emitted_tys.push(ft.clone());
+        let v = &variants[idx];
+        let hdr = build_impl_header(generics, &[], &format!("core::convert::From<{ft}>"), &target, &[]);
+        match &v.detail {
+            FieldsDetail::Tuple(fs) if fs.len() == 1 => {
+                out.push_str(&format!("{hdr} {{ fn from(__v: {ft}) -> Self {{ Self::{}(__v) }} }}\n", v.name));
+            }
+            FieldsDetail::Named(fs) if fs.len() == 1 => {
+                let fnm = fs[0].name.as_deref().unwrap_or("_");
+                out.push_str(&format!(
+                    "{hdr} {{ fn from(__v: {ft}) -> Self {{ Self::{} {{ {fnm}: __v }} }} }}\n",
+                    v.name
+                ));
+            }
+            FieldsDetail::Tuple(fs) => {
+                let args: Vec<String> = (0..fs.len()).map(|i| format!("__v.{i}")).collect();
+                out.push_str(&format!(
+                    "{hdr} {{ fn from(__v: {ft}) -> Self {{ Self::{}({}) }} }}\n",
+                    v.name,
+                    args.join(", ")
+                ));
+            }
+            FieldsDetail::Named(fs) => {
+                let inits: Vec<String> = fs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| format!("{}: __v.{i}", f.name.as_deref().unwrap_or("_")))
+                    .collect();
+                out.push_str(&format!(
+                    "{hdr} {{ fn from(__v: {ft}) -> Self {{ Self::{} {{ {} }} }} }}\n",
+                    v.name,
+                    inits.join(", ")
+                ));
+            }
+            FieldsDetail::Unit => {}
+        }
+    }
+}
+
+fn emit_derive_more_into_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let target = self_ty_str(name, generics);
+    match detail {
+        FieldsDetail::Unit => {}
+        FieldsDetail::Tuple(fs) if fs.len() == 1 => {
+            let hdr = build_impl_header(generics, &[], &format!("core::convert::Into<{}>", fs[0].ty), &target, &[]);
+            out.push_str(&format!("{hdr} {{ fn into(self) -> {} {{ self.0 }} }}\n", fs[0].ty));
+        }
+        FieldsDetail::Named(fs) if fs.len() == 1 => {
+            let fnm = fs[0].name.as_deref().unwrap_or("_");
+            let hdr = build_impl_header(generics, &[], &format!("core::convert::Into<{}>", fs[0].ty), &target, &[]);
+            out.push_str(&format!("{hdr} {{ fn into(self) -> {} {{ self.{fnm} }} }}\n", fs[0].ty));
+        }
+        FieldsDetail::Tuple(fs) if fs.len() > 1 => {
+            let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+            let tuple_ty = format!("({})", tys.join(", "));
+            let exprs: Vec<String> = (0..fs.len()).map(|i| format!("self.{i}")).collect();
+            let hdr = build_impl_header(generics, &[], &format!("core::convert::Into<{tuple_ty}>"), &target, &[]);
+            out.push_str(&format!("{hdr} {{ fn into(self) -> {tuple_ty} {{ ({}) }} }}\n", exprs.join(", ")));
+        }
+        FieldsDetail::Named(fs) if fs.len() > 1 => {
+            let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+            let tuple_ty = format!("({})", tys.join(", "));
+            let exprs: Vec<String> = fs.iter().map(|f| format!("self.{}", f.name.as_deref().unwrap_or("_"))).collect();
+            let hdr = build_impl_header(generics, &[], &format!("core::convert::Into<{tuple_ty}>"), &target, &[]);
+            out.push_str(&format!("{hdr} {{ fn into(self) -> {tuple_ty} {{ ({}) }} }}\n", exprs.join(", ")));
+        }
+        _ => {}
+    }
+}
+
+fn emit_derive_more_try_into_enum(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    let target = self_ty_str(name, generics);
+    let mut ty_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut items: Vec<(usize, String)> = Vec::new();
+    for (idx, v) in variants.iter().enumerate() {
+        if has_attr_flag(&v.attrs, "try_into", "ignore") || has_attr_flag(&v.attrs, "try_into", "skip") {
+            continue;
+        }
+        let target_ty = match &v.detail {
+            FieldsDetail::Tuple(fs) if fs.len() == 1 => Some(fs[0].ty.clone()),
+            FieldsDetail::Named(fs) if fs.len() == 1 => Some(fs[0].ty.clone()),
+            _ => None,
+        };
+        if let Some(tt) = target_ty {
+            *ty_counts.entry(tt.clone()).or_insert(0) += 1;
+            items.push((idx, tt));
+        }
+    }
+    for (idx, tt) in items {
+        if ty_counts.get(&tt).copied().unwrap_or(0) > 1 {
+            continue;
+        }
+        let v = &variants[idx];
+        let hdr = build_impl_header(generics, &[], &format!("core::convert::TryInto<{tt}>"), &target, &[]);
+        let pat_arm = match &v.detail {
+            FieldsDetail::Tuple(_) => format!("Self::{}(__v) => core::result::Result::Ok(__v)", v.name),
+            FieldsDetail::Named(fs) => {
+                let fnm = fs[0].name.as_deref().unwrap_or("_");
+                format!("Self::{} {{ {fnm}: __v }} => core::result::Result::Ok(__v)", v.name)
+            }
+            FieldsDetail::Unit => continue,
+        };
+        let fallback = if variants.len() > 1 {
+            ", _ => core::result::Result::Err(\"variant mismatch\")"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "{hdr} {{ type Error = &'static str; fn try_into(self) -> core::result::Result<{tt}, Self::Error> {{ match self {{ {pat_arm}{fallback} }} }} }}\n"
+        ));
+    }
+}
+
+fn emit_derive_more_deref_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail, container_attrs: &[String]) {
+    let Some((idx, field)) = select_single_field(detail, &["deref"]) else {
+        return;
+    };
+    let target = self_ty_str(name, generics);
+    let acc = field_access_expr(detail, idx);
+    let forward = has_attr_flag(container_attrs, "deref", "forward") || has_attr_flag(&field.attrs, "deref", "forward");
+    if forward {
+        let hdr = build_impl_header(
+            generics,
+            &[],
+            "core::ops::Deref",
+            &target,
+            &[format!("{}: core::ops::Deref", field.ty)],
+        );
+        out.push_str(&format!(
+            "{hdr} {{ type Target = <{} as core::ops::Deref>::Target; fn deref(&self) -> &Self::Target {{ core::ops::Deref::deref(&self.{acc}) }} }}\n",
+            field.ty
+        ));
+    } else {
+        let hdr = build_impl_header(generics, &[], "core::ops::Deref", &target, &[]);
+        out.push_str(&format!(
+            "{hdr} {{ type Target = {}; fn deref(&self) -> &Self::Target {{ &self.{acc} }} }}\n",
+            field.ty
+        ));
+    }
+}
+
+fn emit_derive_more_deref_mut_struct(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    detail: &FieldsDetail,
+    container_attrs: &[String],
+) {
+    let Some((idx, field)) = select_single_field(detail, &["deref_mut", "deref"]) else {
+        return;
+    };
+    let target = self_ty_str(name, generics);
+    let acc = field_access_expr(detail, idx);
+    let forward = has_attr_flag(container_attrs, "deref_mut", "forward")
+        || has_attr_flag(container_attrs, "deref", "forward")
+        || has_attr_flag(&field.attrs, "deref_mut", "forward")
+        || has_attr_flag(&field.attrs, "deref", "forward");
+    if forward {
+        let hdr = build_impl_header(
+            generics,
+            &[],
+            "core::ops::DerefMut",
+            &target,
+            &[format!("{}: core::ops::DerefMut", field.ty)],
+        );
+        out.push_str(&format!(
+            "{hdr} {{ fn deref_mut(&mut self) -> &mut Self::Target {{ core::ops::DerefMut::deref_mut(&mut self.{acc}) }} }}\n"
+        ));
+    } else {
+        let hdr = build_impl_header(generics, &[], "core::ops::DerefMut", &target, &[]);
+        out.push_str(&format!(
+            "{hdr} {{ fn deref_mut(&mut self) -> &mut Self::Target {{ &mut self.{acc} }} }}\n"
+        ));
+    }
+}
+
+fn emit_derive_more_as_ref_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let fs = detail_fields(detail);
+    if fs.is_empty() {
+        return;
+    }
+    let target = self_ty_str(name, generics);
+    let marked: Vec<(usize, &FieldDetail)> = fs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| has_attr_flag(&f.attrs, "as_ref", ""))
+        .collect();
+    let targets: Vec<(usize, &FieldDetail)> = if !marked.is_empty() {
+        marked
+    } else if fs.len() == 1 {
+        vec![(0, &fs[0])]
+    } else {
+        return;
+    };
+    for (idx, field) in targets {
+        let acc = field_access_expr(detail, idx);
+        if has_attr_flag(&field.attrs, "as_ref", "forward") {
+            let hdr = build_impl_header(
+                generics,
+                &["__AsRefT: ?core::marker::Sized"],
+                "core::convert::AsRef<__AsRefT>",
+                &target,
+                &[format!("{}: core::convert::AsRef<__AsRefT>", field.ty)],
+            );
+            out.push_str(&format!(
+                "{hdr} {{ fn as_ref(&self) -> &__AsRefT {{ core::convert::AsRef::as_ref(&self.{acc}) }} }}\n"
+            ));
+        } else {
+            let hdr = build_impl_header(generics, &[], &format!("core::convert::AsRef<{}>", field.ty), &target, &[]);
+            out.push_str(&format!("{hdr} {{ fn as_ref(&self) -> &{} {{ &self.{acc} }} }}\n", field.ty));
+        }
+    }
+}
+
+fn emit_derive_more_as_mut_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let fs = detail_fields(detail);
+    if fs.is_empty() {
+        return;
+    }
+    let target = self_ty_str(name, generics);
+    let marked: Vec<(usize, &FieldDetail)> = fs
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| has_attr_flag(&f.attrs, "as_mut", ""))
+        .collect();
+    let targets: Vec<(usize, &FieldDetail)> = if !marked.is_empty() {
+        marked
+    } else if fs.len() == 1 {
+        vec![(0, &fs[0])]
+    } else {
+        return;
+    };
+    for (idx, field) in targets {
+        let acc = field_access_expr(detail, idx);
+        if has_attr_flag(&field.attrs, "as_mut", "forward") {
+            let hdr = build_impl_header(
+                generics,
+                &["__AsMutT: ?core::marker::Sized"],
+                "core::convert::AsMut<__AsMutT>",
+                &target,
+                &[format!("{}: core::convert::AsMut<__AsMutT>", field.ty)],
+            );
+            out.push_str(&format!(
+                "{hdr} {{ fn as_mut(&mut self) -> &mut __AsMutT {{ core::convert::AsMut::as_mut(&mut self.{acc}) }} }}\n"
+            ));
+        } else {
+            let hdr = build_impl_header(generics, &[], &format!("core::convert::AsMut<{}>", field.ty), &target, &[]);
+            out.push_str(&format!(
+                "{hdr} {{ fn as_mut(&mut self) -> &mut {} {{ &mut self.{acc} }} }}\n",
+                field.ty
+            ));
+        }
+    }
+}
+
+fn emit_derive_more_index_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let Some((idx, field)) = select_single_field(detail, &["index"]) else {
+        return;
+    };
+    let target = self_ty_str(name, generics);
+    let acc = field_access_expr(detail, idx);
+    let hdr = build_impl_header(
+        generics,
+        &["__Idx"],
+        "core::ops::Index<__Idx>",
+        &target,
+        &[format!("{}: core::ops::Index<__Idx>", field.ty)],
+    );
+    out.push_str(&format!(
+        "{hdr} {{ type Output = <{fty} as core::ops::Index<__Idx>>::Output; fn index(&self, __idx: __Idx) -> &Self::Output {{ core::ops::Index::index(&self.{acc}, __idx) }} }}\n",
+        fty = field.ty
+    ));
+}
+
+fn emit_derive_more_index_mut_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let Some((idx, field)) = select_single_field(detail, &["index_mut", "index"]) else {
+        return;
+    };
+    let target = self_ty_str(name, generics);
+    let acc = field_access_expr(detail, idx);
+    let hdr = build_impl_header(
+        generics,
+        &["__Idx"],
+        "core::ops::IndexMut<__Idx>",
+        &target,
+        &[format!("{}: core::ops::IndexMut<__Idx>", field.ty)],
+    );
+    out.push_str(&format!(
+        "{hdr} {{ fn index_mut(&mut self, __idx: __Idx) -> &mut Self::Output {{ core::ops::IndexMut::index_mut(&mut self.{acc}, __idx) }} }}\n"
+    ));
+}
+
+fn emit_derive_more_display_struct(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    detail: &FieldsDetail,
+    container_attrs: &[String],
+) {
+    let (fmt_spec, rename_all) = parse_display_attr(container_attrs);
+    let hdr = error_trait_header(generics, "core::fmt::Display", name, &["core::fmt::Display"]);
+    if let Some((tpl, pos, named)) = fmt_spec {
+        let bind = match detail {
+            FieldsDetail::Unit => String::new(),
+            FieldsDetail::Tuple(fs) => {
+                let ps: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+                format!("let Self({}) = self; ", ps.join(", "))
+            }
+            FieldsDetail::Named(fs) => {
+                let ps: Vec<String> = fs
+                    .iter()
+                    .map(|f| {
+                        let fnm = f.name.as_deref().unwrap_or("_");
+                        format!("{fnm}: __f_{}", clean_ident(fnm))
+                    })
+                    .collect();
+                format!("let Self {{ {} }} = self; ", ps.join(", "))
+            }
+        };
+        let body = emit_display_template(&tpl, &pos, &named, detail);
+        out.push_str(&format!(
+            "{hdr} {{ fn fmt(&self, __fmt: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ {bind}{body} }} }}\n"
+        ));
+    } else {
+        let body = match detail {
+            FieldsDetail::Unit => format!(
+                "core::fmt::Formatter::write_str(__fmt, {})",
+                string_literal(&rename_all.apply_to_variant(name))
+            ),
+            FieldsDetail::Tuple(fs) if fs.len() == 1 => "core::fmt::Display::fmt(&self.0, __fmt)".to_string(),
+            FieldsDetail::Named(fs) if fs.len() == 1 => {
+                let fnm = fs[0].name.as_deref().unwrap_or("_");
+                format!("core::fmt::Display::fmt(&self.{fnm}, __fmt)")
+            }
+            _ => format!(
+                "core::fmt::Formatter::write_str(__fmt, {})",
+                string_literal(&rename_all.apply_to_variant(name))
+            ),
+        };
+        out.push_str(&format!(
+            "{hdr} {{ fn fmt(&self, __fmt: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ {body} }} }}\n"
+        ));
+    }
+}
+
+fn emit_derive_more_display_enum(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    variants: &[VariantSpec],
+    container_attrs: &[String],
+) {
+    let (_, container_rule) = parse_display_attr(container_attrs);
+    let hdr = error_trait_header(generics, "core::fmt::Display", name, &["core::fmt::Display"]);
+    if variants.is_empty() {
+        out.push_str(&format!(
+            "{hdr} {{ fn fmt(&self, _fmt: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ match *self {{}} }} }}\n"
+        ));
+        return;
+    }
+    let mut arms = Vec::new();
+    for v in variants {
+        let (vfmt, _) = parse_display_attr(&v.attrs);
+        let pat = match &v.detail {
+            FieldsDetail::Unit => format!("Self::{}", v.name),
+            FieldsDetail::Tuple(fs) => {
+                let ps: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+                format!("Self::{}({})", v.name, ps.join(", "))
+            }
+            FieldsDetail::Named(fs) => {
+                let ps: Vec<String> = fs
+                    .iter()
+                    .map(|f| {
+                        let fnm = f.name.as_deref().unwrap_or("_");
+                        format!("{fnm}: __f_{}", clean_ident(fnm))
+                    })
+                    .collect();
+                format!("Self::{} {{ {} }}", v.name, ps.join(", "))
+            }
+        };
+        let body = if let Some((tpl, pos, named)) = vfmt {
+            emit_display_template(&tpl, &pos, &named, &v.detail)
+        } else {
+            match &v.detail {
+                FieldsDetail::Unit => format!(
+                    "core::fmt::Formatter::write_str(__fmt, {})",
+                    string_literal(&container_rule.apply_to_variant(&v.name))
+                ),
+                FieldsDetail::Tuple(fs) if fs.len() == 1 => "core::fmt::Display::fmt(__f0, __fmt)".to_string(),
+                FieldsDetail::Named(fs) if fs.len() == 1 => {
+                    let fnm = clean_ident(fs[0].name.as_deref().unwrap_or("_"));
+                    format!("core::fmt::Display::fmt(__f_{fnm}, __fmt)")
+                }
+                _ => format!(
+                    "core::fmt::Formatter::write_str(__fmt, {})",
+                    string_literal(&container_rule.apply_to_variant(&v.name))
+                ),
+            }
+        };
+        arms.push(format!("{pat} => {{ {body} }}"));
+    }
+    out.push_str(&format!(
+        "{hdr} {{ fn fmt(&self, __fmt: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ match self {{ {} }} }} }}\n",
+        arms.join(", ")
+    ));
+}
+
+fn is_strum_display(raw: &str, container_attrs: &[String], variants: &[VariantSpec], source: &str) -> bool {
+    if raw.contains("strum") {
+        return true;
+    }
+    if raw.contains("derive_more") {
+        return false;
+    }
+    if has_attr_flag(container_attrs, "strum", "") || variants.iter().any(|v| has_attr_flag(&v.attrs, "strum", "")) {
+        return true;
+    }
+    if has_attr_flag(container_attrs, "display", "") || variants.iter().any(|v| has_attr_flag(&v.attrs, "display", "")) {
+        return false;
+    }
+    source.contains("strum") && !source.contains("derive_more")
+}
+
+struct StrumContainer {
+    crate_path: String,
+    serialize_all: RenameRule,
+    ascii_ci: bool,
+}
+
+fn parse_strum_container(attrs: &[String]) -> StrumContainer {
+    let mut out = StrumContainer {
+        crate_path: "strum".to_string(),
+        serialize_all: RenameRule::None,
+        ascii_ci: false,
+    };
+    for attr in attrs {
+        let Some(inner) = attr_paren_inner(attr, "strum") else {
+            continue;
+        };
+        for item in split_attr_items(inner) {
+            if item == "ascii_case_insensitive" {
+                out.ascii_ci = true;
+            } else if let Some((k, v)) = parse_kv_str(item) {
+                match k {
+                    "crate" => out.crate_path = v,
+                    "serialize_all" => out.serialize_all = RenameRule::from_str(&v),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+struct StrumVariant {
+    display_str: String,
+    match_strs: Vec<String>,
+    disabled: bool,
+    is_default: bool,
+    ascii_ci: bool,
+}
+
+fn parse_strum_variant(v: &VariantSpec, container: &StrumContainer) -> StrumVariant {
+    let mut to_str: Option<String> = None;
+    let mut serializes: Vec<String> = Vec::new();
+    let mut disabled = false;
+    let mut is_default = false;
+    let mut ascii_ci = container.ascii_ci;
+    for attr in &v.attrs {
+        let Some(inner) = attr_paren_inner(attr, "strum") else {
+            continue;
+        };
+        for item in split_attr_items(inner) {
+            match item {
+                "disabled" => disabled = true,
+                "default" => is_default = true,
+                "ascii_case_insensitive" => ascii_ci = true,
+                _ => {
+                    if let Some((k, val)) = parse_kv_str(item) {
+                        match k {
+                            "to_string" => to_str = Some(val),
+                            "serialize" => serializes.push(val),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let default_name = container.serialize_all.apply_to_variant(&v.name);
+    let display_str = to_str
+        .clone()
+        .or_else(|| serializes.last().cloned())
+        .unwrap_or_else(|| default_name.clone());
+    let mut match_strs = Vec::new();
+    if let Some(ts) = to_str {
+        match_strs.push(ts);
+    }
+    for s in serializes {
+        if !match_strs.contains(&s) {
+            match_strs.push(s);
+        }
+    }
+    if match_strs.is_empty() {
+        match_strs.push(default_name);
+    }
+    StrumVariant {
+        display_str,
+        match_strs,
+        disabled,
+        is_default,
+        ascii_ci,
+    }
+}
+
+fn variant_ignore_pat(v: &VariantSpec) -> String {
+    match &v.fields {
+        FieldsShape::Unit => format!("Self::{}", v.name),
+        FieldsShape::Tuple(_) => format!("Self::{}(..)", v.name),
+        FieldsShape::Named(_) => format!("Self::{} {{ .. }}", v.name),
+    }
+}
+
+fn variant_default_ctor(v: &VariantSpec) -> String {
+    match &v.detail {
+        FieldsDetail::Unit => format!("Self::{}", v.name),
+        FieldsDetail::Tuple(fs) => {
+            let args: Vec<&str> = (0..fs.len()).map(|_| "core::default::Default::default()").collect();
+            format!("Self::{}({})", v.name, args.join(", "))
+        }
+        FieldsDetail::Named(fs) => {
+            let inits: Vec<String> = fs
+                .iter()
+                .map(|f| format!("{}: core::default::Default::default()", f.name.as_deref().unwrap_or("_")))
+                .collect();
+            format!("Self::{} {{ {} }}", v.name, inits.join(", "))
+        }
+    }
+}
+
+fn emit_strum_display(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let sc = parse_strum_container(container_attrs);
+    let hdr = build_impl_header(generics, &[], "core::fmt::Display", &self_ty_str(name, generics), &[]);
+    if variants.is_empty() {
+        out.push_str(&format!(
+            "{hdr} {{ fn fmt(&self, _fmt: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ match *self {{}} }} }}\n"
+        ));
+        return;
+    }
+    let mut arms = Vec::new();
+    for v in variants {
+        let sv = parse_strum_variant(v, &sc);
+        if sv.display_str.contains('{') {
+            let pat = match &v.detail {
+                FieldsDetail::Unit => format!("Self::{}", v.name),
+                FieldsDetail::Tuple(fs) => {
+                    let ps: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+                    format!("Self::{}({})", v.name, ps.join(", "))
+                }
+                FieldsDetail::Named(fs) => {
+                    let ps: Vec<String> = fs
+                        .iter()
+                        .map(|f| {
+                            let fnm = f.name.as_deref().unwrap_or("_");
+                            format!("{fnm}: __f_{}", clean_ident(fnm))
+                        })
+                        .collect();
+                    format!("Self::{} {{ {} }}", v.name, ps.join(", "))
+                }
+            };
+            let body = emit_display_template(&sv.display_str, &[], &[], &v.detail);
+            arms.push(format!("{pat} => {{ {body} }}"));
+        } else {
+            let pat = variant_ignore_pat(v);
+            arms.push(format!(
+                "{pat} => core::fmt::Formatter::write_str(__fmt, {})",
+                string_literal(&sv.display_str)
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "{hdr} {{ fn fmt(&self, __fmt: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ match self {{ {} }} }} }}\n",
+        arms.join(", ")
+    ));
+}
+
+fn emit_strum_as_ref_str(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let sc = parse_strum_container(container_attrs);
+    let hdr = build_impl_header(generics, &[], "core::convert::AsRef<str>", &self_ty_str(name, generics), &[]);
+    if variants.is_empty() {
+        out.push_str(&format!("{hdr} {{ fn as_ref(&self) -> &'static str {{ match *self {{}} }} }}\n"));
+        return;
+    }
+    let mut arms = Vec::new();
+    for v in variants {
+        let sv = parse_strum_variant(v, &sc);
+        arms.push(format!("{} => {}", variant_ignore_pat(v), string_literal(&sv.display_str)));
+    }
+    out.push_str(&format!(
+        "{hdr} {{ fn as_ref(&self) -> &'static str {{ match self {{ {} }} }} }}\n",
+        arms.join(", ")
+    ));
+}
+
+fn emit_strum_into_static_str(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let sc = parse_strum_container(container_attrs);
+    let target = self_ty_str(name, generics);
+    let mut arms = Vec::new();
+    for v in variants {
+        let sv = parse_strum_variant(v, &sc);
+        let pat = match &v.fields {
+            FieldsShape::Unit => format!("{name}::{}", v.name),
+            FieldsShape::Tuple(_) => format!("{name}::{}(..)", v.name),
+            FieldsShape::Named(_) => format!("{name}::{} {{ .. }}", v.name),
+        };
+        arms.push(format!("{pat} => {}", string_literal(&sv.display_str)));
+    }
+    let body = if arms.is_empty() {
+        "match *__v {}".to_string()
+    } else {
+        format!("match __v {{ {} }}", arms.join(", "))
+    };
+    let hdr_owned = build_impl_header(generics, &[], &format!("core::convert::From<{target}>"), "&'static str", &[]);
+    out.push_str(&format!("{hdr_owned} {{ fn from(__v: {target}) -> &'static str {{ {body} }} }}\n"));
+    let hdr_ref = build_impl_header(
+        generics,
+        &["'__strum_a"],
+        &format!("core::convert::From<&'__strum_a {target}>"),
+        "&'static str",
+        &[],
+    );
+    out.push_str(&format!(
+        "{hdr_ref} {{ fn from(__v: &'__strum_a {target}) -> &'static str {{ {body} }} }}\n"
+    ));
+}
+
+fn emit_strum_enum_string(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let sc = parse_strum_container(container_attrs);
+    let target = self_ty_str(name, generics);
+    let hdr = build_impl_header(generics, &[], "core::str::FromStr", &target, &[]);
+    let mut stmts = String::new();
+    let mut default_arm: Option<String> = None;
+    for v in variants {
+        let sv = parse_strum_variant(v, &sc);
+        if sv.disabled {
+            continue;
+        }
+        if sv.is_default {
+            match &v.detail {
+                FieldsDetail::Tuple(fs) if fs.len() == 1 => {
+                    default_arm = Some(format!(
+                        "core::result::Result::Ok(Self::{}(core::convert::From::from(__s)))",
+                        v.name
+                    ));
+                }
+                FieldsDetail::Named(fs) if fs.len() == 1 => {
+                    let fnm = fs[0].name.as_deref().unwrap_or("_");
+                    default_arm = Some(format!(
+                        "core::result::Result::Ok(Self::{} {{ {fnm}: core::convert::From::from(__s) }})",
+                        v.name
+                    ));
+                }
+                _ => {
+                    default_arm = Some(format!("core::result::Result::Ok({})", variant_default_ctor(v)));
+                }
+            }
+            continue;
+        }
+        let ctor = variant_default_ctor(v);
+        let conds: Vec<String> = sv
+            .match_strs
+            .iter()
+            .map(|s| {
+                if sv.ascii_ci {
+                    format!("__s.eq_ignore_ascii_case({})", string_literal(s))
+                } else {
+                    format!("__s == {}", string_literal(s))
+                }
+            })
+            .collect();
+        stmts.push_str(&format!(
+            "if {} {{ return core::result::Result::Ok({ctor}); }} ",
+            conds.join(" || ")
+        ));
+    }
+    let fallback = default_arm.unwrap_or_else(|| format!("core::result::Result::Err({}::ParseError::VariantNotFound)", sc.crate_path));
+    out.push_str(&format!(
+        "{hdr} {{ type Err = {}::ParseError; fn from_str(__s: &str) -> core::result::Result<Self, Self::Err> {{ {stmts}{fallback} }} }}\n",
+        sc.crate_path
+    ));
+}
+
+fn emit_strum_enum_iter(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let sc = parse_strum_container(container_attrs);
+    let target = self_ty_str(name, generics);
+    let iter_name = format!("{name}Iter");
+    let (gen_str, args_str, _) = generic_parts(generics);
+    let active: Vec<&VariantSpec> = variants.iter().filter(|v| !parse_strum_variant(v, &sc).disabled).collect();
+    let count = active.len();
+    let iter_ty = if generics.arg_names.is_empty() {
+        iter_name.clone()
+    } else {
+        format!("{iter_name}{args_str}")
+    };
+    let marker_field = if generics.arg_names.is_empty() {
+        String::new()
+    } else {
+        format!(", _marker: core::marker::PhantomData<{target}>")
+    };
+    let marker_init = if generics.arg_names.is_empty() {
+        String::new()
+    } else {
+        ", _marker: core::marker::PhantomData".to_string()
+    };
+    let mut arms = Vec::new();
+    for (idx, v) in active.iter().enumerate() {
+        let ctor = match &v.detail {
+            FieldsDetail::Unit => format!("{name}::{}", v.name),
+            FieldsDetail::Tuple(fs) => {
+                let args: Vec<&str> = (0..fs.len()).map(|_| "core::default::Default::default()").collect();
+                format!("{name}::{}({})", v.name, args.join(", "))
+            }
+            FieldsDetail::Named(fs) => {
+                let inits: Vec<String> = fs
+                    .iter()
+                    .map(|f| format!("{}: core::default::Default::default()", f.name.as_deref().unwrap_or("_")))
+                    .collect();
+                format!("{name}::{} {{ {} }}", v.name, inits.join(", "))
+            }
+        };
+        arms.push(format!("{idx}usize => core::option::Option::Some({ctor})"));
+    }
+    arms.push("_ => core::option::Option::None".to_string());
+    let get_body = format!("match __idx {{ {} }}", arms.join(", "));
+    out.push_str(&format!(
+        "pub struct {iter_name}{gen_str} {{ idx: usize, back_idx: usize{marker_field} }}\n"
+    ));
+    let clone_hdr = build_impl_header(generics, &[], "core::clone::Clone", &iter_ty, &[]);
+    out.push_str(&format!(
+        "{clone_hdr} {{ fn clone(&self) -> Self {{ Self {{ idx: self.idx, back_idx: self.back_idx{marker_init} }} }} }}\n"
+    ));
+    let iter_hdr = build_impl_header(generics, &[], "core::iter::Iterator", &iter_ty, &[]);
+    out.push_str(&format!(
+        "{iter_hdr} {{ type Item = {target}; fn next(&mut self) -> core::option::Option<Self::Item> {{ if self.idx >= self.back_idx {{ return core::option::Option::None; }} let __idx = self.idx; self.idx += 1; {get_body} }} fn size_hint(&self) -> (usize, core::option::Option<usize>) {{ let __rem = self.back_idx.saturating_sub(self.idx); (__rem, core::option::Option::Some(__rem)) }} }}\n"
+    ));
+    let dei_hdr = build_impl_header(generics, &[], "core::iter::DoubleEndedIterator", &iter_ty, &[]);
+    out.push_str(&format!(
+        "{dei_hdr} {{ fn next_back(&mut self) -> core::option::Option<Self::Item> {{ if self.idx >= self.back_idx {{ return core::option::Option::None; }} self.back_idx -= 1; let __idx = self.back_idx; {get_body} }} }}\n"
+    ));
+    let esi_hdr = build_impl_header(generics, &[], "core::iter::ExactSizeIterator", &iter_ty, &[]);
+    out.push_str(&format!(
+        "{esi_hdr} {{ fn len(&self) -> usize {{ self.back_idx.saturating_sub(self.idx) }} }}\n"
+    ));
+    let fused_hdr = build_impl_header(generics, &[], "core::iter::FusedIterator", &iter_ty, &[]);
+    out.push_str(&format!("{fused_hdr} {{}}\n"));
+    let iei_hdr = build_impl_header(generics, &[], &format!("{}::IntoEnumIterator", sc.crate_path), &target, &[]);
+    out.push_str(&format!(
+        "{iei_hdr} {{ type Iterator = {iter_ty}; fn iter() -> Self::Iterator {{ {iter_name} {{ idx: 0usize, back_idx: {count}usize{marker_init} }} }} }}\n"
+    ));
+}
+
+struct RlpOpts {
+    crate_path: String,
+    trailing: bool,
+    no_gaps: bool,
+    canonical: bool,
+}
+
+fn parse_rlp_opts(attrs: &[String]) -> RlpOpts {
+    let mut out = RlpOpts {
+        crate_path: "alloy_rlp".to_string(),
+        trailing: false,
+        no_gaps: false,
+        canonical: false,
+    };
+    for attr in attrs {
+        let Some(inner) = attr_paren_inner(attr, "rlp") else {
+            continue;
+        };
+        for item in split_attr_items(inner) {
+            if item == "trailing" {
+                out.trailing = true;
+            } else if let Some(rest) = item.strip_prefix("trailing")
+                && let Some(sub) = rest.trim().strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+            {
+                out.trailing = true;
+                for s in split_attr_items(sub) {
+                    if s == "no_gaps" {
+                        out.no_gaps = true;
+                    } else if s == "canonical" {
+                        out.canonical = true;
+                    }
+                }
+            } else if let Some((k, v)) = parse_kv_str(item)
+                && k == "crate"
+            {
+                out.crate_path = v;
+            }
+        }
+    }
+    out
+}
+
+fn is_option_ty(ty: &str) -> Option<String> {
+    let t = ty.trim();
+    for prefix in &["Option<", "core::option::Option<", "std::option::Option<"] {
+        if let Some(rest) = t.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix('>')
+        {
+            return Some(inner.trim().to_string());
+        }
+    }
+    None
+}
+
+fn is_vec_ty(ty: &str) -> Option<String> {
+    let t = ty.trim();
+    for prefix in &["Vec<", "alloc::vec::Vec<", "std::vec::Vec<"] {
+        if let Some(rest) = t.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix('>')
+        {
+            return Some(inner.trim().to_string());
+        }
+    }
+    None
+}
+
+fn rlp_field_skip(f: &FieldDetail) -> bool {
+    has_attr_flag(&f.attrs, "rlp", "skip") || has_attr_flag(&f.attrs, "rlp", "default")
+}
+
+fn emit_rlp_encodable_wrapper(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail, container_attrs: &[String]) {
+    let opts = parse_rlp_opts(container_attrs);
+    let rc = &opts.crate_path;
+    let fs = detail_fields(detail);
+    let active: Vec<(usize, &FieldDetail)> = fs.iter().enumerate().filter(|(_, f)| !rlp_field_skip(f)).collect();
+    let Some(&(idx, _)) = active.first() else {
+        return;
+    };
+    let acc = field_access_expr(detail, idx);
+    let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {rc}::Encodable")).collect();
+    let hdr = build_impl_header(generics, &[], &format!("{rc}::Encodable"), &self_ty_str(name, generics), &preds);
+    out.push_str(&format!(
+        "{hdr} {{ fn encode(&self, __out: &mut dyn {rc}::BufMut) {{ {rc}::Encodable::encode(&self.{acc}, __out); }} fn length(&self) -> usize {{ {rc}::Encodable::length(&self.{acc}) }} }}\n"
+    ));
+}
+
+fn emit_rlp_decodable_wrapper(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail, container_attrs: &[String]) {
+    let opts = parse_rlp_opts(container_attrs);
+    let rc = &opts.crate_path;
+    let fs = detail_fields(detail);
+    let active: Vec<usize> = fs.iter().enumerate().filter(|(_, f)| !rlp_field_skip(f)).map(|(i, _)| i).collect();
+    let Some(&aidx) = active.first() else {
+        return;
+    };
+    let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {rc}::Decodable")).collect();
+    let hdr = build_impl_header(generics, &[], &format!("{rc}::Decodable"), &self_ty_str(name, generics), &preds);
+    let ctor = match detail {
+        FieldsDetail::Unit => "Self".to_string(),
+        FieldsDetail::Tuple(fs) => {
+            let parts: Vec<String> = (0..fs.len())
+                .map(|i| {
+                    if i == aidx {
+                        format!("{rc}::Decodable::decode(__buf)?")
+                    } else {
+                        "core::default::Default::default()".to_string()
+                    }
+                })
+                .collect();
+            format!("Self({})", parts.join(", "))
+        }
+        FieldsDetail::Named(fs) => {
+            let parts: Vec<String> = fs
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let fnm = f.name.as_deref().unwrap_or("_");
+                    if i == aidx {
+                        format!("{fnm}: {rc}::Decodable::decode(__buf)?")
+                    } else {
+                        format!("{fnm}: core::default::Default::default()")
+                    }
+                })
+                .collect();
+            format!("Self {{ {} }}", parts.join(", "))
+        }
+    };
+    out.push_str(&format!(
+        "{hdr} {{ fn decode(__buf: &mut &[u8]) -> {rc}::Result<Self> {{ core::result::Result::Ok({ctor}) }} }}\n"
+    ));
+}
+
+fn emit_rlp_encodable_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail, container_attrs: &[String]) {
+    let opts = parse_rlp_opts(container_attrs);
+    let rc = &opts.crate_path;
+    let fs = detail_fields(detail);
+    let active: Vec<(usize, &FieldDetail)> = fs.iter().enumerate().filter(|(_, f)| !rlp_field_skip(f)).collect();
+    let trailing_start = if opts.trailing {
+        let mut s = active.len();
+        while s > 0 && is_option_ty(&active[s - 1].1.ty).is_some() {
+            s -= 1;
+        }
+        s
+    } else {
+        active.len()
+    };
+    let mut len_body = String::from("let mut __plen = 0usize; ");
+    let mut enc_body = String::new();
+    for &(idx, _) in &active[..trailing_start] {
+        let acc = field_access_expr(detail, idx);
+        len_body.push_str(&format!("__plen += {rc}::Encodable::length(&self.{acc}); "));
+        enc_body.push_str(&format!("{rc}::Encodable::encode(&self.{acc}, __out); "));
+    }
+    if trailing_start < active.len() {
+        let trailing = &active[trailing_start..];
+        let mut last_some_checks = String::from("let mut __last_some = 0usize; ");
+        for (ti, &(idx, _)) in trailing.iter().enumerate() {
+            let acc = field_access_expr(detail, idx);
+            last_some_checks.push_str(&format!("if self.{acc}.is_some() {{ __last_some = {}usize; }} ", ti + 1));
+        }
+        len_body.push_str(&last_some_checks);
+        enc_body.push_str(&last_some_checks);
+        for (ti, &(idx, _)) in trailing.iter().enumerate() {
+            let acc = field_access_expr(detail, idx);
+            len_body.push_str(&format!(
+                "if {ti}usize < __last_some {{ match &self.{acc} {{ core::option::Option::Some(__v) => {{ __plen += {rc}::Encodable::length(__v); }} core::option::Option::None => {{ __plen += 1usize; }} }} }} "
+            ));
+            enc_body.push_str(&format!(
+                "if {ti}usize < __last_some {{ match &self.{acc} {{ core::option::Option::Some(__v) => {{ {rc}::Encodable::encode(__v, __out); }} core::option::Option::None => {{ {rc}::Encodable::encode(&\"\", __out); }} }} }} "
+            ));
+        }
+    }
+    let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {rc}::Encodable")).collect();
+    let hdr = build_impl_header(generics, &[], &format!("{rc}::Encodable"), &self_ty_str(name, generics), &preds);
+    out.push_str(&format!(
+        "{hdr} {{ fn encode(&self, __out: &mut dyn {rc}::BufMut) {{ {len_body} let __hdr = {rc}::Header {{ list: true, payload_length: __plen }}; __hdr.encode(__out); {enc_body} }} fn length(&self) -> usize {{ {len_body} let __hdr = {rc}::Header {{ list: true, payload_length: __plen }}; __hdr.length() + __plen }} }}\n"
+    ));
+}
+
+fn emit_rlp_decodable_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail, container_attrs: &[String]) {
+    let opts = parse_rlp_opts(container_attrs);
+    let rc = &opts.crate_path;
+    let fs = detail_fields(detail);
+    let active_indices: Vec<usize> = fs.iter().enumerate().filter(|(_, f)| !rlp_field_skip(f)).map(|(i, _)| i).collect();
+    let trailing_start_active = if opts.trailing {
+        let mut s = active_indices.len();
+        while s > 0 && is_option_ty(&fs[active_indices[s - 1]].ty).is_some() {
+            s -= 1;
+        }
+        s
+    } else {
+        active_indices.len()
+    };
+    let trailing_set: Vec<usize> = active_indices[trailing_start_active..].to_vec();
+    let mut field_inits = Vec::new();
+    for (idx, f) in fs.iter().enumerate() {
+        let expr = if rlp_field_skip(f) {
+            "core::default::Default::default()".to_string()
+        } else if trailing_set.contains(&idx) {
+            if opts.no_gaps {
+                format!(
+                    "if __started_len - __b.len() < __hdr.payload_length {{ core::option::Option::Some({rc}::Decodable::decode(__b)?) }} else {{ core::option::Option::None }}"
+                )
+            } else if opts.canonical {
+                format!(
+                    "if __started_len - __b.len() < __hdr.payload_length {{ if __b.first().copied() == core::option::Option::Some(0x80u8) {{ *__b = &__b[1..]; if __started_len - __b.len() >= __hdr.payload_length {{ return core::result::Result::Err({rc}::Error::Custom(\"non-canonical trailing None\")); }} core::option::Option::None }} else {{ core::option::Option::Some({rc}::Decodable::decode(__b)?) }} }} else {{ core::option::Option::None }}"
+                )
+            } else {
+                format!(
+                    "if __started_len - __b.len() < __hdr.payload_length {{ if __b.first().copied() == core::option::Option::Some(0x80u8) {{ *__b = &__b[1..]; core::option::Option::None }} else {{ core::option::Option::Some({rc}::Decodable::decode(__b)?) }} }} else {{ core::option::Option::None }}"
+                )
+            }
+        } else {
+            format!("{rc}::Decodable::decode(__b)?")
+        };
+        match detail {
+            FieldsDetail::Named(_) => {
+                let fnm = f.name.as_deref().unwrap_or("_");
+                field_inits.push(format!("{fnm}: {expr}"));
+            }
+            FieldsDetail::Tuple(_) => field_inits.push(expr),
+            FieldsDetail::Unit => {}
+        }
+    }
+    let ctor = match detail {
+        FieldsDetail::Unit => "Self".to_string(),
+        FieldsDetail::Tuple(_) => format!("Self({})", field_inits.join(", ")),
+        FieldsDetail::Named(_) => format!("Self {{ {} }}", field_inits.join(", ")),
+    };
+    let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {rc}::Decodable")).collect();
+    let hdr = build_impl_header(generics, &[], &format!("{rc}::Decodable"), &self_ty_str(name, generics), &preds);
+    out.push_str(&format!(
+        "{hdr} {{ fn decode(__b: &mut &[u8]) -> {rc}::Result<Self> {{ let __hdr = {rc}::Header::decode(__b)?; if !__hdr.list {{ return core::result::Result::Err({rc}::Error::UnexpectedString); }} let __started_len = __b.len(); if __started_len < __hdr.payload_length {{ return core::result::Result::Err({rc}::Error::InputTooShort); }} let __this = {ctor}; let __consumed = __started_len - __b.len(); if __consumed != __hdr.payload_length {{ return core::result::Result::Err({rc}::Error::ListLengthMismatch {{ expected: __hdr.payload_length, got: __consumed }}); }} core::result::Result::Ok(__this) }} }}\n"
+    ));
+}
+
+struct ClapContainer {
+    crate_path: String,
+    name: Option<String>,
+    about: Option<String>,
+    version: Option<String>,
+    rename_all: RenameRule,
+}
+
+fn parse_clap_container(attrs: &[String]) -> ClapContainer {
+    let mut out = ClapContainer {
+        crate_path: "clap".to_string(),
+        name: None,
+        about: None,
+        version: None,
+        rename_all: RenameRule::KebabCase,
+    };
+    for attr in attrs {
+        let Some(inner) = attr_paren_inner(attr, "command").or_else(|| attr_paren_inner(attr, "clap")) else {
+            continue;
+        };
+        for item in split_attr_items(inner) {
+            if let Some((k, v)) = parse_kv_str(item) {
+                match k {
+                    "crate" => out.crate_path = v,
+                    "name" => out.name = Some(v),
+                    "about" => out.about = Some(v),
+                    "version" => out.version = Some(v),
+                    "rename_all" => out.rename_all = RenameRule::from_str(&v),
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+struct ClapField {
+    id: String,
+    long: Option<String>,
+    short: Option<char>,
+    default_value: Option<String>,
+    default_value_t: Option<Option<String>>,
+    value_enum: bool,
+    flatten: bool,
+    subcommand: bool,
+    skip: bool,
+    help: Option<String>,
+}
+
+fn parse_clap_field(f: &FieldDetail, idx: usize) -> ClapField {
+    let raw_name = f
+        .name
+        .as_deref()
+        .map(clean_ident)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("arg{idx}"));
+    let mut out = ClapField {
+        id: raw_name.clone(),
+        long: None,
+        short: None,
+        default_value: None,
+        default_value_t: None,
+        value_enum: false,
+        flatten: false,
+        subcommand: false,
+        skip: false,
+        help: None,
+    };
+    for attr in &f.attrs {
+        if let Some(inner) = attr_paren_inner(attr, "command").or_else(|| attr_paren_inner(attr, "clap")) {
+            for item in split_attr_items(inner) {
+                match item {
+                    "flatten" => out.flatten = true,
+                    "subcommand" => out.subcommand = true,
+                    _ => {}
+                }
+            }
+        }
+        let Some(inner) = attr_paren_inner(attr, "arg").or_else(|| attr_paren_inner(attr, "clap")) else {
+            continue;
+        };
+        for item in split_attr_items(inner) {
+            match item {
+                "long" => out.long = Some(RenameRule::KebabCase.apply_to_field(&raw_name)),
+                "short" => {
+                    if let Some(c) = raw_name.chars().next() {
+                        out.short = Some(c);
+                    }
+                }
+                "value_enum" => out.value_enum = true,
+                "flatten" => out.flatten = true,
+                "subcommand" => out.subcommand = true,
+                "skip" => out.skip = true,
+                "default_value_t" => out.default_value_t = Some(None),
+                _ => {
+                    if let Some((k, v)) = parse_kv_str(item) {
+                        match k {
+                            "id" => out.id = v,
+                            "long" => out.long = Some(v),
+                            "default_value" => out.default_value = Some(v),
+                            "help" => out.help = Some(v),
+                            _ => {}
+                        }
+                    } else if let Some((k, v)) = item.split_once('=') {
+                        let key = k.trim();
+                        let val = v.trim();
+                        match key {
+                            "short" => {
+                                let trimmed = val.trim_matches('\'');
+                                if let Some(c) = trimmed.chars().next() {
+                                    out.short = Some(c);
+                                }
+                            }
+                            "default_value_t" => out.default_value_t = Some(Some(val.to_string())),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn emit_clap_value_enum(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let cc = parse_clap_container(container_attrs);
+    let cp = &cc.crate_path;
+    let target = self_ty_str(name, generics);
+    let mut variant_exprs = Vec::new();
+    let mut pv_arms = Vec::new();
+    for v in variants {
+        let mut skip = false;
+        let mut vname = cc.rename_all.apply_to_variant(&v.name);
+        let mut aliases = Vec::new();
+        for attr in &v.attrs {
+            let Some(inner) = attr_paren_inner(attr, "value").or_else(|| attr_paren_inner(attr, "clap")) else {
+                continue;
+            };
+            for item in split_attr_items(inner) {
+                if item == "skip" {
+                    skip = true;
+                } else if let Some((k, val)) = parse_kv_str(item) {
+                    match k {
+                        "name" => vname = val,
+                        "alias" => aliases.push(val),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if skip || !matches!(v.fields, FieldsShape::Unit) {
+            pv_arms.push(format!("{} => core::option::Option::None", variant_ignore_pat(v)));
+            continue;
+        }
+        variant_exprs.push(format!("Self::{}", v.name));
+        let mut pv = format!("{cp}::builder::PossibleValue::new({})", string_literal(&vname));
+        for al in aliases {
+            pv.push_str(&format!(".alias({})", string_literal(&al)));
+        }
+        pv_arms.push(format!("Self::{} => core::option::Option::Some({pv})", v.name));
+    }
+    let hdr = build_impl_header(generics, &[], &format!("{cp}::ValueEnum"), &target, &[]);
+    out.push_str(&format!(
+        "{hdr} {{ fn value_variants<'__a>() -> &'__a [Self] {{ &[{}] }} fn to_possible_value(&self) -> core::option::Option<{cp}::builder::PossibleValue> {{ match self {{ {} }} }} }}\n",
+        variant_exprs.join(", "),
+        pv_arms.join(", ")
+    ));
+}
+
+fn emit_clap_fields_augment(aug: &mut String, fs: &[FieldDetail], cp: &str) {
+    for (idx, f) in fs.iter().enumerate() {
+        let cf = parse_clap_field(f, idx);
+        if cf.skip {
+            continue;
+        }
+        if cf.flatten {
+            aug.push_str(&format!("__cmd = <{} as {cp}::Args>::augment_args(__cmd); ", f.ty));
+            continue;
+        }
+        if cf.subcommand {
+            if let Some(inner) = is_option_ty(&f.ty) {
+                aug.push_str(&format!("__cmd = <{inner} as {cp}::Subcommand>::augment_subcommands(__cmd); "));
+            } else {
+                aug.push_str(&format!(
+                    "__cmd = <{} as {cp}::Subcommand>::augment_subcommands(__cmd).subcommand_required(true); ",
+                    f.ty
+                ));
+            }
+            continue;
+        }
+        let id_lit = string_literal(&cf.id);
+        aug.push_str(&format!("let mut __arg = {cp}::Arg::new({id_lit}); "));
+        if let Some(long_nm) = &cf.long {
+            aug.push_str(&format!("__arg = __arg.long({}); ", string_literal(long_nm)));
+        }
+        if let Some(sh) = cf.short {
+            aug.push_str(&format!("__arg = __arg.short({sh:?}); "));
+        }
+        if let Some(help) = &cf.help {
+            aug.push_str(&format!("__arg = __arg.help({}); ", string_literal(help)));
+        }
+        if let Some(dv) = &cf.default_value {
+            aug.push_str(&format!("__arg = __arg.default_value({}); ", string_literal(dv)));
+        }
+        let ty_trim = f.ty.trim();
+        if ty_trim == "bool" {
+            aug.push_str(&format!("__arg = __arg.action({cp}::ArgAction::SetTrue); "));
+        } else if let Some(inner) = is_vec_ty(ty_trim) {
+            aug.push_str(&format!("__arg = __arg.action({cp}::ArgAction::Append); "));
+            if cf.value_enum {
+                aug.push_str(&format!(
+                    "__arg = __arg.value_parser({cp}::builder::EnumValueParser::<{inner}>::new()); "
+                ));
+            } else if inner != "String" && inner != "std::string::String" && inner != "alloc::string::String" {
+                aug.push_str(&format!(
+                    "__arg = __arg.value_parser({cp}::builder::ValueParser::new(<{inner} as core::str::FromStr>::from_str)); "
+                ));
+            }
+        } else if let Some(inner) = is_option_ty(ty_trim) {
+            if cf.value_enum {
+                aug.push_str(&format!(
+                    "__arg = __arg.value_parser({cp}::builder::EnumValueParser::<{inner}>::new()); "
+                ));
+            } else if inner != "String" && inner != "std::string::String" && inner != "alloc::string::String" {
+                aug.push_str(&format!(
+                    "__arg = __arg.value_parser({cp}::builder::ValueParser::new(<{inner} as core::str::FromStr>::from_str)); "
+                ));
+            }
+        } else {
+            if cf.default_value.is_none() && cf.default_value_t.is_none() {
+                aug.push_str("__arg = __arg.required(true); ");
+            }
+            if cf.value_enum {
+                aug.push_str(&format!(
+                    "__arg = __arg.value_parser({cp}::builder::EnumValueParser::<{ty_trim}>::new()); "
+                ));
+            } else if ty_trim != "String" && ty_trim != "std::string::String" && ty_trim != "alloc::string::String" {
+                aug.push_str(&format!(
+                    "__arg = __arg.value_parser({cp}::builder::ValueParser::new(<{ty_trim} as core::str::FromStr>::from_str)); "
+                ));
+            }
+        }
+        aug.push_str("__cmd = __cmd.arg(__arg); ");
+    }
+}
+
+fn emit_clap_field_extract(f: &FieldDetail, idx: usize, cp: &str, matches_var: &str) -> String {
+    let cf = parse_clap_field(f, idx);
+    if cf.skip {
+        return "core::default::Default::default()".to_string();
+    }
+    if cf.flatten {
+        return format!("<{} as {cp}::FromArgMatches>::from_arg_matches({matches_var})?", f.ty);
+    }
+    if cf.subcommand {
+        if let Some(inner) = is_option_ty(&f.ty) {
+            return format!(
+                "if {matches_var}.subcommand().is_some() {{ core::option::Option::Some(<{inner} as {cp}::FromArgMatches>::from_arg_matches({matches_var})?) }} else {{ core::option::Option::None }}"
+            );
+        }
+        return format!("<{} as {cp}::FromArgMatches>::from_arg_matches({matches_var})?", f.ty);
+    }
+    let id_lit = string_literal(&cf.id);
+    let ty_trim = f.ty.trim();
+    if ty_trim == "bool" {
+        format!("{matches_var}.get_flag({id_lit})")
+    } else if let Some(inner) = is_vec_ty(ty_trim) {
+        format!("{matches_var}.get_many::<{inner}>({id_lit}).map(|__it| __it.cloned().collect()).unwrap_or_default()")
+    } else if let Some(inner) = is_option_ty(ty_trim) {
+        format!("{matches_var}.get_one::<{inner}>({id_lit}).cloned()")
+    } else if let Some(default_opt) = cf.default_value_t {
+        let def_expr = default_opt.unwrap_or_else(|| "core::default::Default::default()".to_string());
+        format!("{matches_var}.get_one::<{ty_trim}>({id_lit}).cloned().unwrap_or_else(|| {def_expr})")
+    } else {
+        format!(
+            "{matches_var}.get_one::<{ty_trim}>({id_lit}).cloned().ok_or_else(|| {cp}::Error::raw({cp}::error::ErrorKind::MissingRequiredArgument, {}))?",
+            string_literal(&format!("missing argument: {}", cf.id))
+        )
+    }
+}
+
+fn emit_clap_args_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail, container_attrs: &[String]) {
+    let cc = parse_clap_container(container_attrs);
+    let cp = &cc.crate_path;
+    let target = self_ty_str(name, generics);
+    let fs = detail_fields(detail);
+    let mut aug = String::new();
+    emit_clap_fields_augment(&mut aug, fs, cp);
+    let args_hdr = build_impl_header(generics, &[], &format!("{cp}::Args"), &target, &[]);
+    out.push_str(&format!(
+        "{args_hdr} {{ fn augment_args(mut __cmd: {cp}::Command) -> {cp}::Command {{ {aug} __cmd }} fn augment_args_for_update(__cmd: {cp}::Command) -> {cp}::Command {{ <Self as {cp}::Args>::augment_args(__cmd) }} }}\n"
+    ));
+    let mut inits = Vec::new();
+    for (idx, f) in fs.iter().enumerate() {
+        let expr = emit_clap_field_extract(f, idx, cp, "__matches");
+        match detail {
+            FieldsDetail::Named(_) => {
+                let fnm = f.name.as_deref().unwrap_or("_");
+                inits.push(format!("{fnm}: {expr}"));
+            }
+            FieldsDetail::Tuple(_) => inits.push(expr),
+            FieldsDetail::Unit => {}
+        }
+    }
+    let ctor = match detail {
+        FieldsDetail::Unit => "Self".to_string(),
+        FieldsDetail::Tuple(_) => format!("Self({})", inits.join(", ")),
+        FieldsDetail::Named(_) => format!("Self {{ {} }}", inits.join(", ")),
+    };
+    let fam_hdr = build_impl_header(generics, &[], &format!("{cp}::FromArgMatches"), &target, &[]);
+    out.push_str(&format!(
+        "{fam_hdr} {{ fn from_arg_matches(__matches: &{cp}::ArgMatches) -> core::result::Result<Self, {cp}::Error> {{ core::result::Result::Ok({ctor}) }} fn update_from_arg_matches(&mut self, __matches: &{cp}::ArgMatches) -> core::result::Result<(), {cp}::Error> {{ *self = <Self as {cp}::FromArgMatches>::from_arg_matches(__matches)?; core::result::Result::Ok(()) }} }}\n"
+    ));
+}
+
+fn emit_clap_subcommand_enum(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let cc = parse_clap_container(container_attrs);
+    let cp = &cc.crate_path;
+    let target = self_ty_str(name, generics);
+    let mut aug = String::new();
+    let mut has_checks = Vec::new();
+    let mut match_arms = Vec::new();
+    let mut flatten_arms = Vec::new();
+    for v in variants {
+        let flatten = has_attr_flag(&v.attrs, "command", "flatten") || has_attr_flag(&v.attrs, "clap", "flatten");
+        if flatten
+            && let FieldsDetail::Tuple(fs) = &v.detail
+            && fs.len() == 1
+        {
+            let inner = &fs[0].ty;
+            aug.push_str(&format!("__cmd = <{inner} as {cp}::Subcommand>::augment_subcommands(__cmd); "));
+            has_checks.push(format!("<{inner} as {cp}::Subcommand>::has_subcommand(__name)"));
+            flatten_arms.push(format!(
+                "if <{inner} as {cp}::Subcommand>::has_subcommand(__sub_name) {{ return core::result::Result::Ok(Self::{}(<{inner} as {cp}::FromArgMatches>::from_arg_matches(__matches)?)); }} ",
+                v.name
+            ));
+            continue;
+        }
+        let vname = find_attr_kv(&v.attrs, "command", "name")
+            .or_else(|| find_attr_kv(&v.attrs, "clap", "name"))
+            .unwrap_or_else(|| cc.rename_all.apply_to_variant(&v.name));
+        let vlit = string_literal(&vname);
+        has_checks.push(format!("__name == {vlit}"));
+        aug.push_str(&format!("let mut __sub = {cp}::Command::new({vlit}); "));
+        match &v.detail {
+            FieldsDetail::Unit => {
+                match_arms.push(format!("{vlit} => core::result::Result::Ok(Self::{})", v.name));
+            }
+            FieldsDetail::Tuple(fs) if fs.len() == 1 => {
+                let inner = &fs[0].ty;
+                aug.push_str(&format!("__sub = <{inner} as {cp}::Args>::augment_args(__sub); "));
+                match_arms.push(format!(
+                    "{vlit} => core::result::Result::Ok(Self::{}(<{inner} as {cp}::FromArgMatches>::from_arg_matches(__sub_matches)?))",
+                    v.name
+                ));
+            }
+            FieldsDetail::Tuple(fs) => {
+                let mut sub_aug = String::new();
+                emit_clap_fields_augment(&mut sub_aug, fs, cp);
+                let sub_aug = sub_aug.replace("__cmd", "__sub");
+                aug.push_str(&sub_aug);
+                let inits: Vec<String> = fs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| emit_clap_field_extract(f, i, cp, "__sub_matches"))
+                    .collect();
+                match_arms.push(format!(
+                    "{vlit} => core::result::Result::Ok(Self::{}({}))",
+                    v.name,
+                    inits.join(", ")
+                ));
+            }
+            FieldsDetail::Named(fs) => {
+                let mut sub_aug = String::new();
+                emit_clap_fields_augment(&mut sub_aug, fs, cp);
+                let sub_aug = sub_aug.replace("__cmd", "__sub");
+                aug.push_str(&sub_aug);
+                let inits: Vec<String> = fs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| {
+                        let fnm = f.name.as_deref().unwrap_or("_");
+                        format!("{fnm}: {}", emit_clap_field_extract(f, i, cp, "__sub_matches"))
+                    })
+                    .collect();
+                match_arms.push(format!(
+                    "{vlit} => core::result::Result::Ok(Self::{} {{ {} }})",
+                    v.name,
+                    inits.join(", ")
+                ));
+            }
+        }
+        aug.push_str("__cmd = __cmd.subcommand(__sub); ");
+    }
+    let has_expr = if has_checks.is_empty() {
+        "false".to_string()
+    } else {
+        has_checks.join(" || ")
+    };
+    let sub_hdr = build_impl_header(generics, &[], &format!("{cp}::Subcommand"), &target, &[]);
+    out.push_str(&format!(
+        "{sub_hdr} {{ fn augment_subcommands(mut __cmd: {cp}::Command) -> {cp}::Command {{ {aug} __cmd }} fn augment_subcommands_for_update(__cmd: {cp}::Command) -> {cp}::Command {{ <Self as {cp}::Subcommand>::augment_subcommands(__cmd) }} fn has_subcommand(__name: &str) -> bool {{ {has_expr} }} }}\n"
+    ));
+    let fallback_arm = format!(
+        "_ => {{ {} core::result::Result::Err({cp}::Error::raw({cp}::error::ErrorKind::InvalidSubcommand, \"unknown subcommand\")) }}",
+        flatten_arms.join(" ")
+    );
+    match_arms.push(fallback_arm);
+    let fam_hdr = build_impl_header(generics, &[], &format!("{cp}::FromArgMatches"), &target, &[]);
+    out.push_str(&format!(
+        "{fam_hdr} {{ fn from_arg_matches(__matches: &{cp}::ArgMatches) -> core::result::Result<Self, {cp}::Error> {{ let core::option::Option::Some((__sub_name, __sub_matches)) = __matches.subcommand() else {{ return core::result::Result::Err({cp}::Error::raw({cp}::error::ErrorKind::MissingSubcommand, \"missing subcommand\")); }}; match __sub_name {{ {} }} }} fn update_from_arg_matches(&mut self, __matches: &{cp}::ArgMatches) -> core::result::Result<(), {cp}::Error> {{ *self = <Self as {cp}::FromArgMatches>::from_arg_matches(__matches)?; core::result::Result::Ok(()) }} }}\n",
+        match_arms.join(", ")
+    ));
+}
+
+fn emit_clap_parser_struct(out: &mut String, name: &str, generics: &GenericSpec, container_attrs: &[String]) {
+    let cc = parse_clap_container(container_attrs);
+    let cp = &cc.crate_path;
+    let target = self_ty_str(name, generics);
+    let cmd_name = cc.name.unwrap_or_else(|| RenameRule::KebabCase.apply_to_variant(name));
+    let mut build = format!("let mut __cmd = {cp}::Command::new({}); ", string_literal(&cmd_name));
+    if let Some(about) = &cc.about {
+        build.push_str(&format!("__cmd = __cmd.about({}); ", string_literal(about)));
+    }
+    if let Some(ver) = &cc.version {
+        build.push_str(&format!("__cmd = __cmd.version({}); ", string_literal(ver)));
+    }
+    build.push_str(&format!("<Self as {cp}::Args>::augment_args(__cmd)"));
+    let p_hdr = build_impl_header(generics, &[], &format!("{cp}::Parser"), &target, &[]);
+    out.push_str(&format!("{p_hdr} {{}}\n"));
+    let cf_hdr = build_impl_header(generics, &[], &format!("{cp}::CommandFactory"), &target, &[]);
+    out.push_str(&format!(
+        "{cf_hdr} {{ fn command() -> {cp}::Command {{ {build} }} fn command_for_update() -> {cp}::Command {{ <Self as {cp}::CommandFactory>::command() }} }}\n"
+    ));
+}
+
+fn emit_clap_parser_enum(out: &mut String, name: &str, generics: &GenericSpec, container_attrs: &[String]) {
+    let cc = parse_clap_container(container_attrs);
+    let cp = &cc.crate_path;
+    let target = self_ty_str(name, generics);
+    let cmd_name = cc.name.unwrap_or_else(|| RenameRule::KebabCase.apply_to_variant(name));
+    let mut build = format!("let mut __cmd = {cp}::Command::new({}); ", string_literal(&cmd_name));
+    if let Some(about) = &cc.about {
+        build.push_str(&format!("__cmd = __cmd.about({}); ", string_literal(about)));
+    }
+    if let Some(ver) = &cc.version {
+        build.push_str(&format!("__cmd = __cmd.version({}); ", string_literal(ver)));
+    }
+    build.push_str(&format!(
+        "<Self as {cp}::Subcommand>::augment_subcommands(__cmd).subcommand_required(true)"
+    ));
+    let p_hdr = build_impl_header(generics, &[], &format!("{cp}::Parser"), &target, &[]);
+    out.push_str(&format!("{p_hdr} {{}}\n"));
+    let cf_hdr = build_impl_header(generics, &[], &format!("{cp}::CommandFactory"), &target, &[]);
+    out.push_str(&format!(
+        "{cf_hdr} {{ fn command() -> {cp}::Command {{ {build} }} fn command_for_update() -> {cp}::Command {{ <Self as {cp}::CommandFactory>::command() }} }}\n"
+    ));
 }

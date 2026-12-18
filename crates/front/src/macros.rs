@@ -197,9 +197,20 @@ fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> (String,
         out.push_str(&source[cursor..start]);
         let orig_newlines = source[start..end].bytes().filter(|&b| b == b'\n').count();
         let repl_newlines = text.bytes().filter(|&b| b == b'\n').count();
+        let must_keep_newlines = text.as_bytes().windows(2).any(|w| w[0] == b'/' && w[1] == b'/')
+            || text.contains("\\\n")
+            || text.contains("\\\r\n")
+            || text.contains("r\"")
+            || text.contains("r#\"")
+            || repl_newlines > orig_newlines + 4;
         if repl_newlines <= orig_newlines {
             out.push_str(&text);
             for _ in 0..(orig_newlines - repl_newlines) {
+                out.push('\n');
+            }
+        } else if must_keep_newlines {
+            out.push_str(&text);
+            if !text.ends_with('\n') {
                 out.push('\n');
             }
         } else {
@@ -1520,6 +1531,8 @@ fn source_needs_standalone_prelude(source: &str) -> bool {
         || source.contains("None")
         || source.contains("Ok(")
         || source.contains("Err(")
+        || source.contains("std::")
+        || source.contains("ExitCode")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1946,7 +1959,8 @@ fn inject_standalone_prelude(source: &str, file: &File, path: &str) -> Option<St
         let need_any_fmt = need_fmt_display || need_fmt_debug || need_fmt_hex;
         let need_str_eq = out.contains("SaStrEq");
         let need_eq = out.contains("SaEq") || need_str_eq || out.contains("derive");
-        let need_alloc = out.contains("Vec") || out.contains("Box") || out.contains("String") || need_any_fmt || need_str_eq;
+        let need_std = out.contains("std::") || out.contains("ExitCode");
+        let need_alloc = out.contains("Vec") || out.contains("Box") || out.contains("String") || need_any_fmt || need_str_eq || need_std;
         out.push_str("\n#[allow(unused_imports)]\nuse self::__sa_rt::*;\n");
         out.push_str("pub mod __sa_rt {\n");
         out.push_str(STANDALONE_CORE_SRC);
@@ -1979,12 +1993,133 @@ fn inject_standalone_prelude(source: &str, file: &File, path: &str) -> Option<St
         if need_any_fmt {
             emit_standalone_fmt(&mut out, need_fmt_display, need_fmt_debug, need_fmt_hex);
         }
+        if need_std {
+            out.push_str(STANDALONE_STD_SRC);
+        }
         out.push_str("}\n");
     } else {
         out.push_str("\n#[allow(unused_imports)]\nuse crate::__sa_rt::*;\n");
     }
     Some(out)
 }
+
+const STANDALONE_STD_SRC: &str = r#"
+pub mod std {
+    pub mod process {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct ExitCode(pub u8);
+        impl ExitCode {
+            pub const SUCCESS: Self = Self(0);
+            pub const FAILURE: Self = Self(1);
+            pub fn from(code: u8) -> Self { Self(code) }
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct ExitStatus(pub i32);
+        impl ExitStatus {
+            pub fn success(&self) -> bool { self.0 == 0 }
+            pub fn code(&self) -> super::super::Option<i32> { super::super::Option::Some(self.0) }
+        }
+        pub struct Output {
+            pub status: ExitStatus,
+            pub stdout: super::super::Vec<u8>,
+            pub stderr: super::super::Vec<u8>,
+        }
+        pub struct Command {
+            _prog: super::super::String,
+        }
+        impl Command {
+            pub fn new(_prog: &str) -> Self { Self { _prog: super::super::String::new() } }
+            pub fn arg(&mut self, _arg: &str) -> &mut Self { self }
+            pub fn args(&mut self, _args: &[&str]) -> &mut Self { self }
+            pub fn output(&mut self) -> super::super::Result<Output, super::super::String> {
+                super::super::Result::Err(super::super::String::new())
+            }
+            pub fn status(&mut self) -> super::super::Result<ExitStatus, super::super::String> {
+                super::super::Result::Err(super::super::String::new())
+            }
+        }
+        pub fn exit(_code: i32) -> ! {
+            unsafe { super::super::__nanorust_panic_abort() }
+        }
+    }
+    pub mod path {
+        pub struct Path {
+            _inner: u8,
+        }
+        impl Path {
+            pub fn new<S: ?Sized>(_s: &S) -> &Path {
+                unsafe { &*(1usize as *const Path) }
+            }
+            pub fn is_dir(&self) -> bool { false }
+            pub fn is_file(&self) -> bool { false }
+            pub fn is_absolute(&self) -> bool { false }
+            pub fn exists(&self) -> bool { false }
+            pub fn join(&self, _p: &str) -> PathBuf { PathBuf::new() }
+            pub fn parent(&self) -> super::super::Option<&Path> { super::super::Option::None }
+            pub fn file_name(&self) -> super::super::Option<&str> { super::super::Option::None }
+            pub fn extension(&self) -> super::super::Option<&str> { super::super::Option::None }
+            pub fn display(&self) -> &str { "" }
+            pub fn to_str(&self) -> super::super::Option<&str> { super::super::Option::Some("") }
+            pub fn to_path_buf(&self) -> PathBuf { PathBuf::new() }
+        }
+        pub struct PathBuf {
+            inner: super::super::String,
+        }
+        impl PathBuf {
+            pub fn new() -> Self { Self { inner: super::super::String::new() } }
+            pub fn from(_s: super::super::String) -> Self { Self { inner: _s } }
+            pub fn as_path(&self) -> &Path { Path::new(&self.inner) }
+            pub fn is_dir(&self) -> bool { false }
+            pub fn is_file(&self) -> bool { false }
+            pub fn is_absolute(&self) -> bool { false }
+            pub fn exists(&self) -> bool { false }
+            pub fn join(&self, _p: &str) -> PathBuf { PathBuf::new() }
+            pub fn parent(&self) -> super::super::Option<&Path> { super::super::Option::None }
+            pub fn file_name(&self) -> super::super::Option<&str> { super::super::Option::None }
+            pub fn extension(&self) -> super::super::Option<&str> { super::super::Option::None }
+            pub fn display(&self) -> &str { "" }
+            pub fn to_str(&self) -> super::super::Option<&str> { super::super::Option::Some("") }
+        }
+    }
+    pub mod env {
+        pub fn var(_key: &str) -> super::super::Result<super::super::String, super::super::String> {
+            super::super::Result::Err(super::super::String::new())
+        }
+        pub fn var_os(_key: &str) -> super::super::Option<super::super::String> {
+            super::super::Option::None
+        }
+        pub fn args() -> super::super::Vec<super::super::String> {
+            super::super::Vec::new()
+        }
+        pub fn vars() -> super::super::Vec<(super::super::String, super::super::String)> {
+            super::super::Vec::new()
+        }
+        pub fn current_dir() -> super::super::Result<super::path::PathBuf, super::super::String> {
+            super::super::Result::Ok(super::path::PathBuf::new())
+        }
+    }
+    pub mod fs {
+        pub struct DirEntry {
+            path: super::path::PathBuf,
+        }
+        impl DirEntry {
+            pub fn path(&self) -> super::path::PathBuf { super::path::PathBuf::new() }
+        }
+        pub fn read(_path: &super::path::Path) -> super::super::Result<super::super::Vec<u8>, super::super::String> {
+            super::super::Result::Err(super::super::String::new())
+        }
+        pub fn read_to_string(_path: &super::path::Path) -> super::super::Result<super::super::String, super::super::String> {
+            super::super::Result::Err(super::super::String::new())
+        }
+        pub fn write(_path: &super::path::Path, _contents: &[u8]) -> super::super::Result<(), super::super::String> {
+            super::super::Result::Ok(())
+        }
+        pub fn read_dir(_path: &super::path::Path) -> super::super::Result<super::super::Vec<super::super::Result<DirEntry, super::super::String>>, super::super::String> {
+            super::super::Result::Ok(super::super::Vec::new())
+        }
+    }
+}
+"#;
 
 const STANDALONE_CORE_SRC: &str = r#"
 unsafe extern "C" {
@@ -3510,9 +3645,6 @@ fn is_passthrough_attr_path(path: &str) -> bool {
         path,
         "tracing::instrument"
             | "instrument"
-            | "clap"
-            | "arg"
-            | "command"
             | "bytemuck"
             | "arbitrary"
             | "cfg_eval"
@@ -3520,7 +3652,6 @@ fn is_passthrough_attr_path(path: &str) -> bool {
             | "async_trait"
             | "tokio::main"
             | "tokio::test"
-            | "strum"
             | "educe"
             | "derivative"
             | "schemars"

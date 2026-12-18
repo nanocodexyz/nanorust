@@ -3790,67 +3790,130 @@ fn run_whole_graph_lazy_bin_inner(
         macro_lib: nanorust_syntax::expand::Library,
     }
 
-    let mut exported_macros: Vec<(String, String, String, Edition)> = Vec::new();
-    let mut raw_deps: Vec<RawCrateFiles> = Vec::with_capacity(dep_nodes.len());
-    for dep in &dep_nodes {
-        let Ok(root_src) = std::fs::read_to_string(&dep.root) else {
-            let msg = format!("read {}", dep.root.display());
-            if strict {
-                panic!("strict compile-graph failed on crate {}: {msg}", dep.crate_name);
-            }
-            eprintln!("compile-graph: {msg}");
-            return ExitCode::from(1);
-        };
-        let mut dep_lib = nanorust_syntax::expand::Library::default();
-        for (ecrate, emod, etext, eed) in &exported_macros {
-            dep_lib.add_crate_source_edition(ecrate, emod, etext, *eed);
-        }
-        let mut dep_files = Vec::new();
-        if let Some(dep_dir) = dep.root.parent() {
-            let mut stack = vec![dep_dir.to_path_buf()];
-            while let Some(dir) = stack.pop() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-                paths.sort();
-                for p in paths {
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
-                        && bin_root_canon
-                            .as_ref()
-                            .is_none_or(|bc| std::fs::canonicalize(&p).ok().as_ref() != Some(bc))
-                        && let Ok(text) = std::fs::read_to_string(&p)
-                    {
-                        if text.contains("macro_rules!") {
-                            let rel = p.strip_prefix(dep_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
-                            let module = nanorust_syntax::expand::module_of(rel);
-                            dep_lib.add_crate_source_edition("crate", &module, &text, dep.edition);
-                            exported_macros.push((dep.crate_name.clone(), module, text.clone(), dep.edition));
-                        }
-                        if p != dep.root {
-                            dep_files.push((p, text));
+    struct ScannedCrate {
+        root_src: Result<String, String>,
+        env_vars: BTreeMap<String, String>,
+        files: Vec<(PathBuf, String)>,
+        macro_files: Vec<(String, String)>,
+    }
+
+    let t_read = Instant::now();
+    let total_scan = dep_nodes.len() + 1;
+    let mut scanned: Vec<Option<ScannedCrate>> = (0..total_scan).map(|_| None).collect();
+    let scan_one = |idx: usize| -> ScannedCrate {
+        let is_bin = idx == dep_nodes.len();
+        let node = if is_bin { bin_node } else { dep_nodes[idx] };
+        let root_src = std::fs::read_to_string(&node.root).map_err(|_| format!("read {}", node.root.display()));
+        let env_vars = discover_cargo_env(&node.root);
+        let mut files = Vec::new();
+        let mut macro_files = Vec::new();
+        if let Ok(ref rsrc) = root_src {
+            if is_bin && shares_dir_with_dep {
+                if rsrc.contains("macro_rules!") {
+                    macro_files.push((String::new(), rsrc.clone()));
+                }
+            } else if let Some(root_dir) = node.root.parent() {
+                let mut stack = vec![root_dir.to_path_buf()];
+                while let Some(dir) = stack.pop() {
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                    paths.sort();
+                    for p in paths {
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                            && (is_bin
+                                || bin_root_canon
+                                    .as_ref()
+                                    .is_none_or(|bc| std::fs::canonicalize(&p).ok().as_ref() != Some(bc)))
+                        {
+                            let text_opt = if p == node.root {
+                                Some(rsrc.clone())
+                            } else {
+                                std::fs::read_to_string(&p).ok()
+                            };
+                            if let Some(text) = text_opt {
+                                if text.contains("macro_rules!") {
+                                    let rel = p.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                                    let module = nanorust_syntax::expand::module_of(rel);
+                                    macro_files.push((module, text.clone()));
+                                }
+                                if p != node.root {
+                                    files.push((p, text));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        ScannedCrate {
+            root_src,
+            env_vars,
+            files,
+            macro_files,
+        }
+    };
+    let read_workers = nanorust_front::pool::workers_for_cap(total_scan, 1, jobs);
+    if read_workers <= 1 {
+        for (idx, slot) in scanned.iter_mut().enumerate().take(total_scan) {
+            *slot = Some(scan_one(idx));
+        }
+    } else {
+        let next_scan = AtomicUsize::new(0);
+        let mut scan_batches: Vec<Vec<(usize, ScannedCrate)>> = (0..read_workers).map(|_| Vec::new()).collect();
+        nanorust_front::pool::run_workers_mut(&mut scan_batches, |_, out| {
+            loop {
+                let idx = next_scan.fetch_add(1, Ordering::Relaxed);
+                if idx >= total_scan {
+                    break;
+                }
+                out.push((idx, scan_one(idx)));
+            }
+        });
+        for batch in scan_batches {
+            for (idx, item) in batch {
+                scanned[idx] = Some(item);
+            }
+        }
+    }
+
+    let mut shared_exported_lib = nanorust_syntax::expand::Library::default();
+    let mut raw_deps: Vec<RawCrateFiles> = Vec::with_capacity(dep_nodes.len());
+    for (idx, dep) in dep_nodes.iter().enumerate() {
+        let sc = scanned[idx].take().expect("scanned dep");
+        let root_src = match sc.root_src {
+            Ok(s) => s,
+            Err(msg) => {
+                if strict {
+                    panic!("strict compile-graph failed on crate {}: {msg}", dep.crate_name);
+                }
+                eprintln!("compile-graph: {msg}");
+                return ExitCode::from(1);
+            }
+        };
+        let mut dep_lib = shared_exported_lib.clone();
+        for (module, text) in &sc.macro_files {
+            dep_lib.add_crate_source_edition("crate", module, text, dep.edition);
+            shared_exported_lib.add_crate_source_edition(&dep.crate_name, module, text, dep.edition);
+        }
         raw_deps.push(RawCrateFiles {
             crate_name: dep.crate_name.clone(),
             edition: dep.edition,
-            env_vars: discover_cargo_env(&dep.root),
+            env_vars: sc.env_vars,
             root_path: dep.root.clone(),
             root_src,
-            files: dep_files,
+            files: sc.files,
             macro_lib: dep_lib,
         });
     }
 
-    let bin_root_src = match std::fs::read_to_string(&bin_node.root) {
+    let bin_sc = scanned[dep_nodes.len()].take().expect("scanned bin");
+    let bin_root_src = match bin_sc.root_src {
         Ok(s) => s,
-        Err(e) => {
-            let msg = format!("read {}: {e}", bin_node.root.display());
+        Err(msg) => {
             if strict {
                 panic!("strict compile-graph failed on crate {}: {msg}", bin_node.crate_name);
             }
@@ -3858,40 +3921,14 @@ fn run_whole_graph_lazy_bin_inner(
             return ExitCode::from(1);
         }
     };
-    let mut bin_macro_lib = nanorust_syntax::expand::Library::default();
-    for (ecrate, emod, etext, eed) in &exported_macros {
-        bin_macro_lib.add_crate_source_edition(ecrate, emod, etext, *eed);
+    let mut bin_macro_lib = shared_exported_lib;
+    for (module, text) in &bin_sc.macro_files {
+        bin_macro_lib.add_crate_source_edition("crate", module, text, bin_node.edition);
     }
-    let mut bin_raw_files: Vec<(PathBuf, String)> = Vec::new();
-    if !shares_dir_with_dep && let Some(root_dir) = bin_node.root.parent() {
-        let mut stack = vec![root_dir.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            paths.sort();
-            for p in paths {
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
-                    && let Ok(text) = std::fs::read_to_string(&p)
-                {
-                    if text.contains("macro_rules!") {
-                        let rel = p.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
-                        let module = nanorust_syntax::expand::module_of(rel);
-                        bin_macro_lib.add_crate_source_edition("crate", &module, &text, bin_node.edition);
-                    }
-                    if p != bin_node.root {
-                        bin_raw_files.push((p, text));
-                    }
-                }
-            }
-        }
-    } else if bin_root_src.contains("macro_rules!") {
-        bin_macro_lib.add_crate_source_edition("crate", "", &bin_root_src, bin_node.edition);
-    }
-    let bin_env = discover_cargo_env(&bin_node.root);
+    let bin_raw_files = bin_sc.files;
+    let bin_env = bin_sc.env_vars;
+    let read_ms = t_read.elapsed().as_secs_f64() * 1e3;
+    let t_parse = Instant::now();
 
     let bin_crate_idx = raw_deps.len();
     let mut flat_jobs: Vec<(usize, bool, PathBuf, String)> = Vec::new();
@@ -3909,7 +3946,7 @@ fn run_whole_graph_lazy_bin_inner(
     let mut order: Vec<(usize, usize)> = flat_jobs.iter().enumerate().map(|(i, (_, _, _, t))| (i, t.len())).collect();
     order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let workers = nanorust_front::pool::workers_for_cap(flat_jobs.len(), nanorust_front::pool::MIN_ITEMS_PER_WORKER_PARSE, jobs);
+    let workers = nanorust_front::pool::workers_for_cap(flat_jobs.len(), 1, jobs);
     let mut parsed_slots: Vec<Option<nanorust_front::collect::SourceFile>> = (0..flat_jobs.len()).map(|_| None).collect();
     if workers <= 1 {
         let mod_read = |p: &str| std::fs::read(p).ok();
@@ -3993,6 +4030,7 @@ fn run_whole_graph_lazy_bin_inner(
             });
         }
     }
+    let parse_ms = t_parse.elapsed().as_secs_f64() * 1e3;
     let root_sf = bin_root_sf.expect("bin root source");
     let bin_edition = bin_node.edition;
     let bin_lib_ref = (!bin_macro_lib.is_empty()).then_some(&bin_macro_lib);
@@ -4057,6 +4095,7 @@ fn run_whole_graph_lazy_bin_inner(
     } else {
         nanorust_backend::Target::X86_64Linux
     };
+    let t_cg = Instant::now();
     let empty_precompiled = BTreeMap::new();
     let obj = match nanorust_backend::compile_verified_module_threads(
         &built.module,
@@ -4076,6 +4115,8 @@ fn run_whole_graph_lazy_bin_inner(
         }
     };
 
+    let cg_ms = t_cg.elapsed().as_secs_f64() * 1e3;
+    let t_emit = Instant::now();
     let obj_len = obj.len();
     let (nrx_len, rlib_len) = if let Some(dir) = emit_dir {
         let stem = bin_node.package_name.replace('-', "_");
@@ -4088,36 +4129,39 @@ fn run_whole_graph_lazy_bin_inner(
                 eprintln!("compile-graph: write {}: {err}", obj_path.display());
                 return ExitCode::from(1);
             }
-        }
-        let nrx_bytes = nrx::emit_nrx(&bin_node.crate_name, &mut built);
-        let nrx_path = dir.join(format!("{stem}.nrx"));
-        if let Err(err) = std::fs::write(&nrx_path, &nrx_bytes) {
-            if strict {
-                panic!("strict compile-graph failed: write {}: {err}", nrx_path.display());
-            }
-            eprintln!("compile-graph: write {}: {err}", nrx_path.display());
-            return ExitCode::from(1);
-        }
-        let rlib_path = dir.join(format!("lib{stem}.rlib"));
-        let rlen = match rlib::write_rlib_to_file(&rlib_path, &bin_node.crate_name, &obj) {
-            Ok(l) => l,
-            Err(err) => {
+            (0, 0)
+        } else {
+            let nrx_bytes = nrx::emit_nrx(&bin_node.crate_name, &mut built);
+            let nrx_path = dir.join(format!("{stem}.nrx"));
+            if let Err(err) = std::fs::write(&nrx_path, &nrx_bytes) {
                 if strict {
-                    panic!("strict compile-graph failed: write {}: {err}", rlib_path.display());
+                    panic!("strict compile-graph failed: write {}: {err}", nrx_path.display());
                 }
-                eprintln!("compile-graph: write {}: {err}", rlib_path.display());
+                eprintln!("compile-graph: write {}: {err}", nrx_path.display());
                 return ExitCode::from(1);
             }
-        };
-        (nrx_bytes.len(), rlen)
+            let rlib_path = dir.join(format!("lib{stem}.rlib"));
+            let rlen = match rlib::write_rlib_to_file(&rlib_path, &bin_node.crate_name, &obj) {
+                Ok(l) => l,
+                Err(err) => {
+                    if strict {
+                        panic!("strict compile-graph failed: write {}: {err}", rlib_path.display());
+                    }
+                    eprintln!("compile-graph: write {}: {err}", rlib_path.display());
+                    return ExitCode::from(1);
+                }
+            };
+            (nrx_bytes.len(), rlen)
+        }
     } else {
         (0, 0)
     };
 
+    let emit_ms = t_emit.elapsed().as_secs_f64() * 1e3;
     let total_ms = total_start.elapsed().as_secs_f64() * 1e3;
     if verbose {
         println!(
-            "  [lazy-bin] ok {} bodies={} checked={} lowered={} mono={} funcs={} sig_err={} refused={} rlib={}B nrx={}B obj={}B check={:.1}ms lower={:.1}ms mono={:.1}ms total={:.1}ms",
+            "  [lazy-bin] ok {} bodies={} checked={} lowered={} mono={} funcs={} sig_err={} refused={} rlib={}B nrx={}B obj={}B read={:.1}ms parse={:.1}ms load={:.1}ms collect={:.1}ms sigs={:.1}ms check={:.1}ms decl={:.1}ms lower={:.1}ms mono={:.1}ms verify={:.1}ms cg={:.1}ms emit={:.1}ms total={:.1}ms",
             bin_node.crate_name,
             built.bodies,
             built.checked,
@@ -4129,9 +4173,18 @@ fn run_whole_graph_lazy_bin_inner(
             rlib_len,
             nrx_len,
             obj_len,
+            read_ms,
+            parse_ms,
+            timings.load_records_ns as f64 / 1e6,
+            timings.collect_ns as f64 / 1e6,
+            timings.signatures_ns as f64 / 1e6,
             timings.check_ns as f64 / 1e6,
+            timings.declare_ns as f64 / 1e6,
             timings.lower_ns as f64 / 1e6,
             timings.mono_ns as f64 / 1e6,
+            timings.verify_ns as f64 / 1e6,
+            cg_ms,
+            emit_ms,
             total_ms
         );
     }

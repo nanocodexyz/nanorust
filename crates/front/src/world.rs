@@ -631,6 +631,7 @@ pub struct World {
     pub nrx_meta_consts_len: usize,
     pub nrx_meta_opaques_len: usize,
     pub nrx_meta_defs_len: usize,
+    pub skip_nrx_meta: bool,
 }
 
 impl World {
@@ -874,6 +875,9 @@ impl World {
     }
 
     pub fn sync_nrx_meta(&mut self) {
+        if self.skip_nrx_meta {
+            return;
+        }
         let clen = self.const_values.len();
         let olen = self.opaque_concrete.len();
         let local_dlen = self.def_kind.len().saturating_sub(self.ext.def_src.len());
@@ -1748,6 +1752,47 @@ impl World {
         self.extract_delta_with_syms(base_tys, base_defs, base_dyns, self.syms.len() as u32)
     }
 
+    pub fn extract_delta_slice(&self, prev_tys: u32, prev_defs: u32, prev_dyns: u32, prev_syms: u32) -> WorkerWorldDelta {
+        assert!(!self.tys.has_scratch(), "cannot extract delta while scratch overlay is active");
+        let pt = prev_tys as usize;
+        let prev_args = self.tys.args_start[pt] as usize;
+        let kind = self.tys.kind[pt..].to_vec();
+        let a = self.tys.a[pt..].to_vec();
+        let b = self.tys.b[pt..].to_vec();
+        let args_start: Vec<u32> = self.tys.args_start[pt..].iter().map(|&s| s - prev_args as u32).collect();
+        let args = self.tys.args[prev_args..].to_vec();
+        let mut new_def_hashes: FastMap<u32, u128> = FastMap::default();
+        let end_defs = self.def_kind.len() as u32;
+        for def in prev_defs..end_defs {
+            if let Some(&hash) = self.def_hash.get(&def) {
+                new_def_hashes.insert(def, hash);
+            } else if let Some(&(rec_id, row)) = self.ext.def_src.get(&def) {
+                let hash = self.ext.recs[rec_id as usize].def_hash(row);
+                new_def_hashes.insert(def, hash);
+            }
+        }
+        let pd = prev_dyns as usize;
+        let dyn_hashes = self.ext.dyn_hashes[pd..].to_vec();
+        let dyn_preds = self.ext.dyn_preds[pd..].to_vec();
+        let new_syms = self.syms.slice_from(prev_syms);
+        WorkerWorldDelta {
+            base_tys: prev_tys,
+            base_defs: prev_defs,
+            base_dyns: prev_dyns,
+            base_syms: prev_syms,
+            kind,
+            a,
+            b,
+            args_start,
+            args,
+            new_def_hashes,
+            dyn_hashes,
+            dyn_preds,
+            new_syms,
+            loaded_adts: Vec::new(),
+        }
+    }
+
     pub fn extract_delta_with_syms(&self, base_tys: u32, base_defs: u32, base_dyns: u32, base_syms: u32) -> WorkerWorldDelta {
         assert!(!self.tys.has_scratch(), "cannot extract delta while scratch overlay is active");
         let bt = base_tys as usize;
@@ -1945,6 +1990,48 @@ pub struct WorkerWorldDelta {
     pub loaded_adts: Vec<u128>,
 }
 
+impl WorkerWorldDelta {
+    pub fn empty(base_tys: u32, base_defs: u32, base_dyns: u32, base_syms: u32) -> Self {
+        Self {
+            base_tys,
+            base_defs,
+            base_dyns,
+            base_syms,
+            kind: Vec::new(),
+            a: Vec::new(),
+            b: Vec::new(),
+            args_start: vec![0],
+            args: Vec::new(),
+            new_def_hashes: FastMap::default(),
+            dyn_hashes: Vec::new(),
+            dyn_preds: Vec::new(),
+            new_syms: Vec::new(),
+            loaded_adts: Vec::new(),
+        }
+    }
+
+    pub fn append(&mut self, mut slice: WorkerWorldDelta) {
+        if !slice.kind.is_empty() {
+            let arg_off = self.args.len() as u32;
+            self.kind.extend_from_slice(&slice.kind);
+            self.a.extend_from_slice(&slice.a);
+            self.b.extend_from_slice(&slice.b);
+            self.args_start.extend(slice.args_start.iter().skip(1).map(|&s| s + arg_off));
+            self.args.extend_from_slice(&slice.args);
+        }
+        if !slice.new_def_hashes.is_empty() {
+            self.new_def_hashes.extend(slice.new_def_hashes);
+        }
+        if !slice.dyn_hashes.is_empty() {
+            self.dyn_hashes.extend_from_slice(&slice.dyn_hashes);
+            self.dyn_preds.append(&mut slice.dyn_preds);
+        }
+        if !slice.new_syms.is_empty() {
+            self.new_syms.append(&mut slice.new_syms);
+        }
+    }
+}
+
 pub type ImplsBySelfIndex = (std::sync::Arc<[(u64, u16, u32)]>, std::sync::Arc<FastMap<u128, (u32, u32)>>);
 
 pub struct WorldSnapshot {
@@ -2045,9 +2132,12 @@ pub struct WorldSnapshot {
     ext_opaque_loaded: FastSet<u32>,
     ext_bounds_loaded: FastSet<u32>,
     ext_closure_by_sym: FastMap<Box<str>, u32>,
+    ext_param_kinds_pool: Vec<u8>,
+    ext_param_kinds_ranges: FastMap<u32, (u32, u16)>,
     nrx_meta_consts_len: usize,
     nrx_meta_opaques_len: usize,
     nrx_meta_defs_len: usize,
+    skip_nrx_meta: bool,
 }
 
 impl WorldSnapshot {
@@ -2152,9 +2242,12 @@ impl WorldSnapshot {
             ext_opaque_loaded: world.ext.ext_opaque_loaded.clone(),
             ext_bounds_loaded: world.ext.ext_bounds_loaded.clone(),
             ext_closure_by_sym: world.ext.ext_closure_by_sym.clone(),
+            ext_param_kinds_pool: world.ext.param_kinds_pool.clone(),
+            ext_param_kinds_ranges: world.ext.param_kinds_ranges.clone(),
             nrx_meta_consts_len: world.nrx_meta_consts_len,
             nrx_meta_opaques_len: world.nrx_meta_opaques_len,
             nrx_meta_defs_len: world.nrx_meta_defs_len,
+            skip_nrx_meta: world.skip_nrx_meta,
         }
     }
 
@@ -2224,6 +2317,7 @@ impl WorldSnapshot {
             nrx_meta_consts_len: self.nrx_meta_consts_len,
             nrx_meta_opaques_len: self.nrx_meta_opaques_len,
             nrx_meta_defs_len: self.nrx_meta_defs_len,
+            skip_nrx_meta: self.skip_nrx_meta,
         };
         world.ext.recs = self.ext_recs.clone();
         world.ext.universe = self.ext_universe.as_ref().map(std::sync::Arc::clone);
@@ -2257,6 +2351,8 @@ impl WorldSnapshot {
         world.ext.ext_opaque_loaded = self.ext_opaque_loaded.clone();
         world.ext.ext_bounds_loaded = self.ext_bounds_loaded.clone();
         world.ext.ext_closure_by_sym = self.ext_closure_by_sym.clone();
+        world.ext.param_kinds_pool = self.ext_param_kinds_pool.clone();
+        world.ext.param_kinds_ranges = self.ext_param_kinds_ranges.clone();
         if self.ext_mono_index_recs_len > 0 {
             world.install_mono_index_arc(std::sync::Arc::clone(&self.ext_mono_by_def_sorted), self.ext_mono_index_recs_len);
         }
@@ -2357,6 +2453,7 @@ impl World {
             nrx_meta_consts_len: self.nrx_meta_consts_len,
             nrx_meta_opaques_len: self.nrx_meta_opaques_len,
             nrx_meta_defs_len: self.nrx_meta_defs_len,
+            skip_nrx_meta: self.skip_nrx_meta,
         };
         world.ext.recs = self.ext.recs.clone();
         world.ext.universe = self.ext.universe.as_ref().map(std::sync::Arc::clone);
@@ -2391,6 +2488,8 @@ impl World {
         world.ext.ext_opaque_loaded = self.ext.ext_opaque_loaded.clone();
         world.ext.ext_bounds_loaded = self.ext.ext_bounds_loaded.clone();
         world.ext.ext_closure_by_sym = self.ext.ext_closure_by_sym.clone();
+        world.ext.param_kinds_pool = self.ext.param_kinds_pool.clone();
+        world.ext.param_kinds_ranges = self.ext.param_kinds_ranges.clone();
         if self.ext.mono_index_recs_len > 0 {
             world.install_mono_index_arc(std::sync::Arc::clone(&self.ext.mono_by_def_sorted), self.ext.mono_index_recs_len);
         }

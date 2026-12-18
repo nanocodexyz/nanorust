@@ -21,6 +21,7 @@ const COUNTS_FIRST: usize = 28;
 const VERSION_SCRIPT_WORD: usize = 38;
 const SYMTAB_OFFSET_WORD: usize = 39;
 const SYMTAB_COUNT_WORD: usize = 40;
+const BASE_VADDR_WORD: usize = 41;
 const INPUT_BYTES: usize = 40;
 const OBJECT_BYTES: usize = 80;
 const FUNCTION_BYTES: usize = 48;
@@ -126,6 +127,7 @@ pub struct Header {
     pub version_script_hash: u64,
     pub symtab_offset: u64,
     pub symtab_count: u64,
+    pub base_vaddr: u64,
 }
 
 impl Header {
@@ -192,6 +194,7 @@ impl Header {
             version_script_hash: field(VERSION_SCRIPT_WORD),
             symtab_offset: field(SYMTAB_OFFSET_WORD),
             symtab_count: field(SYMTAB_COUNT_WORD),
+            base_vaddr: field(BASE_VADDR_WORD),
         })
     }
 }
@@ -292,6 +295,7 @@ impl Builder {
         words[VERSION_SCRIPT_WORD] = self.header.version_script_hash;
         words[SYMTAB_OFFSET_WORD] = self.header.symtab_offset;
         words[SYMTAB_COUNT_WORD] = self.header.symtab_count;
+        words[BASE_VADDR_WORD] = self.header.base_vaddr;
         for value in words {
             put(&mut bytes, value);
         }

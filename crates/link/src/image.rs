@@ -508,8 +508,7 @@ impl<'l, 'a> Image<'l, 'a> {
         fingerprint: u64,
     ) -> Result<(u64, Vec<u8>), LinkError> {
         let size_opt = self.direct_has_size_marker();
-        let incremental = !self.is_non_pie()
-            && output.wants_incremental()
+        let incremental = output.wants_incremental()
             && !self.linker.options.strip_all
             && self.linker.options.optimize == 0
             && !size_opt
@@ -5013,12 +5012,10 @@ impl<'l, 'a> Image<'l, 'a> {
 
     fn function_records(&self, object: u32, obj_symtab: Option<&FastMap<u32, u32>>) -> Vec<state::FunctionRecord> {
         let file = &self.linker.objects[object as usize];
-        let Some(table) = (0..file.sections.len() as u32).find(|&section| file.name_is(section, crate::fnid::SECTION)) else {
+        let entries = crate::fnid::fingerprint_functions(file);
+        if entries.is_empty() {
             return Vec::new();
-        };
-        let Some(entries) = crate::fnid::decode(file.data(table)) else {
-            return Vec::new();
-        };
+        }
         let mut by_name: FastMap<&[u8], u32> = FastMap::default();
         for index in 1..file.symbol_count() {
             let sym = file.symbol(index);
@@ -5394,6 +5391,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 version_script_hash,
                 symtab_offset: if self.symtab.present { self.symtab.offset } else { 0 },
                 symtab_count: if self.symtab.present { self.symtab.count } else { 0 },
+                base_vaddr: self.base_vaddr,
             },
             inputs,
             objects,

@@ -191,6 +191,119 @@ impl Ctx {
     }
 }
 
+fn write_cold_ty_name(world: &World, ty: Ty, out: &mut String) {
+    use std::fmt::Write as _;
+    let tys = &world.tys;
+    match tys.kind(ty) {
+        K::Dyn => {
+            let dyn_id = tys.a(ty);
+            out.push_str("Dyn");
+            if let Some(preds) = world.dyn_preds_of(dyn_id)
+                && !preds.is_empty()
+            {
+                out.push('<');
+                for (i, (pk, ph, pa, _)) in preds.iter().enumerate() {
+                    if i > 0 {
+                        out.push('+');
+                    }
+                    let _ = write!(out, "{pk}:{:016x}", *ph as u64);
+                    if !pa.is_empty() {
+                        out.push('(');
+                        for (j, &a) in pa.iter().enumerate() {
+                            if j > 0 {
+                                out.push(',');
+                            }
+                            write_cold_ty_name(world, a, out);
+                        }
+                        out.push(')');
+                    }
+                }
+                out.push('>');
+            } else {
+                let _ = write!(out, "#{dyn_id}");
+            }
+        }
+        K::Tuple => {
+            let args = tys.args_of(ty);
+            out.push('(');
+            for (i, &arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_cold_ty_name(world, arg, out);
+            }
+            if args.len() == 1 {
+                out.push(',');
+            }
+            out.push(')');
+        }
+        K::Ref => {
+            out.push('&');
+            write_cold_ty_name(world, tys.inner(ty), out);
+        }
+        K::RefMut => {
+            out.push_str("&mut ");
+            write_cold_ty_name(world, tys.inner(ty), out);
+        }
+        K::Ptr => {
+            out.push_str("*const ");
+            write_cold_ty_name(world, tys.inner(ty), out);
+        }
+        K::PtrMut => {
+            out.push_str("*mut ");
+            write_cold_ty_name(world, tys.inner(ty), out);
+        }
+        K::Array => {
+            out.push('[');
+            write_cold_ty_name(world, tys.inner(ty), out);
+            let _ = write!(out, "; {}]", tys.b(ty));
+        }
+        K::ArrayConst => {
+            out.push('[');
+            write_cold_ty_name(world, tys.inner(ty), out);
+            out.push_str("; ");
+            write_cold_ty_name(world, Ty(tys.b(ty)), out);
+            out.push(']');
+        }
+        K::Slice => {
+            out.push('[');
+            write_cold_ty_name(world, tys.inner(ty), out);
+            out.push(']');
+        }
+        K::Adt | K::FnDef => {
+            let args = tys.args_of(ty);
+            world.write_path(tys.a(ty), out);
+            if !args.is_empty() {
+                out.push('<');
+                for (i, &arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_cold_ty_name(world, arg, out);
+                }
+                out.push('>');
+            }
+        }
+        K::FnPtr => {
+            let args = tys.args_of(ty);
+            if let Some((output, inputs)) = args.split_last() {
+                out.push_str("fn(");
+                for (i, &arg) in inputs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_cold_ty_name(world, arg, out);
+                }
+                out.push_str(") -> ");
+                write_cold_ty_name(world, *output, out);
+            } else {
+                world.write_ty_name(ty, out);
+            }
+        }
+        _ => world.write_ty_name(ty, out),
+    }
+}
+
 pub fn cold_fn_symbol(crate_name: &str, world: &World, def: u32, args: &[Ty]) -> String {
     use std::fmt::Write as _;
     let path = world.path_small(def);
@@ -222,7 +335,7 @@ pub fn cold_fn_symbol(crate_name: &str, world: &World, def: u32, args: &[Ty]) ->
             if idx > 0 {
                 out.push_str(", ");
             }
-            world.write_ty_name(arg, &mut out);
+            write_cold_ty_name(world, arg, &mut out);
         }
         out.push('>');
     }
@@ -1541,6 +1654,9 @@ impl<'a> Lower<'a> {
                             self.b.ret(&[]);
                         }
                         let finished = std::mem::replace(&mut self.b, saved_b).finish();
+                        if self.module.funcs[id.index()].linkage == Linkage::Import {
+                            self.module.funcs[id.index()].linkage = Linkage::Local;
+                        }
                         self.module.funcs[id.index()].body = Some(finished);
                     }
                     Ok(false) => {
@@ -3353,30 +3469,22 @@ impl<'a> Lower<'a> {
             Coerce::UnsizeDyn(target_ty) => {
                 let target_ty = self.sub(target_ty);
                 let tk = self.world.tys.kind(target_ty);
-                let (concrete_ty, dyn_ty, data_ptr) = if tk.is_ref() || tk.is_ptr() {
-                    let concrete_ty = self.world.tys.inner(ty);
-                    let dyn_ty = self.world.tys.inner(target_ty);
-                    let ptr = self.scalar(value, ty)?;
-                    (concrete_ty, dyn_ty, ptr)
+                let (src_inner, dyn_ty) = if tk.is_ref() || tk.is_ptr() {
+                    (self.world.tys.inner(ty), self.world.tys.inner(target_ty))
                 } else if tk == K::Adt && self.world.tys.kind(ty) == K::Adt {
                     let path = self.world.path(self.world.tys.a(ty));
                     if path.ends_with("::Box") || path.ends_with("::Arc") || path.ends_with("::Rc") {
-                        let concrete_ty = self.world.tys.arg(ty, 0);
-                        let dyn_ty = self.world.tys.arg(target_ty, 0);
-                        let ptr = self.scalar(value, ty)?;
-                        (concrete_ty, dyn_ty, ptr)
+                        (self.world.tys.arg(ty, 0), self.world.tys.arg(target_ty, 0))
                     } else if path.ends_with("::Pin") {
                         let inner_a = self.world.tys.arg(ty, 0);
                         let inner_e = self.world.tys.arg(target_ty, 0);
-                        let (concrete_ty, dyn_ty) = if self.world.tys.kind(inner_e).is_ref() {
+                        if self.world.tys.kind(inner_e).is_ref() {
                             (self.world.tys.inner(inner_a), self.world.tys.inner(inner_e))
                         } else if self.world.tys.kind(inner_e) == K::Adt && !self.world.tys.args_of(inner_e).is_empty() {
                             (self.world.tys.arg(inner_a, 0), self.world.tys.arg(inner_e, 0))
                         } else {
                             return unsupported("pin unsize to dyn", expr);
-                        };
-                        let ptr = self.scalar(value, ty)?;
-                        (concrete_ty, dyn_ty, ptr)
+                        }
                     } else {
                         return unsupported("smart pointer unsize to dyn", expr);
                     }
@@ -3386,8 +3494,59 @@ impl<'a> Lower<'a> {
                 if self.world.tys.kind(dyn_ty) != K::Dyn {
                     return unsupported("unsize coercion target is not dyn", expr);
                 }
+                if self.world.tys.kind(src_inner) == K::Dyn {
+                    let (data_ptr, src_vt_raw) = match value {
+                        V::Pair(a, b) => (a, b),
+                        V::Mem(addr) => {
+                            let (size, align, repr) = self.lay_basic(ty)?;
+                            match repr {
+                                Repr::Pair(a, b) => {
+                                    let offset = second_offset(a, b);
+                                    let first = self.b.load(ir_scalar(a), MemFlags::aligned(a.prim.bytes().min(align)), addr, 0);
+                                    let second =
+                                        self.b
+                                            .load(ir_scalar(b), MemFlags::aligned(b.prim.bytes().min(align)), addr, offset as i32);
+                                    (first, second)
+                                }
+                                Repr::Memory if size == 16 && align == 8 => {
+                                    let first = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
+                                    let second = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 8);
+                                    (first, second)
+                                }
+                                _ => return unsupported("pair of a non-pair layout", expr),
+                            }
+                        }
+                        _ => return unsupported("pair value expected", expr),
+                    };
+                    let src_vt = if self.b.body.value_type(src_vt_raw) == Type::Ptr {
+                        src_vt_raw
+                    } else {
+                        self.b.cast(CastOp::Bitcast, Type::Ptr, src_vt_raw)
+                    };
+                    let src_dyn_id = self.world.tys.a(src_inner);
+                    let dst_dyn_id = self.world.tys.a(dyn_ty);
+                    let Some((src_trait, src_args)) = self.world.dyn_principal_trait(src_dyn_id) else {
+                        return unsupported("dyn upcast without source principal trait", expr);
+                    };
+                    let Some((dst_trait, _)) = self.world.dyn_principal_trait(dst_dyn_id) else {
+                        return unsupported("dyn upcast without target principal trait", expr);
+                    };
+                    if src_trait == dst_trait {
+                        return Ok(V::Pair(data_ptr, src_vt));
+                    }
+                    let methods_len = self.world.trait_vtable_methods(src_trait).len();
+                    let sups = self.vtable_supertraits(src_trait, src_inner, &src_args);
+                    let Some(sup_idx) = sups.iter().position(|(st, _)| *st == dst_trait) else {
+                        return unsupported("dyn upcast supertrait not in vtable", expr);
+                    };
+                    let dst_vt = self
+                        .b
+                        .load(Type::Ptr, MemFlags::aligned(8), src_vt, ((3 + methods_len + sup_idx) * 8) as i32);
+                    return Ok(V::Pair(data_ptr, dst_vt));
+                }
+                let data_ptr = self.scalar(value, ty)?;
                 let dyn_id = self.world.tys.a(dyn_ty);
-                let vtable = self.ensure_vtable(concrete_ty, dyn_id, expr)?;
+                let vtable = self.ensure_vtable(src_inner, dyn_id, expr)?;
                 let vtable_ptr = self.b.data_addr(vtable, 0);
                 Ok(V::Pair(data_ptr, vtable_ptr))
             }
@@ -4236,7 +4395,11 @@ impl<'a> Lower<'a> {
                                 };
                                 child.emit_raw_return(res, out_ty, ret_pass, &[])?;
                                 child.b.seal_all_blocks();
-                                self.module.funcs[func_id.index()].body = Some(child.b.finish());
+                                let finished = child.b.finish();
+                                if self.module.funcs[func_id.index()].linkage == Linkage::Import {
+                                    self.module.funcs[func_id.index()].linkage = Linkage::Local;
+                                }
+                                self.module.funcs[func_id.index()].body = Some(finished);
                             }
                             return Ok(V::Scalar(self.b.func_addr(func_id)));
                         }
@@ -4751,6 +4914,25 @@ impl<'a> Lower<'a> {
                             }
                         }
                     }
+                }
+                if self.world.kind(def) == DefKind::Union {
+                    let lay = self.lay(ty)?;
+                    let addr = self.slot(lay.size.max(1), lay.align.max(1))?;
+                    if lay.size > 0 {
+                        let zero = self.b.iconst(Type::I8, 0);
+                        let len = self.b.iconst(Type::I64, lay.size as u128);
+                        self.b.memset(addr, zero, len);
+                    }
+                    let (_, field_tys) = self.field_layout(ty, NONE)?;
+                    for (idx, val_opt) in values.into_iter().enumerate() {
+                        if let Some(val) = val_opt
+                            && let Some(&fty) = field_tys.get(idx)
+                        {
+                            self.store(Place::Mem(addr, None), val, fty)?;
+                            break;
+                        }
+                    }
+                    return self.read(Place::Mem(addr, None), ty);
                 }
                 let values: Vec<V> = values.into_iter().map(|value| value.unwrap_or(V::Zst)).collect();
                 self.construct(ty, def, &values)
@@ -7082,6 +7264,20 @@ impl<'a> Lower<'a> {
                 self.read(place, ty)
             }
             T::Minus => {
+                if let Res::Def(def) = self.t.res(expr)
+                    && !self.world.tys.kind(ty).is_float()
+                    && !(self.world.tys.kind(ty).is_int() && self.world.tys.kind(ty).is_signed())
+                {
+                    let inner_ty = self.adjusted_ty(inner);
+                    let inner_ty = self.coerced_ty(inner, inner_ty);
+                    let value = self.operand(inner)?;
+                    if self.dead() {
+                        return Ok(V::Zst);
+                    }
+                    let args = self.node_args(expr);
+                    let abi = self.abi_for(def, args, expr)?;
+                    return self.call_args(&abi, &[(value, inner_ty)], ty);
+                }
                 let inner_ty = self.adjusted_ty(inner);
                 if self.src.kind(inner) == N::ExprLit && self.world.tys.kind(ty).is_int() {
                     let text = self.src.text(self.src.lo(inner));
@@ -7107,7 +7303,10 @@ impl<'a> Lower<'a> {
                 Ok(V::Scalar(self.b.unary(UnaryOp::Ineg, value)))
             }
             T::Bang => {
-                if let Res::Def(def) = self.t.res(expr) {
+                if let Res::Def(def) = self.t.res(expr)
+                    && !self.world.tys.kind(ty).is_int()
+                    && self.world.tys.kind(ty) != K::Bool
+                {
                     let inner_ty = self.adjusted_ty(inner);
                     let inner_ty = self.coerced_ty(inner, inner_ty);
                     let value = self.operand(inner)?;
@@ -9005,6 +9204,68 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn vtable_supertraits(&mut self, trait_def: u32, self_ty: Ty, trait_args: &[Ty]) -> Vec<(u32, Vec<Ty>)> {
+        let auto_defs = [
+            self.world.lang_def("send"),
+            self.world.lang_def("sync"),
+            self.world.lang_def("unpin"),
+            self.world.lang_def("freeze"),
+            self.world.lang_def("sized"),
+            self.world.lang_def("copy"),
+        ];
+        let mut base_prefix = Vec::with_capacity(trait_args.len() + 1);
+        base_prefix.push(self_ty);
+        base_prefix.extend_from_slice(trait_args);
+        let mut out: Vec<(u32, Vec<Ty>)> = Vec::new();
+        let mut queue: std::collections::VecDeque<(u32, Vec<Ty>)> = std::collections::VecDeque::new();
+        queue.push_back((trait_def, base_prefix));
+        let mut visited: Vec<u32> = vec![trait_def];
+        while let Some((cur_t, cur_p)) = queue.pop_front() {
+            if visited.len() > 32 {
+                break;
+            }
+            for (st, sp) in self.world.supertraits(cur_t, &cur_p) {
+                if auto_defs.contains(&Some(st)) || visited.contains(&st) {
+                    continue;
+                }
+                let sp_path = self.world.path_small(st);
+                if matches!(
+                    sp_path.as_str(),
+                    "core::marker::Send"
+                        | "core::marker::Sync"
+                        | "core::marker::Unpin"
+                        | "core::marker::Sized"
+                        | "core::marker::Copy"
+                        | "core::panic::unwind_safe::UnwindSafe"
+                        | "core::panic::unwind_safe::RefUnwindSafe"
+                ) {
+                    continue;
+                }
+                visited.push(st);
+                let sargs = if sp.len() > 1 { sp[1..].to_vec() } else { Vec::new() };
+                out.push((st, sargs));
+                queue.push_back((st, sp));
+            }
+        }
+        out
+    }
+
+    fn dyn_vtable_has_method(&mut self, dyn_id: u32, method_def: u32) -> bool {
+        let Some((td, targs)) = self.world.dyn_principal_trait(dyn_id) else {
+            return false;
+        };
+        if self.world.trait_vtable_methods(td).contains(&method_def) {
+            return true;
+        }
+        let sups = self.vtable_supertraits(td, Tys::UNIT, &targs);
+        for (st, _) in sups {
+            if self.world.trait_vtable_methods(st).contains(&method_def) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn ensure_vtable(&mut self, concrete_ty: Ty, dyn_id: u32, node: u32) -> R<nanorust_ir::DataId> {
         let key = (concrete_ty, dyn_id);
         if let Some(&id) = self.ctx.vtables.get(&key) {
@@ -9057,6 +9318,9 @@ impl<'a> Lower<'a> {
                     }
                     let call_res = tb.call(abi.func, &fwd, &tsig.return_types()).to_vec();
                     tb.ret(&call_res);
+                    if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
+                        self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                    }
                     self.module.funcs[thunk_id.index()].body = Some(tb.finish());
                 }
                 thunk_id
@@ -9154,6 +9418,9 @@ impl<'a> Lower<'a> {
                             let e = tb.entry_block();
                             let p = tb.block_params(e)[0];
                             tb.ret(&[p]);
+                            if self.module.funcs[by_ref_id.index()].linkage == Linkage::Import {
+                                self.module.funcs[by_ref_id.index()].linkage = Linkage::Local;
+                            }
                             self.module.funcs[by_ref_id.index()].body = Some(tb.finish());
                         }
                         relocs.push(Reloc {
@@ -9189,6 +9456,9 @@ impl<'a> Lower<'a> {
                                 let ret_types: Vec<Type> = inner_abi.sig.returns.iter().map(|r| r.ty).collect();
                                 let res = tb.call(inner_abi.func, &call_args, &ret_types);
                                 tb.ret(&res);
+                                if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
+                                    self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                                }
                                 self.module.funcs[thunk_id.index()].body = Some(tb.finish());
                             }
                             relocs.push(Reloc {
@@ -9318,6 +9588,9 @@ impl<'a> Lower<'a> {
                                 self.async_cx = saved_async;
                                 let finished = std::mem::replace(&mut self.b, saved_b).finish();
                                 if built_ok {
+                                    if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
+                                        self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                                    }
                                     self.module.funcs[thunk_id.index()].body = Some(finished);
                                 }
                             }
@@ -9619,6 +9892,9 @@ impl<'a> Lower<'a> {
                                     self.async_cx = saved_async;
                                     let finished = std::mem::replace(&mut self.b, saved_b).finish();
                                     if built_ok {
+                                        if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
+                                            self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                                        }
                                         self.module.funcs[thunk_id.index()].body = Some(finished);
                                     }
                                 }
@@ -9735,6 +10011,9 @@ impl<'a> Lower<'a> {
                                     self.async_cx = saved_async;
                                     let finished = std::mem::replace(&mut self.b, saved_b).finish();
                                     if built_ok {
+                                        if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
+                                            self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                                        }
                                         self.module.funcs[thunk_id.index()].body = Some(finished);
                                     }
                                 }
@@ -9758,7 +10037,23 @@ impl<'a> Lower<'a> {
                     addend: 0,
                 });
             }
-            ((3 + methods.len()) * 8, relocs)
+            let sups = self.vtable_supertraits(trait_def, concrete_ty, &trait_args);
+            let sup_count = sups.len();
+            for (sup_idx, (sup_def, sup_args)) in sups.into_iter().enumerate() {
+                let sup_hash = self.world.def_hash.get(&sup_def).copied().unwrap_or(sup_def as u128);
+                let sup_dyn_ty = self.world.intern_dyn(vec![(0, sup_hash, sup_args, None)]);
+                let sup_dyn_id = self.world.tys.a(sup_dyn_ty);
+                if sup_dyn_id != dyn_id
+                    && let Ok(sup_vt) = self.ensure_vtable(concrete_ty, sup_dyn_id, node)
+                {
+                    relocs.push(Reloc {
+                        offset: ((3 + methods.len() + sup_idx) * 8) as u32,
+                        target: SymbolRef::Data(sup_vt),
+                        addend: 0,
+                    });
+                }
+            }
+            ((3 + methods.len() + sup_count) * 8, relocs)
         };
         if self.needs_drop(concrete_ty)? {
             let drop_sig = Signature::new(&[Type::Ptr], &[]);
@@ -9787,6 +10082,9 @@ impl<'a> Lower<'a> {
                         self.b.ret(&[]);
                     }
                     let finished = std::mem::replace(&mut self.b, saved_b).finish();
+                    if self.module.funcs[drop_id.index()].linkage == Linkage::Import {
+                        self.module.funcs[drop_id.index()].linkage = Linkage::Local;
+                    }
                     self.module.funcs[drop_id.index()].body = Some(finished);
                 } else {
                     self.b = saved_b;
@@ -10046,11 +10344,7 @@ impl<'a> Lower<'a> {
             let recv_ty = values[0].1;
             if self.world.tys.kind(recv_ty).is_ref() && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Dyn {
                 let dyn_id = self.world.tys.a(self.world.tys.inner(recv_ty));
-                let in_vtable = self
-                    .world
-                    .dyn_principal_trait(dyn_id)
-                    .is_some_and(|(td, _)| self.world.trait_vtable_methods(td).contains(&def));
-                if in_vtable {
+                if self.dyn_vtable_has_method(dyn_id, def) {
                     return self.lower_dyn_method_call(def, args, &values, ty, expr);
                 }
             }
@@ -10061,10 +10355,7 @@ impl<'a> Lower<'a> {
                 && self.world.tys.kind(box_inner) == K::Dyn
             {
                 let dyn_id = self.world.tys.a(box_inner);
-                let in_vtable = self
-                    .world
-                    .dyn_principal_trait(dyn_id)
-                    .is_some_and(|(td, _)| self.world.trait_vtable_methods(td).contains(&def));
+                let in_vtable = self.dyn_vtable_has_method(dyn_id, def);
                 if in_vtable {
                     let box_ptr = self.scalar(values[0].0, recv_ty)?;
                     let dyn_ref_ty = self.world.tys.reference(box_inner, self.world.tys.kind(recv_ty) == K::RefMut);
@@ -10201,25 +10492,49 @@ impl<'a> Lower<'a> {
         let recv_ty = values[0].1;
         let dyn_ty = self.world.tys.inner(recv_ty);
         let dyn_id = self.world.tys.a(dyn_ty);
-        let Some((trait_def, _)) = self.world.dyn_principal_trait(dyn_id) else {
+        let Some((trait_def, trait_args)) = self.world.dyn_principal_trait(dyn_id) else {
             return unsupported("dyn call without principal trait", expr);
         };
         let methods = self.world.trait_vtable_methods(trait_def);
         let method_name = self.world.name(method_def).to_string();
-        let Some(slot) = methods
-            .iter()
-            .position(|&m| m == method_def)
-            .or_else(|| methods.iter().position(|&m| self.world.name(m) == method_name))
-        else {
-            return unsupported("dyn method not in vtable", expr);
-        };
         let (data_ptr, vtable_raw) = self.pair(values[0].0, recv_ty)?;
         let vtable_ptr = if self.b.body.value_type(vtable_raw) == Type::Ptr {
             vtable_raw
         } else {
             self.b.cast(CastOp::Bitcast, Type::Ptr, vtable_raw)
         };
-        let fn_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), vtable_ptr, ((3 + slot) * 8) as i32);
+        let (eff_vtable, slot) = if let Some(slot) = methods
+            .iter()
+            .position(|&m| m == method_def)
+            .or_else(|| methods.iter().position(|&m| self.world.name(m) == method_name))
+        {
+            (vtable_ptr, slot)
+        } else {
+            let sups = self.vtable_supertraits(trait_def, dyn_ty, &trait_args);
+            let mut found = None;
+            for (sup_idx, (st, _)) in sups.iter().enumerate() {
+                let smethods = self.world.trait_vtable_methods(*st);
+                if let Some(sslot) = smethods
+                    .iter()
+                    .position(|&m| m == method_def)
+                    .or_else(|| smethods.iter().position(|&m| self.world.name(m) == method_name))
+                {
+                    let svt = self.b.load(
+                        Type::Ptr,
+                        MemFlags::aligned(8),
+                        vtable_ptr,
+                        ((3 + methods.len() + sup_idx) * 8) as i32,
+                    );
+                    found = Some((svt, sslot));
+                    break;
+                }
+            }
+            let Some(pair) = found else {
+                return unsupported("dyn method not in vtable", expr);
+            };
+            pair
+        };
+        let fn_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), eff_vtable, ((3 + slot) * 8) as i32);
         let list: Vec<Ty> = if args.is_none() {
             Vec::new()
         } else {
@@ -10471,6 +10786,9 @@ impl<'a> Lower<'a> {
         })();
         match built {
             Ok(body) => {
+                if self.module.funcs[func.index()].linkage == Linkage::Import {
+                    self.module.funcs[func.index()].linkage = Linkage::Local;
+                }
                 self.module.funcs[func.index()].body = Some(body);
                 Ok(func)
             }

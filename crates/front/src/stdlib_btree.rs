@@ -4576,6 +4576,77 @@ impl<'a> Lower<'a> {
                     {
                         let mut it_val = values[1].0;
                         let mut it_ty = values[1].1;
+                        if let Some((vptr_off, vcap_off, vlen_off, velem)) = self.vec_field_offsets(it_ty)?
+                            && velem == bt.k_ty
+                            && self.alloc_import("__rust_alloc").is_some()
+                            && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
+                        {
+                            let vp = self.spill(it_val, it_ty)?;
+                            let va = self.place_addr(vp, it_ty, expr)?;
+                            let dp = self.b.load(Type::Ptr, MemFlags::aligned(8), va, vptr_off as i32);
+                            let cap = self.b.load(Type::I64, MemFlags::aligned(8), va, vcap_off as i32);
+                            let len = self.b.load(Type::I64, MemFlags::aligned(8), va, vlen_off as i32);
+                            let zero = self.b.iconst(Type::I64, 0);
+                            let one = self.b.iconst(Type::I64, 1);
+                            let iv = self.b.declare_var(Type::I64);
+                            self.b.def_var(iv, zero);
+                            let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
+                            let hdr = self.b.create_block();
+                            let body = self.b.create_block();
+                            let done = self.b.create_block();
+                            self.b.jump(hdr, &[]);
+                            self.b.switch_to_block(hdr);
+                            let i = self.b.use_var(iv);
+                            let more = self.b.icmp(IntCC::Ult, i, len);
+                            self.b.brif(more, body, &[], done, &[]);
+                            self.b.switch_to_block(body);
+                            let es = self.b.iconst(Type::I64, bt.k_size as u128);
+                            let e_off = self.b.binary(BinaryOp::Imul, i, es);
+                            let e_off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, e_off);
+                            let ep = self.b.binary(BinaryOp::Iadd, dp, e_off_p);
+                            let kv = self.read(Place::Mem(ep, None), bt.k_ty)?;
+                            let Some(_) = self.emit_btree_insert(map_ptr, &bt, kv, V::Zst, opt_v_ty, expr)? else {
+                                return Ok(None);
+                            };
+                            let next_iv = self.b.binary(BinaryOp::Iadd, i, one);
+                            self.b.def_var(iv, next_iv);
+                            self.b.jump(hdr, &[]);
+                            self.b.switch_to_block(done);
+                            if bt.k_size > 0
+                                && let Some(dealloc_fn) = self.alloc_import("__rust_dealloc")
+                            {
+                                let has_cap = self.b.icmp(IntCC::Ne, cap, zero);
+                                let free_bb = self.b.create_block();
+                                let end_bb = self.b.create_block();
+                                self.b.brif(has_cap, free_bb, &[], end_bb, &[]);
+                                self.b.switch_to_block(free_bb);
+                                let es = self.b.iconst(Type::I64, bt.k_size as u128);
+                                let bytes = self.b.binary(BinaryOp::Imul, cap, es);
+                                let al = self.b.iconst(Type::I64, bt.k_align.max(1) as u128);
+                                self.b.call(dealloc_fn, &[dp, bytes, al], &[]);
+                                self.b.jump(end_bb, &[]);
+                                self.b.switch_to_block(end_bb);
+                            }
+                            return Ok(Some(V::Zst));
+                        }
+                        if self.world.tys.kind(it_ty) == K::Array
+                            && self.world.tys.inner(it_ty) == bt.k_ty
+                            && self.alloc_import("__rust_alloc").is_some()
+                            && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
+                        {
+                            let count = self.world.tys.b(it_ty) as u64;
+                            let ap = self.spill(it_val, it_ty)?;
+                            let aa = self.place_addr(ap, it_ty, expr)?;
+                            let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
+                            for idx in 0..count {
+                                let ep = self.ptr_add(aa, idx * bt.k_size);
+                                let kv = self.read(Place::Mem(ep, None), bt.k_ty)?;
+                                let Some(_) = self.emit_btree_insert(map_ptr, &bt, kv, V::Zst, opt_v_ty, expr)? else {
+                                    return Ok(None);
+                                };
+                            }
+                            return Ok(Some(V::Zst));
+                        }
                         if self.iter_item_ty(it_ty)?.is_none() {
                             if let Some((mo2, _, bt2)) = self.btree_set_layout(it_ty)? {
                                 let p2 = self.spill(it_val, it_ty)?;
@@ -4754,12 +4825,200 @@ impl<'a> Lower<'a> {
                 "iter" | "into_iter" if values.len() == 1 => {
                     return self.emit_btree_iter_init(map_ptr, &bt, ret_ty, expr);
                 }
+                "retain"
+                    if values.len() == 2
+                        && ret_ty == Tys::UNIT
+                        && matches!(self.world.tys.kind(values[1].1), K::Closure | K::FnDef | K::FnPtr)
+                        && self.alloc_import("__rust_alloc").is_some()
+                        && self.alloc_import("__rust_dealloc").is_some()
+                        && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
+                        && self.is_bitwise_copy(bt.k_ty) =>
+                {
+                    let len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
+                    let zero = self.b.iconst(Type::I64, 0);
+                    let one = self.b.iconst(Type::I64, 1);
+                    let has_any = self.b.icmp(IntCC::Ugt, len, zero);
+                    let run_bb = self.b.create_block();
+                    let done_bb = self.b.create_block();
+                    self.b.brif(has_any, run_bb, &[], done_bb, &[]);
+                    self.b.switch_to_block(run_bb);
+                    let alloc_fn = self.alloc_import("__rust_alloc").expect("checked");
+                    let dealloc_fn = self.alloc_import("__rust_dealloc").expect("checked");
+                    let ksz = self.b.iconst(Type::I64, bt.k_size.max(1) as u128);
+                    let kal = self.b.iconst(Type::I64, bt.k_align.max(1) as u128);
+                    let buf_bytes = self.b.binary(BinaryOp::Imul, len, ksz);
+                    let buf = self.b.call(alloc_fn, &[buf_bytes, kal], &[Type::Ptr])[0];
+                    let cnt_v = self.b.declare_var(Type::I64);
+                    self.b.def_var(cnt_v, zero);
+                    let root = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, bt.root_node_off as i32);
+                    let height = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.root_height_off as i32);
+                    let cur_leaf = self.b.declare_var(Type::Ptr);
+                    let cur_idx = self.b.declare_var(Type::I64);
+                    let rem_v = self.b.declare_var(Type::I64);
+                    let fl = self.btree_first_leaf(root, height, &bt);
+                    self.b.def_var(cur_leaf, fl);
+                    self.b.def_var(cur_idx, zero);
+                    self.b.def_var(rem_v, len);
+                    let cb_place = self.spill(values[1].0, values[1].1)?;
+                    let k_ref_ty = self.world.tys.reference(bt.k_ty, false);
+                    let collect_hdr = self.b.create_block();
+                    let collect_step = self.b.create_block();
+                    let collect_keep = self.b.create_block();
+                    let collect_adv = self.b.create_block();
+                    let rebuild_bb = self.b.create_block();
+                    let rebuild_hdr = self.b.create_block();
+                    let rebuild_body = self.b.create_block();
+                    let cleanup_bb = self.b.create_block();
+                    self.b.jump(collect_hdr, &[]);
+                    self.b.switch_to_block(collect_hdr);
+                    let rem = self.b.use_var(rem_v);
+                    let more_elems = self.b.icmp(IntCC::Ugt, rem, zero);
+                    self.b.brif(more_elems, collect_step, &[], rebuild_bb, &[]);
+                    self.b.switch_to_block(collect_step);
+                    let (kp, _) = self.btree_advance_front(cur_leaf, cur_idx, &bt);
+                    let kept_v = if self.world.tys.kind(values[1].1) == K::Closure {
+                        self.call_closure_place(cb_place, values[1].1, &[(V::Scalar(kp), k_ref_ty)], expr)?
+                    } else {
+                        let fv = self.read(cb_place, values[1].1)?;
+                        self.call_callable_val(fv, values[1].1, &[(V::Scalar(kp), k_ref_ty)], Tys::BOOL, expr)?
+                    };
+                    if !self.dead() {
+                        let kb = self.scalar(kept_v, Tys::BOOL)?;
+                        self.b.brif(kb, collect_keep, &[], collect_adv, &[]);
+                    }
+                    self.b.switch_to_block(collect_keep);
+                    let c = self.b.use_var(cnt_v);
+                    if bt.k_size > 0 {
+                        let off = self.b.binary(BinaryOp::Imul, c, ksz);
+                        let off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, off);
+                        let dst = self.b.binary(BinaryOp::Iadd, buf, off_p);
+                        self.b.memcpy(dst, kp, ksz);
+                    }
+                    let next_c = self.b.binary(BinaryOp::Iadd, c, one);
+                    self.b.def_var(cnt_v, next_c);
+                    self.b.jump(collect_adv, &[]);
+                    self.b.switch_to_block(collect_adv);
+                    let next_rem = self.b.binary(BinaryOp::Isub, rem, one);
+                    self.b.def_var(rem_v, next_rem);
+                    self.b.jump(collect_hdr, &[]);
+                    self.b.switch_to_block(rebuild_bb);
+                    let pad = self.cleanup_pad()?;
+                    let mut state = super::stdlib::DropState::new(pad);
+                    if !self.emit_btree_clear(map_ptr, &bt, &mut state)? {
+                        return Ok(None);
+                    }
+                    let ri = self.b.declare_var(Type::I64);
+                    self.b.def_var(ri, zero);
+                    let total_keep = self.b.use_var(cnt_v);
+                    self.b.jump(rebuild_hdr, &[]);
+                    self.b.switch_to_block(rebuild_hdr);
+                    let i = self.b.use_var(ri);
+                    let more_k = self.b.icmp(IntCC::Ult, i, total_keep);
+                    self.b.brif(more_k, rebuild_body, &[], cleanup_bb, &[]);
+                    self.b.switch_to_block(rebuild_body);
+                    let src_off = self.b.binary(BinaryOp::Imul, i, ksz);
+                    let src_off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, src_off);
+                    let src = self.b.binary(BinaryOp::Iadd, buf, src_off_p);
+                    let kv = self.read(Place::Mem(src, None), bt.k_ty)?;
+                    let Some(opt_def) = self.world.prelude_def("Option", true) else {
+                        return Ok(None);
+                    };
+                    let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
+                    let Some(_) = self.emit_btree_insert(map_ptr, &bt, kv, V::Zst, opt_v_ty, expr)? else {
+                        return Ok(None);
+                    };
+                    let next_ri = self.b.binary(BinaryOp::Iadd, i, one);
+                    self.b.def_var(ri, next_ri);
+                    self.b.jump(rebuild_hdr, &[]);
+                    self.b.switch_to_block(cleanup_bb);
+                    self.b.call(dealloc_fn, &[buf, buf_bytes, kal], &[]);
+                    if self.needs_drop(values[1].1)? {
+                        let ca = self.place_addr(cb_place, values[1].1, expr)?;
+                        self.drop_glue(ca, values[1].1, pad)?;
+                    }
+                    if !self.dead() {
+                        self.b.jump(done_bb, &[]);
+                    }
+                    self.b.switch_to_block(done_bb);
+                    return Ok(Some(V::Zst));
+                }
                 "extend" if values.len() == 2 && ret_ty == Tys::UNIT => {
                     if let Some(opt_def) = self.world.prelude_def("Option", true)
                         && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
                     {
                         let it_val = values[1].0;
                         let it_ty = values[1].1;
+                        if let Some((vptr_off, vcap_off, vlen_off, velem)) = self.vec_field_offsets(it_ty)?
+                            && velem == bt.k_ty
+                            && self.alloc_import("__rust_alloc").is_some()
+                            && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
+                        {
+                            let vp = self.spill(it_val, it_ty)?;
+                            let va = self.place_addr(vp, it_ty, expr)?;
+                            let dp = self.b.load(Type::Ptr, MemFlags::aligned(8), va, vptr_off as i32);
+                            let cap = self.b.load(Type::I64, MemFlags::aligned(8), va, vcap_off as i32);
+                            let len = self.b.load(Type::I64, MemFlags::aligned(8), va, vlen_off as i32);
+                            let zero = self.b.iconst(Type::I64, 0);
+                            let one = self.b.iconst(Type::I64, 1);
+                            let iv = self.b.declare_var(Type::I64);
+                            self.b.def_var(iv, zero);
+                            let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
+                            let hdr = self.b.create_block();
+                            let body = self.b.create_block();
+                            let done = self.b.create_block();
+                            self.b.jump(hdr, &[]);
+                            self.b.switch_to_block(hdr);
+                            let i = self.b.use_var(iv);
+                            let more = self.b.icmp(IntCC::Ult, i, len);
+                            self.b.brif(more, body, &[], done, &[]);
+                            self.b.switch_to_block(body);
+                            let es = self.b.iconst(Type::I64, bt.k_size as u128);
+                            let e_off = self.b.binary(BinaryOp::Imul, i, es);
+                            let e_off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, e_off);
+                            let ep = self.b.binary(BinaryOp::Iadd, dp, e_off_p);
+                            let kv = self.read(Place::Mem(ep, None), bt.k_ty)?;
+                            let Some(_) = self.emit_btree_insert(map_ptr, &bt, kv, V::Zst, opt_v_ty, expr)? else {
+                                return Ok(None);
+                            };
+                            let next_iv = self.b.binary(BinaryOp::Iadd, i, one);
+                            self.b.def_var(iv, next_iv);
+                            self.b.jump(hdr, &[]);
+                            self.b.switch_to_block(done);
+                            if bt.k_size > 0
+                                && let Some(dealloc_fn) = self.alloc_import("__rust_dealloc")
+                            {
+                                let has_cap = self.b.icmp(IntCC::Ne, cap, zero);
+                                let free_bb = self.b.create_block();
+                                let end_bb = self.b.create_block();
+                                self.b.brif(has_cap, free_bb, &[], end_bb, &[]);
+                                self.b.switch_to_block(free_bb);
+                                let es = self.b.iconst(Type::I64, bt.k_size as u128);
+                                let bytes = self.b.binary(BinaryOp::Imul, cap, es);
+                                let al = self.b.iconst(Type::I64, bt.k_align.max(1) as u128);
+                                self.b.call(dealloc_fn, &[dp, bytes, al], &[]);
+                                self.b.jump(end_bb, &[]);
+                                self.b.switch_to_block(end_bb);
+                            }
+                            return Ok(Some(V::Zst));
+                        }
+                        if self.world.tys.kind(it_ty) == K::Array
+                            && self.world.tys.inner(it_ty) == bt.k_ty
+                            && self.alloc_import("__rust_alloc").is_some()
+                            && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
+                        {
+                            let count = self.world.tys.b(it_ty) as u64;
+                            let ap = self.spill(it_val, it_ty)?;
+                            let aa = self.place_addr(ap, it_ty, expr)?;
+                            let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
+                            for idx in 0..count {
+                                let ep = self.ptr_add(aa, idx * bt.k_size);
+                                let kv = self.read(Place::Mem(ep, None), bt.k_ty)?;
+                                let Some(_) = self.emit_btree_insert(map_ptr, &bt, kv, V::Zst, opt_v_ty, expr)? else {
+                                    return Ok(None);
+                                };
+                            }
+                            return Ok(Some(V::Zst));
+                        }
                         if let Some(item_ty) = self.iter_item_ty(it_ty)? {
                             let direct_k = item_ty == bt.k_ty;
                             let ref_k = self.world.tys.kind(item_ty) == K::Ref
