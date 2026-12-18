@@ -83,6 +83,7 @@ struct Metrics {
     fallbacks: BTreeMap<String, f64>,
     compile_cpu_ratio: BTreeMap<String, f64>,
     text_bytes: BTreeMap<String, f64>,
+    failed: Vec<String>,
 }
 
 fn metrics(lines: &[(String, Fields)]) -> Metrics {
@@ -90,6 +91,9 @@ fn metrics(lines: &[(String, Fields)]) -> Metrics {
     let mut cpu: BTreeMap<(String, String), f64> = BTreeMap::new();
     for (kind, fields) in lines {
         let compiler = get(fields, "compiler");
+        if let Some(failure) = failure(kind, fields) {
+            out.failed.push(failure);
+        }
         match kind.as_str() {
             "bench_geomean" => {
                 if let Some(ratio) = number(get(fields, "vs_llvm")) {
@@ -159,6 +163,37 @@ fn metrics(lines: &[(String, Fields)]) -> Metrics {
         }
     }
     out
+}
+
+fn failure(kind: &str, fields: &Fields) -> Option<String> {
+    let failed = match kind {
+        "bench" => matches!(get(fields, "status"), "build_failed" | "run_failed"),
+        "bench_build" => get(fields, "exit") != "0",
+        "result" => get(fields, "ok") != get(fields, "runs"),
+        _ => false,
+    };
+    failed.then(|| {
+        let at = ["repo", "profile", "spec", "scenario", "compiler", "status"]
+            .into_iter()
+            .filter(|key| fields.contains_key(*key))
+            .map(|key| format!("{key}={}", get(fields, key)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("{kind} {at}")
+    })
+}
+
+fn coverage(metric: &str, base: &BTreeMap<String, f64>, new: &BTreeMap<String, f64>) -> usize {
+    let mut failures = 0;
+    for key in base.keys().filter(|key| !new.contains_key(*key)) {
+        println!("gate metric={metric} key={key:?} base=present new=missing status=fail");
+        failures += 1;
+    }
+    for key in new.keys().filter(|key| !base.contains_key(*key)) {
+        println!("gate metric={metric} key={key:?} base=missing new=present status=fail");
+        failures += 1;
+    }
+    failures
 }
 
 fn check(
@@ -246,6 +281,13 @@ pub fn run(args: &[String]) -> Fallible<bool> {
     let base = metrics(&load(Path::new(base_path))?);
     let new = metrics(&load(Path::new(new_path))?);
     let mut failures = 0;
+    for (report, metrics) in [("base", &base), ("new", &new)] {
+        for failure in &metrics.failed {
+            println!("gate metric=measurement report={report} key={failure:?} status=fail");
+        }
+        failures += metrics.failed.len();
+    }
+    failures += coverage("runtime_cases", &base.runtime_case, &new.runtime_case);
     failures += check("fallbacks", &base.fallbacks, &new.fallbacks, 0.0, true, 0);
     failures += check(
         "runtime_geomean",

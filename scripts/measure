@@ -29,10 +29,19 @@ common=(--compilers llvm,nanorust --nanorust target/release/nanorust --nanorust-
 if [ "$repos" != all ]; then
   common+=(--repos "$repos")
 fi
-"${bench[@]}" build "${common[@]}" --profiles debug,release --scenarios cold --release-scenarios cold --runs "$runs" "$@" > "$out/build.out" 2> "$out/build.err" || true
-"${bench[@]}" runtime "${common[@]}" --runs "$runs" "$@" > "$out/runtime.out" 2> "$out/runtime.err" || true
+build_status=0
+"${bench[@]}" build "${common[@]}" --profiles debug,release --scenarios cold --release-scenarios cold --runs "$runs" "$@" > "$out/build.out" 2> "$out/build.err" || build_status=$?
+runtime_status=0
+"${bench[@]}" runtime "${common[@]}" --runs "$runs" "$@" > "$out/runtime.out" 2> "$out/runtime.err" || runtime_status=$?
+echo "status build=$build_status runtime=$runtime_status" >> "$out/meta.txt"
 cat "$out/build.out" "$out/runtime.out" > "$out/all.out"
 grep -E '^(result|bench_build|bench_geomean|runtime|fallback|skip)' "$out/all.out" > "$out/summary.txt" || true
+gate_status=0
 if [ -n "${MEASURE_BASE:-}" ]; then
-  "${bench[@]}" compare "$MEASURE_BASE/all.out" "$out/all.out" | tee "$out/gate.out"
+  "${bench[@]}" compare "$MEASURE_BASE/all.out" "$out/all.out" | tee "$out/gate.out" || gate_status=$?
 fi
+if [ "$build_status" -ne 0 ] || [ "$runtime_status" -ne 0 ]; then
+  echo "scripts/measure: nanorust-bench build exited $build_status and runtime $runtime_status; see $out/build.err and $out/runtime.err" >&2
+  exit 1
+fi
+exit "$gate_status"
