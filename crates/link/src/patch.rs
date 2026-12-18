@@ -1382,20 +1382,35 @@ pub fn state_path(output: &str) -> String {
     format!("{output}.nanorust-link")
 }
 
+fn read_patchable_object(kind: u8, raw: &[u8]) -> Option<&[u8]> {
+    match kind {
+        state::INPUT_OBJECT => Some(raw),
+        state::INPUT_ARCHIVE_OBJ => crate::archive::single_elf_member(raw),
+        _ => None,
+    }
+}
+
 fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files, identities: &[Option<state::Identity>]) -> Result<InputChanges, String> {
     assert_eq!(identities.len(), linker.resolved.len());
     let mut suspects = Vec::new();
     for (index, identity) in identities.iter().enumerate() {
         let input = &linker.resolved[index];
         let record = old.input(index);
-        if input.kind == record.kind && input.kind == state::INPUT_OBJECT && identity.is_some_and(|identity| identity != record.identity) {
+        if input.kind == record.kind
+            && state::is_patchable_input(input.kind)
+            && identity.is_some_and(|identity| identity != record.identity)
+        {
             suspects.push(index);
         }
     }
-    let blobs: Vec<&[u8]> = suspects
-        .iter()
-        .map(|&index| files.read(&linker.resolved[index].path).unwrap_or(&[]))
-        .collect();
+    let mut blobs: Vec<&[u8]> = Vec::with_capacity(suspects.len());
+    for &index in &suspects {
+        let input = &linker.resolved[index];
+        let raw = files.read(&input.path).ok_or_else(|| format!("{} is unreadable", input.path))?;
+        let obj =
+            read_patchable_object(input.kind, raw).ok_or_else(|| format!("{} changed and is not a single-object archive", input.path))?;
+        blobs.push(obj);
+    }
     let rehashed: u64 = blobs.iter().map(|blob| blob.len() as u64).sum();
     let mut fresh = suspects.iter().copied().zip(state::content_hashes(&blobs)).peekable();
     let mut changed = Vec::new();
@@ -1409,7 +1424,7 @@ fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files, identities: &
         }
         let (hash, differs) = if identity == record.identity {
             (record.hash, false)
-        } else if input.kind != state::INPUT_OBJECT {
+        } else if !state::is_patchable_input(input.kind) {
             return Err(format!("{} changed and is not an object of this link", linker.resolved[index].path));
         } else {
             let (suspect, hash) = fresh
@@ -1897,7 +1912,7 @@ pub fn try_patch(
     if !changed.is_empty() {
         let object_bytes = |index: usize| identities[index].0[0];
         let total: u64 = (0..linker.resolved.len())
-            .filter(|&index| linker.resolved[index].kind == state::INPUT_OBJECT)
+            .filter(|&index| state::is_patchable_input(linker.resolved[index].kind))
             .map(object_bytes)
             .sum();
         let moved: u64 = changed.iter().map(|&(index, _)| object_bytes(index)).sum();
@@ -1910,8 +1925,10 @@ pub fn try_patch(
         let parsed_entries: Vec<Result<Changed, String>> = if changed.len() > 1 {
             crate::par::map_limited(changed.len(), 8, |position| {
                 let (index, object) = changed[position];
+                let kind = linker.resolved[index].kind;
                 let path = linker.resolved[index].path.clone();
-                let bytes = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                let raw = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                let bytes = read_patchable_object(kind, raw).ok_or_else(|| format!("{path} changed and is not a single-object archive"))?;
                 let parsed = Object::parse(0, bytes).map_err(|what| format!("{path}: {what}"))?;
                 Ok(Changed {
                     object: parsed,
@@ -1928,8 +1945,11 @@ pub fn try_patch(
             changed
                 .iter()
                 .map(|&(index, object)| {
+                    let kind = linker.resolved[index].kind;
                     let path = linker.resolved[index].path.clone();
-                    let bytes = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                    let raw = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                    let bytes =
+                        read_patchable_object(kind, raw).ok_or_else(|| format!("{path} changed and is not a single-object archive"))?;
                     let parsed = Object::parse(0, bytes).map_err(|what| format!("{path}: {what}"))?;
                     Ok(Changed {
                         object: parsed,
@@ -2060,6 +2080,23 @@ pub fn patch_delta(image: &mut [u8], state_bytes: &[u8], delta_object: &[u8]) ->
         trampolines,
         state_edits,
     })
+}
+
+pub fn patch_delta_archive(image: &mut [u8], state_bytes: &[u8], delta_archive: &[u8]) -> Result<DeltaPatch, String> {
+    let member = crate::archive::single_elf_member(delta_archive).ok_or("delta archive does not contain a single ELF object")?;
+    patch_delta(image, state_bytes, member)
+}
+
+pub fn apply_state_edits(state: &mut [u8], edits: &[(u64, Vec<u8>)]) -> Result<(), String> {
+    for (offset, bytes) in edits {
+        let start = usize::try_from(*offset).map_err(|_| "state edit offset overflow".to_string())?;
+        let end = start.checked_add(bytes.len()).ok_or("state edit range overflow")?;
+        if end > state.len() {
+            return Err("state edit out of bounds".to_string());
+        }
+        state[start..end].copy_from_slice(bytes);
+    }
+    Ok(())
 }
 
 const SHA256_K: [u32; 64] = [

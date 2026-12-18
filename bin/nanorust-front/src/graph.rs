@@ -93,7 +93,7 @@ struct NodeOutcome {
 
 struct Stage4Job {
     node_id: usize,
-    module: nanorust_ir::Module,
+    module: Arc<nanorust_ir::Module>,
     defined: usize,
     bodies_count: usize,
     checked_count: usize,
@@ -267,11 +267,29 @@ impl ThreadBudget {
     }
 }
 
+struct SendWorld(Box<nanorust_front::world::World>);
+
+unsafe impl Send for SendWorld {}
+
+impl SendWorld {
+    fn new(mut world: nanorust_front::world::World) -> Self {
+        world.ext.scope_traits.clear();
+        Self(Box::new(world))
+    }
+}
+
 enum IoTask {
     Nrx {
         path: PathBuf,
         owned: Option<Vec<u8>>,
         static_bytes: Option<&'static [u8]>,
+    },
+    EmitNrx {
+        node_id: usize,
+        crate_name: String,
+        path: PathBuf,
+        world: SendWorld,
+        module: Arc<nanorust_ir::Module>,
     },
     Rlib {
         node_id: usize,
@@ -304,7 +322,8 @@ fn tune_glibc_mmap_threshold() {}
 #[allow(dead_code)]
 enum DropItem {
     Items(Box<nanorust_front::collect::Items>),
-    Module(Box<nanorust_ir::Module>, usize),
+    Module(Arc<nanorust_ir::Module>, usize),
+    World(SendWorld),
 }
 
 struct GiantStage3Guard<'a> {
@@ -894,7 +913,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     } = compute_critical_priorities(&graph.nodes, &graph.levels);
     let n_nodes = graph.nodes.len();
     let worker_count = jobs.min(n_nodes.max(1)).max(1);
-    let max_preloaded = 1usize;
+    let max_preloaded = worker_count.max(2);
     let preload_pool = PreloadPool::new(&graph.nodes, &graph.levels, &priorities, max_preloaded, strict);
     let host_cfg = default_host_cfg();
 
@@ -956,6 +975,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     let emit_dir_ref = emit_dir.as_deref();
     let io_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let io_rlib_lens: Arc<Vec<AtomicUsize>> = Arc::new((0..n_nodes).map(|_| AtomicUsize::new(0)).collect());
+    let io_nrx_lens: Arc<Vec<AtomicUsize>> = Arc::new((0..n_nodes).map(|_| AtomicUsize::new(0)).collect());
     let io_queue: Option<IoQueue> = if emit_dir.is_some() && worker_count >= 2 {
         Some(Arc::new((Mutex::new((VecDeque::with_capacity(64), false)), Condvar::new())))
     } else {
@@ -1070,7 +1090,24 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         cvar_ref.notify_all();
     };
 
+    struct PanicAbortGuard<'a> {
+        abort: &'a AtomicBool,
+        cvar: &'a Condvar,
+    }
+    impl Drop for PanicAbortGuard<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.abort.store(true, Ordering::Release);
+                self.cvar.notify_all();
+            }
+        }
+    }
+
     let run_worker = |worker_idx: usize| {
+        let _panic_guard = PanicAbortGuard {
+            abort: abort_ref,
+            cvar: cvar_ref,
+        };
         let my_bit = if worker_idx < 64 { 1u64 << worker_idx } else { 0 };
         let lower_mask = if worker_idx < 64 { my_bit - 1 } else { u64::MAX };
         let mut pending_s4: Option<Box<Stage4Job>> = None;
@@ -1602,9 +1639,11 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         for io_idx in 0..io_workers {
             let q = Arc::clone(queue);
             let lens = Arc::clone(&io_rlib_lens);
+            let nrx_lens = Arc::clone(&io_nrx_lens);
             let err_slot = Arc::clone(&io_error);
             let h = std::thread::Builder::new()
                 .name(format!("graph-io-{io_idx}"))
+                .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
                 .spawn(move || {
                     let (lock, cvar) = &*q;
                     loop {
@@ -1633,6 +1672,23 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                 std::fs::write(&path, nrx_slice)
                                     .err()
                                     .map(|err| format!("write {}: {err}", path.display()))
+                            }
+                            IoTask::EmitNrx {
+                                node_id,
+                                crate_name,
+                                path,
+                                mut world,
+                                module,
+                            } => {
+                                let nrx_bytes = nrx::emit_nrx_parts(&crate_name, &mut world.0, &module);
+                                if let Err(err) = nanorust_export::Record::open(&nrx_bytes) {
+                                    Some(format!("compile-graph produced invalid .nrx for {crate_name}: {err:?}"))
+                                } else {
+                                    nrx_lens[node_id].store(nrx_bytes.len(), Ordering::Relaxed);
+                                    std::fs::write(&path, &nrx_bytes)
+                                        .err()
+                                        .map(|err| format!("write {}: {err}", path.display()))
+                                }
                             }
                             IoTask::Rlib {
                                 node_id,
@@ -1710,10 +1766,14 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     let mut outcomes = dag_lock.into_inner().expect("dag into_inner").outcomes;
     for (idx, slot) in outcomes.iter_mut().enumerate() {
         let len = io_rlib_lens[idx].load(Ordering::Relaxed);
-        if len > 0
-            && let Some(outcome) = slot.as_mut()
-        {
-            outcome.rlib_bytes = len;
+        let nlen = io_nrx_lens[idx].load(Ordering::Relaxed);
+        if let Some(outcome) = slot.as_mut() {
+            if len > 0 {
+                outcome.rlib_bytes = len;
+            }
+            if nlen > 0 {
+                outcome.nrx_bytes = nlen;
+            }
         }
     }
     let mut total_compiled = 0usize;
@@ -2212,37 +2272,67 @@ fn run_stage3(
     let sig_err_count = built.signature_errors;
     let refused_count = built.refused.len();
     let mut world = built.world;
-    let module = built.module;
+    let module = Arc::new(built.module);
     let funcs_count = module.funcs.len();
     enqueue_drop(drop_queue, DropItem::Items(Box::new(built.items)));
     drop(built.precompiled);
     drop(built.unresolved_extern_counts);
     drop(built.refused);
 
-    let nrx_bytes = nrx::emit_nrx_parts(&node.crate_name, &mut world, &module);
-    let nrx_len = nrx_bytes.len();
-    let (mut nrx_owned, nrx_leak_opt, dep_record) = if has_dependents {
-        let nrx_leak: &'static [u8] = Box::leak(nrx_bytes.into_boxed_slice());
-        let rec = match SharedDepRecord::from_bytes(nrx_leak, false) {
-            Ok(rec) => Arc::new(rec),
-            Err(err) => {
+    let async_leaf_nrx = !has_dependents && emit_dir.is_some() && io_queue.is_some();
+    let need_nrx = has_dependents || (emit_dir.is_some() && !async_leaf_nrx);
+    let (nrx_len, mut nrx_owned, nrx_leak_opt, dep_record) = if async_leaf_nrx {
+        publish_nrx(None);
+        let dir = emit_dir.expect("emit dir");
+        let queue = io_queue.expect("io queue");
+        let stem = if node.kind == CrateKind::Bin {
+            node.package_name.replace('-', "_")
+        } else {
+            node.crate_name.clone()
+        };
+        let nrx_path = dir.join(format!("{stem}.nrx"));
+        let (lock, cvar) = &**queue;
+        let mut guard = lock.lock().expect("io queue push");
+        guard.0.push_back(IoTask::EmitNrx {
+            node_id: node.id,
+            crate_name: node.crate_name.clone(),
+            path: nrx_path,
+            world: SendWorld::new(world),
+            module: Arc::clone(&module),
+        });
+        cvar.notify_one();
+        (0, None, None, None)
+    } else if need_nrx {
+        let nrx_bytes = nrx::emit_nrx_parts(&node.crate_name, &mut world, &module);
+        let len = nrx_bytes.len();
+        let res = if has_dependents {
+            let nrx_leak: &'static [u8] = Box::leak(nrx_bytes.into_boxed_slice());
+            let rec = match SharedDepRecord::from_bytes(nrx_leak, false) {
+                Ok(rec) => Arc::new(rec),
+                Err(err) => {
+                    abort.store(true, Ordering::Release);
+                    panic!("compile-graph produced invalid .nrx for {}: {err:?}", node.crate_name);
+                }
+            };
+            publish_nrx(Some(Arc::clone(&rec)));
+            (len, None, Some(nrx_leak), Some(rec))
+        } else {
+            if let Err(err) = nanorust_export::Record::open(&nrx_bytes) {
                 abort.store(true, Ordering::Release);
                 panic!("compile-graph produced invalid .nrx for {}: {err:?}", node.crate_name);
             }
+            publish_nrx(None);
+            (len, Some(nrx_bytes), None, None)
         };
-        publish_nrx(Some(Arc::clone(&rec)));
-        (None, Some(nrx_leak), Some(rec))
+        enqueue_drop(drop_queue, DropItem::World(SendWorld::new(world)));
+        res
     } else {
-        if let Err(err) = nanorust_export::Record::open(&nrx_bytes) {
-            abort.store(true, Ordering::Release);
-            panic!("compile-graph produced invalid .nrx for {}: {err:?}", node.crate_name);
-        }
         publish_nrx(None);
-        (Some(nrx_bytes), None, None)
+        enqueue_drop(drop_queue, DropItem::World(SendWorld::new(world)));
+        (0, None, None, None)
     };
-    drop(world);
 
-    if let (Some(dir), Some(queue)) = (emit_dir, io_queue) {
+    if !async_leaf_nrx && let (Some(dir), Some(queue)) = (emit_dir, io_queue) {
         let stem = if node.kind == CrateKind::Bin {
             node.package_name.replace('-', "_")
         } else {
@@ -2342,7 +2432,7 @@ fn run_stage4(
     ) {
         Ok(obj) => obj,
         Err(err) => {
-            enqueue_drop(drop_queue, DropItem::Module(Box::new(module), funcs_count));
+            enqueue_drop(drop_queue, DropItem::Module(module, funcs_count));
             let msg = format!("codegen error: codegen failed: {err:?}");
             if strict {
                 abort.store(true, Ordering::Release);
@@ -2352,7 +2442,7 @@ fn run_stage4(
         }
     };
     drop(_cg_guard);
-    enqueue_drop(drop_queue, DropItem::Module(Box::new(module), funcs_count));
+    enqueue_drop(drop_queue, DropItem::Module(module, funcs_count));
 
     let obj_len = obj.len();
 
@@ -3772,6 +3862,7 @@ fn run_whole_graph_lazy_bin_inner(
     }
 
     let host_cfg = default_host_cfg();
+    let bin_root_name = bin_node.root.file_name().map(|n| n.to_os_string());
     let bin_root_canon = std::fs::canonicalize(&bin_node.root).ok();
     let bin_dir_canon = bin_node.root.parent().and_then(|d| std::fs::canonicalize(d).ok());
     let shares_dir_with_dep = bin_dir_canon.as_ref().is_some_and(|bd| {
@@ -3825,6 +3916,7 @@ fn run_whole_graph_lazy_bin_inner(
                             stack.push(p);
                         } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
                             && (is_bin
+                                || bin_root_name.as_deref() != p.file_name()
                                 || bin_root_canon
                                     .as_ref()
                                     .is_none_or(|bc| std::fs::canonicalize(&p).ok().as_ref() != Some(bc)))
@@ -3932,26 +4024,31 @@ fn run_whole_graph_lazy_bin_inner(
 
     let bin_crate_idx = raw_deps.len();
     let mut flat_jobs: Vec<(usize, bool, PathBuf, String)> = Vec::new();
-    for (idx, dep) in raw_deps.iter().enumerate() {
-        flat_jobs.push((idx, true, dep.root_path.clone(), dep.root_src.clone()));
-        for (p, text) in &dep.files {
-            flat_jobs.push((idx, false, p.clone(), text.clone()));
+    for (idx, dep) in raw_deps.iter_mut().enumerate() {
+        flat_jobs.push((idx, true, dep.root_path.clone(), std::mem::take(&mut dep.root_src)));
+        for (p, text) in std::mem::take(&mut dep.files) {
+            flat_jobs.push((idx, false, p, text));
         }
     }
-    flat_jobs.push((bin_crate_idx, true, bin_node.root.clone(), bin_root_src.clone()));
-    for (p, text) in &bin_raw_files {
-        flat_jobs.push((bin_crate_idx, false, p.clone(), text.clone()));
+    flat_jobs.push((bin_crate_idx, true, bin_node.root.clone(), bin_root_src));
+    for (p, text) in bin_raw_files {
+        flat_jobs.push((bin_crate_idx, false, p, text));
     }
 
     let mut order: Vec<(usize, usize)> = flat_jobs.iter().enumerate().map(|(i, (_, _, _, t))| (i, t.len())).collect();
     order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let workers = nanorust_front::pool::workers_for_cap(flat_jobs.len(), 1, jobs);
+    let mut job_sources: Vec<Mutex<String>> = flat_jobs
+        .iter_mut()
+        .map(|(_, _, _, text)| Mutex::new(std::mem::take(text)))
+        .collect();
     let mut parsed_slots: Vec<Option<nanorust_front::collect::SourceFile>> = (0..flat_jobs.len()).map(|_| None).collect();
     if workers <= 1 {
         let mod_read = |p: &str| std::fs::read(p).ok();
         for (slot_idx, _) in order {
-            let (cidx, _, ref path, ref text) = flat_jobs[slot_idx];
+            let (cidx, _, ref path, _) = flat_jobs[slot_idx];
+            let text = std::mem::take(&mut *job_sources[slot_idx].get_mut().expect("job source"));
             let ps = path.to_string_lossy().into_owned();
             let (ed, env_map, lib_opt) = if cidx == bin_crate_idx {
                 (bin_node.edition, &bin_env, (!bin_macro_lib.is_empty()).then_some(&bin_macro_lib))
@@ -3963,11 +4060,12 @@ fn run_whole_graph_lazy_bin_inner(
                 env: Some(env_map),
                 read_file: Some(&mod_read),
             };
-            parsed_slots[slot_idx] = Some(expand_or_parse_source(&ps, text.clone(), ed, &host_cfg, &menv, lib_opt));
+            parsed_slots[slot_idx] = Some(expand_or_parse_source(&ps, text, ed, &host_cfg, &menv, lib_opt));
         }
     } else {
         let next = AtomicUsize::new(0);
         let mut batches: Vec<Vec<(usize, nanorust_front::collect::SourceFile)>> = (0..workers).map(|_| Vec::new()).collect();
+        let sources_ref: &[Mutex<String>] = &job_sources;
         nanorust_front::pool::run_workers_mut(&mut batches, |_, out| {
             let mod_read = |p: &str| std::fs::read(p).ok();
             loop {
@@ -3976,7 +4074,8 @@ fn run_whole_graph_lazy_bin_inner(
                     break;
                 }
                 let slot_idx = order[pos].0;
-                let (cidx, _, ref path, ref text) = flat_jobs[slot_idx];
+                let (cidx, _, ref path, _) = flat_jobs[slot_idx];
+                let text = std::mem::take(&mut *sources_ref[slot_idx].lock().expect("job source"));
                 let ps = path.to_string_lossy().into_owned();
                 let (ed, env_map, lib_opt) = if cidx == bin_crate_idx {
                     (bin_node.edition, &bin_env, (!bin_macro_lib.is_empty()).then_some(&bin_macro_lib))
@@ -3988,7 +4087,7 @@ fn run_whole_graph_lazy_bin_inner(
                     env: Some(env_map),
                     read_file: Some(&mod_read),
                 };
-                let sf = expand_or_parse_source(&ps, text.clone(), ed, &host_cfg, &menv, lib_opt);
+                let sf = expand_or_parse_source(&ps, text, ed, &host_cfg, &menv, lib_opt);
                 out.push((slot_idx, sf));
             }
         });

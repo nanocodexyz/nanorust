@@ -78,6 +78,7 @@ fn main() {
     assert_eq!(format!("{e3}"), "Empty");
 
     let g: GenericBox<u64> = GenericBox::from(123u64);
+    assert_eq!(*g.deref(), 123u64);
     assert_eq!(*g, 123u64);
     let gv: u64 = g.into();
     assert_eq!(gv, 123u64);

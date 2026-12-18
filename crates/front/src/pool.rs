@@ -265,7 +265,6 @@ fn worker_loop(worker_idx: usize, slot: Arc<WorkerSlot>, shared: Arc<SharedJob>)
             let _dg = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
             shared.done_cvar.notify_one();
         }
-        crate::program::gc_retired_lower_sessions_fast();
     }
 }
 

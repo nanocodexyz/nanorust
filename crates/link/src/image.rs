@@ -1739,16 +1739,8 @@ impl<'l, 'a> Image<'l, 'a> {
     fn mark_command_line(&mut self) {
         let linker = self.linker;
         let mut command_line = vec![false; linker.objects.len()];
-        let mut object_of_source: FastMap<u32, u32> = FastMap::default();
-        for (index, object) in linker.objects.iter().enumerate() {
-            object_of_source.insert(object.file, index as u32);
-        }
-        for input in &linker.resolved {
-            if input.kind == state::INPUT_OBJECT
-                && let Some(&object) = object_of_source.get(&input.source)
-            {
-                command_line[object as usize] = true;
-            }
+        for (_, object) in linker.patchable_inputs().into_iter().flatten() {
+            command_line[object as usize] = true;
         }
         self.command_line = command_line;
     }
@@ -5064,40 +5056,29 @@ impl<'l, 'a> Image<'l, 'a> {
 
     pub fn state_serial(&self, fingerprint: u64) -> state::Builder {
         let linker = self.linker;
+        let patchable = linker.patchable_inputs();
         let mut command_line = vec![false; linker.objects.len()];
-        let mut object_of_source: FastMap<u32, u32> = FastMap::default();
-        for (index, object) in linker.objects.iter().enumerate() {
-            object_of_source.insert(object.file, index as u32);
-        }
-        for input in &linker.resolved {
-            if input.kind == state::INPUT_OBJECT
-                && let Some(&object) = object_of_source.get(&input.source)
-            {
+        for &entry in &patchable {
+            if let Some((_, object)) = entry {
                 command_line[object as usize] = true;
             }
         }
         let identities: Vec<state::Identity> = crate::par::map_limited(linker.resolved.len(), 8, |index| {
             linker.files.identity(&linker.resolved[index].path).unwrap_or([0; 3])
         });
-        let blobs: Vec<&[u8]> = linker
-            .resolved
+        let blobs: Vec<&[u8]> = patchable
             .iter()
-            .map(|input| {
-                if input.kind == state::INPUT_OBJECT
-                    && let Some(&object) = object_of_source.get(&input.source)
-                {
-                    linker.objects[object as usize].bytes
-                } else {
-                    &[]
-                }
+            .map(|entry| match entry {
+                Some((_, object)) => linker.objects[*object as usize].bytes,
+                None => &[],
             })
             .collect();
         let object_hashes = state::content_hashes(&blobs);
         let hashes: Vec<(state::Identity, u64)> = identities
             .into_iter()
             .zip(object_hashes)
-            .zip(linker.resolved.iter())
-            .map(|((identity, hash), input)| (identity, if input.kind == state::INPUT_OBJECT { hash } else { 0 }))
+            .zip(patchable.iter())
+            .map(|((identity, hash), entry)| (identity, if entry.is_some() { hash } else { 0 }))
             .collect();
         let mut global_symtab = vec![state::NONE; linker.symbols.len()];
         let mut cmd_symtab: FastMap<u32, FastMap<u32, u32>> = FastMap::default();
@@ -5141,12 +5122,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
             }
         }
-        let command_objects: Vec<u32> = linker
-            .resolved
-            .iter()
-            .filter(|input| input.kind == state::INPUT_OBJECT)
-            .filter_map(|input| object_of_source.get(&input.source).copied())
-            .collect();
+        let command_objects: Vec<u32> = patchable.iter().filter_map(|entry| entry.map(|(_, object)| object)).collect();
         let cmd_symtab_ref = &cmd_symtab;
         let per_object: Vec<_> = crate::par::map_unit(command_objects.len(), |pos| {
             let object = command_objects[pos];
@@ -5200,15 +5176,15 @@ impl<'l, 'a> Image<'l, 'a> {
             wanted[id as usize] = true;
         }
         let mut per_object = per_object.into_iter();
-        for (input, (identity, hash)) in linker.resolved.iter().zip(hashes) {
+        for ((input, (identity, hash)), patch_entry) in linker.resolved.iter().zip(hashes).zip(patchable) {
             let mut record = if input.kind == state::INPUT_SCRIPT {
                 input.source
             } else {
                 state::NONE
             };
-            if input.kind == state::INPUT_OBJECT
-                && let Some(&object) = object_of_source.get(&input.source)
-            {
+            let mut recorded_kind = input.kind;
+            if let Some((pkind, object)) = patch_entry {
+                recorded_kind = pkind;
                 record = objects.len() as u32;
                 let file = &linker.objects[object as usize];
                 for &id in &file.globals {
@@ -5234,7 +5210,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 groups.extend(object_groups);
             }
             inputs.push(state::InputRecord {
-                kind: input.kind,
+                kind: recorded_kind,
                 identity,
                 hash,
                 object: record,

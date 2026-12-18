@@ -1938,6 +1938,7 @@ impl World {
             K::Closure => {
                 if let Some((base_c, cmap)) = closures
                     && raw_a >= base_c
+                    && ((raw_a - base_c) as usize) < cmap.len()
                 {
                     cmap[(raw_a - base_c) as usize]
                 } else {
@@ -2377,7 +2378,15 @@ impl<'a> WorkerWorldRef<'a> {
     }
 
     pub fn clone_for_worker(&self, impls_index: Option<&ImplsBySelfIndex>) -> World {
-        self.0.clone_for_worker(impls_index)
+        self.0.clone_for_worker_mode(impls_index, true, true)
+    }
+
+    pub fn clone_for_check(&self, impls_index: Option<&ImplsBySelfIndex>) -> World {
+        self.0.clone_for_worker_mode(impls_index, false, true)
+    }
+
+    pub fn clone_for_sigs(&self, impls_index: Option<&ImplsBySelfIndex>) -> World {
+        self.0.clone_for_worker_mode(impls_index, false, false)
     }
 
     pub fn const_values(&self) -> &std::sync::Arc<FastMap<u32, ConstVal>> {
@@ -2387,6 +2396,10 @@ impl<'a> WorkerWorldRef<'a> {
 
 impl World {
     pub fn clone_for_worker(&self, impls_index: Option<&ImplsBySelfIndex>) -> World {
+        self.clone_for_worker_mode(impls_index, true, true)
+    }
+
+    pub fn clone_for_worker_mode(&self, impls_index: Option<&ImplsBySelfIndex>, with_lower_caches: bool, with_closures: bool) -> World {
         assert!(!self.tys.has_scratch(), "cannot clone world while scratch overlay is active");
         let mut world = World {
             tys: self.tys.clone(),
@@ -2398,10 +2411,26 @@ impl World {
             def_ty: self.def_ty.clone(),
             def_node: self.def_node.clone(),
             def_has_self: self.def_has_self.clone(),
-            def_variants: self.def_variants.clone(),
-            def_variant_idx: self.def_variant_idx.clone(),
-            def_fields: self.def_fields.clone(),
-            def_discr: self.def_discr.clone(),
+            def_variants: if with_closures {
+                self.def_variants.clone()
+            } else {
+                vec![Vec::new(); self.def_variants.len()]
+            },
+            def_variant_idx: if with_closures {
+                self.def_variant_idx.clone()
+            } else {
+                FastMap::default()
+            },
+            def_fields: if with_closures {
+                self.def_fields.clone()
+            } else {
+                vec![Vec::new(); self.def_fields.len()]
+            },
+            def_discr: if with_closures {
+                self.def_discr.clone()
+            } else {
+                vec![0; self.def_discr.len()]
+            },
             def_repr: std::sync::Arc::clone(&self.def_repr),
             def_adt_repr: std::sync::Arc::clone(&self.def_adt_repr),
             def_ctor_fn: self.def_ctor_fn.clone(),
@@ -2419,10 +2448,14 @@ impl World {
             trait_items: std::sync::Arc::clone(&self.trait_items),
             tls_statics: std::sync::Arc::clone(&self.tls_statics),
             lang: std::sync::Arc::clone(&self.lang),
-            layouts: self.layouts.clone(),
-            layout_of: self.layout_of.clone(),
-            monos: self.monos.clone(),
-            mono: self.mono.clone(),
+            layouts: if with_lower_caches { self.layouts.clone() } else { Vec::new() },
+            layout_of: if with_lower_caches { self.layout_of.clone() } else { Vec::new() },
+            monos: if with_lower_caches {
+                self.monos.clone()
+            } else {
+                FastMap::default()
+            },
+            mono: if with_lower_caches { self.mono.clone() } else { Vec::new() },
             prelude: std::sync::Arc::clone(&self.prelude),
             overflow_checks: self.overflow_checks,
             unwind: self.unwind,
@@ -2433,8 +2466,12 @@ impl World {
             bounds: std::sync::Arc::clone(&self.bounds),
             proj_bounds: std::sync::Arc::clone(&self.proj_bounds),
             const_values: std::sync::Arc::clone(&self.const_values),
-            closures: self.closures.clone(),
-            closures_by_parent: self.closures_by_parent.clone(),
+            closures: if with_closures { self.closures.clone() } else { Vec::new() },
+            closures_by_parent: if with_closures && with_lower_caches {
+                self.closures_by_parent.clone()
+            } else {
+                FastMap::default()
+            },
             extern_closure_symbols: std::sync::Arc::clone(&self.extern_closure_symbols),
             extern_symbols: std::sync::Arc::clone(&self.extern_symbols),
             foreign_defs: std::sync::Arc::clone(&self.foreign_defs),
@@ -2467,7 +2504,7 @@ impl World {
         world.ext.def_src = self.ext.def_src.clone();
         world.ext.ty_memo = self.ext.ty_memo.clone();
         world.ext.adt_loaded = self.ext.adt_loaded.clone();
-        world.ext.drop_memo = self.ext.drop_memo.clone();
+        world.ext.drop_memo = if with_closures { self.ext.drop_memo.clone() } else { Vec::new() };
         world.ext.prelude = std::sync::Arc::clone(&self.ext.prelude);
         world.ext.local_rec = self.ext.local_rec;
         world.ext.local_shards = std::sync::Arc::clone(&self.ext.local_shards);
@@ -2475,19 +2512,31 @@ impl World {
         world.ext.dyn_preds = self.ext.dyn_preds.clone();
         world.ext.dyn_index = self.ext.dyn_index.clone();
         world.ext.krates = std::sync::Arc::clone(&self.ext.krates);
-        world.ext.mono_index = self.ext.mono_index.clone();
+        world.ext.mono_index = if with_lower_caches {
+            self.ext.mono_index.clone()
+        } else {
+            FastMap::default()
+        };
         world.ext.mono_recs = std::sync::Arc::clone(&self.ext.mono_recs);
         world.ext.layout_recs = std::sync::Arc::clone(&self.ext.layout_recs);
         world.ext.local_root_def = self.ext.local_root_def;
         world.ext.local_mod_children = self.ext.local_mod_children.as_ref().map(std::sync::Arc::clone);
         world.ext.upstream_shard_dirs = std::sync::Arc::clone(&self.ext.upstream_shard_dirs);
         world.ext.upstream_next_dir = self.ext.upstream_next_dir;
-        world.ext.implemented_cache = self.ext.implemented_cache.clone();
+        world.ext.implemented_cache = if with_lower_caches {
+            self.ext.implemented_cache.clone()
+        } else {
+            FastMap::default()
+        };
         world.ext.nrx_meta_indexed_recs = self.ext.nrx_meta_indexed_recs;
         world.ext.nrx_meta_by_def = std::sync::Arc::clone(&self.ext.nrx_meta_by_def);
         world.ext.ext_opaque_loaded = self.ext.ext_opaque_loaded.clone();
         world.ext.ext_bounds_loaded = self.ext.ext_bounds_loaded.clone();
-        world.ext.ext_closure_by_sym = self.ext.ext_closure_by_sym.clone();
+        world.ext.ext_closure_by_sym = if with_closures {
+            self.ext.ext_closure_by_sym.clone()
+        } else {
+            FastMap::default()
+        };
         world.ext.param_kinds_pool = self.ext.param_kinds_pool.clone();
         world.ext.param_kinds_ranges = self.ext.param_kinds_ranges.clone();
         if self.ext.mono_index_recs_len > 0 {

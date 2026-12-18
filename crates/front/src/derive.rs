@@ -5303,12 +5303,44 @@ fn emit_derive_more_as_mut_struct(out: &mut String, name: &str, generics: &Gener
     }
 }
 
+fn slice_index_elem_ty(ty: &str) -> Option<String> {
+    if let Some(inner) = is_vec_ty(ty) {
+        return Some(inner);
+    }
+    let t = ty.trim();
+    for prefix in &["Box<[", "alloc::boxed::Box<[", "std::boxed::Box<["] {
+        if let Some(rest) = t.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix("]>")
+        {
+            return Some(inner.trim().to_string());
+        }
+    }
+    let stripped = t.strip_prefix("&mut ").or_else(|| t.strip_prefix('&')).map(str::trim).unwrap_or(t);
+    if let Some(rest) = stripped.strip_prefix('[')
+        && let Some(inner) = rest.strip_suffix(']')
+    {
+        if let Some((elem, _)) = inner.split_once(';') {
+            return Some(elem.trim().to_string());
+        }
+        return Some(inner.trim().to_string());
+    }
+    None
+}
+
 fn emit_derive_more_index_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
     let Some((idx, field)) = select_single_field(detail, &["index"]) else {
         return;
     };
     let target = self_ty_str(name, generics);
     let acc = field_access_expr(detail, idx);
+    if let Some(elem) = slice_index_elem_ty(&field.ty) {
+        let param = format!("__Idx: core::slice::SliceIndex<[{elem}]>");
+        let hdr = build_impl_header(generics, &[&param], "core::ops::Index<__Idx>", &target, &[]);
+        out.push_str(&format!(
+            "{hdr} {{ type Output = <__Idx as core::slice::SliceIndex<[{elem}]>>::Output; fn index(&self, __idx: __Idx) -> &Self::Output {{ &self.{acc}[__idx] }} }}\n"
+        ));
+        return;
+    }
     let hdr = build_impl_header(
         generics,
         &["__Idx"],
@@ -5317,7 +5349,7 @@ fn emit_derive_more_index_struct(out: &mut String, name: &str, generics: &Generi
         &[format!("{}: core::ops::Index<__Idx>", field.ty)],
     );
     out.push_str(&format!(
-        "{hdr} {{ type Output = <{fty} as core::ops::Index<__Idx>>::Output; fn index(&self, __idx: __Idx) -> &Self::Output {{ core::ops::Index::index(&self.{acc}, __idx) }} }}\n",
+        "{hdr} {{ type Output = <{fty} as core::ops::Index<__Idx>>::Output; fn index(&self, __idx: __Idx) -> &Self::Output {{ &self.{acc}[__idx] }} }}\n",
         fty = field.ty
     ));
 }
@@ -5328,6 +5360,14 @@ fn emit_derive_more_index_mut_struct(out: &mut String, name: &str, generics: &Ge
     };
     let target = self_ty_str(name, generics);
     let acc = field_access_expr(detail, idx);
+    if let Some(elem) = slice_index_elem_ty(&field.ty) {
+        let param = format!("__Idx: core::slice::SliceIndex<[{elem}]>");
+        let hdr = build_impl_header(generics, &[&param], "core::ops::IndexMut<__Idx>", &target, &[]);
+        out.push_str(&format!(
+            "{hdr} {{ fn index_mut(&mut self, __idx: __Idx) -> &mut Self::Output {{ &mut self.{acc}[__idx] }} }}\n"
+        ));
+        return;
+    }
     let hdr = build_impl_header(
         generics,
         &["__Idx"],
@@ -5336,7 +5376,7 @@ fn emit_derive_more_index_mut_struct(out: &mut String, name: &str, generics: &Ge
         &[format!("{}: core::ops::IndexMut<__Idx>", field.ty)],
     );
     out.push_str(&format!(
-        "{hdr} {{ fn index_mut(&mut self, __idx: __Idx) -> &mut Self::Output {{ core::ops::IndexMut::index_mut(&mut self.{acc}, __idx) }} }}\n"
+        "{hdr} {{ fn index_mut(&mut self, __idx: __Idx) -> &mut Self::Output {{ &mut self.{acc}[__idx] }} }}\n"
     ));
 }
 
@@ -6259,7 +6299,7 @@ fn emit_clap_fields_augment(aug: &mut String, fs: &[FieldDetail], cp: &str) {
                 ));
             } else if inner != "String" && inner != "std::string::String" && inner != "alloc::string::String" {
                 aug.push_str(&format!(
-                    "__arg = __arg.value_parser({cp}::builder::ValueParser::new(<{inner} as core::str::FromStr>::from_str)); "
+                    "__arg = __arg.value_parser({cp}::builder::ValueParser::new(|__s: &str| <{inner} as core::str::FromStr>::from_str(__s))); "
                 ));
             }
         } else if let Some(inner) = is_option_ty(ty_trim) {
@@ -6269,7 +6309,7 @@ fn emit_clap_fields_augment(aug: &mut String, fs: &[FieldDetail], cp: &str) {
                 ));
             } else if inner != "String" && inner != "std::string::String" && inner != "alloc::string::String" {
                 aug.push_str(&format!(
-                    "__arg = __arg.value_parser({cp}::builder::ValueParser::new(<{inner} as core::str::FromStr>::from_str)); "
+                    "__arg = __arg.value_parser({cp}::builder::ValueParser::new(|__s: &str| <{inner} as core::str::FromStr>::from_str(__s))); "
                 ));
             }
         } else {
@@ -6282,7 +6322,7 @@ fn emit_clap_fields_augment(aug: &mut String, fs: &[FieldDetail], cp: &str) {
                 ));
             } else if ty_trim != "String" && ty_trim != "std::string::String" && ty_trim != "alloc::string::String" {
                 aug.push_str(&format!(
-                    "__arg = __arg.value_parser({cp}::builder::ValueParser::new(<{ty_trim} as core::str::FromStr>::from_str)); "
+                    "__arg = __arg.value_parser({cp}::builder::ValueParser::new(|__s: &str| <{ty_trim} as core::str::FromStr>::from_str(__s))); "
                 ));
             }
         }

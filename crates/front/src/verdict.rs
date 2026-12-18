@@ -58,6 +58,7 @@ enum CachedRes {
     SliceEq(bool),
     ArrayMap(u32),
     ConstParam(u32),
+    MacroIndex(u32, u32),
     Await,
 }
 
@@ -1129,6 +1130,7 @@ fn record_verdict_inner(
             Res::SliceEq(b) => CachedRes::SliceEq(b),
             Res::ArrayMap(n) => CachedRes::ArrayMap(n),
             Res::ConstParam(n) => CachedRes::ConstParam(n),
+            Res::MacroIndex(d, l) => CachedRes::MacroIndex(cap.intern_def(d), l),
             Res::Await => CachedRes::Await,
         };
         res.push(cr);
@@ -1531,6 +1533,7 @@ pub fn try_replay_verdict(cache: &ItemVerdictCache, world: &mut World, items: &I
             CachedRes::SliceEq(b) => Res::SliceEq(b),
             CachedRes::ArrayMap(n) => Res::ArrayMap(n),
             CachedRes::ConstParam(n) => Res::ConstParam(n),
+            CachedRes::MacroIndex(d, l) => Res::MacroIndex(*defs.get(d as usize)?, l),
             CachedRes::Await => Res::Await,
         };
         res_vec.push(r);
@@ -2096,6 +2099,11 @@ impl ItemVerdict {
                     w.u32(n);
                 }
                 CachedRes::Await => w.u8(18),
+                CachedRes::MacroIndex(d, l) => {
+                    w.u8(19);
+                    w.u32(d);
+                    w.u32(l);
+                }
             }
         }
         w.u32_vec(&c.args);
@@ -2343,6 +2351,7 @@ impl ItemVerdict {
                 16 => CachedRes::ArrayMap(r.u32()?),
                 17 => CachedRes::ConstParam(r.u32()?),
                 18 => CachedRes::Await,
+                19 => CachedRes::MacroIndex(r.u32()?, r.u32()?),
                 _ => return None,
             };
             res.push(cr);

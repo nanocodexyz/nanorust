@@ -824,10 +824,16 @@ impl<'a> Linker<'a> {
         let elf_file = elf::is_elf(&head);
         let object = elf::kind(&head) == Some(elf::ET_REL);
         let resolved_index = self.resolved.len();
+        let archive_patchable = archive::is_archive(&head)
+            && old.is_some_and(|old_state| {
+                resolved_index < old_state.input_count() && old_state.input(resolved_index).kind == crate::state::INPUT_ARCHIVE_OBJ
+            });
         self.resolved.push(ResolvedInput {
             path: path.to_string(),
             kind: if object {
                 crate::state::INPUT_OBJECT
+            } else if archive_patchable {
+                crate::state::INPUT_ARCHIVE_OBJ
             } else {
                 crate::state::INPUT_OTHER
             },
@@ -897,6 +903,41 @@ impl<'a> Linker<'a> {
             identities.push(child_id);
         }
         true
+    }
+
+    pub fn patchable_inputs(&self) -> Vec<Option<(u8, u32)>> {
+        let mut object_of_source: crate::FastMap<u32, u32> = crate::FastMap::default();
+        let mut objects_by_archive: crate::FastMap<&str, Vec<u32>> = crate::FastMap::default();
+        for (index, object) in self.objects.iter().enumerate() {
+            object_of_source.insert(object.file, index as u32);
+            if let Some(Name::Member(archive_index, _)) = self.names.get(object.file as usize)
+                && let Some(path) = self.archive_paths.get(*archive_index as usize)
+            {
+                objects_by_archive.entry(path.as_str()).or_default().push(index as u32);
+            }
+        }
+        let mut claimed: crate::FastSet<u32> = crate::FastSet::default();
+        self.resolved
+            .iter()
+            .map(|input| {
+                if input.kind == crate::state::INPUT_OBJECT
+                    && let Some(&obj) = object_of_source.get(&input.source)
+                    && claimed.insert(obj)
+                {
+                    return Some((crate::state::INPUT_OBJECT, obj));
+                }
+                if input.kind == crate::state::INPUT_OTHER
+                    && let Some(objs) = objects_by_archive.get(input.path.as_str())
+                    && objs.len() == 1
+                    && !claimed.contains(&objs[0])
+                    && self.files.read(&input.path).and_then(archive::single_elf_member).is_some()
+                {
+                    claimed.insert(objs[0]);
+                    return Some((crate::state::INPUT_ARCHIVE_OBJ, objs[0]));
+                }
+                None
+            })
+            .collect()
     }
 
     pub fn expand_for_patch(&mut self, old: &LinkState) -> Result<Vec<Option<Identity>>, LinkError> {

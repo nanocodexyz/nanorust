@@ -2255,6 +2255,9 @@ impl<'a> Lower<'a> {
                             self.local_mutated[local as usize] = true;
                         }
                     }
+                    if kind == N::ExprAssignOp && matches!(self.t.res(node), Res::Def(_)) {
+                        self.mark_taken(lhs);
+                    }
                 }
                 N::StmtLet => {
                     let first_d = self.src.first(node);
@@ -2324,6 +2327,13 @@ impl<'a> Lower<'a> {
                     }
                     if self.t.adj(receiver).autoref != 0 {
                         taken_operand = Some(receiver);
+                    }
+                }
+                N::ExprUnary => {
+                    if matches!(self.t.res(node), Res::Def(_))
+                        && let Some(op) = self.src.first_child(node)
+                    {
+                        self.mark_taken(op);
                     }
                 }
                 N::ExprRef => {
@@ -3262,7 +3272,7 @@ impl<'a> Lower<'a> {
                     }
                     self.flush_temps()?;
                 }
-                N::StmtEmpty | N::StmtItem => {}
+                N::StmtEmpty | N::StmtItem | N::StmtMac => {}
                 k if k.category() == nanorust_syntax::Category::Expr => {
                     let _ = self.operand(*stmt)?;
                     self.flush_temps()?;
@@ -3992,7 +4002,18 @@ impl<'a> Lower<'a> {
                         _ => return unsupported("deref result", expr),
                     });
                 }
-                let value = self.operand(inner)?;
+                let inner_ty = self.adjusted_ty(inner);
+                let is_box =
+                    self.world.tys.kind(inner_ty) == K::Adt && self.world.lang_def("owned_box") == Some(self.world.tys.a(inner_ty));
+                let value = if is_box {
+                    let (p, _) = self.adjusted_place(inner)?;
+                    if self.dead() {
+                        return Ok(Place::Zst);
+                    }
+                    self.read(p, inner_ty)?
+                } else {
+                    self.operand(inner)?
+                };
                 if self.dead() {
                     return Ok(Place::Zst);
                 }
@@ -4309,7 +4330,9 @@ impl<'a> Lower<'a> {
                             self.lower_ext_mir_const(rec_id, mc_row, ty, expr)
                         } else {
                             let cargs = self.node_args(expr);
-                            if let Some(val) = self.try_lower_promoted_fn_const(resolved_def, cargs, ty, expr)? {
+                            if let Some(val) = self.try_eval_generic_assoc_const(resolved_def, cargs, 0) {
+                                self.const_val(&val, ty, expr)
+                            } else if let Some(val) = self.try_lower_promoted_fn_const(resolved_def, cargs, ty, expr)? {
                                 Ok(val)
                             } else {
                                 unsupported("path value kind (constants need const eval)", expr)
@@ -4620,7 +4643,10 @@ impl<'a> Lower<'a> {
                 let children = self.src.children(expr);
                 let lhs_ty = self.node_ty(children[0]);
                 let rhs_ty = self.adjusted_ty(children[1]);
-                if let Res::Def(def) = self.t.res(expr) {
+                let lk = self.world.tys.kind(lhs_ty);
+                let rk = self.world.tys.kind(rhs_ty);
+                let prim_assign_op = (lk.is_int() || lk.is_float()) && (rk.is_int() || rk.is_float());
+                if !prim_assign_op && let Res::Def(def) = self.t.res(expr) {
                     let place = self.place_mut(children[0])?;
                     if self.dead() {
                         return Ok(V::Zst);
@@ -4664,6 +4690,37 @@ impl<'a> Lower<'a> {
                 }
                 self.store(place, V::Scalar(result), lhs_ty)?;
                 Ok(V::Zst)
+            }
+            N::ExprMac => {
+                if let Res::MacroIndex(arr_def, idx_local) = self.t.res(expr) {
+                    let arr_ty = self.world.def_ty[arr_def as usize];
+                    let arr_val = if let Some(cv) = self.world.const_values.get(&arr_def).cloned() {
+                        self.const_val(&cv, arr_ty, expr)?
+                    } else if self.world.kind(arr_def) == DefKind::Static {
+                        let id = self.static_data(arr_def, arr_ty, expr)?;
+                        V::Mem(self.b.data_addr(id, 0))
+                    } else {
+                        return unsupported("macro call", expr);
+                    };
+                    let Place::Mem(base, _) = self.spill(arr_val, arr_ty)? else {
+                        return unsupported("macro call", expr);
+                    };
+                    let idx_ty = self.world.tys.subst(self.t.locals[idx_local as usize].ty, &self.subst);
+                    let idx_v = self.read(self.locals[idx_local as usize], idx_ty)?;
+                    let idx_s = self.scalar(idx_v, idx_ty)?;
+                    let idx_u64 = match self.world.tys.kind(idx_ty) {
+                        K::U64 | K::I64 | K::Usize | K::Isize => idx_s,
+                        k if k.is_signed() => self.b.cast(CastOp::Sext, Type::I64, idx_s),
+                        _ => self.b.cast(CastOp::Zext, Type::I64, idx_s),
+                    };
+                    let (elem_size, _, _) = self.lay_basic(ty)?;
+                    let stride = self.b.iconst(Type::I64, elem_size as u128);
+                    let off = self.b.binary(BinaryOp::Imul, idx_u64, stride);
+                    let off = self.b.cast(CastOp::Bitcast, Type::Ptr, off);
+                    let ptr = self.b.binary(BinaryOp::Iadd, base, off);
+                    return self.read(Place::Mem(ptr, None), ty);
+                }
+                unsupported("macro call", expr)
             }
             N::ExprCast => self.cast(expr, ty),
             N::ExprTry => self.lower_try(expr, ty),
@@ -5468,7 +5525,12 @@ impl<'a> Lower<'a> {
                 let len = bytes.len() as u128;
                 let data = self.data(bytes.clone());
                 let ptr = self.b.data_addr(data, 0);
-                if kind == K::Ref && self.world.tys.kind(self.world.tys.inner(ty)) == K::Slice {
+                let is_fat = kind == K::Ref && {
+                    let inn = self.world.tys.inner(ty);
+                    let ik = self.world.tys.kind(inn);
+                    ik == K::Slice || (ik == K::Adt && self.world.name(self.world.tys.a(inn)) == "CStr")
+                };
+                if is_fat {
                     let len = self.b.iconst(Type::I64, len);
                     Ok(V::Pair(ptr, len))
                 } else {
@@ -5916,7 +5978,12 @@ impl<'a> Lower<'a> {
                     target: SymbolRef::Data(data),
                     addend: 0,
                 });
-                if kind == K::Ref && self.world.tys.kind(self.world.tys.inner(ty)) == K::Slice {
+                let is_fat = kind == K::Ref && {
+                    let inn = self.world.tys.inner(ty);
+                    let ik = self.world.tys.kind(inn);
+                    ik == K::Slice || (ik == K::Adt && self.world.name(self.world.tys.a(inn)) == "CStr")
+                };
+                if is_fat {
                     buf[off + 8..off + 16].copy_from_slice(&(b.len() as u64).to_le_bytes());
                 }
                 Ok(())
@@ -11827,6 +11894,197 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn try_eval_generic_assoc_const(&mut self, cdef: u32, nargs: Ty, depth: u32) -> Option<ConstVal> {
+        if depth > 16 || self.world.kind(cdef) != DefKind::AssocConst {
+            return None;
+        }
+        if let Some(v) = self.world.const_values.get(&cdef) {
+            return Some(v.clone());
+        }
+        let cnode = self.world.def_node[cdef as usize];
+        if cnode == NONE || (cnode as usize) >= self.src.ast.kind.len() || self.src.kind(cnode) != N::ItemConst {
+            return None;
+        }
+        let rhs = self
+            .src
+            .children(cnode)
+            .into_iter()
+            .find(|&c| self.src.kind(c).category() == nanorust_syntax::Category::Expr)?;
+        let parent = self.world.def_parent[cdef as usize];
+        let subst_args: Vec<Ty> = if !nargs.is_none() && !self.world.tys.args_of(nargs).is_empty() {
+            self.world.tys.args_of(nargs).to_vec()
+        } else {
+            self.subst.clone()
+        };
+        self.eval_generic_const_node(rhs, parent, &subst_args, depth + 1)
+    }
+
+    fn eval_generic_const_node(&mut self, node: u32, impl_def: u32, subst_args: &[Ty], depth: u32) -> Option<ConstVal> {
+        if depth > 24 {
+            return None;
+        }
+        match self.src.kind(node) {
+            N::ExprParen => {
+                let inner = *self.src.children(node).first()?;
+                self.eval_generic_const_node(inner, impl_def, subst_args, depth + 1)
+            }
+            N::ExprLit => {
+                let tok = self.src.lo(node);
+                match self.src.tok(tok) {
+                    T::Int => Some(ConstVal::Int(crate::check::parse_int(self.src.text(tok))?)),
+                    T::KwTrue => Some(ConstVal::Bool(true)),
+                    T::KwFalse => Some(ConstVal::Bool(false)),
+                    _ => None,
+                }
+            }
+            N::ExprUnary => {
+                let inner = *self.src.children(node).first()?;
+                let v = self.eval_generic_const_node(inner, impl_def, subst_args, depth + 1)?;
+                match (self.src.tok(self.src.lo(node)), v) {
+                    (T::Minus, ConstVal::Int(n)) => Some(ConstVal::Int(n.wrapping_neg())),
+                    (T::Bang, ConstVal::Int(n)) => Some(ConstVal::Int(!n)),
+                    (T::Bang, ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
+                    _ => None,
+                }
+            }
+            N::ExprCast => {
+                let kids = self.src.children(node);
+                if kids.len() < 2 {
+                    return None;
+                }
+                let ConstVal::Int(raw) = self.eval_generic_const_node(kids[0], impl_def, subst_args, depth + 1)? else {
+                    return None;
+                };
+                let ty_node = kids[1];
+                if self.src.kind(ty_node) == N::TyPath
+                    && let Some(&p) = self.src.children(ty_node).first()
+                {
+                    let segs = crate::collect::segments(&self.src, p);
+                    if segs.len() == 1
+                        && let Some(k) = K::from_prim_name(crate::collect::seg_name(&self.src, segs[0]))
+                        && k.is_int()
+                    {
+                        let bits = k.int_bytes() * 8;
+                        let masked = if k.is_signed() {
+                            match bits {
+                                8 => (raw as i8) as i128 as u128,
+                                16 => (raw as i16) as i128 as u128,
+                                32 => (raw as i32) as i128 as u128,
+                                64 => (raw as i64) as i128 as u128,
+                                _ => raw,
+                            }
+                        } else if bits == 128 {
+                            raw
+                        } else {
+                            raw & ((1u128 << bits) - 1)
+                        };
+                        return Some(ConstVal::Int(masked));
+                    }
+                }
+                Some(ConstVal::Int(raw))
+            }
+            N::ExprBinary => {
+                let kids = self.src.children(node);
+                if kids.len() < 2 {
+                    return None;
+                }
+                let ConstVal::Int(a) = self.eval_generic_const_node(kids[0], impl_def, subst_args, depth + 1)? else {
+                    return None;
+                };
+                let ConstVal::Int(b) = self.eval_generic_const_node(kids[1], impl_def, subst_args, depth + 1)? else {
+                    return None;
+                };
+                let mut op = String::new();
+                for t in self.src.hi(kids[0])..self.src.lo(kids[1]) {
+                    op.push_str(self.src.text(t));
+                }
+                let out = match op.as_str() {
+                    "+" => a.wrapping_add(b),
+                    "-" => a.wrapping_sub(b),
+                    "*" => a.wrapping_mul(b),
+                    "/" if b != 0 => a / b,
+                    "%" if b != 0 => a % b,
+                    "<<" => a.wrapping_shl(b as u32),
+                    ">>" => a.wrapping_shr(b as u32),
+                    "&" => a & b,
+                    "|" => a | b,
+                    "^" => a ^ b,
+                    _ => return None,
+                };
+                Some(ConstVal::Int(out))
+            }
+            N::ExprPath => {
+                let path = *self.src.children(node).first()?;
+                let segs = crate::collect::segments(&self.src, path);
+                if segs.len() == 2 {
+                    let p0 = crate::collect::seg_name(&self.src, segs[0]);
+                    let p1 = crate::collect::seg_name(&self.src, segs[1]);
+                    let sym1 = self.world.syms.intern(p1);
+                    if p0 == "Self" {
+                        if let Some(&item) = self.world.impl_items.get(&(impl_def, sym1))
+                            && self.world.kind(item) == DefKind::AssocConst
+                        {
+                            let nargs = self.world.tys.tuple(subst_args);
+                            return self.try_eval_generic_assoc_const(item, nargs, depth + 1);
+                        }
+                    } else if let Some(pk) = K::from_prim_name(p0)
+                        && let Some((_, val)) = crate::collect::prim_assoc_const(pk, p1)
+                    {
+                        return Some(val);
+                    } else {
+                        let impl_node = self.world.def_node[impl_def as usize];
+                        let mut p_idx: Option<usize> = None;
+                        if impl_node != NONE && (impl_node as usize) < self.src.ast.kind.len() {
+                            for c in self.src.children(impl_node) {
+                                if self.src.kind(c) == N::Generics {
+                                    let mut idx = 0usize;
+                                    for gp in self.src.children(c) {
+                                        match self.src.kind(gp) {
+                                            N::LifetimeParam => idx += 1,
+                                            N::TypeParam | N::ConstParam => {
+                                                if let Some(tok) = self.src.first_ident(gp)
+                                                    && self.src.ident(tok) == p0
+                                                {
+                                                    p_idx = Some(idx);
+                                                    break;
+                                                }
+                                                idx += 1;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(idx) = p_idx
+                            && let Some(&concrete_ty) = subst_args.get(idx)
+                        {
+                            if let Some((_, val)) = crate::collect::prim_assoc_const(self.world.tys.kind(concrete_ty), p1) {
+                                return Some(val);
+                            }
+                            let mut picked: Option<(u32, u32)> = None;
+                            for (&imp, &imp_self) in self.world.impl_self.iter() {
+                                if imp_self == concrete_ty
+                                    && let Some(&item) = self.world.impl_items.get(&(imp, sym1))
+                                    && self.world.kind(item) == DefKind::AssocConst
+                                    && self.world.const_values.contains_key(&item)
+                                    && picked.is_none_or(|(bimp, _)| imp < bimp)
+                                {
+                                    picked = Some((imp, item));
+                                }
+                            }
+                            if let Some((_, item)) = picked {
+                                return self.world.const_values.get(&item).cloned();
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn try_lower_promoted_fn_const(&mut self, cdef: u32, nargs: Ty, ty: Ty, expr: u32) -> R<Option<V>> {
         if self.world.tys.kind(ty) != K::Ref {
             return Ok(None);
@@ -12867,7 +13125,7 @@ impl<'a> Lower<'a> {
             31..=34 => self.lower_slice_sort(tag, receiver, args[0], expr),
             35 | 36 => self.lower_binary_search(tag, receiver, &args, ret_ty, expr),
             37 => self.lower_vec_retain(receiver, args[0], expr),
-            40..=64 | 68 | 69 => self.lower_iter_pipeline(tag, expr, &args, ret_ty, NONE, NONE),
+            40..=64 | 68 | 69 | 71 => self.lower_iter_pipeline(tag, expr, &args, ret_ty, NONE, NONE),
             70 => {
                 let rch = self.src.children(receiver);
                 let s_node = rch[0];
@@ -13846,9 +14104,25 @@ impl<'a> Lower<'a> {
             self.b.def_var(v, z);
             v
         });
-        let vec_state = if matches!(tag, 41 | 63 | 64 | 68) {
-            let col_vec_ty = if tag == 41 { ret_ty } else { self.world.tys.arg(ret_ty, 0) };
-            let col_elem_ty = if tag == 41 || tag == 68 {
+        let vec_state = if matches!(tag, 41 | 63 | 64 | 68 | 71) {
+            let col_vec_ty = if tag == 41 {
+                ret_ty
+            } else if tag == 71 {
+                let vec_def = self.world.prelude_def("Vec", true).ok_or(Error::Unsupported("Vec", expr))?;
+                let mut vargs = vec![out_item_ty];
+                if let Some(kinds) = self.world.param_kinds(vec_def) {
+                    for idx in 1..kinds.len() {
+                        if let Some(default) = self.world.param_default(vec_def, idx) {
+                            let resolved = self.world.tys.subst(default, &vargs);
+                            vargs.push(resolved);
+                        }
+                    }
+                }
+                self.world.tys.adt(vec_def, &vargs)
+            } else {
+                self.world.tys.arg(ret_ty, 0)
+            };
+            let col_elem_ty = if matches!(tag, 41 | 68 | 71) {
                 out_item_ty
             } else {
                 self.world.tys.arg(col_vec_ty, 0)
@@ -14370,7 +14644,7 @@ impl<'a> Lower<'a> {
                     }
                     self.b.jump(header, &[]);
                 }
-                41 => {
+                41 | 71 => {
                     let (_, vec_addr, vec_ref, push_def, push_args, _, _, push_ret_ty) = *vec_state.as_ref().unwrap();
                     let call_vals = [(V::Scalar(vec_addr), vec_ref), (cur_val, out_item_ty)];
                     if self.try_lower_std_method(push_def, &call_vals, push_ret_ty, expr)?.is_none() {
@@ -14923,6 +15197,25 @@ impl<'a> Lower<'a> {
         match tag {
             40 => Ok(V::Scalar(self.b.use_var(count_var.unwrap()))),
             41 => self.read(vec_state.unwrap().0, ret_ty),
+            71 => {
+                let (vec_place, _, _, _, _, col_vec_ty, _, _) = vec_state.unwrap();
+                let vval = self.read(vec_place, col_vec_ty)?;
+                let ibs_def = self
+                    .world
+                    .ext_methods(col_vec_ty, "into_boxed_slice", true)
+                    .first()
+                    .map(|&(d, _)| d)
+                    .ok_or(Error::Unsupported("Vec::into_boxed_slice", expr))?;
+                let call_vals = [(vval, col_vec_ty)];
+                if let Some(boxed) = self.try_lower_std_method(ibs_def, &call_vals, ret_ty, expr)? {
+                    Ok(boxed)
+                } else {
+                    let vec_args = self.world.tys.args_small(col_vec_ty);
+                    let ibs_args = self.world.tys.tuple(&vec_args);
+                    let ibs_abi = self.abi_for(ibs_def, ibs_args, expr)?;
+                    self.call_args(&ibs_abi, &call_vals, ret_ty)
+                }
+            }
             63 | 64 => {
                 let (vec_place, _, _, _, _, col_vec_ty, _, _) = vec_state.unwrap();
                 let failed = self.b.use_var(collect_failed.unwrap());
@@ -15078,13 +15371,19 @@ impl<'a> Lower<'a> {
         let result = (|| -> R<()> {
             let option_ty = self.world.tys.adt(option, &[item_ty]);
             let ref_ty = self.world.tys.reference(into_iter_ty, true);
-            let found = if let Some(inlined) = self.try_lower_std_method(next, &[(V::Scalar(addr), ref_ty)], option_ty, expr)? {
-                inlined
-            } else {
-                let next_args = self.world.tys.tuple(&[into_iter_ty]);
-                let next_abi = self.abi_for(next, next_args, expr)?;
-                self.call_args(&next_abi, &[(V::Scalar(addr), ref_ty)], option_ty)?
-            };
+            let found =
+                if self.world.tys.kind(into_iter_ty) == K::RefMut && self.world.tys.kind(self.world.tys.inner(into_iter_ty)) == K::Dyn {
+                    let dyn_ref = self.read(Place::Mem(addr, None), into_iter_ty)?;
+                    let dyn_ty = self.world.tys.inner(into_iter_ty);
+                    let next_args = self.world.tys.tuple(&[dyn_ty]);
+                    self.lower_dyn_method_call(next, next_args, &[(dyn_ref, into_iter_ty)], option_ty, expr)?
+                } else if let Some(inlined) = self.try_lower_std_method(next, &[(V::Scalar(addr), ref_ty)], option_ty, expr)? {
+                    inlined
+                } else {
+                    let next_args = self.world.tys.tuple(&[into_iter_ty]);
+                    let next_abi = self.abi_for(next, next_args, expr)?;
+                    self.call_args(&next_abi, &[(V::Scalar(addr), ref_ty)], option_ty)?
+                };
             let place = self.spill(found, option_ty)?;
             let body_block = self.b.create_block();
             match self.variant_test(place, option_ty, some)? {

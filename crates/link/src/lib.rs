@@ -17,7 +17,7 @@ mod state;
 mod version;
 
 pub use image::build_id_holds;
-pub use patch::{DeltaPatch, patch_delta, state_path};
+pub use patch::{DeltaPatch, apply_state_edits, patch_delta, patch_delta_archive, state_path};
 pub use state::IDENTITY_BYTES;
 
 pub use args::{Icf, Machine, Options};

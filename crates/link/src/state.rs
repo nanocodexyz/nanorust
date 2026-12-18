@@ -8,6 +8,11 @@ pub const IDENTITY_BYTES: usize = 24;
 pub const INPUT_OBJECT: u8 = 0;
 pub const INPUT_OTHER: u8 = 1;
 pub const INPUT_SCRIPT: u8 = 2;
+pub const INPUT_ARCHIVE_OBJ: u8 = 3;
+
+pub fn is_patchable_input(kind: u8) -> bool {
+    kind == INPUT_OBJECT || kind == INPUT_ARCHIVE_OBJ
+}
 
 pub const SYMBOL_DEFINED: u8 = 0;
 pub const SYMBOL_SHARED: u8 = 1;
