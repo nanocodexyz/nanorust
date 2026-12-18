@@ -2,6 +2,7 @@ pub const LIMBS: usize = 4;
 
 pub const BITS: u64 = 256;
 
+#[nanorust::kernel = "u256.add"]
 #[inline]
 pub const fn add(a: [u64; LIMBS], b: [u64; LIMBS]) -> [u64; LIMBS] {
     let mut out = [0u64; LIMBS];
@@ -17,6 +18,7 @@ pub const fn add(a: [u64; LIMBS], b: [u64; LIMBS]) -> [u64; LIMBS] {
     out
 }
 
+#[nanorust::kernel = "u256.sub"]
 #[inline]
 pub const fn sub(a: [u64; LIMBS], b: [u64; LIMBS]) -> [u64; LIMBS] {
     let mut out = [0u64; LIMBS];
@@ -32,6 +34,7 @@ pub const fn sub(a: [u64; LIMBS], b: [u64; LIMBS]) -> [u64; LIMBS] {
     out
 }
 
+#[nanorust::kernel = "u256.mul"]
 #[inline]
 pub const fn mul(a: [u64; LIMBS], b: [u64; LIMBS]) -> [u64; LIMBS] {
     let mut out = [0u64; LIMBS];
@@ -50,6 +53,7 @@ pub const fn mul(a: [u64; LIMBS], b: [u64; LIMBS]) -> [u64; LIMBS] {
     out
 }
 
+#[nanorust::kernel = "u256.lt"]
 #[inline]
 pub const fn lt(a: [u64; LIMBS], b: [u64; LIMBS]) -> bool {
     let mut index = LIMBS;
@@ -62,6 +66,7 @@ pub const fn lt(a: [u64; LIMBS], b: [u64; LIMBS]) -> bool {
     false
 }
 
+#[nanorust::kernel = "u256.eq"]
 #[inline]
 pub const fn eq(a: [u64; LIMBS], b: [u64; LIMBS]) -> bool {
     let mut index = 0;
@@ -74,11 +79,13 @@ pub const fn eq(a: [u64; LIMBS], b: [u64; LIMBS]) -> bool {
     true
 }
 
+#[nanorust::kernel = "u256.is_zero"]
 #[inline]
 pub const fn is_zero(a: [u64; LIMBS]) -> bool {
     eq(a, [0; LIMBS])
 }
 
+#[nanorust::kernel = "u256.shl"]
 #[inline]
 pub const fn shl(a: [u64; LIMBS], shift: u64) -> [u64; LIMBS] {
     let mut out = [0u64; LIMBS];
@@ -100,11 +107,13 @@ pub const fn shl(a: [u64; LIMBS], shift: u64) -> [u64; LIMBS] {
     out
 }
 
+#[nanorust::kernel = "u256.shr"]
 #[inline]
 pub const fn shr(a: [u64; LIMBS], shift: u64) -> [u64; LIMBS] {
     shift_right(a, shift, 0)
 }
 
+#[nanorust::kernel = "u256.sar"]
 #[inline]
 pub const fn sar(a: [u64; LIMBS], shift: u64) -> [u64; LIMBS] {
     let fill = if a[LIMBS - 1] >> 63 == 1 { u64::MAX } else { 0 };
@@ -134,6 +143,7 @@ const fn shift_right(a: [u64; LIMBS], shift: u64, fill: u64) -> [u64; LIMBS] {
     out
 }
 
+#[nanorust::kernel = "u256.div_rem"]
 #[inline]
 pub const fn div_rem(a: [u64; LIMBS], b: [u64; LIMBS]) -> [u64; 2 * LIMBS] {
     let mut out = [0u64; 2 * LIMBS];

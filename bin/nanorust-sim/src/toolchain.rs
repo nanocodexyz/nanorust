@@ -371,35 +371,39 @@ impl Toolchain {
     }
 
     pub fn compile_split(&self, split: Split, dir: &Path, library: &str, binary: &str, build: &Build) -> Result<PathBuf, CompileError> {
+        self.compile_split_named(split, dir, "genlib", library, binary, build)
+    }
+
+    pub fn compile_split_named(
+        &self,
+        split: Split,
+        dir: &Path,
+        crate_name: &str,
+        library: &str,
+        binary: &str,
+        build: &Build,
+    ) -> Result<PathBuf, CompileError> {
         let dir = dir.join(split.name());
         std::fs::create_dir_all(&dir).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
         std::fs::write(dir.join("gen.rs"), self.mutated(split.library, split.optimize, library))
             .map_err(|error| CompileError::Failed(format!("write: {error}")))?;
         std::fs::write(dir.join("main.rs"), self.mutated(split.binary, split.optimize, binary))
             .map_err(|error| CompileError::Failed(format!("write: {error}")))?;
+        let rlib = format!("lib{crate_name}.rlib");
         self.invoke(
             split.library,
             split.optimize,
             build,
             &dir,
-            &["--crate-type", "lib", "--crate-name", "genlib", "-o", "libgenlib.rlib", "gen.rs"],
+            &["--crate-type", "lib", "--crate-name", crate_name, "-o", &rlib, "gen.rs"],
         )?;
+        let extern_arg = format!("{crate_name}={rlib}");
         self.invoke(
             split.binary,
             split.optimize,
             build,
             &dir,
-            &[
-                "--crate-name",
-                "main",
-                "--extern",
-                "genlib=libgenlib.rlib",
-                "-L",
-                ".",
-                "-o",
-                "main",
-                "main.rs",
-            ],
+            &["--crate-name", "main", "--extern", &extern_arg, "-L", ".", "-o", "main", "main.rs"],
         )?;
         Ok(dir.join("main"))
     }

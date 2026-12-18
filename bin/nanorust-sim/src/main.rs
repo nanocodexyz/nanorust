@@ -9,6 +9,7 @@ mod incr;
 mod incr_corpus;
 mod ir;
 mod journalsim;
+mod kernel_decl;
 mod keys;
 mod link_gc;
 mod machine;
@@ -479,7 +480,10 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::RustCrates => programs::check_crates(seed, settings, &mut stats)?,
             Check::Reducer => programs::check_reducer(seed, &mut stats)?,
             Check::IrModules => ir::check::check(seed, &mut stats)?,
-            Check::Native => ir::check::check_native(seed, settings, &mut stats)?,
+            Check::Native => {
+                ir::check::check_native(seed, settings, &mut stats)?;
+                kernel_decl::check(seed, settings, &mut stats)?;
+            }
             Check::Encodings => {
                 simd_verify::check_avx2_encoding(seed, &settings.tools, &mut stats)?;
                 machine::check_encodings(seed, &settings.tools, &mut stats)?;

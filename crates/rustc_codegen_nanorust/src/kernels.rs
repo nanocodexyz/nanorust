@@ -1,20 +1,31 @@
 use crate::lower::{FunctionCx, R};
 use crate::place::{CPlace, CValue};
-use nanorust_ir::{Block, KERNEL_CRATE, Kernel, Lowering, MemFlags, Type};
+use nanorust_ir::{Block, KERNEL_SOURCE, Kernel, Lowering, MemFlags, Type};
+use nanorust_sim_core::{Canary, armed};
 use rustc_abi::ExternAbi;
+use rustc_attr_ir::AttrArgs;
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::Operand;
+use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_middle::util::Providers;
 use rustc_span::def_id::{DefId, LocalDefId};
-use rustc_span::{Spanned, Symbol};
+use rustc_span::{SourceFileHash, Spanned, Symbol};
+use std::cell::RefCell;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const LIMB_BYTES: u64 = 8;
+pub const KERNEL_ATTRIBUTE: [&str; 2] = ["nanorust", "kernel"];
 
 type CrossCrateInlinable = for<'tcx> fn(TyCtxt<'tcx>, LocalDefId) -> bool;
 
 static RUSTC_CROSS_CRATE_INLINABLE: OnceLock<CrossCrateInlinable> = OnceLock::new();
+static FOREIGN_KERNEL_WARNED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static REFERENCE_HASHES: RefCell<Vec<SourceFileHash>> = const { RefCell::new(Vec::new()) };
+}
 
 pub fn provide(providers: &mut Providers) {
     let _ = RUSTC_CROSS_CRATE_INLINABLE.set(providers.queries.cross_crate_inlinable);
@@ -30,14 +41,13 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
 }
 
 pub fn kernel_of(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Kernel> {
-    if tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 || tcx.crate_name(def_id.krate).as_str() != KERNEL_CRATE {
+    if tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 || tcx.def_kind(def_id) != DefKind::Fn {
         return None;
     }
-    if tcx.def_kind(def_id) != DefKind::Fn {
+    let kernel = declared_kernel(tcx, def_id)?;
+    if !armed(Canary::KernelSkipsSourceCheck) && !from_reference_source(tcx, def_id, kernel) {
         return None;
     }
-    let path = tcx.def_path(def_id).to_string_no_crate_verbose();
-    let kernel = Kernel::from_path(path.strip_prefix("::")?)?;
     let info = kernel.info();
     if let Lowering::Expand(expansion) = info.aarch64?
         && !expansion
@@ -120,4 +130,34 @@ pub fn lower_call<'tcx>(
         None => fx.b.trap(),
     }
     Ok(())
+}
+
+fn declared_kernel(tcx: TyCtxt<'_>, def_id: DefId) -> Option<Kernel> {
+    let path = KERNEL_ATTRIBUTE.map(Symbol::intern);
+    let attribute = tcx.tool_attrs(def_id, &path).next()?;
+    let AttrArgs::Eq { expr, .. } = &attribute.args else {
+        return None;
+    };
+    Kernel::from_name(expr.value_as_str()?.as_str())
+}
+
+fn from_reference_source(tcx: TyCtxt<'_>, def_id: DefId, kernel: Kernel) -> bool {
+    let hash = tcx.sess.source_map().lookup_source_file(tcx.def_span(def_id).lo()).src_hash;
+    let reference = REFERENCE_HASHES.with_borrow_mut(|known| {
+        if known.contains(&hash) {
+            return true;
+        }
+        let matches = hash.matches(KERNEL_SOURCE);
+        if matches {
+            known.push(hash);
+        }
+        matches
+    });
+    if !reference && !FOREIGN_KERNEL_WARNED.swap(true, Ordering::Relaxed) {
+        tcx.dcx().warn(format!(
+            "nanorust: `{}` declares kernel {kernel}, but its source is not the kernel crate this backend was built with; compiling it as ordinary code",
+            with_no_trimmed_paths!(tcx.def_path_str(def_id))
+        ));
+    }
+    reference
 }

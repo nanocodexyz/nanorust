@@ -341,6 +341,7 @@ pub enum Canary {
     OptUnrollNarrowsRawTest,
     FoldFunnelIgnoresBound,
     FoldMaskSelectIgnoresFlag,
+    KernelSkipsSourceCheck,
 }
 
 impl Check {
@@ -708,6 +709,7 @@ impl Canary {
         Canary::OptUnrollNarrowsRawTest,
         Canary::FoldFunnelIgnoresBound,
         Canary::FoldMaskSelectIgnoresFlag,
+        Canary::KernelSkipsSourceCheck,
     ];
 
     pub fn name(self) -> &'static str {
@@ -1032,6 +1034,7 @@ impl Canary {
             Canary::OptUnrollNarrowsRawTest => "opt-unroll-narrows-raw-test",
             Canary::FoldFunnelIgnoresBound => "fold-funnel-ignores-bound",
             Canary::FoldMaskSelectIgnoresFlag => "fold-mask-select-ignores-flag",
+            Canary::KernelSkipsSourceCheck => "kernel-skips-source-check",
         }
     }
 
@@ -1241,6 +1244,7 @@ impl Canary {
             | Canary::KernelDivSaturatedDigitLow
             | Canary::KernelDivPowerMaskKeepsBit
             | Canary::KernelDivWordRemainderUnshifted
+            | Canary::KernelSkipsSourceCheck
             | Canary::RegallocEdgeMoveCycle
             | Canary::RegallocRematLiveRangeSplit
             | Canary::AllocatorReloadKeepsClobbered => Check::Native,
@@ -1375,7 +1379,8 @@ impl Canary {
             | Canary::Aarch64ReduceUnsignedAsSigned
             | Canary::Aarch64HeldConstantDropped
             | Canary::Aarch64InlineMoveGrouped
-            | Canary::Aarch64ChainDropsSharedBlock => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            | Canary::Aarch64ChainDropsSharedBlock
+            | Canary::KernelSkipsSourceCheck => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }

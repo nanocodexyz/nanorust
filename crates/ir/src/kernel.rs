@@ -1,7 +1,7 @@
 use crate::types::{Type, named_enum};
 use nanorust_kernels::u256;
 
-pub const KERNEL_CRATE: &str = "nanorust_kernels";
+pub const KERNEL_SOURCE: &str = include_str!("../../kernels/src/u256.rs");
 
 named_enum!(Kernel {
     U256Add = "u256.add",
@@ -30,7 +30,6 @@ pub enum Lowering {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct KernelInfo {
-    pub path: &'static str,
     pub operands: &'static [Type],
     pub results: &'static [Type],
     pub body: Option<&'static str>,
@@ -58,18 +57,17 @@ const QUOTIENT_AND_REMAINDER: &[Type] = &[Type::I64; 2 * u256::LIMBS];
 impl Kernel {
     pub fn info(self) -> KernelInfo {
         let expand = |insts| Some(Lowering::Expand(Expansion { insts, features: &[] }));
-        let (path, operands, results, body, aarch64) = match self {
-            Kernel::U256Add => ("u256::add", WORD_PAIR, WORDS, None, expand(4)),
-            Kernel::U256Sub => ("u256::sub", WORD_PAIR, WORDS, None, expand(4)),
-            Kernel::U256Mul => ("u256::mul", WORD_PAIR, WORDS, None, expand(28)),
-            Kernel::U256Lt => ("u256::lt", WORD_PAIR, FLAG, None, expand(5)),
-            Kernel::U256Eq => ("u256::eq", WORD_PAIR, FLAG, None, expand(5)),
-            Kernel::U256IsZero => ("u256::is_zero", WORDS, FLAG, None, expand(5)),
-            Kernel::U256Shl => ("u256::shl", WORD_AND_AMOUNT, WORDS, None, expand(29)),
-            Kernel::U256Shr => ("u256::shr", WORD_AND_AMOUNT, WORDS, None, expand(29)),
-            Kernel::U256Sar => ("u256::sar", WORD_AND_AMOUNT, WORDS, None, expand(30)),
+        let (operands, results, body, aarch64) = match self {
+            Kernel::U256Add => (WORD_PAIR, WORDS, None, expand(4)),
+            Kernel::U256Sub => (WORD_PAIR, WORDS, None, expand(4)),
+            Kernel::U256Mul => (WORD_PAIR, WORDS, None, expand(28)),
+            Kernel::U256Lt => (WORD_PAIR, FLAG, None, expand(5)),
+            Kernel::U256Eq => (WORD_PAIR, FLAG, None, expand(5)),
+            Kernel::U256IsZero => (WORDS, FLAG, None, expand(5)),
+            Kernel::U256Shl => (WORD_AND_AMOUNT, WORDS, None, expand(29)),
+            Kernel::U256Shr => (WORD_AND_AMOUNT, WORDS, None, expand(29)),
+            Kernel::U256Sar => (WORD_AND_AMOUNT, WORDS, None, expand(30)),
             Kernel::U256DivRem => (
-                "u256::div_rem",
                 WORD_PAIR,
                 QUOTIENT_AND_REMAINDER,
                 Some("__nanorust_kernel_u256_div_rem"),
@@ -77,17 +75,12 @@ impl Kernel {
             ),
         };
         KernelInfo {
-            path,
             operands,
             results,
             body,
             aarch64,
             x86_64: None,
         }
-    }
-
-    pub fn from_path(path: &str) -> Option<Kernel> {
-        Kernel::ALL.iter().copied().find(|kernel| kernel.info().path == path)
     }
 
     pub fn is_shift(self) -> bool {
