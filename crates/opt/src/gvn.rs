@@ -6,7 +6,7 @@ use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 use std::hash::BuildHasher;
 
-pub const AVAILABLE_MAX: usize = 96;
+pub const AVAILABLE_MAX: usize = 256;
 const PHI_PROMOTE_MAX: usize = 24;
 const MEMSET_AVAIL_MAX: usize = 16;
 const MERGE_PREDS_MAX: usize = 8;
@@ -1186,7 +1186,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                         if !is_safe_slot_loc(body, loc) {
                             block_had_trap = true;
                         }
-                        if st.block_writes.len() < 32 {
+                        if st.block_writes.len() < 128 {
                             st.block_writes.push(loc);
                         } else {
                             block_had_unknown = true;
@@ -1279,7 +1279,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                                     offset: base,
                                     size: len as u32,
                                 };
-                                if st.block_writes.len() < 32 {
+                                if st.block_writes.len() < 128 {
                                     st.block_writes.push(dst);
                                 } else {
                                     block_had_unknown = true;
@@ -1395,7 +1395,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                             for arg in body.inst_args(inst) {
                                 let s = memory.slot_of_value(arg);
                                 if s != crate::alias::NO_OWNER && !memory.escaped[s as usize] {
-                                    if st.block_writes.len() < 32 {
+                                    if st.block_writes.len() < 128 {
                                         st.block_writes.push(Loc {
                                             root: crate::alias::Root::Slot(s),
                                             offset: 0,

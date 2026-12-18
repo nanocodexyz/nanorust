@@ -749,7 +749,7 @@ impl Worker {
             .get_or_insert_with(|| nanorust_backend::code_generator(input.context.target));
         let opt = if nanorust_backend::auto_tier() {
             match nanorust_backend::classify_function_tier(&self.mini.mini, FuncId(0)) {
-                nanorust_backend::FunctionTier::Hot => nanorust_backend::OptLevel::Speed,
+                nanorust_backend::FunctionTier::Hot | nanorust_backend::FunctionTier::Warm => nanorust_backend::OptLevel::Speed,
                 nanorust_backend::FunctionTier::Fast => nanorust_backend::OptLevel::None,
             }
         } else {

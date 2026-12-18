@@ -71,6 +71,72 @@ pub fn machine_env() -> MachineEnv {
     }
 }
 
+pub fn machine_env_zmm32() -> MachineEnv {
+    let ints = ALLOCATABLE_GPRS.iter().map(|gpr| gpr_preg(*gpr)).collect();
+    let floats = (0..crate::regs::ZMM_COUNT as u8).map(xmm_preg).collect();
+    MachineEnv {
+        order: [ints, floats],
+        scratch: [None, None],
+    }
+}
+
+pub fn frameless_env_zmm32() -> MachineEnv {
+    let mut env = machine_env_zmm32();
+    env.order[RegClass::Int.index()].push(gpr_preg(Gpr::Rbp));
+    env
+}
+
+fn inst_is_evex_float_safe(inst: &MInst, vreg_classes: &[RegClass], ops: &mut Vec<Operand>) -> bool {
+    match inst {
+        MInst::EvexLoadZmm { .. }
+        | MInst::EvexStoreZmm { .. }
+        | MInst::EvexMovZmm { .. }
+        | MInst::EvexBroadcastI32x4 { .. }
+        | MInst::EvexBroadcastQFromGpr { .. }
+        | MInst::EvexExtractI64x4 { .. }
+        | MInst::EvexInsertI64x4 { .. }
+        | MInst::EvexPackedRR { .. }
+        | MInst::EvexPackedRM { .. }
+        | MInst::EvexRotateImm { .. }
+        | MInst::EvexShiftImm { .. }
+        | MInst::EvexShuffleImm { .. }
+        | MInst::EvexAlignD { .. }
+        | MInst::EvexFma { .. }
+        | MInst::EvexFmaMem { .. }
+        | MInst::EvexTernlog { .. }
+        | MInst::EvexTernlogMem { .. }
+        | MInst::EvexCmpMaskToGpr { .. }
+        | MInst::EvexCmpMaskMemToGpr { .. }
+        | MInst::EvexCmpImmToGpr { .. }
+        | MInst::EvexCmpImmMemToGpr { .. }
+        | MInst::EvexIfma { .. }
+        | MInst::EvexIfmaMem { .. }
+        | MInst::EvexTestMask { .. }
+        | MInst::FloatZero { .. }
+        | MInst::Copy {
+            class: RegClass::Float, ..
+        } => true,
+        _ => {
+            ops.clear();
+            inst.collect_operands(ops);
+            !ops.iter().any(|op| match op.reg {
+                Reg::Virtual(v) => vreg_classes.get(v.index()).copied() == Some(RegClass::Float),
+                Reg::Physical(p) => p.class() == RegClass::Float,
+            })
+        }
+    }
+}
+
+fn can_use_32_zmm(func: &MachFunction<MInst>, features: u64) -> bool {
+    if !crate::lower::has_avx512(features) || !func.insts.iter().any(MInst::uses_zmm) {
+        return false;
+    }
+    let mut ops = Vec::with_capacity(8);
+    func.insts
+        .iter()
+        .all(|inst| inst_is_evex_float_safe(inst, &func.vreg_classes, &mut ops))
+}
+
 pub fn local_machine_env() -> MachineEnv {
     let ints = ALLOCATABLE_GPRS
         .iter()
@@ -1256,6 +1322,7 @@ fn classify_mem_write(
         | MInst::EvexLoadZmm { .. }
         | MInst::EvexMovZmm { .. }
         | MInst::EvexBroadcastI32x4 { .. }
+        | MInst::EvexBroadcastQFromGpr { .. }
         | MInst::EvexExtractI64x4 { .. }
         | MInst::EvexInsertI64x4 { .. }
         | MInst::EvexPackedRR { .. }
@@ -1659,13 +1726,13 @@ fn hoist_loop_invariants(
     param_sret: Option<nanorust_codegen::VReg>,
     has_volatile: bool,
     ps: &mut PeepholeScratch,
-) {
+) -> bool {
     let block_count = func.blocks.len();
     let vreg_count = func.vreg_classes.len();
     ps.block_loop_hdr.clear();
     ps.block_loop_hdr.resize(block_count, BLK_NONE);
     if block_count <= 2 || block_count > 4096 || vreg_count == 0 || func.insts.is_empty() {
-        return;
+        return false;
     }
     build_mach_cfg_and_dom(func, tables, ps);
 
@@ -1687,7 +1754,7 @@ fn hoist_loop_invariants(
         }
     }
     if headers.is_empty() {
-        return;
+        return false;
     }
 
     ps.reset(vreg_count, func.insts.len());
@@ -1779,7 +1846,7 @@ fn hoist_loop_invariants(
         loops.push((header, preheader, body, latches));
     }
     if loops.is_empty() {
-        return;
+        return false;
     }
     loops.sort_unstable_by_key(|(h, _, body, _)| (body.len(), *h));
     for (header, _, body, _) in &loops {
@@ -1795,6 +1862,7 @@ fn hoist_loop_invariants(
     ps.hoist_count.clear();
     ps.hoist_count.resize(block_count, 0);
     let mut total_hoisted = 0usize;
+    let mut any_dedup = false;
 
     for (header, preheader, body, latches) in &loops {
         ps.loop_epoch = ps.loop_epoch.wrapping_add(1);
@@ -1839,8 +1907,49 @@ fn hoist_loop_invariants(
         }
 
         let readonly_loop = !has_any_write && !has_volatile;
-        let mut gpr_budget = 6u32;
+        let mut gpr_budget = 7u32;
         let mut ymm_budget = 10u32;
+        let mut hoisted_leas: Vec<(crate::minst::Amode, nanorust_codegen::VReg)> = Vec::new();
+
+        for &b in body {
+            if func.cold[b as usize] {
+                continue;
+            }
+            let blk = func.blocks[b as usize];
+            for i in blk.insts_start as usize..blk.insts_end as usize {
+                if ps.hoist_dst[i] != BLK_NONE {
+                    continue;
+                }
+                let MInst::Lea {
+                    dst: Reg::Virtual(d),
+                    src: src @ (crate::minst::Amode::Label { .. } | crate::minst::Amode::Slot { .. }),
+                } = func.insts[i]
+                else {
+                    continue;
+                };
+                if ps.defs(d.index()) != 1 {
+                    continue;
+                }
+                if let Some(&(_, canon)) = hoisted_leas.iter().find(|&&(prev, _)| prev == src) {
+                    func.insts[i] = MInst::Copy {
+                        class: RegClass::Int,
+                        dst: Reg::Virtual(d),
+                        src: Reg::Virtual(canon),
+                    };
+                    any_dedup = true;
+                    continue;
+                }
+                if gpr_budget == 0 {
+                    continue;
+                }
+                ps.hoist_dst[i] = *preheader;
+                ps.hoist_count[*preheader as usize] += 1;
+                ps.def_block[d.index()] = *preheader;
+                total_hoisted += 1;
+                gpr_budget -= 1;
+                hoisted_leas.push((src, d));
+            }
+        }
 
         for &b in body {
             let dom_all = latches.iter().all(|&l| mach_dominates(&ps.rpo_pos, &ps.idom, b, l));
@@ -2007,7 +2116,7 @@ fn hoist_loop_invariants(
     }
 
     if total_hoisted == 0 {
-        return;
+        return any_dedup;
     }
 
     ps.hoist_start.clear();
@@ -2061,9 +2170,10 @@ fn hoist_loop_invariants(
         func.blocks[b].insts_end = ps.new_insts.len() as u32;
     }
     std::mem::swap(&mut func.insts, &mut ps.new_insts);
+    any_dedup
 }
 
-fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
+fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &mut PeepholeScratch) {
     let vreg_count = func.vreg_classes.len();
     if vreg_count == 0 || func.insts.len() < 16 {
         return;
@@ -2204,7 +2314,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratc
             live = live.saturating_sub(kills);
         }
 
-        if peak > 16 {
+        if peak > float_regs {
             for _pass in 0..2 {
                 let mut moved = false;
                 for &vi_u32 in &ps.local_seen {
@@ -3109,7 +3219,7 @@ fn sink_backedge_iv_updates(func: &mut MachFunction<MInst>, ps: &mut PeepholeScr
     }
 }
 
-fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &mut PeepholeScratch) {
+fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, float_regs: i32, ps: &mut PeepholeScratch) {
     let vreg_count = func.vreg_classes.len();
     if vreg_count == 0 || func.insts.len() < 8 || ps.block_loop_hdr.len() != func.blocks.len() {
         return;
@@ -3710,9 +3820,9 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &m
                     let net_g = dg - kg;
                     let peak_y = live_ymm + (dy - ky).max(0);
                     let peak_g = live_gpr + (dg - kg).max(0);
-                    let tier = if peak_y > 16 || peak_g > 13 {
+                    let tier = if peak_y > float_regs || peak_g > 13 {
                         3u8
-                    } else if live_ymm >= 14 {
+                    } else if live_ymm >= float_regs - 2 {
                         if net_y < 0 {
                             0u8
                         } else if net_y == 0 {
@@ -3801,7 +3911,7 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &m
                 }
             }
 
-            let ymm_ok = new_peak_ymm <= orig_peak_ymm.max(16) && (orig_peak_ymm <= 16 || new_peak_ymm <= orig_peak_ymm);
+            let ymm_ok = new_peak_ymm <= orig_peak_ymm.max(float_regs) && (orig_peak_ymm <= float_regs || new_peak_ymm <= orig_peak_ymm);
             let gpr_ok = new_peak_gpr <= orig_peak_gpr.max(12) && (orig_peak_gpr <= 12 || new_peak_gpr <= orig_peak_gpr);
             let changed = scheduled.len() == n && scheduled.iter().enumerate().any(|(i, &u)| u as usize != i);
             if changed && ymm_ok && gpr_ok {
@@ -4088,6 +4198,8 @@ struct CompilerSlabs {
     peephole_scratch: PeepholeScratch,
     env: MachineEnv,
     env_frameless: MachineEnv,
+    env_zmm32: MachineEnv,
+    env_zmm32_frameless: MachineEnv,
     local_env: MachineEnv,
     local_env_frameless: MachineEnv,
     allocator: Allocator,
@@ -4105,6 +4217,8 @@ impl CompilerSlabs {
             peephole_scratch: PeepholeScratch::default(),
             env: machine_env(),
             env_frameless: frameless_env(),
+            env_zmm32: machine_env_zmm32(),
+            env_zmm32_frameless: frameless_env_zmm32(),
             local_env: local_machine_env(),
             local_env_frameless: local_frameless_env(),
             allocator: Allocator::new(),
@@ -4262,29 +4376,42 @@ impl Compiler {
                     lowered.has_landing_pads,
                     &mut s.peephole_scratch,
                 );
-                hoist_loop_invariants(
+                if hoist_loop_invariants(
                     &mut lowered.func,
                     &lowered.tables,
                     &lowered.param_noalias,
                     lowered.param_sret,
                     lowered.has_volatile,
                     &mut s.peephole_scratch,
-                );
+                ) {
+                    propagate_ssa_copies(&mut lowered.func, &mut s.peephole_scratch);
+                }
                 mark_simd_slow_paths_cold(&mut lowered.func, &mut s.peephole_scratch);
                 sink_loop_exit_defs(&mut lowered.func, &mut lowered.cold_blocks, &mut s.peephole_scratch);
-                schedule_ymm_pressure(&mut lowered.func, &mut s.peephole_scratch);
+                let zmm32_sched = can_use_32_zmm(&lowered.func, module.func(func).target_features);
+                let float_regs = if zmm32_sched { 32u32 } else { 16u32 };
+                schedule_ymm_pressure(&mut lowered.func, float_regs, &mut s.peephole_scratch);
                 sink_backedge_iv_updates(&mut lowered.func, &mut s.peephole_scratch);
                 preserve_jcc_macro_fusion(&mut lowered.func, &mut s.peephole_scratch);
-                schedule_hot_loops(&mut lowered.func, lowered.has_volatile, &mut s.peephole_scratch);
+                schedule_hot_loops(&mut lowered.func, lowered.has_volatile, float_regs as i32, &mut s.peephole_scratch);
                 preserve_jcc_macro_fusion(&mut lowered.func, &mut s.peephole_scratch);
                 insert_streaming_ymm_prefetches(&mut lowered.func, &mut s.peephole_scratch);
             }
         }
+        let use_zmm32 = !use_local && stencil.is_none() && can_use_32_zmm(&lowered.func, module.func(func).target_features);
         let reserve_rbp = realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer);
         let env = if reserve_rbp {
-            if use_local { &s.local_env } else { &s.env }
+            if use_local {
+                &s.local_env
+            } else if use_zmm32 {
+                &s.env_zmm32
+            } else {
+                &s.env
+            }
         } else if use_local {
             &s.local_env_frameless
+        } else if use_zmm32 {
+            &s.env_zmm32_frameless
         } else {
             &s.env_frameless
         };

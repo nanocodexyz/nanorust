@@ -8,12 +8,14 @@ use std::cell::RefCell;
 #[repr(u8)]
 pub enum FunctionTier {
     Fast = 0,
-    Hot = 1,
+    Warm = 1,
+    Hot = 2,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct AutoTierSummary {
     pub fast_funcs: usize,
+    pub warm_funcs: usize,
     pub hot_funcs: usize,
 }
 
@@ -154,6 +156,24 @@ fn is_kernel_binary_op(op: BinaryOp) -> bool {
 }
 
 #[inline]
+fn body_has_kernel_op(body: &Body) -> bool {
+    for data in &body.insts {
+        match *data {
+            InstData::Vector { .. }
+            | InstData::VectorShift { .. }
+            | InstData::Shuffle { .. }
+            | InstData::X86 { .. }
+            | InstData::Arm { .. } => return true,
+            InstData::Binary { op, args } if is_kernel_binary_op(op) || body.values[args[0].index()].ty == Type::I128 => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+#[inline]
 fn is_inline_helper_callee(module: &Module, id: FuncId) -> bool {
     let idx = id.index();
     if idx >= module.funcs.len() {
@@ -166,7 +186,9 @@ fn is_inline_helper_callee(module: &Module, id: FuncId) -> bool {
     if callee.cold || is_cold_or_glue_symbol(&callee.name) || callee.inline == InlineHint::Never {
         return false;
     }
-    callee.inline == InlineHint::Always || (callee.inline == InlineHint::Hint && cbody.insts.len() <= 64) || cbody.insts.len() <= 32
+    callee.inline == InlineHint::Always
+        || (callee.inline == InlineHint::Hint && cbody.insts.len() <= 64 && body_has_kernel_op(cbody))
+        || (cbody.insts.len() <= 32 && body_has_kernel_op(cbody))
 }
 
 #[inline]
@@ -433,31 +455,53 @@ fn classify_body_with_loops(module: &Module, body: &Body) -> FunctionTier {
             }
         }
 
-        if loop_tailcall || (loop_dispatch && (loop_opaque_calls <= 16 || loop_compute + loop_mem >= 4 * loop_opaque_calls)) {
+        let fn_insts = body.insts.len();
+        if loop_tailcall {
             return FunctionTier::Hot;
+        }
+        if loop_dispatch {
+            if fn_insts <= 3000
+                && loop_insts <= 1000
+                && loop_opaque_calls <= 4
+                && (loop_opaque_calls <= 1 || loop_compute + loop_mem >= 5 * loop_opaque_calls)
+            {
+                return FunctionTier::Hot;
+            }
+            if fn_insts <= 2000 && loop_insts <= 700 && loop_opaque_calls <= 8 {
+                return FunctionTier::Warm;
+            }
+            return FunctionTier::Fast;
         }
         if loop_cold_calls > 0 && loop_opaque_calls == 0 && loop_inline_calls == 0 && loop_kernel_ops == 0 && loop_compute <= 2 {
             return FunctionTier::Fast;
         }
-        let fn_insts = body.insts.len();
         if loop_opaque_calls == 0 {
-            if fn_insts <= 3500 && (loop_inline_calls >= 1 || loop_kernel_ops >= 1 || loop_compute >= 2 || loop_mem >= 3) {
+            if fn_insts <= 2000
+                && ((loop_kernel_ops >= 3 && loop_insts <= 300)
+                    || (loop_kernel_ops >= 2 && loop_insts <= 80)
+                    || (nested_loop && (loop_compute >= 2 || loop_mem >= 2))
+                    || (loop_inline_calls >= 1 && loop_insts <= 180 && (loop_compute >= 1 || loop_kernel_ops >= 1 || loop_mem >= 1)))
+            {
                 return FunctionTier::Hot;
             }
-            if fn_insts <= 6000 && (loop_kernel_ops >= 8 || nested_loop) {
+            if fn_insts <= 6000 && (loop_kernel_ops >= 16 || (nested_loop && loop_kernel_ops >= 6)) {
                 return FunctionTier::Hot;
             }
+            if fn_insts <= 1600 && (loop_inline_calls >= 1 || loop_kernel_ops >= 1 || loop_compute >= 2 || loop_mem >= 3) {
+                return FunctionTier::Warm;
+            }
+            return FunctionTier::Fast;
         }
-        if fn_insts <= 1800
-            && loop_insts <= 500
+        if nested_loop && fn_insts <= 1000 && loop_insts <= 300 && loop_opaque_calls <= 1 && loop_kernel_ops >= 3 {
+            return FunctionTier::Hot;
+        }
+        if fn_insts <= 1200
+            && loop_insts <= 320
             && loop_opaque_calls <= 2
             && ((loop_compute + loop_mem >= 5 * loop_opaque_calls && (loop_kernel_ops >= 2 || loop_compute >= 6))
-                || (nested_loop && loop_opaque_calls == 1 && (loop_kernel_ops >= 1 || loop_compute + loop_mem >= 8)))
+                || (nested_loop && distinct_headers >= 2 && loop_compute >= 4))
         {
-            return FunctionTier::Hot;
-        }
-        if distinct_headers >= 2 && nested_loop && fn_insts <= 1500 && loop_opaque_calls <= 2 && loop_compute >= 4 {
-            return FunctionTier::Hot;
+            return FunctionTier::Warm;
         }
         FunctionTier::Fast
     })
@@ -539,6 +583,7 @@ pub fn summarize_tiers(module: &Module, tiers: &[FunctionTier]) -> AutoTierSumma
         }
         match tier {
             FunctionTier::Fast => summary.fast_funcs += 1,
+            FunctionTier::Warm => summary.warm_funcs += 1,
             FunctionTier::Hot => summary.hot_funcs += 1,
         }
     }
@@ -610,6 +655,20 @@ impl HotOptScratch {
 
 thread_local! {
     static HOT_OPT_SCRATCH: RefCell<HotOptScratch> = const { RefCell::new(HotOptScratch::new()) };
+    static WARM_NOALIAS: RefCell<Vec<Option<u32>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn optimize_warm_function_isolated(module: &Module, orig_idx: usize) -> Body {
+    let mut body = module.funcs[orig_idx].body.as_ref().expect("warm body").clone();
+    WARM_NOALIAS.with(|cell| {
+        let mut noalias = cell.borrow_mut();
+        nanorust_opt::noalias_params_into(module, FuncId::new(orig_idx), &mut noalias);
+        nanorust_opt::run_function_pass(module, &mut body, nanorust_opt::Pass::Fold, &noalias);
+        nanorust_opt::run_function_pass(module, &mut body, nanorust_opt::Pass::Sroa, &noalias);
+        nanorust_opt::run_function_pass(module, &mut body, nanorust_opt::Pass::Cfg, &noalias);
+    });
+    body.resolve_aliases();
+    body
 }
 
 fn clone_const_data_for_mini(data: &Data) -> Data {

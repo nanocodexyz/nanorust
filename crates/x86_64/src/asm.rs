@@ -716,6 +716,9 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Inst::EvexBroadcastI32x4 { dst, src } => {
             write!(f, "vbroadcasti32x4 zmm{}, {}", dst.number(), vector(&src))
         }
+        Inst::EvexBroadcastQFromGpr { dst, src } => {
+            write!(f, "vpbroadcastq zmm{}, {}", dst.number(), gpr(src, Width::W64))
+        }
         Inst::EvexExtractI64x4 { dst, src, imm } => {
             write!(f, "vextracti64x4 ymm{}, zmm{}, {}", dst.number(), src.number(), imm & 1)
         }

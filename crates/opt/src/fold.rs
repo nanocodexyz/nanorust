@@ -954,6 +954,7 @@ struct Folder<'a> {
     uses: Vec<u32>,
     changed: bool,
     cur_term: Option<Inst>,
+    cur_block: nanorust_ir::Block,
 }
 
 thread_local! {
@@ -983,9 +984,11 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
             uses: std::mem::take(uses_buf),
             changed: false,
             cur_term: None,
+            cur_block: body.entry(),
         };
         if body.layout.len() == 1 {
             let block = body.layout[0];
+            folder.cur_block = block;
             let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
@@ -1004,6 +1007,7 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
         }
         crate::cfg::fill_rpo(body, rpo);
         for &block in rpo.iter() {
+            folder.cur_block = block;
             let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
@@ -2736,15 +2740,27 @@ impl Folder<'_> {
                     if sum == 0 {
                         return self.replace(body, inst, inner[0]);
                     }
-                    let k = iconst(body, out, ty, sum);
-                    return self.mutate(
-                        body,
-                        inst,
-                        InstData::Binary {
-                            op: BinaryOp::Iadd,
-                            args: [inner[0], k],
-                        },
-                    );
+                    let keep_iv_step = ty != Type::Ptr
+                        && self.uses.get(body.resolve(a).index()).copied().unwrap_or(0) > 1
+                        && matches!(
+                            body.values[body.resolve(inner[0]).index()].def,
+                            nanorust_ir::ValueDef::Param(pb, _) if pb != self.cur_block
+                        )
+                        && match body.values[body.resolve(a).index()].def {
+                            nanorust_ir::ValueDef::Result(ai, 0) => !out.contains(&ai),
+                            _ => false,
+                        };
+                    if !keep_iv_step {
+                        let k = iconst(body, out, ty, sum);
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Iadd,
+                                args: [inner[0], k],
+                            },
+                        );
+                    }
                 }
                 if op == BinaryOp::Isub {
                     let k = iconst(body, out, ty, c);

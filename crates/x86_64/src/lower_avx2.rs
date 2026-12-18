@@ -7077,6 +7077,84 @@ impl Lower<'_> {
             plan.evex_masks.push(remap_mask_expr(&bm.expr, &remap));
             plan.inst_action[bm.emit_inst.index()] = InstAction::EmitEvexByteMask(mid);
         }
+        if !plan.quads.is_empty() {
+            let mut bcast_pair_used = vec![false; plan.pairs.len()];
+            let mut bcast_val_used = vec![false; body.values.len()];
+            let mut mark_po = |op: PairOperand| match op {
+                PairOperand::Pair(pi) if (pi as usize) < bcast_pair_used.len() => bcast_pair_used[pi as usize] = true,
+                PairOperand::Broadcast(v) => bcast_val_used[body.resolve(v).index()] = true,
+                PairOperand::Assemble(a, b) => {
+                    bcast_val_used[body.resolve(a).index()] = true;
+                    bcast_val_used[body.resolve(b).index()] = true;
+                }
+                _ => {}
+            };
+            for p in &plan.pairs {
+                if p.folded_away {
+                    continue;
+                }
+                match p.kind {
+                    PairKind::Binary { lhs, rhs, .. } | PairKind::PackedImm { lhs, rhs, .. } => {
+                        mark_po(lhs);
+                        mark_po(rhs);
+                    }
+                    PairKind::BinaryConst { src, .. }
+                    | PairKind::ShiftImm { src, .. }
+                    | PairKind::ShiftReg { src, .. }
+                    | PairKind::RotateImm { src, .. }
+                    | PairKind::ShuffleImm { src, .. }
+                    | PairKind::ShuffleBytes { src, .. } => mark_po(src),
+                    PairKind::Pblendvb { a, b, mask } => {
+                        mark_po(a);
+                        mark_po(b);
+                        mark_po(mask);
+                    }
+                    PairKind::Fma { a, b, c, .. } | PairKind::Ternlog { a, b, c, .. } => {
+                        mark_po(a);
+                        mark_po(b);
+                        mark_po(c);
+                    }
+                    _ => {}
+                }
+            }
+            for &act in &plan.inst_action {
+                match act {
+                    InstAction::EmitStore32 { src, .. } => mark_po(src),
+                    InstAction::EmitMovemask { pair_idx, .. } | InstAction::EmitSplitBrif { pair_idx, .. } => {
+                        mark_po(PairOperand::Pair(pair_idx));
+                    }
+                    InstAction::EmitPtestBrif { a, b, .. } => {
+                        mark_po(a);
+                        mark_po(b);
+                    }
+                    _ => {}
+                }
+            }
+            for e in &plan.edge_entries {
+                if let I64EdgeSource::YmmOperand(op) = e.src {
+                    mark_po(op);
+                }
+            }
+            for ii in 0..plan.inst_action.len() {
+                if let InstAction::EmitBroadcast {
+                    pair_idx,
+                    skip_scalar_def: true,
+                } = plan.inst_action[ii]
+                    && (pair_idx as usize) < plan.pairs.len()
+                    && !bcast_pair_used[pair_idx as usize]
+                    && let PairKind::Broadcast { v } = plan.pairs[pair_idx as usize].kind
+                {
+                    let rv = body.resolve(v);
+                    if !bcast_val_used[rv.index()]
+                        && plan.scalar_uses[rv.index()] == 0
+                        && matches!(self.defining(rv), Some(InstData::Splat { lanes: Lanes::I64x2, .. }))
+                    {
+                        plan.pairs[pair_idx as usize].folded_away = true;
+                        plan.inst_action[ii] = InstAction::Skip;
+                    }
+                }
+            }
+        }
     }
 
     fn same_block_call(&self, a: BlockCall, b: BlockCall) -> bool {
@@ -8141,6 +8219,15 @@ impl Lower<'_> {
                 let rv = self.body.resolve(v);
                 if let Some(imm) = self.const_v128_of(rv, 0) {
                     return Ok(self.emit_zmm_const_broadcast(imm));
+                }
+                if let Some(InstData::Splat { lanes: Lanes::I64x2, arg }) = self.defining(rv) {
+                    let scalar = self.get_one(*arg)?;
+                    let z = self.float();
+                    self.push(MInst::EvexBroadcastQFromGpr {
+                        dst: virt(z),
+                        src: virt(scalar),
+                    });
+                    return Ok(z);
                 }
                 let x = self.get_one(rv)?;
                 let y = self.float();

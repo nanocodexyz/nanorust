@@ -361,13 +361,6 @@ impl Lower<'_> {
                 if self.body.resolve(a1[1]) == r0 || self.body.resolve(a1[2]) == r0 {
                     return None;
                 }
-                if self.folded_load_of(a0[1]).is_some()
-                    || self.folded_load_of(a0[2]).is_some()
-                    || self.folded_load_of(a1[1]).is_some()
-                    || self.folded_load_of(a1[2]).is_some()
-                {
-                    return None;
-                }
                 return Some((other, next));
             }
             if self.is_sunk_to_terminator(other, terminator) || self.is_absorbed(other) {
@@ -448,15 +441,6 @@ impl Lower<'_> {
         );
         let (base0_v, src0_v) = if inv0 { (args0[1], args0[2]) } else { (args0[2], args0[1]) };
         let (base1_v, src1_v) = if inv1 { (args1[1], args1[2]) } else { (args1[2], args1[1]) };
-        let base0 = self.get_one(base0_v)?;
-        let src0 = self.get_one(src0_v)?;
-        let base1 = self.get_one(base1_v)?;
-        let src1 = self.get_one(src1_v)?;
-        let dst0 = self.result(inst, 0).one();
-        let dst1 = self.result(s1, 0).one();
-        self.copy(RegClass::Int, dst0, base0);
-        self.copy(RegClass::Int, dst1, base1);
-        let flag = self.emit_icmp(icc, compared)?;
         let w0 = if matches!(ty0, Type::I64 | Type::Ptr) {
             Width::W64
         } else {
@@ -467,6 +451,30 @@ impl Lower<'_> {
         } else {
             Width::W32
         };
+        let load_or_get = |this: &mut Self, v: Value, w: Width| -> Lowered<VReg> {
+            if let Some((offset, addr)) = this.folded_load_of(v) {
+                let src = this.amode(addr, offset)?;
+                let reg = this.int();
+                this.push(MInst::Load {
+                    width: w,
+                    extend: Extend::None,
+                    dst: virt(reg),
+                    src,
+                });
+                Ok(reg)
+            } else {
+                this.get_one(v)
+            }
+        };
+        let base0 = load_or_get(self, base0_v, w0)?;
+        let src0 = load_or_get(self, src0_v, w0)?;
+        let base1 = load_or_get(self, base1_v, w1)?;
+        let src1 = load_or_get(self, src1_v, w1)?;
+        let dst0 = self.result(inst, 0).one();
+        let dst1 = self.result(s1, 0).one();
+        self.copy(RegClass::Int, dst0, base0);
+        self.copy(RegClass::Int, dst1, base1);
+        let flag = self.emit_icmp(icc, compared)?;
         self.push(MInst::Cmov {
             cond: if inv0 { flag.invert() } else { flag },
             width: w0,

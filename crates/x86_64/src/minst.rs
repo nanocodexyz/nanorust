@@ -689,6 +689,10 @@ pub enum MInst {
         dst: Reg,
         src: Amode,
     },
+    EvexBroadcastQFromGpr {
+        dst: Reg,
+        src: Reg,
+    },
     EvexExtractI64x4 {
         dst: Reg,
         src: Reg,
@@ -1164,6 +1168,7 @@ impl MInst {
                 dst.visit(f);
             }
             MInst::EvexMovZmm { dst, src }
+            | MInst::EvexBroadcastQFromGpr { dst, src }
             | MInst::EvexExtractI64x4 { dst, src, .. }
             | MInst::EvexRotateImm { dst, src, .. }
             | MInst::EvexShiftImm { dst, src, .. }
@@ -1382,6 +1387,7 @@ impl MInst {
             | MInst::EvexStoreZmm { .. }
             | MInst::EvexMovZmm { .. }
             | MInst::EvexBroadcastI32x4 { .. }
+            | MInst::EvexBroadcastQFromGpr { .. }
             | MInst::EvexExtractI64x4 { .. }
             | MInst::EvexInsertI64x4 { .. }
             | MInst::EvexPackedRR { .. }
@@ -1563,6 +1569,7 @@ impl MInst {
                 | MInst::EvexStoreZmm { .. }
                 | MInst::EvexMovZmm { .. }
                 | MInst::EvexBroadcastI32x4 { .. }
+                | MInst::EvexBroadcastQFromGpr { .. }
                 | MInst::EvexExtractI64x4 { .. }
                 | MInst::EvexInsertI64x4 { .. }
                 | MInst::EvexPackedRR {
@@ -1644,6 +1651,7 @@ impl MInst {
                 | MInst::EvexStoreZmm { .. }
                 | MInst::EvexMovZmm { .. }
                 | MInst::EvexBroadcastI32x4 { .. }
+                | MInst::EvexBroadcastQFromGpr { .. }
                 | MInst::EvexExtractI64x4 { .. }
                 | MInst::EvexInsertI64x4 { .. }
                 | MInst::EvexPackedRR {
@@ -2142,6 +2150,7 @@ impl MachInst for MInst {
                 dst.push_operands(operands);
             }
             MInst::EvexMovZmm { dst, src }
+            | MInst::EvexBroadcastQFromGpr { dst, src }
             | MInst::EvexExtractI64x4 { dst, src, .. }
             | MInst::EvexRotateImm { dst, src, .. }
             | MInst::EvexShiftImm { dst, src, .. }

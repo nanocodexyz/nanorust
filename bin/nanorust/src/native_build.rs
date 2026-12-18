@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Instant, UNIX_EPOCH};
 
-const MAX_FEATURE_ROUNDS: usize = 64;
+const MAX_FEATURE_ROUNDS: usize = 128;
 const MAX_GRAPH_NODES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,6 +107,7 @@ struct PackageManifest {
     version_workspace: bool,
     build_script: Option<String>,
     build_disabled: bool,
+    links: Option<String>,
     lib_name: Option<String>,
     lib_path: Option<String>,
     lib_proc_macro: bool,
@@ -129,6 +130,7 @@ impl Default for PackageManifest {
             version_workspace: false,
             build_script: None,
             build_disabled: false,
+            links: None,
             lib_name: None,
             lib_path: None,
             lib_proc_macro: false,
@@ -183,6 +185,7 @@ struct ResolvedPackage {
     is_proc_macro: bool,
     bin_targets: Vec<BinTarget>,
     build_script: Option<PathBuf>,
+    links: Option<String>,
     deps: Vec<DepSpec>,
     build_deps: Vec<DepSpec>,
     features_table: BTreeMap<String, Vec<String>>,
@@ -223,6 +226,7 @@ struct ResolvedGraph {
 struct BuildScriptResult {
     cfgs: Vec<(String, Option<String>)>,
     envs: BTreeMap<String, String>,
+    metadata: BTreeMap<String, String>,
     link_libs: Vec<String>,
     link_search: Vec<PathBuf>,
     ran: bool,
@@ -545,7 +549,7 @@ fn host_target_features() -> u64 {
             if std::arch::is_x86_feature_detected!("avx2") {
                 mask |= features::AVX2;
             }
-            if env::var("NANORUST_BMI1").is_ok_and(|v| v == "1") && std::arch::is_x86_feature_detected!("bmi1") {
+            if std::arch::is_x86_feature_detected!("bmi1") {
                 mask |= features::BMI1;
             }
             if std::arch::is_x86_feature_detected!("bmi2") {
@@ -589,6 +593,65 @@ fn apply_host_target_features(module: &mut nanorust_ir::Module) {
     }
     for func in &mut module.funcs {
         func.target_features |= feats;
+    }
+}
+
+fn guard_fast_tier_brif_pending(module: &mut nanorust_ir::Module) {
+    if !auto_tier_enabled() {
+        return;
+    }
+    for func in &mut module.funcs {
+        let Some(body) = func.body.as_mut() else {
+            continue;
+        };
+        let n_blocks = body.blocks.len();
+        for bi in 0..n_blocks {
+            let len = body.blocks[bi].insts.len();
+            if len < 2 {
+                continue;
+            }
+            let brif_inst = body.blocks[bi].insts[len - 1];
+            let prev_inst = body.blocks[bi].insts[len - 2];
+            let nanorust_ir::InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } = body.insts[brif_inst.index()]
+            else {
+                continue;
+            };
+            let prev_res = body.inst_results(prev_inst);
+            if prev_res.is_empty() {
+                continue;
+            }
+            let needs_guard = prev_res
+                .iter()
+                .any(|&r| r != cond || body.block_call_args(then_dest).contains(&r) || body.block_call_args(else_dest).contains(&r));
+            if !needs_guard {
+                continue;
+            }
+            let cond_ty = body.value_type(cond);
+            if !matches!(
+                cond_ty,
+                nanorust_ir::Type::I8 | nanorust_ir::Type::I16 | nanorust_ir::Type::I32 | nanorust_ir::Type::I64
+            ) {
+                continue;
+            }
+            let copy_inst = nanorust_ir::Inst::new(body.insts.len());
+            let copy_val = body.make_value(cond_ty, nanorust_ir::ValueDef::Result(copy_inst, 0));
+            let res_list = body.make_list(&[copy_val]);
+            body.insts.push(nanorust_ir::InstData::Binary {
+                op: nanorust_ir::BinaryOp::Band,
+                args: [cond, cond],
+            });
+            body.results.push(res_list);
+            body.insts[brif_inst.index()] = nanorust_ir::InstData::Brif {
+                cond: copy_val,
+                then_dest,
+                else_dest,
+            };
+            body.blocks[bi].insts.insert(len - 1, copy_inst);
+        }
     }
 }
 
@@ -844,8 +907,10 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         );
     }
 
-    if nodes.iter().any(|n| !n.deps.is_empty()) {
-        let _ = topo_sort_levels(&nodes)?;
+    let topo_levels = topo_sort_levels(&nodes)?;
+    let mut topo_rank: Vec<usize> = vec![0; nodes.len()];
+    for (rank, nid) in topo_levels.into_iter().flatten().enumerate() {
+        topo_rank[nid] = rank;
     }
     let transitive_deps = compute_transitive_deps(&nodes);
 
@@ -862,8 +927,10 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             pkg_idx,
             &packages,
             &pkg_features,
+            &resolved_edges,
             &resolved_build_edges,
             &lib_node_for_pkg,
+            &topo_rank,
             &mut nodes,
             &transitive_deps,
             &mut compiled,
@@ -1274,7 +1341,7 @@ fn compile_unit(
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut key_hasher = Hasher::new();
-    key_hasher.field("v", b"nanorust-native-v11");
+    key_hasher.field("v", b"nanorust-native-v12");
     key_hasher.field("host", host_triple().as_bytes());
     key_hasher.field("target_features", &host_target_features().to_le_bytes());
     key_hasher.field("auto_tier", &[u8::from(auto_tier_enabled())]);
@@ -1304,6 +1371,10 @@ fn compile_unit(
         let rel = path.strip_prefix(&node.manifest_dir).unwrap_or(path);
         key_hasher.field("src_path", rel.to_string_lossy().as_bytes());
         key_hasher.field("src_bytes", text.as_bytes());
+    }
+    for (alias, target) in &node.dep_aliases {
+        key_hasher.field("alias_k", alias.as_bytes());
+        key_hasher.field("alias_v", target.as_bytes());
     }
     for (_, dep_id) in &dep_entries {
         if let Some(du) = compiled[*dep_id].as_ref() {
@@ -1491,6 +1562,7 @@ fn compile_unit(
     }
     sysroot.remap_module_imports(&mut built.module);
     apply_host_target_features(&mut built.module);
+    guard_fast_tier_brif_pending(&mut built.module);
 
     let obj_bytes =
         nanorust_front::patch::compile_object_with_opt(&built.module, true).map_err(|err| fail(format!("codegen failed: {err}")))?;
@@ -1559,8 +1631,10 @@ fn ensure_pkg_build_script(
     pkg_idx: usize,
     packages: &[ResolvedPackage],
     pkg_features: &[BTreeSet<String>],
+    resolved_edges: &[Vec<(String, usize)>],
     resolved_build_edges: &[Vec<(String, usize)>],
     lib_node_for_pkg: &HashMap<usize, usize>,
+    topo_rank: &[usize],
     nodes: &mut [DagNode],
     transitive_deps: &[Vec<usize>],
     compiled: &mut [Option<CompiledUnit>],
@@ -1585,28 +1659,19 @@ fn ensure_pkg_build_script(
         return Ok(());
     }
 
-    let bdep_edges = resolved_build_edges[pkg_idx].clone();
-    let mut bdep_aliases: BTreeMap<String, String> = BTreeMap::new();
-    let mut bdep_all_nids: Vec<usize> = Vec::new();
-    for (dep_key, bpkg) in &bdep_edges {
-        let Some(&bnid) = lib_node_for_pkg.get(bpkg) else {
-            continue;
-        };
-        let alias = dep_key.replace('-', "_");
-        if alias != nodes[bnid].crate_name {
-            bdep_aliases.insert(alias, nodes[bnid].crate_name.clone());
-        }
-        let mut needed = transitive_deps[bnid].clone();
-        needed.push(bnid);
-        for &nid in &needed {
-            let dep_pkg_idx = nodes[nid].pkg_idx;
-            if packages[dep_pkg_idx].build_script.is_some() && !pkg_build_results.contains_key(&dep_pkg_idx) {
+    let mut dep_meta_env: BTreeMap<String, String> = BTreeMap::new();
+    let direct_edges = resolved_edges[pkg_idx].clone();
+    for (_, dep_pkg_idx) in &direct_edges {
+        if let Some(links) = packages[*dep_pkg_idx].links.clone() {
+            if packages[*dep_pkg_idx].build_script.is_some() && !pkg_build_results.contains_key(dep_pkg_idx) {
                 ensure_pkg_build_script(
-                    dep_pkg_idx,
+                    *dep_pkg_idx,
                     packages,
                     pkg_features,
+                    resolved_edges,
                     resolved_build_edges,
                     lib_node_for_pkg,
+                    topo_rank,
                     nodes,
                     transitive_deps,
                     compiled,
@@ -1622,29 +1687,78 @@ fn ensure_pkg_build_script(
                     verbose,
                 )?;
             }
-            if compiled[nid].is_none() {
-                let bs_store = Store::open(&config.store).ok();
-                let unit = compile_unit(
-                    &nodes[nid],
-                    nodes,
-                    &transitive_deps[nid],
-                    compiled,
-                    sysroot,
-                    cache_dir,
-                    bs_store.as_ref(),
-                    jobs,
-                    None,
-                    None,
-                )
-                .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
-                compiled[nid] = Some(unit);
-            }
-            if !bdep_all_nids.contains(&nid) {
-                bdep_all_nids.push(nid);
+            if let Some(dep_res) = pkg_build_results.get(dep_pkg_idx) {
+                let links_upper = links.to_ascii_uppercase().replace('-', "_");
+                for (mk, mv) in &dep_res.metadata {
+                    let key_upper = mk.to_ascii_uppercase().replace('-', "_");
+                    dep_meta_env.insert(format!("DEP_{links_upper}_{key_upper}"), mv.clone());
+                }
             }
         }
     }
-    bdep_all_nids.sort_unstable();
+
+    let bdep_edges = resolved_build_edges[pkg_idx].clone();
+    let mut bdep_aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut bdep_all_nids: Vec<usize> = Vec::new();
+    for (dep_key, bpkg) in &bdep_edges {
+        let Some(&bnid) = lib_node_for_pkg.get(bpkg) else {
+            continue;
+        };
+        let alias = dep_key.replace('-', "_");
+        if alias != nodes[bnid].crate_name {
+            bdep_aliases.insert(alias, nodes[bnid].crate_name.clone());
+        }
+        for &nid in &transitive_deps[bnid] {
+            bdep_all_nids.push(nid);
+        }
+        bdep_all_nids.push(bnid);
+    }
+    bdep_all_nids.sort_unstable_by_key(|&nid| (topo_rank.get(nid).copied().unwrap_or(nid), nid));
+    bdep_all_nids.dedup();
+    for &nid in &bdep_all_nids {
+        let dep_pkg_idx = nodes[nid].pkg_idx;
+        if packages[dep_pkg_idx].build_script.is_some() && !pkg_build_results.contains_key(&dep_pkg_idx) {
+            ensure_pkg_build_script(
+                dep_pkg_idx,
+                packages,
+                pkg_features,
+                resolved_edges,
+                resolved_build_edges,
+                lib_node_for_pkg,
+                topo_rank,
+                nodes,
+                transitive_deps,
+                compiled,
+                pkg_build_results,
+                bs_in_progress,
+                build_scripts_run,
+                sysroot,
+                cache_dir,
+                build_dir,
+                config,
+                release,
+                jobs,
+                verbose,
+            )?;
+        }
+        if compiled[nid].is_none() {
+            let bs_store = Store::open(&config.store).ok();
+            let unit = compile_unit(
+                &nodes[nid],
+                nodes,
+                &transitive_deps[nid],
+                compiled,
+                sysroot,
+                cache_dir,
+                bs_store.as_ref(),
+                jobs,
+                None,
+                None,
+            )
+            .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
+            compiled[nid] = Some(unit);
+        }
+    }
 
     let mut bdep_rlibs: Vec<PathBuf> = Vec::new();
     let mut bdep_recs: Vec<Arc<SharedDepRecord>> = Vec::new();
@@ -1669,6 +1783,7 @@ fn ensure_pkg_build_script(
         &packages[pkg_idx],
         &bs_path,
         &pkg_features[pkg_idx],
+        &dep_meta_env,
         &bdep_recs,
         &bdep_nrx,
         &bdep_hashes,
@@ -1714,6 +1829,7 @@ fn run_native_build_script(
     pkg: &ResolvedPackage,
     bs_path: &Path,
     active_features: &BTreeSet<String>,
+    dep_meta_env: &BTreeMap<String, String>,
     bdep_recs: &[Arc<SharedDepRecord>],
     bdep_nrx: &[&'static [u8]],
     bdep_hashes: &[String],
@@ -1729,14 +1845,25 @@ fn run_native_build_script(
 ) -> Result<BuildScriptResult, String> {
     let source = fs::read_to_string(bs_path).map_err(|e| format!("read {}: {e}", bs_path.display()))?;
     let mut kh = Hasher::new();
-    kh.field("v", b"nanorust-native-bs-v3");
+    kh.field("v", b"nanorust-native-bs-v4");
     kh.field("pkg", pkg.name.as_bytes());
     kh.field("ver", pkg.version.as_bytes());
     kh.field("edition", format!("{:?}", pkg.edition).as_bytes());
     kh.field("release", &[u8::from(release)]);
+    if let Some(links) = &pkg.links {
+        kh.field("links", links.as_bytes());
+    }
     kh.field("src", source.as_bytes());
     for f in active_features {
         kh.field("feat", f.as_bytes());
+    }
+    for (mk, mv) in dep_meta_env {
+        kh.field("dep_meta_k", mk.as_bytes());
+        kh.field("dep_meta_v", mv.as_bytes());
+    }
+    for (ak, av) in bdep_aliases {
+        kh.field("balias_k", ak.as_bytes());
+        kh.field("balias_v", av.as_bytes());
     }
     for bh in bdep_hashes {
         kh.field("bdep", bh.as_bytes());
@@ -1758,7 +1885,12 @@ fn run_native_build_script(
 
     let bs_bin = pkg_build_dir.join("build-script-build");
     if !bs_bin.is_file() {
-        let cfg = default_host_cfg();
+        let mut cfg = default_host_cfg();
+        for feat in active_features {
+            cfg.push(("feature".to_string(), Some(feat.clone())));
+        }
+        cfg.sort();
+        cfg.dedup();
         let mut env_vars = BTreeMap::new();
         env_vars.insert("CARGO_MANIFEST_DIR".to_string(), pkg.dir.to_string_lossy().into_owned());
         env_vars.insert("CARGO_PKG_NAME".to_string(), pkg.name.clone());
@@ -1847,6 +1979,7 @@ fn run_native_build_script(
         wrap_void_main_for_bin(&mut built.module);
         sysroot.remap_module_imports(&mut built.module);
         apply_host_target_features(&mut built.module);
+        guard_fast_tier_brif_pending(&mut built.module);
         let obj =
             nanorust_front::patch::compile_object(&built.module).map_err(|e| format!("build.rs {} codegen: {e}", bs_path.display()))?;
         let obj_path = pkg_build_dir.join("build_script_build.o");
@@ -1903,6 +2036,12 @@ fn run_native_build_script(
     for (k, vals) in cfg_env {
         cmd.env(k, vals.join(","));
     }
+    if let Some(links) = &pkg.links {
+        cmd.env("CARGO_MANIFEST_LINKS", links);
+    }
+    for (mk, mv) in dep_meta_env {
+        cmd.env(mk, mv);
+    }
     for feat in active_features {
         let key_name = format!("CARGO_FEATURE_{}", feat.to_ascii_uppercase().replace('-', "_"));
         cmd.env(key_name, "1");
@@ -1928,10 +2067,10 @@ fn parse_build_script_stdout(stdout: &str, out_dir: &Path) -> BuildScriptResult 
     let mut res = BuildScriptResult::default();
     res.envs.insert("OUT_DIR".to_string(), out_dir.to_string_lossy().into_owned());
     for line in stdout.lines() {
-        let rest = if let Some(r) = line.strip_prefix("cargo::") {
-            r
+        let (is_modern, rest) = if let Some(r) = line.strip_prefix("cargo::") {
+            (true, r)
         } else if let Some(r) = line.strip_prefix("cargo:") {
-            r
+            (false, r)
         } else {
             continue;
         };
@@ -1971,6 +2110,25 @@ fn parse_build_script_stdout(stdout: &str, out_dir: &Path) -> BuildScriptResult 
             let path = raw_path.trim();
             if !path.is_empty() && !(cfg!(target_os = "linux") && kind_spec == "framework") {
                 res.link_search.push(PathBuf::from(path));
+            }
+        } else if is_modern {
+            if let Some(meta_raw) = rest.strip_prefix("metadata=")
+                && let Some((k, v)) = meta_raw.split_once('=')
+            {
+                let key = k.trim();
+                if !key.is_empty() {
+                    res.metadata.insert(key.to_string(), v.to_string());
+                }
+            }
+        } else if !rest.starts_with("rustc-")
+            && !rest.starts_with("rerun-")
+            && !rest.starts_with("warning=")
+            && !rest.starts_with("error=")
+            && let Some((k, v)) = rest.split_once('=')
+        {
+            let key = k.trim();
+            if !key.is_empty() {
+                res.metadata.insert(key.to_string(), v.to_string());
             }
         }
     }
@@ -3464,6 +3622,7 @@ fn resolve_package(
         is_proc_macro: pm.lib_proc_macro,
         bin_targets,
         build_script,
+        links: pm.links,
         deps: pm.deps,
         build_deps: pm.build_deps,
         features_table: pm.features,
@@ -3621,6 +3780,9 @@ fn resolve_workspace_graph(opts: &NativeOpts, manifest_file: &Path, cwd: &Path, 
         let mut changed = false;
         let active_snap: Vec<usize> = active_pkgs.iter().copied().collect();
         for pkg_idx in active_snap {
+            if packages[pkg_idx].is_proc_macro {
+                continue;
+            }
             if expand_local_features_full(
                 &packages[pkg_idx],
                 &mut pkg_features[pkg_idx],
@@ -4914,7 +5076,17 @@ fn merge_dep_spec_into(dst: &mut DepSpec, src: DepSpec) {
     }
     dst.workspace = dst.workspace || src.workspace;
     dst.optional = dst.optional && src.optional;
-    dst.default_features = match (dst.default_features, src.default_features) {
+    let dst_df = if dst.workspace {
+        dst.default_features
+    } else {
+        Some(dst.effective_default_features())
+    };
+    let src_df = if src.workspace {
+        src.default_features
+    } else {
+        Some(src.default_features.unwrap_or(true))
+    };
+    dst.default_features = match (dst_df, src_df) {
         (Some(true), _) | (_, Some(true)) => Some(true),
         (Some(false), _) | (_, Some(false)) => Some(false),
         (None, None) => None,
@@ -5288,6 +5460,11 @@ fn parse_package_manifest(text: &str) -> PackageManifest {
                     (Some("autobins"), None) if v.trim() == "false" => {
                         pm.autobins = false;
                     }
+                    (Some("links"), None) => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            pm.links = Some(s);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -5297,6 +5474,7 @@ fn parse_package_manifest(text: &str) -> PackageManifest {
                     "name" => pm.lib_name = unquote_toml_str(v),
                     "path" => pm.lib_path = unquote_toml_str(v),
                     "proc-macro" | "proc_macro" => pm.lib_proc_macro = v.trim() == "true",
+                    "crate-type" | "crate_type" if v.contains("proc-macro") => pm.lib_proc_macro = true,
                     _ => {}
                 }
             }
@@ -6536,8 +6714,12 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
         let s_addr = b.binary(BinaryOp::Iadd, src, iv_p);
         let d_addr = b.binary(BinaryOp::Iadd, dst, iv_p);
+        let vbyte = MemFlags {
+            align_log2: 0,
+            volatile: true,
+        };
         let byte = b.load(Type::I8, MemFlags::aligned(1), s_addr, 0);
-        b.store(MemFlags::aligned(1), byte, d_addr, 0);
+        b.store(vbyte, byte, d_addr, 0);
         let next_i = b.binary(BinaryOp::Iadd, iv, one);
         b.def_var(i_var, next_i);
         b.jump(loop_bb, &[]);
@@ -6586,8 +6768,12 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
         let s_addr = b.binary(BinaryOp::Iadd, src, iv_p);
         let d_addr = b.binary(BinaryOp::Iadd, dst, iv_p);
+        let vbyte = MemFlags {
+            align_log2: 0,
+            volatile: true,
+        };
         let byte = b.load(Type::I8, MemFlags::aligned(1), s_addr, 0);
-        b.store(MemFlags::aligned(1), byte, d_addr, 0);
+        b.store(vbyte, byte, d_addr, 0);
         let next_i = b.binary(BinaryOp::Iadd, iv, one);
         b.def_var(i_var, next_i);
         b.jump(fwd_loop, &[]);
@@ -6605,7 +6791,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         let s_addr2 = b.binary(BinaryOp::Iadd, src, idx_p);
         let d_addr2 = b.binary(BinaryOp::Iadd, dst, idx_p);
         let byte2 = b.load(Type::I8, MemFlags::aligned(1), s_addr2, 0);
-        b.store(MemFlags::aligned(1), byte2, d_addr2, 0);
+        b.store(vbyte, byte2, d_addr2, 0);
         b.def_var(i_var, idx);
         b.jump(bwd_loop, &[]);
 
@@ -6645,7 +6831,15 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         b.switch_to_block(body_bb);
         let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
         let d_addr = b.binary(BinaryOp::Iadd, dst, iv_p);
-        b.store(MemFlags::aligned(1), byte, d_addr, 0);
+        b.store(
+            MemFlags {
+                align_log2: 0,
+                volatile: true,
+            },
+            byte,
+            d_addr,
+            0,
+        );
         let next_i = b.binary(BinaryOp::Iadd, iv, one);
         b.def_var(i_var, next_i);
         b.jump(loop_bb, &[]);
@@ -7253,8 +7447,10 @@ fn run_native_tests(
                 harness.push_str("}\n");
             }
             let mut dep_ids: Vec<usize> = Vec::new();
+            let mut dep_aliases: BTreeMap<String, String> = BTreeMap::new();
             if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
                 dep_ids.extend_from_slice(&transitive_deps[own_lib]);
+                dep_aliases = nodes[own_lib].dep_aliases.clone();
                 if extra_lib_dep.is_some() {
                     dep_ids.push(own_lib);
                 }
@@ -7277,12 +7473,16 @@ fn run_native_tests(
             let mut dep_rlibs: Vec<PathBuf> = Vec::new();
             let mut dep_objs: Vec<PathBuf> = Vec::new();
             let mut kh = Hasher::new();
-            kh.field("v", b"nanorust-native-test-obj-v2");
+            kh.field("v", b"nanorust-native-test-obj-v3");
             kh.field("suite", suite_name.as_bytes());
             kh.field("standalone", &[u8::from(sysroot.standalone)]);
             kh.field("release", &[u8::from(opts.release)]);
             kh.field("edition", &[pkg.edition as u8]);
             kh.field("harness", harness.as_bytes());
+            for (ak, av) in &dep_aliases {
+                kh.field("alias_k", ak.as_bytes());
+                kh.field("alias_v", av.as_bytes());
+            }
             for &did in &dep_ids {
                 if let Some(du) = compiled[did].as_ref() {
                     kh.field("dep", du.nrx_hash.as_bytes());
@@ -7321,15 +7521,20 @@ fn run_native_tests(
                     include_pub_roots: false,
                     roots: Vec::new(),
                 };
-                let (mut built, _) =
+                let (mut built, _) = if dep_aliases.is_empty() {
                     build_crate_with_deps_timed_cached_lazy(root_sf, &mut load, deps, cold_cfg, true, None, Some(&test_lazy))
-                        .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?;
+                        .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?
+                } else {
+                    build_crate_with_deps_timed_aliases(root_sf, &mut load, deps, cold_cfg, &dep_aliases, true)
+                        .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?
+                };
                 if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
                     return Err(format!("test suite '{suite_name}': {}", format_refusal_summary(&built)));
                 }
                 wrap_void_main_for_bin(&mut built.module);
                 sysroot.remap_module_imports(&mut built.module);
                 apply_host_target_features(&mut built.module);
+                guard_fast_tier_brif_pending(&mut built.module);
                 let obj = nanorust_front::patch::compile_object_with_opt(&built.module, true)
                     .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
                 write_atomic(&obj_path, &obj, 0o644)?;

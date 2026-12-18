@@ -1489,6 +1489,10 @@ pub enum Inst {
         dst: Xmm,
         src: Mem,
     },
+    EvexBroadcastQFromGpr {
+        dst: Xmm,
+        src: Gpr,
+    },
     EvexExtractI64x4 {
         dst: Xmm,
         src: Xmm,
@@ -1801,6 +1805,7 @@ impl Inst {
                 | Inst::EvexStoreZmm { .. }
                 | Inst::EvexMovZmm { .. }
                 | Inst::EvexBroadcastI32x4 { .. }
+                | Inst::EvexBroadcastQFromGpr { .. }
                 | Inst::EvexExtractI64x4 { .. }
                 | Inst::EvexInsertI64x4 { .. }
                 | Inst::EvexPackedRR {

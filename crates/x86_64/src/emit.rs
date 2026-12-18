@@ -928,6 +928,7 @@ impl Mirrors {
             | MInst::EvexLoadZmm { dst: Reg::Physical(d), .. }
             | MInst::EvexMovZmm { dst: Reg::Physical(d), .. }
             | MInst::EvexBroadcastI32x4 { dst: Reg::Physical(d), .. }
+            | MInst::EvexBroadcastQFromGpr { dst: Reg::Physical(d), .. }
             | MInst::EvexExtractI64x4 { dst: Reg::Physical(d), .. }
             | MInst::EvexInsertI64x4 { dst: Reg::Physical(d), .. }
             | MInst::EvexPackedRR { dst: Reg::Physical(d), .. }
@@ -8510,6 +8511,7 @@ fn inst_preserves_flags(inst: &Inst) -> bool {
             | Inst::EvexStoreZmm { .. }
             | Inst::EvexMovZmm { .. }
             | Inst::EvexBroadcastI32x4 { .. }
+            | Inst::EvexBroadcastQFromGpr { .. }
             | Inst::EvexExtractI64x4 { .. }
             | Inst::EvexInsertI64x4 { .. }
             | Inst::EvexPackedRR { .. }
@@ -9543,7 +9545,15 @@ impl Emitter<'_> {
                     if mirrors.as_deref().is_some_and(|m| m.zeroed.contains(to_p)) {
                         return;
                     }
-                    if self.uses_ymm {
+                    if self.uses_zmm {
+                        self.put(Inst::EvexPackedRR {
+                            op: crate::inst::EvexPackedOp::Vpxord,
+                            width: crate::inst::EvexWidth::W512,
+                            dst: preg_xmm(to_p),
+                            src1: preg_xmm(to_p),
+                            src2: preg_xmm(to_p),
+                        });
+                    } else if self.uses_ymm {
                         self.put(Inst::VexPackedRR {
                             op: crate::inst::VexPackedOp::Vpxor,
                             wide: false,
@@ -11177,6 +11187,12 @@ impl Emitter<'_> {
                 let src = self.mem(&src);
                 self.put(Inst::EvexBroadcastI32x4 { dst: xmm(dst), src });
             }
+            MInst::EvexBroadcastQFromGpr { dst, src } => {
+                self.put(Inst::EvexBroadcastQFromGpr {
+                    dst: xmm(dst),
+                    src: gpr(src),
+                });
+            }
             MInst::EvexExtractI64x4 { dst, src, imm } => self.put(Inst::EvexExtractI64x4 {
                 dst: xmm(dst),
                 src: xmm(src),
@@ -11465,7 +11481,15 @@ impl Emitter<'_> {
                 self.put(Inst::TlsGd { symbol, get_addr });
             }
             MInst::FloatZero { dst } => {
-                if self.uses_ymm {
+                if self.uses_zmm {
+                    self.put(Inst::EvexPackedRR {
+                        op: crate::inst::EvexPackedOp::Vpxord,
+                        width: crate::inst::EvexWidth::W512,
+                        dst: xmm(dst),
+                        src1: xmm(dst),
+                        src2: xmm(dst),
+                    });
+                } else if self.uses_ymm {
                     self.put(Inst::VexPackedRR {
                         op: crate::inst::VexPackedOp::Vpxor,
                         wide: false,
@@ -12788,7 +12812,7 @@ fn compute_ymm_dirty(
         scratch.ymm_dirty_out[bi] = scratch.ymm_gen[bi] || (scratch.ymm_dirty_in[bi] && !scratch.ymm_kill[bi]);
     }
     let mut tm_dirty = false;
-    if !scratch.tm_tail_jump.is_empty() {
+    if scratch.tm_tail_jump.len() == count {
         for bi in 0..count {
             if scratch.tm_tail_jump[bi].0 != BLOCK_NONE && (scratch.ymm_dirty_in[bi] || scratch.ymm_gen[bi]) {
                 tm_dirty = true;

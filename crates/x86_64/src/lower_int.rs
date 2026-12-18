@@ -3560,23 +3560,34 @@ impl Lower<'_> {
                 src2: virt(acc_reg),
             });
         }
-        let a_reg = self.float();
-        let a_mem = self.amode(batch.a_addr, batch.a_off)?;
-        match batch.width {
-            EvexWidth::W512 => self.push(MInst::EvexLoadZmm {
-                dst: virt(a_reg),
-                src: a_mem,
-                fp: false,
-            }),
-            EvexWidth::W256 => self.push(MInst::VexLoadDquYmm {
-                dst: virt(a_reg),
-                src: a_mem,
-            }),
-            EvexWidth::W128 => self.push(MInst::VectorLoad {
-                dst: virt(a_reg),
-                src: a_mem,
-            }),
-        }
+        let a_addr_res = self.body.resolve(batch.a_addr);
+        let dst_addr_res = self.body.resolve(batch.dst_addr);
+        let cur_idx = self.current_inst_index();
+        let cached_a = self.s.ifma_a_cache.and_then(|(ca, co, cw, creg, prev_idx)| {
+            if ca == a_addr_res && co == batch.a_off && cw == batch.width && prev_idx < cur_idx {
+                let insts = self.block_insts();
+                let clean = insts[prev_idx + 1..cur_idx].iter().all(|&mid| self.is_absorbed(mid));
+                if clean { Some(creg) } else { None }
+            } else {
+                None
+            }
+        });
+        let a_reg = if let Some(creg) = cached_a {
+            creg
+        } else {
+            let r = self.float();
+            let a_mem = self.amode(batch.a_addr, batch.a_off)?;
+            match batch.width {
+                EvexWidth::W512 => self.push(MInst::EvexLoadZmm {
+                    dst: virt(r),
+                    src: a_mem,
+                    fp: false,
+                }),
+                EvexWidth::W256 => self.push(MInst::VexLoadDquYmm { dst: virt(r), src: a_mem }),
+                EvexWidth::W128 => self.push(MInst::VectorLoad { dst: virt(r), src: a_mem }),
+            }
+            r
+        };
         let b_mem = self.amode(batch.b_addr, batch.b_off)?;
         self.push(MInst::EvexIfmaMem {
             op: batch.op,
@@ -3600,6 +3611,16 @@ impl Lower<'_> {
                 src: virt(acc_reg),
                 dst: dst_mem,
             }),
+        }
+        let disjoint_dst_a = a_addr_res != dst_addr_res
+            && (self.s.param_noalias.iter().any(|&(p, _)| {
+                matches!(self.s.vals[dst_addr_res.index()], Some(Vals::One(dv)) if dv == p)
+                    || matches!(self.s.vals[a_addr_res.index()], Some(Vals::One(av)) if av == p)
+            }));
+        if disjoint_dst_a {
+            self.s.ifma_a_cache = Some((a_addr_res, batch.a_off, batch.width, a_reg, cur_idx));
+        } else {
+            self.s.ifma_a_cache = None;
         }
         Ok(true)
     }

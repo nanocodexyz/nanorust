@@ -428,7 +428,7 @@ pub fn caller_saved() -> PRegSet {
     for gpr in CALLER_SAVED_GPRS {
         set.insert(gpr_preg(gpr));
     }
-    for number in 0..XMM_COUNT {
+    for number in 0..crate::regs::ZMM_COUNT as u8 {
         set.insert(xmm_preg(number));
     }
     set
@@ -625,6 +625,7 @@ pub struct LowerScratch {
     pub(crate) switch_targets: Vec<(u32, u32)>,
     pub(crate) rmw_stores: Vec<(u32, crate::inst::AluOp, Value)>,
     pub(crate) dual_select_skip: Option<Inst>,
+    pub(crate) ifma_a_cache: Option<(Value, i32, crate::inst::EvexWidth, VReg, usize)>,
     pub(crate) coalesced_stores: Vec<(u32, i32, u8, i32)>,
     pub constants: Vec<u128>,
     pub constants256: Vec<u128>,
@@ -1028,6 +1029,8 @@ impl<'a> Lower<'a> {
                         arg,
                     } = body.insts[splat_inst.index()]
                     && (lower.s.inst_flags[splat_inst.index()] & INST_ABSORBED) == 0
+                    && !lower.avx2_owns_inst(inst)
+                    && !lower.avx2_owns_inst(splat_inst)
                     && !matches!(lower.defining(arg), Some(InstData::Iconst { .. }))
                 {
                     lower.s.inst_flags[splat_inst.index()] |= INST_ABSORBED;
@@ -1504,7 +1507,8 @@ impl<'a> Lower<'a> {
         }
         if lower.features & nanorust_ir::features::BMI1 != 0 {
             for &block in &body.layout {
-                for &inst in &body.blocks[block.index()].insts {
+                let blk_insts = &body.blocks[block.index()].insts;
+                for (inst_pos, &inst) in blk_insts.iter().enumerate() {
                     if (lower.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
                         continue;
                     }
@@ -1516,6 +1520,9 @@ impl<'a> Lower<'a> {
                         continue;
                     };
                     let res_val = body.inst_results(inst)[0];
+                    if (lower.s.val_flags[body.resolve(res_val).index()] & VAL_PLAN_OPERAND) != 0 {
+                        continue;
+                    }
                     let ty = lower.value_type(res_val);
                     if !matches!(ty, Type::I32 | Type::I64) {
                         continue;
@@ -1532,8 +1539,7 @@ impl<'a> Lower<'a> {
                         let ValueDef::Result(b_inst, 0) = body.values[rv.index()].def else {
                             return None;
                         };
-                        if (lower.s.inst_flags[b_inst.index()] & INST_ABSORBED) != 0 || !body.blocks[block.index()].insts.contains(&b_inst)
-                        {
+                        if (lower.s.inst_flags[b_inst.index()] & INST_ABSORBED) != 0 || !blk_insts[..inst_pos].contains(&b_inst) {
                             return None;
                         }
                         let inner = match body.insts[b_inst.index()] {
@@ -1551,10 +1557,26 @@ impl<'a> Lower<'a> {
                             } if lower.const_of(xargs[0]) == Some(all_ones) => Some(xargs[1]),
                             _ => None,
                         };
-                        inner.filter(|&x| lower.folded_load_of(x).is_none()).map(|_| b_inst)
+                        inner.map(|_| b_inst)
+                    };
+                    let likely_load = |val: Value| -> bool {
+                        let rv = body.resolve(val);
+                        if lower.use_count(rv) != 1 {
+                            return false;
+                        }
+                        let ValueDef::Result(li, 0) = body.values[rv.index()].def else {
+                            return false;
+                        };
+                        matches!(
+                            body.insts[li.index()],
+                            InstData::Load {
+                                flags: nanorust_ir::MemFlags { volatile: false, .. },
+                                ..
+                            }
+                        ) && blk_insts[..inst_pos].contains(&li)
                     };
                     let chosen = if let Some(b1) = bnot_candidate(args[1])
-                        && lower.folded_load_of(args[0]).is_some()
+                        && likely_load(args[0])
                     {
                         Some(b1)
                     } else if let Some(b0) = bnot_candidate(args[0]) {
@@ -3039,6 +3061,7 @@ impl<'a> Lower<'a> {
         self.s.coalesced_zero_fills.clear();
         self.s.muladd_rows.clear();
         self.s.ifma_batches.clear();
+        self.s.ifma_a_cache = None;
         if !self.fast {
             if has_adx(self.features) && insts.len() >= 12 {
                 self.detect_muladd_rows(insts);
@@ -3234,6 +3257,17 @@ impl<'a> Lower<'a> {
             .map(|&(_, off, size, imm)| (off, size, imm))
     }
 
+    #[inline]
+    fn avx2_owns_inst(&self, inst: Inst) -> bool {
+        self.s.avx2.active
+            && self
+                .s
+                .avx2
+                .inst_action
+                .get(inst.index())
+                .is_some_and(|&a| a != crate::lower_avx2::InstAction::Normal)
+    }
+
     fn detect_coalesced_stores(&mut self, insts: &[Inst]) {
         if insts.len() < 2 {
             return;
@@ -3241,7 +3275,7 @@ impl<'a> Lower<'a> {
         let mut i = 0usize;
         while i + 1 < insts.len() {
             let first_inst = insts[i];
-            if (self.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 {
+            if (self.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 || self.avx2_owns_inst(first_inst) {
                 i += 1;
                 continue;
             }
@@ -3283,6 +3317,9 @@ impl<'a> Lower<'a> {
             for &second_inst in &insts[i + 1..limit] {
                 if (self.s.inst_flags[second_inst.index()] & INST_ABSORBED) != 0 {
                     continue;
+                }
+                if self.avx2_owns_inst(second_inst) {
+                    break;
                 }
                 match self.body.insts[second_inst.index()] {
                     InstData::Store {
@@ -3377,7 +3414,7 @@ impl<'a> Lower<'a> {
             else {
                 continue;
             };
-            if store_flags.volatile {
+            if store_flags.volatile || self.avx2_owns_inst(store_inst) {
                 continue;
             }
             let val_res = self.body.resolve(val);
@@ -3387,7 +3424,7 @@ impl<'a> Lower<'a> {
             let ValueDef::Result(alu_inst, 0) = self.body.values[val_res.index()].def else {
                 continue;
             };
-            if (self.s.inst_flags[alu_inst.index()] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 {
+            if (self.s.inst_flags[alu_inst.index()] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 || self.avx2_owns_inst(alu_inst) {
                 continue;
             }
             let InstData::Binary { op, args: alu_args } = self.body.insts[alu_inst.index()] else {
@@ -3418,7 +3455,13 @@ impl<'a> Lower<'a> {
             let mut found = None;
             for &(cand_load, rhs) in &candidates[..candidate_count] {
                 let load_res = self.body.resolve(cand_load);
-                if load_res == self.body.resolve(rhs) {
+                let rhs_res = self.body.resolve(rhs);
+                if load_res == rhs_res {
+                    continue;
+                }
+                if let ValueDef::Result(rhs_inst, 0) = self.body.values[rhs_res.index()].def
+                    && (self.s.inst_flags[rhs_inst.index()] & INST_ABSORBED) != 0
+                {
                     continue;
                 }
                 if self.use_count(load_res) != 1 || (self.s.val_flags[load_res.index()] & VAL_PLAN_OPERAND) != 0 {
@@ -3427,7 +3470,7 @@ impl<'a> Lower<'a> {
                 let ValueDef::Result(load_inst, 0) = self.body.values[load_res.index()].def else {
                     continue;
                 };
-                if (self.s.inst_flags[load_inst.index()] & INST_ABSORBED) != 0 {
+                if (self.s.inst_flags[load_inst.index()] & INST_ABSORBED) != 0 || self.avx2_owns_inst(load_inst) {
                     continue;
                 }
                 let InstData::Load {
@@ -3511,7 +3554,7 @@ impl<'a> Lower<'a> {
         let mut pos = 0usize;
         while pos + 3 < insts.len() {
             let first_inst = insts[pos];
-            if (self.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 {
+            if (self.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 || self.avx2_owns_inst(first_inst) {
                 pos += 1;
                 continue;
             }
@@ -3542,6 +3585,9 @@ impl<'a> Lower<'a> {
                 if (self.s.inst_flags[ci.index()] & INST_ABSORBED) != 0 {
                     cursor += 1;
                     continue;
+                }
+                if self.avx2_owns_inst(ci) {
+                    break;
                 }
                 match self.body.insts[ci.index()] {
                     InstData::Store {
@@ -3676,7 +3722,7 @@ impl<'a> Lower<'a> {
         let mut pos = 0usize;
         while pos + 3 < insts.len() {
             let first_inst = insts[pos];
-            if (self.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 {
+            if (self.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 || self.avx2_owns_inst(first_inst) {
                 pos += 1;
                 continue;
             }
@@ -3741,6 +3787,7 @@ impl<'a> Lower<'a> {
                         let (lk, lid, ltot) = self.resolve_copy_base(laddr, loff);
                         if !loads_closed
                             && lsz != 0
+                            && !self.avx2_owns_inst(cur_inst)
                             && self.use_count(lres) == 1
                             && (self.s.val_flags[lres.index()] & VAL_PLAN_OPERAND) == 0
                             && lk == src_kind
@@ -3768,6 +3815,7 @@ impl<'a> Lower<'a> {
                         flags: sflags,
                     } => {
                         if sflags.volatile
+                            || self.avx2_owns_inst(cur_inst)
                             || self.rmw_store_of(cur_inst).is_some()
                             || self.coalesced_store_of(cur_inst).is_some()
                             || self.coalesced_zero_fill_of(cur_inst).is_some()
@@ -3959,7 +4007,10 @@ impl<'a> Lower<'a> {
         let InstData::Load { ty, flags, .. } = self.body.insts[inst.index()] else {
             return false;
         };
-        if flags.volatile || !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64) {
+        if flags.volatile
+            || self.avx2_owns_inst(inst)
+            || !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64)
+        {
             return false;
         }
         let result = self.body.inst_results(inst)[0];

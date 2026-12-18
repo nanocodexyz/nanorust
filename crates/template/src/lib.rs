@@ -4796,24 +4796,33 @@ pub fn compile_function_borrowed_meta<R>(
     })
 }
 
-pub fn compile_function_into_buf<R>(
-    module: &Module,
-    func: FuncId,
-    debug: bool,
-    out_code: &mut Vec<u8>,
-    f: impl FnOnce(&[u8], &[CodeReloc], &[(u32, Cfi)], &[CallSite], Option<RelocTarget>) -> R,
-) -> Result<R> {
-    EMITTER.with(|emitter| {
-        let mut guard = emitter.borrow_mut();
-        let e = &mut *guard;
+pub struct TemplateEmitter<'a> {
+    e: &'a mut Emitter,
+    canary: nanorust_sim_core::Canary,
+}
+
+impl TemplateEmitter<'_> {
+    #[inline]
+    pub fn compile_into_buf<R>(
+        &mut self,
+        module: &Module,
+        func: FuncId,
+        debug: bool,
+        out_code: &mut Vec<u8>,
+        f: impl FnOnce(&[u8], &[CodeReloc], &[(u32, Cfi)], &[CallSite], Option<RelocTarget>) -> R,
+    ) -> Result<R> {
+        let e = &mut *self.e;
         let base_len = out_code.len();
-        let canary = nanorust_sim_core::armed_canary();
+        let canary = self.canary;
         if debug && canary == nanorust_sim_core::Canary::None {
             let function = module.func(func);
             let Some(body) = &function.body else {
                 return unsupported("function without a body");
             };
-            if fast_x86::try_compile_fast_leaf(&mut e.fast_leaf, &mut e.code, body, &function.sig) {
+            if body.layout.len() == 1
+                && body.slots.is_empty()
+                && fast_x86::try_compile_fast_leaf(&mut e.fast_leaf, &mut e.code, body, &function.sig)
+            {
                 e.frameless = true;
                 e.relocs.clear();
                 e.calls.clear();
@@ -4836,7 +4845,28 @@ pub fn compile_function_into_buf<R>(
         out_code.extend_from_slice(&e.code);
         let (cfi, personality) = fill_metadata(e, module, func);
         Ok(f(&out_code[base_len..], &e.relocs, cfi, &e.call_sites_buf, personality))
+    }
+}
+
+pub fn with_emitter<R>(f: impl FnOnce(&mut TemplateEmitter<'_>) -> R) -> R {
+    EMITTER.with(|emitter| {
+        let mut guard = emitter.borrow_mut();
+        let mut te = TemplateEmitter {
+            e: &mut guard,
+            canary: nanorust_sim_core::armed_canary(),
+        };
+        f(&mut te)
     })
+}
+
+pub fn compile_function_into_buf<R>(
+    module: &Module,
+    func: FuncId,
+    debug: bool,
+    out_code: &mut Vec<u8>,
+    f: impl FnOnce(&[u8], &[CodeReloc], &[(u32, Cfi)], &[CallSite], Option<RelocTarget>) -> R,
+) -> Result<R> {
+    with_emitter(|te| te.compile_into_buf(module, func, debug, out_code, f))
 }
 
 pub fn compile_function_borrowed<R>(module: &Module, func: FuncId, f: impl FnOnce(&[u8], &[CodeReloc]) -> R) -> Result<R> {
@@ -5215,6 +5245,8 @@ fn debug_emit_move_val(f: &Function<'_>, e: &mut Emitter, dvals: &[DebugVal], ar
             fast_x86::emit_debug_copy(&mut e.code, use_rsp, rsp_bias, from, to, in_rax, false);
             e.rax = Some(to);
             e.zf_slot = None;
+        } else if e.pending == Some(from) {
+            debug_flush_pending(e, use_rsp, rsp_bias, None);
         }
     }
 }
@@ -5657,13 +5689,13 @@ fn try_emit_inst_debug(
                 return Ok(true);
             }
             let cc = if let Some(c) = e.flags.take() {
-                e.pending = None;
+                debug_flush_pending(e, use_rsp, rsp_bias, None);
                 c
             } else {
                 let w = width(body.value_type(cond))?;
                 let cs = debug_mat(f, e, dvals, rcond);
                 let in_rax = e.rax == Some(cs);
-                e.pending = None;
+                debug_flush_pending(e, use_rsp, rsp_bias, in_rax.then_some(cs));
                 let mut buf = fast_x86::DebugBuf::open(&mut e.code, 32);
                 fast_x86::buf_test_cond(&mut buf, use_rsp, rsp_bias, w, cs, in_rax);
                 buf.sync(&mut e.code);
@@ -7017,7 +7049,10 @@ fn emit_debug_blocks_inner(
                     let cc = if flags != 0xff {
                         let c = flags;
                         flags = 0xff;
-                        pending = 0;
+                        if pending != 0 {
+                            fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                            pending = 0;
+                        }
                         c
                     } else {
                         let w = debug_width(values[cond.index()].ty);
@@ -7037,6 +7072,9 @@ fn emit_debug_blocks_inner(
                         }
                         let cs = f.slots[rci];
                         let in_rax = rax == cs;
+                        if pending != 0 && !(in_rax && pending == cs) {
+                            fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                        }
                         pending = 0;
                         fast_x86::buf_test_cond(&mut buf, use_rsp, rsp_bias, w, cs, in_rax);
                         COND_NE

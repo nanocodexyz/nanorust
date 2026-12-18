@@ -6810,7 +6810,7 @@ impl RegallocScratch {
         for index in first..last {
             let operand = self.refs[index];
             if remat != INST_NONE && self.operands[operand as usize].kind == OperandKind::Def {
-                self.operand_pregs[operand as usize] = if class == RegClass::Int { 0 } else { 16 };
+                self.operand_pregs[operand as usize] = PReg::new(class, 0).index() as u8;
                 continue;
             }
             let (from, to) = self.operand_positions(operand as usize);

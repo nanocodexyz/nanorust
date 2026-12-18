@@ -338,6 +338,7 @@ impl Encoder {
 
     #[allow(clippy::too_many_arguments)]
     fn vex3_rr(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
+        assert!(reg < 16 && vvvv < 16 && rm < 16, "vex requires 4-bit registers");
         let r = (reg >> 3) & 1;
         let b = (rm >> 3) & 1;
         if map == 1 && !w && b == 0 {
@@ -362,6 +363,7 @@ impl Encoder {
 
     #[allow(clippy::too_many_arguments)]
     fn vex3_rm_imm_bytes(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, mem: &Mem, imm_bytes: u32) {
+        assert!(reg < 16 && vvvv < 16, "vex requires 4-bit registers");
         let r = (reg >> 3) & 1;
         let (x, b) = match *mem {
             Mem::Base { base, index, .. } => (index.map_or(0, |(idx, _)| (idx.number() >> 3) & 1), (base.number() >> 3) & 1),
@@ -385,10 +387,13 @@ impl Encoder {
     #[allow(clippy::too_many_arguments)]
     fn evex_rr(&mut self, map: u8, pp: u8, w: bool, ll: u8, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
         let r = (reg >> 3) & 1;
+        let r_prime = (reg >> 4) & 1;
         let b = (rm >> 3) & 1;
-        let p0 = ((r ^ 1) << 7) | (1 << 6) | ((b ^ 1) << 5) | (1 << 4) | (map & 0x07);
+        let x = (rm >> 4) & 1;
+        let v_prime = (vvvv >> 4) & 1;
+        let p0 = ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | ((r_prime ^ 1) << 4) | (map & 0x07);
         let p1 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | 0x04 | (pp & 0x03);
-        let p2 = ((ll & 0x03) << 5) | 0x08;
+        let p2 = ((ll & 0x03) << 5) | ((v_prime ^ 1) << 3);
         let modrm = 0xc0 | ((reg & 7) << 3) | (rm & 7);
         self.bytes.extend_from_slice(&[0x62, p0, p1, p2, opcode, modrm]);
     }
@@ -396,13 +401,15 @@ impl Encoder {
     #[allow(clippy::too_many_arguments)]
     fn evex_rm(&mut self, map: u8, pp: u8, w: bool, ll: u8, opcode: u8, reg: u8, vvvv: u8, mem: &Mem, imm_bytes: u32, disp8_scale: i32) {
         let r = (reg >> 3) & 1;
+        let r_prime = (reg >> 4) & 1;
+        let v_prime = (vvvv >> 4) & 1;
         let (x, b) = match *mem {
             Mem::Base { base, index, .. } => (index.map_or(0, |(idx, _)| (idx.number() >> 3) & 1), (base.number() >> 3) & 1),
             _ => (0, 0),
         };
-        let p0 = ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | (1 << 4) | (map & 0x07);
+        let p0 = ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | ((r_prime ^ 1) << 4) | (map & 0x07);
         let p1 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | 0x04 | (pp & 0x03);
-        let p2 = ((ll & 0x03) << 5) | 0x08;
+        let p2 = ((ll & 0x03) << 5) | ((v_prime ^ 1) << 3);
         self.bytes.extend_from_slice(&[0x62, p0, p1, p2, opcode]);
         self.evex_mem_operand(reg, mem, imm_bytes, disp8_scale);
     }
@@ -1585,6 +1592,9 @@ impl Encoder {
             }
             Inst::EvexBroadcastI32x4 { dst, src } => {
                 self.evex_rm(2, 1, false, 2, 0x5a, dst.number(), 0, &src, 0, 16);
+            }
+            Inst::EvexBroadcastQFromGpr { dst, src } => {
+                self.evex_rr(2, 1, true, 2, 0x7c, dst.number(), 0, src.number());
             }
             Inst::EvexExtractI64x4 { dst, src, imm } => {
                 self.evex_rr(3, 1, true, 2, 0x3b, src.number(), 0, dst.number());
