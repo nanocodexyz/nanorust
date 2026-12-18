@@ -1,4 +1,4 @@
-use crate::util::{PooledRepl, borrow_repl, def_data, iconst, iconst_of, invert_cc};
+use crate::util::{PooledRepl, borrow_repl, def_data, iconst, iconst_of, invert_cc, new_value};
 use nanorust_ir::{
     BinaryOp, Block, BlockCall, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp,
     Value, VectorOp,
@@ -1343,7 +1343,7 @@ impl Folder<'_> {
                     None => Action::Keep,
                 }
             }
-            InstData::Cast { op, to, arg } => self.cast(body, inst, op, to, arg),
+            InstData::Cast { op, to, arg } => self.cast(body, inst, out, op, to, arg),
             InstData::Overflow { op, args } => self.overflow(body, inst, out, op, args),
             InstData::Load { ty, flags, offset, addr } => {
                 let (base, total) = address_base(body, addr, i64::from(offset));
@@ -2055,6 +2055,11 @@ impl Folder<'_> {
             std::mem::swap(&mut ca, &mut cb);
             body.insts[inst] = InstData::Binary { op, args: [a, b] };
             self.changed = true;
+        }
+        if matches!(ty, Type::I32 | Type::I64)
+            && let Some(select) = mask_select(body, out, op, ty, a, b)
+        {
+            return self.mutate(body, inst, select);
         }
         let mask = ty.mask();
         let bits = ty.bits();
@@ -3360,8 +3365,15 @@ impl Folder<'_> {
         Action::Keep
     }
 
-    fn cast(&mut self, body: &mut Body, inst: Inst, op: CastOp, to: Type, arg: Value) -> Action {
+    fn cast(&mut self, body: &mut Body, inst: Inst, out: &mut Vec<Inst>, op: CastOp, to: Type, arg: Value) -> Action {
         let from = body.value_type(arg);
+        if op == CastOp::Trunc
+            && (from, to) == (Type::I128, Type::I64)
+            && let Some((hi, lo, amount)) = funnel_parts(body, arg)
+        {
+            let value = emit_funnel(body, out, hi, lo, amount);
+            return self.replace(body, inst, value);
+        }
         if op == CastOp::Bitcast
             && to == Type::Ptr
             && from.is_int()
@@ -4265,4 +4277,194 @@ fn unreachable_only(body: &Body, block: Block) -> bool {
             .is_some_and(|inst| matches!(body.insts[*inst], InstData::Unreachable | InstData::Trap));
     }
     insts.len() == 1 && matches!(body.insts[insts[0]], InstData::Unreachable)
+}
+
+fn i64_of_zext(body: &Body, value: Value) -> Option<Value> {
+    let Some(InstData::Cast { op: CastOp::Zext, arg, .. }) = def_data(body, value) else {
+        return None;
+    };
+    (body.value_type(arg) == Type::I64).then_some(arg)
+}
+
+fn shift_amount_is(body: &Body, value: Value, amount: u128) -> bool {
+    iconst_of(body, value).is_some_and(|k| (k & body.value_type(value).mask()) % 128 == amount)
+}
+
+fn wide_halves(body: &Body, wide: Value) -> Option<(Option<Value>, Option<Value>)> {
+    let high = |value: Value| match def_data(body, value) {
+        Some(InstData::Binary {
+            op: BinaryOp::Ishl,
+            args: [ext, k],
+        }) if shift_amount_is(body, k, 64) => i64_of_zext(body, ext),
+        _ => None,
+    };
+    if let Some(InstData::Binary {
+        op: BinaryOp::Bor,
+        args: [x, y],
+    }) = def_data(body, wide)
+    {
+        return [(x, y), (y, x)]
+            .into_iter()
+            .find_map(|(h, l)| Some((Some(high(h)?), Some(i64_of_zext(body, l)?))));
+    }
+    if let Some(h) = high(wide) {
+        return Some((Some(h), None));
+    }
+    i64_of_zext(body, wide).map(|l| (None, Some(l)))
+}
+
+fn funnel_parts(body: &Body, value: Value) -> Option<(Option<Value>, Option<Value>, Value)> {
+    let Some(InstData::Binary {
+        op: BinaryOp::Ushr,
+        args: [shifted, k],
+    }) = def_data(body, value)
+    else {
+        return None;
+    };
+    if !shift_amount_is(body, k, 64) {
+        return None;
+    }
+    let Some(InstData::Binary {
+        op: BinaryOp::Ishl,
+        args: [wide, amount],
+    }) = def_data(body, shifted)
+    else {
+        return None;
+    };
+    if !matches!(body.value_type(amount), Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        || (unsigned_bounds(body, amount, 0).1 >= 64 && !armed(Canary::FoldFunnelIgnoresBound))
+    {
+        return None;
+    }
+    let (hi, lo) = wide_halves(body, wide)?;
+    Some((hi, lo, amount))
+}
+
+fn emit_funnel(body: &mut Body, out: &mut Vec<Inst>, hi: Option<Value>, lo: Option<Value>, amount: Value) -> Value {
+    let amount_ty = body.value_type(amount);
+    let high = hi.map(|h| {
+        new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Ishl,
+                args: [h, amount],
+            },
+            Type::I64,
+        )
+    });
+    let low = lo.map(|l| {
+        let one = iconst(body, out, Type::I64, 1);
+        let half = new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: [l, one],
+            },
+            Type::I64,
+        );
+        let top = iconst(body, out, amount_ty, 63);
+        let rest = new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Bxor,
+                args: [amount, top],
+            },
+            amount_ty,
+        );
+        new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: [half, rest],
+            },
+            Type::I64,
+        )
+    });
+    match (high, low) {
+        (Some(h), Some(l)) => new_value(
+            body,
+            out,
+            InstData::Binary {
+                op: BinaryOp::Bor,
+                args: [h, l],
+            },
+            Type::I64,
+        ),
+        (Some(value), None) | (None, Some(value)) => value,
+        (None, None) => unreachable!("wide_halves returns a half"),
+    }
+}
+
+fn mask_flag(body: &Body, value: Value) -> Option<Value> {
+    let Some(InstData::Binary {
+        op: BinaryOp::Isub,
+        args: [zero, ext],
+    }) = def_data(body, value)
+    else {
+        return None;
+    };
+    if iconst_of(body, zero) != Some(0) {
+        return None;
+    }
+    let Some(InstData::Cast {
+        op: CastOp::Zext,
+        arg: flag,
+        ..
+    }) = def_data(body, ext)
+    else {
+        return None;
+    };
+    (armed(Canary::FoldMaskSelectIgnoresFlag) || unsigned_bounds(body, flag, 0).1 <= 1).then_some(flag)
+}
+
+fn masked(body: &Body, a: Value, b: Value) -> Option<(Value, bool, Value)> {
+    [(a, b), (b, a)].into_iter().find_map(|(mask, other)| {
+        if let Some(flag) = mask_flag(body, mask) {
+            return Some((flag, false, other));
+        }
+        let Some(InstData::Unary { op: UnaryOp::Bnot, arg }) = def_data(body, mask) else {
+            return None;
+        };
+        mask_flag(body, arg).map(|flag| (flag, true, other))
+    })
+}
+
+fn mask_select(body: &mut Body, out: &mut Vec<Inst>, op: BinaryOp, ty: Type, a: Value, b: Value) -> Option<InstData> {
+    match op {
+        BinaryOp::Band => {
+            let (flag, inverted, other) = masked(body, a, b)?;
+            let zero = iconst(body, out, ty, 0);
+            Some(InstData::Select {
+                args: if inverted { [flag, zero, other] } else { [flag, other, zero] },
+            })
+        }
+        BinaryOp::Bor => {
+            let Some(InstData::Select { args: [c1, t1, f1] }) = def_data(body, a) else {
+                return None;
+            };
+            let Some(InstData::Select { args: [c2, t2, f2] }) = def_data(body, b) else {
+                return None;
+            };
+            if body.resolve(c1) != body.resolve(c2) {
+                return None;
+            }
+            let pick = |x: Value, y: Value| {
+                if iconst_of(body, x) == Some(0) {
+                    Some(y)
+                } else if iconst_of(body, y) == Some(0) {
+                    Some(x)
+                } else {
+                    None
+                }
+            };
+            Some(InstData::Select {
+                args: [c1, pick(t1, t2)?, pick(f1, f2)?],
+            })
+        }
+        _ => None,
+    }
 }

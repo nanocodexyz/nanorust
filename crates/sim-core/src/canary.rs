@@ -339,6 +339,8 @@ pub enum Canary {
     LdMachoArm64Pageoff12Scale,
     OptUnrollSkipsLatchPreds,
     OptUnrollNarrowsRawTest,
+    FoldFunnelIgnoresBound,
+    FoldMaskSelectIgnoresFlag,
 }
 
 impl Check {
@@ -704,6 +706,8 @@ impl Canary {
         Canary::LdMachoArm64Pageoff12Scale,
         Canary::OptUnrollSkipsLatchPreds,
         Canary::OptUnrollNarrowsRawTest,
+        Canary::FoldFunnelIgnoresBound,
+        Canary::FoldMaskSelectIgnoresFlag,
     ];
 
     pub fn name(self) -> &'static str {
@@ -1026,6 +1030,8 @@ impl Canary {
             Canary::LdMachoArm64Pageoff12Scale => "ld-macho-arm64-pageoff12-scale",
             Canary::OptUnrollSkipsLatchPreds => "opt-unroll-skips-latch-preds",
             Canary::OptUnrollNarrowsRawTest => "opt-unroll-narrows-raw-test",
+            Canary::FoldFunnelIgnoresBound => "fold-funnel-ignores-bound",
+            Canary::FoldMaskSelectIgnoresFlag => "fold-mask-select-ignores-flag",
         }
     }
 
@@ -1149,6 +1155,8 @@ impl Canary {
             | Canary::OptCoalesceDropsDestOffset
             | Canary::OptUnrollSkipsLatchPreds
             | Canary::OptUnrollNarrowsRawTest
+            | Canary::FoldFunnelIgnoresBound
+            | Canary::FoldMaskSelectIgnoresFlag
             | Canary::OptParallelOrderDrift => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir

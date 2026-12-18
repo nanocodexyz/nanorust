@@ -173,6 +173,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_byte_scan_peel(seed, stats)?;
     check_coalesce_sibling(seed, stats)?;
     check_unroll_pre_latch(seed, stats)?;
+    check_shift_select_fold(seed, stats)?;
     check_lpt_parallel_determinism(seed, module, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
@@ -2425,6 +2426,110 @@ fn check_unroll_pre_latch(seed: u64, stats: &mut Stats) -> Result<(), Violation>
                 "UnrollPreLatchKeepsLoop",
                 seed,
                 format!("{name} keeps its loop"),
+                &optimized,
+            ));
+        }
+    }
+    stats.ir_modules += 1;
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const SHIFT_SELECT_MODULE: &str = r#"func f0 "funnel_hi" export default c (i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 63
+    v4 = band.i64 v2, v3
+    v5 = trunc.i32 v4
+    v6 = zext.i128 v0
+    v7 = iconst.i32 64
+    v8 = ishl.i128 v6, v7
+    v9 = zext.i128 v1
+    v10 = bor.i128 v8, v9
+    v11 = ishl.i128 v10, v5
+    v12 = ushr.i128 v11, v7
+    v13 = trunc.i64 v12
+    return v13
+}
+func f1 "funnel_wide" export default c (i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 127
+    v4 = band.i64 v2, v3
+    v5 = trunc.i32 v4
+    v6 = zext.i128 v0
+    v7 = iconst.i32 64
+    v8 = ishl.i128 v6, v7
+    v9 = zext.i128 v1
+    v10 = bor.i128 v8, v9
+    v11 = ishl.i128 v10, v5
+    v12 = ushr.i128 v11, v7
+    v13 = trunc.i64 v12
+    return v13
+}
+func f2 "mask_select" export default c (i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 1
+    v4 = band.i64 v2, v3
+    v5 = iconst.i64 0
+    v6 = icmp ne v4, v5
+    v7 = zext.i64 v6
+    v8 = isub.i64 v5, v7
+    v9 = band.i64 v8, v0
+    v10 = bnot.i64 v8
+    v11 = band.i64 v10, v1
+    v12 = bor.i64 v9, v11
+    return v12
+}
+func f3 "mask_wide" export default c (i64, i64, i8) -> (i64) {
+block0(v0: i64, v1: i64, v2: i8):
+    v3 = zext.i64 v2
+    v4 = iconst.i64 0
+    v5 = isub.i64 v4, v3
+    v6 = band.i64 v5, v0
+    v7 = bnot.i64 v5
+    v8 = band.i64 v7, v1
+    v9 = bor.i64 v6, v8
+    return v9
+}
+"#;
+
+fn check_shift_select_fold(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(SHIFT_SELECT_MODULE).expect("valid shift select module");
+    verify_module(&module).expect("shift select module verifies");
+    let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let words = [r, r.rotate_left(17) | 1, u64::MAX, 0x8000_0000_0000_0001];
+    let amounts = [0, 1, 2, 63, 64, 65, 127, r];
+    let mut calls: Vec<(String, Vec<u128>)> = Vec::new();
+    for name in ["funnel_hi", "funnel_wide", "mask_select", "mask_wide"] {
+        for s in amounts {
+            for w in words {
+                calls.push((name.to_string(), vec![u128::from(w), u128::from(w.rotate_right(29)), u128::from(s)]));
+            }
+        }
+    }
+    let expected = interpret(&module, &calls);
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "shift-select", &module, &optimized, &calls, &expected)?;
+    for name in ["funnel_hi", "mask_select"] {
+        let body = optimized
+            .funcs
+            .iter()
+            .find(|function| function.name == name)
+            .and_then(|function| function.body.as_ref())
+            .expect("folded function keeps its body");
+        let insts = || body.layout.iter().flat_map(|&block| body.blocks[block].insts.iter().copied());
+        let wide = insts().any(|inst| body.inst_results(inst).iter().any(|&value| body.value_type(value) == Type::I128));
+        let masks = insts().any(|inst| {
+            matches!(
+                body.insts[inst],
+                InstData::Binary { op: BinaryOp::Isub, .. } | InstData::Unary { .. }
+            )
+        });
+        if wide || (name == "mask_select" && masks) {
+            return Err(violation(
+                "ShiftSelectKept",
+                seed,
+                format!("{name} keeps its wide shift or mask arithmetic"),
                 &optimized,
             ));
         }
