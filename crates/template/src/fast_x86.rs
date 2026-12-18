@@ -3062,6 +3062,7 @@ pub(crate) fn emit_memcpy_direct(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32
     })
 }
 
+#[cold]
 #[inline(never)]
 pub(crate) fn buf_memcpy_direct(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, dst: CopyAddr, src: CopyAddr, len: usize) {
     emit_memcpy_direct_fast(buf.as_fast_mut(), use_rsp, rsp_bias, dst, src, len);
@@ -3129,7 +3130,8 @@ pub(crate) fn emit_memset_direct(
     })
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub(crate) fn buf_memset_direct(
     buf: &mut DebugBuf,
     use_rsp: bool,
@@ -3198,7 +3200,7 @@ fn emit_overflow_imm_fast(
     }
     emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
     if !only_flags {
-        emit_store64_mem(code, use_rsp, rsp_bias, RCX, flag_disp);
+        emit_store32_mem(code, use_rsp, rsp_bias, RCX, flag_disp);
     }
 }
 
@@ -3334,6 +3336,7 @@ pub(crate) fn buf_unary_int(
     }
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn buf_ret_pair(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, frameless: bool, k0: usize, d0: i32, k1: usize, d1: i32) {
@@ -3476,7 +3479,7 @@ pub(crate) fn buf_overflow_mem(
         emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
     }
     if !only_flags {
-        emit_store64_mem(code, use_rsp, rsp_bias, RCX, flag_disp);
+        emit_store32_mem(code, use_rsp, rsp_bias, RCX, flag_disp);
     }
 }
 
@@ -3558,7 +3561,7 @@ pub(crate) fn emit_debug_select(
     })
 }
 
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn buf_select(
     buf: &mut DebugBuf,
@@ -3608,7 +3611,8 @@ pub(crate) fn buf_switch_cmp(buf: &mut DebugBuf, key: i64) -> u32 {
     code.len() as u32 - 4
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn buf_zext_to_i128(
     buf: &mut DebugBuf,
@@ -3628,7 +3632,8 @@ pub(crate) fn buf_zext_to_i128(
     emit_zero_store_buf(code, use_rsp, rsp_bias, 3, dst_disp + 8, rcx_zero);
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub(crate) fn buf_sext_to_i128(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, w: usize, src_disp: i32, dst_disp: i32) {
     let code = buf.as_fast_mut();
     emit_load_signed_mem(code, use_rsp, rsp_bias, RAX, w, src_disp);
@@ -3637,7 +3642,8 @@ pub(crate) fn buf_sext_to_i128(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32,
     emit_store64_mem(code, use_rsp, rsp_bias, RDX, dst_disp + 8);
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 pub(crate) fn buf_trunc_from_i128(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, src_disp: i32, dst_disp: i32, keep: bool) {
     let code = buf.as_fast_mut();
     emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, src_disp);
@@ -4081,7 +4087,7 @@ pub(crate) fn buf_icmp_mem(
     if !flags_only {
         code.extend_from_slice(&[0x0f, 0x90 | COND_CODES[cond_idx], 0xc0]);
         if !keep {
-            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+            emit_store32_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
         }
     }
 }
@@ -4161,7 +4167,7 @@ pub(crate) fn buf_icmp_imm(
     if !flags_only {
         code.extend_from_slice(&[0x0f, 0x90 | COND_CODES[cond_idx], 0xc0]);
         if !keep {
-            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+            emit_store32_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
         }
     }
 }
@@ -4458,7 +4464,7 @@ pub(crate) fn buf_call_direct_pair(
     start
 }
 
-#[inline]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn buf_call_indirect_pair(
     buf: &mut DebugBuf,
@@ -4492,19 +4498,45 @@ const VK_SLOT: u8 = 0;
 const VK_CONST: u8 = 1;
 const VK_STACK: u8 = 2;
 const VK_WIDE: u8 = 3;
+const VK_KIND_MASK: u8 = 0x0f;
+const KF_FREEABLE: u8 = 0x40;
+const KF_PINNED: u8 = 0x80;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DirectVal {
+    stamp: u32,
+    slot: i32,
+    kind: u8,
+    pool_bit: u8,
+    _pad: u16,
+}
+
+impl DirectVal {
+    #[inline(always)]
+    fn kind_only(self) -> u8 {
+        self.kind & VK_KIND_MASK
+    }
+
+    #[inline(always)]
+    fn is_pinned(self, serial: u32) -> bool {
+        self.stamp == serial && (self.kind & KF_PINNED) != 0
+    }
+}
 
 pub(crate) struct DirectState {
     serial: u32,
-    val_stamp: Vec<u32>,
-    val_kind: Vec<u8>,
-    val_slot: Vec<i32>,
-    val_imm: Vec<i64>,
+    pos_serial: u32,
+    vals: Vec<DirectVal>,
     use_cnt: Vec<u8>,
-    param_stamp: Vec<u32>,
+    val_imm: Vec<i64>,
     block_seen: Vec<u32>,
     block_off: Vec<u32>,
+    blk_pos_stamp: Vec<u32>,
+    blk_pos: Vec<u32>,
     stack_slots: Vec<i32>,
     fwd_patches: Vec<(u32, u32)>,
+    fwd_patches_8: Vec<(u32, u32)>,
     skip_patches: Vec<(u32, u32)>,
 }
 
@@ -4512,74 +4544,165 @@ impl DirectState {
     pub(crate) fn new() -> DirectState {
         DirectState {
             serial: 0,
-            val_stamp: Vec::new(),
-            val_kind: Vec::new(),
-            val_slot: Vec::new(),
-            val_imm: Vec::new(),
+            pos_serial: 0,
+            vals: Vec::new(),
             use_cnt: Vec::new(),
-            param_stamp: Vec::new(),
+            val_imm: Vec::new(),
             block_seen: Vec::new(),
             block_off: Vec::new(),
+            blk_pos_stamp: Vec::new(),
+            blk_pos: Vec::new(),
             stack_slots: Vec::new(),
             fwd_patches: Vec::new(),
+            fwd_patches_8: Vec::new(),
             skip_patches: Vec::new(),
         }
     }
 }
 
+struct DirectPrescan {
+    max_call_words: u32,
+    forward_only: bool,
+    has_calls: bool,
+    wide_defs: u32,
+    const_or_stack_defs: u32,
+}
+
+#[cold]
+#[inline(never)]
+fn direct_chase_alias_cold(values: &[nanorust_ir::ValueData], mut next: nanorust_ir::Value) -> usize {
+    let mut idx = next.index();
+    while let ValueDef::Alias(n) = values[idx].def {
+        next = n;
+        idx = next.index();
+    }
+    idx
+}
+
+#[inline(never)]
+fn direct_validate_callee_sig(csig: &Signature) -> Option<(u32, bool)> {
+    if csig.call_conv != CallConv::C || csig.variadic.is_some() || csig.returns.len() > 2 {
+        return None;
+    }
+    let mut words = 0u32;
+    for p in &csig.params {
+        if !matches!(
+            p.kind,
+            ParamKind::Plain | ParamKind::Sret | ParamKind::Zext | ParamKind::Sext | ParamKind::NoAlias { .. }
+        ) {
+            return None;
+        }
+        if p.ty == Type::I128 {
+            words += 2;
+        } else if direct_is_int(p.ty) {
+            words += 1;
+        } else {
+            return None;
+        }
+    }
+    let mut ret_wide = false;
+    for (ri, r) in csig.returns.iter().enumerate() {
+        if !matches!(r.kind, ParamKind::Plain | ParamKind::Zext | ParamKind::Sext) {
+            return None;
+        }
+        if r.ty == Type::I128 {
+            if ri != 0 || csig.returns.len() != 1 {
+                return None;
+            }
+            ret_wide = true;
+        } else if !direct_is_int(r.ty) {
+            return None;
+        }
+    }
+    Some((words, ret_wide))
+}
+
 #[inline(always)]
-fn direct_prescan_and_count(module: &Module, body: &Body, use_cnt: &mut [u8]) -> Option<u32> {
+fn direct_bump(values: &[nanorust_ir::ValueData], use_cnt: &mut [u8], has_alias: bool, v: nanorust_ir::Value) {
+    let mut idx = v.index();
+    if has_alias && let ValueDef::Alias(next) = unsafe { values.get_unchecked(idx).def } {
+        idx = direct_chase_alias_cold(values, next);
+    }
+    let slot = unsafe { use_cnt.get_unchecked_mut(idx) };
+    *slot = slot.saturating_add(1);
+}
+
+#[inline(never)]
+fn direct_prescan_and_count(module: &Module, body: &Body, state: &mut DirectState) -> Option<DirectPrescan> {
     let values = body.values.as_slice();
     let pool = body.pool.as_slice();
+    let val_count = values.len();
+    let blk_count = body.blocks.len();
+    let layout = body.layout.as_slice();
+
+    let use_cnt = &mut state.use_cnt[..val_count];
     use_cnt.fill(0);
-    #[inline(always)]
-    fn bump(values: &[nanorust_ir::ValueData], use_cnt: &mut [u8], v: nanorust_ir::Value) {
-        let mut idx = v.index();
-        while let ValueDef::Alias(next) = values[idx].def {
-            idx = next.index();
-        }
-        let slot = &mut use_cnt[idx];
-        *slot = slot.saturating_add(1);
-    }
+    let has_alias = values.iter().any(|v| matches!(v.def, ValueDef::Alias(_)));
+
     let mut max_call_stack_words = 0u32;
+    let mut wide_defs = 0u32;
+    let mut const_or_stack_defs = 0u32;
+    let mut has_invoke = false;
+    let mut has_calls = false;
+    let mut callee_cache: [(u32, u32, bool); 16] = [(u32::MAX, 0, false); 16];
+
     for inst in &body.insts {
         match *inst {
             InstData::Iconst { ty, .. } => {
-                if ty != Type::I128 && direct_width(ty).is_none() {
+                if ty == Type::I128 {
+                    wide_defs += 1;
+                } else if direct_width(ty).is_none() {
                     return None;
+                } else {
+                    const_or_stack_defs += 1;
                 }
             }
             InstData::Fconst { ty, .. } => {
                 direct_width(ty)?;
+                const_or_stack_defs += 1;
             }
-            InstData::StackAddr { .. }
-            | InstData::DataAddr { .. }
+            InstData::StackAddr { .. } => {
+                const_or_stack_defs += 1;
+            }
+            InstData::TlsAddr { .. } => {
+                has_calls = true;
+            }
+            InstData::DataAddr { .. }
             | InstData::FuncAddr { .. }
-            | InstData::TlsAddr { .. }
             | InstData::Trap
             | InstData::Unreachable
             | InstData::Fence { .. }
             | InstData::Jump { .. } => {}
             InstData::Load { ty, addr, .. } => {
-                if ty != Type::I128 && direct_width(ty).is_none() {
+                if ty == Type::I128 {
+                    wide_defs += 1;
+                } else if direct_width(ty).is_none() {
                     return None;
                 }
-                bump(values, use_cnt, addr);
+                direct_bump(values, use_cnt, has_alias, addr);
             }
             InstData::AtomicLoad { ty, addr, .. } => {
                 direct_width(ty)?;
-                bump(values, use_cnt, addr);
+                direct_bump(values, use_cnt, has_alias, addr);
             }
             InstData::Unary { op, arg } => {
-                if !matches!(op, UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Bswap | UnaryOp::Clz | UnaryOp::Ctz)
-                    || !direct_is_int(values[arg.index()].ty)
-                {
+                let ty = unsafe { values.get_unchecked(arg.index()).ty };
+                let ok = if ty == Type::I128 {
+                    wide_defs += 1;
+                    matches!(op, UnaryOp::Ineg | UnaryOp::Bnot)
+                } else {
+                    matches!(
+                        op,
+                        UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Bswap | UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt
+                    ) && direct_is_int(ty)
+                };
+                if !ok {
                     return None;
                 }
-                bump(values, use_cnt, arg);
+                direct_bump(values, use_cnt, has_alias, arg);
             }
             InstData::Cast { op, to, arg } => {
-                let from = values[arg.index()].ty;
+                let from = unsafe { values.get_unchecked(arg.index()).ty };
                 let ok = match op {
                     CastOp::Zext | CastOp::Sext => (to == Type::I128 && direct_is_int(from)) || (direct_is_int(from) && direct_is_int(to)),
                     CastOp::Trunc => {
@@ -4591,37 +4714,43 @@ fn direct_prescan_and_count(module: &Module, body: &Body, use_cnt: &mut [u8]) ->
                 if !ok {
                     return None;
                 }
-                bump(values, use_cnt, arg);
+                if to == Type::I128 {
+                    wide_defs += 1;
+                }
+                direct_bump(values, use_cnt, has_alias, arg);
             }
             InstData::Brif { cond, .. } | InstData::Switch { arg: cond, .. } => {
-                bump(values, use_cnt, cond);
+                direct_bump(values, use_cnt, has_alias, cond);
             }
             InstData::Store { args: [a, b], .. } => {
-                let vty = values[a.index()].ty;
+                let vty = unsafe { values.get_unchecked(a.index()).ty };
                 if vty != Type::I128 && direct_width(vty).is_none() {
                     return None;
                 }
-                bump(values, use_cnt, a);
-                bump(values, use_cnt, b);
+                direct_bump(values, use_cnt, has_alias, a);
+                direct_bump(values, use_cnt, has_alias, b);
             }
             InstData::AtomicStore { args: [a, b], .. } => {
-                direct_width(values[a.index()].ty)?;
-                bump(values, use_cnt, a);
-                bump(values, use_cnt, b);
+                direct_width(unsafe { values.get_unchecked(a.index()).ty })?;
+                direct_bump(values, use_cnt, has_alias, a);
+                direct_bump(values, use_cnt, has_alias, b);
             }
             InstData::Binary { op, args: [a, b] } => {
-                let ty = values[a.index()].ty;
+                let ty = unsafe { values.get_unchecked(a.index()).ty };
                 let ok = if ty == Type::I128 {
+                    wide_defs += 1;
                     matches!(
                         op,
-                        BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
-                    ) || (matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) && {
-                        let mut bi = b.index();
-                        while let ValueDef::Alias(next) = values[bi].def {
-                            bi = next.index();
-                        }
-                        matches!(values[bi].def, ValueDef::Result(di, 0) if matches!(body.insts[di.index()], InstData::Iconst { .. }))
-                    })
+                        BinaryOp::Iadd
+                            | BinaryOp::Isub
+                            | BinaryOp::Band
+                            | BinaryOp::Bor
+                            | BinaryOp::Bxor
+                            | BinaryOp::Imul
+                            | BinaryOp::Ishl
+                            | BinaryOp::Ushr
+                            | BinaryOp::Sshr
+                    )
                 } else if matches!(ty, Type::F32 | Type::F64) {
                     matches!(op, BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv)
                 } else {
@@ -4643,92 +4772,90 @@ fn direct_prescan_and_count(module: &Module, body: &Body, use_cnt: &mut [u8]) ->
                                 | BinaryOp::Sdiv
                                 | BinaryOp::Urem
                                 | BinaryOp::Srem
+                                | BinaryOp::Umulhi
+                                | BinaryOp::Smulhi
                         )
                 };
                 if !ok {
                     return None;
                 }
-                bump(values, use_cnt, a);
-                bump(values, use_cnt, b);
+                direct_bump(values, use_cnt, has_alias, a);
+                direct_bump(values, use_cnt, has_alias, b);
             }
-            InstData::Overflow { args: [a, b], .. } => {
-                if !direct_is_int(values[a.index()].ty) {
+            InstData::Overflow { op, args: [a, b] } => {
+                let ty = unsafe { values.get_unchecked(a.index()).ty };
+                if ty == Type::I128 {
+                    if !matches!(op, OverflowOp::Uadd | OverflowOp::Sadd | OverflowOp::Usub | OverflowOp::Ssub) {
+                        return None;
+                    }
+                    wide_defs += 1;
+                } else if !direct_is_int(ty) {
                     return None;
                 }
-                bump(values, use_cnt, a);
-                bump(values, use_cnt, b);
+                direct_bump(values, use_cnt, has_alias, a);
+                direct_bump(values, use_cnt, has_alias, b);
             }
             InstData::Icmp { args: [a, b], .. } => {
-                let ty = values[a.index()].ty;
+                let ty = unsafe { values.get_unchecked(a.index()).ty };
                 if ty != Type::I128 && !direct_is_int(ty) {
                     return None;
                 }
-                bump(values, use_cnt, a);
-                bump(values, use_cnt, b);
+                direct_bump(values, use_cnt, has_alias, a);
+                direct_bump(values, use_cnt, has_alias, b);
             }
             InstData::AtomicRmw { ty, op, args: [a, b], .. } => {
                 if !direct_is_int(ty) || !matches!(op, RmwOp::Xchg | RmwOp::Add | RmwOp::Sub) {
                     return None;
                 }
-                bump(values, use_cnt, a);
-                bump(values, use_cnt, b);
+                direct_bump(values, use_cnt, has_alias, a);
+                direct_bump(values, use_cnt, has_alias, b);
             }
             InstData::Select { args: [a, b, c] } => {
-                if !direct_is_int(values[a.index()].ty) || !direct_is_int(values[b.index()].ty) {
+                let bty = unsafe { values.get_unchecked(b.index()).ty };
+                if !direct_is_int(unsafe { values.get_unchecked(a.index()).ty }) || (bty != Type::I128 && !direct_is_int(bty)) {
                     return None;
                 }
-                bump(values, use_cnt, a);
-                bump(values, use_cnt, b);
-                bump(values, use_cnt, c);
+                if bty == Type::I128 {
+                    wide_defs += 1;
+                }
+                direct_bump(values, use_cnt, has_alias, a);
+                direct_bump(values, use_cnt, has_alias, b);
+                direct_bump(values, use_cnt, has_alias, c);
             }
             InstData::Memcpy { args: [a, b, c] } | InstData::Memmove { args: [a, b, c] } | InstData::Memset { args: [a, b, c] } => {
-                bump(values, use_cnt, a);
-                bump(values, use_cnt, b);
-                bump(values, use_cnt, c);
+                has_calls = true;
+                direct_bump(values, use_cnt, has_alias, a);
+                direct_bump(values, use_cnt, has_alias, b);
+                direct_bump(values, use_cnt, has_alias, c);
             }
             InstData::AtomicCas { ty, args: [a, b, c], .. } => {
                 if !direct_is_int(ty) {
                     return None;
                 }
-                bump(values, use_cnt, a);
-                bump(values, use_cnt, b);
-                bump(values, use_cnt, c);
+                direct_bump(values, use_cnt, has_alias, a);
+                direct_bump(values, use_cnt, has_alias, b);
+                direct_bump(values, use_cnt, has_alias, c);
             }
             InstData::Call { callee, args } | InstData::Invoke { callee, args, .. } => {
-                let csig = match callee {
-                    Callee::Direct(id) => &module.func(id).sig,
-                    Callee::Indirect(sig_id) => module.sig(sig_id),
-                };
-                if csig.call_conv != CallConv::C || csig.variadic.is_some() || csig.returns.len() > 2 {
-                    return None;
+                has_calls = true;
+                if matches!(*inst, InstData::Invoke { .. }) {
+                    has_invoke = true;
                 }
-                let mut words = 0u32;
-                for p in &csig.params {
-                    if !matches!(
-                        p.kind,
-                        ParamKind::Plain | ParamKind::Sret | ParamKind::Zext | ParamKind::Sext | ParamKind::NoAlias { .. }
-                    ) {
-                        return None;
-                    }
-                    if p.ty == Type::I128 {
-                        words += 2;
-                    } else if direct_is_int(p.ty) {
-                        words += 1;
-                    } else {
-                        return None;
-                    }
-                }
-                for (ri, r) in csig.returns.iter().enumerate() {
-                    if !matches!(r.kind, ParamKind::Plain | ParamKind::Zext | ParamKind::Sext) {
-                        return None;
-                    }
-                    if r.ty == Type::I128 {
-                        if ri != 0 || csig.returns.len() != 1 {
-                            return None;
+                let (words, ret_wide) = match callee {
+                    Callee::Direct(id) => {
+                        let ci = (id.0 as usize) & 15;
+                        if callee_cache[ci].0 == id.0 {
+                            (callee_cache[ci].1, callee_cache[ci].2)
+                        } else {
+                            let (w, rw) = direct_validate_callee_sig(&module.func(id).sig)?;
+                            callee_cache[ci] = (id.0, w, rw);
+                            (w, rw)
                         }
-                    } else if !direct_is_int(r.ty) {
-                        return None;
                     }
+                    Callee::Indirect(sig_id) => direct_validate_callee_sig(module.sig(sig_id))?,
+                };
+                if ret_wide {
+                    wide_defs += 1;
                 }
                 if words > 6 {
                     max_call_stack_words = max_call_stack_words.max(words - 4);
@@ -4736,14 +4863,14 @@ fn direct_prescan_and_count(module: &Module, body: &Body, use_cnt: &mut [u8]) ->
                 let s = args.start as usize;
                 let e = s + args.len as usize;
                 for &v in &pool[s..e] {
-                    bump(values, use_cnt, v);
+                    direct_bump(values, use_cnt, has_alias, v);
                 }
             }
             InstData::Return { args } => {
                 let s = args.start as usize;
                 let e = s + args.len as usize;
                 for &v in &pool[s..e] {
-                    bump(values, use_cnt, v);
+                    direct_bump(values, use_cnt, has_alias, v);
                 }
             }
             _ => return None,
@@ -4753,13 +4880,88 @@ fn direct_prescan_and_count(module: &Module, body: &Body, use_cnt: &mut [u8]) ->
         let s = bc.args.start as usize;
         let e = s + bc.args.len as usize;
         for &v in &pool[s..e] {
-            bump(values, use_cnt, v);
+            direct_bump(values, use_cnt, has_alias, v);
         }
     }
-    Some(max_call_stack_words)
+
+    let need_reuse = val_count.saturating_sub(const_or_stack_defs as usize) > 14;
+    let mut forward_only = !has_invoke && need_reuse;
+    if layout.len() > 1 {
+        if state.blk_pos_stamp.len() < blk_count {
+            let cap = blk_count.max(32);
+            state.blk_pos_stamp.resize(cap, 0);
+            state.blk_pos.resize(cap, 0);
+        }
+        if state.pos_serial == u32::MAX {
+            state.blk_pos_stamp.fill(0);
+            state.pos_serial = 0;
+        }
+        state.pos_serial += 1;
+        let pos_serial = state.pos_serial;
+        for (pos, &blk) in layout.iter().enumerate() {
+            let bi = blk.index();
+            state.blk_pos_stamp[bi] = pos_serial;
+            state.blk_pos[bi] = pos as u32;
+        }
+        if forward_only {
+            let insts_data = body.insts.as_slice();
+            'check_fwd: for (pos, &blk) in layout.iter().enumerate() {
+                let Some(&term) = body.blocks[blk.index()].insts.last() else {
+                    continue;
+                };
+                let pos_u32 = pos as u32;
+                match insts_data[term.index()] {
+                    InstData::Jump { dest } => {
+                        let ti = body.block_call(dest).block.index();
+                        if state.blk_pos_stamp[ti] != pos_serial || state.blk_pos[ti] <= pos_u32 {
+                            forward_only = false;
+                            break 'check_fwd;
+                        }
+                    }
+                    InstData::Brif { then_dest, else_dest, .. } => {
+                        let t1 = body.block_call(then_dest).block.index();
+                        let t2 = body.block_call(else_dest).block.index();
+                        if state.blk_pos_stamp[t1] != pos_serial
+                            || state.blk_pos[t1] <= pos_u32
+                            || state.blk_pos_stamp[t2] != pos_serial
+                            || state.blk_pos[t2] <= pos_u32
+                        {
+                            forward_only = false;
+                            break 'check_fwd;
+                        }
+                    }
+                    InstData::Switch { table, .. } => {
+                        let jt = &body.jump_tables[table.index()];
+                        let d = body.block_call(jt.default).block.index();
+                        if state.blk_pos_stamp[d] != pos_serial || state.blk_pos[d] <= pos_u32 {
+                            forward_only = false;
+                            break 'check_fwd;
+                        }
+                        for &(_, c) in &jt.cases {
+                            let ci = body.block_call(c).block.index();
+                            if state.blk_pos_stamp[ci] != pos_serial || state.blk_pos[ci] <= pos_u32 {
+                                forward_only = false;
+                                break 'check_fwd;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Some(DirectPrescan {
+        max_call_words: max_call_stack_words,
+        forward_only,
+        has_calls,
+        wide_defs,
+        const_or_stack_defs,
+    })
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_bswap(buf: &mut DebugBuf, w: usize, a_disp: i32, dst_disp: i32, in_rax: bool, keep: bool) {
     let code = buf.as_fast_mut();
     if !in_rax {
@@ -4780,7 +4982,8 @@ fn buf_bswap(buf: &mut DebugBuf, w: usize, a_disp: i32, dst_disp: i32, in_rax: b
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_clz(buf: &mut DebugBuf, w: usize, a_disp: i32, dst_disp: i32, keep: bool) {
     let code = buf.as_fast_mut();
     emit_load_plain_mem(code, false, 0, RAX, w, a_disp);
@@ -4801,7 +5004,8 @@ fn buf_clz(buf: &mut DebugBuf, w: usize, a_disp: i32, dst_disp: i32, keep: bool)
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_ctz(buf: &mut DebugBuf, w: usize, a_disp: i32, dst_disp: i32, keep: bool) {
     let code = buf.as_fast_mut();
     emit_load_plain_mem(code, false, 0, RAX, w, a_disp);
@@ -4820,7 +5024,8 @@ fn buf_ctz(buf: &mut DebugBuf, w: usize, a_disp: i32, dst_disp: i32, keep: bool)
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_fbin(buf: &mut DebugBuf, is_f64: bool, op_byte: u8, a_disp: i32, b_disp: i32, dst_disp: i32) {
     let code = buf.as_fast_mut();
     let pfx = if is_f64 { 0xf2u8 } else { 0xf3u8 };
@@ -4832,7 +5037,8 @@ fn buf_fbin(buf: &mut DebugBuf, is_f64: bool, op_byte: u8, a_disp: i32, b_disp: 
     push_base_disp(code, false, 0, 0, dst_disp);
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_atomic_rmw(buf: &mut DebugBuf, op: RmwOp, w: usize, addr_disp: i32, val_disp: i32, dst_disp: i32) {
     let code = buf.as_fast_mut();
     emit_load_plain_mem(code, false, 0, RCX, 3, addr_disp);
@@ -4873,7 +5079,8 @@ fn buf_atomic_rmw(buf: &mut DebugBuf, op: RmwOp, w: usize, addr_disp: i32, val_d
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_atomic_cas(buf: &mut DebugBuf, w: usize, addr_disp: i32, exp_disp: i32, des_disp: i32, dst0_disp: i32, dst1_disp: i32) {
     let code = buf.as_fast_mut();
     emit_load_plain_mem(code, false, 0, RCX, 3, addr_disp);
@@ -5038,7 +5245,8 @@ fn buf_store_rsp_off(buf: &mut DebugBuf, reg: u8, stack_off: i32) {
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_shift_var(buf: &mut DebugBuf, op_idx: usize, width: usize, a_disp: i32, b_disp: i32, dst_disp: i32, in_rax: bool) {
     let code = buf.as_fast_mut();
     if !(op_idx == 0 || op_idx >= 3 || width >= 2) || !in_rax {
@@ -5072,7 +5280,8 @@ fn buf_shift_var(buf: &mut DebugBuf, op_idx: usize, width: usize, a_disp: i32, b
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_div_rem(buf: &mut DebugBuf, signed: bool, is_rem: bool, width: usize, a_disp: i32, b_disp: i32, dst_disp: i32) {
     let code = buf.as_fast_mut();
     if signed {
@@ -5101,7 +5310,8 @@ fn buf_div_rem(buf: &mut DebugBuf, signed: bool, is_rem: bool, width: usize, a_d
     }
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_bin128(buf: &mut DebugBuf, op: BinaryOp, a_disp: i32, b_disp: i32, dst_disp: i32) {
     let code = buf.as_fast_mut();
     emit_load_plain_mem(code, false, 0, RAX, 3, a_disp);
@@ -5121,7 +5331,8 @@ fn buf_bin128(buf: &mut DebugBuf, op: BinaryOp, a_disp: i32, b_disp: i32, dst_di
     emit_store64_mem(code, false, 0, RDX, dst_disp + 8);
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_icmp128_eq_ne(buf: &mut DebugBuf, is_ne: bool, a_disp: i32, b_disp: i32, dst_disp: i32) {
     let code = buf.as_fast_mut();
     emit_load_plain_mem(code, false, 0, RAX, 3, a_disp);
@@ -5136,7 +5347,8 @@ fn buf_icmp128_eq_ne(buf: &mut DebugBuf, is_ne: bool, a_disp: i32, b_disp: i32, 
     emit_store32_mem(code, false, 0, RAX, dst_disp);
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_icmp128_ord(buf: &mut DebugBuf, cond: IntCC, a_disp: i32, b_disp: i32, dst_disp: i32) {
     let (hi_cc, lo_cc): (u8, u8) = match cond {
         IntCC::Slt => (0x0c, 0x02),
@@ -5167,7 +5379,8 @@ fn buf_icmp128_ord(buf: &mut DebugBuf, cond: IntCC, a_disp: i32, b_disp: i32, ds
     emit_store32_mem(code, false, 0, RAX, dst_disp);
 }
 
-#[inline(always)]
+#[cold]
+#[inline(never)]
 fn buf_shift128_imm(buf: &mut DebugBuf, op: BinaryOp, a_disp: i32, shift: u32, dst_disp: i32) {
     let s = (shift & 127) as u8;
     if s == 0 {
@@ -5224,8 +5437,248 @@ fn buf_shift128_imm(buf: &mut DebugBuf, op: BinaryOp, a_disp: i32, shift: u32, d
     emit_store64_mem(code, false, 0, RDX, dst_disp + 8);
 }
 
+#[cold]
+#[inline(never)]
+fn buf_imul128(buf: &mut DebugBuf, a_disp: i32, b_disp: i32, dst_disp: i32) {
+    let code = buf.as_fast_mut();
+    emit_load_plain_mem(code, false, 0, RAX, 3, a_disp);
+    code.extend_from_slice(&[0x48, 0xf7]);
+    push_base_disp(code, false, 0, 4, b_disp);
+    emit_load_plain_mem(code, false, 0, RCX, 3, a_disp);
+    code.extend_from_slice(&[0x48, 0x0f, 0xaf]);
+    push_base_disp(code, false, 0, RCX, b_disp + 8);
+    code.extend_from_slice(&[0x48, 0x01, 0xca]);
+    emit_load_plain_mem(code, false, 0, RCX, 3, a_disp + 8);
+    code.extend_from_slice(&[0x48, 0x0f, 0xaf]);
+    push_base_disp(code, false, 0, RCX, b_disp);
+    code.extend_from_slice(&[0x48, 0x01, 0xca]);
+    emit_store64_mem(code, false, 0, RAX, dst_disp);
+    emit_store64_mem(code, false, 0, RDX, dst_disp + 8);
+}
+
+#[cold]
+#[inline(never)]
+fn buf_unary128(buf: &mut DebugBuf, is_not: bool, a_disp: i32, dst_disp: i32) {
+    let code = buf.as_fast_mut();
+    if is_not {
+        emit_load_plain_mem(code, false, 0, RAX, 3, a_disp);
+        code.extend_from_slice(&[0x48, 0xf7, 0xd0]);
+        emit_store64_mem(code, false, 0, RAX, dst_disp);
+        emit_load_plain_mem(code, false, 0, RAX, 3, a_disp + 8);
+        code.extend_from_slice(&[0x48, 0xf7, 0xd0]);
+        emit_store64_mem(code, false, 0, RAX, dst_disp + 8);
+    } else {
+        code.extend_from_slice(&[0x31, 0xc0, 0x31, 0xd2, 0x48, 0x2b]);
+        push_base_disp(code, false, 0, RAX, a_disp);
+        code.extend_from_slice(&[0x48, 0x1b]);
+        push_base_disp(code, false, 0, RDX, a_disp + 8);
+        emit_store64_mem(code, false, 0, RAX, dst_disp);
+        emit_store64_mem(code, false, 0, RDX, dst_disp + 8);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn buf_overflow128(buf: &mut DebugBuf, op_idx: usize, only_flags: bool, a_disp: i32, b_disp: i32, dst_disp: i32, flag_disp: i32) {
+    let code = buf.as_fast_mut();
+    emit_load_plain_mem(code, false, 0, RAX, 3, a_disp);
+    emit_load_plain_mem(code, false, 0, RDX, 3, a_disp + 8);
+    let (op_lo, op_hi, set_cc) = match op_idx {
+        0 => (0x03u8, 0x13u8, 0x92u8),
+        1 => (0x03u8, 0x13u8, 0x90u8),
+        2 => (0x2bu8, 0x1bu8, 0x92u8),
+        _ => (0x2bu8, 0x1bu8, 0x90u8),
+    };
+    code.extend_from_slice(&[0x48, op_lo]);
+    push_base_disp(code, false, 0, RAX, b_disp);
+    code.extend_from_slice(&[0x48, op_hi]);
+    push_base_disp(code, false, 0, RDX, b_disp + 8);
+    emit_store64_mem(code, false, 0, RAX, dst_disp);
+    emit_store64_mem(code, false, 0, RDX, dst_disp + 8);
+    if !only_flags {
+        code.extend_from_slice(&[0x0f, set_cc, 0xc0, 0x0f, 0xb6, 0xc0]);
+        emit_store32_mem(code, false, 0, RAX, flag_disp);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn buf_select128(buf: &mut DebugBuf, cw: usize, c_disp: i32, t_disp: i32, f_disp: i32, dst_disp: i32) {
+    let code = buf.as_fast_mut();
+    emit_load_plain_mem(code, false, 0, RAX, cw, c_disp);
+    if cw == 3 {
+        code.extend_from_slice(&[0x48, 0x85, 0xc0]);
+    } else {
+        code.extend_from_slice(&[0x85, 0xc0]);
+    }
+    code.extend_from_slice(&[0x74, 0x00]);
+    let je_after = code.len();
+    code.extend_from_slice(&[0x0f, 0x10]);
+    push_base_disp(code, false, 0, 0, t_disp);
+    code.extend_from_slice(&[0xeb, 0x00]);
+    let jmp_after = code.len();
+    let je_rel = (jmp_after - je_after) as u8;
+    unsafe {
+        *code.base.add(je_after - 1).cast_mut() = je_rel;
+    }
+    code.extend_from_slice(&[0x0f, 0x10]);
+    push_base_disp(code, false, 0, 0, f_disp);
+    let jmp_rel = (code.len() - jmp_after) as u8;
+    unsafe {
+        *code.base.add(jmp_after - 1).cast_mut() = jmp_rel;
+    }
+    code.extend_from_slice(&[0x0f, 0x11]);
+    push_base_disp(code, false, 0, 0, dst_disp);
+}
+
+const POPCNT_SWAR_BYTES: [u8; 89] = [
+    0x48, 0x89, 0xc1, 0x48, 0xd1, 0xe9, 0x48, 0xba, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x48, 0x21, 0xd1, 0x48, 0x29, 0xc8,
+    0x48, 0x89, 0xc1, 0x48, 0xc1, 0xe9, 0x02, 0x48, 0xba, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x48, 0x21, 0xd0, 0x48, 0x21,
+    0xd1, 0x48, 0x01, 0xc8, 0x48, 0x89, 0xc1, 0x48, 0xc1, 0xe9, 0x04, 0x48, 0x01, 0xc8, 0x48, 0xba, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f, 0x0f,
+    0x0f, 0x0f, 0x48, 0x21, 0xd0, 0x48, 0xba, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x48, 0x0f, 0xaf, 0xc2, 0x48, 0xc1, 0xe8,
+    0x38,
+];
+
+#[cold]
+#[inline(never)]
+fn buf_popcnt(buf: &mut DebugBuf, w: usize, a_disp: i32, dst_disp: i32, keep: bool) {
+    let code = buf.as_fast_mut();
+    emit_load_plain_mem(code, false, 0, RAX, w, a_disp);
+    code.extend_from_slice(&POPCNT_SWAR_BYTES);
+    if !keep {
+        if w == 3 {
+            emit_store64_mem(code, false, 0, RAX, dst_disp);
+        } else {
+            emit_store32_mem(code, false, 0, RAX, dst_disp);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn buf_mul_hi(buf: &mut DebugBuf, signed: bool, w: usize, a_disp: i32, b_disp: i32, dst_disp: i32, keep: bool) {
+    let code = buf.as_fast_mut();
+    match w {
+        3 => {
+            emit_load_plain_mem(code, false, 0, RAX, 3, a_disp);
+            emit_load_plain_mem(code, false, 0, RCX, 3, b_disp);
+            code.extend_from_slice(&[0x48, 0xf7, if signed { 0xe9 } else { 0xe1 }, 0x48, 0x89, 0xd0]);
+            if !keep {
+                emit_store64_mem(code, false, 0, RAX, dst_disp);
+            }
+        }
+        2 => {
+            emit_load_plain_mem(code, false, 0, RAX, 2, a_disp);
+            emit_load_plain_mem(code, false, 0, RCX, 2, b_disp);
+            code.extend_from_slice(&[0xf7, if signed { 0xe9 } else { 0xe1 }, 0x89, 0xd0]);
+            if !keep {
+                emit_store32_mem(code, false, 0, RAX, dst_disp);
+            }
+        }
+        _ => {
+            if signed {
+                emit_load_signed_mem(code, false, 0, RAX, w, a_disp);
+                emit_load_signed_mem(code, false, 0, RCX, w, b_disp);
+            } else {
+                emit_load_plain_mem(code, false, 0, RAX, w, a_disp);
+                emit_load_plain_mem(code, false, 0, RCX, w, b_disp);
+            }
+            code.extend_from_slice(&[0x0f, 0xaf, 0xc1]);
+            let sh = if w == 0 { 8u8 } else { 16u8 };
+            code.extend_from_slice(&[0xc1, if signed { 0xf8 } else { 0xe8 }, sh]);
+            if !keep {
+                emit_store32_mem(code, false, 0, RAX, dst_disp);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn buf_shift128_var(buf: &mut DebugBuf, op: BinaryOp, a_disp: i32, b_disp: i32, dst_disp: i32) {
+    let code = buf.as_fast_mut();
+    emit_load_plain_mem(code, false, 0, RAX, 3, a_disp);
+    emit_load_plain_mem(code, false, 0, RDX, 3, a_disp + 8);
+    emit_load_plain_mem(code, false, 0, RCX, 0, b_disp);
+    const SHL128_VAR: [u8; 21] = [
+        0x48, 0x0f, 0xa5, 0xc2, 0x48, 0xd3, 0xe0, 0x45, 0x31, 0xc9, 0xf6, 0xc1, 0x40, 0x48, 0x0f, 0x45, 0xd0, 0x49, 0x0f, 0x45, 0xc1,
+    ];
+    const USHR128_VAR: [u8; 21] = [
+        0x45, 0x31, 0xc9, 0x48, 0x0f, 0xad, 0xd0, 0x48, 0xd3, 0xea, 0xf6, 0xc1, 0x40, 0x48, 0x0f, 0x45, 0xc2, 0x49, 0x0f, 0x45, 0xd1,
+    ];
+    const SSHR128_VAR: [u8; 25] = [
+        0x49, 0x89, 0xd1, 0x49, 0xc1, 0xf9, 0x3f, 0x48, 0x0f, 0xad, 0xd0, 0x48, 0xd3, 0xfa, 0xf6, 0xc1, 0x40, 0x48, 0x0f, 0x45, 0xc2, 0x49,
+        0x0f, 0x45, 0xd1,
+    ];
+    match op {
+        BinaryOp::Ishl => code.extend_from_slice(&SHL128_VAR),
+        BinaryOp::Ushr => code.extend_from_slice(&USHR128_VAR),
+        _ => code.extend_from_slice(&SSHR128_VAR),
+    }
+    emit_store64_mem(code, false, 0, RAX, dst_disp);
+    emit_store64_mem(code, false, 0, RDX, dst_disp + 8);
+}
+
 #[inline(always)]
-fn direct_emit_jmp_target(buf: &mut DebugBuf, state: &mut DirectState, cond: Option<u8>, ti: usize) {
+fn direct_fwd_fits_rel8(body: &Body, state: &DirectState, cur_pos: usize, ti: usize, cur_tail_max: u32) -> bool {
+    if cur_tail_max >= 120 || body.layout.len() <= 1 || state.blk_pos_stamp[ti] != state.pos_serial {
+        return false;
+    }
+    let tpos = state.blk_pos[ti] as usize;
+    if tpos <= cur_pos || tpos > cur_pos + 3 {
+        return false;
+    }
+    let mut est = cur_tail_max;
+    let insts_data = body.insts.as_slice();
+    for p in (cur_pos + 1)..tpos {
+        let blk = &body.blocks[body.layout[p].index()];
+        if blk.insts.len() > 6 {
+            return false;
+        }
+        est = est.saturating_add(8);
+        for &inst in &blk.insts {
+            let add = match insts_data[inst.index()] {
+                InstData::Iconst { ty, .. } if ty != Type::I128 => 0u32,
+                InstData::Fconst { .. } | InstData::StackAddr { .. } => 0,
+                InstData::Trap | InstData::Unreachable => 2,
+                InstData::Fence { .. } => 3,
+                InstData::Return { args } if args.len == 0 => 2,
+                InstData::Return { args } if args.len == 1 => 24,
+                InstData::Jump { dest } => body.block_call(dest).args.len.saturating_mul(28).saturating_add(10),
+                InstData::Brif { then_dest, else_dest, .. } => body
+                    .block_call(then_dest)
+                    .args
+                    .len
+                    .saturating_add(body.block_call(else_dest).args.len)
+                    .saturating_mul(28)
+                    .saturating_add(40),
+                InstData::DataAddr { .. } | InstData::FuncAddr { .. } => 28,
+                InstData::Load { ty, .. } if ty != Type::I128 => 38,
+                InstData::Store { .. } => 56,
+                InstData::Binary { .. } | InstData::Cast { .. } | InstData::Icmp { .. } => 56,
+                InstData::Call { args, .. } if args.len <= 2 => 72,
+                _ => return false,
+            };
+            est = est.saturating_add(add);
+            if est > 127 {
+                return false;
+            }
+        }
+    }
+    est <= 127
+}
+
+#[inline(never)]
+fn direct_emit_jmp_target(
+    body: &Body,
+    buf: &mut DebugBuf,
+    state: &mut DirectState,
+    cond: Option<u8>,
+    ti: usize,
+    cur_pos: usize,
+    cur_tail_max: u32,
+) {
     if state.block_seen[ti] == state.serial {
         let target_off = state.block_off[ti];
         let delta = i64::from(target_off) - (buf.len() as i64 + 2);
@@ -5248,6 +5701,19 @@ fn direct_emit_jmp_target(buf: &mut DebugBuf, state: &mut DirectState, cond: Opt
                 buf.extend_from_slice(&rel.to_le_bytes());
             }
         }
+    } else if direct_fwd_fits_rel8(body, state, cur_pos, ti, cur_tail_max) {
+        match cond {
+            None => {
+                buf.extend_from_slice(&[0xeb, 0]);
+                let at = buf.len() as u32 - 1;
+                state.fwd_patches_8.push((at, ti as u32));
+            }
+            Some(cc) => {
+                buf.extend_from_slice(&[0x70 + cc, 0]);
+                let at = buf.len() as u32 - 1;
+                state.fwd_patches_8.push((at, ti as u32));
+            }
+        }
     } else {
         match cond {
             None => {
@@ -5265,6 +5731,42 @@ fn direct_emit_jmp_target(buf: &mut DebugBuf, state: &mut DirectState, cond: Opt
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_materialize_cold(
+    buf: &mut DebugBuf,
+    kind: u8,
+    slot: i32,
+    imm: i64,
+    scratch_disp: i32,
+    rax: &mut i32,
+    flags: &mut u8,
+    rcx_zero: &mut bool,
+) -> i32 {
+    if (kind & VK_KIND_MASK) == VK_CONST {
+        if imm == 0 && *flags == 0xff {
+            buf_zero_store(buf, false, 0, 3, scratch_disp, *rcx_zero);
+            *rcx_zero = true;
+            if *rax == scratch_disp {
+                *rax = 0;
+            }
+        } else {
+            buf_const_store64(buf, false, 0, imm, scratch_disp);
+            if i32::try_from(imm).is_err() {
+                *rax = scratch_disp;
+            } else if *rax == scratch_disp {
+                *rax = 0;
+            }
+        }
+        scratch_disp
+    } else {
+        buf_stack_addr_store(buf, false, 0, slot, scratch_disp);
+        *rax = scratch_disp;
+        scratch_disp
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn direct_materialize(
@@ -5277,52 +5779,35 @@ fn direct_materialize(
     flags: &mut u8,
     rcx_zero: &mut bool,
 ) -> i32 {
-    match kind {
-        VK_CONST => {
-            if imm == 0 && *flags == 0xff {
-                buf_zero_store(buf, false, 0, 3, scratch_disp, *rcx_zero);
-                *rcx_zero = true;
-                if *rax == scratch_disp {
-                    *rax = 0;
-                }
-            } else {
-                buf_const_store64(buf, false, 0, imm, scratch_disp);
-                if i32::try_from(imm).is_err() {
-                    *rax = scratch_disp;
-                } else if *rax == scratch_disp {
-                    *rax = 0;
-                }
-            }
-            scratch_disp
-        }
-        VK_STACK => {
-            buf_stack_addr_store(buf, false, 0, slot, scratch_disp);
-            *rax = scratch_disp;
-            scratch_disp
-        }
-        _ => slot,
+    if (kind & VK_KIND_MASK) == VK_SLOT {
+        return slot;
     }
+    direct_materialize_cold(buf, kind, slot, imm, scratch_disp, rax, flags, rcx_zero)
 }
 
 struct DirectAlloc {
-    head_next: i32,
-    head_limit: i32,
+    pool_disps: [i32; 14],
+    free_mask: u16,
+    defer_mask: u16,
     cursor: u64,
+    forward_only: bool,
+    sret_vi: usize,
 }
 
 impl DirectAlloc {
     #[inline(always)]
-    fn alloc_scalar(&mut self) -> Option<i32> {
-        if self.head_next >= self.head_limit {
-            let disp = self.head_next;
-            self.head_next -= 8;
-            return Some(disp);
+    fn alloc_slot(&mut self) -> Option<(i32, u8)> {
+        let m = self.free_mask;
+        if m != 0 {
+            let b = m.trailing_zeros() as u8;
+            self.free_mask = m & (m - 1);
+            return Some((self.pool_disps[b as usize], b));
         }
         self.cursor += 8;
         if self.cursor > (1u64 << 29) {
             return None;
         }
-        Some(-(self.cursor as i32))
+        Some((-(self.cursor as i32), 0xff))
     }
 
     #[inline(always)]
@@ -5333,6 +5818,14 @@ impl DirectAlloc {
         }
         Some(-(self.cursor as i32))
     }
+
+    #[inline(always)]
+    fn flush_deferred(&mut self) {
+        if self.defer_mask != 0 {
+            self.free_mask |= self.defer_mask;
+            self.defer_mask = 0;
+        }
+    }
 }
 
 #[cold]
@@ -5342,34 +5835,30 @@ fn direct_ensure_val_cold(body: &Body, state: &mut DirectState, alloc: &mut Dire
     while let ValueDef::Alias(next) = body.values[vi].def {
         vi = next.index();
     }
-    if state.val_stamp[vi] == serial {
-        return Some(vi);
-    }
-    if state.param_stamp[vi] == serial {
-        state.val_stamp[vi] = serial;
+    if state.vals[vi].stamp == serial {
         return Some(vi);
     }
     let ty = body.values[vi].ty;
     if let ValueDef::Result(def_inst, 0) = body.values[vi].def {
         match body.insts[def_inst.index()] {
             InstData::Iconst { ty: cty, imm } if cty != Type::I128 && direct_width(cty).is_some() => {
-                state.val_stamp[vi] = serial;
-                state.val_kind[vi] = VK_CONST;
+                state.vals[vi].stamp = serial;
+                state.vals[vi].kind = VK_CONST;
                 state.val_imm[vi] = signed_bits_fast(cty, imm as u64);
                 return Some(vi);
             }
             InstData::Fconst { ty: cty, bits } if direct_width(cty).is_some() => {
-                state.val_stamp[vi] = serial;
-                state.val_kind[vi] = VK_CONST;
+                state.vals[vi].stamp = serial;
+                state.vals[vi].kind = VK_CONST;
                 state.val_imm[vi] = signed_bits_fast(cty, bits);
                 return Some(vi);
             }
             InstData::StackAddr { slot, offset } => {
                 let disp = state.stack_slots[slot.index()].checked_add(offset)?;
                 if disp.abs() <= 0x1000_0000 {
-                    state.val_stamp[vi] = serial;
-                    state.val_kind[vi] = VK_STACK;
-                    state.val_slot[vi] = disp;
+                    state.vals[vi].stamp = serial;
+                    state.vals[vi].kind = VK_STACK;
+                    state.vals[vi].slot = disp;
                     return Some(vi);
                 }
             }
@@ -5378,17 +5867,15 @@ fn direct_ensure_val_cold(body: &Body, state: &mut DirectState, alloc: &mut Dire
     }
     if ty == Type::I128 {
         let disp = alloc.alloc_wide()?;
-        state.val_slot[vi] = disp;
-        state.val_kind[vi] = VK_WIDE;
-        state.param_stamp[vi] = serial;
-        state.val_stamp[vi] = serial;
+        state.vals[vi].slot = disp;
+        state.vals[vi].kind = VK_WIDE | KF_PINNED;
+        state.vals[vi].stamp = serial;
         Some(vi)
     } else if direct_width(ty).is_some() {
-        let disp = alloc.alloc_scalar()?;
-        state.val_slot[vi] = disp;
-        state.val_kind[vi] = VK_SLOT;
-        state.param_stamp[vi] = serial;
-        state.val_stamp[vi] = serial;
+        let (disp, _) = alloc.alloc_slot()?;
+        state.vals[vi].slot = disp;
+        state.vals[vi].kind = VK_SLOT | KF_PINNED;
+        state.vals[vi].stamp = serial;
         Some(vi)
     } else {
         None
@@ -5398,14 +5885,26 @@ fn direct_ensure_val_cold(body: &Body, state: &mut DirectState, alloc: &mut Dire
 #[inline(always)]
 fn direct_resolve(body: &Body, state: &mut DirectState, alloc: &mut DirectAlloc, v: nanorust_ir::Value) -> Option<usize> {
     let vi = v.index();
-    if state.val_stamp[vi] == state.serial {
-        Some(vi)
+    let idx = if unsafe { state.vals.get_unchecked(vi).stamp } == state.serial {
+        vi
     } else {
-        direct_ensure_val_cold(body, state, alloc, vi)
+        direct_ensure_val_cold(body, state, alloc, vi)?
+    };
+    let dv = unsafe { state.vals.get_unchecked_mut(idx) };
+    if (dv.kind & KF_FREEABLE) != 0 {
+        let uc = unsafe { state.use_cnt.get_unchecked_mut(idx) };
+        let c = *uc;
+        if c <= 1 {
+            dv.kind &= !KF_FREEABLE;
+            alloc.defer_mask |= 1u16 << dv.pool_bit;
+        } else {
+            *uc = c - 1;
+        }
     }
+    Some(idx)
 }
 
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn direct_emit_edge(
     buf: &mut DebugBuf,
@@ -5417,6 +5916,8 @@ fn direct_emit_edge(
     call: BlockCall,
     next_blk: Option<nanorust_ir::Block>,
     fall: bool,
+    cur_pos: usize,
+    cur_tail_max: u32,
     rax: &mut i32,
     flags: u8,
     rcx_zero: &mut bool,
@@ -5430,10 +5931,12 @@ fn direct_emit_edge(
         return false;
     }
     if args.len() > 1 {
+        let values = body.values.as_slice();
         for (j, &arg) in args.iter().enumerate() {
-            let Some(ai) = direct_resolve(body, state, alloc, arg) else {
-                return false;
-            };
+            let mut ai = arg.index();
+            if let ValueDef::Alias(next) = values[ai].def {
+                ai = direct_chase_alias_cold(values, next);
+            }
             for (i, &p) in params.iter().enumerate() {
                 if i != j && p.index() == ai {
                     return false;
@@ -5453,25 +5956,35 @@ fn direct_emit_edge(
             if !wide && direct_width(pty).is_none() {
                 return false;
             }
-            if state.param_stamp[pi] != serial {
-                let Some(disp) = (if wide { alloc.alloc_wide() } else { alloc.alloc_scalar() }) else {
-                    return false;
-                };
-                state.val_slot[pi] = disp;
-                state.val_kind[pi] = if wide { VK_WIDE } else { VK_SLOT };
-                state.param_stamp[pi] = serial;
+            if state.vals[pi].stamp != serial {
+                if wide {
+                    let Some(disp) = alloc.alloc_wide() else {
+                        return false;
+                    };
+                    state.vals[pi].slot = disp;
+                    state.vals[pi].kind = VK_WIDE | KF_PINNED;
+                    state.vals[pi].stamp = serial;
+                } else {
+                    let Some((disp, _)) = alloc.alloc_slot() else {
+                        return false;
+                    };
+                    state.vals[pi].slot = disp;
+                    state.vals[pi].kind = VK_SLOT | KF_PINNED;
+                    state.vals[pi].stamp = serial;
+                }
             }
-            let to = state.val_slot[pi];
+            let to = state.vals[pi].slot;
+            let akind = state.vals[ai].kind_only();
+            let aslot = state.vals[ai].slot;
             if wide {
-                if state.val_kind[ai] != VK_WIDE {
+                if akind != VK_WIDE {
                     return false;
                 }
-                let from = state.val_slot[ai];
-                if from != to {
-                    buf_copy128(buf, false, 0, from, to);
+                if aslot != to {
+                    buf_copy128(buf, false, 0, aslot, to);
                 }
             } else {
-                match state.val_kind[ai] {
+                match akind {
                     VK_CONST => {
                         let imm = state.val_imm[ai];
                         if imm == 0 && flags == 0xff {
@@ -5490,17 +6003,16 @@ fn direct_emit_edge(
                         }
                     }
                     VK_STACK => {
-                        buf_stack_addr_store(buf, false, 0, state.val_slot[ai], to);
+                        buf_stack_addr_store(buf, false, 0, aslot, to);
                         *rax = to;
                     }
                     VK_SLOT => {
-                        let from = state.val_slot[ai];
-                        if from == 1 {
+                        if aslot == 1 {
                             buf_spill_rax(buf, false, 0, to);
                             *rax = to;
-                        } else if from != to {
-                            let in_rax = *rax == from;
-                            buf_copy(buf, false, 0, from, to, in_rax, false);
+                        } else if aslot != to {
+                            let in_rax = *rax == aslot;
+                            buf_copy(buf, false, 0, aslot, to, in_rax, false);
                             *rax = to;
                         }
                     }
@@ -5511,11 +6023,1478 @@ fn direct_emit_edge(
     }
     if !fall || next_blk != Some(data.block) {
         buf.ensure_at(out_code, base_len, 16);
-        direct_emit_jmp_target(buf, state, None, ti);
+        direct_emit_jmp_target(body, buf, state, None, ti, cur_pos, cur_tail_max);
         *rax = 0;
         *rcx_zero = false;
     }
     true
+}
+
+#[inline(always)]
+fn direct_alloc_scalar(
+    vals: &mut [DirectVal],
+    use_cnt: &[u8],
+    alloc: &mut DirectAlloc,
+    vi: usize,
+    serial: u32,
+    rax: &mut i32,
+) -> Option<i32> {
+    let dv = unsafe { vals.get_unchecked_mut(vi) };
+    if dv.is_pinned(serial) {
+        return Some(dv.slot);
+    }
+    let (disp, bit) = alloc.alloc_slot()?;
+    if *rax == disp {
+        *rax = 0;
+    }
+    dv.stamp = serial;
+    dv.slot = disp;
+    if bit != 0xff && alloc.forward_only && vi != alloc.sret_vi && unsafe { *use_cnt.get_unchecked(vi) } != 255 {
+        dv.kind = VK_SLOT | KF_FREEABLE;
+        dv.pool_bit = bit;
+    } else {
+        dv.kind = VK_SLOT;
+    }
+    Some(disp)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_flush_pending_cold(
+    buf: &mut DebugBuf,
+    vals: &mut [DirectVal],
+    use_cnt: &[u8],
+    alloc: &mut DirectAlloc,
+    pv: usize,
+    serial: u32,
+    rax: &mut i32,
+) -> bool {
+    let Some(d) = direct_alloc_scalar(vals, use_cnt, alloc, pv, serial, rax) else {
+        return false;
+    };
+    buf_spill_rax(buf, false, 0, d);
+    *rax = d;
+    true
+}
+
+struct DirectRegs {
+    rax: i32,
+    pending_val: u32,
+    flags: u8,
+    rcx_zero: bool,
+}
+
+#[inline]
+fn direct_alloc_wide(vals: &mut [DirectVal], alloc: &mut DirectAlloc, vi: usize, serial: u32) -> Option<i32> {
+    let dv = &mut vals[vi];
+    if dv.is_pinned(serial) {
+        Some(dv.slot)
+    } else {
+        let disp = alloc.alloc_wide()?;
+        dv.stamp = serial;
+        dv.kind = VK_WIDE;
+        dv.slot = disp;
+        Some(disp)
+    }
+}
+
+#[inline]
+fn direct_flush_regs(buf: &mut DebugBuf, state: &mut DirectState, alloc: &mut DirectAlloc, serial: u32, regs: &mut DirectRegs) -> bool {
+    if regs.pending_val != u32::MAX {
+        let pv = regs.pending_val as usize;
+        regs.pending_val = u32::MAX;
+        return direct_flush_pending_cold(buf, &mut state.vals, &state.use_cnt, alloc, pv, serial, &mut regs.rax);
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_emit_binary_cold(
+    buf: &mut DebugBuf,
+    out_code: &mut Vec<u8>,
+    base_len: usize,
+    body: &Body,
+    state: &mut DirectState,
+    alloc: &mut DirectAlloc,
+    serial: u32,
+    op: BinaryOp,
+    ty: Type,
+    ai: usize,
+    bi_v: usize,
+    ri: usize,
+    regs: &mut DirectRegs,
+) -> bool {
+    let values = body.values.as_slice();
+    let insts_data = body.insts.as_slice();
+    if ty == Type::I128 {
+        if state.vals[ai].kind_only() == VK_WIDE && state.vals[bi_v].kind_only() == VK_WIDE {
+            if matches!(
+                op,
+                BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
+            ) {
+                if !direct_flush_regs(buf, state, alloc, serial, regs) {
+                    return false;
+                }
+                let Some(dst) = direct_alloc_wide(&mut state.vals, alloc, ri, serial) else {
+                    return false;
+                };
+                buf_bin128(buf, op, state.vals[ai].slot, state.vals[bi_v].slot, dst);
+                regs.rax = 0;
+                regs.flags = 0xff;
+                regs.rcx_zero = false;
+                return true;
+            }
+            if op == BinaryOp::Imul {
+                if !direct_flush_regs(buf, state, alloc, serial, regs) {
+                    return false;
+                }
+                let Some(dst) = direct_alloc_wide(&mut state.vals, alloc, ri, serial) else {
+                    return false;
+                };
+                buf_imul128(buf, state.vals[ai].slot, state.vals[bi_v].slot, dst);
+                regs.rax = 0;
+                regs.flags = 0xff;
+                regs.rcx_zero = false;
+                return true;
+            }
+        }
+        if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) && state.vals[ai].kind_only() == VK_WIDE {
+            if !direct_flush_regs(buf, state, alloc, serial, regs) {
+                return false;
+            }
+            let Some(dst) = direct_alloc_wide(&mut state.vals, alloc, ri, serial) else {
+                return false;
+            };
+            buf.ensure_at(out_code, base_len, 96);
+            if let ValueDef::Result(di, 0) = values[bi_v].def
+                && let InstData::Iconst { imm, .. } = insts_data[di.index()]
+            {
+                buf_shift128_imm(buf, op, state.vals[ai].slot, imm as u32, dst);
+            } else {
+                let b_slot = direct_materialize(
+                    buf,
+                    state.vals[bi_v].kind_only(),
+                    state.vals[bi_v].slot,
+                    state.val_imm[bi_v],
+                    -8,
+                    &mut regs.rax,
+                    &mut regs.flags,
+                    &mut regs.rcx_zero,
+                );
+                buf_shift128_var(buf, op, state.vals[ai].slot, b_slot, dst);
+            }
+            regs.rax = 0;
+            regs.flags = 0xff;
+            regs.rcx_zero = false;
+            return true;
+        }
+        return false;
+    }
+    let op_byte = match op {
+        BinaryOp::Fadd => 0x58u8,
+        BinaryOp::Fsub => 0x5cu8,
+        BinaryOp::Fmul => 0x59u8,
+        BinaryOp::Fdiv => 0x5eu8,
+        _ => return false,
+    };
+    if !direct_flush_regs(buf, state, alloc, serial, regs) {
+        return false;
+    }
+    let a_slot = direct_materialize(
+        buf,
+        state.vals[ai].kind_only(),
+        state.vals[ai].slot,
+        state.val_imm[ai],
+        -8,
+        &mut regs.rax,
+        &mut regs.flags,
+        &mut regs.rcx_zero,
+    );
+    let b_slot = direct_materialize(
+        buf,
+        state.vals[bi_v].kind_only(),
+        state.vals[bi_v].slot,
+        state.val_imm[bi_v],
+        -16,
+        &mut regs.rax,
+        &mut regs.flags,
+        &mut regs.rcx_zero,
+    );
+    let Some(dst) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, ri, serial, &mut regs.rax) else {
+        return false;
+    };
+    buf_fbin(buf, ty == Type::F64, op_byte, a_slot, b_slot, dst);
+    if regs.rax == dst {
+        regs.rax = 0;
+    }
+    regs.flags = 0xff;
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_emit_unary(
+    buf: &mut DebugBuf,
+    out_code: &mut Vec<u8>,
+    base_len: usize,
+    body: &Body,
+    state: &mut DirectState,
+    alloc: &mut DirectAlloc,
+    serial: u32,
+    op: UnaryOp,
+    arg: nanorust_ir::Value,
+    ii: usize,
+    regs: &mut DirectRegs,
+) -> bool {
+    let Some(ai) = direct_resolve(body, state, alloc, arg) else {
+        return false;
+    };
+    let ty = body.values[ai].ty;
+    let ri = body.pool[body.results[ii].start as usize].index();
+    if state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
+        return true;
+    }
+    if ty == Type::I128 {
+        if !matches!(op, UnaryOp::Ineg | UnaryOp::Bnot) || state.vals[ai].kind_only() != VK_WIDE {
+            return false;
+        }
+        if !direct_flush_regs(buf, state, alloc, serial, regs) {
+            return false;
+        }
+        let Some(dst) = direct_alloc_wide(&mut state.vals, alloc, ri, serial) else {
+            return false;
+        };
+        buf_unary128(buf, op == UnaryOp::Bnot, state.vals[ai].slot, dst);
+        regs.rax = 0;
+        regs.flags = 0xff;
+        regs.rcx_zero = false;
+        return true;
+    }
+    if !direct_is_int(ty) {
+        return false;
+    }
+    if matches!(op, UnaryOp::Ineg | UnaryOp::Bnot) && state.vals[ai].kind_only() == VK_CONST && !state.vals[ri].is_pinned(serial) {
+        let c = state.val_imm[ai] as u64;
+        let v = if op == UnaryOp::Ineg { c.wrapping_neg() } else { !c };
+        state.vals[ri].stamp = serial;
+        state.vals[ri].kind = VK_CONST;
+        state.val_imm[ri] = signed_bits_fast(ty, v);
+        return true;
+    }
+    let w = direct_width(ty).unwrap();
+    let keep = state.use_cnt[ri] == 1 && !state.vals[ri].is_pinned(serial);
+    if matches!(op, UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt) {
+        if !direct_flush_regs(buf, state, alloc, serial, regs) {
+            return false;
+        }
+        let a_slot = direct_materialize(
+            buf,
+            state.vals[ai].kind_only(),
+            state.vals[ai].slot,
+            state.val_imm[ai],
+            -8,
+            &mut regs.rax,
+            &mut regs.flags,
+            &mut regs.rcx_zero,
+        );
+        let dst = if keep {
+            state.vals[ri].stamp = serial;
+            state.vals[ri].kind = VK_SLOT;
+            state.vals[ri].slot = 1;
+            0
+        } else {
+            let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, ri, serial, &mut regs.rax) else {
+                return false;
+            };
+            d
+        };
+        if op == UnaryOp::Clz {
+            buf_clz(buf, w, a_slot, dst, keep);
+        } else if op == UnaryOp::Ctz {
+            buf_ctz(buf, w, a_slot, dst, keep);
+        } else {
+            buf.ensure_at(out_code, base_len, 128);
+            buf_popcnt(buf, w, a_slot, dst, keep);
+        }
+        if keep {
+            regs.rax = 1;
+            regs.pending_val = ri as u32;
+        } else {
+            regs.rax = dst;
+        }
+        regs.flags = 0xff;
+        regs.rcx_zero = false;
+        return true;
+    }
+    let consumed_pend = regs.pending_val == ai as u32;
+    if consumed_pend {
+        regs.pending_val = u32::MAX;
+        regs.rax = 0;
+    } else if !direct_flush_regs(buf, state, alloc, serial, regs) {
+        return false;
+    }
+    let (a_slot, in_rax) = if consumed_pend {
+        (0, true)
+    } else {
+        let a_s = direct_materialize(
+            buf,
+            state.vals[ai].kind_only(),
+            state.vals[ai].slot,
+            state.val_imm[ai],
+            -8,
+            &mut regs.rax,
+            &mut regs.flags,
+            &mut regs.rcx_zero,
+        );
+        (a_s, regs.rax == a_s)
+    };
+    let dst = if keep {
+        state.vals[ri].stamp = serial;
+        state.vals[ri].kind = VK_SLOT;
+        state.vals[ri].slot = 1;
+        0
+    } else {
+        let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, ri, serial, &mut regs.rax) else {
+            return false;
+        };
+        d
+    };
+    if op == UnaryOp::Bswap {
+        buf_bswap(buf, w, a_slot, dst, in_rax, keep);
+    } else {
+        buf_unary_int(buf, false, 0, op == UnaryOp::Bnot, a_slot, dst, in_rax, keep);
+    }
+    if keep {
+        regs.rax = 1;
+        regs.pending_val = ri as u32;
+    } else {
+        regs.rax = dst;
+    }
+    regs.flags = 0xff;
+    regs.rcx_zero = false;
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_emit_select(
+    buf: &mut DebugBuf,
+    body: &Body,
+    state: &mut DirectState,
+    alloc: &mut DirectAlloc,
+    serial: u32,
+    args: [nanorust_ir::Value; 3],
+    ii: usize,
+    regs: &mut DirectRegs,
+) -> bool {
+    if !direct_flush_regs(buf, state, alloc, serial, regs) {
+        return false;
+    }
+    let [c, t, fv] = args;
+    let Some(ci) = direct_resolve(body, state, alloc, c) else {
+        return false;
+    };
+    let Some(ti) = direct_resolve(body, state, alloc, t) else {
+        return false;
+    };
+    let Some(fi) = direct_resolve(body, state, alloc, fv) else {
+        return false;
+    };
+    let values = body.values.as_slice();
+    let Some(cw) = direct_width(values[ci].ty) else {
+        return false;
+    };
+    let ri = body.pool[body.results[ii].start as usize].index();
+    if values[ti].ty == Type::I128 {
+        if state.vals[ti].kind_only() != VK_WIDE || state.vals[fi].kind_only() != VK_WIDE {
+            return false;
+        }
+        let Some(dst) = direct_alloc_wide(&mut state.vals, alloc, ri, serial) else {
+            return false;
+        };
+        let mut c_slot = state.vals[ci].slot;
+        if state.vals[ci].kind_only() != VK_SLOT {
+            c_slot = direct_materialize(
+                buf,
+                state.vals[ci].kind_only(),
+                state.vals[ci].slot,
+                state.val_imm[ci],
+                -8,
+                &mut regs.rax,
+                &mut regs.flags,
+                &mut regs.rcx_zero,
+            );
+        }
+        buf_select128(buf, cw, c_slot, state.vals[ti].slot, state.vals[fi].slot, dst);
+        regs.rax = 0;
+        regs.flags = 0xff;
+        regs.rcx_zero = false;
+        return true;
+    }
+    if direct_width(values[ti].ty).is_none() {
+        return false;
+    }
+    let Some(dst) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, ri, serial, &mut regs.rax) else {
+        return false;
+    };
+    let mut c_slot = state.vals[ci].slot;
+    if state.vals[ci].kind_only() != VK_SLOT {
+        c_slot = direct_materialize(
+            buf,
+            state.vals[ci].kind_only(),
+            state.vals[ci].slot,
+            state.val_imm[ci],
+            -8,
+            &mut regs.rax,
+            &mut regs.flags,
+            &mut regs.rcx_zero,
+        );
+    }
+    let mut t_slot = state.vals[ti].slot;
+    if state.vals[ti].kind_only() != VK_SLOT {
+        let ts = if c_slot != -8 { -8 } else { -16 };
+        t_slot = direct_materialize(
+            buf,
+            state.vals[ti].kind_only(),
+            state.vals[ti].slot,
+            state.val_imm[ti],
+            ts,
+            &mut regs.rax,
+            &mut regs.flags,
+            &mut regs.rcx_zero,
+        );
+    }
+    let mut f_slot = state.vals[fi].slot;
+    let mut tmp_f = 0xffu8;
+    if state.vals[fi].kind_only() != VK_SLOT {
+        let fs = if c_slot != -16 && t_slot != -16 {
+            -16
+        } else if c_slot != -8 && t_slot != -8 {
+            -8
+        } else {
+            let Some((d, bit)) = alloc.alloc_slot() else {
+                return false;
+            };
+            tmp_f = bit;
+            d
+        };
+        f_slot = direct_materialize(
+            buf,
+            state.vals[fi].kind_only(),
+            state.vals[fi].slot,
+            state.val_imm[fi],
+            fs,
+            &mut regs.rax,
+            &mut regs.flags,
+            &mut regs.rcx_zero,
+        );
+    }
+    let cond_in_rax = regs.rax == c_slot && c_slot != t_slot && c_slot != f_slot;
+    buf_select(buf, false, 0, cw, c_slot, t_slot, f_slot, dst, cond_in_rax, false);
+    if tmp_f != 0xff {
+        alloc.free_mask |= 1u16 << tmp_f;
+    }
+    regs.rax = dst;
+    regs.flags = 0xff;
+    if !cond_in_rax {
+        regs.rcx_zero = false;
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_emit_overflow(
+    buf: &mut DebugBuf,
+    body: &Body,
+    state: &mut DirectState,
+    alloc: &mut DirectAlloc,
+    serial: u32,
+    op: OverflowOp,
+    args: [nanorust_ir::Value; 2],
+    ii: usize,
+    next_inst: Option<nanorust_ir::Inst>,
+    regs: &mut DirectRegs,
+) -> bool {
+    if !direct_flush_regs(buf, state, alloc, serial, regs) {
+        return false;
+    }
+    let [a, b] = args;
+    let Some(ai) = direct_resolve(body, state, alloc, a) else {
+        return false;
+    };
+    let Some(bi_v) = direct_resolve(body, state, alloc, b) else {
+        return false;
+    };
+    let ty = body.values[ai].ty;
+    let rs = body.results[ii].start as usize;
+    let res0 = body.pool[rs];
+    let res1 = body.pool[rs + 1];
+    let fused = next_inst.is_some_and(|next| matches!(body.insts[next.index()], InstData::Brif { cond: bc, .. } if bc == res1));
+    let only_flags = (fused && state.use_cnt[res1.index()] == 1 && !state.vals[res1.index()].is_pinned(serial))
+        || (!fused && state.use_cnt[res1.index()] == 0 && !state.vals[res1.index()].is_pinned(serial));
+    if ty == Type::I128 {
+        let op_idx = match op {
+            OverflowOp::Uadd => 0usize,
+            OverflowOp::Sadd => 1,
+            OverflowOp::Usub => 2,
+            OverflowOp::Ssub => 3,
+            _ => return false,
+        };
+        if state.vals[ai].kind_only() != VK_WIDE || state.vals[bi_v].kind_only() != VK_WIDE {
+            return false;
+        }
+        let Some(dst) = direct_alloc_wide(&mut state.vals, alloc, res0.index(), serial) else {
+            return false;
+        };
+        let flag_slot = if only_flags {
+            state.vals[res1.index()].stamp = serial;
+            state.vals[res1.index()].kind = VK_SLOT;
+            state.vals[res1.index()].slot = 0;
+            0
+        } else {
+            let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, res1.index(), serial, &mut regs.rax) else {
+                return false;
+            };
+            d
+        };
+        buf_overflow128(buf, op_idx, only_flags, state.vals[ai].slot, state.vals[bi_v].slot, dst, flag_slot);
+        regs.rax = 0;
+        regs.rcx_zero = false;
+        regs.flags = if fused {
+            if op_idx == 0 || op_idx == 2 { 0x02 } else { 0x00 }
+        } else {
+            0xff
+        };
+        return true;
+    }
+    if !direct_is_int(ty) {
+        return false;
+    }
+    let w = direct_width(ty).unwrap();
+    let Some(dst) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, res0.index(), serial, &mut regs.rax) else {
+        return false;
+    };
+    let flag_slot = if only_flags {
+        state.vals[res1.index()].stamp = serial;
+        state.vals[res1.index()].kind = VK_SLOT;
+        state.vals[res1.index()].slot = 0;
+        0
+    } else {
+        let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, res1.index(), serial, &mut regs.rax) else {
+            return false;
+        };
+        d
+    };
+    let op_idx = match op {
+        OverflowOp::Uadd => 0usize,
+        OverflowOp::Sadd => 1,
+        OverflowOp::Usub => 2,
+        OverflowOp::Ssub => 3,
+        OverflowOp::Umul => 4,
+        OverflowOp::Smul => 5,
+    };
+    let imm_pair = if op_idx <= 3 && state.vals[bi_v].kind_only() == VK_CONST && i32::try_from(state.val_imm[bi_v]).is_ok() {
+        Some((ai, state.val_imm[bi_v]))
+    } else if op_idx <= 1 && state.vals[ai].kind_only() == VK_CONST && i32::try_from(state.val_imm[ai]).is_ok() {
+        Some((bi_v, state.val_imm[ai]))
+    } else {
+        None
+    };
+    if let Some((fi, imm)) = imm_pair {
+        let f_slot = direct_materialize(
+            buf,
+            state.vals[fi].kind_only(),
+            state.vals[fi].slot,
+            state.val_imm[fi],
+            -8,
+            &mut regs.rax,
+            &mut regs.flags,
+            &mut regs.rcx_zero,
+        );
+        let in_rax = regs.rax == f_slot;
+        buf_overflow_imm(buf, false, 0, op_idx, w, in_rax, only_flags, f_slot, dst, flag_slot, imm);
+    } else {
+        let mut a_slot = direct_materialize(
+            buf,
+            state.vals[ai].kind_only(),
+            state.vals[ai].slot,
+            state.val_imm[ai],
+            -8,
+            &mut regs.rax,
+            &mut regs.flags,
+            &mut regs.rcx_zero,
+        );
+        let mut b_slot = direct_materialize(
+            buf,
+            state.vals[bi_v].kind_only(),
+            state.vals[bi_v].slot,
+            state.val_imm[bi_v],
+            -16,
+            &mut regs.rax,
+            &mut regs.flags,
+            &mut regs.rcx_zero,
+        );
+        if op_idx <= 1 && regs.rax == b_slot && regs.rax != a_slot {
+            std::mem::swap(&mut a_slot, &mut b_slot);
+        }
+        let in_rax = regs.rax == a_slot;
+        buf_overflow_mem(buf, false, 0, op_idx, w, in_rax, only_flags, true, a_slot, b_slot, dst, flag_slot);
+    }
+    regs.rax = dst;
+    regs.rcx_zero = false;
+    regs.flags = if fused {
+        if op_idx == 0 || op_idx == 2 { 0x02 } else { 0x00 }
+    } else {
+        0xff
+    };
+    true
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn direct_emit_call_or_invoke(
+    buf: &mut DebugBuf,
+    out_code: &mut Vec<u8>,
+    base_len: usize,
+    relocs: &mut Vec<nanorust_x86_64::CodeReloc>,
+    calls: &mut Vec<(u32, u32, u32)>,
+    pads: &mut Vec<(u32, BlockCall)>,
+    module: &Module,
+    body: &Body,
+    state: &mut DirectState,
+    alloc: &mut DirectAlloc,
+    serial: u32,
+    inst: nanorust_ir::Inst,
+    inst_data: InstData,
+    next_blk: Option<nanorust_ir::Block>,
+    position: usize,
+    max_outgoing: &mut usize,
+    regs: &mut DirectRegs,
+) -> bool {
+    let (callee, args, invoke_dests) = match inst_data {
+        InstData::Call { callee, args } => (callee, args, None),
+        InstData::Invoke {
+            callee,
+            args,
+            normal,
+            cleanup,
+        } => (callee, args, Some((normal, cleanup))),
+        _ => return false,
+    };
+    let is_invoke = invoke_dests.is_some();
+    let csig = match callee {
+        Callee::Direct(id) => &module.func(id).sig,
+        Callee::Indirect(sig_id) => module.sig(sig_id),
+    };
+    let values = body.values.as_slice();
+    let list = body.list(args);
+    let skip = usize::from(matches!(callee, Callee::Indirect(_)));
+    buf.ensure_at(out_code, base_len, list.len().saturating_mul(28) + 128);
+    let mut pend_arg_reg = usize::MAX;
+    if regs.pending_val != u32::MAX && skip == 0 {
+        let pv = regs.pending_val;
+        let mut reg_k = 0usize;
+        let mut hit = usize::MAX;
+        let mut hit_kind = 0usize;
+        let mut count = 0usize;
+        for (&arg, param) in list.iter().zip(&csig.params) {
+            let mut ai = arg.index();
+            while let ValueDef::Alias(next) = values[ai].def {
+                ai = next.index();
+            }
+            if param.ty == Type::I128 {
+                if ai as u32 == pv {
+                    count = 2;
+                    break;
+                }
+                if reg_k + 2 <= 6 {
+                    reg_k += 2;
+                }
+            } else {
+                if ai as u32 == pv {
+                    count += 1;
+                    if reg_k < 6
+                        && reg_k != 3
+                        && let Some(k) = direct_extend_kind(param.kind, values[ai].ty)
+                    {
+                        hit = reg_k;
+                        hit_kind = k;
+                    }
+                }
+                if reg_k < 6 {
+                    reg_k += 1;
+                }
+            }
+        }
+        if count == 1 && hit != usize::MAX {
+            buf_arg_from_rax_kind(buf, hit, hit_kind);
+            regs.pending_val = u32::MAX;
+            regs.rax = 0;
+            pend_arg_reg = hit;
+        }
+    }
+    if !direct_flush_regs(buf, state, alloc, serial, regs) {
+        return false;
+    }
+    let fn_slot = if skip == 1 {
+        let Some(fi) = direct_resolve(body, state, alloc, list[0]) else {
+            return false;
+        };
+        Some(direct_materialize(
+            buf,
+            state.vals[fi].kind_only(),
+            state.vals[fi].slot,
+            state.val_imm[fi],
+            -8,
+            &mut regs.rax,
+            &mut regs.flags,
+            &mut regs.rcx_zero,
+        ))
+    } else {
+        None
+    };
+    let mut ri_arg = 0usize;
+    let mut stack_out_words = 0usize;
+    for (&arg, param) in list[skip..].iter().zip(&csig.params) {
+        if ri_arg == pend_arg_reg {
+            ri_arg += 1;
+            continue;
+        }
+        let Some(ai) = direct_resolve(body, state, alloc, arg) else {
+            return false;
+        };
+        let ty = values[ai].ty;
+        if ty == Type::I128 {
+            if state.vals[ai].kind_only() != VK_WIDE {
+                return false;
+            }
+            let from = state.vals[ai].slot;
+            if ri_arg + 2 <= 6 {
+                buf_arg_load(buf, false, 0, ri_arg, 3, from);
+                buf_arg_load(buf, false, 0, ri_arg + 1, 3, from + 8);
+                ri_arg += 2;
+            } else {
+                stack_out_words = stack_out_words.next_multiple_of(2);
+                emit_load_plain_mem(buf.as_fast_mut(), false, 0, R10, 3, from);
+                buf_store_rsp_off(buf, R10, 8 * stack_out_words as i32);
+                emit_load_plain_mem(buf.as_fast_mut(), false, 0, R10, 3, from + 8);
+                buf_store_rsp_off(buf, R10, 8 * (stack_out_words + 1) as i32);
+                stack_out_words += 2;
+            }
+        } else if ri_arg < 6 {
+            match state.vals[ai].kind_only() {
+                VK_CONST => {
+                    buf_arg_imm(buf, ri_arg, direct_extend_const(param.kind, ty, state.val_imm[ai]));
+                }
+                VK_STACK => {
+                    buf_arg_stack_addr(buf, false, 0, ri_arg, state.vals[ai].slot);
+                }
+                VK_SLOT => {
+                    let from = state.vals[ai].slot;
+                    let Some(kind) = direct_extend_kind(param.kind, ty) else {
+                        return false;
+                    };
+                    if regs.rax == from {
+                        buf_arg_from_rax_kind(buf, ri_arg, kind);
+                    } else {
+                        buf_arg_load(buf, false, 0, ri_arg, kind, from);
+                    }
+                }
+                _ => return false,
+            }
+            ri_arg += 1;
+        } else {
+            let off = 8 * stack_out_words as i32;
+            match state.vals[ai].kind_only() {
+                VK_CONST => {
+                    let imm = direct_extend_const(param.kind, ty, state.val_imm[ai]);
+                    emit_mov_imm_kind(buf.as_fast_mut(), R10, if i32::try_from(imm).is_ok() { 2 } else { 3 }, imm);
+                    buf_store_rsp_off(buf, R10, off);
+                }
+                VK_STACK => {
+                    let c = buf.as_fast_mut();
+                    push_rex(c, true, R10, 0);
+                    c.push(0x8d);
+                    push_base_disp(c, false, 0, R10, state.vals[ai].slot);
+                    buf_store_rsp_off(buf, R10, off);
+                }
+                VK_SLOT => {
+                    let Some(kind) = direct_extend_kind(param.kind, ty) else {
+                        return false;
+                    };
+                    let from = state.vals[ai].slot;
+                    if kind < 4 {
+                        emit_load_plain_mem(buf.as_fast_mut(), false, 0, R10, kind, from);
+                    } else {
+                        emit_load_signed_mem(buf.as_fast_mut(), false, 0, R10, kind - 4, from);
+                    }
+                    buf_store_rsp_off(buf, R10, off);
+                }
+                _ => return false,
+            }
+            stack_out_words += 1;
+        }
+    }
+    if stack_out_words > *max_outgoing {
+        *max_outgoing = stack_out_words;
+    }
+    let res_slice = body.inst_results(inst);
+    let (store0, store1, keep_res, res_wide) = match res_slice {
+        [] => (None, None, u32::MAX, false),
+        [res] => {
+            let ri = res.index();
+            if state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
+                (None, None, u32::MAX, false)
+            } else if csig.returns[0].ty == Type::I128 {
+                let Some(d) = direct_alloc_wide(&mut state.vals, alloc, ri, serial) else {
+                    return false;
+                };
+                (Some(d), Some(d + 8), u32::MAX, true)
+            } else if !is_invoke && state.use_cnt[ri] == 1 && !state.vals[ri].is_pinned(serial) {
+                state.vals[ri].stamp = serial;
+                state.vals[ri].kind = VK_SLOT;
+                state.vals[ri].slot = 1;
+                (None, None, ri as u32, false)
+            } else {
+                let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, ri, serial, &mut regs.rax) else {
+                    return false;
+                };
+                (Some(d), None, u32::MAX, false)
+            }
+        }
+        [r0, r1] => {
+            let d0 = if state.use_cnt[r0.index()] != 0 || state.vals[r0.index()].is_pinned(serial) {
+                let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, r0.index(), serial, &mut regs.rax) else {
+                    return false;
+                };
+                Some(d)
+            } else {
+                None
+            };
+            let d1 = if state.use_cnt[r1.index()] != 0 || state.vals[r1.index()].is_pinned(serial) {
+                let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, r1.index(), serial, &mut regs.rax) else {
+                    return false;
+                };
+                Some(d)
+            } else {
+                None
+            };
+            (d0, d1, u32::MAX, false)
+        }
+        _ => return false,
+    };
+    let pad = if let Some((_, cleanup)) = invoke_dests {
+        let c_call = body.block_call(cleanup);
+        if !body.list(c_call.args).is_empty() || body.blocks[c_call.block.index()].params.is_empty() {
+            return false;
+        }
+        let pid = pads.len() as u32;
+        pads.push((0, cleanup));
+        pid
+    } else {
+        u32::MAX
+    };
+    let (call_start, call_end) = match callee {
+        Callee::Direct(callee_id) => {
+            let start = buf_call_direct_pair(
+                buf,
+                relocs,
+                false,
+                0,
+                nanorust_x86_64::RelocTarget::Symbol(SymbolRef::Func(callee_id)),
+                store0,
+                store1,
+            );
+            (start, start + 5)
+        }
+        Callee::Indirect(_) => {
+            let fs = fn_slot.unwrap();
+            let fn_in_rax = regs.rax == fs;
+            buf_call_indirect_pair(buf, false, 0, fs, fn_in_rax, store0, store1)
+        }
+    };
+    calls.push((call_start, call_end, pad));
+    if keep_res != u32::MAX {
+        regs.rax = 1;
+        regs.pending_val = keep_res;
+    } else {
+        regs.rax = if res_wide { 0 } else { store0.unwrap_or(0) };
+    }
+    regs.flags = 0xff;
+    regs.rcx_zero = false;
+    if let Some((normal, _)) = invoke_dests
+        && !direct_emit_edge(
+            buf,
+            out_code,
+            base_len,
+            state,
+            alloc,
+            body,
+            normal,
+            next_blk,
+            true,
+            position,
+            0,
+            &mut regs.rax,
+            regs.flags,
+            &mut regs.rcx_zero,
+        )
+    {
+        return false;
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_emit_memop(
+    buf: &mut DebugBuf,
+    out_code: &mut Vec<u8>,
+    base_len: usize,
+    relocs: &mut Vec<nanorust_x86_64::CodeReloc>,
+    calls: &mut Vec<(u32, u32, u32)>,
+    body: &Body,
+    state: &mut DirectState,
+    alloc: &mut DirectAlloc,
+    serial: u32,
+    inst_data: InstData,
+    regs: &mut DirectRegs,
+) -> bool {
+    if !direct_flush_regs(buf, state, alloc, serial, regs) {
+        return false;
+    }
+    match inst_data {
+        InstData::Memcpy { args } | InstData::Memmove { args } => {
+            let is_move = matches!(inst_data, InstData::Memmove { .. });
+            let Some(a0) = direct_resolve(body, state, alloc, args[0]) else {
+                return false;
+            };
+            let Some(a1) = direct_resolve(body, state, alloc, args[1]) else {
+                return false;
+            };
+            let Some(a2) = direct_resolve(body, state, alloc, args[2]) else {
+                return false;
+            };
+            if !is_move && state.vals[a2].kind_only() == VK_CONST {
+                let len = state.val_imm[a2];
+                if len == 0 {
+                    return true;
+                }
+                if (1..=128).contains(&len) {
+                    let dst = if state.vals[a0].kind_only() == VK_STACK {
+                        CopyAddr::Stack(state.vals[a0].slot)
+                    } else {
+                        let s = direct_materialize(
+                            buf,
+                            state.vals[a0].kind_only(),
+                            state.vals[a0].slot,
+                            state.val_imm[a0],
+                            -8,
+                            &mut regs.rax,
+                            &mut regs.flags,
+                            &mut regs.rcx_zero,
+                        );
+                        if regs.rax == s { CopyAddr::Rax } else { CopyAddr::Slot(s) }
+                    };
+                    let src = if state.vals[a1].kind_only() == VK_STACK {
+                        CopyAddr::Stack(state.vals[a1].slot)
+                    } else {
+                        let s = direct_materialize(
+                            buf,
+                            state.vals[a1].kind_only(),
+                            state.vals[a1].slot,
+                            state.val_imm[a1],
+                            -16,
+                            &mut regs.rax,
+                            &mut regs.flags,
+                            &mut regs.rcx_zero,
+                        );
+                        if regs.rax == s && !matches!(dst, CopyAddr::Rax) {
+                            CopyAddr::Rax
+                        } else {
+                            CopyAddr::Slot(s)
+                        }
+                    };
+                    buf.ensure_at(out_code, base_len, 256);
+                    buf_memcpy_direct(buf, false, 0, dst, src, len as usize);
+                    regs.rax = 0;
+                    regs.flags = 0xff;
+                    regs.rcx_zero = false;
+                    return true;
+                }
+            }
+            for (reg_i, ai) in [a0, a1, a2].into_iter().enumerate() {
+                match state.vals[ai].kind_only() {
+                    VK_CONST => buf_arg_imm(buf, reg_i, state.val_imm[ai]),
+                    VK_STACK => buf_arg_stack_addr(buf, false, 0, reg_i, state.vals[ai].slot),
+                    VK_SLOT => {
+                        let from = state.vals[ai].slot;
+                        if regs.rax == from {
+                            buf_arg_from_rax_kind(buf, reg_i, 3);
+                        } else {
+                            buf_arg_load(buf, false, 0, reg_i, 3, from);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            let name = if is_move { "memmove" } else { "memcpy" };
+            let start = buf_call_direct_pair(buf, relocs, false, 0, nanorust_x86_64::RelocTarget::Extern(name), None, None);
+            calls.push((start, start + 5, u32::MAX));
+            regs.rax = 0;
+            regs.flags = 0xff;
+            regs.rcx_zero = false;
+            true
+        }
+        InstData::Memset { args } => {
+            let Some(a0) = direct_resolve(body, state, alloc, args[0]) else {
+                return false;
+            };
+            let Some(a1) = direct_resolve(body, state, alloc, args[1]) else {
+                return false;
+            };
+            let Some(a2) = direct_resolve(body, state, alloc, args[2]) else {
+                return false;
+            };
+            if state.vals[a2].kind_only() == VK_CONST {
+                let len = state.val_imm[a2];
+                if len == 0 {
+                    return true;
+                }
+                if (1..=128).contains(&len) {
+                    let dst = if state.vals[a0].kind_only() == VK_STACK {
+                        CopyAddr::Stack(state.vals[a0].slot)
+                    } else {
+                        let s = direct_materialize(
+                            buf,
+                            state.vals[a0].kind_only(),
+                            state.vals[a0].slot,
+                            state.val_imm[a0],
+                            -8,
+                            &mut regs.rax,
+                            &mut regs.flags,
+                            &mut regs.rcx_zero,
+                        );
+                        if regs.rax == s { CopyAddr::Rax } else { CopyAddr::Slot(s) }
+                    };
+                    let (val_imm, val_slot) = if state.vals[a1].kind_only() == VK_CONST {
+                        (Some(state.val_imm[a1] as u8), 0)
+                    } else {
+                        (
+                            None,
+                            direct_materialize(
+                                buf,
+                                state.vals[a1].kind_only(),
+                                state.vals[a1].slot,
+                                state.val_imm[a1],
+                                -16,
+                                &mut regs.rax,
+                                &mut regs.flags,
+                                &mut regs.rcx_zero,
+                            ),
+                        )
+                    };
+                    buf.ensure_at(out_code, base_len, 256);
+                    buf_memset_direct(buf, false, 0, dst, val_imm, val_slot, len as usize);
+                    regs.rax = 0;
+                    regs.flags = 0xff;
+                    regs.rcx_zero = false;
+                    return true;
+                }
+            }
+            for (reg_i, ai) in [a0, a1, a2].into_iter().enumerate() {
+                let kind = if reg_i == 1 { 0 } else { 3 };
+                match state.vals[ai].kind_only() {
+                    VK_CONST => {
+                        let imm = if reg_i == 1 { state.val_imm[ai] & 0xff } else { state.val_imm[ai] };
+                        buf_arg_imm(buf, reg_i, imm);
+                    }
+                    VK_STACK => buf_arg_stack_addr(buf, false, 0, reg_i, state.vals[ai].slot),
+                    VK_SLOT => {
+                        let from = state.vals[ai].slot;
+                        if regs.rax == from {
+                            buf_arg_from_rax_kind(buf, reg_i, kind);
+                        } else {
+                            buf_arg_load(buf, false, 0, reg_i, kind, from);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            let start = buf_call_direct_pair(buf, relocs, false, 0, nanorust_x86_64::RelocTarget::Extern("memset"), None, None);
+            calls.push((start, start + 5, u32::MAX));
+            regs.rax = 0;
+            regs.flags = 0xff;
+            regs.rcx_zero = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_emit_switch(
+    buf: &mut DebugBuf,
+    out_code: &mut Vec<u8>,
+    base_len: usize,
+    body: &Body,
+    state: &mut DirectState,
+    alloc: &mut DirectAlloc,
+    serial: u32,
+    arg: nanorust_ir::Value,
+    table: nanorust_ir::JumpTable,
+    next_blk: Option<nanorust_ir::Block>,
+    position: usize,
+    regs: &mut DirectRegs,
+) -> bool {
+    if !direct_flush_regs(buf, state, alloc, serial, regs) {
+        return false;
+    }
+    let Some(ai) = direct_resolve(body, state, alloc, arg) else {
+        return false;
+    };
+    let sw = &body.jump_tables[table.index()];
+    let Some(w) = direct_width(body.values[ai].ty) else {
+        return false;
+    };
+    let slot = direct_materialize(
+        buf,
+        state.vals[ai].kind_only(),
+        state.vals[ai].slot,
+        state.val_imm[ai],
+        -8,
+        &mut regs.rax,
+        &mut regs.flags,
+        &mut regs.rcx_zero,
+    );
+    let any_case_args = sw.cases.iter().any(|&(_, c)| !body.block_call_args(c).is_empty());
+    let def_tail = (body.block_call_args(sw.default).len() as u32).saturating_mul(32).saturating_add(5);
+    if !any_case_args {
+        if !(regs.rax == slot && w == 3) {
+            buf_load_rax(buf, false, 0, w, slot);
+        }
+        buf.ensure_at(out_code, base_len, sw.cases.len().saturating_mul(24) + 32);
+        let n_cases = sw.cases.len();
+        for (ci_sw, &(key, c)) in sw.cases.iter().enumerate() {
+            let key64 = key as u64 as i64;
+            if let Ok(v8) = i8::try_from(key64) {
+                buf.extend_from_slice(&[0x48, 0x83, 0xf8, v8 as u8]);
+            } else if let Ok(v32) = i32::try_from(key64) {
+                buf.extend_from_slice(&[0x48, 0x3d]);
+                buf.extend_from_slice(&v32.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&[0x48, 0xb9]);
+                buf.extend_from_slice(&key64.to_le_bytes());
+                buf.extend_from_slice(&[0x48, 0x39, 0xc8]);
+            }
+            let rem_tail = ((n_cases - ci_sw - 1) as u32).saturating_mul(20).saturating_add(def_tail);
+            direct_emit_jmp_target(body, buf, state, Some(4), body.block_call(c).block.index(), position, rem_tail);
+        }
+        regs.rax = 0;
+        regs.flags = 0xff;
+        regs.rcx_zero = false;
+        if !direct_emit_edge(
+            buf,
+            out_code,
+            base_len,
+            state,
+            alloc,
+            body,
+            sw.default,
+            next_blk,
+            true,
+            position,
+            0,
+            &mut regs.rax,
+            regs.flags,
+            &mut regs.rcx_zero,
+        ) {
+            return false;
+        }
+    } else {
+        let n_cases = sw.cases.len();
+        for (ci_sw, &(key, c)) in sw.cases.iter().enumerate() {
+            buf.ensure_at(out_code, base_len, 48);
+            buf_load_rax(buf, false, 0, w, slot);
+            let key64 = key as u64 as i64;
+            if let Ok(v8) = i8::try_from(key64) {
+                buf.extend_from_slice(&[0x48, 0x83, 0xf8, v8 as u8]);
+            } else if let Ok(v32) = i32::try_from(key64) {
+                buf.extend_from_slice(&[0x48, 0x3d]);
+                buf.extend_from_slice(&v32.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&[0x48, 0xb9]);
+                buf.extend_from_slice(&key64.to_le_bytes());
+                buf.extend_from_slice(&[0x48, 0x39, 0xc8]);
+            }
+            let cargs = body.block_call_args(c);
+            if cargs.is_empty() {
+                let rem_tail = ((n_cases - ci_sw - 1) as u32).saturating_mul(160).saturating_add(def_tail);
+                direct_emit_jmp_target(body, buf, state, Some(4), body.block_call(c).block.index(), position, rem_tail);
+            } else {
+                let short_skip = cargs.len() <= 6;
+                let skip_at = if short_skip {
+                    buf.extend_from_slice(&[0x75, 0]);
+                    buf.len() as u32 - 1
+                } else {
+                    buf.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
+                    buf.len() as u32 - 4
+                };
+                regs.rax = 0;
+                regs.flags = 0xff;
+                regs.rcx_zero = false;
+                let rem_tail = ((n_cases - ci_sw - 1) as u32).saturating_mul(160).saturating_add(def_tail);
+                if !direct_emit_edge(
+                    buf,
+                    out_code,
+                    base_len,
+                    state,
+                    alloc,
+                    body,
+                    c,
+                    None,
+                    false,
+                    position,
+                    rem_tail,
+                    &mut regs.rax,
+                    regs.flags,
+                    &mut regs.rcx_zero,
+                ) {
+                    return false;
+                }
+                let after_off = buf.len() as u32;
+                if short_skip {
+                    let delta = after_off as i64 - (skip_at as i64 + 1);
+                    debug_assert!(i8::try_from(delta).is_ok());
+                    unsafe {
+                        *buf.base.add(skip_at as usize).cast_mut() = delta as i8 as u8;
+                    }
+                } else {
+                    state.skip_patches.push((skip_at, after_off));
+                }
+            }
+        }
+        regs.rax = 0;
+        regs.flags = 0xff;
+        regs.rcx_zero = false;
+        if !direct_emit_edge(
+            buf,
+            out_code,
+            base_len,
+            state,
+            alloc,
+            body,
+            sw.default,
+            next_blk,
+            true,
+            position,
+            0,
+            &mut regs.rax,
+            regs.flags,
+            &mut regs.rcx_zero,
+        ) {
+            return false;
+        }
+    }
+    regs.rax = 0;
+    regs.flags = 0xff;
+    regs.rcx_zero = false;
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn direct_emit_atomic_or_tls(
+    buf: &mut DebugBuf,
+    relocs: &mut Vec<nanorust_x86_64::CodeReloc>,
+    calls: &mut Vec<(u32, u32, u32)>,
+    body: &Body,
+    state: &mut DirectState,
+    alloc: &mut DirectAlloc,
+    serial: u32,
+    inst_data: InstData,
+    ii: usize,
+    regs: &mut DirectRegs,
+) -> bool {
+    if !direct_flush_regs(buf, state, alloc, serial, regs) {
+        return false;
+    }
+    match inst_data {
+        InstData::AtomicRmw {
+            ty, op, args: [addr, val], ..
+        } if direct_is_int(ty) && matches!(op, RmwOp::Xchg | RmwOp::Add | RmwOp::Sub) => {
+            let Some(ai) = direct_resolve(body, state, alloc, addr) else {
+                return false;
+            };
+            let Some(vi) = direct_resolve(body, state, alloc, val) else {
+                return false;
+            };
+            let w = direct_width(ty).unwrap();
+            let ri = body.pool[body.results[ii].start as usize].index();
+            let a_slot = direct_materialize(
+                buf,
+                state.vals[ai].kind_only(),
+                state.vals[ai].slot,
+                state.val_imm[ai],
+                -8,
+                &mut regs.rax,
+                &mut regs.flags,
+                &mut regs.rcx_zero,
+            );
+            let v_slot = direct_materialize(
+                buf,
+                state.vals[vi].kind_only(),
+                state.vals[vi].slot,
+                state.val_imm[vi],
+                -16,
+                &mut regs.rax,
+                &mut regs.flags,
+                &mut regs.rcx_zero,
+            );
+            let dst = if state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
+                0
+            } else {
+                let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, ri, serial, &mut regs.rax) else {
+                    return false;
+                };
+                d
+            };
+            buf_atomic_rmw(buf, op, w, a_slot, v_slot, dst);
+            regs.rax = dst;
+            regs.flags = 0xff;
+            regs.rcx_zero = false;
+            true
+        }
+        InstData::AtomicCas {
+            ty,
+            args: [addr, exp, des],
+            ..
+        } if direct_is_int(ty) => {
+            let Some(ai) = direct_resolve(body, state, alloc, addr) else {
+                return false;
+            };
+            let Some(ei) = direct_resolve(body, state, alloc, exp) else {
+                return false;
+            };
+            let Some(di) = direct_resolve(body, state, alloc, des) else {
+                return false;
+            };
+            let w = direct_width(ty).unwrap();
+            let rs = body.results[ii].start as usize;
+            let r0 = body.pool[rs].index();
+            let r1 = body.pool[rs + 1].index();
+            let a_slot = direct_materialize(
+                buf,
+                state.vals[ai].kind_only(),
+                state.vals[ai].slot,
+                state.val_imm[ai],
+                -8,
+                &mut regs.rax,
+                &mut regs.flags,
+                &mut regs.rcx_zero,
+            );
+            let e_slot = direct_materialize(
+                buf,
+                state.vals[ei].kind_only(),
+                state.vals[ei].slot,
+                state.val_imm[ei],
+                -16,
+                &mut regs.rax,
+                &mut regs.flags,
+                &mut regs.rcx_zero,
+            );
+            let (d_slot, tmp_d) = if state.vals[di].kind_only() == VK_SLOT {
+                (state.vals[di].slot, 0xffu8)
+            } else {
+                let Some((tmp, bit)) = alloc.alloc_slot() else {
+                    return false;
+                };
+                direct_materialize(
+                    buf,
+                    state.vals[di].kind_only(),
+                    state.vals[di].slot,
+                    state.val_imm[di],
+                    tmp,
+                    &mut regs.rax,
+                    &mut regs.flags,
+                    &mut regs.rcx_zero,
+                );
+                (tmp, bit)
+            };
+            let dst0 = if state.use_cnt[r0] == 0 && !state.vals[r0].is_pinned(serial) {
+                0
+            } else {
+                let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, r0, serial, &mut regs.rax) else {
+                    return false;
+                };
+                d
+            };
+            let dst1 = if state.use_cnt[r1] == 0 && !state.vals[r1].is_pinned(serial) {
+                0
+            } else {
+                let Some(d) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, r1, serial, &mut regs.rax) else {
+                    return false;
+                };
+                d
+            };
+            buf_atomic_cas(buf, w, a_slot, e_slot, d_slot, dst0, dst1);
+            if tmp_d != 0xff {
+                alloc.free_mask |= 1u16 << tmp_d;
+            }
+            regs.rax = dst1;
+            regs.flags = 0xff;
+            regs.rcx_zero = false;
+            true
+        }
+        InstData::TlsAddr { data } => {
+            let ri = body.pool[body.results[ii].start as usize].index();
+            let start = buf.len() as u32;
+            buf.extend_from_slice(&[0x66, 0x48, 0x8d, 0x3d, 0, 0, 0, 0]);
+            relocs.push(nanorust_x86_64::CodeReloc {
+                offset: start + 4,
+                kind: nanorust_x86_64::RelocKind::TlsGd,
+                target: nanorust_x86_64::RelocTarget::Symbol(SymbolRef::Data(data)),
+                addend: -4,
+            });
+            buf.extend_from_slice(&[0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0]);
+            relocs.push(nanorust_x86_64::CodeReloc {
+                offset: start + 12,
+                kind: nanorust_x86_64::RelocKind::Plt32,
+                target: nanorust_x86_64::RelocTarget::Extern("__tls_get_addr"),
+                addend: -4,
+            });
+            calls.push((start, buf.len() as u32, u32::MAX));
+            if state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
+                regs.rax = 0;
+            } else if state.use_cnt[ri] == 1 && !state.vals[ri].is_pinned(serial) {
+                state.vals[ri].stamp = serial;
+                state.vals[ri].kind = VK_SLOT;
+                state.vals[ri].slot = 1;
+                regs.rax = 1;
+                regs.pending_val = ri as u32;
+            } else {
+                let Some(dst) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, alloc, ri, serial, &mut regs.rax) else {
+                    return false;
+                };
+                buf_spill_rax(buf, false, 0, dst);
+                regs.rax = dst;
+            }
+            regs.flags = 0xff;
+            regs.rcx_zero = false;
+            true
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments, unused_assignments)]
@@ -5570,68 +7549,80 @@ pub(crate) fn try_compile_direct_single_pass(
 
     let val_count = body.values.len();
     let blk_count = body.blocks.len();
-    if state.val_stamp.len() < val_count {
+    if state.vals.len() < val_count {
         let cap = val_count.max(128);
-        state.val_stamp.resize(cap, 0);
-        state.val_kind.resize(cap, 0);
-        state.val_slot.resize(cap, 0);
-        state.val_imm.resize(cap, 0);
+        state.vals.resize(cap, DirectVal::default());
         state.use_cnt.resize(cap, 0);
-        state.param_stamp.resize(cap, 0);
+        state.val_imm.resize(cap, 0);
     }
-    let Some(max_call_words) = direct_prescan_and_count(module, body, &mut state.use_cnt[..val_count]) else {
+    let Some(prescan) = direct_prescan_and_count(module, body, state) else {
         return false;
     };
+    let max_call_words = prescan.max_call_words;
+    let has_sret = sig.returns.is_empty() && sig.params.first().is_some_and(|p| p.kind == ParamKind::Sret);
+    let sret_vi = if has_sret { entry_params[0].index() } else { usize::MAX };
     let scratch0 = -8i32;
     let scratch1 = -16i32;
     let mut cursor = 16u64;
-    state.stack_slots.clear();
-    if state.stack_slots.capacity() < body.slots.len() {
-        state.stack_slots.reserve(body.slots.len() - state.stack_slots.len());
-    }
-    let mut head_next = -24i32;
-    let mut head_limit = -16i32;
-    let mut head_slots = 0i32;
-    let mut placed_head = false;
+    let mut pool_disps = [0i32; 14];
+    let mut pool_len = 0usize;
+
+    let n_slots = body.slots.len();
+    let mut total_small_slots = 0u64;
     for slot in &body.slots {
         if slot.align > 16 {
             return false;
         }
-        let align = u64::from(slot.align.max(1));
-        let next_c = (cursor + u64::from(slot.size)).div_ceil(align) * align;
-        if !placed_head && next_c > 80 {
-            cursor = cursor.next_multiple_of(8);
-            let avail = ((128u64.saturating_sub(cursor)) / 8) as i32;
-            head_slots = avail.min(val_count as i32);
-            if head_slots > 0 {
-                head_next = -((cursor + 8) as i32);
-                cursor += (head_slots as u64) * 8;
-                head_limit = -(cursor as i32);
-            }
-            placed_head = true;
-            cursor = (cursor + u64::from(slot.size)).div_ceil(align) * align;
-        } else {
-            cursor = next_c;
+        if slot.size > 0 && slot.size <= 32 {
+            total_small_slots += u64::from(slot.size).next_multiple_of(u64::from(slot.align.max(1)));
         }
+    }
+
+    let non_const_vals = val_count.saturating_sub(prescan.const_or_stack_defs as usize);
+    state.stack_slots.clear();
+    if n_slots > 0 {
+        state.stack_slots.resize(n_slots, 0);
+        let small_limit = if total_small_slots <= 64 { 128u64 } else { 88u64 };
+        for (si, slot) in body.slots.iter().enumerate() {
+            if slot.size > 0 && slot.size <= 32 {
+                let align = u64::from(slot.align.max(1));
+                let next = (cursor + u64::from(slot.size)).div_ceil(align) * align;
+                if next <= small_limit {
+                    cursor = next;
+                    state.stack_slots[si] = -(cursor as i32);
+                }
+            }
+        }
+        cursor = cursor.next_multiple_of(8);
+    }
+    let max_pool = if n_slots == 0 { 14.min(non_const_vals.max(2)) } else { 14 };
+    while cursor + 8 <= 128 && pool_len < max_pool {
+        cursor += 8;
+        pool_disps[pool_len] = -(cursor as i32);
+        pool_len += 1;
+    }
+    let pool_mask: u16 = if pool_len == 0 { 0 } else { (1u16 << pool_len) - 1 };
+
+    for (si, slot) in body.slots.iter().enumerate() {
+        if state.stack_slots[si] != 0 {
+            continue;
+        }
+        let align = u64::from(slot.align.max(1));
+        cursor = (cursor + u64::from(slot.size)).div_ceil(align) * align;
         if cursor > (1u64 << 29) {
             return false;
         }
-        state.stack_slots.push(-(cursor as i32));
+        state.stack_slots[si] = -(cursor as i32);
     }
     cursor = cursor.next_multiple_of(8);
-    if !placed_head {
-        let avail = ((128u64.saturating_sub(cursor)) / 8) as i32;
-        head_slots = avail.min(val_count as i32);
-        if head_slots > 0 {
-            head_next = -((cursor + 8) as i32);
-            cursor += (head_slots as u64) * 8;
-            head_limit = -(cursor as i32);
-        }
-    }
+
     let mut alloc = DirectAlloc {
-        head_next,
-        head_limit,
+        pool_disps,
+        free_mask: pool_mask,
+        defer_mask: 0,
         cursor,
+        forward_only: prescan.forward_only && non_const_vals > pool_len,
+        sret_vi,
     };
     if state.block_seen.len() < blk_count {
         let cap = blk_count.max(32);
@@ -5639,14 +7630,16 @@ pub(crate) fn try_compile_direct_single_pass(
         state.block_off.resize(cap, 0);
     }
     if state.serial == u32::MAX {
-        state.val_stamp.fill(0);
-        state.param_stamp.fill(0);
+        for dv in &mut state.vals {
+            dv.stamp = 0;
+        }
         state.block_seen.fill(0);
         state.serial = 0;
     }
     state.serial += 1;
     let serial = state.serial;
     state.fwd_patches.clear();
+    state.fwd_patches_8.clear();
     state.skip_patches.clear();
 
     let base_len = out_code.len();
@@ -5654,19 +7647,23 @@ pub(crate) fn try_compile_direct_single_pass(
     calls.clear();
     pads.clear();
 
-    let extra_vals = val_count.saturating_sub(head_slots as usize) as u64;
-    let max_frame_est = (alloc.cursor + extra_vals * 8 + u64::from(max_call_words) * 8).div_ceil(16) * 16;
-    let prologue_kind: u8 = if max_frame_est <= 112 {
+    let extra_vals = non_const_vals.saturating_sub(pool_len) as u64;
+    let max_frame_est =
+        (alloc.cursor + extra_vals * 8 + u64::from(prescan.wide_defs) * 16 + u64::from(max_call_words) * 8).div_ceil(16) * 16;
+    let prologue_kind: u8 = if !prescan.has_calls && max_frame_est <= 128 {
+        3
+    } else if max_frame_est <= 112 {
         0
     } else if max_frame_est < 3968 {
         1
     } else {
         2
     };
-    let reserve_hint = body.insts.len().saturating_mul(24).max(256);
+    let reserve_hint = body.insts.len().saturating_mul(32).saturating_add(256);
     let mut buf = DebugBuf::open_at(out_code, base_len, reserve_hint);
 
     match prologue_kind {
+        3 => buf.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]),
         0 => buf.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x00]),
         1 => buf.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec, 0, 0, 0, 0]),
         _ => buf.extend_from_slice(&[
@@ -5696,36 +7693,26 @@ pub(crate) fn try_compile_direct_single_pass(
 
     macro_rules! alloc_scalar {
         ($vi:expr) => {{
-            if state.param_stamp[$vi] == serial {
-                state.val_stamp[$vi] = serial;
-                state.val_slot[$vi]
-            } else {
-                let Some(disp) = alloc.alloc_scalar() else {
-                    bail!(1);
-                };
-                if rax == disp {
-                    rax = 0;
-                }
-                state.val_stamp[$vi] = serial;
-                state.val_kind[$vi] = VK_SLOT;
-                state.val_slot[$vi] = disp;
-                disp
-            }
+            let Some(disp) = direct_alloc_scalar(&mut state.vals, &state.use_cnt, &mut alloc, $vi, serial, &mut rax) else {
+                bail!(1);
+            };
+            disp
         }};
     }
 
     macro_rules! alloc_wide {
         ($vi:expr) => {{
-            if state.param_stamp[$vi] == serial {
-                state.val_stamp[$vi] = serial;
-                state.val_slot[$vi]
+            let vi = $vi;
+            let dv = &mut state.vals[vi];
+            if dv.is_pinned(serial) {
+                dv.slot
             } else {
                 let Some(disp) = alloc.alloc_wide() else {
                     bail!(2);
                 };
-                state.val_stamp[$vi] = serial;
-                state.val_kind[$vi] = VK_WIDE;
-                state.val_slot[$vi] = disp;
+                dv.stamp = serial;
+                dv.kind = VK_WIDE;
+                dv.slot = disp;
                 disp
             }
         }};
@@ -5734,42 +7721,59 @@ pub(crate) fn try_compile_direct_single_pass(
     let mut reg_i = 0usize;
     let mut stack_in_words = 0usize;
     let mut sret_slot = 0i32;
-    let has_sret = sig.returns.is_empty() && sig.params.first().is_some_and(|p| p.kind == ParamKind::Sret);
     for (pi_idx, (&param, abi)) in entry_params.iter().zip(&sig.params).enumerate() {
         let pi = param.index();
         if matches!(values[pi].def, ValueDef::Alias(_)) {
             bail!(3);
         }
+        let is_sret_param = has_sret && pi_idx == 0;
+        let dead_param = state.use_cnt[pi] == 0 && !is_sret_param;
         buf.ensure_at(out_code, base_len, 32);
         if abi.ty == Type::I128 {
             if reg_i + 2 <= 6 {
-                let disp = alloc_wide!(pi);
-                buf_store_arg_reg(&mut buf, reg_i, 3, disp);
-                buf_store_arg_reg(&mut buf, reg_i + 1, 3, disp + 8);
+                if !dead_param {
+                    let disp = alloc_wide!(pi);
+                    buf_store_arg_reg(&mut buf, reg_i, 3, disp);
+                    buf_store_arg_reg(&mut buf, reg_i + 1, 3, disp + 8);
+                }
                 reg_i += 2;
             } else {
                 stack_in_words = stack_in_words.next_multiple_of(2);
                 let in_disp = 16 + 8 * stack_in_words as i32;
                 stack_in_words += 2;
-                state.val_stamp[pi] = serial;
-                state.val_kind[pi] = VK_WIDE;
-                state.val_slot[pi] = in_disp;
+                state.vals[pi].stamp = serial;
+                state.vals[pi].kind = VK_WIDE;
+                state.vals[pi].slot = in_disp;
             }
         } else if reg_i < 6 {
-            let disp = alloc_scalar!(pi);
-            if has_sret && pi_idx == 0 {
-                sret_slot = disp;
+            if !dead_param {
+                let (disp, bit) = match alloc.alloc_slot() {
+                    Some(r) => r,
+                    None => bail!(1),
+                };
+                let dv = &mut state.vals[pi];
+                dv.stamp = serial;
+                dv.slot = disp;
+                if bit != 0xff && !is_sret_param && alloc.forward_only && state.use_cnt[pi] != 255 {
+                    dv.kind = VK_SLOT | KF_FREEABLE;
+                    dv.pool_bit = bit;
+                } else {
+                    dv.kind = VK_SLOT;
+                }
+                if is_sret_param {
+                    sret_slot = disp;
+                }
+                let pw = if matches!(abi.ty, Type::I8 | Type::I16 | Type::I32) { 2 } else { 3 };
+                buf_store_arg_reg(&mut buf, reg_i, pw, disp);
             }
-            let pw = if matches!(abi.ty, Type::I8 | Type::I16 | Type::I32) { 2 } else { 3 };
-            buf_store_arg_reg(&mut buf, reg_i, pw, disp);
             reg_i += 1;
         } else {
             let in_disp = 16 + 8 * stack_in_words as i32;
             stack_in_words += 1;
-            state.val_stamp[pi] = serial;
-            state.val_kind[pi] = VK_SLOT;
-            state.val_slot[pi] = in_disp;
-            if has_sret && pi_idx == 0 {
+            state.vals[pi].stamp = serial;
+            state.vals[pi].kind = VK_SLOT;
+            state.vals[pi].slot = in_disp;
+            if is_sret_param {
                 sret_slot = in_disp;
             }
         }
@@ -5778,6 +7782,7 @@ pub(crate) fn try_compile_direct_single_pass(
     let mut max_outgoing = 0usize;
     let layout = body.layout.as_slice();
     for (position, &block) in layout.iter().enumerate() {
+        alloc.defer_mask = 0;
         let bi = block.index();
         state.block_seen[bi] = serial;
         state.block_off[bi] = buf.len() as u32;
@@ -5787,18 +7792,25 @@ pub(crate) fn try_compile_direct_single_pass(
                 if matches!(values[pi].def, ValueDef::Alias(_)) {
                     bail!(4);
                 }
-                if state.param_stamp[pi] != serial {
+                if state.vals[pi].stamp != serial {
                     let pty = values[pi].ty;
                     if pty == Type::I128 {
-                        alloc_wide!(pi);
+                        let Some(disp) = alloc.alloc_wide() else {
+                            bail!(2);
+                        };
+                        state.vals[pi].slot = disp;
+                        state.vals[pi].kind = VK_WIDE | KF_PINNED;
+                        state.vals[pi].stamp = serial;
                     } else if direct_width(pty).is_some() {
-                        alloc_scalar!(pi);
+                        let Some((disp, _)) = alloc.alloc_slot() else {
+                            bail!(1);
+                        };
+                        state.vals[pi].slot = disp;
+                        state.vals[pi].kind = VK_SLOT | KF_PINNED;
+                        state.vals[pi].stamp = serial;
                     } else {
                         bail!(5);
                     }
-                    state.param_stamp[pi] = serial;
-                } else {
-                    state.val_stamp[pi] = serial;
                 }
             }
         }
@@ -5814,10 +7826,9 @@ pub(crate) fn try_compile_direct_single_pass(
                 if pending_val != u32::MAX {
                     let pv = pending_val as usize;
                     pending_val = u32::MAX;
-                    let d = alloc_scalar!(pv);
-                    buf_spill_rax(&mut buf, false, 0, d);
-                    rax = d;
-                    let _ = rax;
+                    if !direct_flush_pending_cold(&mut buf, &mut state.vals, &state.use_cnt, &mut alloc, pv, serial, &mut rax) {
+                        bail!(1);
+                    }
                 }
             };
         }
@@ -5831,7 +7842,7 @@ pub(crate) fn try_compile_direct_single_pass(
                     InstData::Iconst { ty, imm } => {
                         let ri = pool[results_tbl[ii].start as usize].index();
                         if ty == Type::I128 {
-                            if state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
+                            if state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
                                 break 'emit;
                             }
                             let lo = imm as i64;
@@ -5856,8 +7867,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 rax = 0;
                             }
                         } else if direct_width(ty).is_some() {
-                            state.val_stamp[ri] = serial;
-                            state.val_kind[ri] = VK_CONST;
+                            state.vals[ri].stamp = serial;
+                            state.vals[ri].kind = VK_CONST;
                             state.val_imm[ri] = signed_bits_fast(ty, imm as u64);
                         } else {
                             bail!(6);
@@ -5866,8 +7877,8 @@ pub(crate) fn try_compile_direct_single_pass(
                     InstData::Fconst { ty, bits } => {
                         let ri = pool[results_tbl[ii].start as usize].index();
                         if direct_width(ty).is_some() {
-                            state.val_stamp[ri] = serial;
-                            state.val_kind[ri] = VK_CONST;
+                            state.vals[ri].stamp = serial;
+                            state.vals[ri].kind = VK_CONST;
                             state.val_imm[ri] = signed_bits_fast(ty, bits);
                         } else {
                             bail!(7);
@@ -5881,21 +7892,21 @@ pub(crate) fn try_compile_direct_single_pass(
                         if disp.abs() > 0x1000_0000 {
                             bail!(8);
                         }
-                        state.val_stamp[ri] = serial;
-                        state.val_kind[ri] = VK_STACK;
-                        state.val_slot[ri] = disp;
+                        state.vals[ri].stamp = serial;
+                        state.vals[ri].kind = VK_STACK;
+                        state.vals[ri].slot = disp;
                     }
                     InstData::DataAddr { data, offset } => {
                         let ri = pool[results_tbl[ii].start as usize].index();
-                        if state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
+                        if state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
                             break 'emit;
                         }
                         flush_pending!();
-                        let keep = state.use_cnt[ri] == 1 && state.param_stamp[ri] != serial;
+                        let keep = state.use_cnt[ri] == 1 && !state.vals[ri].is_pinned(serial);
                         let dst = if keep {
-                            state.val_stamp[ri] = serial;
-                            state.val_kind[ri] = VK_SLOT;
-                            state.val_slot[ri] = 1;
+                            state.vals[ri].stamp = serial;
+                            state.vals[ri].kind = VK_SLOT;
+                            state.vals[ri].slot = 1;
                             0
                         } else {
                             alloc_scalar!(ri)
@@ -5924,15 +7935,15 @@ pub(crate) fn try_compile_direct_single_pass(
                     }
                     InstData::FuncAddr { func: target_func } => {
                         let ri = pool[results_tbl[ii].start as usize].index();
-                        if state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
+                        if state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
                             break 'emit;
                         }
                         flush_pending!();
-                        let keep = state.use_cnt[ri] == 1 && state.param_stamp[ri] != serial;
+                        let keep = state.use_cnt[ri] == 1 && !state.vals[ri].is_pinned(serial);
                         let dst = if keep {
-                            state.val_stamp[ri] = serial;
-                            state.val_kind[ri] = VK_SLOT;
-                            state.val_slot[ri] = 1;
+                            state.vals[ri].stamp = serial;
+                            state.vals[ri].kind = VK_SLOT;
+                            state.vals[ri].slot = 1;
                             0
                         } else {
                             alloc_scalar!(ri)
@@ -5973,8 +7984,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 bail!(10);
                             }
                             let dst = alloc_wide!(ri);
-                            if state.val_kind[ai] == VK_STACK && offset.abs() <= 0x1000_0000 {
-                                buf_copy128(&mut buf, false, 0, state.val_slot[ai] + offset, dst);
+                            if state.vals[ai].kind_only() == VK_STACK && offset.abs() <= 0x1000_0000 {
+                                buf_copy128(&mut buf, false, 0, state.vals[ai].slot + offset, dst);
                             } else {
                                 let consumed_pend = pending_val == ai as u32;
                                 if consumed_pend {
@@ -5988,8 +7999,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 } else {
                                     let bs = direct_materialize(
                                         &mut buf,
-                                        state.val_kind[ai],
-                                        state.val_slot[ai],
+                                        state.vals[ai].kind_only(),
+                                        state.vals[ai].slot,
                                         state.val_imm[ai],
                                         scratch0,
                                         &mut rax,
@@ -6007,21 +8018,21 @@ pub(crate) fn try_compile_direct_single_pass(
                                 rax = 0;
                             }
                         } else if let Some(w) = direct_width(ty) {
-                            let dead = state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial;
-                            let keep = dead || (state.use_cnt[ri] == 1 && state.param_stamp[ri] != serial);
-                            if state.val_kind[ai] == VK_STACK && offset.abs() <= 0x1000_0000 {
+                            let dead = state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial);
+                            let keep = dead || (state.use_cnt[ri] == 1 && !state.vals[ri].is_pinned(serial));
+                            if state.vals[ai].kind_only() == VK_STACK && offset.abs() <= 0x1000_0000 {
                                 flush_pending!();
                                 let dst = if keep {
                                     if !dead {
-                                        state.val_stamp[ri] = serial;
-                                        state.val_kind[ri] = VK_SLOT;
-                                        state.val_slot[ri] = 1;
+                                        state.vals[ri].stamp = serial;
+                                        state.vals[ri].kind = VK_SLOT;
+                                        state.vals[ri].slot = 1;
                                     }
                                     0
                                 } else {
                                     alloc_scalar!(ri)
                                 };
-                                buf_load_slot(&mut buf, false, 0, w, state.val_slot[ai] + offset, dst, keep);
+                                buf_load_slot(&mut buf, false, 0, w, state.vals[ai].slot + offset, dst, keep);
                                 if dead {
                                     rax = 0;
                                 } else if keep {
@@ -6043,8 +8054,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 } else {
                                     let bs = direct_materialize(
                                         &mut buf,
-                                        state.val_kind[ai],
-                                        state.val_slot[ai],
+                                        state.vals[ai].kind_only(),
+                                        state.vals[ai].slot,
                                         state.val_imm[ai],
                                         scratch0,
                                         &mut rax,
@@ -6055,9 +8066,9 @@ pub(crate) fn try_compile_direct_single_pass(
                                 };
                                 let dst = if keep {
                                     if !dead {
-                                        state.val_stamp[ri] = serial;
-                                        state.val_kind[ri] = VK_SLOT;
-                                        state.val_slot[ri] = 1;
+                                        state.vals[ri].stamp = serial;
+                                        state.vals[ri].kind = VK_SLOT;
+                                        state.vals[ri].slot = 1;
                                     }
                                     0
                                 } else {
@@ -6098,12 +8109,12 @@ pub(crate) fn try_compile_direct_single_pass(
                         };
                         let val_ty = values[vi].ty;
                         if val_ty == Type::I128 {
-                            if matches!(inst_data, InstData::AtomicStore { .. }) || state.val_kind[vi] != VK_WIDE {
+                            if matches!(inst_data, InstData::AtomicStore { .. }) || state.vals[vi].kind_only() != VK_WIDE {
                                 bail!(12);
                             }
-                            let val_slot = state.val_slot[vi];
-                            if state.val_kind[ai] == VK_STACK && offset.abs() <= 0x1000_0000 {
-                                buf_copy128(&mut buf, false, 0, val_slot, state.val_slot[ai] + offset);
+                            let val_slot = state.vals[vi].slot;
+                            if state.vals[ai].kind_only() == VK_STACK && offset.abs() <= 0x1000_0000 {
+                                buf_copy128(&mut buf, false, 0, val_slot, state.vals[ai].slot + offset);
                             } else {
                                 let consumed_pend = pending_val == ai as u32;
                                 if consumed_pend {
@@ -6117,8 +8128,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 } else {
                                     let bs = direct_materialize(
                                         &mut buf,
-                                        state.val_kind[ai],
-                                        state.val_slot[ai],
+                                        state.vals[ai].kind_only(),
+                                        state.vals[ai].slot,
                                         state.val_imm[ai],
                                         scratch0,
                                         &mut rax,
@@ -6133,9 +8144,9 @@ pub(crate) fn try_compile_direct_single_pass(
                                 }
                             }
                         } else if let Some(w) = direct_width(val_ty) {
-                            let stack_disp =
-                                (state.val_kind[ai] == VK_STACK && offset.abs() <= 0x1000_0000).then(|| state.val_slot[ai] + offset);
-                            let val_imm = if state.val_kind[vi] == VK_CONST {
+                            let stack_disp = (state.vals[ai].kind_only() == VK_STACK && offset.abs() <= 0x1000_0000)
+                                .then(|| state.vals[ai].slot + offset);
+                            let val_imm = if state.vals[vi].kind_only() == VK_CONST {
                                 i32::try_from(state.val_imm[vi]).ok()
                             } else {
                                 None
@@ -6162,8 +8173,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                         flush_pending!();
                                         let val_slot = direct_materialize(
                                             &mut buf,
-                                            state.val_kind[vi],
-                                            state.val_slot[vi],
+                                            state.vals[vi].kind_only(),
+                                            state.vals[vi].slot,
                                             state.val_imm[vi],
                                             scratch0,
                                             &mut rax,
@@ -6190,8 +8201,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                     } else {
                                         let bs = direct_materialize(
                                             &mut buf,
-                                            state.val_kind[ai],
-                                            state.val_slot[ai],
+                                            state.vals[ai].kind_only(),
+                                            state.vals[ai].slot,
                                             state.val_imm[ai],
                                             scratch0,
                                             &mut rax,
@@ -6214,16 +8225,16 @@ pub(crate) fn try_compile_direct_single_pass(
                                     if pending_val == ai as u32 && ai != vi {
                                         pending_val = u32::MAX;
                                         rax = 0;
-                                        if state.val_kind[vi] == VK_SLOT {
-                                            buf_store_base_rax(&mut buf, false, 0, w, state.val_slot[vi], offset);
+                                        if state.vals[vi].kind_only() == VK_SLOT {
+                                            buf_store_base_rax(&mut buf, false, 0, w, state.vals[vi].slot, offset);
                                             rcx_zero = false;
                                         } else {
                                             let bs = alloc_scalar!(ai);
                                             buf_spill_rax(&mut buf, false, 0, bs);
                                             let val_slot = direct_materialize(
                                                 &mut buf,
-                                                state.val_kind[vi],
-                                                state.val_slot[vi],
+                                                state.vals[vi].kind_only(),
+                                                state.vals[vi].slot,
                                                 state.val_imm[vi],
                                                 scratch0,
                                                 &mut rax,
@@ -6235,18 +8246,18 @@ pub(crate) fn try_compile_direct_single_pass(
                                             flags = 0xff;
                                             rcx_zero = false;
                                         }
-                                    } else if pending_val == vi as u32 && ai != vi && state.val_kind[ai] == VK_SLOT {
+                                    } else if pending_val == vi as u32 && ai != vi && state.vals[ai].kind_only() == VK_SLOT {
                                         pending_val = u32::MAX;
                                         rax = 0;
-                                        buf_store_base(&mut buf, false, 0, w, state.val_slot[ai], offset, 0, true);
+                                        buf_store_base(&mut buf, false, 0, w, state.vals[ai].slot, offset, 0, true);
                                         flags = 0xff;
                                         rcx_zero = false;
                                     } else {
                                         flush_pending!();
                                         let val_slot = direct_materialize(
                                             &mut buf,
-                                            state.val_kind[vi],
-                                            state.val_slot[vi],
+                                            state.vals[vi].kind_only(),
+                                            state.vals[vi].slot,
                                             state.val_imm[vi],
                                             scratch0,
                                             &mut rax,
@@ -6255,8 +8266,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                         );
                                         let base_slot = direct_materialize(
                                             &mut buf,
-                                            state.val_kind[ai],
-                                            state.val_slot[ai],
+                                            state.vals[ai].kind_only(),
+                                            state.vals[ai].slot,
                                             state.val_imm[ai],
                                             scratch1,
                                             &mut rax,
@@ -6296,112 +8307,65 @@ pub(crate) fn try_compile_direct_single_pass(
                             op,
                             BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem | BinaryOp::Frem
                         );
-                        if !is_div && state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
+                        if !is_div && state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
                             break 'emit;
                         }
-                        if ty == Type::I128 {
-                            if matches!(
-                                op,
-                                BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor
-                            ) && state.val_kind[ai] == VK_WIDE
-                                && state.val_kind[bi_v] == VK_WIDE
-                            {
-                                flush_pending!();
-                                let dst = alloc_wide!(ri);
-                                buf_bin128(&mut buf, op, state.val_slot[ai], state.val_slot[bi_v], dst);
-                                rax = 0;
-                                flags = 0xff;
-                                rcx_zero = false;
-                                break 'emit;
-                            }
-                            if matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr)
-                                && state.val_kind[ai] == VK_WIDE
-                                && let ValueDef::Result(di, 0) = values[bi_v].def
-                                && let InstData::Iconst { imm, .. } = insts_data[di.index()]
-                            {
-                                flush_pending!();
-                                let dst = alloc_wide!(ri);
-                                buf_shift128_imm(&mut buf, op, state.val_slot[ai], imm as u32, dst);
-                                rax = 0;
-                                flags = 0xff;
-                                rcx_zero = false;
-                                break 'emit;
-                            }
-                            bail!(15);
-                        }
-                        if matches!(ty, Type::F32 | Type::F64) {
-                            let op_byte = match op {
-                                BinaryOp::Fadd => 0x58u8,
-                                BinaryOp::Fsub => 0x5cu8,
-                                BinaryOp::Fmul => 0x59u8,
-                                BinaryOp::Fdiv => 0x5eu8,
-                                _ => bail!(15),
+                        if matches!(ty, Type::I128 | Type::F32 | Type::F64) {
+                            let mut regs = DirectRegs {
+                                rax,
+                                pending_val,
+                                flags,
+                                rcx_zero,
                             };
-                            flush_pending!();
-                            let a_slot = direct_materialize(
-                                &mut buf,
-                                state.val_kind[ai],
-                                state.val_slot[ai],
-                                state.val_imm[ai],
-                                scratch0,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                            let b_slot = direct_materialize(
-                                &mut buf,
-                                state.val_kind[bi_v],
-                                state.val_slot[bi_v],
-                                state.val_imm[bi_v],
-                                scratch1,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                            let dst = alloc_scalar!(ri);
-                            buf_fbin(&mut buf, ty == Type::F64, op_byte, a_slot, b_slot, dst);
-                            if rax == dst {
-                                rax = 0;
+                            if !direct_emit_binary_cold(
+                                &mut buf, out_code, base_len, body, state, &mut alloc, serial, op, ty, ai, bi_v, ri, &mut regs,
+                            ) {
+                                bail!(15);
                             }
-                            flags = 0xff;
+                            rax = regs.rax;
+                            pending_val = regs.pending_val;
+                            flags = regs.flags;
+                            rcx_zero = regs.rcx_zero;
                             break 'emit;
                         }
                         if !direct_is_int(ty) {
                             bail!(15);
                         }
-                        let ka = state.val_kind[ai];
-                        let kb = state.val_kind[bi_v];
+                        let ka = state.vals[ai].kind_only();
+                        let kb = state.vals[bi_v].kind_only();
                         if op == BinaryOp::Iadd && matches!(ty, Type::I64 | Type::Ptr) {
                             let folded = match (ka, kb) {
-                                (VK_STACK, VK_CONST) if (-0x1000_0000..=0x1000_0000).contains(&state.val_imm[bi_v]) => state.val_slot[ai]
+                                (VK_STACK, VK_CONST) if (-0x1000_0000..=0x1000_0000).contains(&state.val_imm[bi_v]) => state.vals[ai]
+                                    .slot
                                     .checked_add(state.val_imm[bi_v] as i32)
                                     .filter(|s| s.abs() <= 0x1000_0000),
-                                (VK_CONST, VK_STACK) if (-0x1000_0000..=0x1000_0000).contains(&state.val_imm[ai]) => state.val_slot[bi_v]
+                                (VK_CONST, VK_STACK) if (-0x1000_0000..=0x1000_0000).contains(&state.val_imm[ai]) => state.vals[bi_v]
+                                    .slot
                                     .checked_add(state.val_imm[ai] as i32)
                                     .filter(|s| s.abs() <= 0x1000_0000),
                                 _ => None,
                             };
                             if let Some(disp) = folded
-                                && state.param_stamp[ri] != serial
+                                && !state.vals[ri].is_pinned(serial)
                             {
-                                state.val_stamp[ri] = serial;
-                                state.val_kind[ri] = VK_STACK;
-                                state.val_slot[ri] = disp;
+                                state.vals[ri].stamp = serial;
+                                state.vals[ri].kind = VK_STACK;
+                                state.vals[ri].slot = disp;
                                 break 'emit;
                             }
                         }
                         if ka == VK_CONST
                             && kb == VK_CONST
-                            && state.param_stamp[ri] != serial
+                            && !state.vals[ri].is_pinned(serial)
                             && let Some(val) = direct_fold_binary(op, ty, state.val_imm[ai], state.val_imm[bi_v])
                         {
-                            state.val_stamp[ri] = serial;
-                            state.val_kind[ri] = VK_CONST;
+                            state.vals[ri].stamp = serial;
+                            state.vals[ri].kind = VK_CONST;
                             state.val_imm[ri] = val;
                             break 'emit;
                         }
                         let w = direct_width(ty).unwrap();
-                        let keep = state.use_cnt[ri] == 1 && state.param_stamp[ri] != serial;
+                        let keep = state.use_cnt[ri] == 1 && !state.vals[ri].is_pinned(serial);
                         match op {
                             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul => {
                                 let (op_idx, comm) = match op {
@@ -6432,8 +8396,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                     } else {
                                         let fs = direct_materialize(
                                             &mut buf,
-                                            state.val_kind[fi],
-                                            state.val_slot[fi],
+                                            state.vals[fi].kind_only(),
+                                            state.vals[fi].slot,
                                             state.val_imm[fi],
                                             scratch0,
                                             &mut rax,
@@ -6452,9 +8416,9 @@ pub(crate) fn try_compile_direct_single_pass(
                                         break 'emit;
                                     }
                                     let dst = if keep {
-                                        state.val_stamp[ri] = serial;
-                                        state.val_kind[ri] = VK_SLOT;
-                                        state.val_slot[ri] = 1;
+                                        state.vals[ri].stamp = serial;
+                                        state.vals[ri].kind = VK_SLOT;
+                                        state.vals[ri].slot = 1;
                                         0
                                     } else {
                                         alloc_scalar!(ri)
@@ -6471,16 +8435,16 @@ pub(crate) fn try_compile_direct_single_pass(
                                 } else {
                                     let (a_slot, b_slot, in_rax) = if pending_val == ai as u32 && ai != bi_v && kb == VK_SLOT {
                                         pending_val = u32::MAX;
-                                        (0, state.val_slot[bi_v], true)
+                                        (0, state.vals[bi_v].slot, true)
                                     } else if comm && pending_val == bi_v as u32 && ai != bi_v && ka == VK_SLOT {
                                         pending_val = u32::MAX;
-                                        (0, state.val_slot[ai], true)
+                                        (0, state.vals[ai].slot, true)
                                     } else {
                                         flush_pending!();
                                         let mut a_s = direct_materialize(
                                             &mut buf,
                                             ka,
-                                            state.val_slot[ai],
+                                            state.vals[ai].slot,
                                             state.val_imm[ai],
                                             scratch0,
                                             &mut rax,
@@ -6490,7 +8454,7 @@ pub(crate) fn try_compile_direct_single_pass(
                                         let mut b_s = direct_materialize(
                                             &mut buf,
                                             kb,
-                                            state.val_slot[bi_v],
+                                            state.vals[bi_v].slot,
                                             state.val_imm[bi_v],
                                             scratch1,
                                             &mut rax,
@@ -6503,9 +8467,9 @@ pub(crate) fn try_compile_direct_single_pass(
                                         (a_s, b_s, rax == a_s)
                                     };
                                     let dst = if keep {
-                                        state.val_stamp[ri] = serial;
-                                        state.val_kind[ri] = VK_SLOT;
-                                        state.val_slot[ri] = 1;
+                                        state.vals[ri].stamp = serial;
+                                        state.vals[ri].kind = VK_SLOT;
+                                        state.vals[ri].slot = 1;
                                         0
                                     } else {
                                         alloc_scalar!(ri)
@@ -6544,7 +8508,7 @@ pub(crate) fn try_compile_direct_single_pass(
                                         let a_s = direct_materialize(
                                             &mut buf,
                                             ka,
-                                            state.val_slot[ai],
+                                            state.vals[ai].slot,
                                             state.val_imm[ai],
                                             scratch0,
                                             &mut rax,
@@ -6554,9 +8518,9 @@ pub(crate) fn try_compile_direct_single_pass(
                                         (a_s, can_chain && rax == a_s)
                                     };
                                     let dst = if keep {
-                                        state.val_stamp[ri] = serial;
-                                        state.val_kind[ri] = VK_SLOT;
-                                        state.val_slot[ri] = 1;
+                                        state.vals[ri].stamp = serial;
+                                        state.vals[ri].kind = VK_SLOT;
+                                        state.vals[ri].slot = 1;
                                         0
                                     } else {
                                         alloc_scalar!(ri)
@@ -6581,7 +8545,7 @@ pub(crate) fn try_compile_direct_single_pass(
                                     let a_slot = direct_materialize(
                                         &mut buf,
                                         ka,
-                                        state.val_slot[ai],
+                                        state.vals[ai].slot,
                                         state.val_imm[ai],
                                         scratch0,
                                         &mut rax,
@@ -6591,7 +8555,7 @@ pub(crate) fn try_compile_direct_single_pass(
                                     let b_slot = direct_materialize(
                                         &mut buf,
                                         kb,
-                                        state.val_slot[bi_v],
+                                        state.vals[bi_v].slot,
                                         state.val_imm[bi_v],
                                         scratch1,
                                         &mut rax,
@@ -6605,13 +8569,12 @@ pub(crate) fn try_compile_direct_single_pass(
                                     rcx_zero = false;
                                 }
                             }
-                            BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem => {
+                            BinaryOp::Umulhi | BinaryOp::Smulhi => {
                                 flush_pending!();
-                                let dst = alloc_scalar!(ri);
                                 let a_slot = direct_materialize(
                                     &mut buf,
                                     ka,
-                                    state.val_slot[ai],
+                                    state.vals[ai].slot,
                                     state.val_imm[ai],
                                     scratch0,
                                     &mut rax,
@@ -6621,7 +8584,48 @@ pub(crate) fn try_compile_direct_single_pass(
                                 let b_slot = direct_materialize(
                                     &mut buf,
                                     kb,
-                                    state.val_slot[bi_v],
+                                    state.vals[bi_v].slot,
+                                    state.val_imm[bi_v],
+                                    scratch1,
+                                    &mut rax,
+                                    &mut flags,
+                                    &mut rcx_zero,
+                                );
+                                let dst = if keep {
+                                    state.vals[ri].stamp = serial;
+                                    state.vals[ri].kind = VK_SLOT;
+                                    state.vals[ri].slot = 1;
+                                    0
+                                } else {
+                                    alloc_scalar!(ri)
+                                };
+                                buf_mul_hi(&mut buf, op == BinaryOp::Smulhi, w, a_slot, b_slot, dst, keep);
+                                if keep {
+                                    rax = 1;
+                                    pending_val = ri as u32;
+                                } else {
+                                    rax = dst;
+                                }
+                                flags = 0xff;
+                                rcx_zero = false;
+                            }
+                            BinaryOp::Udiv | BinaryOp::Sdiv | BinaryOp::Urem | BinaryOp::Srem => {
+                                flush_pending!();
+                                let dst = alloc_scalar!(ri);
+                                let a_slot = direct_materialize(
+                                    &mut buf,
+                                    ka,
+                                    state.vals[ai].slot,
+                                    state.val_imm[ai],
+                                    scratch0,
+                                    &mut rax,
+                                    &mut flags,
+                                    &mut rcx_zero,
+                                );
+                                let b_slot = direct_materialize(
+                                    &mut buf,
+                                    kb,
+                                    state.vals[bi_v].slot,
                                     state.val_imm[bi_v],
                                     scratch1,
                                     &mut rax,
@@ -6639,109 +8643,24 @@ pub(crate) fn try_compile_direct_single_pass(
                         }
                     }
                     InstData::Unary {
-                        op: op @ (UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Bswap | UnaryOp::Clz | UnaryOp::Ctz),
+                        op: op @ (UnaryOp::Ineg | UnaryOp::Bnot | UnaryOp::Bswap | UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt),
                         arg,
                     } => {
-                        let Some(ai) = direct_resolve(body, state, &mut alloc, arg) else {
-                            bail!(17);
+                        let mut regs = DirectRegs {
+                            rax,
+                            pending_val,
+                            flags,
+                            rcx_zero,
                         };
-                        let ty = values[ai].ty;
-                        if !direct_is_int(ty) {
+                        if !direct_emit_unary(
+                            &mut buf, out_code, base_len, body, state, &mut alloc, serial, op, arg, ii, &mut regs,
+                        ) {
                             bail!(18);
                         }
-                        let ri = pool[results_tbl[ii].start as usize].index();
-                        if state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
-                            break 'emit;
-                        }
-                        if matches!(op, UnaryOp::Ineg | UnaryOp::Bnot) && state.val_kind[ai] == VK_CONST && state.param_stamp[ri] != serial
-                        {
-                            let c = state.val_imm[ai] as u64;
-                            let v = if op == UnaryOp::Ineg { c.wrapping_neg() } else { !c };
-                            state.val_stamp[ri] = serial;
-                            state.val_kind[ri] = VK_CONST;
-                            state.val_imm[ri] = signed_bits_fast(ty, v);
-                            break 'emit;
-                        }
-                        let w = direct_width(ty).unwrap();
-                        let keep = state.use_cnt[ri] == 1 && state.param_stamp[ri] != serial;
-                        if matches!(op, UnaryOp::Clz | UnaryOp::Ctz) {
-                            flush_pending!();
-                            let a_slot = direct_materialize(
-                                &mut buf,
-                                state.val_kind[ai],
-                                state.val_slot[ai],
-                                state.val_imm[ai],
-                                scratch0,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                            let dst = if keep {
-                                state.val_stamp[ri] = serial;
-                                state.val_kind[ri] = VK_SLOT;
-                                state.val_slot[ri] = 1;
-                                0
-                            } else {
-                                alloc_scalar!(ri)
-                            };
-                            if op == UnaryOp::Clz {
-                                buf_clz(&mut buf, w, a_slot, dst, keep);
-                            } else {
-                                buf_ctz(&mut buf, w, a_slot, dst, keep);
-                            }
-                            if keep {
-                                rax = 1;
-                                pending_val = ri as u32;
-                            } else {
-                                rax = dst;
-                            }
-                            flags = 0xff;
-                            rcx_zero = false;
-                            break 'emit;
-                        }
-                        let consumed_pend = pending_val == ai as u32;
-                        if consumed_pend {
-                            pending_val = u32::MAX;
-                            rax = 0;
-                        } else {
-                            flush_pending!();
-                        }
-                        let (a_slot, in_rax) = if consumed_pend {
-                            (0, true)
-                        } else {
-                            let a_s = direct_materialize(
-                                &mut buf,
-                                state.val_kind[ai],
-                                state.val_slot[ai],
-                                state.val_imm[ai],
-                                scratch0,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                            (a_s, rax == a_s)
-                        };
-                        let dst = if keep {
-                            state.val_stamp[ri] = serial;
-                            state.val_kind[ri] = VK_SLOT;
-                            state.val_slot[ri] = 1;
-                            0
-                        } else {
-                            alloc_scalar!(ri)
-                        };
-                        if op == UnaryOp::Bswap {
-                            buf_bswap(&mut buf, w, a_slot, dst, in_rax, keep);
-                        } else {
-                            buf_unary_int(&mut buf, false, 0, op == UnaryOp::Bnot, a_slot, dst, in_rax, keep);
-                        }
-                        if keep {
-                            rax = 1;
-                            pending_val = ri as u32;
-                        } else {
-                            rax = dst;
-                        }
-                        flags = 0xff;
-                        rcx_zero = false;
+                        rax = regs.rax;
+                        pending_val = regs.pending_val;
+                        flags = regs.flags;
+                        rcx_zero = regs.rcx_zero;
                     }
                     InstData::Cast { op, to, arg } => {
                         let Some(ai) = direct_resolve(body, state, &mut alloc, arg) else {
@@ -6749,19 +8668,19 @@ pub(crate) fn try_compile_direct_single_pass(
                         };
                         let from = values[ai].ty;
                         let ri = pool[results_tbl[ii].start as usize].index();
-                        if state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
+                        if state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
                             break 'emit;
                         }
-                        if state.val_kind[ai] == VK_CONST
-                            && state.param_stamp[ri] != serial
+                        if state.vals[ai].kind_only() == VK_CONST
+                            && !state.vals[ri].is_pinned(serial)
                             && let Some(val) = direct_fold_cast(op, from, to, state.val_imm[ai])
                         {
-                            state.val_stamp[ri] = serial;
-                            state.val_kind[ri] = VK_CONST;
+                            state.vals[ri].stamp = serial;
+                            state.vals[ri].kind = VK_CONST;
                             state.val_imm[ri] = val;
                             break 'emit;
                         }
-                        let keep = state.use_cnt[ri] == 1 && state.param_stamp[ri] != serial;
+                        let keep = state.use_cnt[ri] == 1 && !state.vals[ri].is_pinned(serial);
                         match op {
                             CastOp::Zext if to == Type::I128 && direct_is_int(from) => {
                                 flush_pending!();
@@ -6769,8 +8688,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 let w = direct_width(from).unwrap();
                                 let s = direct_materialize(
                                     &mut buf,
-                                    state.val_kind[ai],
-                                    state.val_slot[ai],
+                                    state.vals[ai].kind_only(),
+                                    state.vals[ai].slot,
                                     state.val_imm[ai],
                                     scratch0,
                                     &mut rax,
@@ -6789,8 +8708,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 let w = direct_width(from).unwrap();
                                 let s = direct_materialize(
                                     &mut buf,
-                                    state.val_kind[ai],
-                                    state.val_slot[ai],
+                                    state.vals[ai].kind_only(),
+                                    state.vals[ai].slot,
                                     state.val_imm[ai],
                                     scratch0,
                                     &mut rax,
@@ -6803,19 +8722,19 @@ pub(crate) fn try_compile_direct_single_pass(
                                 flags = 0xff;
                             }
                             CastOp::Trunc if from == Type::I128 && direct_is_int(to) => {
-                                if state.val_kind[ai] != VK_WIDE {
+                                if state.vals[ai].kind_only() != VK_WIDE {
                                     bail!(20);
                                 }
                                 flush_pending!();
                                 let dst = if keep {
-                                    state.val_stamp[ri] = serial;
-                                    state.val_kind[ri] = VK_SLOT;
-                                    state.val_slot[ri] = 1;
+                                    state.vals[ri].stamp = serial;
+                                    state.vals[ri].kind = VK_SLOT;
+                                    state.vals[ri].slot = 1;
                                     0
                                 } else {
                                     alloc_scalar!(ri)
                                 };
-                                buf_trunc_from_i128(&mut buf, false, 0, state.val_slot[ai], dst, keep);
+                                buf_trunc_from_i128(&mut buf, false, 0, state.vals[ai].slot, dst, keep);
                                 if keep {
                                     rax = 1;
                                     pending_val = ri as u32;
@@ -6841,8 +8760,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 } else {
                                     let sv = direct_materialize(
                                         &mut buf,
-                                        state.val_kind[ai],
-                                        state.val_slot[ai],
+                                        state.vals[ai].kind_only(),
+                                        state.vals[ai].slot,
                                         state.val_imm[ai],
                                         scratch0,
                                         &mut rax,
@@ -6852,9 +8771,9 @@ pub(crate) fn try_compile_direct_single_pass(
                                     (sv, rax == sv)
                                 };
                                 let dst = if keep {
-                                    state.val_stamp[ri] = serial;
-                                    state.val_kind[ri] = VK_SLOT;
-                                    state.val_slot[ri] = 1;
+                                    state.vals[ri].stamp = serial;
+                                    state.vals[ri].kind = VK_SLOT;
+                                    state.vals[ri].slot = 1;
                                     0
                                 } else {
                                     alloc_scalar!(ri)
@@ -6883,8 +8802,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 } else {
                                     let sv = direct_materialize(
                                         &mut buf,
-                                        state.val_kind[ai],
-                                        state.val_slot[ai],
+                                        state.vals[ai].kind_only(),
+                                        state.vals[ai].slot,
                                         state.val_imm[ai],
                                         scratch0,
                                         &mut rax,
@@ -6894,9 +8813,9 @@ pub(crate) fn try_compile_direct_single_pass(
                                     (sv, rax == sv)
                                 };
                                 let dst = if keep {
-                                    state.val_stamp[ri] = serial;
-                                    state.val_kind[ri] = VK_SLOT;
-                                    state.val_slot[ri] = 1;
+                                    state.vals[ri].stamp = serial;
+                                    state.vals[ri].kind = VK_SLOT;
+                                    state.vals[ri].slot = 1;
                                     0
                                 } else {
                                     alloc_scalar!(ri)
@@ -6924,17 +8843,17 @@ pub(crate) fn try_compile_direct_single_pass(
                         let ty = values[ai].ty;
                         let res = pool[results_tbl[ii].start as usize];
                         let ri = res.index();
-                        if state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
+                        if state.use_cnt[ri] == 0 && !state.vals[ri].is_pinned(serial) {
                             break 'emit;
                         }
                         if ty == Type::I128 {
-                            if state.val_kind[ai] == VK_WIDE && state.val_kind[bi_v] == VK_WIDE {
+                            if state.vals[ai].kind_only() == VK_WIDE && state.vals[bi_v].kind_only() == VK_WIDE {
                                 flush_pending!();
                                 let dst = alloc_scalar!(ri);
                                 if matches!(cond, IntCC::Eq | IntCC::Ne) {
-                                    buf_icmp128_eq_ne(&mut buf, cond == IntCC::Ne, state.val_slot[ai], state.val_slot[bi_v], dst);
+                                    buf_icmp128_eq_ne(&mut buf, cond == IntCC::Ne, state.vals[ai].slot, state.vals[bi_v].slot, dst);
                                 } else {
-                                    buf_icmp128_ord(&mut buf, cond, state.val_slot[ai], state.val_slot[bi_v], dst);
+                                    buf_icmp128_ord(&mut buf, cond, state.vals[ai].slot, state.vals[bi_v].slot, dst);
                                 }
                                 rax = dst;
                                 flags = 0xff;
@@ -6950,18 +8869,18 @@ pub(crate) fn try_compile_direct_single_pass(
                         let fused = insts
                             .get(idx + 1)
                             .is_some_and(|&next| matches!(insts_data[next.index()], InstData::Brif { cond: bc, .. } if bc == res));
-                        let lone = state.use_cnt[ri] == 1 && state.param_stamp[ri] != serial;
+                        let lone = state.use_cnt[ri] == 1 && !state.vals[ri].is_pinned(serial);
                         let flags_only = fused && lone;
                         let keep = !flags_only && lone;
-                        let a_is_c = state.val_kind[ai] == VK_CONST;
-                        let b_is_c = state.val_kind[bi_v] == VK_CONST;
+                        let a_is_c = state.vals[ai].kind_only() == VK_CONST;
+                        let b_is_c = state.vals[bi_v].kind_only() == VK_CONST;
                         let (cond, lhs, rhs) = if a_is_c && !b_is_c {
                             (direct_swap_cond(cond), bi_v, ai)
                         } else {
                             (cond, ai, bi_v)
                         };
                         let mut cidx = direct_cond_index(cond);
-                        let cmp_imm = if state.val_kind[rhs] == VK_CONST {
+                        let cmp_imm = if state.vals[rhs].kind_only() == VK_CONST {
                             let imm = state.val_imm[rhs];
                             let signed = (2..6).contains(&cidx);
                             let adj = match (w, signed) {
@@ -6986,8 +8905,8 @@ pub(crate) fn try_compile_direct_single_pass(
                             } else {
                                 let a_s = direct_materialize(
                                     &mut buf,
-                                    state.val_kind[lhs],
-                                    state.val_slot[lhs],
+                                    state.vals[lhs].kind_only(),
+                                    state.vals[lhs].slot,
                                     state.val_imm[lhs],
                                     scratch0,
                                     &mut rax,
@@ -6997,14 +8916,14 @@ pub(crate) fn try_compile_direct_single_pass(
                                 (a_s, rax == a_s)
                             };
                             let dst = if flags_only {
-                                state.val_stamp[ri] = serial;
-                                state.val_kind[ri] = VK_SLOT;
-                                state.val_slot[ri] = 0;
+                                state.vals[ri].stamp = serial;
+                                state.vals[ri].kind = VK_SLOT;
+                                state.vals[ri].slot = 0;
                                 0
                             } else if keep {
-                                state.val_stamp[ri] = serial;
-                                state.val_kind[ri] = VK_SLOT;
-                                state.val_slot[ri] = 1;
+                                state.vals[ri].stamp = serial;
+                                state.vals[ri].kind = VK_SLOT;
+                                state.vals[ri].slot = 1;
                                 0
                             } else {
                                 alloc_scalar!(ri)
@@ -7022,52 +8941,53 @@ pub(crate) fn try_compile_direct_single_pass(
                                 flags = if fused { COND_CODES[cidx] } else { 0xff };
                             }
                         } else {
-                            let (a_slot, b_slot, in_rax) = if pending_val == lhs as u32 && lhs != rhs && state.val_kind[rhs] == VK_SLOT {
-                                pending_val = u32::MAX;
-                                (0, state.val_slot[rhs], true)
-                            } else if pending_val == rhs as u32 && lhs != rhs && state.val_kind[lhs] == VK_SLOT {
-                                const SWAP_COND: [usize; 10] = [0, 1, 4, 5, 2, 3, 8, 9, 6, 7];
-                                pending_val = u32::MAX;
-                                cidx = SWAP_COND[cidx];
-                                (0, state.val_slot[lhs], true)
-                            } else {
-                                flush_pending!();
-                                let mut a_s = direct_materialize(
-                                    &mut buf,
-                                    state.val_kind[lhs],
-                                    state.val_slot[lhs],
-                                    state.val_imm[lhs],
-                                    scratch0,
-                                    &mut rax,
-                                    &mut flags,
-                                    &mut rcx_zero,
-                                );
-                                let mut b_s = direct_materialize(
-                                    &mut buf,
-                                    state.val_kind[rhs],
-                                    state.val_slot[rhs],
-                                    state.val_imm[rhs],
-                                    scratch1,
-                                    &mut rax,
-                                    &mut flags,
-                                    &mut rcx_zero,
-                                );
-                                if rax == b_s && rax != a_s {
+                            let (a_slot, b_slot, in_rax) =
+                                if pending_val == lhs as u32 && lhs != rhs && state.vals[rhs].kind_only() == VK_SLOT {
+                                    pending_val = u32::MAX;
+                                    (0, state.vals[rhs].slot, true)
+                                } else if pending_val == rhs as u32 && lhs != rhs && state.vals[lhs].kind_only() == VK_SLOT {
                                     const SWAP_COND: [usize; 10] = [0, 1, 4, 5, 2, 3, 8, 9, 6, 7];
-                                    std::mem::swap(&mut a_s, &mut b_s);
+                                    pending_val = u32::MAX;
                                     cidx = SWAP_COND[cidx];
-                                }
-                                (a_s, b_s, rax == a_s)
-                            };
+                                    (0, state.vals[lhs].slot, true)
+                                } else {
+                                    flush_pending!();
+                                    let mut a_s = direct_materialize(
+                                        &mut buf,
+                                        state.vals[lhs].kind_only(),
+                                        state.vals[lhs].slot,
+                                        state.val_imm[lhs],
+                                        scratch0,
+                                        &mut rax,
+                                        &mut flags,
+                                        &mut rcx_zero,
+                                    );
+                                    let mut b_s = direct_materialize(
+                                        &mut buf,
+                                        state.vals[rhs].kind_only(),
+                                        state.vals[rhs].slot,
+                                        state.val_imm[rhs],
+                                        scratch1,
+                                        &mut rax,
+                                        &mut flags,
+                                        &mut rcx_zero,
+                                    );
+                                    if rax == b_s && rax != a_s {
+                                        const SWAP_COND: [usize; 10] = [0, 1, 4, 5, 2, 3, 8, 9, 6, 7];
+                                        std::mem::swap(&mut a_s, &mut b_s);
+                                        cidx = SWAP_COND[cidx];
+                                    }
+                                    (a_s, b_s, rax == a_s)
+                                };
                             let dst = if flags_only {
-                                state.val_stamp[ri] = serial;
-                                state.val_kind[ri] = VK_SLOT;
-                                state.val_slot[ri] = 0;
+                                state.vals[ri].stamp = serial;
+                                state.vals[ri].kind = VK_SLOT;
+                                state.vals[ri].slot = 0;
                                 0
                             } else if keep {
-                                state.val_stamp[ri] = serial;
-                                state.val_kind[ri] = VK_SLOT;
-                                state.val_slot[ri] = 1;
+                                state.vals[ri].stamp = serial;
+                                state.vals[ri].kind = VK_SLOT;
+                                state.vals[ri].slot = 1;
                                 0
                             } else {
                                 alloc_scalar!(ri)
@@ -7087,599 +9007,96 @@ pub(crate) fn try_compile_direct_single_pass(
                         }
                         rcx_zero = false;
                     }
-                    InstData::Select { args: [c, t, fv] } => {
-                        flush_pending!();
-                        let Some(ci) = direct_resolve(body, state, &mut alloc, c) else {
+                    InstData::Select { args } => {
+                        let mut regs = DirectRegs {
+                            rax,
+                            pending_val,
+                            flags,
+                            rcx_zero,
+                        };
+                        if !direct_emit_select(&mut buf, body, state, &mut alloc, serial, args, ii, &mut regs) {
                             bail!(25);
-                        };
-                        let Some(ti) = direct_resolve(body, state, &mut alloc, t) else {
-                            bail!(25);
-                        };
-                        let Some(fi) = direct_resolve(body, state, &mut alloc, fv) else {
-                            bail!(25);
-                        };
-                        let Some(cw) = direct_width(values[ci].ty) else {
-                            bail!(26);
-                        };
-                        if direct_width(values[ti].ty).is_none() {
-                            bail!(27);
                         }
-                        let ri = pool[results_tbl[ii].start as usize].index();
-                        let dst = alloc_scalar!(ri);
-                        let mut c_slot = state.val_slot[ci];
-                        if state.val_kind[ci] != VK_SLOT {
-                            c_slot = direct_materialize(
-                                &mut buf,
-                                state.val_kind[ci],
-                                state.val_slot[ci],
-                                state.val_imm[ci],
-                                scratch0,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                        }
-                        let mut t_slot = state.val_slot[ti];
-                        if state.val_kind[ti] != VK_SLOT {
-                            let ts = if c_slot != scratch0 { scratch0 } else { scratch1 };
-                            t_slot = direct_materialize(
-                                &mut buf,
-                                state.val_kind[ti],
-                                state.val_slot[ti],
-                                state.val_imm[ti],
-                                ts,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                        }
-                        let mut f_slot = state.val_slot[fi];
-                        if state.val_kind[fi] != VK_SLOT {
-                            let fs = if c_slot != scratch1 && t_slot != scratch1 {
-                                scratch1
-                            } else if c_slot != scratch0 && t_slot != scratch0 {
-                                scratch0
-                            } else {
-                                let Some(d) = alloc.alloc_scalar() else {
-                                    bail!(28);
-                                };
-                                d
-                            };
-                            f_slot = direct_materialize(
-                                &mut buf,
-                                state.val_kind[fi],
-                                state.val_slot[fi],
-                                state.val_imm[fi],
-                                fs,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                        }
-                        let cond_in_rax = rax == c_slot && c_slot != t_slot && c_slot != f_slot;
-                        buf_select(&mut buf, false, 0, cw, c_slot, t_slot, f_slot, dst, cond_in_rax, false);
-                        rax = dst;
-                        flags = 0xff;
-                        if !cond_in_rax {
-                            rcx_zero = false;
-                        }
+                        rax = regs.rax;
+                        pending_val = regs.pending_val;
+                        flags = regs.flags;
+                        rcx_zero = regs.rcx_zero;
                     }
-                    InstData::Overflow { op, args: [a, b] } => {
-                        flush_pending!();
-                        let Some(ai) = direct_resolve(body, state, &mut alloc, a) else {
-                            bail!(29);
+                    InstData::Overflow { op, args } => {
+                        let mut regs = DirectRegs {
+                            rax,
+                            pending_val,
+                            flags,
+                            rcx_zero,
                         };
-                        let Some(bi_v) = direct_resolve(body, state, &mut alloc, b) else {
-                            bail!(29);
-                        };
-                        let ty = values[ai].ty;
-                        if !direct_is_int(ty) {
-                            bail!(30);
-                        }
-                        let w = direct_width(ty).unwrap();
-                        let rs = results_tbl[ii].start as usize;
-                        let res0 = pool[rs];
-                        let res1 = pool[rs + 1];
-                        let fused = insts
-                            .get(idx + 1)
-                            .is_some_and(|&next| matches!(insts_data[next.index()], InstData::Brif { cond: bc, .. } if bc == res1));
-                        let only_flags = (fused && state.use_cnt[res1.index()] == 1 && state.param_stamp[res1.index()] != serial)
-                            || (!fused && state.use_cnt[res1.index()] == 0 && state.param_stamp[res1.index()] != serial);
-                        let dst = alloc_scalar!(res0.index());
-                        let flag_slot = if only_flags {
-                            state.val_stamp[res1.index()] = serial;
-                            state.val_kind[res1.index()] = VK_SLOT;
-                            state.val_slot[res1.index()] = 0;
-                            0
-                        } else {
-                            alloc_scalar!(res1.index())
-                        };
-                        let op_idx = match op {
-                            OverflowOp::Uadd => 0usize,
-                            OverflowOp::Sadd => 1,
-                            OverflowOp::Usub => 2,
-                            OverflowOp::Ssub => 3,
-                            OverflowOp::Umul => 4,
-                            OverflowOp::Smul => 5,
-                        };
-                        let imm_pair = if op_idx <= 3 && state.val_kind[bi_v] == VK_CONST && i32::try_from(state.val_imm[bi_v]).is_ok() {
-                            Some((ai, state.val_imm[bi_v]))
-                        } else if op_idx <= 1 && state.val_kind[ai] == VK_CONST && i32::try_from(state.val_imm[ai]).is_ok() {
-                            Some((bi_v, state.val_imm[ai]))
-                        } else {
-                            None
-                        };
-                        if let Some((fi, imm)) = imm_pair {
-                            let f_slot = direct_materialize(
-                                &mut buf,
-                                state.val_kind[fi],
-                                state.val_slot[fi],
-                                state.val_imm[fi],
-                                scratch0,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                            let in_rax = rax == f_slot;
-                            buf_overflow_imm(&mut buf, false, 0, op_idx, w, in_rax, only_flags, f_slot, dst, flag_slot, imm);
-                        } else {
-                            let mut a_slot = direct_materialize(
-                                &mut buf,
-                                state.val_kind[ai],
-                                state.val_slot[ai],
-                                state.val_imm[ai],
-                                scratch0,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                            let mut b_slot = direct_materialize(
-                                &mut buf,
-                                state.val_kind[bi_v],
-                                state.val_slot[bi_v],
-                                state.val_imm[bi_v],
-                                scratch1,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                            if op_idx <= 1 && rax == b_slot && rax != a_slot {
-                                std::mem::swap(&mut a_slot, &mut b_slot);
-                            }
-                            let in_rax = rax == a_slot;
-                            buf_overflow_mem(
-                                &mut buf, false, 0, op_idx, w, in_rax, only_flags, true, a_slot, b_slot, dst, flag_slot,
-                            );
-                        }
-                        rax = dst;
-                        rcx_zero = false;
-                        flags = if fused {
-                            if op_idx == 0 || op_idx == 2 { 0x02 } else { 0x00 }
-                        } else {
-                            0xff
-                        };
-                    }
-                    InstData::Call { callee, args } | InstData::Invoke { callee, args, .. } => {
-                        let is_invoke = matches!(inst_data, InstData::Invoke { .. });
-                        let csig = match callee {
-                            Callee::Direct(id) => &module.func(id).sig,
-                            Callee::Indirect(sig_id) => module.sig(sig_id),
-                        };
-                        let list = body.list(args);
-                        let skip = usize::from(matches!(callee, Callee::Indirect(_)));
-                        buf.ensure_at(out_code, base_len, list.len().saturating_mul(28) + 128);
-                        let mut pend_arg_reg = usize::MAX;
-                        if pending_val != u32::MAX && skip == 0 {
-                            let pv = pending_val;
-                            let mut reg_k = 0usize;
-                            let mut hit = usize::MAX;
-                            let mut hit_kind = 0usize;
-                            let mut count = 0usize;
-                            for (&arg, param) in list.iter().zip(&csig.params) {
-                                let mut ai = arg.index();
-                                while let ValueDef::Alias(next) = values[ai].def {
-                                    ai = next.index();
-                                }
-                                if param.ty == Type::I128 {
-                                    if ai as u32 == pv {
-                                        count = 2;
-                                        break;
-                                    }
-                                    if reg_k + 2 <= 6 {
-                                        reg_k += 2;
-                                    }
-                                } else {
-                                    if ai as u32 == pv {
-                                        count += 1;
-                                        if reg_k < 6
-                                            && reg_k != 3
-                                            && let Some(k) = direct_extend_kind(param.kind, values[ai].ty)
-                                        {
-                                            hit = reg_k;
-                                            hit_kind = k;
-                                        }
-                                    }
-                                    if reg_k < 6 {
-                                        reg_k += 1;
-                                    }
-                                }
-                            }
-                            if count == 1 && hit != usize::MAX {
-                                buf_arg_from_rax_kind(&mut buf, hit, hit_kind);
-                                pending_val = u32::MAX;
-                                rax = 0;
-                                pend_arg_reg = hit;
-                            }
-                        }
-                        flush_pending!();
-                        let fn_slot = if skip == 1 {
-                            let Some(fi) = direct_resolve(body, state, &mut alloc, list[0]) else {
-                                bail!(38);
-                            };
-                            Some(direct_materialize(
-                                &mut buf,
-                                state.val_kind[fi],
-                                state.val_slot[fi],
-                                state.val_imm[fi],
-                                scratch0,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            ))
-                        } else {
-                            None
-                        };
-                        let mut ri_arg = 0usize;
-                        let mut stack_out_words = 0usize;
-                        for (&arg, param) in list[skip..].iter().zip(&csig.params) {
-                            if ri_arg == pend_arg_reg {
-                                ri_arg += 1;
-                                continue;
-                            }
-                            let Some(ai) = direct_resolve(body, state, &mut alloc, arg) else {
-                                bail!(39);
-                            };
-                            let ty = values[ai].ty;
-                            if ty == Type::I128 {
-                                if state.val_kind[ai] != VK_WIDE {
-                                    bail!(40);
-                                }
-                                let from = state.val_slot[ai];
-                                if ri_arg + 2 <= 6 {
-                                    buf_arg_load(&mut buf, false, 0, ri_arg, 3, from);
-                                    buf_arg_load(&mut buf, false, 0, ri_arg + 1, 3, from + 8);
-                                    ri_arg += 2;
-                                } else {
-                                    stack_out_words = stack_out_words.next_multiple_of(2);
-                                    emit_load_plain_mem(buf.as_fast_mut(), false, 0, R10, 3, from);
-                                    buf_store_rsp_off(&mut buf, R10, 8 * stack_out_words as i32);
-                                    emit_load_plain_mem(buf.as_fast_mut(), false, 0, R10, 3, from + 8);
-                                    buf_store_rsp_off(&mut buf, R10, 8 * (stack_out_words + 1) as i32);
-                                    stack_out_words += 2;
-                                }
-                            } else if ri_arg < 6 {
-                                match state.val_kind[ai] {
-                                    VK_CONST => {
-                                        buf_arg_imm(&mut buf, ri_arg, direct_extend_const(param.kind, ty, state.val_imm[ai]));
-                                    }
-                                    VK_STACK => {
-                                        buf_arg_stack_addr(&mut buf, false, 0, ri_arg, state.val_slot[ai]);
-                                    }
-                                    VK_SLOT => {
-                                        let from = state.val_slot[ai];
-                                        let Some(kind) = direct_extend_kind(param.kind, ty) else {
-                                            bail!(41);
-                                        };
-                                        if rax == from {
-                                            buf_arg_from_rax_kind(&mut buf, ri_arg, kind);
-                                        } else {
-                                            buf_arg_load(&mut buf, false, 0, ri_arg, kind, from);
-                                        }
-                                    }
-                                    _ => bail!(42),
-                                }
-                                ri_arg += 1;
-                            } else {
-                                let off = 8 * stack_out_words as i32;
-                                match state.val_kind[ai] {
-                                    VK_CONST => {
-                                        let imm = direct_extend_const(param.kind, ty, state.val_imm[ai]);
-                                        emit_mov_imm_kind(buf.as_fast_mut(), R10, if i32::try_from(imm).is_ok() { 2 } else { 3 }, imm);
-                                        buf_store_rsp_off(&mut buf, R10, off);
-                                    }
-                                    VK_STACK => {
-                                        let c = buf.as_fast_mut();
-                                        push_rex(c, true, R10, 0);
-                                        c.push(0x8d);
-                                        push_base_disp(c, false, 0, R10, state.val_slot[ai]);
-                                        buf_store_rsp_off(&mut buf, R10, off);
-                                    }
-                                    VK_SLOT => {
-                                        let Some(kind) = direct_extend_kind(param.kind, ty) else {
-                                            bail!(41);
-                                        };
-                                        let from = state.val_slot[ai];
-                                        if kind < 4 {
-                                            emit_load_plain_mem(buf.as_fast_mut(), false, 0, R10, kind, from);
-                                        } else {
-                                            emit_load_signed_mem(buf.as_fast_mut(), false, 0, R10, kind - 4, from);
-                                        }
-                                        buf_store_rsp_off(&mut buf, R10, off);
-                                    }
-                                    _ => bail!(42),
-                                }
-                                stack_out_words += 1;
-                            }
-                        }
-                        if stack_out_words > max_outgoing {
-                            max_outgoing = stack_out_words;
-                        }
-                        let res_slice = body.inst_results(inst);
-                        let (store0, store1, keep_res, res_wide) = match res_slice {
-                            [] => (None, None, u32::MAX, false),
-                            [res] => {
-                                let ri = res.index();
-                                if state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
-                                    (None, None, u32::MAX, false)
-                                } else if csig.returns[0].ty == Type::I128 {
-                                    let d = alloc_wide!(ri);
-                                    (Some(d), Some(d + 8), u32::MAX, true)
-                                } else if !is_invoke && state.use_cnt[ri] == 1 && state.param_stamp[ri] != serial {
-                                    state.val_stamp[ri] = serial;
-                                    state.val_kind[ri] = VK_SLOT;
-                                    state.val_slot[ri] = 1;
-                                    (None, None, ri as u32, false)
-                                } else {
-                                    let d = alloc_scalar!(ri);
-                                    (Some(d), None, u32::MAX, false)
-                                }
-                            }
-                            [r0, r1] => {
-                                let d0 = if state.use_cnt[r0.index()] != 0 || state.param_stamp[r0.index()] == serial {
-                                    Some(alloc_scalar!(r0.index()))
-                                } else {
-                                    None
-                                };
-                                let d1 = if state.use_cnt[r1.index()] != 0 || state.param_stamp[r1.index()] == serial {
-                                    Some(alloc_scalar!(r1.index()))
-                                } else {
-                                    None
-                                };
-                                (d0, d1, u32::MAX, false)
-                            }
-                            _ => bail!(43),
-                        };
-                        let pad = if let InstData::Invoke { cleanup, .. } = inst_data {
-                            let c_call = body.block_call(cleanup);
-                            if !body.list(c_call.args).is_empty() || body.blocks[c_call.block.index()].params.is_empty() {
-                                bail!(44);
-                            }
-                            let pid = pads.len() as u32;
-                            pads.push((0, cleanup));
-                            pid
-                        } else {
-                            u32::MAX
-                        };
-                        let (call_start, call_end) = match callee {
-                            Callee::Direct(callee_id) => {
-                                let start = buf_call_direct_pair(
-                                    &mut buf,
-                                    relocs,
-                                    false,
-                                    0,
-                                    nanorust_x86_64::RelocTarget::Symbol(SymbolRef::Func(callee_id)),
-                                    store0,
-                                    store1,
-                                );
-                                (start, start + 5)
-                            }
-                            Callee::Indirect(_) => {
-                                let fs = fn_slot.unwrap();
-                                let fn_in_rax = rax == fs;
-                                buf_call_indirect_pair(&mut buf, false, 0, fs, fn_in_rax, store0, store1)
-                            }
-                        };
-                        calls.push((call_start, call_end, pad));
-                        if keep_res != u32::MAX {
-                            rax = 1;
-                            pending_val = keep_res;
-                        } else {
-                            rax = if res_wide { 0 } else { store0.unwrap_or(0) };
-                        }
-                        flags = 0xff;
-                        rcx_zero = false;
-                        if is_invoke
-                            && let InstData::Invoke { normal, .. } = inst_data
-                            && !direct_emit_edge(
-                                &mut buf,
-                                out_code,
-                                base_len,
-                                state,
-                                &mut alloc,
-                                body,
-                                normal,
-                                next_blk,
-                                true,
-                                &mut rax,
-                                flags,
-                                &mut rcx_zero,
-                            )
-                        {
-                            bail!(45);
-                        }
-                    }
-                    InstData::Memcpy { args } | InstData::Memmove { args } => {
-                        flush_pending!();
-                        let is_move = matches!(inst_data, InstData::Memmove { .. });
-                        let Some(a0) = direct_resolve(body, state, &mut alloc, args[0]) else {
-                            bail!(46);
-                        };
-                        let Some(a1) = direct_resolve(body, state, &mut alloc, args[1]) else {
-                            bail!(46);
-                        };
-                        let Some(a2) = direct_resolve(body, state, &mut alloc, args[2]) else {
-                            bail!(46);
-                        };
-                        if !is_move && state.val_kind[a2] == VK_CONST {
-                            let len = state.val_imm[a2];
-                            if len == 0 {
-                                break 'emit;
-                            }
-                            if (1..=128).contains(&len) {
-                                let dst = if state.val_kind[a0] == VK_STACK {
-                                    CopyAddr::Stack(state.val_slot[a0])
-                                } else {
-                                    let s = direct_materialize(
-                                        &mut buf,
-                                        state.val_kind[a0],
-                                        state.val_slot[a0],
-                                        state.val_imm[a0],
-                                        scratch0,
-                                        &mut rax,
-                                        &mut flags,
-                                        &mut rcx_zero,
-                                    );
-                                    if rax == s { CopyAddr::Rax } else { CopyAddr::Slot(s) }
-                                };
-                                let src = if state.val_kind[a1] == VK_STACK {
-                                    CopyAddr::Stack(state.val_slot[a1])
-                                } else {
-                                    let s = direct_materialize(
-                                        &mut buf,
-                                        state.val_kind[a1],
-                                        state.val_slot[a1],
-                                        state.val_imm[a1],
-                                        scratch1,
-                                        &mut rax,
-                                        &mut flags,
-                                        &mut rcx_zero,
-                                    );
-                                    if rax == s && !matches!(dst, CopyAddr::Rax) {
-                                        CopyAddr::Rax
-                                    } else {
-                                        CopyAddr::Slot(s)
-                                    }
-                                };
-                                buf.ensure_at(out_code, base_len, 256);
-                                buf_memcpy_direct(&mut buf, false, 0, dst, src, len as usize);
-                                rax = 0;
-                                flags = 0xff;
-                                rcx_zero = false;
-                                break 'emit;
-                            }
-                        }
-                        for (reg_i, ai) in [a0, a1, a2].into_iter().enumerate() {
-                            match state.val_kind[ai] {
-                                VK_CONST => buf_arg_imm(&mut buf, reg_i, state.val_imm[ai]),
-                                VK_STACK => buf_arg_stack_addr(&mut buf, false, 0, reg_i, state.val_slot[ai]),
-                                VK_SLOT => {
-                                    let from = state.val_slot[ai];
-                                    if rax == from {
-                                        buf_arg_from_rax_kind(&mut buf, reg_i, 3);
-                                    } else {
-                                        buf_arg_load(&mut buf, false, 0, reg_i, 3, from);
-                                    }
-                                }
-                                _ => bail!(47),
-                            }
-                        }
-                        let name = if is_move { "memmove" } else { "memcpy" };
-                        let start =
-                            buf_call_direct_pair(&mut buf, relocs, false, 0, nanorust_x86_64::RelocTarget::Extern(name), None, None);
-                        calls.push((start, start + 5, u32::MAX));
-                        rax = 0;
-                        flags = 0xff;
-                        rcx_zero = false;
-                    }
-                    InstData::Memset { args } => {
-                        flush_pending!();
-                        let Some(a0) = direct_resolve(body, state, &mut alloc, args[0]) else {
-                            bail!(48);
-                        };
-                        let Some(a1) = direct_resolve(body, state, &mut alloc, args[1]) else {
-                            bail!(48);
-                        };
-                        let Some(a2) = direct_resolve(body, state, &mut alloc, args[2]) else {
-                            bail!(48);
-                        };
-                        if state.val_kind[a2] == VK_CONST {
-                            let len = state.val_imm[a2];
-                            if len == 0 {
-                                break 'emit;
-                            }
-                            if (1..=128).contains(&len) {
-                                let dst = if state.val_kind[a0] == VK_STACK {
-                                    CopyAddr::Stack(state.val_slot[a0])
-                                } else {
-                                    let s = direct_materialize(
-                                        &mut buf,
-                                        state.val_kind[a0],
-                                        state.val_slot[a0],
-                                        state.val_imm[a0],
-                                        scratch0,
-                                        &mut rax,
-                                        &mut flags,
-                                        &mut rcx_zero,
-                                    );
-                                    if rax == s { CopyAddr::Rax } else { CopyAddr::Slot(s) }
-                                };
-                                let (val_imm, val_slot) = if state.val_kind[a1] == VK_CONST {
-                                    (Some(state.val_imm[a1] as u8), 0)
-                                } else {
-                                    (
-                                        None,
-                                        direct_materialize(
-                                            &mut buf,
-                                            state.val_kind[a1],
-                                            state.val_slot[a1],
-                                            state.val_imm[a1],
-                                            scratch1,
-                                            &mut rax,
-                                            &mut flags,
-                                            &mut rcx_zero,
-                                        ),
-                                    )
-                                };
-                                buf.ensure_at(out_code, base_len, 256);
-                                buf_memset_direct(&mut buf, false, 0, dst, val_imm, val_slot, len as usize);
-                                rax = 0;
-                                flags = 0xff;
-                                rcx_zero = false;
-                                break 'emit;
-                            }
-                        }
-                        for (reg_i, ai) in [a0, a1, a2].into_iter().enumerate() {
-                            let kind = if reg_i == 1 { 0 } else { 3 };
-                            match state.val_kind[ai] {
-                                VK_CONST => {
-                                    let imm = if reg_i == 1 { state.val_imm[ai] & 0xff } else { state.val_imm[ai] };
-                                    buf_arg_imm(&mut buf, reg_i, imm);
-                                }
-                                VK_STACK => buf_arg_stack_addr(&mut buf, false, 0, reg_i, state.val_slot[ai]),
-                                VK_SLOT => {
-                                    let from = state.val_slot[ai];
-                                    if rax == from {
-                                        buf_arg_from_rax_kind(&mut buf, reg_i, kind);
-                                    } else {
-                                        buf_arg_load(&mut buf, false, 0, reg_i, kind, from);
-                                    }
-                                }
-                                _ => bail!(49),
-                            }
-                        }
-                        let start = buf_call_direct_pair(
+                        if !direct_emit_overflow(
                             &mut buf,
+                            body,
+                            state,
+                            &mut alloc,
+                            serial,
+                            op,
+                            args,
+                            ii,
+                            insts.get(idx + 1).copied(),
+                            &mut regs,
+                        ) {
+                            bail!(29);
+                        }
+                        rax = regs.rax;
+                        pending_val = regs.pending_val;
+                        flags = regs.flags;
+                        rcx_zero = regs.rcx_zero;
+                    }
+                    InstData::Call { .. } | InstData::Invoke { .. } => {
+                        let mut regs = DirectRegs {
+                            rax,
+                            pending_val,
+                            flags,
+                            rcx_zero,
+                        };
+                        if !direct_emit_call_or_invoke(
+                            &mut buf,
+                            out_code,
+                            base_len,
                             relocs,
-                            false,
-                            0,
-                            nanorust_x86_64::RelocTarget::Extern("memset"),
-                            None,
-                            None,
-                        );
-                        calls.push((start, start + 5, u32::MAX));
-                        rax = 0;
-                        flags = 0xff;
-                        rcx_zero = false;
+                            calls,
+                            pads,
+                            module,
+                            body,
+                            state,
+                            &mut alloc,
+                            serial,
+                            inst,
+                            inst_data,
+                            next_blk,
+                            position,
+                            &mut max_outgoing,
+                            &mut regs,
+                        ) {
+                            bail!(43);
+                        }
+                        rax = regs.rax;
+                        pending_val = regs.pending_val;
+                        flags = regs.flags;
+                        rcx_zero = regs.rcx_zero;
+                    }
+                    InstData::Memcpy { .. } | InstData::Memmove { .. } | InstData::Memset { .. } => {
+                        let mut regs = DirectRegs {
+                            rax,
+                            pending_val,
+                            flags,
+                            rcx_zero,
+                        };
+                        if !direct_emit_memop(
+                            &mut buf, out_code, base_len, relocs, calls, body, state, &mut alloc, serial, inst_data, &mut regs,
+                        ) {
+                            bail!(46);
+                        }
+                        rax = regs.rax;
+                        pending_val = regs.pending_val;
+                        flags = regs.flags;
+                        rcx_zero = regs.rcx_zero;
                     }
                     InstData::Jump { dest } => {
                         if pending_val != u32::MAX {
@@ -7709,6 +9126,8 @@ pub(crate) fn try_compile_direct_single_pass(
                             dest,
                             next_blk,
                             true,
+                            position,
+                            0,
                             &mut rax,
                             flags,
                             &mut rcx_zero,
@@ -7724,7 +9143,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         let Some(ci) = direct_resolve(body, state, &mut alloc, cond) else {
                             bail!(51);
                         };
-                        if state.val_kind[ci] == VK_CONST {
+                        if state.vals[ci].kind_only() == VK_CONST {
                             flush_pending!();
                             let target = if state.val_imm[ci] != 0 { then_dest } else { else_dest };
                             if !direct_emit_edge(
@@ -7737,6 +9156,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 target,
                                 next_blk,
                                 true,
+                                position,
+                                0,
                                 &mut rax,
                                 flags,
                                 &mut rcx_zero,
@@ -7768,8 +9189,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 flush_pending!();
                                 let cs = direct_materialize(
                                     &mut buf,
-                                    state.val_kind[ci],
-                                    state.val_slot[ci],
+                                    state.vals[ci].kind_only(),
+                                    state.vals[ci].slot,
                                     state.val_imm[ci],
                                     scratch0,
                                     &mut rax,
@@ -7787,15 +9208,16 @@ pub(crate) fn try_compile_direct_single_pass(
                         let else_blk = body.block_call(else_dest).block;
                         if then_args.is_empty() && else_args.is_empty() {
                             if next_blk == Some(then_blk) {
-                                direct_emit_jmp_target(&mut buf, state, Some(cc ^ 1), else_blk.index());
+                                direct_emit_jmp_target(body, &mut buf, state, Some(cc ^ 1), else_blk.index(), position, 0);
                             } else if next_blk == Some(else_blk) {
-                                direct_emit_jmp_target(&mut buf, state, Some(cc), then_blk.index());
+                                direct_emit_jmp_target(body, &mut buf, state, Some(cc), then_blk.index(), position, 0);
                             } else {
-                                direct_emit_jmp_target(&mut buf, state, Some(cc), then_blk.index());
-                                direct_emit_jmp_target(&mut buf, state, None, else_blk.index());
+                                direct_emit_jmp_target(body, &mut buf, state, Some(cc), then_blk.index(), position, 5);
+                                direct_emit_jmp_target(body, &mut buf, state, None, else_blk.index(), position, 0);
                             }
                         } else if then_args.is_empty() {
-                            direct_emit_jmp_target(&mut buf, state, Some(cc), then_blk.index());
+                            let else_tail = (else_args.len() as u32).saturating_mul(32).saturating_add(5);
+                            direct_emit_jmp_target(body, &mut buf, state, Some(cc), then_blk.index(), position, else_tail);
                             if !direct_emit_edge(
                                 &mut buf,
                                 out_code,
@@ -7806,6 +9228,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 else_dest,
                                 next_blk,
                                 true,
+                                position,
+                                0,
                                 &mut rax,
                                 flags,
                                 &mut rcx_zero,
@@ -7813,7 +9237,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 bail!(54);
                             }
                         } else if else_args.is_empty() {
-                            direct_emit_jmp_target(&mut buf, state, Some(cc ^ 1), else_blk.index());
+                            let then_tail = (then_args.len() as u32).saturating_mul(32).saturating_add(5);
+                            direct_emit_jmp_target(body, &mut buf, state, Some(cc ^ 1), else_blk.index(), position, then_tail);
                             if !direct_emit_edge(
                                 &mut buf,
                                 out_code,
@@ -7824,6 +9249,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 then_dest,
                                 next_blk,
                                 true,
+                                position,
+                                0,
                                 &mut rax,
                                 flags,
                                 &mut rcx_zero,
@@ -7831,8 +9258,15 @@ pub(crate) fn try_compile_direct_single_pass(
                                 bail!(55);
                             }
                         } else {
-                            buf.extend_from_slice(&[0x0f, 0x80 + (cc ^ 1), 0, 0, 0, 0]);
-                            let skip_at = buf.len() as u32 - 4;
+                            let short_skip = then_args.len() <= 6;
+                            let skip_at = if short_skip {
+                                buf.extend_from_slice(&[0x70 + (cc ^ 1), 0]);
+                                buf.len() as u32 - 1
+                            } else {
+                                buf.extend_from_slice(&[0x0f, 0x80 + (cc ^ 1), 0, 0, 0, 0]);
+                                buf.len() as u32 - 4
+                            };
+                            let else_tail = (else_args.len() as u32).saturating_mul(32).saturating_add(5);
                             if !direct_emit_edge(
                                 &mut buf,
                                 out_code,
@@ -7843,6 +9277,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 then_dest,
                                 next_blk,
                                 false,
+                                position,
+                                else_tail,
                                 &mut rax,
                                 flags,
                                 &mut rcx_zero,
@@ -7850,7 +9286,15 @@ pub(crate) fn try_compile_direct_single_pass(
                                 bail!(56);
                             }
                             let else_off = buf.len() as u32;
-                            state.skip_patches.push((skip_at, else_off));
+                            if short_skip {
+                                let delta = else_off as i64 - (skip_at as i64 + 1);
+                                debug_assert!(i8::try_from(delta).is_ok());
+                                unsafe {
+                                    *buf.base.add(skip_at as usize).cast_mut() = delta as i8 as u8;
+                                }
+                            } else {
+                                state.skip_patches.push((skip_at, else_off));
+                            }
                             rax = 0;
                             flags = 0xff;
                             rcx_zero = false;
@@ -7864,6 +9308,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 else_dest,
                                 next_blk,
                                 true,
+                                position,
+                                0,
                                 &mut rax,
                                 flags,
                                 &mut rcx_zero,
@@ -7873,121 +9319,21 @@ pub(crate) fn try_compile_direct_single_pass(
                         }
                     }
                     InstData::Switch { arg, table } => {
-                        flush_pending!();
-                        let Some(ai) = direct_resolve(body, state, &mut alloc, arg) else {
-                            bail!(58);
+                        let mut regs = DirectRegs {
+                            rax,
+                            pending_val,
+                            flags,
+                            rcx_zero,
                         };
-                        let sw = &body.jump_tables[table.index()];
-                        let Some(w) = direct_width(values[ai].ty) else {
-                            bail!(60);
-                        };
-                        let slot = direct_materialize(
-                            &mut buf,
-                            state.val_kind[ai],
-                            state.val_slot[ai],
-                            state.val_imm[ai],
-                            scratch0,
-                            &mut rax,
-                            &mut flags,
-                            &mut rcx_zero,
-                        );
-                        let any_case_args = sw.cases.iter().any(|&(_, c)| !body.block_call_args(c).is_empty());
-                        if !any_case_args {
-                            if !(rax == slot && w == 3) {
-                                buf_load_rax(&mut buf, false, 0, w, slot);
-                            }
-                            buf.ensure_at(out_code, base_len, sw.cases.len().saturating_mul(24) + 32);
-                            for &(key, c) in &sw.cases {
-                                let rel_at = buf_switch_cmp(&mut buf, key as u64 as i64);
-                                state.fwd_patches.push((rel_at, body.block_call(c).block.index() as u32));
-                            }
-                            rax = 0;
-                            flags = 0xff;
-                            rcx_zero = false;
-                            if !direct_emit_edge(
-                                &mut buf,
-                                out_code,
-                                base_len,
-                                state,
-                                &mut alloc,
-                                body,
-                                sw.default,
-                                next_blk,
-                                true,
-                                &mut rax,
-                                flags,
-                                &mut rcx_zero,
-                            ) {
-                                bail!(59);
-                            }
-                        } else {
-                            for &(key, c) in &sw.cases {
-                                buf.ensure_at(out_code, base_len, 48);
-                                buf_load_rax(&mut buf, false, 0, w, slot);
-                                let key64 = key as u64 as i64;
-                                if let Ok(v8) = i8::try_from(key64) {
-                                    buf.extend_from_slice(&[0x48, 0x83, 0xf8, v8 as u8]);
-                                } else if let Ok(v32) = i32::try_from(key64) {
-                                    buf.extend_from_slice(&[0x48, 0x3d]);
-                                    buf.extend_from_slice(&v32.to_le_bytes());
-                                } else {
-                                    buf.extend_from_slice(&[0x48, 0xb9]);
-                                    buf.extend_from_slice(&key64.to_le_bytes());
-                                    buf.extend_from_slice(&[0x48, 0x39, 0xc8]);
-                                }
-                                if body.block_call_args(c).is_empty() {
-                                    buf.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]);
-                                    let rel_at = buf.len() as u32 - 4;
-                                    state.fwd_patches.push((rel_at, body.block_call(c).block.index() as u32));
-                                } else {
-                                    buf.extend_from_slice(&[0x0f, 0x85, 0, 0, 0, 0]);
-                                    let skip_at = buf.len() as u32 - 4;
-                                    rax = 0;
-                                    flags = 0xff;
-                                    rcx_zero = false;
-                                    if !direct_emit_edge(
-                                        &mut buf,
-                                        out_code,
-                                        base_len,
-                                        state,
-                                        &mut alloc,
-                                        body,
-                                        c,
-                                        None,
-                                        false,
-                                        &mut rax,
-                                        flags,
-                                        &mut rcx_zero,
-                                    ) {
-                                        bail!(59);
-                                    }
-                                    let after_off = buf.len() as u32;
-                                    state.skip_patches.push((skip_at, after_off));
-                                }
-                            }
-                            rax = 0;
-                            flags = 0xff;
-                            rcx_zero = false;
-                            if !direct_emit_edge(
-                                &mut buf,
-                                out_code,
-                                base_len,
-                                state,
-                                &mut alloc,
-                                body,
-                                sw.default,
-                                next_blk,
-                                true,
-                                &mut rax,
-                                flags,
-                                &mut rcx_zero,
-                            ) {
-                                bail!(59);
-                            }
+                        if !direct_emit_switch(
+                            &mut buf, out_code, base_len, body, state, &mut alloc, serial, arg, table, next_blk, position, &mut regs,
+                        ) {
+                            bail!(59);
                         }
-                        rax = 0;
-                        flags = 0xff;
-                        rcx_zero = false;
+                        rax = regs.rax;
+                        pending_val = regs.pending_val;
+                        flags = regs.flags;
+                        rcx_zero = regs.rcx_zero;
                     }
                     InstData::Return { args } => {
                         let list = body.list(args);
@@ -8007,10 +9353,10 @@ pub(crate) fn try_compile_direct_single_pass(
                                 let ty = values[vi].ty;
                                 if ty == Type::I128 {
                                     pending_val = u32::MAX;
-                                    if state.val_kind[vi] != VK_WIDE {
+                                    if state.vals[vi].kind_only() != VK_WIDE {
                                         bail!(61);
                                     }
-                                    let d = state.val_slot[vi];
+                                    let d = state.vals[vi].slot;
                                     buf_ret_pair(&mut buf, false, 0, false, 3, d, 3, d + 8);
                                 } else {
                                     let Some(kind) = direct_extend_kind(sig.returns[0].kind, ty) else {
@@ -8029,15 +9375,15 @@ pub(crate) fn try_compile_direct_single_pass(
                                         }
                                     } else {
                                         pending_val = u32::MAX;
-                                        match state.val_kind[vi] {
+                                        match state.vals[vi].kind_only() {
                                             VK_CONST => buf_ret_imm(
                                                 &mut buf,
                                                 false,
                                                 direct_extend_const(sig.returns[0].kind, ty, state.val_imm[vi]),
                                             ),
-                                            VK_STACK => buf_ret_stack_addr(&mut buf, false, 0, false, state.val_slot[vi]),
+                                            VK_STACK => buf_ret_stack_addr(&mut buf, false, 0, false, state.vals[vi].slot),
                                             VK_SLOT => {
-                                                let s = state.val_slot[vi];
+                                                let s = state.vals[vi].slot;
                                                 if rax == s && kind == 3 {
                                                     buf.extend_from_slice(&[0xc9, 0xc3]);
                                                 } else {
@@ -8065,8 +9411,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 };
                                 let s0 = direct_materialize(
                                     &mut buf,
-                                    state.val_kind[i0],
-                                    state.val_slot[i0],
+                                    state.vals[i0].kind_only(),
+                                    state.vals[i0].slot,
                                     state.val_imm[i0],
                                     scratch0,
                                     &mut rax,
@@ -8075,8 +9421,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 );
                                 let s1 = direct_materialize(
                                     &mut buf,
-                                    state.val_kind[i1],
-                                    state.val_slot[i1],
+                                    state.vals[i1].kind_only(),
+                                    state.vals[i1].slot,
                                     state.val_imm[i1],
                                     scratch1,
                                     &mut rax,
@@ -8091,156 +9437,20 @@ pub(crate) fn try_compile_direct_single_pass(
                         flags = 0xff;
                         rcx_zero = false;
                     }
-                    InstData::AtomicRmw {
-                        ty, op, args: [addr, val], ..
-                    } if direct_is_int(ty) && matches!(op, RmwOp::Xchg | RmwOp::Add | RmwOp::Sub) => {
-                        flush_pending!();
-                        let Some(ai) = direct_resolve(body, state, &mut alloc, addr) else {
+                    InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } | InstData::TlsAddr { .. } => {
+                        let mut regs = DirectRegs {
+                            rax,
+                            pending_val,
+                            flags,
+                            rcx_zero,
+                        };
+                        if !direct_emit_atomic_or_tls(&mut buf, relocs, calls, body, state, &mut alloc, serial, inst_data, ii, &mut regs) {
                             bail!(62);
-                        };
-                        let Some(vi) = direct_resolve(body, state, &mut alloc, val) else {
-                            bail!(62);
-                        };
-                        let w = direct_width(ty).unwrap();
-                        let ri = pool[results_tbl[ii].start as usize].index();
-                        let a_slot = direct_materialize(
-                            &mut buf,
-                            state.val_kind[ai],
-                            state.val_slot[ai],
-                            state.val_imm[ai],
-                            scratch0,
-                            &mut rax,
-                            &mut flags,
-                            &mut rcx_zero,
-                        );
-                        let v_slot = direct_materialize(
-                            &mut buf,
-                            state.val_kind[vi],
-                            state.val_slot[vi],
-                            state.val_imm[vi],
-                            scratch1,
-                            &mut rax,
-                            &mut flags,
-                            &mut rcx_zero,
-                        );
-                        let dst = if state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
-                            0
-                        } else {
-                            alloc_scalar!(ri)
-                        };
-                        buf_atomic_rmw(&mut buf, op, w, a_slot, v_slot, dst);
-                        rax = dst;
-                        flags = 0xff;
-                        rcx_zero = false;
-                    }
-                    InstData::AtomicCas {
-                        ty,
-                        args: [addr, exp, des],
-                        ..
-                    } if direct_is_int(ty) => {
-                        flush_pending!();
-                        let Some(ai) = direct_resolve(body, state, &mut alloc, addr) else {
-                            bail!(62);
-                        };
-                        let Some(ei) = direct_resolve(body, state, &mut alloc, exp) else {
-                            bail!(62);
-                        };
-                        let Some(di) = direct_resolve(body, state, &mut alloc, des) else {
-                            bail!(62);
-                        };
-                        let w = direct_width(ty).unwrap();
-                        let rs = results_tbl[ii].start as usize;
-                        let r0 = pool[rs].index();
-                        let r1 = pool[rs + 1].index();
-                        let a_slot = direct_materialize(
-                            &mut buf,
-                            state.val_kind[ai],
-                            state.val_slot[ai],
-                            state.val_imm[ai],
-                            scratch0,
-                            &mut rax,
-                            &mut flags,
-                            &mut rcx_zero,
-                        );
-                        let e_slot = direct_materialize(
-                            &mut buf,
-                            state.val_kind[ei],
-                            state.val_slot[ei],
-                            state.val_imm[ei],
-                            scratch1,
-                            &mut rax,
-                            &mut flags,
-                            &mut rcx_zero,
-                        );
-                        let (d_slot, tmp_d) = if state.val_kind[di] == VK_SLOT {
-                            (state.val_slot[di], 0)
-                        } else {
-                            let tmp = alloc.alloc_scalar().unwrap_or(0);
-                            if tmp == 0 {
-                                bail!(1);
-                            }
-                            direct_materialize(
-                                &mut buf,
-                                state.val_kind[di],
-                                state.val_slot[di],
-                                state.val_imm[di],
-                                tmp,
-                                &mut rax,
-                                &mut flags,
-                                &mut rcx_zero,
-                            );
-                            (tmp, tmp)
-                        };
-                        let dst0 = if state.use_cnt[r0] == 0 && state.param_stamp[r0] != serial {
-                            0
-                        } else {
-                            alloc_scalar!(r0)
-                        };
-                        let dst1 = if state.use_cnt[r1] == 0 && state.param_stamp[r1] != serial {
-                            0
-                        } else {
-                            alloc_scalar!(r1)
-                        };
-                        let _ = tmp_d;
-                        buf_atomic_cas(&mut buf, w, a_slot, e_slot, d_slot, dst0, dst1);
-                        rax = dst1;
-                        flags = 0xff;
-                        rcx_zero = false;
-                    }
-                    InstData::TlsAddr { data } => {
-                        flush_pending!();
-                        let ri = pool[results_tbl[ii].start as usize].index();
-                        let start = buf.len() as u32;
-                        buf.extend_from_slice(&[0x66, 0x48, 0x8d, 0x3d, 0, 0, 0, 0]);
-                        relocs.push(nanorust_x86_64::CodeReloc {
-                            offset: start + 4,
-                            kind: nanorust_x86_64::RelocKind::TlsGd,
-                            target: nanorust_x86_64::RelocTarget::Symbol(SymbolRef::Data(data)),
-                            addend: -4,
-                        });
-                        buf.extend_from_slice(&[0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0]);
-                        relocs.push(nanorust_x86_64::CodeReloc {
-                            offset: start + 12,
-                            kind: nanorust_x86_64::RelocKind::Plt32,
-                            target: nanorust_x86_64::RelocTarget::Extern("__tls_get_addr"),
-                            addend: -4,
-                        });
-                        calls.push((start, buf.len() as u32, u32::MAX));
-                        if state.use_cnt[ri] == 0 && state.param_stamp[ri] != serial {
-                            rax = 0;
-                        } else if state.use_cnt[ri] == 1 && state.param_stamp[ri] != serial {
-                            state.val_stamp[ri] = serial;
-                            state.val_kind[ri] = VK_SLOT;
-                            state.val_slot[ri] = 1;
-                            rax = 1;
-                            pending_val = ri as u32;
-                        } else {
-                            let dst = alloc_scalar!(ri);
-                            buf_spill_rax(&mut buf, false, 0, dst);
-                            rax = dst;
                         }
-                        flags = 0xff;
-                        rcx_zero = false;
+                        rax = regs.rax;
+                        pending_val = regs.pending_val;
+                        flags = regs.flags;
+                        rcx_zero = regs.rcx_zero;
                     }
                     InstData::Trap | InstData::Unreachable => {
                         buf.extend_from_slice(&[0x0f, 0x0b]);
@@ -8251,6 +9461,7 @@ pub(crate) fn try_compile_direct_single_pass(
                     _ => bail!(62),
                 }
             }
+            alloc.flush_deferred();
         }
     }
 
@@ -8262,12 +9473,12 @@ pub(crate) fn try_compile_direct_single_pass(
             bail!(63);
         }
         let exc = body.blocks[ti].params[0].index();
-        if state.val_stamp[exc] != serial || state.val_kind[exc] != VK_SLOT {
+        if state.vals[exc].stamp != serial || state.vals[exc].kind_only() != VK_SLOT {
             bail!(63);
         }
         buf.ensure_at(out_code, base_len, 32);
         pads[pad_idx].0 = buf.len() as u32;
-        buf_spill_rax(&mut buf, false, 0, state.val_slot[exc]);
+        buf_spill_rax(&mut buf, false, 0, state.vals[exc].slot);
         buf.push(0xe9);
         let at = buf.len() as u32;
         let rel = (state.block_off[ti] as i64 - (at as i64 + 4)) as i32;
@@ -8278,6 +9489,15 @@ pub(crate) fn try_compile_direct_single_pass(
 
     let frame_bytes = (alloc.cursor + 8 * max_outgoing as u64).div_ceil(16) * 16;
     match prologue_kind {
+        3 => {
+            if frame_bytes > 128 {
+                out_code.truncate(base_len);
+                relocs.clear();
+                calls.clear();
+                pads.clear();
+                return false;
+            }
+        }
         0 => {
             if frame_bytes > 127 {
                 out_code.truncate(base_len);
@@ -8326,6 +9546,26 @@ pub(crate) fn try_compile_direct_single_pass(
         let rel = (state.block_off[ti] as i64 - (patch_at as i64 + 4)) as i32;
         let pos = base_len + patch_at as usize;
         out_code[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    for &(patch_at, target_bi) in &state.fwd_patches_8 {
+        let ti = target_bi as usize;
+        if state.block_seen[ti] != serial {
+            out_code.truncate(base_len);
+            relocs.clear();
+            calls.clear();
+            pads.clear();
+            return false;
+        }
+        let delta = state.block_off[ti] as i64 - (patch_at as i64 + 1);
+        let Ok(rel8) = i8::try_from(delta) else {
+            out_code.truncate(base_len);
+            relocs.clear();
+            calls.clear();
+            pads.clear();
+            return false;
+        };
+        out_code[base_len + patch_at as usize] = rel8 as u8;
     }
 
     for &(skip_at, target_off) in &state.skip_patches {

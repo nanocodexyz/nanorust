@@ -3,6 +3,7 @@ mod doctor;
 mod http;
 mod native;
 mod native_build;
+mod probe;
 mod serve;
 mod setup;
 mod store;
@@ -91,6 +92,9 @@ fn run(args: &[String]) -> i32 {
     if invoked == "nanorust-ar" {
         return native::ar(args);
     }
+    if probe::is_rustc_probe_invocation(args) {
+        return probe::run(args);
+    }
     match args.first().map(String::as_str) {
         Some("__native-cc") => native::run_cc(&args[1..]),
         Some("__native-ar") => native::run_ar(&args[1..]),
@@ -109,6 +113,11 @@ fn run(args: &[String]) -> i32 {
         Some("verify") => verify::run(&args[1..]),
         Some("bootstrap") => native_build::run_bootstrap(&args[1..]),
         Some(sub @ ("build" | "b" | "check" | "c" | "run" | "r" | "test" | "t")) => {
+            if std::env::var_os("NANORUST_TIER").is_none() {
+                unsafe {
+                    std::env::set_var("NANORUST_TIER", "auto");
+                }
+            }
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             native_build::run(sub, args, &cwd, false, false)
         }

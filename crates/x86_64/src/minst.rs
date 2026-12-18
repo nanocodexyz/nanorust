@@ -1,6 +1,6 @@
 use crate::inst::{
-    AluOp, BitCountOp, BitImmOp, DoubleShiftOp, EvexCmpMaskOp, EvexPackedOp, EvexWidth, FloatPredicate, Label, LogicOp, Scale, ShiftOp,
-    SseOp, Symbol, SymbolAccess, UnaryOp, VexBroadcastOp, VexFmaKind, VexPackedImmOp, VexPackedOp, VexShiftImmOp, VexShuffleImmOp,
+    AluOp, BitCountOp, BitImmOp, DoubleShiftOp, EvexCmpMaskOp, EvexIfmaOp, EvexPackedOp, EvexWidth, FloatPredicate, Label, LogicOp, Scale,
+    ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp, VexBroadcastOp, VexFmaKind, VexPackedImmOp, VexPackedOp, VexShiftImmOp, VexShuffleImmOp,
     VexVarShiftOp,
 };
 use crate::regs::{Cond, Gpr, Precision, Width};
@@ -782,6 +782,43 @@ pub enum MInst {
         src1: Reg,
         src2: Reg,
     },
+    EvexCmpMaskMemToGpr {
+        op: EvexCmpMaskOp,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+    },
+    EvexCmpImmToGpr {
+        unsigned: bool,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        imm: u8,
+    },
+    EvexCmpImmMemToGpr {
+        unsigned: bool,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+        imm: u8,
+    },
+    EvexIfma {
+        op: EvexIfmaOp,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+    },
+    EvexIfmaMem {
+        op: EvexIfmaOp,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+    },
     EvexTestMask {
         op: EvexCmpMaskOp,
         width: EvexWidth,
@@ -1137,22 +1174,29 @@ impl MInst {
             MInst::EvexInsertI64x4 { dst, src1, src2, .. }
             | MInst::EvexPackedRR { dst, src1, src2, .. }
             | MInst::EvexAlignD { dst, src1, src2, .. }
-            | MInst::EvexCmpMaskToGpr { dst, src1, src2, .. } => {
+            | MInst::EvexCmpMaskToGpr { dst, src1, src2, .. }
+            | MInst::EvexCmpImmToGpr { dst, src1, src2, .. } => {
                 f(src1, Use);
                 f(src2, Use);
                 f(dst, Def);
             }
-            MInst::EvexPackedRM { dst, src1, src2, .. } => {
+            MInst::EvexPackedRM { dst, src1, src2, .. }
+            | MInst::EvexCmpMaskMemToGpr { dst, src1, src2, .. }
+            | MInst::EvexCmpImmMemToGpr { dst, src1, src2, .. } => {
                 f(src1, Use);
                 src2.visit(f);
                 f(dst, Def);
             }
-            MInst::EvexFma { dst, src1, src2, .. } | MInst::EvexTernlog { dst, src1, src2, .. } => {
+            MInst::EvexFma { dst, src1, src2, .. }
+            | MInst::EvexTernlog { dst, src1, src2, .. }
+            | MInst::EvexIfma { dst, src1, src2, .. } => {
                 f(dst, Mod);
                 f(src1, Use);
                 f(src2, Use);
             }
-            MInst::EvexFmaMem { dst, src1, src2, .. } | MInst::EvexTernlogMem { dst, src1, src2, .. } => {
+            MInst::EvexFmaMem { dst, src1, src2, .. }
+            | MInst::EvexTernlogMem { dst, src1, src2, .. }
+            | MInst::EvexIfmaMem { dst, src1, src2, .. } => {
                 f(dst, Mod);
                 f(src1, Use);
                 src2.visit(f);
@@ -1301,10 +1345,6 @@ impl MInst {
             | MInst::RorxMem { .. }
             | MInst::Mulx { .. }
             | MInst::MulxMem { .. }
-            | MInst::Adcx { .. }
-            | MInst::AdcxMem { .. }
-            | MInst::Adox { .. }
-            | MInst::AdoxMem { .. }
             | MInst::FloatZero { .. }
             | MInst::MovToXmm { .. }
             | MInst::MovFromXmm { .. }
@@ -1355,6 +1395,11 @@ impl MInst {
             | MInst::EvexTernlog { .. }
             | MInst::EvexTernlogMem { .. }
             | MInst::EvexCmpMaskToGpr { .. }
+            | MInst::EvexCmpMaskMemToGpr { .. }
+            | MInst::EvexCmpImmToGpr { .. }
+            | MInst::EvexCmpImmMemToGpr { .. }
+            | MInst::EvexIfma { .. }
+            | MInst::EvexIfmaMem { .. }
             | MInst::Sse { .. }
             | MInst::Logic { .. }
             | MInst::CmpScalar { .. }
@@ -1564,6 +1609,26 @@ impl MInst {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
                 }
+                | MInst::EvexCmpMaskMemToGpr {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexCmpImmToGpr {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexCmpImmMemToGpr {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexIfma {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexIfmaMem {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
                 | MInst::EvexTestMask {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
@@ -1622,6 +1687,26 @@ impl MInst {
                     ..
                 }
                 | MInst::EvexCmpMaskToGpr {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexCmpMaskMemToGpr {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexCmpImmToGpr {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexCmpImmMemToGpr {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexIfma {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexIfmaMem {
                     width: EvexWidth::W512,
                     ..
                 }
@@ -2067,22 +2152,29 @@ impl MachInst for MInst {
             MInst::EvexInsertI64x4 { dst, src1, src2, .. }
             | MInst::EvexPackedRR { dst, src1, src2, .. }
             | MInst::EvexAlignD { dst, src1, src2, .. }
-            | MInst::EvexCmpMaskToGpr { dst, src1, src2, .. } => {
+            | MInst::EvexCmpMaskToGpr { dst, src1, src2, .. }
+            | MInst::EvexCmpImmToGpr { dst, src1, src2, .. } => {
                 operands.push(Operand::use_of(src1));
                 operands.push(Operand::use_of(src2));
                 operands.push(Operand::def_of(dst));
             }
-            MInst::EvexPackedRM { dst, src1, ref src2, .. } => {
+            MInst::EvexPackedRM { dst, src1, ref src2, .. }
+            | MInst::EvexCmpMaskMemToGpr { dst, src1, ref src2, .. }
+            | MInst::EvexCmpImmMemToGpr { dst, src1, ref src2, .. } => {
                 operands.push(Operand::use_of(src1));
                 src2.push_operands(operands);
                 operands.push(Operand::def_of(dst));
             }
-            MInst::EvexFma { dst, src1, src2, .. } | MInst::EvexTernlog { dst, src1, src2, .. } => {
+            MInst::EvexFma { dst, src1, src2, .. }
+            | MInst::EvexTernlog { dst, src1, src2, .. }
+            | MInst::EvexIfma { dst, src1, src2, .. } => {
                 operands.push(Operand::mod_of(dst));
                 operands.push(Operand::use_of(src1));
                 operands.push(Operand::use_of(src2));
             }
-            MInst::EvexFmaMem { dst, src1, ref src2, .. } | MInst::EvexTernlogMem { dst, src1, ref src2, .. } => {
+            MInst::EvexFmaMem { dst, src1, ref src2, .. }
+            | MInst::EvexTernlogMem { dst, src1, ref src2, .. }
+            | MInst::EvexIfmaMem { dst, src1, ref src2, .. } => {
                 operands.push(Operand::mod_of(dst));
                 operands.push(Operand::use_of(src1));
                 src2.push_operands(operands);

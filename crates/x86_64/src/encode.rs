@@ -1736,6 +1736,69 @@ impl Encoder {
                 let (map, pp, w, opcode) = op.encoding();
                 self.evex_rr(map, pp, w, width.ll(), opcode, dst_k & 7, src1.number(), src2.number());
             }
+            Inst::EvexCmpMaskRM {
+                op,
+                width,
+                dst_k,
+                src1,
+                src2,
+            } => {
+                let (map, pp, w, opcode) = op.encoding();
+                self.evex_rm(map, pp, w, width.ll(), opcode, dst_k & 7, src1.number(), &src2, 0, width.bytes());
+            }
+            Inst::EvexCmpImmRR {
+                unsigned,
+                width,
+                dst_k,
+                src1,
+                src2,
+                imm,
+            } => {
+                let opcode = if unsigned { 0x3e } else { 0x3f };
+                self.evex_rr(3, 1, false, width.ll(), opcode, dst_k & 7, src1.number(), src2.number());
+                self.bytes.push(imm & 7);
+            }
+            Inst::EvexCmpImmRM {
+                unsigned,
+                width,
+                dst_k,
+                src1,
+                src2,
+                imm,
+            } => {
+                let opcode = if unsigned { 0x3e } else { 0x3f };
+                self.evex_rm(3, 1, false, width.ll(), opcode, dst_k & 7, src1.number(), &src2, 1, width.bytes());
+                self.bytes.push(imm & 7);
+            }
+            Inst::EvexIfmaRR {
+                op,
+                width,
+                dst,
+                src1,
+                src2,
+            } => {
+                self.evex_rr(2, 1, true, width.ll(), op.opcode(), dst.number(), src1.number(), src2.number());
+            }
+            Inst::EvexIfmaRM {
+                op,
+                width,
+                dst,
+                src1,
+                src2,
+            } => {
+                self.evex_rm(
+                    2,
+                    1,
+                    true,
+                    width.ll(),
+                    op.opcode(),
+                    dst.number(),
+                    src1.number(),
+                    &src2,
+                    0,
+                    width.bytes(),
+                );
+            }
             Inst::KmovQFromK { dst, src_k } => {
                 self.vex3_rr(1, 3, true, false, 0x93, dst.number(), 0, src_k & 7);
             }

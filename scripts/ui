@@ -105,10 +105,39 @@ def main():
     )
 
     user_args = sys.argv[1:]
-    has_explicit_paths = any(
-        not a.startswith("-") and (Path(a).exists() or (ui_root / a).exists())
-        for a in user_args
-    )
+    opts_with_value = {
+        "-j",
+        "--workers",
+        "--filter",
+        "--filter-out",
+        "--max-tests",
+        "--max-time",
+        "--order",
+        "--xfail",
+        "--xfail-not",
+        "--unsupported",
+        "--unsupported-not",
+        "--num-shards",
+        "--run-shard",
+        "-D",
+        "--param",
+        "-o",
+        "--output",
+        "--xunit-xml-output",
+        "--timeout",
+    }
+    has_explicit_paths = False
+    skip_next = False
+    for a in user_args:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in opts_with_value:
+            skip_next = True
+            continue
+        if not a.startswith("-") and (Path(a).exists() or (ui_root / a).exists()):
+            has_explicit_paths = True
+            break
     target_paths = [] if has_explicit_paths else pure_tests
 
     with TemporaryDirectory(prefix="nanorust-ui-") as temp:

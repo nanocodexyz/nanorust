@@ -125,6 +125,20 @@ pub fn has_avx512(features: u64) -> bool {
     }
 }
 
+pub fn has_avx512_ifma(features: u64) -> bool {
+    if !has_avx512(features) {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512ifma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 pub fn has_adx(features: u64) -> bool {
     const REQ: u64 = nanorust_ir::features::BMI2 | nanorust_ir::features::AVX2;
     if (features & REQ) != REQ {
@@ -140,7 +154,7 @@ pub fn has_adx(features: u64) -> bool {
     }
 }
 pub const BLOCK_NONE: u32 = u32::MAX;
-const INST_ABSORBED: u8 = 1 << 0;
+pub(crate) const INST_ABSORBED: u8 = 1 << 0;
 const INST_FOLDED_LOAD: u8 = 1 << 1;
 const INST_SCALED_ADD: u8 = 1 << 2;
 const VAL_PLAN_OPERAND: u8 = 1 << 0;
@@ -658,7 +672,7 @@ pub struct LowerScratch {
     pub(crate) cleanup_targets: Vec<bool>,
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
-    inst_flags: Vec<u8>,
+    pub(crate) inst_flags: Vec<u8>,
     pub(crate) val_flags: Vec<u8>,
     scaled_adds: Vec<(u32, Value, Value, Option<Scale>, Scale, i32)>,
     dead_shift_uses: Vec<(u32, u32)>,
@@ -670,6 +684,8 @@ pub struct LowerScratch {
     pub(crate) cold_blocks: Vec<bool>,
     pub(crate) coalesced_copies: Vec<CoalescedCopy>,
     pub(crate) coalesced_zero_fills: Vec<CoalescedZeroFill>,
+    pub(crate) muladd_rows: Vec<MulAddRow>,
+    pub(crate) ifma_batches: Vec<IfmaBatch>,
     copy_pending: Vec<PendingCopyLoad>,
     copy_pairs: Vec<CopyPair>,
     zero_stores: Vec<(usize, Inst, i64, Value, i32, u32)>,
@@ -689,6 +705,37 @@ pub struct LowerScratch {
     hc_bfs: Vec<u32>,
     hc_def_block: Vec<u32>,
     pub(crate) avx2: crate::lower_avx2::Avx2Plan,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MulAddStep {
+    pub(crate) b_val: Value,
+    pub(crate) b_mem: Option<(Value, i32)>,
+    pub(crate) acc_val: Option<Value>,
+    pub(crate) out_lo: Option<Value>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IfmaBatch {
+    pub(crate) emit_at: Inst,
+    pub(crate) op: crate::inst::EvexIfmaOp,
+    pub(crate) width: crate::inst::EvexWidth,
+    pub(crate) dst_addr: Value,
+    pub(crate) dst_off: i32,
+    pub(crate) acc_src: Option<(Value, i32)>,
+    pub(crate) a_addr: Value,
+    pub(crate) a_off: i32,
+    pub(crate) b_addr: Value,
+    pub(crate) b_off: i32,
+}
+
+#[derive(Clone)]
+pub(crate) struct MulAddRow {
+    pub(crate) trigger_inst: u32,
+    pub(crate) multiplier: Value,
+    pub(crate) steps: Vec<MulAddStep>,
+    pub(crate) final_carry_i128: Option<Value>,
+    pub(crate) final_carry_i64: Option<Value>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2574,7 +2621,23 @@ impl<'a> Lower<'a> {
                 (args[0], args[1], None, Scale::S1)
             };
             for (left, right) in [(args[0], args[1]), (args[1], args[0])] {
-                let Some((shift, InstData::Binary { op, args: shifted }, single)) = self.def_of(right) else {
+                let (eff_right, bcast_info) = if let Some((
+                    bi,
+                    InstData::Cast {
+                        op: nanorust_ir::CastOp::Bitcast,
+                        arg,
+                        ..
+                    },
+                    bsingle,
+                )) = self.def_of(right)
+                    && matches!(self.value_type(arg), Type::I64 | Type::Ptr)
+                {
+                    (arg, Some((bi, bsingle)))
+                } else {
+                    (right, None)
+                };
+                let bcast_ok = bcast_info.is_none_or(|(_, bs)| bs);
+                let Some((shift, InstData::Binary { op, args: shifted }, single)) = self.def_of(eff_right) else {
                     continue;
                 };
                 if op == nanorust_ir::BinaryOp::Ishl
@@ -2582,10 +2645,16 @@ impl<'a> Lower<'a> {
                     && (1..=3).contains(&amount)
                     && self.const_of(shifted[0]).is_none()
                 {
-                    if chain && single {
+                    if let Some((bi, bs)) = bcast_info
+                        && chain
+                        && bs
+                    {
+                        absorb(bi);
+                    }
+                    if chain && bcast_ok && single {
                         absorb(shift);
                     }
-                    idx_chain = chain && single;
+                    idx_chain = chain && bcast_ok && single;
                     let scale = [Scale::S1, Scale::S2, Scale::S4, Scale::S8][amount as usize];
                     chosen = (left, shifted[0], None, scale);
                     break;
@@ -2605,18 +2674,31 @@ impl<'a> Lower<'a> {
                             _ => None,
                         };
                         if let Some(scale) = direct {
-                            if chain && single {
+                            if let Some((bi, bs)) = bcast_info
+                                && chain
+                                && bs
+                            {
+                                absorb(bi);
+                            }
+                            if chain && bcast_ok && single {
                                 absorb(shift);
                             }
-                            idx_chain = chain && single;
+                            idx_chain = chain && bcast_ok && single;
                             chosen = (left, idx_val, None, scale);
                             break;
                         }
                         if strict_single
-                            && self.use_count(right) == 1
-                            && matches!(self.value_type(right), Type::I64 | Type::Ptr)
+                            && bcast_ok
+                            && self.use_count(eff_right) == 1
+                            && matches!(self.value_type(eff_right), Type::I64 | Type::Ptr)
                             && let Some((ps, scale)) = mul_scale_split(c)
                         {
+                            if let Some((bi, bs)) = bcast_info
+                                && chain
+                                && bs
+                            {
+                                absorb(bi);
+                            }
                             if chain && single {
                                 absorb(shift);
                             }
@@ -2955,7 +3037,15 @@ impl<'a> Lower<'a> {
         self.s.coalesced_stores.clear();
         self.s.coalesced_copies.clear();
         self.s.coalesced_zero_fills.clear();
+        self.s.muladd_rows.clear();
+        self.s.ifma_batches.clear();
         if !self.fast {
+            if has_adx(self.features) && insts.len() >= 12 {
+                self.detect_muladd_rows(insts);
+            }
+            if has_avx512_ifma(self.features) && insts.len() >= 12 {
+                self.detect_ifma_batches(insts);
+            }
             let mut store_count = 0u32;
             let mut load_count = 0u32;
             let mut last_store_pos = 0usize;

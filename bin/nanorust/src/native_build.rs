@@ -513,6 +513,188 @@ fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool, for
     Ok(opts)
 }
 
+fn auto_tier_enabled() -> bool {
+    env::var("NANORUST_TIER").as_deref() == Ok("auto")
+}
+
+fn host_target_features() -> u64 {
+    static FEATS: OnceLock<u64> = OnceLock::new();
+    *FEATS.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use nanorust_ir::features;
+            let mut mask = 0u64;
+            if std::arch::is_x86_feature_detected!("sse3") {
+                mask |= features::SSE3;
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                mask |= features::SSSE3;
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                mask |= features::SSE41;
+            }
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                mask |= features::SSE42;
+            }
+            if std::arch::is_x86_feature_detected!("popcnt") {
+                mask |= features::POPCNT;
+            }
+            if std::arch::is_x86_feature_detected!("avx") {
+                mask |= features::AVX;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                mask |= features::AVX2;
+            }
+            if env::var("NANORUST_BMI1").is_ok_and(|v| v == "1") && std::arch::is_x86_feature_detected!("bmi1") {
+                mask |= features::BMI1;
+            }
+            if std::arch::is_x86_feature_detected!("bmi2") {
+                mask |= features::BMI2;
+            }
+            if std::arch::is_x86_feature_detected!("lzcnt") {
+                mask |= features::LZCNT;
+            }
+            if std::arch::is_x86_feature_detected!("sha") {
+                mask |= features::SHA;
+            }
+            if std::arch::is_x86_feature_detected!("aes") {
+                mask |= features::AES;
+            }
+            if std::arch::is_x86_feature_detected!("pclmulqdq") {
+                mask |= features::PCLMULQDQ;
+            }
+            if std::arch::is_x86_feature_detected!("fma") {
+                mask |= features::FMA;
+            }
+            if std::arch::is_x86_feature_detected!("cmpxchg16b") {
+                mask |= features::CX16;
+            }
+            mask
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            nanorust_ir::features::NEON
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            0
+        }
+    })
+}
+
+fn apply_host_target_features(module: &mut nanorust_ir::Module) {
+    let feats = host_target_features();
+    if feats == 0 {
+        return;
+    }
+    for func in &mut module.funcs {
+        func.target_features |= feats;
+    }
+}
+
+pub(crate) fn probe_sysroot_lib_dir() -> Option<PathBuf> {
+    find_sysroot_lib_dirs(None, host_triple()).into_iter().next()
+}
+
+pub(crate) fn probe_check_source(
+    source_name: &str,
+    source: &str,
+    crate_name: &str,
+    edition: Edition,
+    extra_cfgs: &[(String, Option<String>)],
+) -> Result<(), String> {
+    let config = Config::from_env();
+    let probe_opts = NativeOpts {
+        action: NativeAction::Check,
+        manifest_path: None,
+        target_dir: None,
+        sysroot: None,
+        sysroot_nrx: None,
+        packages: Vec::new(),
+        bins: Vec::new(),
+        lib_only: true,
+        release: false,
+        no_default_features: false,
+        all_features: false,
+        features: Vec::new(),
+        jobs: 1,
+        verbose: false,
+        quiet: true,
+        standalone: false,
+        jit: false,
+        test_list: false,
+        test_ignored: false,
+        test_filters: Vec::new(),
+        run_args: Vec::new(),
+    };
+    let sysroot = discover_sysroot(&probe_opts, &config)?;
+    let mut cfg = default_host_cfg();
+    cfg.extend(extra_cfgs.iter().cloned());
+    cfg.sort();
+    cfg.dedup();
+    let env_vars = BTreeMap::new();
+    let disk_read = |p: &str| fs::read(p).ok();
+    let menv = MacroEnv {
+        env: Some(&env_vars),
+        read_file: Some(&disk_read),
+    };
+    let mut macro_lib = nanorust_syntax::expand::Library::default();
+    if source.contains("macro_rules!") {
+        macro_lib.add_crate_source_edition("crate", "", source, edition);
+    }
+    let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
+    let root_sf = expand_file_with_library(source_name, source, edition, true, Some(&cfg), &menv, lib_ref);
+    if root_sf.source.contains("compile_error!") {
+        return Err("probe triggered compile_error!".to_string());
+    }
+    let cfg_clone = cfg.clone();
+    let env_clone = env_vars.clone();
+    let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+        let parent_path = Path::new(parent);
+        let dir = parent_path.parent()?;
+        let stem = parent_path.file_stem()?.to_str()?;
+        let candidates = if matches!(stem, "lib" | "main" | "mod" | "probe") {
+            [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+        } else {
+            [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+        };
+        for candidate in candidates {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                let ps = candidate.to_string_lossy().into_owned();
+                let mod_read = |p: &str| fs::read(p).ok();
+                let mod_env = MacroEnv {
+                    env: Some(&env_clone),
+                    read_file: Some(&mod_read),
+                };
+                return Some(expand_file_with_library(
+                    &ps,
+                    &text,
+                    edition,
+                    true,
+                    Some(&cfg_clone),
+                    &mod_env,
+                    lib_ref,
+                ));
+            }
+        }
+        None
+    };
+    let cold_cfg = ColdConfig {
+        crate_name: crate_name.to_string(),
+        cfg: Some(cfg),
+        overflow_checks: false,
+        panic_symbols: build_panic_symbols(&sysroot),
+        workspace_deps: Vec::new(),
+    };
+    let base_deps = sysroot.base_deps(1)?;
+    let (built, _) = build_crate_with_shared_deps_timed_lazy(root_sf, &mut load, base_deps, &[], cold_cfg, None, None, None)
+        .map_err(|e| format!("probe front error: {e:?}"))?;
+    if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
+        return Err(format_refusal_summary(&built));
+    }
+    Ok(())
+}
+
 fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, String> {
     let manifest_file = locate_manifest(opts.manifest_path.as_deref(), cwd)?;
     if let Some(code) = try_fast_warm_path(opts, &manifest_file, started)? {
@@ -821,6 +1003,34 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                                     elapsed_ms: 0,
                                 });
                             }
+                            struct PanicWake<'a> {
+                                shared: &'a (Mutex<SchedState>, Condvar),
+                                busy: &'a AtomicUsize,
+                                crate_name: &'a str,
+                                armed: bool,
+                            }
+                            impl Drop for PanicWake<'_> {
+                                fn drop(&mut self) {
+                                    if self.armed {
+                                        self.busy.fetch_sub(1, Ordering::Relaxed);
+                                        if let Ok(mut st) = self.shared.0.lock() {
+                                            if st.first_err.is_none() {
+                                                st.first_err = Some(NodeError {
+                                                    crate_name: self.crate_name.to_string(),
+                                                    message: "worker panicked during compilation".to_string(),
+                                                });
+                                            }
+                                            self.shared.1.notify_all();
+                                        }
+                                    }
+                                }
+                            }
+                            let mut guard = PanicWake {
+                                shared: &shared,
+                                busy: &busy_crates,
+                                crate_name: &nodes[nid].crate_name,
+                                armed: true,
+                            };
                             let outcome = compile_unit(
                                 &nodes[nid],
                                 &nodes,
@@ -833,6 +1043,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                                 Some(&worker_cap),
                                 Some(&intra_pool_lock),
                             );
+                            guard.armed = false;
                             busy_crates.fetch_sub(1, Ordering::Relaxed);
                             let mut st = shared.0.lock().unwrap();
                             match outcome {
@@ -945,6 +1156,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                 .as_ref()
                 .ok_or_else(|| format!("missing compiled binary '{bin_name}'"))?;
             let mut dep_rlibs: Vec<PathBuf> = Vec::new();
+            let mut dep_objs: Vec<(String, PathBuf)> = Vec::new();
             let mut extra_libs: Vec<String> = nodes[*nid].link_libs.clone();
             let mut extra_search: Vec<PathBuf> = nodes[*nid].link_search.clone();
             let mut trans_sorted: Vec<(&str, usize)> = transitive_deps[*nid].iter().map(|&d| (nodes[d].crate_name.as_str(), d)).collect();
@@ -952,6 +1164,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             for (_, dep_id) in trans_sorted {
                 if let Some(du) = compiled[dep_id].as_ref() {
                     dep_rlibs.push(du.rlib_path.clone());
+                    dep_objs.push((nodes[dep_id].crate_name.clone(), du.obj_path.clone()));
                 }
                 extra_libs.extend(nodes[dep_id].link_libs.iter().cloned());
                 extra_search.extend(nodes[dep_id].link_search.iter().cloned());
@@ -959,6 +1172,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             let out_bin = profile_dir.join(bin_name);
             let did_link = link_native_executable(
                 &unit.obj_path,
+                &dep_objs,
                 &dep_rlibs,
                 &extra_libs,
                 &extra_search,
@@ -1060,8 +1274,10 @@ fn compile_unit(
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut key_hasher = Hasher::new();
-    key_hasher.field("v", b"nanorust-native-v10");
+    key_hasher.field("v", b"nanorust-native-v11");
     key_hasher.field("host", host_triple().as_bytes());
+    key_hasher.field("target_features", &host_target_features().to_le_bytes());
+    key_hasher.field("auto_tier", &[u8::from(auto_tier_enabled())]);
     key_hasher.field("standalone", &[u8::from(sysroot.standalone)]);
     key_hasher.field("crate", node.crate_name.as_bytes());
     key_hasher.field("kind", &[if node.kind == TargetKind::Bin { 1 } else { 0 }]);
@@ -1274,6 +1490,7 @@ fn compile_unit(
         wrap_void_main_for_bin(&mut built.module);
     }
     sysroot.remap_module_imports(&mut built.module);
+    apply_host_target_features(&mut built.module);
 
     let obj_bytes =
         nanorust_front::patch::compile_object_with_opt(&built.module, true).map_err(|err| fail(format!("codegen failed: {err}")))?;
@@ -1512,7 +1729,7 @@ fn run_native_build_script(
 ) -> Result<BuildScriptResult, String> {
     let source = fs::read_to_string(bs_path).map_err(|e| format!("read {}: {e}", bs_path.display()))?;
     let mut kh = Hasher::new();
-    kh.field("v", b"nanorust-native-bs-v2");
+    kh.field("v", b"nanorust-native-bs-v3");
     kh.field("pkg", pkg.name.as_bytes());
     kh.field("ver", pkg.version.as_bytes());
     kh.field("edition", format!("{:?}", pkg.edition).as_bytes());
@@ -1629,12 +1846,14 @@ fn run_native_build_script(
         }
         wrap_void_main_for_bin(&mut built.module);
         sysroot.remap_module_imports(&mut built.module);
+        apply_host_target_features(&mut built.module);
         let obj =
             nanorust_front::patch::compile_object(&built.module).map_err(|e| format!("build.rs {} codegen: {e}", bs_path.display()))?;
         let obj_path = pkg_build_dir.join("build_script_build.o");
         write_atomic(&obj_path, &obj, 0o644)?;
         link_native_executable(
             &obj_path,
+            &[],
             bdep_rlibs,
             bdep_link_libs,
             bdep_link_search,
@@ -1646,12 +1865,17 @@ fn run_native_build_script(
     }
 
     let host = host_triple();
+    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nanorust"));
     let mut vparts = pkg.version.split('.');
     let ver_major = vparts.next().unwrap_or("0").to_string();
     let ver_minor = vparts.next().unwrap_or("0").to_string();
     let ver_patch = vparts.next().unwrap_or("0").split('-').next().unwrap_or("0").to_string();
     let mut cmd = Command::new(&bs_bin);
     cmd.current_dir(&pkg.dir)
+        .env("RUSTC", &self_exe)
+        .env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .env("NANORUST_PROBE_RUSTC", "1")
         .env("CARGO_MANIFEST_DIR", &pkg.dir)
         .env("CARGO_MANIFEST_PATH", &pkg.manifest_path)
         .env("OUT_DIR", &out_dir)
@@ -1753,9 +1977,32 @@ fn parse_build_script_stdout(stdout: &str, out_dir: &Path) -> BuildScriptResult 
     res
 }
 
+fn sync_stable_link_input(src: &Path, dst: &Path) -> Result<(), String> {
+    if let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(dst))
+        && sm.dev() == dm.dev()
+        && sm.ino() == dm.ino()
+        && sm.len() == dm.len()
+    {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    if fs::hard_link(src, &tmp).is_err() {
+        fs::copy(src, &tmp).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    }
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), dst.display())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn link_native_executable(
     bin_obj: &Path,
+    dep_objs: &[(String, PathBuf)],
     dep_rlibs: &[PathBuf],
     extra_libs: &[String],
     extra_search: &[PathBuf],
@@ -1765,14 +2012,21 @@ fn link_native_executable(
     cache_dir: &Path,
 ) -> Result<bool, String> {
     let mut lh = Hasher::new();
-    lh.field("v", b"nanorust-native-link-v2");
+    lh.field("v", b"nanorust-native-link-v3");
     lh.field("standalone", &[u8::from(sysroot.standalone)]);
     lh.field("bin_obj", bin_obj.to_string_lossy().as_bytes());
     if let Ok(m) = fs::metadata(bin_obj) {
         lh.field("bin_len", &m.len().to_le_bytes());
     }
-    for r in dep_rlibs {
-        lh.field("dep_rlib", r.to_string_lossy().as_bytes());
+    if !dep_objs.is_empty() {
+        for (name, p) in dep_objs {
+            lh.field("dep_name", name.as_bytes());
+            lh.field("dep_obj", p.to_string_lossy().as_bytes());
+        }
+    } else {
+        for r in dep_rlibs {
+            lh.field("dep_rlib", r.to_string_lossy().as_bytes());
+        }
     }
     for l in extra_libs {
         lh.field("lib", l.as_bytes());
@@ -1781,13 +2035,28 @@ fn link_native_executable(
         lh.field("search", s.to_string_lossy().as_bytes());
     }
     let link_key = lh.finish().hex();
-    let key_file = cache_dir.join(format!("{}.linkkey", bin_out.file_name().and_then(|n| n.to_str()).unwrap_or("bin")));
+    let bin_stem = bin_out.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+    let key_file = cache_dir.join(format!("{bin_stem}.linkkey"));
     if bin_out.is_file() && fs::read_to_string(&key_file).ok().as_deref() == Some(link_key.as_str()) {
         return Ok(false);
     }
 
-    let ld_bin = find_nanorust_ld().ok_or_else(|| "cannot locate sibling nanorust-ld binary".to_string())?;
+    if let Some(parent) = bin_out.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
 
+    let ld_bin = find_nanorust_ld().ok_or_else(|| "cannot locate sibling nanorust-ld binary".to_string())?;
+    let inputs_dir = cache_dir.join("link-inputs").join(bin_stem);
+    let stable_bin_obj = inputs_dir.join(format!("{bin_stem}.bin.o"));
+    sync_stable_link_input(bin_obj, &stable_bin_obj)?;
+    let mut stable_dep_objs: Vec<PathBuf> = Vec::with_capacity(dep_objs.len());
+    for (idx, (crate_name, obj_path)) in dep_objs.iter().enumerate() {
+        let stable_path = inputs_dir.join(format!("dep_{idx:04}_{crate_name}.o"));
+        sync_stable_link_input(obj_path, &stable_path)?;
+        stable_dep_objs.push(stable_path);
+    }
+
+    let direct_ld = sysroot.standalone || find_linux_x86_64_crt().is_some();
     let tmp_out = bin_out.with_extension("native-tmp");
     let linked = if sysroot.standalone {
         let crt_path = ensure_standalone_crt_file(cache_dir)?;
@@ -1796,12 +2065,19 @@ fn link_native_executable(
         cmd.args(["-m", "elf_x86_64", "-pie", "-nostdlib", "--gc-sections", "-e", "_start"])
             .arg(&crt_path)
             .arg(&rt_path)
-            .arg(bin_obj)
-            .arg("--start-group");
-        for rlib in dep_rlibs {
-            cmd.arg(rlib);
+            .arg(&stable_bin_obj);
+        if !stable_dep_objs.is_empty() {
+            for obj in &stable_dep_objs {
+                cmd.arg(obj);
+            }
+        } else {
+            cmd.arg("--start-group");
+            for rlib in dep_rlibs {
+                cmd.arg(rlib);
+            }
+            cmd.arg("--end-group");
         }
-        cmd.arg("--end-group").arg("-o").arg(&tmp_out).stdin(Stdio::null());
+        cmd.arg("-o").arg(bin_out).stdin(Stdio::null());
         cmd.output().map_err(|e| format!("spawn nanorust-ld: {e}"))?
     } else if let Some(crt) = find_linux_x86_64_crt() {
         let shim_path = ensure_alloc_shim_file(sysroot, cache_dir)?;
@@ -1818,16 +2094,27 @@ fn link_native_executable(
         .arg(&crt.scrt1)
         .arg(&crt.crti)
         .arg(&crt.crtbegin)
-        .arg(bin_obj)
-        .arg(&shim_path)
-        .arg("--start-group");
-        for rlib in dep_rlibs {
-            cmd.arg(rlib);
+        .arg(&stable_bin_obj)
+        .arg(&shim_path);
+        if !stable_dep_objs.is_empty() {
+            for obj in &stable_dep_objs {
+                cmd.arg(obj);
+            }
+            cmd.arg("--start-group");
+            for rlib in &sysroot.rlibs {
+                cmd.arg(rlib);
+            }
+            cmd.arg("--end-group");
+        } else {
+            cmd.arg("--start-group");
+            for rlib in dep_rlibs {
+                cmd.arg(rlib);
+            }
+            for rlib in &sysroot.rlibs {
+                cmd.arg(rlib);
+            }
+            cmd.arg("--end-group");
         }
-        for rlib in &sysroot.rlibs {
-            cmd.arg(rlib);
-        }
-        cmd.arg("--end-group");
         for sdir in extra_search {
             cmd.arg("-L").arg(sdir);
         }
@@ -1842,7 +2129,7 @@ fn link_native_executable(
             .arg(&crt.crtend)
             .arg(&crt.crtn)
             .arg("-o")
-            .arg(&tmp_out)
+            .arg(bin_out)
             .stdin(Stdio::null());
         cmd.output().map_err(|e| format!("spawn nanorust-ld: {e}"))?
     } else {
@@ -1880,13 +2167,19 @@ fn link_native_executable(
     };
 
     if !linked.status.success() {
-        let _ = fs::remove_file(&tmp_out);
+        if !direct_ld {
+            let _ = fs::remove_file(&tmp_out);
+        }
         let stderr = String::from_utf8_lossy(&linked.stderr);
         let first = stderr.lines().take(8).collect::<Vec<_>>().join(" | ");
         return Err(format!("nanorust-ld failed linking {}: {first}", bin_out.display()));
     }
-    let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o755));
-    fs::rename(&tmp_out, bin_out).map_err(|e| format!("install {}: {e}", bin_out.display()))?;
+    if !direct_ld {
+        let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o755));
+        fs::rename(&tmp_out, bin_out).map_err(|e| format!("install {}: {e}", bin_out.display()))?;
+    } else {
+        let _ = fs::set_permissions(bin_out, fs::Permissions::from_mode(0o755));
+    }
     let _ = write_atomic(&key_file, link_key.as_bytes(), 0o644);
     Ok(true)
 }
@@ -2489,7 +2782,8 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
         .as_deref()
         .ok_or_else(|| format!("cannot locate ___rdl_alloc prefix in {}", sysroot.lib_dir.display()))?;
     let mut h = Hasher::new();
-    h.field("alloc_shim_v1", prefix.as_bytes());
+    h.field("alloc_shim_v2", prefix.as_bytes());
+    h.field("target_features", &host_target_features().to_le_bytes());
     let path = cache_dir.join(format!("alloc-shim-{}.o", &h.finish().hex()[..16]));
     if path.is_file() {
         return Ok(path);
@@ -2507,7 +2801,7 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
             sig: sig.clone(),
             linkage: nanorust_ir::Linkage::Import,
             visibility: nanorust_ir::Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: nanorust_ir::InlineHint::None,
             cold: false,
             body: None,
@@ -2521,7 +2815,7 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
             sig,
             linkage: nanorust_ir::Linkage::Export,
             visibility: nanorust_ir::Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: nanorust_ir::InlineHint::None,
             cold: false,
             body: Some(builder.finish()),
@@ -2584,7 +2878,7 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
             sig,
             linkage: nanorust_ir::Linkage::Export,
             visibility: nanorust_ir::Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: nanorust_ir::InlineHint::None,
             cold: true,
             body: Some(builder.finish()),
@@ -2598,7 +2892,7 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
         sig,
         linkage: nanorust_ir::Linkage::Export,
         visibility: nanorust_ir::Visibility::Default,
-        target_features: 0,
+        target_features: host_target_features(),
         inline: nanorust_ir::InlineHint::None,
         cold: false,
         body: Some(builder.finish()),
@@ -2645,7 +2939,7 @@ fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
         sig: wrapper_sig,
         linkage: nanorust_ir::Linkage::Export,
         visibility: nanorust_ir::Visibility::Default,
-        target_features: 0,
+        target_features: host_target_features(),
         inline: nanorust_ir::InlineHint::None,
         cold: false,
         body: Some(builder.finish()),
@@ -2774,7 +3068,7 @@ fn extract_elf64_defined_globals(obj: &[u8]) -> Vec<String> {
     syms
 }
 
-fn default_host_cfg() -> Vec<(String, Option<String>)> {
+pub(crate) fn default_host_cfg() -> Vec<(String, Option<String>)> {
     let mut cfg = Vec::new();
     if cfg!(target_os = "linux") {
         cfg.push(("unix".to_string(), None));
@@ -6200,7 +6494,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         sig: mmap_sig,
         linkage: Linkage::Import,
         visibility: Visibility::Default,
-        target_features: 0,
+        target_features: host_target_features(),
         inline: InlineHint::None,
         cold: false,
         body: None,
@@ -6213,7 +6507,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         sig: munmap_sig,
         linkage: Linkage::Import,
         visibility: Visibility::Default,
-        target_features: 0,
+        target_features: host_target_features(),
         inline: InlineHint::None,
         cold: false,
         body: None,
@@ -6254,7 +6548,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: memcpy_sig.clone(),
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -6322,7 +6616,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: memcpy_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -6362,7 +6656,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: memset_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -6414,7 +6708,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: memcmp_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -6452,7 +6746,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: strlen_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -6508,7 +6802,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: alloc_sig.clone(),
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -6526,7 +6820,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: alloc_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -6560,7 +6854,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: dealloc_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -6593,7 +6887,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: realloc_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -7035,6 +7329,7 @@ fn run_native_tests(
                 }
                 wrap_void_main_for_bin(&mut built.module);
                 sysroot.remap_module_imports(&mut built.module);
+                apply_host_target_features(&mut built.module);
                 let obj = nanorust_front::patch::compile_object_with_opt(&built.module, true)
                     .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
                 write_atomic(&obj_path, &obj, 0o644)?;
@@ -7102,7 +7397,7 @@ fn run_native_tests(
                 st.code().unwrap_or(1)
             } else {
                 let test_bin = profile_dir.join(format!("test_{suite_name}"));
-                link_native_executable(obj_path, dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
+                link_native_executable(obj_path, &[], dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
                 let st = Command::new(&test_bin)
                     .current_dir(cwd)
                     .status()
@@ -7111,7 +7406,7 @@ fn run_native_tests(
             }
         } else {
             let test_bin = profile_dir.join(format!("test_{suite_name}"));
-            link_native_executable(obj_path, dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
+            link_native_executable(obj_path, &[], dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
             let st = Command::new(&test_bin)
                 .current_dir(cwd)
                 .status()
@@ -7797,7 +8092,7 @@ fn load_submodule_file(parent: &str, name: &str, edition: Edition, cfg: &[(Strin
     None
 }
 
-fn host_triple() -> &'static str {
+pub(crate) fn host_triple() -> &'static str {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         "x86_64-unknown-linux-gnu"

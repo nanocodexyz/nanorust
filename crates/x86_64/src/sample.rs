@@ -886,17 +886,61 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 src1: xmm(rng),
                 src2: mem(rng),
             },
-            5 => Inst::EvexCmpMaskRR {
-                op: rng.pick(&EVEX_CMP_MASK_OPS),
-                width: EvexWidth::W512,
-                dst_k: 1 + rng.below(7) as u8,
-                src1: xmm(rng),
-                src2: xmm(rng),
+            5 => match rng.below(5) {
+                0 => Inst::EvexCmpMaskRR {
+                    op: rng.pick(&EVEX_CMP_MASK_OPS),
+                    width: EvexWidth::W512,
+                    dst_k: 1 + rng.below(7) as u8,
+                    src1: xmm(rng),
+                    src2: xmm(rng),
+                },
+                1 => Inst::EvexCmpMaskRM {
+                    op: rng.pick(&EVEX_CMP_MASK_OPS),
+                    width: EvexWidth::W512,
+                    dst_k: 1 + rng.below(7) as u8,
+                    src1: xmm(rng),
+                    src2: mem(rng),
+                },
+                2 => Inst::EvexCmpImmRR {
+                    unsigned: rng.chance(1, 2),
+                    width: EvexWidth::W512,
+                    dst_k: 1 + rng.below(7) as u8,
+                    src1: xmm(rng),
+                    src2: xmm(rng),
+                    imm: rng.below(8) as u8,
+                },
+                3 => Inst::EvexCmpImmRM {
+                    unsigned: rng.chance(1, 2),
+                    width: EvexWidth::W512,
+                    dst_k: 1 + rng.below(7) as u8,
+                    src1: xmm(rng),
+                    src2: mem(rng),
+                    imm: rng.below(8) as u8,
+                },
+                _ => Inst::EvexIfmaRR {
+                    op: rng.pick(&crate::inst::EVEX_IFMA_OPS),
+                    width: rng.pick(&EVEX_WIDTHS),
+                    dst: xmm(rng),
+                    src1: xmm(rng),
+                    src2: xmm(rng),
+                },
             },
-            6 => Inst::KmovQFromK {
-                dst: gpr(rng),
-                src_k: 1 + rng.below(7) as u8,
-            },
+            6 => {
+                if rng.chance(1, 2) {
+                    Inst::KmovQFromK {
+                        dst: gpr(rng),
+                        src_k: 1 + rng.below(7) as u8,
+                    }
+                } else {
+                    Inst::EvexIfmaRM {
+                        op: rng.pick(&crate::inst::EVEX_IFMA_OPS),
+                        width: rng.pick(&EVEX_WIDTHS),
+                        dst: xmm(rng),
+                        src1: xmm(rng),
+                        src2: mem(rng),
+                    }
+                }
+            }
             _ => Inst::KortestQ {
                 a_k: 1 + rng.below(7) as u8,
                 b_k: 1 + rng.below(7) as u8,

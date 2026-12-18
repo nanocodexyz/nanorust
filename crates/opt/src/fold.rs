@@ -6,6 +6,67 @@ use nanorust_sim_core::{Canary, armed};
 
 pub const ADDRESS_CHAIN_MAX: u32 = 16;
 
+fn extract_unsigned_bound(body: &Body, v: Value) -> Option<(Value, Type, bool, u128)> {
+    let InstData::Icmp { cond, args } = def_data(body, v)? else {
+        return None;
+    };
+    let (cc, x, raw_c) = if let Some(c) = iconst_of(body, args[1]) {
+        (cond, body.resolve(args[0]), c)
+    } else {
+        let c = iconst_of(body, args[0])?;
+        (swap_cond(cond), body.resolve(args[1]), c)
+    };
+    let ty = body.value_type(x);
+    if !ty.is_int() || ty == Type::Ptr {
+        return None;
+    }
+    let mask = ty.mask();
+    let c = raw_c & mask;
+    match cc {
+        IntCC::Ne if c == 0 => Some((x, ty, true, 1)),
+        IntCC::Uge if c > 0 => Some((x, ty, true, c)),
+        IntCC::Ugt if c < mask => Some((x, ty, true, c + 1)),
+        IntCC::Ule if c < mask => Some((x, ty, false, c)),
+        IntCC::Ult if c > 0 => Some((x, ty, false, c - 1)),
+        _ => None,
+    }
+}
+
+fn fold_unsigned_range_band(body: &mut Body, out: &mut Vec<Inst>, a: Value, b: Value) -> Option<Result<InstData, u128>> {
+    let (xa, tya, is_lo_a, va) = extract_unsigned_bound(body, a)?;
+    let (xb, tyb, is_lo_b, vb) = extract_unsigned_bound(body, b)?;
+    if xa != xb || tya != tyb || is_lo_a == is_lo_b {
+        return None;
+    }
+    let (lo, hi) = if is_lo_a { (va, vb) } else { (vb, va) };
+    let mask = tya.mask();
+    if lo == 0 {
+        return None;
+    }
+    if hi < lo {
+        return Some(Err(0));
+    }
+    let span = hi - lo;
+    if span >= mask {
+        return None;
+    }
+    let lo_v = crate::util::new_value(body, out, InstData::Iconst { ty: tya, imm: lo }, tya);
+    let sub_v = crate::util::new_value(
+        body,
+        out,
+        InstData::Binary {
+            op: BinaryOp::Isub,
+            args: [xa, lo_v],
+        },
+        tya,
+    );
+    let lim_v = crate::util::new_value(body, out, InstData::Iconst { ty: tya, imm: span + 1 }, tya);
+    Some(Ok(InstData::Icmp {
+        cond: IntCC::Ult,
+        args: [sub_v, lim_v],
+    }))
+}
+
 fn fold_overflow_bound(body: &mut Body, out: &mut Vec<Inst>, op: BinaryOp, a: Value, b: Value) -> Option<Result<InstData, u128>> {
     for (flag_side, cmp_side) in [(a, b), (b, a)] {
         let ovf_val = match op {
@@ -890,24 +951,39 @@ fn emit_sdiv_const(body: &mut Body, out: &mut Vec<Inst>, ty: Type, bits: u32, a:
 struct Folder<'a> {
     module: &'a Module,
     repl: PooledRepl,
+    uses: Vec<u32>,
     changed: bool,
     cur_term: Option<Inst>,
 }
 
 thread_local! {
-    static FOLD_SCRATCH: std::cell::RefCell<(Vec<Inst>, Vec<nanorust_ir::Block>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static FOLD_SCRATCH: std::cell::RefCell<(Vec<Inst>, Vec<nanorust_ir::Block>, Vec<u32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 pub fn run(module: &Module, body: &mut Body) -> bool {
-    let mut folder = Folder {
-        module,
-        repl: borrow_repl(body),
-        changed: false,
-        cur_term: None,
-    };
     FOLD_SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let (scratch, rpo) = &mut *guard;
+        let (scratch, rpo, uses_buf) = &mut *guard;
+        uses_buf.clear();
+        uses_buf.resize(body.values.len(), 0);
+        for &b in &body.layout {
+            for &inst in &body.blocks[b.index()].insts {
+                body.for_each_arg(inst, |v| {
+                    let vi = body.resolve(v).index();
+                    if vi < uses_buf.len() {
+                        uses_buf[vi] = uses_buf[vi].saturating_add(1);
+                    }
+                });
+            }
+        }
+        let mut folder = Folder {
+            module,
+            repl: borrow_repl(body),
+            uses: std::mem::take(uses_buf),
+            changed: false,
+            cur_term: None,
+        };
         if body.layout.len() == 1 {
             let block = body.layout[0];
             let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
@@ -923,7 +999,8 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
                 }
             }
             body.blocks[block.index()].insts = out;
-            return;
+            *uses_buf = folder.uses;
+            return folder.changed;
         }
         crate::cfg::fill_rpo(body, rpo);
         for &block in rpo.iter() {
@@ -942,8 +1019,9 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
             body.blocks[block.index()].insts = out;
         }
         folder.repl.apply(body);
-    });
-    folder.changed
+        *uses_buf = folder.uses;
+        folder.changed
+    })
 }
 
 fn address_base(body: &Body, mut addr: Value, mut offset: i64) -> (Value, i64) {
@@ -1195,6 +1273,11 @@ fn is_no_mem_write(data: &InstData) -> bool {
 impl Folder<'_> {
     fn replace(&mut self, body: &Body, inst: Inst, value: Value) -> Action {
         let result = body.inst_results(inst)[0];
+        let r_uses = self.uses.get(result.index()).copied().unwrap_or(0);
+        let v = body.resolve(value);
+        if v.index() < self.uses.len() && r_uses > 1 {
+            self.uses[v.index()] = self.uses[v.index()].saturating_add(r_uses - 1);
+        }
         self.repl.set(result, value);
         Action::Remove
     }
@@ -1229,6 +1312,29 @@ impl Folder<'_> {
             InstData::Select { args } => {
                 if args[1] == args[2] {
                     return self.replace(body, inst, args[1]);
+                }
+                let sel_ty = body.value_type(body.inst_results(inst)[0]);
+                if sel_ty == Type::I8 && unsigned_bounds(body, args[0], 0).1 <= 1 {
+                    if (args[1] == args[0] || iconst_of(body, args[1]) == Some(1)) && unsigned_bounds(body, args[2], 0).1 <= 1 {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Bor,
+                                args: [args[0], args[2]],
+                            },
+                        );
+                    }
+                    if (args[2] == args[0] || iconst_of(body, args[2]) == Some(0)) && unsigned_bounds(body, args[1], 0).1 <= 1 {
+                        return self.mutate(
+                            body,
+                            inst,
+                            InstData::Binary {
+                                op: BinaryOp::Band,
+                                args: [args[0], args[1]],
+                            },
+                        );
+                    }
                 }
                 if let Some(InstData::Select { args: inner }) = def_data(body, args[1])
                     && inner[0] == args[0]
@@ -1421,7 +1527,7 @@ impl Folder<'_> {
                     None => Action::Keep,
                 }
             }
-            InstData::Cast { op, to, arg } => self.cast(body, inst, op, to, arg),
+            InstData::Cast { op, to, arg } => self.cast(body, inst, out, op, to, arg),
             InstData::Overflow { op, args } => self.overflow(body, inst, out, op, args),
             InstData::Load { ty, flags, offset, addr } => {
                 let (base, total) = address_base(body, addr, i64::from(offset));
@@ -2314,7 +2420,9 @@ impl Folder<'_> {
                 }
                 BinaryOp::Band => {
                     if ty == Type::I8
-                        && let Some(folded) = fold_overflow_bound(body, out, op, a, b).or_else(|| fold_bitfield_checks(body, out, op, a, b))
+                        && let Some(folded) = fold_overflow_bound(body, out, op, a, b)
+                            .or_else(|| fold_bitfield_checks(body, out, op, a, b))
+                            .or_else(|| fold_unsigned_range_band(body, out, a, b))
                     {
                         return match folded {
                             Ok(data) => self.mutate(body, inst, data),
@@ -3395,7 +3503,7 @@ impl Folder<'_> {
         Action::Keep
     }
 
-    fn cast(&mut self, body: &mut Body, inst: Inst, op: CastOp, to: Type, arg: Value) -> Action {
+    fn cast(&mut self, body: &mut Body, inst: Inst, out: &mut Vec<Inst>, op: CastOp, to: Type, arg: Value) -> Action {
         let from = body.value_type(arg);
         let constant = if from.is_float() {
             fconst_of(body, arg).map(u128::from)
@@ -3480,6 +3588,66 @@ impl Folder<'_> {
                 }
                 _ => {}
             }
+            if from.bits() > to.bits()
+                && to != Type::Ptr
+                && arg.index() < self.uses.len()
+                && self.uses[arg.index()] == 1
+                && let Some(InstData::Binary {
+                    op: bop @ (BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor),
+                    args: [a, b],
+                }) = def_data(body, arg)
+            {
+                let can_free = |v: Value| -> bool {
+                    if iconst_of(body, v).is_some() {
+                        return true;
+                    }
+                    if let Some(InstData::Cast {
+                        op: CastOp::Zext | CastOp::Sext,
+                        arg: x,
+                        ..
+                    }) = def_data(body, v)
+                    {
+                        let xt = body.value_type(x);
+                        return xt == to || (xt.is_int() && xt != Type::Ptr && xt.bits() < to.bits());
+                    }
+                    false
+                };
+                let allow_wide = from == Type::I128 && to.bits() <= 64;
+                if (can_free(a) && can_free(b)) || allow_wide {
+                    let mut narrow_arg = |body: &mut Body, v: Value| -> Value {
+                        if let Some(imm) = iconst_of(body, v) {
+                            return iconst(body, out, to, imm & to.mask());
+                        }
+                        if let Some(InstData::Cast {
+                            op: cop @ (CastOp::Zext | CastOp::Sext),
+                            arg: x,
+                            ..
+                        }) = def_data(body, v)
+                        {
+                            let xt = body.value_type(x);
+                            if xt == to {
+                                return x;
+                            }
+                            if xt.is_int() && xt != Type::Ptr && xt.bits() < to.bits() {
+                                return crate::util::new_value(body, out, InstData::Cast { op: cop, to, arg: x }, to);
+                            }
+                        }
+                        crate::util::new_value(
+                            body,
+                            out,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to,
+                                arg: v,
+                            },
+                            to,
+                        )
+                    };
+                    let na = narrow_arg(body, a);
+                    let nb = narrow_arg(body, b);
+                    return self.mutate(body, inst, InstData::Binary { op: bop, args: [na, nb] });
+                }
+            }
         }
         let Some(InstData::Cast {
             op: inner, arg: inner_arg, ..
@@ -3554,6 +3722,11 @@ impl Folder<'_> {
                 _ => args[0],
             };
             let flag = iconst(body, out, Type::I8, 0);
+            let r_uses = self.uses.get(results[0].index()).copied().unwrap_or(0);
+            let kv = body.resolve(kept);
+            if kv.index() < self.uses.len() && r_uses > 1 {
+                self.uses[kv.index()] = self.uses[kv.index()].saturating_add(r_uses - 1);
+            }
             self.repl.set(results[0], kept);
             self.repl.set(results[1], flag);
             return Action::Remove;

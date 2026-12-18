@@ -819,8 +819,15 @@ pub fn split_brif_logic(body: &mut Body) -> bool {
         let (sc_dest, cont_dest) = if is_or { (then_dest, else_dest) } else { (else_dest, then_dest) };
         let sc_block = body.block_call(sc_dest).block;
         let cont_block = body.block_call(cont_dest).block;
+        let is_loop_bypass = in_loop[block.index()]
+            && !is_or
+            && !body.block_call_args(sc_dest).is_empty()
+            && cont_block.index() < in_loop.len()
+            && in_loop[cont_block.index()]
+            && body.blocks[cont_block.index()].params.is_empty();
         let should_split = is_cold_dest(body, sc_dest)
             || leaves.len() >= 3
+            || is_loop_bypass
             || (in_loop[block.index()]
                 && sc_block.index() < in_loop.len()
                 && cont_block.index() < in_loop.len()

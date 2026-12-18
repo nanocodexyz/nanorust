@@ -21,6 +21,9 @@ const LOOP_ALIGN_SPEED_BYTES: u32 = 32;
 const LOOP_ALIGN_SPEED_MAX_PAD: u32 = 31;
 pub const VECTOR_CONSTANT_ALIGN_BYTES: u32 = 16;
 pub const TAIL_DUPLICATE_INSTS_MAX: u32 = 4;
+pub const THREADED_DUPLICATE_BLOCKS_MAX: usize = 4;
+pub const THREADED_DUPLICATE_INSTS_MAX: u32 = 20;
+pub const THREADED_DUPLICATE_ARMS_MAX: u32 = 40;
 pub const FORWARDING_STEPS_MAX: u32 = 64;
 pub const RETURN_ADDRESS_BYTES: u64 = 8;
 pub const MIRROR_SLOT_NONE: u32 = u32::MAX;
@@ -938,6 +941,11 @@ impl Mirrors {
             | MInst::EvexTernlog { dst: Reg::Physical(d), .. }
             | MInst::EvexTernlogMem { dst: Reg::Physical(d), .. }
             | MInst::EvexCmpMaskToGpr { dst: Reg::Physical(d), .. }
+            | MInst::EvexCmpMaskMemToGpr { dst: Reg::Physical(d), .. }
+            | MInst::EvexCmpImmToGpr { dst: Reg::Physical(d), .. }
+            | MInst::EvexCmpImmMemToGpr { dst: Reg::Physical(d), .. }
+            | MInst::EvexIfma { dst: Reg::Physical(d), .. }
+            | MInst::EvexIfmaMem { dst: Reg::Physical(d), .. }
             | MInst::MovToXmm { dst: Reg::Physical(d), .. }
             | MInst::Sse { dst: Reg::Physical(d), .. }
             | MInst::SseMem { dst: Reg::Physical(d), .. }
@@ -1403,6 +1411,7 @@ pub struct EmitScratch {
     edges: Vec<u32>,
     saved: Vec<(u32, Mirrors)>,
     duplicate: Vec<u32>,
+    dup_chain: Vec<([u32; 4], u8)>,
     loop_heads: Vec<bool>,
     loop_depth: Vec<u16>,
     loop_header: Vec<u32>,
@@ -1816,6 +1825,23 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], has_landing
             preds[slot] = index as u32;
         }
     }
+    for index in 0..count {
+        if s.duplicate[index] == BLOCK_NONE {
+            continue;
+        }
+        let (chain, len) = if index < s.dup_chain.len() && s.dup_chain[index].1 > 0 {
+            s.dup_chain[index]
+        } else {
+            ([s.duplicate[index], BLOCK_NONE, BLOCK_NONE, BLOCK_NONE], 1)
+        };
+        for &db in &chain[..len as usize] {
+            for edge in func.block_edges(db) {
+                let t = edge.block as usize;
+                many[t] = true;
+                many[forward[t] as usize] = true;
+            }
+        }
+    }
     let mut heirs = std::mem::take(&mut s.heirs);
     refill(&mut heirs, count, 0);
     for index in 0..count {
@@ -1836,35 +1862,36 @@ fn inherited_states(func: &MachFunction<MInst>, tables: &[Vec<u32>], has_landing
     s.edges = edges;
 }
 
-fn duplicable(func: &MachFunction<MInst>, allocation: &Allocation, block: u32) -> bool {
-    let block = func.blocks[block as usize];
-    if block.insts_end - block.insts_start > TAIL_DUPLICATE_INSTS_MAX {
+fn duplicable_simple_inst(inst: &MInst) -> bool {
+    matches!(
+        inst,
+        MInst::Alu { .. }
+            | MInst::AluImm { .. }
+            | MInst::AluMem { .. }
+            | MInst::CmpMemImm { .. }
+            | MInst::Test { .. }
+            | MInst::TestImm { .. }
+            | MInst::Copy { .. }
+            | MInst::MovImm { .. }
+            | MInst::Load { .. }
+            | MInst::Extend { .. }
+            | MInst::Lea { .. }
+            | MInst::Shift { .. }
+            | MInst::Setcc { .. }
+            | MInst::Cmov { .. }
+    )
+}
+
+fn duplicable_block_prefix(func: &MachFunction<MInst>, allocation: &Allocation, block: u32) -> bool {
+    let blk = func.blocks[block as usize];
+    if blk.insts_end <= blk.insts_start {
         return false;
     }
-    let last = block.insts_end - 1;
-    if !matches!(func.insts[last as usize], MInst::Jcc { .. }) {
-        return false;
-    }
-    let simple = func.insts[block.insts_start as usize..last as usize].iter().all(|inst| {
-        matches!(
-            inst,
-            MInst::Alu { .. }
-                | MInst::AluImm { .. }
-                | MInst::AluMem { .. }
-                | MInst::CmpMemImm { .. }
-                | MInst::Test { .. }
-                | MInst::TestImm { .. }
-                | MInst::Copy { .. }
-                | MInst::MovImm { .. }
-                | MInst::Load { .. }
-                | MInst::Extend { .. }
-                | MInst::Lea { .. }
-                | MInst::Shift { .. }
-                | MInst::Setcc { .. }
-                | MInst::Cmov { .. }
-        )
-    });
-    if !simple {
+    let last = blk.insts_end - 1;
+    if !func.insts[blk.insts_start as usize..last as usize]
+        .iter()
+        .all(duplicable_simple_inst)
+    {
         return false;
     }
     if allocation.edits.is_empty() {
@@ -1877,10 +1904,74 @@ fn duplicable(func: &MachFunction<MInst>, allocation: &Allocation, block: u32) -
         .any(|edit| edit.after)
 }
 
+fn duplicable(func: &MachFunction<MInst>, allocation: &Allocation, block: u32) -> bool {
+    let blk = func.blocks[block as usize];
+    if blk.insts_end <= blk.insts_start || blk.insts_end - blk.insts_start > TAIL_DUPLICATE_INSTS_MAX {
+        return false;
+    }
+    let last = blk.insts_end - 1;
+    if !matches!(func.insts[last as usize], MInst::Jcc { .. }) {
+        return false;
+    }
+    duplicable_block_prefix(func, allocation, block)
+}
+
+fn find_threaded_dispatch_rec(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    s: &EmitScratch,
+    cur: u32,
+    chain: &mut [u32; 4],
+    len: usize,
+    total_insts: u32,
+) -> Option<u8> {
+    if len >= THREADED_DUPLICATE_BLOCKS_MAX || chain[..len].contains(&cur) || s.cold[cur as usize] {
+        return None;
+    }
+    let blk = func.blocks[cur as usize];
+    if blk.insts_end <= blk.insts_start {
+        return None;
+    }
+    let n = blk.insts_end - blk.insts_start;
+    if total_insts + n > THREADED_DUPLICATE_INSTS_MAX || !duplicable_block_prefix(func, allocation, cur) {
+        return None;
+    }
+    chain[len] = cur;
+    let next_len = len + 1;
+    let next_insts = total_insts + n;
+    match func.insts[blk.insts_end as usize - 1] {
+        MInst::JumpTable { .. } => Some(next_len as u8),
+        MInst::Jmp { target } => {
+            let t = s.forward[target as usize];
+            find_threaded_dispatch_rec(func, allocation, s, t, chain, next_len, next_insts)
+        }
+        MInst::Jcc { taken, not_taken, .. } => {
+            let t = s.forward[taken as usize];
+            let f = s.forward[not_taken as usize];
+            if t == f {
+                return None;
+            }
+            let (first, second) = if s.cold[t as usize] && !s.cold[f as usize] {
+                (f, t)
+            } else {
+                (t, f)
+            };
+            if let Some(res) = find_threaded_dispatch_rec(func, allocation, s, first, chain, next_len, next_insts) {
+                return Some(res);
+            }
+            find_threaded_dispatch_rec(func, allocation, s, second, chain, next_len, next_insts)
+        }
+        _ => None,
+    }
+}
+
 fn tail_duplicates(func: &MachFunction<MInst>, allocation: &Allocation, s: &mut EmitScratch) {
     let mut duplicate = std::mem::take(&mut s.duplicate);
+    let mut dup_chain = std::mem::take(&mut s.dup_chain);
     refill(&mut duplicate, func.blocks.len(), BLOCK_NONE);
+    refill(&mut dup_chain, func.blocks.len(), ([BLOCK_NONE; 4], 0));
     if !s.stencil {
+        let mut arm_counts = vec![0u32; func.blocks.len()];
         for (at, &block) in s.order.iter().enumerate() {
             let end = func.blocks[block as usize].insts_end;
             let MInst::Jmp { target } = func.insts[end as usize - 1] else {
@@ -1890,16 +1981,31 @@ fn tail_duplicates(func: &MachFunction<MInst>, allocation: &Allocation, s: &mut 
                 continue;
             }
             let target = s.forward[target as usize];
-            if target != block
-                && s.order.get(at + 1) != Some(&target)
-                && s.loop_heads[target as usize]
-                && duplicable(func, allocation, target)
-            {
+            if target == block || s.order.get(at + 1) == Some(&target) {
+                continue;
+            }
+            let target_is_jt = {
+                let tb = func.blocks[target as usize];
+                tb.insts_end > tb.insts_start && matches!(func.insts[tb.insts_end as usize - 1], MInst::JumpTable { .. })
+            };
+            if (s.loop_heads[target as usize] || target_is_jt) && arm_counts[target as usize] < THREADED_DUPLICATE_ARMS_MAX {
+                let mut chain = [BLOCK_NONE; 4];
+                if let Some(len) = find_threaded_dispatch_rec(func, allocation, s, target, &mut chain, 0, 0)
+                    && !chain[..len as usize].contains(&block)
+                {
+                    dup_chain[block as usize] = (chain, len);
+                    duplicate[block as usize] = chain[0];
+                    arm_counts[target as usize] += 1;
+                    continue;
+                }
+            }
+            if s.loop_heads[target as usize] && duplicable(func, allocation, target) {
                 duplicate[block as usize] = target;
             }
         }
     }
     s.duplicate = duplicate;
+    s.dup_chain = dup_chain;
 }
 
 struct Code<'a> {
@@ -1909,6 +2015,7 @@ struct Code<'a> {
     order: &'a [u32],
     position: &'a [u32],
     cold: &'a [bool],
+    dup_chain: &'a [([u32; 4], u8)],
     fold_spills: bool,
 }
 
@@ -2734,7 +2841,7 @@ fn emit_insts(
                 && let Some(be) = single_before
                 && let Some(ae) = single_after
             {
-                matches!(be.from, Location::Slot(s) if is_remat_slot(s).is_none())
+                matches!(be.from, Location::Slot(s) if is_remat_slot(s).is_none() && emitter.xmm_spill(s).is_none())
                     && be.from == ae.to
                     && be.to == ae.from
                     && matches!(
@@ -2833,6 +2940,7 @@ fn emit_insts(
                     }
                     if let (Location::Slot(slot), Location::Reg(reg)) = (edit.from, edit.to)
                         && is_remat_slot(slot).is_none()
+                        && emitter.xmm_spill(slot).is_none()
                         && !matches!(pending_copy, Some((ps, _, _)) if ps == slot)
                     {
                         let clobbered = inst_edits[idx + 1..].iter().any(|later| {
@@ -3664,6 +3772,7 @@ fn emit_insts(
                             continue;
                         }
                         if imm != 0
+                            && emitter.xmm_spill(slot).is_none()
                             && let Ok(imm32) = i32::try_from(imm)
                         {
                             emitter.put(Inst::StoreI {
@@ -3696,6 +3805,7 @@ fn emit_insts(
                         && be.class == RegClass::Int
                         && ae.class == RegClass::Int
                         && let (Location::Slot(slot), Location::Reg(reg)) = (be.from, be.to)
+                        && emitter.xmm_spill(slot).is_none()
                         && !matches!(pending_copy, Some((ps, _, _)) if ps == slot)
                         && prev_elided != Some(slot)
                         && ae.from == Location::Reg(reg)
@@ -3736,6 +3846,7 @@ fn emit_insts(
                         && be.class == RegClass::Int
                         && ae.class == RegClass::Int
                         && let (Location::Slot(slot), Location::Reg(reg)) = (be.from, be.to)
+                        && emitter.xmm_spill(slot).is_none()
                         && !matches!(pending_copy, Some((ps, _, _)) if ps == slot)
                         && prev_elided != Some(slot)
                         && ae.from == Location::Reg(reg)
@@ -3777,6 +3888,7 @@ fn emit_insts(
                         && be.class == RegClass::Int
                         && let (Location::Slot(slot), Location::Reg(reg)) = (be.from, be.to)
                         && is_remat_slot(slot).is_none()
+                        && emitter.xmm_spill(slot).is_none()
                         && !matches!(pending_copy, Some((ps, _, _)) if ps == slot)
                         && prev_elided != Some(slot)
                         && pregs[0] == reg
@@ -4024,6 +4136,7 @@ fn emit_insts(
                             continue;
                         }
                         if edit.class == RegClass::Int
+                            && !emitter.has_xmm_spills()
                             && next_e.class == RegClass::Int
                             && let (Location::Slot(from2), Location::Slot(to2)) = (next_e.from, next_e.to)
                             && is_remat_slot(from2).is_none()
@@ -4171,6 +4284,30 @@ fn emit_insts(
             }
         }
         if inst + 1 == insts.1 && copied != BLOCK_NONE {
+            let cur_blk = code.order[cur_pos as usize] as usize;
+            if cur_blk < code.dup_chain.len() && code.dup_chain[cur_blk].1 > 0 {
+                let (chain, len) = code.dup_chain[cur_blk];
+                for ci in 0..len as usize {
+                    mirrors.known_cond = None;
+                    mirrors.last_jcc = None;
+                    let cb = chain[ci];
+                    let cblk = code.func.blocks[cb as usize];
+                    let c_next = if ci + 1 < len as usize { Some(chain[ci + 1]) } else { next_block };
+                    emit_insts(
+                        emitter,
+                        code,
+                        cur_pos,
+                        BLOCK_NONE,
+                        (cblk.insts_start, cblk.insts_end),
+                        c_next,
+                        mirrors,
+                        &[],
+                        None,
+                        live,
+                    );
+                }
+                return;
+            }
             let block = code.func.blocks[copied as usize];
             let next_block = if dup_fallthrough {
                 code.order.get(code.position[copied as usize] as usize + 1).copied()
@@ -4287,6 +4424,7 @@ fn emit_insts(
                         for loc in [e.from, e.to] {
                             if let Location::Slot(sl) = loc
                                 && is_remat_slot(sl).is_none()
+                                && emitter.xmm_spill(sl).is_none()
                                 && let Mem::Base {
                                     base: Gpr::Rsp,
                                     index: None,
@@ -6830,15 +6968,26 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], tables: &[
     s.loop_preds_start[0] = 0;
     refill(&mut s.loop_best_size, count, usize::MAX);
     refill(&mut s.loop_seen, count, 0);
+    if s.loop_backedges.len() > 1 {
+        s.loop_backedges.sort_unstable_by_key(|&(latch, header)| (header, latch));
+    }
     let mut gen_id = 0u32;
-    for idx in 0..s.loop_backedges.len() {
-        let (latch, header) = s.loop_backedges[idx];
+    let mut idx = 0usize;
+    while idx < s.loop_backedges.len() {
+        let header = s.loop_backedges[idx].1;
+        let mut group_end = idx + 1;
+        while group_end < s.loop_backedges.len() && s.loop_backedges[group_end].1 == header {
+            group_end += 1;
+        }
         gen_id += 1;
         s.loop_bfs.clear();
         s.loop_seen[header as usize] = gen_id;
-        if latch != header {
-            s.loop_seen[latch as usize] = gen_id;
-            s.loop_bfs.push(latch);
+        for edge_i in idx..group_end {
+            let latch = s.loop_backedges[edge_i].0;
+            if latch != header && s.loop_seen[latch as usize] != gen_id {
+                s.loop_seen[latch as usize] = gen_id;
+                s.loop_bfs.push(latch);
+            }
         }
         let mut cursor = 0;
         while cursor < s.loop_bfs.len() {
@@ -6867,6 +7016,7 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], tables: &[
                 s.loop_header[b as usize] = header;
             }
         }
+        idx = group_end;
     }
     true
 }
@@ -7285,8 +7435,8 @@ fn block_order(func: &MachFunction<MInst>, tables: &[Vec<u32>], cold_blocks: &[b
                             matches!(func.insts[vb.insts_end as usize - 1], MInst::Jmp { target } if forward[target as usize] == latch)
                         };
                         if !cold_pass && a_ok && b_ok && cur_depth > 0 && cur_hdr != u32::MAX {
-                            let a_latch = is_direct_latch(a);
-                            let b_latch = is_direct_latch(b);
+                            let a_latch = is_direct_latch(a) && (rem_preds[a as usize] == 0 || rem_preds[b as usize] != 0);
+                            let b_latch = is_direct_latch(b) && (rem_preds[b as usize] == 0 || rem_preds[a as usize] != 0);
                             if a_latch && !b_latch && !is_simple_diamond_body(b, a) {
                                 (a, b)
                             } else if b_latch && !a_latch && !is_simple_diamond_body(a, b) {
@@ -8373,6 +8523,11 @@ fn inst_preserves_flags(inst: &Inst) -> bool {
             | Inst::EvexTernlogRR { .. }
             | Inst::EvexTernlogRM { .. }
             | Inst::EvexCmpMaskRR { .. }
+            | Inst::EvexCmpMaskRM { .. }
+            | Inst::EvexCmpImmRR { .. }
+            | Inst::EvexCmpImmRM { .. }
+            | Inst::EvexIfmaRR { .. }
+            | Inst::EvexIfmaRM { .. }
             | Inst::KmovQFromK { .. }
             | Inst::Vzeroupper
             | Inst::Load { .. }
@@ -8436,7 +8591,10 @@ fn inst_amode_mut(inst: &mut MInst) -> Option<&mut Amode> {
         | MInst::EvexBroadcastI32x4 { src, .. }
         | MInst::EvexPackedRM { src2: src, .. }
         | MInst::EvexFmaMem { src2: src, .. }
-        | MInst::EvexTernlogMem { src2: src, .. } => Some(src),
+        | MInst::EvexTernlogMem { src2: src, .. }
+        | MInst::EvexCmpMaskMemToGpr { src2: src, .. }
+        | MInst::EvexCmpImmMemToGpr { src2: src, .. }
+        | MInst::EvexIfmaMem { src2: src, .. } => Some(src),
         MInst::UcomiMem { right, .. } => Some(right),
         MInst::Store { dst, .. }
         | MInst::StoreImm { dst, .. }
@@ -8483,7 +8641,10 @@ fn inst_amode(inst: &MInst) -> Option<&Amode> {
         | MInst::EvexBroadcastI32x4 { src, .. }
         | MInst::EvexPackedRM { src2: src, .. }
         | MInst::EvexFmaMem { src2: src, .. }
-        | MInst::EvexTernlogMem { src2: src, .. } => Some(src),
+        | MInst::EvexTernlogMem { src2: src, .. }
+        | MInst::EvexCmpMaskMemToGpr { src2: src, .. }
+        | MInst::EvexCmpImmMemToGpr { src2: src, .. }
+        | MInst::EvexIfmaMem { src2: src, .. } => Some(src),
         MInst::UcomiMem { right, .. } => Some(right),
         MInst::Store { dst, .. }
         | MInst::StoreImm { dst, .. }
@@ -8549,6 +8710,7 @@ pub struct Emitter<'a> {
     pub flags_touched: bool,
     pub uses_ymm: bool,
     pub uses_zmm: bool,
+    pub xmm_spills: Vec<u8>,
     pub skip_edge_store: Option<(u32, PReg, u32)>,
     pub ymm_dirty: bool,
     pub epilogue_has_vzeroupper: bool,
@@ -9081,6 +9243,15 @@ impl Emitter<'_> {
         }
     }
 
+    fn xmm_spill(&self, slot: u32) -> Option<Xmm> {
+        let k = *self.xmm_spills.get(slot as usize)?;
+        (k < 16).then(|| preg_xmm(PReg::new(RegClass::Float, k)))
+    }
+
+    fn has_xmm_spills(&self) -> bool {
+        self.xmm_spills.iter().any(|&k| k < 16)
+    }
+
     fn spill_mem_mirrored(&self, slot: u32, offset: u32, mirrors: &Mirrors) -> Mem {
         let mem = self.frame.spill_mem_at(slot, offset);
         if !self.stencil
@@ -9099,6 +9270,52 @@ impl Emitter<'_> {
     }
 
     fn location_move_mirrored(&mut self, class: RegClass, from: Location, to: Location, mirrors: &Mirrors) {
+        if class == RegClass::Int {
+            match (from, to) {
+                (Location::Slot(slot), Location::Reg(to)) if let Some(x) = self.xmm_spill(slot) => {
+                    self.put(Inst::MovFromXmm {
+                        width: Width::W64,
+                        dst: preg_gpr(to),
+                        src: x,
+                    });
+                    return;
+                }
+                (Location::Reg(from), Location::Slot(slot)) if let Some(x) = self.xmm_spill(slot) => {
+                    self.put(Inst::MovToXmm {
+                        width: Width::W64,
+                        dst: x,
+                        src: preg_gpr(from),
+                    });
+                    return;
+                }
+                (Location::Slot(from), Location::Slot(to)) => match (self.xmm_spill(from), self.xmm_spill(to)) {
+                    (Some(xf), Some(xt)) => {
+                        self.put(Inst::MovapsRR { dst: xt, src: xf });
+                        return;
+                    }
+                    (Some(xf), None) => {
+                        let dst = self.spill_mem_mirrored(to, 0, mirrors);
+                        self.put(Inst::StoreScalar {
+                            precision: Precision::F64,
+                            dst,
+                            src: xf,
+                        });
+                        return;
+                    }
+                    (None, Some(xt)) => {
+                        let src = self.spill_mem_mirrored(from, 0, mirrors);
+                        self.put(Inst::LoadScalar {
+                            precision: Precision::F64,
+                            dst: xt,
+                            src,
+                        });
+                        return;
+                    }
+                    (None, None) => {}
+                },
+                _ => {}
+            }
+        }
         match (from, to) {
             (Location::Slot(slot), Location::Reg(to)) => {
                 let src = self.spill_mem_mirrored(slot, 0, mirrors);
@@ -9662,6 +9879,16 @@ impl Emitter<'_> {
                 }
             },
             (Location::Slot(slot), Location::Reg(to)) => {
+                if class == RegClass::Int
+                    && let Some(x) = self.xmm_spill(slot)
+                {
+                    self.put(Inst::MovFromXmm {
+                        width: Width::W64,
+                        dst: preg_gpr(to),
+                        src: x,
+                    });
+                    return;
+                }
                 let src = self.frame.spill_mem(slot);
                 match class {
                     RegClass::Int => self.put(Inst::Load {
@@ -9685,6 +9912,16 @@ impl Emitter<'_> {
                 }
             }
             (Location::Reg(from), Location::Slot(slot)) => {
+                if class == RegClass::Int
+                    && let Some(x) = self.xmm_spill(slot)
+                {
+                    self.put(Inst::MovToXmm {
+                        width: Width::W64,
+                        dst: x,
+                        src: preg_gpr(from),
+                    });
+                    return;
+                }
                 let dst = self.frame.spill_mem(slot);
                 match class {
                     RegClass::Int => self.put(Inst::Store {
@@ -9708,6 +9945,33 @@ impl Emitter<'_> {
                 }
             }
             (Location::Slot(from), Location::Slot(to)) => {
+                if class == RegClass::Int {
+                    match (self.xmm_spill(from), self.xmm_spill(to)) {
+                        (Some(xf), Some(xt)) => {
+                            self.put(Inst::MovapsRR { dst: xt, src: xf });
+                            return;
+                        }
+                        (Some(xf), None) => {
+                            let dst = self.frame.spill_mem(to);
+                            self.put(Inst::StoreScalar {
+                                precision: Precision::F64,
+                                dst,
+                                src: xf,
+                            });
+                            return;
+                        }
+                        (None, Some(xt)) => {
+                            let src = self.frame.spill_mem(from);
+                            self.put(Inst::LoadScalar {
+                                precision: Precision::F64,
+                                dst: xt,
+                                src,
+                            });
+                            return;
+                        }
+                        (None, None) => {}
+                    }
+                }
                 let words = if class == RegClass::Float {
                     if self.uses_zmm {
                         8
@@ -11077,6 +11341,89 @@ impl Emitter<'_> {
                 });
                 self.put(Inst::KmovQFromK { dst: gpr(dst), src_k: 1 });
             }
+            MInst::EvexCmpMaskMemToGpr {
+                op,
+                width,
+                dst,
+                src1,
+                src2,
+            } => {
+                let src2 = self.mem(&src2);
+                self.put(Inst::EvexCmpMaskRM {
+                    op,
+                    width,
+                    dst_k: 1,
+                    src1: xmm(src1),
+                    src2,
+                });
+                self.put(Inst::KmovQFromK { dst: gpr(dst), src_k: 1 });
+            }
+            MInst::EvexCmpImmToGpr {
+                unsigned,
+                width,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                self.put(Inst::EvexCmpImmRR {
+                    unsigned,
+                    width,
+                    dst_k: 1,
+                    src1: xmm(src1),
+                    src2: xmm(src2),
+                    imm,
+                });
+                self.put(Inst::KmovQFromK { dst: gpr(dst), src_k: 1 });
+            }
+            MInst::EvexCmpImmMemToGpr {
+                unsigned,
+                width,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                let src2 = self.mem(&src2);
+                self.put(Inst::EvexCmpImmRM {
+                    unsigned,
+                    width,
+                    dst_k: 1,
+                    src1: xmm(src1),
+                    src2,
+                    imm,
+                });
+                self.put(Inst::KmovQFromK { dst: gpr(dst), src_k: 1 });
+            }
+            MInst::EvexIfma {
+                op,
+                width,
+                dst,
+                src1,
+                src2,
+            } => self.put(Inst::EvexIfmaRR {
+                op,
+                width,
+                dst: xmm(dst),
+                src1: xmm(src1),
+                src2: xmm(src2),
+            }),
+            MInst::EvexIfmaMem {
+                op,
+                width,
+                dst,
+                src1,
+                src2,
+            } => {
+                let src2 = self.mem(&src2);
+                self.put(Inst::EvexIfmaRM {
+                    op,
+                    width,
+                    dst: xmm(dst),
+                    src1: xmm(src1),
+                    src2,
+                });
+            }
             MInst::EvexTestMask { op, width, src1, src2 } => {
                 self.put(Inst::EvexCmpMaskRR {
                     op,
@@ -11307,6 +11654,131 @@ fn block_needs_no_frame(block_idx: usize, func: &MachFunction<MInst>, allocation
     true
 }
 
+fn compute_leaf_xmm_spills(func: &MachFunction<MInst>, allocation: &Allocation, disabled: bool) -> Vec<u8> {
+    if disabled || allocation.spill_slots == 0 || allocation.edits.is_empty() {
+        return Vec::new();
+    }
+    let mut used_xmm_mask = 0u16;
+    let mut ops = Vec::new();
+    for blk in &func.blocks {
+        if blk.insts_end <= blk.insts_start {
+            continue;
+        }
+        let diverges = matches!(func.insts[blk.insts_end as usize - 1], MInst::Trap | MInst::Unreachable);
+        for ii in blk.insts_start..blk.insts_end {
+            let inst = &func.insts[ii as usize];
+            if !diverges && matches!(inst, MInst::Call { .. } | MInst::TailCall { .. } | MInst::TlsGetAddr { .. }) {
+                return Vec::new();
+            }
+            if inst.uses_ymm() || inst.uses_zmm() {
+                return Vec::new();
+            }
+            for &p in allocation.inst_pregs(ii) {
+                if p.class() == RegClass::Float && p.hardware() < 16 {
+                    used_xmm_mask |= 1u16 << p.hardware();
+                }
+            }
+            ops.clear();
+            inst.collect_operands(&mut ops);
+            for op in &ops {
+                if let Reg::Physical(p) = op.reg
+                    && p.class() == RegClass::Float
+                    && p.hardware() < 16
+                {
+                    used_xmm_mask |= 1u16 << p.hardware();
+                }
+            }
+            for p in inst.clobbers().iter() {
+                if p.class() == RegClass::Float && p.hardware() < 16 {
+                    used_xmm_mask |= 1u16 << p.hardware();
+                }
+            }
+        }
+    }
+    let n = allocation.spill_slots as usize;
+    let mut eligible = vec![true; n];
+    let mut freq = vec![0u32; n];
+    for edit in &allocation.edits {
+        if edit.class == RegClass::Float {
+            if matches!((edit.from, edit.to), (Location::Slot(_), Location::Slot(_))) {
+                used_xmm_mask |= 0x80ff;
+            }
+            for loc in [edit.from, edit.to] {
+                if let Location::Reg(p) = loc
+                    && p.hardware() < 16
+                {
+                    used_xmm_mask |= 1u16 << p.hardware();
+                }
+                if let Location::Slot(s) = loc
+                    && is_remat_slot(s).is_none()
+                    && (s as usize) < n
+                {
+                    eligible[s as usize] = false;
+                }
+            }
+            continue;
+        }
+        let from_remat = matches!(edit.from, Location::Slot(s) if is_remat_slot(s).is_some());
+        if from_remat {
+            if let Location::Slot(ts) = edit.to
+                && (ts as usize) < n
+            {
+                eligible[ts as usize] = false;
+            }
+            continue;
+        }
+        if !edit.after
+            && edit.stage == EDIT_STAGE_OPERAND
+            && let (Location::Slot(s), Location::Reg(_)) = (edit.from, edit.to)
+            && is_remat_slot(s).is_none()
+            && (s as usize) < n
+            && matches!(
+                func.insts.get(edit.inst as usize),
+                Some(
+                    MInst::Alu { .. }
+                        | MInst::AluImm { .. }
+                        | MInst::Test { .. }
+                        | MInst::TestImm { .. }
+                        | MInst::Andn { .. }
+                        | MInst::Rorx { .. }
+                        | MInst::Mulx { .. }
+                        | MInst::Adcx { .. }
+                        | MInst::Adox { .. }
+                        | MInst::Cmov { .. }
+                        | MInst::Imul { .. }
+                        | MInst::ImulImm { .. }
+                        | MInst::Extend { .. }
+                )
+            )
+        {
+            eligible[s as usize] = false;
+            continue;
+        }
+        for loc in [edit.from, edit.to] {
+            if let Location::Slot(s) = loc
+                && is_remat_slot(s).is_none()
+                && (s as usize) < n
+            {
+                freq[s as usize] = freq[s as usize].saturating_add(1);
+            }
+        }
+    }
+    let free_xmms: Vec<u8> = (0u8..16).filter(|&k| (used_xmm_mask & (1u16 << k)) == 0).take(4).collect();
+    if free_xmms.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u32, usize)> = (0..n).filter(|&s| eligible[s] && freq[s] > 0).map(|s| (freq[s], s)).collect();
+    if ranked.is_empty() {
+        return Vec::new();
+    }
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut map = vec![u8::MAX; n];
+    for (&xk, &(_, s)) in free_xmms.iter().zip(ranked.iter()) {
+        map[s] = xk;
+    }
+    map
+}
+
 fn find_shrink_wrap(
     func: &MachFunction<MInst>,
     allocation: &Allocation,
@@ -11404,6 +11876,11 @@ fn inst_reads_flags(inst: &MInst) -> bool {
         MInst::Jcc { .. }
             | MInst::Setcc { .. }
             | MInst::Cmov { .. }
+            | MInst::CmovMem { .. }
+            | MInst::Adcx { .. }
+            | MInst::AdcxMem { .. }
+            | MInst::Adox { .. }
+            | MInst::AdoxMem { .. }
             | MInst::RepMovsb
             | MInst::RepStosb
             | MInst::Alu {
@@ -12453,6 +12930,7 @@ pub fn emit_function(
         flags_touched: true,
         uses_ymm: func.insts.iter().any(MInst::uses_ymm),
         uses_zmm: func.insts.iter().any(MInst::uses_zmm),
+        xmm_spills: compute_leaf_xmm_spills(func, allocation, scratch.stencil || scratch.fast),
         skip_edge_store: None,
         ymm_dirty: false,
         epilogue_has_vzeroupper: false,
@@ -12563,6 +13041,7 @@ pub fn emit_function(
             order: &ZERO_U32,
             position: &ZERO_U32,
             cold: &ZERO_BOOL,
+            dup_chain: &[],
             fold_spills: scratch.fold_spills,
         };
         emitter.encoder.reserve_bytes(func.insts.len() * 6);
@@ -12642,6 +13121,7 @@ pub fn emit_function(
         refill(&mut scratch.cold, count, false);
         refill(&mut scratch.loop_heads, count, false);
         refill(&mut scratch.duplicate, count, BLOCK_NONE);
+        refill(&mut scratch.dup_chain, count, ([BLOCK_NONE; 4], 0));
         refill(&mut scratch.inherit, count, BLOCK_NONE);
         refill(&mut scratch.heirs, count, 0);
     } else {
@@ -12673,6 +13153,7 @@ pub fn emit_function(
     let mut saved = std::mem::take(&mut scratch.saved);
     saved.clear();
     let duplicate = std::mem::take(&mut scratch.duplicate);
+    let dup_chain = std::mem::take(&mut scratch.dup_chain);
     let mut position = std::mem::take(&mut scratch.position);
     let layout_fallthrough = armed(Canary::X86LayoutFallthrough);
     let elide_forwarded = !layout_fallthrough;
@@ -12767,6 +13248,7 @@ pub fn emit_function(
             order: &order,
             position: &position,
             cold: &scratch.cold,
+            dup_chain: &[],
             fold_spills: scratch.fold_spills,
         };
         emitter.encoder.bind(Label(0));
@@ -12851,7 +13333,13 @@ pub fn emit_function(
             if !scratch.tm_tail_jump.is_empty() && scratch.tm_tail_jump[bi].0 != BLOCK_NONE {
                 continue;
             }
-            let src_b = if duplicate[bi] != BLOCK_NONE { duplicate[bi] as usize } else { bi };
+            let src_b = if bi < dup_chain.len() && dup_chain[bi].1 > 0 {
+                dup_chain[bi].0[dup_chain[bi].1 as usize - 1] as usize
+            } else if duplicate[bi] != BLOCK_NONE {
+                duplicate[bi] as usize
+            } else {
+                bi
+            };
             let blk = func.blocks[src_b];
             if blk.insts_end == blk.insts_start {
                 continue;
@@ -12914,6 +13402,7 @@ pub fn emit_function(
         order: &order,
         position: &position,
         cold: &scratch.cold,
+        dup_chain: &dup_chain,
         fold_spills: scratch.fold_spills,
     };
     let mut prev_emitted_block: Option<usize> = None;
@@ -12940,7 +13429,13 @@ pub fn emit_function(
             if !backedge_spans.iter().any(|&(dst_p, src_p)| dst_p <= ppos && src_p >= cpos) {
                 return false;
             }
-            let psrc = if duplicate[pb] != BLOCK_NONE { duplicate[pb] as usize } else { pb };
+            let psrc = if pb < dup_chain.len() && dup_chain[pb].1 > 0 {
+                dup_chain[pb].0[dup_chain[pb].1 as usize - 1] as usize
+            } else if duplicate[pb] != BLOCK_NONE {
+                duplicate[pb] as usize
+            } else {
+                pb
+            };
             let pblk = &func.blocks[psrc];
             if pblk.insts_end <= pblk.insts_start {
                 return false;
@@ -13103,6 +13598,7 @@ pub fn emit_function(
     scratch.heirs = heirs;
     scratch.saved = saved;
     scratch.duplicate = duplicate;
+    scratch.dup_chain = dup_chain;
     scratch.position = position;
     scratch.calls = calls;
 }

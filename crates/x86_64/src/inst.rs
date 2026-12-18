@@ -796,6 +796,30 @@ impl EvexCmpMaskOp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum EvexIfmaOp {
+    Vpmadd52luq,
+    Vpmadd52huq,
+}
+
+pub const EVEX_IFMA_OPS: [EvexIfmaOp; 2] = [EvexIfmaOp::Vpmadd52luq, EvexIfmaOp::Vpmadd52huq];
+
+impl EvexIfmaOp {
+    pub fn opcode(self) -> u8 {
+        match self {
+            EvexIfmaOp::Vpmadd52luq => 0xb4,
+            EvexIfmaOp::Vpmadd52huq => 0xb5,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EvexIfmaOp::Vpmadd52luq => "vpmadd52luq",
+            EvexIfmaOp::Vpmadd52huq => "vpmadd52huq",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum DoubleShiftOp {
     Shld,
     Shrd,
@@ -1558,6 +1582,43 @@ pub enum Inst {
         src1: Xmm,
         src2: Xmm,
     },
+    EvexCmpMaskRM {
+        op: EvexCmpMaskOp,
+        width: EvexWidth,
+        dst_k: u8,
+        src1: Xmm,
+        src2: Mem,
+    },
+    EvexCmpImmRR {
+        unsigned: bool,
+        width: EvexWidth,
+        dst_k: u8,
+        src1: Xmm,
+        src2: Xmm,
+        imm: u8,
+    },
+    EvexCmpImmRM {
+        unsigned: bool,
+        width: EvexWidth,
+        dst_k: u8,
+        src1: Xmm,
+        src2: Mem,
+        imm: u8,
+    },
+    EvexIfmaRR {
+        op: EvexIfmaOp,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+    },
+    EvexIfmaRM {
+        op: EvexIfmaOp,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+    },
     KmovQFromK {
         dst: Gpr,
         src_k: u8,
@@ -1783,6 +1844,26 @@ impl Inst {
                     ..
                 }
                 | Inst::EvexCmpMaskRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexCmpMaskRM {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexCmpImmRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexCmpImmRM {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexIfmaRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexIfmaRM {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
                 }

@@ -1269,6 +1269,11 @@ fn classify_mem_write(
         | MInst::EvexTernlog { .. }
         | MInst::EvexTernlogMem { .. }
         | MInst::EvexCmpMaskToGpr { .. }
+        | MInst::EvexCmpMaskMemToGpr { .. }
+        | MInst::EvexCmpImmToGpr { .. }
+        | MInst::EvexCmpImmMemToGpr { .. }
+        | MInst::EvexIfma { .. }
+        | MInst::EvexIfmaMem { .. }
         | MInst::EvexTestMask { .. }
         | MInst::Logic { .. }
         | MInst::CmpScalar { .. }
@@ -2386,6 +2391,9 @@ fn inst_reads_memory(inst: &MInst) -> bool {
             | MInst::EvexPackedRM { .. }
             | MInst::EvexFmaMem { .. }
             | MInst::EvexTernlogMem { .. }
+            | MInst::EvexCmpMaskMemToGpr { .. }
+            | MInst::EvexCmpImmMemToGpr { .. }
+            | MInst::EvexIfmaMem { .. }
             | MInst::MulxMem { .. }
             | MInst::AdcxMem { .. }
             | MInst::AdoxMem { .. }
@@ -2459,6 +2467,9 @@ fn inst_latency(inst: &MInst) -> u16 {
         | MInst::EvexPackedRM { .. }
         | MInst::EvexFmaMem { .. }
         | MInst::EvexTernlogMem { .. }
+        | MInst::EvexCmpMaskMemToGpr { .. }
+        | MInst::EvexCmpImmMemToGpr { .. }
+        | MInst::EvexIfmaMem { .. }
         | MInst::MulxMem { .. }
         | MInst::AdcxMem { .. }
         | MInst::AdoxMem { .. }
@@ -2489,6 +2500,8 @@ fn inst_latency(inst: &MInst) -> u16 {
         | MInst::EvexExtractI64x4 { .. }
         | MInst::EvexInsertI64x4 { .. }
         | MInst::EvexCmpMaskToGpr { .. }
+        | MInst::EvexCmpImmToGpr { .. }
+        | MInst::EvexIfma { .. }
         | MInst::EvexTestMask { .. }
         | MInst::Imul { .. }
         | MInst::ImulImm { .. }

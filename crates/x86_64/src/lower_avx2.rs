@@ -9,7 +9,7 @@ use nanorust_ir::{
 };
 
 pub const PAIR_NONE: u32 = u32::MAX;
-const LOOKAHEAD_MAX: usize = 96;
+const LOOKAHEAD_MAX: usize = 256;
 const CONST_EVAL_DEPTH_MAX: u32 = 8;
 const BCAST_PROMOTE_ROUNDS_MAX: usize = 4;
 const PAIR_TABLE_MIN_CAP: usize = 64;
@@ -287,6 +287,7 @@ pub enum InstAction {
         acc: Value,
         acc_ty: Type,
     },
+    EmitEvexByteMask(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -342,6 +343,35 @@ pub enum ZmmKind {
     BlockParam {
         vreg: VReg,
     },
+}
+
+#[derive(Clone, Debug)]
+pub enum EvexMaskExpr {
+    CmpEq {
+        lhs: ZmmOperand,
+        rhs: ZmmOperand,
+    },
+    CmpEqMem {
+        lhs: ZmmOperand,
+        addr: Value,
+        offset: i32,
+    },
+    CmpImm {
+        unsigned: bool,
+        lhs: ZmmOperand,
+        rhs: ZmmOperand,
+        imm: u8,
+    },
+    CmpImmMem {
+        unsigned: bool,
+        lhs: ZmmOperand,
+        addr: Value,
+        offset: i32,
+        imm: u8,
+    },
+    Or(Box<EvexMaskExpr>, Box<EvexMaskExpr>),
+    And(Box<EvexMaskExpr>, Box<EvexMaskExpr>),
+    Not(Box<EvexMaskExpr>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -426,6 +456,7 @@ pub struct Avx2Plan {
     bcast_still_used: Vec<bool>,
     pub quads: Vec<ZmmQuad>,
     pub zmm_const_cache: Vec<(u32, u128, VReg)>,
+    pub evex_masks: Vec<EvexMaskExpr>,
 }
 
 impl Avx2Plan {
@@ -452,6 +483,7 @@ impl Avx2Plan {
         self.bcast_still_used.clear();
         self.quads.clear();
         self.zmm_const_cache.clear();
+        self.evex_masks.clear();
     }
 
     pub fn block_has_prefix(&self, block: Block) -> bool {
@@ -534,6 +566,61 @@ fn is_pure_x86_call(module: &nanorust_ir::Module, data: &InstData) -> bool {
 
 fn has_mem_barrier(module: &nanorust_ir::Module, data: &InstData) -> bool {
     has_memory_effect(data) && !is_pure_x86_call(module, data)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemRoot {
+    Slot(u32),
+    Data(u32),
+    EntryParam(u32),
+}
+
+fn mem_root_of(body: &nanorust_ir::Body, mut cur: Value) -> Option<MemRoot> {
+    for _ in 0..8 {
+        cur = body.resolve(cur);
+        match body.values[cur.index()].def {
+            ValueDef::Param(pblk, idx) if pblk == body.entry() => return Some(MemRoot::EntryParam(idx)),
+            ValueDef::Result(inst, 0) => match body.insts[inst.index()] {
+                InstData::StackAddr { slot, .. } => return Some(MemRoot::Slot(slot.0)),
+                InstData::DataAddr { data, .. } => return Some(MemRoot::Data(data.0)),
+                InstData::Binary {
+                    op: BinaryOp::Iadd | BinaryOp::Isub,
+                    args: [a, b],
+                } => {
+                    if body.value_type(a) == Type::Ptr {
+                        cur = a;
+                        continue;
+                    }
+                    if body.value_type(b) == Type::Ptr {
+                        cur = b;
+                        continue;
+                    }
+                    return None;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn mem_roots_disjoint(body: &nanorust_ir::Body, a: Value, b: Value) -> bool {
+    match (mem_root_of(body, a), mem_root_of(body, b)) {
+        (Some(MemRoot::Slot(s1)), Some(MemRoot::Slot(s2))) => s1 != s2,
+        (Some(MemRoot::Slot(_)), Some(MemRoot::EntryParam(_) | MemRoot::Data(_)))
+        | (Some(MemRoot::EntryParam(_) | MemRoot::Data(_)), Some(MemRoot::Slot(_))) => true,
+        _ => false,
+    }
+}
+
+fn mem_ranges_disjoint(body: &nanorust_ir::Body, a_canon: Value, a_off: i64, a_len: i64, b_canon: Value, b_off: i64, b_len: i64) -> bool {
+    let a = body.resolve(a_canon);
+    let b = body.resolve(b_canon);
+    if a == b {
+        return a_off.checked_add(a_len).is_some_and(|e| e <= b_off) || b_off.checked_add(b_len).is_some_and(|e| e <= a_off);
+    }
+    mem_roots_disjoint(body, a, b)
 }
 
 fn map_vector_op(op: VectorOp, lanes: Lanes) -> Option<(VexPackedOp, bool)> {
@@ -1474,7 +1561,21 @@ impl Lower<'_> {
                             }
                         }
                         if has_mem_barrier(self.module, &d_hi) {
-                            break;
+                            let safe_store = if let InstData::Store {
+                                flags: MemFlags { volatile: false, .. },
+                                offset: s_off,
+                                args: s_args,
+                            } = d_hi
+                            {
+                                let s_len = i64::from(body.value_type(s_args[0]).bytes());
+                                let (sc, so) = self.canonical_base_offset(body.resolve(s_args[1]), s_off);
+                                mem_ranges_disjoint(body, canon_lo, c_off_lo, 32, sc, so, s_len)
+                            } else {
+                                false
+                            };
+                            if !safe_store {
+                                break;
+                            }
                         }
                     }
                     if let Some((_j, i_hi)) = matched {
@@ -2299,9 +2400,35 @@ impl Lower<'_> {
                             }
                         }
                         if has_mem_barrier(self.module, &d_hi) {
-                            break;
+                            let safe_store = if let InstData::Store {
+                                flags: MemFlags { volatile: false, .. },
+                                offset: s_off,
+                                args: s_args,
+                            } = d_hi
+                            {
+                                let s_len = i64::from(body.value_type(s_args[0]).bytes());
+                                let (sc, so) = self.canonical_base_offset(body.resolve(s_args[1]), s_off);
+                                mem_ranges_disjoint(body, canon_lo, c_off_lo, 32, sc, so, s_len)
+                            } else {
+                                false
+                            };
+                            if !safe_store {
+                                break;
+                            }
                         }
-                        if matches!(d_hi, InstData::Load { .. }) {
+                        if let InstData::Load {
+                            ty: l_ty,
+                            flags: MemFlags { volatile: false, .. },
+                            offset: l_off,
+                            addr: l_addr,
+                        } = d_hi
+                        {
+                            let l_len = i64::from(l_ty.bytes());
+                            let (lc, lo) = self.canonical_base_offset(body.resolve(l_addr), l_off);
+                            if !mem_ranges_disjoint(body, canon_lo, c_off_lo, 16, lc, lo, l_len) {
+                                break;
+                            }
+                        } else if matches!(d_hi, InstData::Load { .. }) {
                             break;
                         }
                     }
@@ -4742,6 +4869,15 @@ impl Lower<'_> {
             alive: bool,
         }
 
+        struct CandByteMask {
+            expr: EvexMaskExpr,
+            emit_inst: Inst,
+            skip_insts: Vec<Inst>,
+            consumed_pairs: Vec<u32>,
+            dep_quads: Vec<u32>,
+            alive: bool,
+        }
+
         let num_blocks = body.blocks.len();
         let mut layout_pos: Vec<u32> = vec![u32::MAX; num_blocks];
         for (pos, &blk) in body.layout.iter().enumerate() {
@@ -4887,6 +5023,7 @@ impl Lower<'_> {
         let mut param_cands: Vec<CandParam> = Vec::new();
         let mut stores64: Vec<CandStore64> = Vec::new();
         let mut bcounts: Vec<CandByteCount> = Vec::new();
+        let mut bmasks: Vec<CandByteMask> = Vec::new();
 
         for &block in &body.layout {
             let bi = block.index();
@@ -4961,11 +5098,26 @@ impl Lower<'_> {
                 }
             }
 
-            let no_barrier = |p0: usize, p1: usize| -> bool {
+            let no_barrier = |p0: usize, p1: usize, l_canon: Value, l_off: i64| -> bool {
                 let (lo, hi) = if p0 < p1 { (p0, p1) } else { (p1, p0) };
                 for k in (lo + 1)..hi {
-                    if has_mem_barrier(self.module, &body.insts[blk_insts[k].index()]) {
-                        return false;
+                    let d = body.insts[blk_insts[k].index()];
+                    if has_mem_barrier(self.module, &d) {
+                        let safe_store = if let InstData::Store {
+                            flags: MemFlags { volatile: false, .. },
+                            offset: s_off,
+                            args: s_args,
+                        } = d
+                        {
+                            let s_len = i64::from(body.value_type(s_args[0]).bytes());
+                            let (sc, so) = self.canonical_base_offset(body.resolve(s_args[1]), s_off);
+                            mem_ranges_disjoint(body, l_canon, l_off, 64, sc, so, s_len)
+                        } else {
+                            false
+                        };
+                        if !safe_store {
+                            return false;
+                        }
                     }
                 }
                 true
@@ -4988,7 +5140,7 @@ impl Lower<'_> {
                         continue;
                     };
                     let (ca1, co1) = self.canonical_base_offset(a1, o1);
-                    if ca0 == ca1 && co1 == co0 + 32 && no_barrier(pos0, pos1) {
+                    if ca0 == ca1 && co1 == co0 + 32 && no_barrier(pos0, pos1, ca0, co0) {
                         let qid = cands.len() as u32;
                         let (emit_inst, skip_inst, emit_pos) = if pos0 <= pos1 { (inst0, inst1, pos0) } else { (inst1, inst0, pos1) };
                         pair_to_quad[p0 as usize] = (qid, 0);
@@ -5079,7 +5231,7 @@ impl Lower<'_> {
                                             ) {
                                                 let (cfa0, cfo0) = self.canonical_base_offset(fa0, fo0);
                                                 let (cfa1, cfo1) = self.canonical_base_offset(fa1, fo1);
-                                                if cfa0 == cfa1 && cfo1 == cfo0 + 32 && no_barrier(pos0, pos1) {
+                                                if cfa0 == cfa1 && cfo1 == cfo0 + 32 && no_barrier(pos0, pos1, cfa0, cfo0) {
                                                     let d0 = if let ZmmOperand::Quad(q) = zl { Some(q) } else { None };
                                                     Some((
                                                         ZmmKind::Binary {
@@ -5287,7 +5439,7 @@ impl Lower<'_> {
                                     ) {
                                         let (cfa0, cfo0) = self.canonical_base_offset(fa0, fo0);
                                         let (cfa1, cfo1) = self.canonical_base_offset(fa1, fo1);
-                                        if cfa0 == cfa1 && cfo1 == cfo0 + 32 && no_barrier(pos0, pos1) {
+                                        if cfa0 == cfa1 && cfo1 == cfo0 + 32 && no_barrier(pos0, pos1, cfa0, cfo0) {
                                             let d0 = if let ZmmOperand::Quad(q) = za { Some(q) } else { None };
                                             let d2 = if let ZmmOperand::Quad(q) = zc { Some(q) } else { None };
                                             Some((
@@ -5392,12 +5544,48 @@ impl Lower<'_> {
                             clean = false;
                             break;
                         }
-                        if matches!(d, InstData::Store { .. })
-                            && !matches!(
-                                plan.inst_action[blk_insts[k].index()],
-                                InstAction::Skip | InstAction::EmitStore32 { .. }
-                            )
+                        if let InstData::Store {
+                            flags: MemFlags { volatile: false, .. },
+                            offset: s_off,
+                            args: s_args,
+                        } = d
                         {
+                            let store_range = match plan.inst_action[blk_insts[k].index()] {
+                                InstAction::Skip => None,
+                                InstAction::EmitStore32 { addr: ea, offset: eo, .. } => Some((body.resolve(ea), eo, 32i64)),
+                                _ => Some((body.resolve(s_args[1]), s_off, i64::from(body.value_type(s_args[0]).bytes()))),
+                            };
+                            if let Some((sa, so_raw, s_len)) = store_range {
+                                let (sc, so) = self.canonical_base_offset(sa, so_raw);
+                                if !mem_ranges_disjoint(body, csa0, cso0, 64, sc, so, s_len) {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        } else if matches!(d, InstData::Store { .. }) {
+                            clean = false;
+                            break;
+                        }
+                        if let InstData::Load {
+                            ty: l_ty,
+                            flags: MemFlags { volatile: false, .. },
+                            offset: l_off,
+                            addr: l_addr,
+                        } = d
+                        {
+                            let l_len = match plan.inst_action[blk_insts[k].index()] {
+                                InstAction::Skip => 0,
+                                InstAction::EmitPair(_) => 32,
+                                _ => i64::from(l_ty.bytes()),
+                            };
+                            if l_len > 0 {
+                                let (lc, lo) = self.canonical_base_offset(body.resolve(l_addr), l_off);
+                                if !mem_ranges_disjoint(body, csa0, cso0, 32, lc, lo, l_len) {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                        } else if matches!(d, InstData::Load { .. }) {
                             clean = false;
                             break;
                         }
@@ -5757,6 +5945,753 @@ impl Lower<'_> {
                     break;
                 }
             }
+
+            type ResolveBcastFn<'a> = &'a dyn Fn(&Avx2Plan, PairOperand) -> Option<ZmmOperand>;
+            type ResolveZopFn<'a> = &'a dyn Fn(&Avx2Plan, &[(u32, u8)], PairOperand, PairOperand) -> Option<ZmmOperand>;
+
+            #[allow(clippy::too_many_arguments)]
+            fn match_mask_tree(
+                plan_ref: &Avx2Plan,
+                pair_to_quad: &[(u32, u8)],
+                pair_emit_inst: &[Option<Inst>],
+                cands: &[CandQuad],
+                resolve_bcast: ResolveBcastFn<'_>,
+                resolve_zop: ResolveZopFn<'_>,
+                bi: u32,
+                emit_pos: usize,
+                p0: u32,
+                p1: u32,
+                skips: &mut Vec<Inst>,
+                consumed_pairs: &mut Vec<u32>,
+                dep_quads: &mut Vec<u32>,
+                depth: u8,
+            ) -> Option<EvexMaskExpr> {
+                if depth > 8 || p0 == p1 {
+                    return None;
+                }
+                let a = plan_ref.pairs[p0 as usize];
+                let b = plan_ref.pairs[p1 as usize];
+                if plan_ref.pair_uses[p0 as usize] != 1
+                    || plan_ref.pair_uses[p1 as usize] != 1
+                    || plan_ref.scalar_uses[a.lo.index()] != 0
+                    || plan_ref.scalar_uses[a.hi.index()] != 0
+                    || plan_ref.scalar_uses[b.lo.index()] != 0
+                    || plan_ref.scalar_uses[b.hi.index()] != 0
+                {
+                    return None;
+                }
+                let check_quad = |op: ZmmOperand, deps: &mut Vec<u32>, cp: &mut Vec<u32>| -> bool {
+                    if let ZmmOperand::Quad(dq) = op {
+                        let dc = &cands[dq as usize];
+                        if !(dc.block == bi && (dc.is_param || dc.emit_pos < emit_pos)) {
+                            return false;
+                        }
+                        if !deps.contains(&dq) {
+                            deps.push(dq);
+                        }
+                        cp.push(dc.lo_pair);
+                        cp.push(dc.hi_pair);
+                    }
+                    true
+                };
+                if let Some(ei) = pair_emit_inst[p0 as usize] {
+                    skips.push(ei);
+                }
+                if let Some(ei) = pair_emit_inst[p1 as usize] {
+                    skips.push(ei);
+                }
+                consumed_pairs.push(p0);
+                consumed_pairs.push(p1);
+                match (a.kind, b.kind) {
+                    (
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpor,
+                            lhs: l0,
+                            rhs: r0,
+                            folded_load: None,
+                            ..
+                        },
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpor,
+                            lhs: l1,
+                            rhs: r1,
+                            folded_load: None,
+                            ..
+                        },
+                    ) => {
+                        if let (PairOperand::Pair(lp0), PairOperand::Pair(lp1), PairOperand::Pair(rp0), PairOperand::Pair(rp1)) =
+                            (l0, l1, r0, r1)
+                        {
+                            let left = match_mask_tree(
+                                plan_ref,
+                                pair_to_quad,
+                                pair_emit_inst,
+                                cands,
+                                resolve_bcast,
+                                resolve_zop,
+                                bi,
+                                emit_pos,
+                                lp0,
+                                lp1,
+                                skips,
+                                consumed_pairs,
+                                dep_quads,
+                                depth + 1,
+                            )?;
+                            let right = match_mask_tree(
+                                plan_ref,
+                                pair_to_quad,
+                                pair_emit_inst,
+                                cands,
+                                resolve_bcast,
+                                resolve_zop,
+                                bi,
+                                emit_pos,
+                                rp0,
+                                rp1,
+                                skips,
+                                consumed_pairs,
+                                dep_quads,
+                                depth + 1,
+                            )?;
+                            return Some(EvexMaskExpr::Or(Box::new(left), Box::new(right)));
+                        }
+                        None
+                    }
+                    (
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpand,
+                            lhs: l0,
+                            rhs: r0,
+                            folded_load: None,
+                            ..
+                        },
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpand,
+                            lhs: l1,
+                            rhs: r1,
+                            folded_load: None,
+                            ..
+                        },
+                    ) => {
+                        if let (PairOperand::Pair(lp0), PairOperand::Pair(lp1), PairOperand::Pair(rp0), PairOperand::Pair(rp1)) =
+                            (l0, l1, r0, r1)
+                        {
+                            let left = match_mask_tree(
+                                plan_ref,
+                                pair_to_quad,
+                                pair_emit_inst,
+                                cands,
+                                resolve_bcast,
+                                resolve_zop,
+                                bi,
+                                emit_pos,
+                                lp0,
+                                lp1,
+                                skips,
+                                consumed_pairs,
+                                dep_quads,
+                                depth + 1,
+                            )?;
+                            let right = match_mask_tree(
+                                plan_ref,
+                                pair_to_quad,
+                                pair_emit_inst,
+                                cands,
+                                resolve_bcast,
+                                resolve_zop,
+                                bi,
+                                emit_pos,
+                                rp0,
+                                rp1,
+                                skips,
+                                consumed_pairs,
+                                dep_quads,
+                                depth + 1,
+                            )?;
+                            return Some(EvexMaskExpr::And(Box::new(left), Box::new(right)));
+                        }
+                        None
+                    }
+                    (
+                        PairKind::Ternlog {
+                            a: a0,
+                            b: b0,
+                            c: c0,
+                            imm: imm0,
+                            ..
+                        },
+                        PairKind::Ternlog {
+                            a: a1,
+                            b: b1,
+                            c: c1,
+                            imm: imm1,
+                            ..
+                        },
+                    ) if imm0 == imm1 && matches!(imm0, 0xfe | 0x80 | 0x01 | 0x7f) => {
+                        if let (
+                            PairOperand::Pair(ap0),
+                            PairOperand::Pair(ap1),
+                            PairOperand::Pair(bp0),
+                            PairOperand::Pair(bp1),
+                            PairOperand::Pair(cp0),
+                            PairOperand::Pair(cp1),
+                        ) = (a0, a1, b0, b1, c0, c1)
+                        {
+                            let ma = match_mask_tree(
+                                plan_ref,
+                                pair_to_quad,
+                                pair_emit_inst,
+                                cands,
+                                resolve_bcast,
+                                resolve_zop,
+                                bi,
+                                emit_pos,
+                                ap0,
+                                ap1,
+                                skips,
+                                consumed_pairs,
+                                dep_quads,
+                                depth + 1,
+                            )?;
+                            let mb = match_mask_tree(
+                                plan_ref,
+                                pair_to_quad,
+                                pair_emit_inst,
+                                cands,
+                                resolve_bcast,
+                                resolve_zop,
+                                bi,
+                                emit_pos,
+                                bp0,
+                                bp1,
+                                skips,
+                                consumed_pairs,
+                                dep_quads,
+                                depth + 1,
+                            )?;
+                            let mc = match_mask_tree(
+                                plan_ref,
+                                pair_to_quad,
+                                pair_emit_inst,
+                                cands,
+                                resolve_bcast,
+                                resolve_zop,
+                                bi,
+                                emit_pos,
+                                cp0,
+                                cp1,
+                                skips,
+                                consumed_pairs,
+                                dep_quads,
+                                depth + 1,
+                            )?;
+                            let comb = match imm0 {
+                                0xfe => EvexMaskExpr::Or(Box::new(EvexMaskExpr::Or(Box::new(ma), Box::new(mb))), Box::new(mc)),
+                                0x80 => EvexMaskExpr::And(Box::new(EvexMaskExpr::And(Box::new(ma), Box::new(mb))), Box::new(mc)),
+                                0x01 => EvexMaskExpr::Not(Box::new(EvexMaskExpr::Or(
+                                    Box::new(EvexMaskExpr::Or(Box::new(ma), Box::new(mb))),
+                                    Box::new(mc),
+                                ))),
+                                _ => EvexMaskExpr::Not(Box::new(EvexMaskExpr::And(
+                                    Box::new(EvexMaskExpr::And(Box::new(ma), Box::new(mb))),
+                                    Box::new(mc),
+                                ))),
+                            };
+                            return Some(comb);
+                        }
+                        None
+                    }
+                    (
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpxor,
+                            lhs: l0,
+                            rhs: r0,
+                            folded_load: None,
+                            ..
+                        },
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpxor,
+                            lhs: l1,
+                            rhs: r1,
+                            folded_load: None,
+                            ..
+                        },
+                    ) => {
+                        let inner = if matches!(resolve_bcast(plan_ref, r0), Some(ZmmOperand::BroadcastConst(u128::MAX)))
+                            && matches!(resolve_bcast(plan_ref, r1), Some(ZmmOperand::BroadcastConst(u128::MAX)))
+                        {
+                            match (l0, l1) {
+                                (PairOperand::Pair(ip0), PairOperand::Pair(ip1)) => Some((ip0, ip1)),
+                                _ => None,
+                            }
+                        } else if matches!(resolve_bcast(plan_ref, l0), Some(ZmmOperand::BroadcastConst(u128::MAX)))
+                            && matches!(resolve_bcast(plan_ref, l1), Some(ZmmOperand::BroadcastConst(u128::MAX)))
+                        {
+                            match (r0, r1) {
+                                (PairOperand::Pair(ip0), PairOperand::Pair(ip1)) => Some((ip0, ip1)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let (ip0, ip1) = inner?;
+                        let sub = match_mask_tree(
+                            plan_ref,
+                            pair_to_quad,
+                            pair_emit_inst,
+                            cands,
+                            resolve_bcast,
+                            resolve_zop,
+                            bi,
+                            emit_pos,
+                            ip0,
+                            ip1,
+                            skips,
+                            consumed_pairs,
+                            dep_quads,
+                            depth + 1,
+                        )?;
+                        match sub {
+                            EvexMaskExpr::CmpEq { lhs, rhs } => Some(EvexMaskExpr::CmpImm {
+                                unsigned: false,
+                                lhs,
+                                rhs,
+                                imm: 4,
+                            }),
+                            other => Some(EvexMaskExpr::Not(Box::new(other))),
+                        }
+                    }
+                    (
+                        PairKind::BinaryConst {
+                            op: VexPackedOp::Vpxor,
+                            src: PairOperand::Pair(ip0),
+                            imm: u128::MAX,
+                        },
+                        PairKind::BinaryConst {
+                            op: VexPackedOp::Vpxor,
+                            src: PairOperand::Pair(ip1),
+                            imm: u128::MAX,
+                        },
+                    ) => {
+                        let sub = match_mask_tree(
+                            plan_ref,
+                            pair_to_quad,
+                            pair_emit_inst,
+                            cands,
+                            resolve_bcast,
+                            resolve_zop,
+                            bi,
+                            emit_pos,
+                            ip0,
+                            ip1,
+                            skips,
+                            consumed_pairs,
+                            dep_quads,
+                            depth + 1,
+                        )?;
+                        match sub {
+                            EvexMaskExpr::CmpEq { lhs, rhs } => Some(EvexMaskExpr::CmpImm {
+                                unsigned: false,
+                                lhs,
+                                rhs,
+                                imm: 4,
+                            }),
+                            other => Some(EvexMaskExpr::Not(Box::new(other))),
+                        }
+                    }
+                    (
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpcmpeqb,
+                            lhs: l0,
+                            rhs: _,
+                            folded_load: Some(ld0),
+                            ..
+                        },
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpcmpeqb,
+                            lhs: l1,
+                            rhs: _,
+                            folded_load: Some(ld1),
+                            ..
+                        },
+                    ) => {
+                        let (
+                            PairKind::Load32 {
+                                addr: fa0, offset: fo0, ..
+                            },
+                            PairKind::Load32 {
+                                addr: fa1, offset: fo1, ..
+                            },
+                        ) = (plan_ref.pairs[ld0 as usize].kind, plan_ref.pairs[ld1 as usize].kind)
+                        else {
+                            return None;
+                        };
+                        if fa0 != fa1 || fo1 != fo0.wrapping_add(32) {
+                            return None;
+                        }
+                        let zu = resolve_zop(plan_ref, pair_to_quad, l0, l1)?;
+                        if !check_quad(zu, dep_quads, consumed_pairs) {
+                            return None;
+                        }
+                        consumed_pairs.push(ld0);
+                        consumed_pairs.push(ld1);
+                        Some(EvexMaskExpr::CmpEqMem {
+                            lhs: zu,
+                            addr: fa0,
+                            offset: fo0,
+                        })
+                    }
+                    (
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpcmpeqb,
+                            lhs: l0,
+                            rhs: r0,
+                            folded_load: None,
+                            ..
+                        },
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpcmpeqb,
+                            lhs: l1,
+                            rhs: r1,
+                            folded_load: None,
+                            ..
+                        },
+                    ) => {
+                        let check_minmax = |mp0: PairOperand,
+                                            mp1: PairOperand,
+                                            kp0: PairOperand,
+                                            kp1: PairOperand|
+                         -> Option<(u8, ZmmOperand, ZmmOperand, u32, u32)> {
+                            let (PairOperand::Pair(m0), PairOperand::Pair(m1)) = (mp0, mp1) else {
+                                return None;
+                            };
+                            let zk = resolve_zop(plan_ref, pair_to_quad, kp0, kp1)?;
+                            let ZmmOperand::BroadcastConst(kc) = zk else {
+                                return None;
+                            };
+                            let pm0 = plan_ref.pairs[m0 as usize];
+                            let pm1 = plan_ref.pairs[m1 as usize];
+                            if plan_ref.pair_uses[m0 as usize] != 1
+                                || plan_ref.pair_uses[m1 as usize] != 1
+                                || plan_ref.scalar_uses[pm0.lo.index()] != 0
+                                || plan_ref.scalar_uses[pm0.hi.index()] != 0
+                                || plan_ref.scalar_uses[pm1.lo.index()] != 0
+                                || plan_ref.scalar_uses[pm1.hi.index()] != 0
+                            {
+                                return None;
+                            }
+                            let extract_mm = |pk: PairKind| -> Option<(VexPackedOp, PairOperand, u128)> {
+                                match pk {
+                                    PairKind::Binary {
+                                        op: mop @ (VexPackedOp::Vpmaxub | VexPackedOp::Vpminub),
+                                        lhs,
+                                        rhs,
+                                        folded_load: None,
+                                        ..
+                                    } => {
+                                        if let Some(ZmmOperand::BroadcastConst(c)) = resolve_bcast(plan_ref, rhs) {
+                                            Some((mop, lhs, c))
+                                        } else if let Some(ZmmOperand::BroadcastConst(c)) = resolve_bcast(plan_ref, lhs) {
+                                            Some((mop, rhs, c))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    PairKind::BinaryConst {
+                                        op: mop @ (VexPackedOp::Vpmaxub | VexPackedOp::Vpminub),
+                                        src,
+                                        imm,
+                                    } => Some((mop, src, imm)),
+                                    _ => None,
+                                }
+                            };
+                            let (op0, v0, c0) = extract_mm(pm0.kind)?;
+                            let (op1, v1, c1) = extract_mm(pm1.kind)?;
+                            if op0 != op1 || c0 != kc || c1 != kc {
+                                return None;
+                            }
+                            let zv = resolve_zop(plan_ref, pair_to_quad, v0, v1)?;
+                            let imm = if op0 == VexPackedOp::Vpmaxub { 2 } else { 5 };
+                            Some((imm, zv, zk, m0, m1))
+                        };
+                        if let Some((imm, zv, zk, m0, m1)) = check_minmax(l0, l1, r0, r1).or_else(|| check_minmax(r0, r1, l0, l1)) {
+                            if !check_quad(zv, dep_quads, consumed_pairs) {
+                                return None;
+                            }
+                            if let Some(ei) = pair_emit_inst[m0 as usize] {
+                                skips.push(ei);
+                            }
+                            if let Some(ei) = pair_emit_inst[m1 as usize] {
+                                skips.push(ei);
+                            }
+                            consumed_pairs.push(m0);
+                            consumed_pairs.push(m1);
+                            return Some(EvexMaskExpr::CmpImm {
+                                unsigned: true,
+                                lhs: zv,
+                                rhs: zk,
+                                imm,
+                            });
+                        }
+                        let pair_ops = resolve_zop(plan_ref, pair_to_quad, l0, l1)
+                            .and_then(|zu| resolve_zop(plan_ref, pair_to_quad, r0, r1).map(|zv| (zu, zv)))
+                            .or_else(|| {
+                                resolve_zop(plan_ref, pair_to_quad, l0, r1)
+                                    .and_then(|zu| resolve_zop(plan_ref, pair_to_quad, r0, l1).map(|zv| (zu, zv)))
+                            });
+                        let (zu, zv) = pair_ops?;
+                        if !check_quad(zu, dep_quads, consumed_pairs) || !check_quad(zv, dep_quads, consumed_pairs) {
+                            return None;
+                        }
+                        Some(EvexMaskExpr::CmpEq { lhs: zu, rhs: zv })
+                    }
+                    (
+                        PairKind::BinaryConst {
+                            op: VexPackedOp::Vpcmpeqb,
+                            src: s0,
+                            imm: c0,
+                        },
+                        PairKind::BinaryConst {
+                            op: VexPackedOp::Vpcmpeqb,
+                            src: s1,
+                            imm: c1,
+                        },
+                    ) if c0 == c1 => {
+                        let zk = ZmmOperand::BroadcastConst(c0);
+                        if let (PairOperand::Pair(m0), PairOperand::Pair(m1)) = (s0, s1) {
+                            let pm0 = plan_ref.pairs[m0 as usize];
+                            let pm1 = plan_ref.pairs[m1 as usize];
+                            if plan_ref.pair_uses[m0 as usize] == 1
+                                && plan_ref.pair_uses[m1 as usize] == 1
+                                && plan_ref.scalar_uses[pm0.lo.index()] == 0
+                                && plan_ref.scalar_uses[pm0.hi.index()] == 0
+                                && plan_ref.scalar_uses[pm1.lo.index()] == 0
+                                && plan_ref.scalar_uses[pm1.hi.index()] == 0
+                                && let (
+                                    PairKind::BinaryConst {
+                                        op: op0 @ (VexPackedOp::Vpmaxub | VexPackedOp::Vpminub),
+                                        src: v0,
+                                        imm: mc0,
+                                    },
+                                    PairKind::BinaryConst {
+                                        op: op1 @ (VexPackedOp::Vpmaxub | VexPackedOp::Vpminub),
+                                        src: v1,
+                                        imm: mc1,
+                                    },
+                                ) = (pm0.kind, pm1.kind)
+                                && op0 == op1
+                                && mc0 == c0
+                                && mc1 == c0
+                                && let Some(zv) = resolve_zop(plan_ref, pair_to_quad, v0, v1)
+                            {
+                                if !check_quad(zv, dep_quads, consumed_pairs) {
+                                    return None;
+                                }
+                                if let Some(ei) = pair_emit_inst[m0 as usize] {
+                                    skips.push(ei);
+                                }
+                                if let Some(ei) = pair_emit_inst[m1 as usize] {
+                                    skips.push(ei);
+                                }
+                                consumed_pairs.push(m0);
+                                consumed_pairs.push(m1);
+                                let imm = if op0 == VexPackedOp::Vpmaxub { 2 } else { 5 };
+                                return Some(EvexMaskExpr::CmpImm {
+                                    unsigned: true,
+                                    lhs: zv,
+                                    rhs: zk,
+                                    imm,
+                                });
+                            }
+                        }
+                        let zs = resolve_zop(plan_ref, pair_to_quad, s0, s1)?;
+                        if !check_quad(zs, dep_quads, consumed_pairs) {
+                            return None;
+                        }
+                        Some(EvexMaskExpr::CmpEq { lhs: zs, rhs: zk })
+                    }
+                    (
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpcmpgtb,
+                            lhs: l0,
+                            rhs: r0,
+                            folded_load: None,
+                            ..
+                        },
+                        PairKind::Binary {
+                            op: VexPackedOp::Vpcmpgtb,
+                            lhs: l1,
+                            rhs: r1,
+                            folded_load: None,
+                            ..
+                        },
+                    ) => {
+                        let zu = resolve_zop(plan_ref, pair_to_quad, l0, l1)?;
+                        let zv = resolve_zop(plan_ref, pair_to_quad, r0, r1)?;
+                        if !check_quad(zu, dep_quads, consumed_pairs) || !check_quad(zv, dep_quads, consumed_pairs) {
+                            return None;
+                        }
+                        Some(EvexMaskExpr::CmpImm {
+                            unsigned: false,
+                            lhs: zu,
+                            rhs: zv,
+                            imm: 6,
+                        })
+                    }
+                    _ => None,
+                }
+            }
+
+            let match_zext_mm = |val: Value| -> Option<(Inst, Inst, u32)> {
+                let rv = body.resolve(val);
+                if self.s.use_counts[rv.index()] != 1 {
+                    return None;
+                }
+                let ValueDef::Result(zi, 0) = body.values[rv.index()].def else {
+                    return None;
+                };
+                if plan.inst_block[zi.index()] != bi {
+                    return None;
+                }
+                let InstData::Cast {
+                    op: nanorust_ir::CastOp::Zext,
+                    to: Type::I64,
+                    arg,
+                } = body.insts[zi.index()]
+                else {
+                    return None;
+                };
+                let ra = body.resolve(arg);
+                if self.s.use_counts[ra.index()] != 1 {
+                    return None;
+                }
+                let ValueDef::Result(mi, 0) = body.values[ra.index()].def else {
+                    return None;
+                };
+                if plan.inst_block[mi.index()] != bi {
+                    return None;
+                }
+                let InstAction::EmitMovemask {
+                    op: MovmskOp::Pmovmskb,
+                    pair_idx,
+                } = plan.inst_action[mi.index()]
+                else {
+                    return None;
+                };
+                Some((zi, mi, pair_idx))
+            };
+
+            let match_shl32_mm = |val: Value| -> Option<(Inst, Inst, Inst, u32)> {
+                let rv = body.resolve(val);
+                if self.s.use_counts[rv.index()] != 1 {
+                    return None;
+                }
+                let ValueDef::Result(si, 0) = body.values[rv.index()].def else {
+                    return None;
+                };
+                if plan.inst_block[si.index()] != bi {
+                    return None;
+                }
+                let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Ishl,
+                    args: [src, sh],
+                } = body.insts[si.index()]
+                else {
+                    return None;
+                };
+                if self.const_of(sh) != Some(32) {
+                    return None;
+                }
+                let (zi, mi, pi) = match_zext_mm(src)?;
+                Some((si, zi, mi, pi))
+            };
+
+            for &inst in blk_insts {
+                let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Bor,
+                    args: [oa, ob],
+                } = body.insts[inst.index()]
+                else {
+                    continue;
+                };
+                let bor_v = body.inst_results(inst)[0];
+                if body.value_type(bor_v) != Type::I64 {
+                    continue;
+                }
+                let matched = match_zext_mm(oa)
+                    .and_then(|(z0, m0, p0)| match_shl32_mm(ob).map(|(s1, z1, m1, p1)| (z0, m0, p0, s1, z1, m1, p1)))
+                    .or_else(|| {
+                        match_zext_mm(ob).and_then(|(z0, m0, p0)| match_shl32_mm(oa).map(|(s1, z1, m1, p1)| (z0, m0, p0, s1, z1, m1, p1)))
+                    });
+                let Some((z0, m0, p0, s1, z1, m1, p1)) = matched else {
+                    continue;
+                };
+                let mut emit_inst = inst;
+                let mut invert_top = false;
+                let mut extra_skips = vec![z0, m0, s1, z1, m1];
+                if self.s.use_counts[bor_v.index()] == 1
+                    && let Some(u_inst) = single_user[bor_v.index()]
+                    && let InstData::Unary {
+                        op: nanorust_ir::UnaryOp::Bnot,
+                        arg,
+                    } = body.insts[u_inst.index()]
+                    && body.resolve(arg) == bor_v
+                {
+                    extra_skips.push(inst);
+                    emit_inst = u_inst;
+                    invert_top = true;
+                }
+                let emit_pos = plan.inst_pos[emit_inst.index()] as usize;
+                let mut skips = extra_skips;
+                let mut consumed_pairs = Vec::new();
+                let mut dep_quads = Vec::new();
+                let Some(mut expr) = match_mask_tree(
+                    plan,
+                    &pair_to_quad,
+                    &pair_emit_inst,
+                    &cands,
+                    &resolve_bcast,
+                    &resolve_zop,
+                    bi,
+                    emit_pos,
+                    p0,
+                    p1,
+                    &mut skips,
+                    &mut consumed_pairs,
+                    &mut dep_quads,
+                    0,
+                ) else {
+                    continue;
+                };
+                if invert_top {
+                    expr = match expr {
+                        EvexMaskExpr::CmpEq { lhs, rhs } => EvexMaskExpr::CmpImm {
+                            unsigned: false,
+                            lhs,
+                            rhs,
+                            imm: 4,
+                        },
+                        EvexMaskExpr::CmpEqMem { lhs, addr, offset } => EvexMaskExpr::CmpImmMem {
+                            unsigned: false,
+                            lhs,
+                            addr,
+                            offset,
+                            imm: 4,
+                        },
+                        other => EvexMaskExpr::Not(Box::new(other)),
+                    };
+                }
+                consumed_pairs.retain(|&p| (p as usize) < num_pairs);
+                bmasks.push(CandByteMask {
+                    expr,
+                    emit_inst,
+                    skip_insts: skips,
+                    consumed_pairs,
+                    dep_quads,
+                    alive: true,
+                });
+            }
         }
 
         if cands.is_empty() {
@@ -5849,6 +6784,14 @@ impl Lower<'_> {
                     consumed[p as usize] += 1;
                 }
             }
+            for bm in &bmasks {
+                if !bm.alive {
+                    continue;
+                }
+                for &p in &bm.consumed_pairs {
+                    consumed[p as usize] += 1;
+                }
+            }
             let mut changed = false;
             for cp in &param_cands {
                 if !cands[cp.qid as usize].alive {
@@ -5893,6 +6836,15 @@ impl Lower<'_> {
                 }
                 if bc.dep_quads.iter().flatten().any(|&dq| !cands[dq as usize].alive) {
                     bc.alive = false;
+                    changed = true;
+                }
+            }
+            for bm in &mut bmasks {
+                if !bm.alive {
+                    continue;
+                }
+                if bm.dep_quads.iter().any(|&dq| !cands[dq as usize].alive) {
+                    bm.alive = false;
                     changed = true;
                 }
             }
@@ -6074,6 +7026,56 @@ impl Lower<'_> {
                 acc: bc.acc,
                 acc_ty: bc.acc_ty,
             };
+        }
+        fn remap_mask_expr(expr: &EvexMaskExpr, remap: &[u32]) -> EvexMaskExpr {
+            let rm = |op: ZmmOperand| match op {
+                ZmmOperand::Quad(q) => ZmmOperand::Quad(remap[q as usize]),
+                other => other,
+            };
+            match expr {
+                EvexMaskExpr::CmpEq { lhs, rhs } => EvexMaskExpr::CmpEq {
+                    lhs: rm(*lhs),
+                    rhs: rm(*rhs),
+                },
+                EvexMaskExpr::CmpEqMem { lhs, addr, offset } => EvexMaskExpr::CmpEqMem {
+                    lhs: rm(*lhs),
+                    addr: *addr,
+                    offset: *offset,
+                },
+                EvexMaskExpr::CmpImm { unsigned, lhs, rhs, imm } => EvexMaskExpr::CmpImm {
+                    unsigned: *unsigned,
+                    lhs: rm(*lhs),
+                    rhs: rm(*rhs),
+                    imm: *imm,
+                },
+                EvexMaskExpr::CmpImmMem {
+                    unsigned,
+                    lhs,
+                    addr,
+                    offset,
+                    imm,
+                } => EvexMaskExpr::CmpImmMem {
+                    unsigned: *unsigned,
+                    lhs: rm(*lhs),
+                    addr: *addr,
+                    offset: *offset,
+                    imm: *imm,
+                },
+                EvexMaskExpr::Or(a, b) => EvexMaskExpr::Or(Box::new(remap_mask_expr(a, remap)), Box::new(remap_mask_expr(b, remap))),
+                EvexMaskExpr::And(a, b) => EvexMaskExpr::And(Box::new(remap_mask_expr(a, remap)), Box::new(remap_mask_expr(b, remap))),
+                EvexMaskExpr::Not(a) => EvexMaskExpr::Not(Box::new(remap_mask_expr(a, remap))),
+            }
+        }
+        for bm in &bmasks {
+            if !bm.alive {
+                continue;
+            }
+            for &si in &bm.skip_insts {
+                plan.inst_action[si.index()] = InstAction::Skip;
+            }
+            let mid = plan.evex_masks.len() as u32;
+            plan.evex_masks.push(remap_mask_expr(&bm.expr, &remap));
+            plan.inst_action[bm.emit_inst.index()] = InstAction::EmitEvexByteMask(mid);
         }
     }
 
@@ -6999,6 +8001,106 @@ impl Lower<'_> {
                     src: virt(cnt_reg),
                 });
                 Ok(true)
+            }
+            InstAction::EmitEvexByteMask(mid) => {
+                let expr = self.s.avx2.evex_masks[mid as usize].clone();
+                let dst = self.result(inst, 0).one();
+                self.emit_evex_mask_expr(&expr, dst)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn emit_evex_mask_expr(&mut self, expr: &EvexMaskExpr, dst: VReg) -> Lowered<()> {
+        match expr {
+            EvexMaskExpr::CmpEq { lhs, rhs } => {
+                let a = self.get_zmm_operand(*lhs)?;
+                let b = self.get_zmm_operand(*rhs)?;
+                self.push(MInst::EvexCmpMaskToGpr {
+                    op: EvexCmpMaskOp::Vpcmpeqb,
+                    width: EvexWidth::W512,
+                    dst: virt(dst),
+                    src1: virt(a),
+                    src2: virt(b),
+                });
+                Ok(())
+            }
+            EvexMaskExpr::CmpEqMem { lhs, addr, offset } => {
+                let a = self.get_zmm_operand(*lhs)?;
+                let amode = self.amode(*addr, *offset)?;
+                self.push(MInst::EvexCmpMaskMemToGpr {
+                    op: EvexCmpMaskOp::Vpcmpeqb,
+                    width: EvexWidth::W512,
+                    dst: virt(dst),
+                    src1: virt(a),
+                    src2: amode,
+                });
+                Ok(())
+            }
+            EvexMaskExpr::CmpImm { unsigned, lhs, rhs, imm } => {
+                let a = self.get_zmm_operand(*lhs)?;
+                let b = self.get_zmm_operand(*rhs)?;
+                self.push(MInst::EvexCmpImmToGpr {
+                    unsigned: *unsigned,
+                    width: EvexWidth::W512,
+                    dst: virt(dst),
+                    src1: virt(a),
+                    src2: virt(b),
+                    imm: *imm,
+                });
+                Ok(())
+            }
+            EvexMaskExpr::CmpImmMem {
+                unsigned,
+                lhs,
+                addr,
+                offset,
+                imm,
+            } => {
+                let a = self.get_zmm_operand(*lhs)?;
+                let amode = self.amode(*addr, *offset)?;
+                self.push(MInst::EvexCmpImmMemToGpr {
+                    unsigned: *unsigned,
+                    width: EvexWidth::W512,
+                    dst: virt(dst),
+                    src1: virt(a),
+                    src2: amode,
+                    imm: *imm,
+                });
+                Ok(())
+            }
+            EvexMaskExpr::Or(x, y) => {
+                self.emit_evex_mask_expr(x, dst)?;
+                let tmp = self.int();
+                self.emit_evex_mask_expr(y, tmp)?;
+                self.push(MInst::Alu {
+                    op: crate::inst::AluOp::Or,
+                    width: Width::W64,
+                    dst: virt(dst),
+                    src: virt(tmp),
+                });
+                Ok(())
+            }
+            EvexMaskExpr::And(x, y) => {
+                self.emit_evex_mask_expr(x, dst)?;
+                let tmp = self.int();
+                self.emit_evex_mask_expr(y, tmp)?;
+                self.push(MInst::Alu {
+                    op: crate::inst::AluOp::And,
+                    width: Width::W64,
+                    dst: virt(dst),
+                    src: virt(tmp),
+                });
+                Ok(())
+            }
+            EvexMaskExpr::Not(x) => {
+                self.emit_evex_mask_expr(x, dst)?;
+                self.push(MInst::Unary {
+                    op: crate::inst::UnaryOp::Not,
+                    width: Width::W64,
+                    dst: virt(dst),
+                });
+                Ok(())
             }
         }
     }

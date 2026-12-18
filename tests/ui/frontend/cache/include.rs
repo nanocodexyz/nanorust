@@ -15,8 +15,8 @@
 mod data;
 
 macro_rules! source {
-    ($path:expr) => {
-        include_str!($path)
+    ($($path:tt)*) => {
+        include_str!($($path)*)
     };
 }
 

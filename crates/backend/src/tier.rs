@@ -1,4 +1,8 @@
-use nanorust_ir::{BinaryOp, Body, Callee, DataId, DataInit, FuncId, Function, InlineHint, InstData, Linkage, Module, SymbolRef, Type};
+use nanorust_ir::{
+    BinaryOp, Body, Callee, Data, DataId, DataInit, FuncId, Function, InlineHint, InstData, Linkage, Module, SigId, Signature, Type,
+    VerifyError, verify_module,
+};
+use std::cell::RefCell;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 #[repr(u8)]
@@ -13,6 +17,10 @@ pub struct AutoTierSummary {
     pub hot_funcs: usize,
 }
 
+const MAX_INLINE_HELPERS: usize = 16;
+const MAX_INLINE_HELPER_TOTAL_INSTS: usize = 1536;
+const MAX_CONST_DATA_CLONE_BYTES: usize = 65_536;
+
 #[inline]
 pub fn is_cold_or_glue_symbol(name: &str) -> bool {
     name == "_Unwind_Resume"
@@ -20,6 +28,7 @@ pub fn is_cold_or_glue_symbol(name: &str) -> bool {
         || name == "rust_panic"
         || name.contains("drop_in_place")
         || name.contains("drop_glue")
+        || name.contains("drop_slow")
         || name.contains("panicking")
         || name.contains("panic_bounds_check")
         || name.contains("panic_fmt")
@@ -30,6 +39,7 @@ pub fn is_cold_or_glue_symbol(name: &str) -> bool {
         || name.contains("panic_const")
         || name.contains("panic_in_cleanup")
         || name.contains("panic_cannot_unwind")
+        || name.contains("panic_")
         || name.contains("begin_panic")
         || name.contains("rust_begin_unwind")
         || name.contains("__rust_start_panic")
@@ -40,23 +50,56 @@ pub fn is_cold_or_glue_symbol(name: &str) -> bool {
         || name.contains("slice_end_index_len_fail")
         || name.contains("slice_index_order_fail")
         || name.contains("slice_error_fail")
+        || name.contains("index_fail")
+        || name.contains("bounds_check")
         || name.contains("unwrap_failed")
+        || name.contains("unwrap_none")
+        || name.contains("unwrap_err")
         || name.contains("expect_failed")
+        || name.contains("expect_none")
+        || name.contains("expect_err")
         || name.contains("capacity_overflow")
         || name.contains("handle_alloc_error")
+        || name.contains("handle_reserve")
+        || name.contains("RawVec::grow")
+        || name.contains("RawVecInner::grow")
+        || name.contains("RawVecInner::reserve")
+        || name.contains("RawVecInner::finish_grow")
+        || name.contains("reserve_for_push")
+        || name.contains("grow_one")
+        || name.contains("grow_amortized")
+        || name.contains("cold_path")
         || name.contains("core3fmt")
         || name.contains("core::fmt::")
+        || name.contains("fmt::Write::")
+        || name.contains("io::Write::")
+        || name.contains("write_fmt")
+        || name.contains("write_str")
+        || name.contains("write_char")
+        || name.contains("format_args")
+        || name.contains("Formatter::")
+        || name.contains("DebugStruct")
+        || name.contains("DebugTuple")
+        || name.contains("DebugList")
+        || name.contains("DebugSet")
+        || name.contains("DebugMap")
         || name.contains("3fmt5Debug3fmt")
         || name.contains("3fmt7Display3fmt")
         || name.contains("fmt::Debug::fmt")
         || name.contains("fmt::Display::fmt")
+        || name.contains("Error>::source")
+        || name.contains("Error>::description")
         || name.ends_with("::fmt")
         || name.ends_with("::drop")
+        || name.contains("::fmt<")
+        || name.contains("::drop<")
         || name.contains("Debug>::fmt")
         || name.contains("Display>::fmt")
         || name.contains("Drop>::drop")
         || name.contains("__front_fmt_")
         || name.contains("__front_drop_glue_")
+        || name.contains("__nr_tls_init_")
+        || name.contains("__nr_thread_entry_")
 }
 
 #[inline]
@@ -89,77 +132,88 @@ fn next_succ(body: &Body, bi: usize, edge_idx: u32) -> Option<usize> {
 }
 
 #[inline]
-fn body_has_back_edge(body: &Body) -> bool {
-    let n_layout = body.layout.len();
-    if n_layout == 0 {
-        return false;
-    }
-    let entry = body.entry().index();
-    if n_layout == 1 {
-        let mut e = 0u32;
-        while let Some(s) = next_succ(body, entry, e) {
-            if s == entry {
-                return true;
-            }
-            e += 1;
-        }
-        return false;
-    }
-    let n_blocks = body.blocks.len();
-    if n_blocks <= 128 {
-        let mut color = [0u8; 128];
-        let mut stack = [(0u16, 0u32); 128];
-        let mut top = 1usize;
-        color[entry] = 1;
-        stack[0] = (entry as u16, 0);
-        while top > 0 {
-            let (bi_u16, edge_idx) = stack[top - 1];
-            let bi = bi_u16 as usize;
-            if let Some(succ) = next_succ(body, bi, edge_idx) {
-                stack[top - 1].1 = edge_idx + 1;
-                match color[succ] {
-                    1 => return true,
-                    0 => {
-                        color[succ] = 1;
-                        stack[top] = (succ as u16, 0);
-                        top += 1;
-                    }
-                    _ => {}
-                }
-            } else {
-                color[bi] = 2;
-                top -= 1;
-            }
-        }
-        false
-    } else {
-        let mut color = vec![0u8; n_blocks];
-        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
-        color[entry] = 1;
-        stack.push((entry as u32, 0));
-        while let Some((bi_u32, edge_idx)) = stack.last().copied() {
-            let bi = bi_u32 as usize;
-            if let Some(succ) = next_succ(body, bi, edge_idx) {
-                stack.last_mut().expect("non-empty").1 = edge_idx + 1;
-                match color[succ] {
-                    1 => return true,
-                    0 => {
-                        color[succ] = 1;
-                        stack.push((succ as u32, 0));
-                    }
-                    _ => {}
-                }
-            } else {
-                color[bi] = 2;
-                stack.pop();
-            }
-        }
-        false
-    }
+fn is_kernel_binary_op(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Bxor
+            | BinaryOp::Rotl
+            | BinaryOp::Rotr
+            | BinaryOp::Ishl
+            | BinaryOp::Ushr
+            | BinaryOp::Sshr
+            | BinaryOp::Imul
+            | BinaryOp::Udiv
+            | BinaryOp::Sdiv
+            | BinaryOp::Urem
+            | BinaryOp::Srem
+            | BinaryOp::Fadd
+            | BinaryOp::Fsub
+            | BinaryOp::Fmul
+            | BinaryOp::Fdiv
+    )
 }
 
 #[inline]
-fn body_is_hot_kernel_or_simd(body: &Body) -> bool {
+fn is_inline_helper_callee(module: &Module, id: FuncId) -> bool {
+    let idx = id.index();
+    if idx >= module.funcs.len() {
+        return false;
+    }
+    let callee = &module.funcs[idx];
+    let Some(cbody) = &callee.body else {
+        return false;
+    };
+    if callee.cold || is_cold_or_glue_symbol(&callee.name) || callee.inline == InlineHint::Never {
+        return false;
+    }
+    callee.inline == InlineHint::Always || (callee.inline == InlineHint::Hint && cbody.insts.len() <= 64) || cbody.insts.len() <= 32
+}
+
+#[inline]
+fn is_cold_callee(module: &Module, id: FuncId) -> bool {
+    let idx = id.index();
+    if idx >= module.funcs.len() {
+        return false;
+    }
+    let callee = &module.funcs[idx];
+    callee.cold || is_cold_or_glue_symbol(&callee.name)
+}
+
+struct LoopClassifyScratch {
+    color: Vec<u8>,
+    stack: Vec<(u32, u32)>,
+    back_edges: Vec<(u32, u32)>,
+    pred_head: Vec<u32>,
+    pred_val: Vec<u32>,
+    pred_next: Vec<u32>,
+    in_loop: Vec<u8>,
+    is_header: Vec<u8>,
+    loop_blocks: Vec<u32>,
+    work: Vec<u32>,
+}
+
+impl LoopClassifyScratch {
+    const fn new() -> LoopClassifyScratch {
+        LoopClassifyScratch {
+            color: Vec::new(),
+            stack: Vec::new(),
+            back_edges: Vec::new(),
+            pred_head: Vec::new(),
+            pred_val: Vec::new(),
+            pred_next: Vec::new(),
+            in_loop: Vec::new(),
+            is_header: Vec::new(),
+            loop_blocks: Vec::new(),
+            work: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static LOOP_SCRATCH: RefCell<LoopClassifyScratch> = const { RefCell::new(LoopClassifyScratch::new()) };
+}
+
+fn body_is_hot_straight_line_kernel(body: &Body) -> bool {
     let insts = body.insts.as_slice();
     let n = insts.len();
     if n == 0 {
@@ -171,25 +225,15 @@ fn body_is_hot_kernel_or_simd(body: &Body) -> bool {
     let mut has_big_switch = false;
     for data in insts {
         match *data {
-            InstData::Vector { .. } | InstData::VectorShift { .. } | InstData::Shuffle { .. } | InstData::X86 { .. } => return true,
+            InstData::Vector { .. }
+            | InstData::VectorShift { .. }
+            | InstData::Shuffle { .. }
+            | InstData::X86 { .. }
+            | InstData::Arm { .. } => {
+                return true;
+            }
             InstData::Binary { op, args } => {
-                let is_kernel = matches!(
-                    op,
-                    BinaryOp::Bxor
-                        | BinaryOp::Rotl
-                        | BinaryOp::Rotr
-                        | BinaryOp::Ishl
-                        | BinaryOp::Ushr
-                        | BinaryOp::Sshr
-                        | BinaryOp::Imul
-                        | BinaryOp::Udiv
-                        | BinaryOp::Sdiv
-                        | BinaryOp::Fadd
-                        | BinaryOp::Fsub
-                        | BinaryOp::Fmul
-                        | BinaryOp::Fdiv
-                ) || body.values[args[0].index()].ty == Type::I128;
-                if is_kernel {
+                if is_kernel_binary_op(op) || body.values[args[0].index()].ty == Type::I128 {
                     kernel_ops += 1;
                 }
             }
@@ -208,6 +252,217 @@ fn body_is_hot_kernel_or_simd(body: &Body) -> bool {
     (n >= 24 && kernel_ops >= 16 && calls <= 2) || (has_tailcall && has_big_switch)
 }
 
+fn classify_body_with_loops(module: &Module, body: &Body) -> FunctionTier {
+    let n_layout = body.layout.len();
+    if n_layout == 0 {
+        return FunctionTier::Fast;
+    }
+    for data in &body.insts {
+        if matches!(
+            *data,
+            InstData::Vector { .. } | InstData::VectorShift { .. } | InstData::Shuffle { .. } | InstData::X86 { .. } | InstData::Arm { .. }
+        ) {
+            return FunctionTier::Hot;
+        }
+    }
+    let n_blocks = body.blocks.len();
+    let entry = body.entry().index();
+    LOOP_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.color.clear();
+        sc.color.resize(n_blocks, 0);
+        sc.stack.clear();
+        sc.back_edges.clear();
+        sc.pred_head.clear();
+        sc.pred_head.resize(n_blocks, u32::MAX);
+        sc.pred_val.clear();
+        sc.pred_next.clear();
+
+        sc.color[entry] = 1;
+        sc.stack.push((entry as u32, 0));
+        while let Some((bi_u32, edge_idx)) = sc.stack.last().copied() {
+            let bi = bi_u32 as usize;
+            if let Some(succ) = next_succ(body, bi, edge_idx) {
+                sc.stack.last_mut().expect("non-empty").1 = edge_idx + 1;
+                let pidx = sc.pred_val.len() as u32;
+                let prev = sc.pred_head[succ];
+                sc.pred_val.push(bi_u32);
+                sc.pred_next.push(prev);
+                sc.pred_head[succ] = pidx;
+                match sc.color[succ] {
+                    1 => sc.back_edges.push((bi_u32, succ as u32)),
+                    0 => {
+                        sc.color[succ] = 1;
+                        sc.stack.push((succ as u32, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                sc.color[bi] = 2;
+                sc.stack.pop();
+            }
+        }
+
+        if sc.back_edges.is_empty() {
+            return if body_is_hot_straight_line_kernel(body) {
+                FunctionTier::Hot
+            } else {
+                FunctionTier::Fast
+            };
+        }
+
+        sc.in_loop.clear();
+        sc.in_loop.resize(n_blocks, 0);
+        sc.is_header.clear();
+        sc.is_header.resize(n_blocks, 0);
+        sc.loop_blocks.clear();
+        sc.work.clear();
+
+        let mut distinct_headers = 0u32;
+        for i in 0..sc.back_edges.len() {
+            let head = sc.back_edges[i].1 as usize;
+            if sc.is_header[head] == 0 {
+                sc.is_header[head] = 1;
+                distinct_headers += 1;
+            }
+        }
+
+        let mut nested_loop = false;
+        let mut loop_mark = 1u8;
+        for i in 0..sc.back_edges.len() {
+            let (tail_u32, head_u32) = sc.back_edges[i];
+            let tail = tail_u32 as usize;
+            let head = head_u32 as usize;
+            if sc.in_loop[head] == 0 {
+                sc.loop_blocks.push(head_u32);
+            }
+            sc.in_loop[head] = loop_mark;
+            if tail != head {
+                if sc.in_loop[tail] != loop_mark {
+                    if sc.in_loop[tail] == 0 {
+                        sc.loop_blocks.push(tail_u32);
+                    }
+                    sc.in_loop[tail] = loop_mark;
+                    if sc.is_header[tail] != 0 {
+                        nested_loop = true;
+                    }
+                    sc.work.push(tail_u32);
+                }
+                while let Some(u_u32) = sc.work.pop() {
+                    let mut p = sc.pred_head[u_u32 as usize];
+                    while p != u32::MAX {
+                        let pr = sc.pred_val[p as usize];
+                        let pri = pr as usize;
+                        if pri != head && sc.in_loop[pri] != loop_mark {
+                            if sc.in_loop[pri] == 0 {
+                                sc.loop_blocks.push(pr);
+                            }
+                            sc.in_loop[pri] = loop_mark;
+                            if sc.is_header[pri] != 0 {
+                                nested_loop = true;
+                            }
+                            sc.work.push(pr);
+                        }
+                        p = sc.pred_next[p as usize];
+                    }
+                }
+            }
+            loop_mark = if loop_mark == 254 { 1 } else { loop_mark + 1 };
+        }
+
+        let mut loop_insts = 0u32;
+        let mut loop_compute = 0u32;
+        let mut loop_kernel_ops = 0u32;
+        let mut loop_mem = 0u32;
+        let mut loop_inline_calls = 0u32;
+        let mut loop_opaque_calls = 0u32;
+        let mut loop_cold_calls = 0u32;
+        let mut loop_dispatch = false;
+        let mut loop_tailcall = false;
+
+        for &bi_u32 in &sc.loop_blocks {
+            let blk = &body.blocks[bi_u32 as usize];
+            if blk.cold || blk.catch {
+                continue;
+            }
+            loop_insts += blk.insts.len() as u32;
+            for &inst in &blk.insts {
+                match body.insts[inst.index()] {
+                    InstData::Binary { op, args } => {
+                        loop_compute += 1;
+                        if is_kernel_binary_op(op) || body.values[args[0].index()].ty == Type::I128 {
+                            loop_kernel_ops += 1;
+                        }
+                    }
+                    InstData::Unary { .. } | InstData::Overflow { .. } | InstData::Select { .. } => {
+                        loop_compute += 1;
+                    }
+                    InstData::Load { .. }
+                    | InstData::Store { .. }
+                    | InstData::AtomicLoad { .. }
+                    | InstData::AtomicStore { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+                    | InstData::Memcpy { .. }
+                    | InstData::Memset { .. }
+                    | InstData::Memmove { .. } => {
+                        loop_mem += 1;
+                    }
+                    InstData::Switch { table, .. } if body.jump_tables[table.index()].cases.len() >= 8 => {
+                        loop_dispatch = true;
+                    }
+                    InstData::TailCall { .. } => {
+                        loop_tailcall = true;
+                    }
+                    InstData::Call { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                        Callee::Direct(id) => {
+                            if is_cold_callee(module, id) {
+                                loop_cold_calls += 1;
+                            } else if is_inline_helper_callee(module, id) {
+                                loop_inline_calls += 1;
+                            } else {
+                                loop_opaque_calls += 1;
+                            }
+                        }
+                        Callee::Indirect(_) => {
+                            loop_opaque_calls += 1;
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+
+        if loop_tailcall || (loop_dispatch && (loop_opaque_calls <= 16 || loop_compute + loop_mem >= 4 * loop_opaque_calls)) {
+            return FunctionTier::Hot;
+        }
+        if loop_cold_calls > 0 && loop_opaque_calls == 0 && loop_inline_calls == 0 && loop_kernel_ops == 0 && loop_compute <= 2 {
+            return FunctionTier::Fast;
+        }
+        let fn_insts = body.insts.len();
+        if loop_opaque_calls == 0 {
+            if fn_insts <= 3500 && (loop_inline_calls >= 1 || loop_kernel_ops >= 1 || loop_compute >= 2 || loop_mem >= 3) {
+                return FunctionTier::Hot;
+            }
+            if fn_insts <= 6000 && (loop_kernel_ops >= 8 || nested_loop) {
+                return FunctionTier::Hot;
+            }
+        }
+        if fn_insts <= 1800
+            && loop_insts <= 500
+            && loop_opaque_calls <= 2
+            && ((loop_compute + loop_mem >= 5 * loop_opaque_calls && (loop_kernel_ops >= 2 || loop_compute >= 6))
+                || (nested_loop && loop_opaque_calls == 1 && (loop_kernel_ops >= 1 || loop_compute + loop_mem >= 8)))
+        {
+            return FunctionTier::Hot;
+        }
+        if distinct_headers >= 2 && nested_loop && fn_insts <= 1500 && loop_opaque_calls <= 2 && loop_compute >= 4 {
+            return FunctionTier::Hot;
+        }
+        FunctionTier::Fast
+    })
+}
+
 #[inline]
 pub fn classify_function_tier(module: &Module, func: FuncId) -> FunctionTier {
     let f = module.func(func);
@@ -220,13 +475,7 @@ pub fn classify_function_tier(module: &Module, func: FuncId) -> FunctionTier {
     if f.sig.params.iter().any(|p| p.ty == Type::V128) || f.sig.returns.iter().any(|r| r.ty == Type::V128) {
         return FunctionTier::Hot;
     }
-    if body_has_back_edge(body) {
-        return FunctionTier::Hot;
-    }
-    if body_is_hot_kernel_or_simd(body) {
-        return FunctionTier::Hot;
-    }
-    FunctionTier::Fast
+    classify_body_with_loops(module, body)
 }
 
 pub fn classify_module_tiers(module: &Module) -> Vec<FunctionTier> {
@@ -296,88 +545,333 @@ pub fn summarize_tiers(module: &Module, tiers: &[FunctionTier]) -> AutoTierSumma
     summary
 }
 
-pub(crate) fn build_hot_sub_module(module: &Module, tiers: &[FunctionTier]) -> Module {
-    let func_count = module.funcs.len();
-    let data_count = module.datas.len();
-    let mut used_datas = vec![false; data_count];
-    let mut data_queue: Vec<usize> = Vec::new();
-    let mut funcs: Vec<Function> = Vec::with_capacity(func_count);
-    for (idx, func) in module.funcs.iter().enumerate() {
-        let is_hot = tiers.get(idx).copied() == Some(FunctionTier::Hot) && func.body.is_some();
-        if is_hot {
-            let body = func.body.as_ref().expect("checked hot body");
+struct HotOptScratch {
+    serial: u32,
+    func_stamp: Vec<u32>,
+    func_to_mini: Vec<u32>,
+    data_stamp: Vec<u32>,
+    data_to_mini: Vec<u32>,
+    sig_stamp: Vec<u32>,
+    sig_to_mini: Vec<u32>,
+    helper_stamp: Vec<u32>,
+    mini_to_orig_func: Vec<u32>,
+    mini_to_orig_data: Vec<u32>,
+    mini_to_orig_sig: Vec<u32>,
+    helpers: Vec<usize>,
+}
+
+impl HotOptScratch {
+    const fn new() -> HotOptScratch {
+        HotOptScratch {
+            serial: 0,
+            func_stamp: Vec::new(),
+            func_to_mini: Vec::new(),
+            data_stamp: Vec::new(),
+            data_to_mini: Vec::new(),
+            sig_stamp: Vec::new(),
+            sig_to_mini: Vec::new(),
+            helper_stamp: Vec::new(),
+            mini_to_orig_func: Vec::new(),
+            mini_to_orig_data: Vec::new(),
+            mini_to_orig_sig: Vec::new(),
+            helpers: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, n_funcs: usize, n_datas: usize, n_sigs: usize) -> u32 {
+        if self.func_stamp.len() < n_funcs {
+            self.func_stamp.resize(n_funcs, 0);
+            self.func_to_mini.resize(n_funcs, 0);
+            self.helper_stamp.resize(n_funcs, 0);
+        }
+        if self.data_stamp.len() < n_datas {
+            self.data_stamp.resize(n_datas, 0);
+            self.data_to_mini.resize(n_datas, 0);
+        }
+        if self.sig_stamp.len() < n_sigs {
+            self.sig_stamp.resize(n_sigs, 0);
+            self.sig_to_mini.resize(n_sigs, 0);
+        }
+        self.serial = self.serial.wrapping_add(1);
+        if self.serial == 0 {
+            self.func_stamp.fill(0);
+            self.data_stamp.fill(0);
+            self.sig_stamp.fill(0);
+            self.helper_stamp.fill(0);
+            self.serial = 1;
+        }
+        self.mini_to_orig_func.clear();
+        self.mini_to_orig_data.clear();
+        self.mini_to_orig_sig.clear();
+        self.helpers.clear();
+        self.serial
+    }
+}
+
+thread_local! {
+    static HOT_OPT_SCRATCH: RefCell<HotOptScratch> = const { RefCell::new(HotOptScratch::new()) };
+}
+
+fn clone_const_data_for_mini(data: &Data) -> Data {
+    let init = if !data.mutable && !data.tls {
+        match &data.init {
+            Some(DataInit::Bytes { bytes, relocs }) if relocs.is_empty() && bytes.len() <= MAX_CONST_DATA_CLONE_BYTES => {
+                Some(DataInit::Bytes {
+                    bytes: bytes.clone(),
+                    relocs: Vec::new(),
+                })
+            }
+            Some(DataInit::Zeros(n)) => Some(DataInit::Zeros(*n)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let linkage = if init.is_some() { data.linkage } else { Linkage::Import };
+    Data {
+        name: data.name.clone(),
+        linkage,
+        visibility: data.visibility,
+        align: data.align,
+        mutable: data.mutable,
+        tls: data.tls,
+        section: data.section.clone(),
+        init,
+    }
+}
+
+pub(crate) fn optimize_hot_function_isolated(
+    module: &Module,
+    tiers: &[FunctionTier],
+    orig_idx: usize,
+    verify: bool,
+) -> Result<Body, VerifyError> {
+    HOT_OPT_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let n_funcs = module.funcs.len();
+        let n_datas = module.datas.len();
+        let n_sigs = module.sigs.len();
+        let serial = sc.reset(n_funcs, n_datas, n_sigs);
+
+        sc.helper_stamp[orig_idx] = serial;
+        sc.helpers.push(orig_idx);
+
+        let mut scan_pos = 0usize;
+        let mut helper_insts = 0usize;
+        while scan_pos < sc.helpers.len() && sc.helpers.len() <= MAX_INLINE_HELPERS {
+            let cur_idx = sc.helpers[scan_pos];
+            scan_pos += 1;
+            let Some(body) = &module.funcs[cur_idx].body else {
+                continue;
+            };
             for inst in &body.insts {
-                match *inst {
+                let target = match *inst {
+                    InstData::Call {
+                        callee: Callee::Direct(id),
+                        ..
+                    }
+                    | InstData::TailCall {
+                        callee: Callee::Direct(id),
+                        ..
+                    }
+                    | InstData::Invoke {
+                        callee: Callee::Direct(id),
+                        ..
+                    } => id.index(),
+                    _ => continue,
+                };
+                if target >= n_funcs || sc.helper_stamp[target] == serial {
+                    continue;
+                }
+                let callee = &module.funcs[target];
+                let Some(cbody) = &callee.body else {
+                    continue;
+                };
+                if callee.cold || is_cold_or_glue_symbol(&callee.name) || callee.inline == InlineHint::Never {
+                    continue;
+                }
+                let clen = cbody.insts.len();
+                let eligible = callee.inline == InlineHint::Always
+                    || (callee.inline == InlineHint::Hint && clen <= 64)
+                    || (tiers.get(target).copied() == Some(FunctionTier::Hot) && clen <= 128);
+                if eligible && helper_insts + clen <= MAX_INLINE_HELPER_TOTAL_INSTS {
+                    sc.helper_stamp[target] = serial;
+                    sc.helpers.push(target);
+                    helper_insts += clen;
+                    if sc.helpers.len() > MAX_INLINE_HELPERS {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut mini_funcs: Vec<Function> = Vec::with_capacity(sc.helpers.len() + 16);
+        let mut mini_datas: Vec<Data> = Vec::new();
+        let mut mini_sigs: Vec<Signature> = Vec::new();
+
+        for i in 0..sc.helpers.len() {
+            let fi = sc.helpers[i];
+            let mini_id = mini_funcs.len() as u32;
+            sc.func_stamp[fi] = serial;
+            sc.func_to_mini[fi] = mini_id;
+            sc.mini_to_orig_func.push(fi as u32);
+            let mut cloned = module.funcs[fi].clone();
+            cloned.linkage = Linkage::Export;
+            mini_funcs.push(cloned);
+        }
+
+        let defined_count = mini_funcs.len();
+        for mi in 0..defined_count {
+            let mut body = mini_funcs[mi].body.take().expect("defined mini body");
+            for inst in &mut body.insts {
+                match inst {
+                    InstData::FuncAddr { func } => {
+                        let fi = func.index();
+                        let mapped = if sc.func_stamp[fi] == serial {
+                            sc.func_to_mini[fi]
+                        } else {
+                            let id = mini_funcs.len() as u32;
+                            sc.func_stamp[fi] = serial;
+                            sc.func_to_mini[fi] = id;
+                            sc.mini_to_orig_func.push(fi as u32);
+                            let f = &module.funcs[fi];
+                            mini_funcs.push(Function {
+                                name: f.name.clone(),
+                                linkage: Linkage::Import,
+                                visibility: f.visibility,
+                                sig: f.sig.clone(),
+                                body: None,
+                                cold: f.cold,
+                                inline: f.inline,
+                                target_features: f.target_features,
+                            });
+                            id
+                        };
+                        *func = FuncId::new(mapped as usize);
+                    }
+                    InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                        Callee::Direct(func) => {
+                            let fi = func.index();
+                            let mapped = if sc.func_stamp[fi] == serial {
+                                sc.func_to_mini[fi]
+                            } else {
+                                let id = mini_funcs.len() as u32;
+                                sc.func_stamp[fi] = serial;
+                                sc.func_to_mini[fi] = id;
+                                sc.mini_to_orig_func.push(fi as u32);
+                                let f = &module.funcs[fi];
+                                mini_funcs.push(Function {
+                                    name: f.name.clone(),
+                                    linkage: Linkage::Import,
+                                    visibility: f.visibility,
+                                    sig: f.sig.clone(),
+                                    body: None,
+                                    cold: f.cold,
+                                    inline: f.inline,
+                                    target_features: f.target_features,
+                                });
+                                id
+                            };
+                            *func = FuncId::new(mapped as usize);
+                        }
+                        Callee::Indirect(sig) => {
+                            let si = sig.index();
+                            let mapped = if sc.sig_stamp[si] == serial {
+                                sc.sig_to_mini[si]
+                            } else {
+                                let id = mini_sigs.len() as u32;
+                                sc.sig_stamp[si] = serial;
+                                sc.sig_to_mini[si] = id;
+                                sc.mini_to_orig_sig.push(si as u32);
+                                mini_sigs.push(module.sigs[si].clone());
+                                id
+                            };
+                            *sig = SigId::new(mapped as usize);
+                        }
+                    },
                     InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
                         let di = data.index();
-                        if di < data_count && !used_datas[di] {
-                            used_datas[di] = true;
-                            data_queue.push(di);
-                        }
+                        let mapped = if sc.data_stamp[di] == serial {
+                            sc.data_to_mini[di]
+                        } else {
+                            let id = mini_datas.len() as u32;
+                            sc.data_stamp[di] = serial;
+                            sc.data_to_mini[di] = id;
+                            sc.mini_to_orig_data.push(di as u32);
+                            mini_datas.push(clone_const_data_for_mini(&module.datas[di]));
+                            id
+                        };
+                        *data = DataId::new(mapped as usize);
                     }
                     _ => {}
                 }
             }
-            let mut cloned = func.clone();
-            if cloned.linkage == Linkage::Local {
-                cloned.linkage = Linkage::Export;
-            }
-            funcs.push(cloned);
-        } else {
-            funcs.push(Function {
-                name: func.name.clone(),
-                linkage: Linkage::Import,
-                visibility: func.visibility,
-                sig: func.sig.clone(),
-                body: None,
-                cold: func.cold,
-                inline: func.inline,
-                target_features: func.target_features,
-            });
+            mini_funcs[mi].body = Some(body);
         }
-    }
-    while let Some(di) = data_queue.pop() {
-        let data = &module.datas[di];
-        match &data.init {
-            Some(DataInit::Alias(target)) => {
-                let ti = target.index();
-                if ti < data_count && !used_datas[ti] {
-                    used_datas[ti] = true;
-                    data_queue.push(ti);
+
+        let mut mini = Module {
+            sigs: mini_sigs,
+            funcs: mini_funcs,
+            datas: mini_datas,
+        };
+        nanorust_opt::optimize_with_profile(&mut mini, nanorust_opt::OptProfile::Speed);
+        if verify {
+            verify_module(&mini)?;
+        }
+
+        let mut opt_body = mini.funcs[0].body.take().expect("root hot body");
+        for inst in &mut opt_body.insts {
+            match inst {
+                InstData::FuncAddr { func } => {
+                    *func = FuncId::new(sc.mini_to_orig_func[func.index()] as usize);
                 }
-            }
-            Some(DataInit::Bytes { relocs, .. }) => {
-                for reloc in relocs {
-                    if let SymbolRef::Data(d) = reloc.target {
-                        let ti = d.index();
-                        if ti < data_count && !used_datas[ti] {
-                            used_datas[ti] = true;
-                            data_queue.push(ti);
-                        }
+                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                    Callee::Direct(func) => {
+                        *func = FuncId::new(sc.mini_to_orig_func[func.index()] as usize);
                     }
+                    Callee::Indirect(sig) => {
+                        *sig = SigId::new(sc.mini_to_orig_sig[sig.index()] as usize);
+                    }
+                },
+                InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
+                    *data = DataId::new(sc.mini_to_orig_data[data.index()] as usize);
                 }
+                _ => {}
             }
-            _ => {}
         }
+        Ok(opt_body)
+    })
+}
+
+pub(crate) fn build_hot_codegen_module(module: &Module, mut hot_bodies: Vec<Option<Body>>) -> Module {
+    let mut funcs = Vec::with_capacity(module.funcs.len());
+    for (idx, func) in module.funcs.iter().enumerate() {
+        let body = hot_bodies.get_mut(idx).and_then(Option::take);
+        funcs.push(Function {
+            name: func.name.clone(),
+            linkage: func.linkage,
+            visibility: func.visibility,
+            sig: func.sig.clone(),
+            body,
+            cold: func.cold,
+            inline: func.inline,
+            target_features: func.target_features,
+        });
     }
-    let mut datas = Vec::with_capacity(data_count);
-    for (idx, data) in module.datas.iter().enumerate() {
-        if used_datas[idx] {
-            datas.push(data.clone());
-        } else {
-            datas.push(nanorust_ir::Data {
-                name: data.name.clone(),
-                linkage: Linkage::Import,
-                visibility: data.visibility,
-                align: data.align,
-                mutable: data.mutable,
-                tls: data.tls,
-                section: data.section.clone(),
-                init: None,
-            });
-        }
+    let mut datas = Vec::with_capacity(module.datas.len());
+    for data in &module.datas {
+        let init = data.init.as_ref().map(|_| DataInit::Zeros(0));
+        datas.push(Data {
+            name: data.name.clone(),
+            linkage: data.linkage,
+            visibility: data.visibility,
+            align: data.align,
+            mutable: data.mutable,
+            tls: data.tls,
+            section: data.section.clone(),
+            init,
+        });
     }
-    let _ = DataId::new(0);
     Module {
         sigs: module.sigs.clone(),
         funcs,

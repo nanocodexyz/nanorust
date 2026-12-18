@@ -45,6 +45,12 @@ impl Lower<'_> {
         if self.try_lower_avx2_inst(inst)? {
             return Ok(());
         }
+        if self.try_lower_muladd_row(inst)? {
+            return Ok(());
+        }
+        if self.try_lower_ifma_batch(inst)? {
+            return Ok(());
+        }
         let data = self.body.insts[inst.index()];
         match data {
             InstData::Iconst { .. }

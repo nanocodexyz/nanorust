@@ -276,8 +276,8 @@ struct CompiledSlab {
     funcs: Vec<SlabFunc>,
 }
 
-const SLAB_POOL_MAX: usize = 2;
-const SLAB_RETAIN_BYTES_MAX: usize = 24 * 1024 * 1024;
+const SLAB_POOL_MAX: usize = 8;
+const SLAB_RETAIN_BYTES_MAX: usize = 32 * 1024 * 1024;
 const OBJECT_SCRATCH_MAX_SECTIONS: usize = 32768;
 const SLAB_NONE: (u16, u32) = (u16::MAX, 0);
 
@@ -1491,8 +1491,10 @@ fn generate_slabs_auto_threads(
     let first_error: Mutex<Option<(usize, BackendError)>> = Mutex::new(None);
     let defined_slice = defined.as_slice();
 
+    let per_worker_hint = (defined_slice.len() / workers).max(16);
     let run_worker = |worker_id: usize, keep_local: bool| {
         let mut slab = take_worker_slab(keep_local);
+        slab.reserve_hint(per_worker_hint);
         with_worker_generator(target, worker_id, keep_local, |generator| {
             let compile_range = |generator: &mut Generator, slab: &mut CompiledSlab, start: usize, stop: usize| {
                 for &(index_u32, _) in &defined_slice[start..stop] {
@@ -1563,6 +1565,75 @@ fn generate_slabs_auto_threads(
     Ok((slabs, map))
 }
 
+fn optimize_hot_functions_parallel(
+    module: &Module,
+    tiers: &[FunctionTier],
+    threads: usize,
+    verify: bool,
+) -> Result<Option<Module>, BackendError> {
+    let count = module.funcs.len();
+    let mut work: Vec<(u32, u32)> = Vec::new();
+    for (idx, func) in module.funcs.iter().enumerate() {
+        if tiers.get(idx).copied() == Some(FunctionTier::Hot)
+            && let Some(body) = &func.body
+        {
+            let weight = (body.insts.len() + body.blocks.len()).max(1) as u32;
+            work.push((idx as u32, weight));
+        }
+    }
+    if work.is_empty() {
+        return Ok(None);
+    }
+    let bodies: Vec<Option<nanorust_ir::Body>> = if threads <= 1 || work.len() == 1 {
+        let mut out: Vec<Option<nanorust_ir::Body>> = vec![None; count];
+        for &(idx_u32, _) in &work {
+            let idx = idx_u32 as usize;
+            let opt_body = tier::optimize_hot_function_isolated(module, tiers, idx, verify).map_err(BackendError::Verify)?;
+            out[idx] = Some(opt_body);
+        }
+        out
+    } else {
+        work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let workers = threads.min(work.len());
+        let next = PaddedAtomic {
+            value: AtomicUsize::new(0),
+        };
+        let slots = DisjointSlots::<nanorust_ir::Body>::new(count);
+        let first_err_idx = AtomicUsize::new(usize::MAX);
+        let first_error: Mutex<Option<(usize, VerifyError)>> = Mutex::new(None);
+        let work_slice = work.as_slice();
+        let run_worker = |_worker_id: usize, _keep_local: bool| {
+            loop {
+                let pos = next.value.fetch_add(1, Ordering::Relaxed);
+                if pos >= work_slice.len() {
+                    break;
+                }
+                let idx = work_slice[pos].0 as usize;
+                if idx > first_err_idx.load(Ordering::Relaxed) {
+                    continue;
+                }
+                match tier::optimize_hot_function_isolated(module, tiers, idx, verify) {
+                    Ok(opt_body) => slots.write(idx, opt_body),
+                    Err(err) => {
+                        first_err_idx.fetch_min(idx, Ordering::Relaxed);
+                        let mut guard = first_error.lock().expect("hot opt error lock");
+                        match &*guard {
+                            Some((best, _)) if *best <= idx => {}
+                            _ => *guard = Some((idx, err)),
+                        }
+                    }
+                }
+            }
+        };
+        worker_pool().run_scoped(workers, &run_worker);
+        if let Some((_, err)) = first_error.into_inner().expect("hot opt error lock") {
+            return Err(BackendError::Verify(err));
+        }
+        slots.into_vec()
+    };
+    Ok(Some(tier::build_hot_codegen_module(module, bodies)))
+}
+
 fn compile_module_auto_mode(
     module: &Module,
     target: Target,
@@ -1584,27 +1655,7 @@ fn compile_module_auto_mode(
     let tiers = classify_module_tiers(module);
     let summary = summarize_tiers(module, &tiers);
     let hot_module = if summary.hot_funcs > 0 {
-        let mut hm = tier::build_hot_sub_module(module, &tiers);
-        let plan = dedup::dedup_before_opt(&mut hm);
-        if threads > 1 {
-            nanorust_opt::optimize_threads_marked_with_profile(&mut hm, threads, nanorust_opt::OptProfile::Speed, &mut || {});
-        } else {
-            nanorust_opt::optimize_with_profile(&mut hm, nanorust_opt::OptProfile::Speed);
-        }
-        dedup::restore_after_opt(&mut hm, plan);
-        for (idx, func) in hm.funcs.iter_mut().enumerate() {
-            if func.body.is_some() && idx < module.funcs.len() {
-                func.linkage = module.funcs[idx].linkage;
-            }
-        }
-        if verify {
-            if threads > 1 {
-                nanorust_ir::verify_module_threads(&hm, threads).map_err(BackendError::Verify)?;
-            } else {
-                verify_module(&hm).map_err(BackendError::Verify)?;
-            }
-        }
-        Some(hm)
+        optimize_hot_functions_parallel(module, &tiers, threads, verify)?
     } else {
         None
     };
@@ -1693,43 +1744,93 @@ pub fn generate_functions_auto_threads(
     let tiers = classify_module_tiers(module);
     let summary = summarize_tiers(module, &tiers);
     let hot_module = if summary.hot_funcs > 0 {
-        let mut hm = tier::build_hot_sub_module(module, &tiers);
-        let plan = dedup::dedup_before_opt(&mut hm);
-        if threads > 1 {
-            nanorust_opt::optimize_threads_marked_with_profile(&mut hm, threads, nanorust_opt::OptProfile::Speed, &mut || {});
-        } else {
-            nanorust_opt::optimize_with_profile(&mut hm, nanorust_opt::OptProfile::Speed);
-        }
-        dedup::restore_after_opt(&mut hm, plan);
-        for (idx, func) in hm.funcs.iter_mut().enumerate() {
-            if func.body.is_some() && idx < module.funcs.len() {
-                func.linkage = module.funcs[idx].linkage;
-            }
-        }
-        Some(hm)
+        optimize_hot_functions_parallel(module, &tiers, threads, false)?
     } else {
         None
     };
     let count = module.funcs.len();
-    let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(count);
-    with_local_generator(target, |generator| {
-        for (index, function) in module.funcs.iter().enumerate() {
-            if function.body.is_none() {
-                compiled.push(None);
-                continue;
+    if threads <= 1 || count <= 1 {
+        let mut compiled: Vec<Option<CompiledFunction>> = Vec::with_capacity(count);
+        return with_local_generator(target, |generator| {
+            for (index, function) in module.funcs.iter().enumerate() {
+                if function.body.is_none() {
+                    compiled.push(None);
+                    continue;
+                }
+                let tier = tiers[index];
+                let (src_mod, fn_opt) = match (tier, hot_module.as_ref()) {
+                    (FunctionTier::Hot, Some(hm)) => (hm, OptLevel::Speed),
+                    (FunctionTier::Hot, None) => (module, OptLevel::Speed),
+                    (FunctionTier::Fast, _) => (module, OptLevel::None),
+                };
+                let code = generator.compile_function(src_mod, FuncId::new(index), fn_opt)?;
+                check_code(&function.name, &code)?;
+                compiled.push(Some(code));
             }
+            Ok(compiled)
+        });
+    }
+    let mut defined: Vec<(u32, u32)> = Vec::with_capacity(count);
+    for (index, function) in module.funcs.iter().enumerate() {
+        if let Some(body) = &function.body {
             let tier = tiers[index];
-            let (src_mod, fn_opt) = match (tier, hot_module.as_ref()) {
-                (FunctionTier::Hot, Some(hm)) => (hm, OptLevel::Speed),
-                (FunctionTier::Hot, None) => (module, OptLevel::Speed),
-                (FunctionTier::Fast, _) => (module, OptLevel::None),
-            };
-            let code = generator.compile_function(src_mod, FuncId::new(index), fn_opt)?;
-            check_code(&function.name, &code)?;
-            compiled.push(Some(code));
+            let base = (body.insts.len() + body.blocks.len()).max(1) as u32;
+            let weight = if tier == FunctionTier::Hot { base.saturating_mul(8) } else { base };
+            defined.push((index as u32, weight));
         }
-        Ok(compiled)
-    })
+    }
+    if defined.is_empty() {
+        return Ok(vec![None; count]);
+    }
+    defined.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let workers = threads.min(defined.len());
+    let next = PaddedAtomic {
+        value: AtomicUsize::new(0),
+    };
+    let slots = DisjointSlots::<CompiledFunction>::new(count);
+    let first_err_idx = AtomicUsize::new(usize::MAX);
+    let first_error: Mutex<Option<(usize, BackendError)>> = Mutex::new(None);
+    let defined_slice = defined.as_slice();
+    let hm_ref = hot_module.as_ref();
+    let run_worker = |worker_id: usize, keep_local: bool| {
+        with_worker_generator(target, worker_id, keep_local, |generator| {
+            loop {
+                let pos = next.value.fetch_add(1, Ordering::Relaxed);
+                if pos >= defined_slice.len() {
+                    break;
+                }
+                let index = defined_slice[pos].0 as usize;
+                if index > first_err_idx.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let tier = tiers[index];
+                let (src_mod, fn_opt) = match (tier, hm_ref) {
+                    (FunctionTier::Hot, Some(hm)) => (hm, OptLevel::Speed),
+                    (FunctionTier::Hot, None) => (module, OptLevel::Speed),
+                    (FunctionTier::Fast, _) => (module, OptLevel::None),
+                };
+                match generator.compile_function(src_mod, FuncId::new(index), fn_opt).and_then(|code| {
+                    check_code(&module.funcs[index].name, &code)?;
+                    Ok(code)
+                }) {
+                    Ok(code) => slots.write(index, code),
+                    Err(error) => {
+                        first_err_idx.fetch_min(index, Ordering::Relaxed);
+                        let mut slot = first_error.lock().expect("backend error lock");
+                        match &*slot {
+                            Some((best, _)) if *best <= index => {}
+                            _ => *slot = Some((index, error)),
+                        }
+                    }
+                }
+            }
+        });
+    };
+    worker_pool().run_scoped(workers, &run_worker);
+    if let Some((_, error)) = first_error.into_inner().expect("backend error lock") {
+        return Err(error);
+    }
+    Ok(slots.into_vec())
 }
 
 fn custom_section_is_zero_fill(target: Target, name: &str) -> bool {
@@ -1805,7 +1906,7 @@ fn compile_module_precompiled_mode(
     precompiled: &BTreeMap<String, Precompiled>,
     verify: bool,
 ) -> Result<Vec<u8>, BackendError> {
-    if auto_tier() && matches!(opt, OptLevel::None | OptLevel::Speed) {
+    if auto_tier() && matches!(opt, OptLevel::None | OptLevel::Template | OptLevel::Speed) {
         return compile_module_auto_mode(module, target, precompiled, 1, verify);
     }
     let opt = effective_opt(opt);
@@ -1980,8 +2081,10 @@ fn generate_slabs_threads(module: &Module, target: Target, opt: OptLevel, thread
     let first_error: Mutex<Option<(usize, BackendError)>> = Mutex::new(None);
     let defined_slice = defined.as_slice();
 
+    let per_worker_hint = (defined_slice.len() / workers).max(16);
     let run_worker = |worker_id: usize, keep_local: bool| {
         let mut slab = take_worker_slab(keep_local);
+        slab.reserve_hint(per_worker_hint);
         with_worker_generator(target, worker_id, keep_local, |generator| {
             let compile_range = |generator: &mut Generator, slab: &mut CompiledSlab, start: usize, stop: usize| {
                 for &(index_u32, _) in &defined_slice[start..stop] {
@@ -2125,7 +2228,7 @@ fn compile_module_threads_mode(
     verify: bool,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(threads >= 1);
-    if auto_tier() && matches!(opt, OptLevel::None | OptLevel::Speed) {
+    if auto_tier() && matches!(opt, OptLevel::None | OptLevel::Template | OptLevel::Speed) {
         return compile_module_auto_mode(module, target, precompiled, threads, verify);
     }
     let opt = effective_opt(opt);
@@ -2266,7 +2369,7 @@ pub fn compile_module_in_place(
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(threads >= 1);
-    if auto_tier() && matches!(opt, OptLevel::None | OptLevel::Speed) {
+    if auto_tier() && matches!(opt, OptLevel::None | OptLevel::Template | OptLevel::Speed) {
         return compile_module_auto_mode(module, target, precompiled, threads, verify);
     }
     let opt = effective_opt(opt);
@@ -2400,7 +2503,7 @@ pub fn generate_functions_threads(
     threads: usize,
 ) -> Result<Vec<Option<CompiledFunction>>, BackendError> {
     assert!(threads >= 1);
-    if auto_tier() && matches!(opt, OptLevel::None | OptLevel::Speed) {
+    if auto_tier() && matches!(opt, OptLevel::None | OptLevel::Template | OptLevel::Speed) {
         return generate_functions_auto_threads(module, target, threads);
     }
     let count = module.funcs.len();
@@ -3834,6 +3937,15 @@ fn run_object_icf(
     true
 }
 
+#[derive(Clone, Copy)]
+enum BorrowedSrc {
+    None,
+    Compiled(usize),
+    Data(usize),
+    Stub,
+    Precompiled(usize),
+}
+
 struct ObjectScratch {
     object: Option<Object>,
     func_symbols: Vec<Option<SymbolId>>,
@@ -3848,6 +3960,7 @@ struct ObjectScratch {
     matched: Vec<Option<SymbolId>>,
     extern_symbols: Vec<SymbolId>,
     personalities: Vec<Option<SymbolId>>,
+    borrowed_src: Vec<BorrowedSrc>,
     externs: FlatExternTable,
     icf: IcfScratch,
 }
@@ -3868,6 +3981,7 @@ impl ObjectScratch {
             matched: Vec::new(),
             extern_symbols: Vec::new(),
             personalities: Vec::new(),
+            borrowed_src: Vec::new(),
             externs: FlatExternTable::new(),
             icf: IcfScratch::new(),
         }
@@ -3966,20 +4080,6 @@ fn write_object_with_scratch(
     let icf_scanned = if enable_icf {
         run_object_icf(&mut scratch.icf, data_order, module, target, &compiled, precompiled)
     } else {
-        let n_funcs = module.funcs.len();
-        let n_datas = module.datas.len();
-        scratch.icf.func_alias.clear();
-        scratch.icf.func_alias.reserve(n_funcs);
-        for i in 0..n_funcs {
-            scratch.icf.func_alias.push(i as u32);
-        }
-        scratch.icf.data_alias.clear();
-        scratch.icf.data_alias.reserve(n_datas);
-        for i in 0..n_datas {
-            scratch.icf.data_alias.push(i as u32);
-        }
-        scratch.icf.func_stub.clear();
-        scratch.icf.func_stub.resize(n_funcs, ICF_EMPTY);
         scratch.icf.externs.clear();
         false
     };
@@ -4015,16 +4115,12 @@ fn write_object_with_scratch(
     let mut precompiled_symbols: BTreeMap<&str, SymbolId> = BTreeMap::new();
     let mut any_cfi = false;
     let mut any_relocs = false;
-    #[derive(Clone, Copy)]
-    enum BorrowedSrc {
-        None,
-        Compiled(usize),
-        Data(usize),
-        Stub,
-        Precompiled(usize),
-    }
     let borrow_elf = is_elf && !merged;
-    let mut borrowed_src: Vec<BorrowedSrc> = if borrow_elf { Vec::with_capacity(section_cap) } else { Vec::new() };
+    let borrowed_src = &mut scratch.borrowed_src;
+    borrowed_src.clear();
+    if borrow_elf && borrowed_src.capacity() < section_cap {
+        borrowed_src.reserve(section_cap);
+    }
 
     if merged {
         let mut text_section: Option<SectionId> = None;
@@ -4034,12 +4130,12 @@ fn write_object_with_scratch(
         scratch.copy_jobs.clear();
         scratch.copy_jobs.reserve(module.funcs.len());
         for (index, function) in module.funcs.iter().enumerate() {
-            if scratch.icf.func_alias[index] as usize != index {
+            if enable_icf && scratch.icf.func_alias[index] as usize != index {
                 scratch.func_symbols.push(None);
                 scratch.func_sections.push(None);
                 continue;
             }
-            if scratch.icf.func_stub[index] != ICF_EMPTY {
+            if enable_icf && scratch.icf.func_stub[index] != ICF_EMPTY {
                 let align = compiled.get(index).map_or(stub_align, |code| stub_align.max(code.align()));
                 if !align.is_power_of_two() || align > FUNCTION_ALIGN_BYTES_MAX {
                     return Err(BackendError::BadCode {
@@ -4275,12 +4371,12 @@ fn write_object_with_scratch(
         }
     } else {
         for (index, function) in module.funcs.iter().enumerate() {
-            if scratch.icf.func_alias[index] as usize != index {
+            if enable_icf && scratch.icf.func_alias[index] as usize != index {
                 scratch.func_symbols.push(None);
                 scratch.func_sections.push(None);
                 continue;
             }
-            if scratch.icf.func_stub[index] != ICF_EMPTY {
+            if enable_icf && scratch.icf.func_stub[index] != ICF_EMPTY {
                 let align = compiled.get(index).map_or(stub_align, |code| stub_align.max(code.align()));
                 if !align.is_power_of_two() || align > FUNCTION_ALIGN_BYTES_MAX {
                     return Err(BackendError::BadCode {
@@ -4436,7 +4532,7 @@ fn write_object_with_scratch(
     let mut has_data_aliases = false;
     for &index in data_order.iter() {
         let data = &module.datas[index];
-        if scratch.icf.data_alias[index] as usize != index {
+        if enable_icf && scratch.icf.data_alias[index] as usize != index {
             continue;
         }
         let kind = if data.tls { SymbolKind::Tls } else { SymbolKind::Data };
@@ -4556,7 +4652,11 @@ fn write_object_with_scratch(
                 continue;
             }
             let target = module.resolve_data_alias(nanorust_ir::DataId::new(index));
-            let canon = scratch.icf.data_alias[target.index()] as usize;
+            let canon = if enable_icf {
+                scratch.icf.data_alias[target.index()] as usize
+            } else {
+                target.index()
+            };
             let Some((section, offset)) = scratch.data_sections[canon] else {
                 continue;
             };
@@ -4572,7 +4672,7 @@ fn write_object_with_scratch(
     scratch.externs.clear();
     if (any_relocs || any_cfi) && (!icf_scanned || !scratch.icf.externs.is_empty() || !precompiled_sections.is_empty()) {
         for index in 0..compiled.len() {
-            if scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY {
+            if enable_icf && (scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY) {
                 continue;
             }
             let Some(code) = compiled.get(index) else {
@@ -4681,7 +4781,7 @@ fn write_object_with_scratch(
             let Some((section, base, _)) = scratch.func_sections[index] else {
                 continue;
             };
-            let stub_rep = scratch.icf.func_stub[index];
+            let stub_rep = if enable_icf { scratch.icf.func_stub[index] } else { ICF_EMPTY };
             if stub_rep != ICF_EMPTY {
                 let rep = stub_rep as usize;
                 if local_branches {
@@ -4803,8 +4903,12 @@ fn write_object_with_scratch(
                 if matches!(reloc_kind, RelocKind::X86Plt32 | RelocKind::A64Call26 | RelocKind::A64Jump26)
                     && let TargetRef::Symbol(SymbolRef::Func(raw_callee)) = reloc_target
                 {
-                    let alias = scratch.icf.func_alias[raw_callee.index()] as usize;
-                    let stub_rep = scratch.icf.func_stub[alias];
+                    let alias = if enable_icf {
+                        scratch.icf.func_alias[raw_callee.index()] as usize
+                    } else {
+                        raw_callee.index()
+                    };
+                    let stub_rep = if enable_icf { scratch.icf.func_stub[alias] } else { ICF_EMPTY };
                     if stub_rep != ICF_EMPTY && module.funcs[alias].linkage != Linkage::Weak {
                         let rep = stub_rep as usize;
                         if merged
@@ -4852,7 +4956,11 @@ fn write_object_with_scratch(
                     && local_branches
                     && matches!(reloc_kind, RelocKind::X86Plt32 | RelocKind::Pc32)
                     && let TargetRef::Symbol(SymbolRef::Func(callee)) = reloc_target
-                    && let callee = FuncId(scratch.icf.func_alias[callee.index()])
+                    && let callee = if enable_icf {
+                        FuncId(scratch.icf.func_alias[callee.index()])
+                    } else {
+                        callee
+                    }
                     && module.funcs[callee.index()].linkage == Linkage::Local
                     && let Some((callee_section, callee_base, _)) = scratch.func_sections[callee.index()]
                     && callee_section == section
@@ -4865,7 +4973,11 @@ fn write_object_with_scratch(
                 }
                 let (symbol, extra_addend) = match reloc_target {
                     TargetRef::Symbol(target) => {
-                        let mapped = remap_symbol(target, &scratch.icf.func_alias, &scratch.icf.data_alias);
+                        let mapped = if enable_icf {
+                            remap_symbol(target, &scratch.icf.func_alias, &scratch.icf.data_alias)
+                        } else {
+                            target
+                        };
                         let add = match mapped {
                             SymbolRef::Data(d) => scratch.data_sym_addends[d.index()],
                             SymbolRef::Func(_) => 0,
@@ -4892,7 +5004,7 @@ fn write_object_with_scratch(
         scratch.personalities.clear();
         scratch.personalities.reserve(compiled.len());
         for index in 0..compiled.len() {
-            if scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY {
+            if enable_icf && (scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY) {
                 scratch.personalities.push(None);
                 continue;
             }
@@ -4902,7 +5014,11 @@ fn write_object_with_scratch(
                 }
                 code.personality().map(|target| match target {
                     TargetRef::Symbol(target) => {
-                        let mapped = remap_symbol(target, &scratch.icf.func_alias, &scratch.icf.data_alias);
+                        let mapped = if enable_icf {
+                            remap_symbol(target, &scratch.icf.func_alias, &scratch.icf.data_alias)
+                        } else {
+                            target
+                        };
                         resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, mapped)
                     }
                     TargetRef::Extern(name) => scratch.extern_symbols[scratch.externs.get(name).expect("personality extern")],
@@ -4911,7 +5027,7 @@ fn write_object_with_scratch(
             scratch.personalities.push(personality);
         }
         for index in 0..compiled.len() {
-            if scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY {
+            if enable_icf && (scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY) {
                 continue;
             }
             let Some((_, _, code_len)) = scratch.func_sections[index] else {
@@ -4974,7 +5090,11 @@ fn write_object_with_scratch(
         }
         object.section_mut(section).relocations.reserve(relocs.len());
         for reloc in relocs {
-            let mapped = remap_symbol(reloc.target, &scratch.icf.func_alias, &scratch.icf.data_alias);
+            let mapped = if enable_icf {
+                remap_symbol(reloc.target, &scratch.icf.func_alias, &scratch.icf.data_alias)
+            } else {
+                reloc.target
+            };
             let extra_addend = match mapped {
                 SymbolRef::Data(d) => scratch.data_sym_addends[d.index()],
                 SymbolRef::Func(_) => 0,

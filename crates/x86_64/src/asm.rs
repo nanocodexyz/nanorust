@@ -899,6 +899,72 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let p = width.reg_prefix();
             write!(f, "{} k{}, {p}{}, {p}{}", op.name(), dst_k & 7, src1.number(), src2.number())
         }
+        Inst::EvexCmpMaskRM {
+            op,
+            width,
+            dst_k,
+            src1,
+            src2,
+        } => {
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{} k{}, {p}{}, {m}", op.name(), dst_k & 7, src1.number())
+        }
+        Inst::EvexCmpImmRR {
+            unsigned,
+            width,
+            dst_k,
+            src1,
+            src2,
+            imm,
+        } => {
+            let name = if unsigned { "vpcmpub" } else { "vpcmpb" };
+            let p = width.reg_prefix();
+            write!(f, "{name} k{}, {p}{}, {p}{}, {}", dst_k & 7, src1.number(), src2.number(), imm & 7)
+        }
+        Inst::EvexCmpImmRM {
+            unsigned,
+            width,
+            dst_k,
+            src1,
+            src2,
+            imm,
+        } => {
+            let name = if unsigned { "vpcmpub" } else { "vpcmpb" };
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{name} k{}, {p}{}, {m}, {}", dst_k & 7, src1.number(), imm & 7)
+        }
+        Inst::EvexIfmaRR {
+            op,
+            width,
+            dst,
+            src1,
+            src2,
+        } => {
+            let p = width.reg_prefix();
+            write!(f, "{} {p}{}, {p}{}, {p}{}", op.name(), dst.number(), src1.number(), src2.number())
+        }
+        Inst::EvexIfmaRM {
+            op,
+            width,
+            dst,
+            src1,
+            src2,
+        } => {
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{} {p}{}, {p}{}, {m}", op.name(), dst.number(), src1.number())
+        }
         Inst::KmovQFromK { dst, src_k } => write!(f, "kmovq {}, k{}", gpr(dst, Width::W64), src_k & 7),
         Inst::KortestQ { a_k, b_k } => write!(f, "kortestq k{}, k{}", a_k & 7, b_k & 7),
         Inst::Vzeroupper => write!(f, "vzeroupper"),
