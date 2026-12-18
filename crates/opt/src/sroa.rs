@@ -2,7 +2,8 @@ use crate::alias::{Loc, Memory, Root, borrow_memory, root_of};
 use crate::cfg::Cfg;
 use crate::util::{Repl, borrow_repl, iconst_of, is_pure, new_value, remove_unreachable, zero};
 use nanorust_ir::{
-    BinaryOp, Block, Body, Callee, CastOp, DataId, Inst, InstData, IntCC, Lanes, MemFlags, Module, ParamKind, StackSlot, Type, Value,
+    BinaryOp, Block, Body, Callee, CastOp, DataId, IndexVec, Inst, InstData, IntCC, Lanes, MemFlags, Module, ParamKind, StackSlot, Type,
+    Value,
 };
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
@@ -10,6 +11,8 @@ use std::cell::RefCell;
 pub const FIELDS_PER_SLOT_MAX: usize = 96;
 pub const COPY_BYTES_MAX: u64 = 512;
 pub const VARS_MAX: usize = 6144;
+const COPY_SLOT_BYTES_MIN: u32 = 256;
+const COPY_SLOT_SCALAR_DIVISOR: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Field {
@@ -93,6 +96,10 @@ impl Analysis {
         self.addr_gen[idx] = self.addr_epoch;
         self.addr_val[idx] = entry;
     }
+}
+
+fn copy_slot(size: u32, scalar_bytes: u32) -> bool {
+    size >= COPY_SLOT_BYTES_MIN && scalar_bytes <= size / COPY_SLOT_SCALAR_DIVISOR
 }
 
 fn int_of_size(size: u32) -> Option<Type> {
@@ -1444,10 +1451,28 @@ pub fn run(body: &mut Body) -> bool {
             pre_changed = true;
         }
         let slot_count = body.slots.len();
+        let scalar_bytes: Option<IndexVec<StackSlot, u32>> = (!sc.a.memops.is_empty()).then(|| {
+            sc.a.fields[..slot_count]
+                .iter()
+                .map(|fields| fields.iter().map(|field| field.size).sum())
+                .collect()
+        });
         for slot in 0..slot_count {
             let fields = &mut sc.a.fields[slot];
             if !normalize(fields) || fields.len() > FIELDS_PER_SLOT_MAX {
                 sc.a.escaped[slot] = true;
+            }
+        }
+        if let Some(scalar_bytes) = &scalar_bytes {
+            let a = &mut sc.a;
+            for mi in 0..a.memops.len() {
+                let MemOp::Copy { inst } = a.memops[mi] else { continue };
+                if let Some((slot, _)) = a.addr_of(body.inst_args(inst)[1])
+                    && let slot = StackSlot::new(slot as usize)
+                    && copy_slot(body.slots[slot].size, scalar_bytes[slot])
+                {
+                    a.escaped[slot.index()] = true;
+                }
             }
         }
         {

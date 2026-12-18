@@ -959,13 +959,16 @@ fn late(
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
         }
-        if !body.slots.is_empty()
+        let late_fwd = !body.slots.is_empty()
             && (sroa::forward_slot_copies(module, body, noalias, nocapture)
                 | sroa::elide_sret_copies(module, body, sret_val)
                 | sroa::elide_slot_sret_copies(module, func, body)
-                | sroa::coalesce_large_copy_slots(module, func, body))
-        {
+                | sroa::coalesce_large_copy_slots(module, func, body));
+        if late_fwd {
             sroa::forward_slot_copies(module, body, noalias, nocapture);
+        }
+        if (late_fwd || fwd_changed) && !body.slots.is_empty() {
+            step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
         }
         dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
         step_ro(module, body, Pass::Dce, observer, noalias, readonly);
