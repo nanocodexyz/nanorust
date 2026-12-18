@@ -904,7 +904,7 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
         },
         67 => {
             let w = if rng.below(2) == 0 { Width::W64 } else { Width::W32 };
-            match rng.below(4) {
+            match rng.below(12) {
                 0 => Inst::AndnRR {
                     width: w,
                     dst: gpr(rng),
@@ -923,11 +923,59 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                     src: gpr(rng),
                     amount: rng.below(if w == Width::W64 { 64 } else { 32 }) as u8,
                 },
-                _ => Inst::RorxMI {
+                3 => Inst::RorxMI {
                     width: w,
                     dst: gpr(rng),
                     src: mem(rng),
                     amount: rng.below(if w == Width::W64 { 64 } else { 32 }) as u8,
+                },
+                4 => Inst::MulxRR {
+                    width: w,
+                    dst_hi: gpr(rng),
+                    dst_lo: gpr(rng),
+                    src: gpr(rng),
+                },
+                5 => Inst::MulxRM {
+                    width: w,
+                    dst_hi: gpr(rng),
+                    dst_lo: gpr(rng),
+                    src: mem(rng),
+                },
+                6 => Inst::AdcxRR {
+                    width: w,
+                    dst: gpr(rng),
+                    src: gpr(rng),
+                },
+                7 => Inst::AdcxRM {
+                    width: w,
+                    dst: gpr(rng),
+                    src: mem(rng),
+                },
+                8 => Inst::AdoxRR {
+                    width: w,
+                    dst: gpr(rng),
+                    src: gpr(rng),
+                },
+                9 => Inst::AdoxRM {
+                    width: w,
+                    dst: gpr(rng),
+                    src: mem(rng),
+                },
+                10 => Inst::EvexTernlogRR {
+                    qword: rng.chance(1, 2),
+                    width: rng.pick(&EVEX_WIDTHS),
+                    dst: xmm(rng),
+                    src1: xmm(rng),
+                    src2: xmm(rng),
+                    imm: rng.below(256) as u8,
+                },
+                _ => Inst::EvexTernlogRM {
+                    qword: rng.chance(1, 2),
+                    width: rng.pick(&EVEX_WIDTHS),
+                    dst: xmm(rng),
+                    src1: xmm(rng),
+                    src2: mem(rng),
+                    imm: rng.below(256) as u8,
                 },
             }
         }

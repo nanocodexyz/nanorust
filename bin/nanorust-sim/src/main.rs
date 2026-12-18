@@ -4,7 +4,6 @@ mod corpus_mode;
 mod export;
 mod flightsim;
 mod front;
-mod hostsim;
 mod incr;
 mod incr_corpus;
 mod ir;
@@ -17,7 +16,6 @@ mod mirror;
 mod nodesim;
 mod nrx_verify;
 mod programs;
-mod relocsim;
 mod rust;
 mod simd_verify;
 mod smt;
@@ -496,9 +494,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 flightsim::check(seed, &mut stats)?;
                 meetsim::check(seed, &mut stats)?;
                 swarm::check(seed, &mut stats)?;
-                hostsim::check(seed, &mut stats)?;
                 journalsim::check(seed, &mut stats)?;
-                relocsim::check(seed, &mut stats)?;
                 nodesim::check(seed, &mut stats)?;
                 cas_sim::check(seed, &mut stats)?;
             }
@@ -940,10 +936,10 @@ fn main() -> ExitCode {
         return emit(&options, dir);
     }
     if let Some(corpus) = &options.export_corpus {
-        let plugin = options
-            .backend
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("target/release/librustc_codegen_nanorust.so"));
+        let Some(plugin) = options.backend.clone() else {
+            eprintln!("nanorust-sim: --export-corpus requires --backend PATH");
+            return ExitCode::FAILURE;
+        };
         let rustc = options.rustc.clone().unwrap_or_else(|| PathBuf::from("rustc"));
         return export::corpus(corpus, &options.corpus_root, &options.repos, &plugin, &rustc);
     }

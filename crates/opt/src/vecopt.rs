@@ -5191,6 +5191,45 @@ fn match_slp_binop(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, depth: 
     if !vop.legal(lanes) {
         return None;
     }
+    if !lanes.is_float() && vop == VectorOp::And {
+        let all_ones = lanes.lane().mask();
+        let peel_not = |v: Value| -> Option<Value> {
+            match def_data(ctx.body, v)? {
+                InstData::Unary { op: UnaryOp::Bnot, arg } => Some(ctx.body.resolve(arg)),
+                InstData::Binary { op: BinaryOp::Bxor, args } if iconst_of(ctx.body, args[1]).map(|k| k & all_ones) == Some(all_ones) => {
+                    Some(ctx.body.resolve(args[0]))
+                }
+                InstData::Binary { op: BinaryOp::Bxor, args } if iconst_of(ctx.body, args[0]).map(|k| k & all_ones) == Some(all_ones) => {
+                    Some(ctx.body.resolve(args[1]))
+                }
+                _ => None,
+            }
+        };
+        let mut inv = [Value(0); 4];
+        let mut oth = [Value(0); 4];
+        let mut all_not = true;
+        for i in 0..count {
+            if let Some(x) = peel_not(lhs[i]) {
+                inv[i] = x;
+                oth[i] = rhs[i];
+            } else if let Some(x) = peel_not(rhs[i]) {
+                inv[i] = x;
+                oth[i] = lhs[i];
+            } else {
+                all_not = false;
+                break;
+            }
+        }
+        if all_not {
+            let inv_node = match_slp_node(ctx, &inv[..count], lanes, depth + 1)?;
+            let oth_node = match_slp_node(ctx, &oth[..count], lanes, depth + 1)?;
+            return Some(SlpNode::BinOp {
+                op: VectorOp::AndNot,
+                lhs: Box::new(inv_node),
+                rhs: Box::new(oth_node),
+            });
+        }
+    }
     if !lanes.is_float() && vop == VectorOp::Mul {
         let mask = lanes.lane().mask();
         let all_rhs_k = iconst_of(ctx.body, rhs[0])

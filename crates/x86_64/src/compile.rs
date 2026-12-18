@@ -196,6 +196,10 @@ fn reads_flags_minst(inst: &MInst) -> bool {
             | MInst::Cmov { .. }
             | MInst::CmovMem { .. }
             | MInst::Setcc { .. }
+            | MInst::Adcx { .. }
+            | MInst::AdcxMem { .. }
+            | MInst::Adox { .. }
+            | MInst::AdoxMem { .. }
             | MInst::Alu {
                 op: AluOp::Adc | AluOp::Sbb,
                 ..
@@ -1200,6 +1204,12 @@ fn classify_mem_write(
         | MInst::AndnMem { .. }
         | MInst::Rorx { .. }
         | MInst::RorxMem { .. }
+        | MInst::Mulx { .. }
+        | MInst::MulxMem { .. }
+        | MInst::Adcx { .. }
+        | MInst::AdcxMem { .. }
+        | MInst::Adox { .. }
+        | MInst::AdoxMem { .. }
         | MInst::Bswap { .. }
         | MInst::Jmp { .. }
         | MInst::Jcc { .. }
@@ -1256,6 +1266,8 @@ fn classify_mem_write(
         | MInst::EvexAlignD { .. }
         | MInst::EvexFma { .. }
         | MInst::EvexFmaMem { .. }
+        | MInst::EvexTernlog { .. }
+        | MInst::EvexTernlogMem { .. }
         | MInst::EvexCmpMaskToGpr { .. }
         | MInst::EvexTestMask { .. }
         | MInst::Logic { .. }
@@ -1822,7 +1834,7 @@ fn hoist_loop_invariants(
         }
 
         let readonly_loop = !has_any_write && !has_volatile;
-        let mut gpr_budget = if readonly_loop { 6u32 } else { 4u32 };
+        let mut gpr_budget = 6u32;
         let mut ymm_budget = 10u32;
 
         for &b in body {
@@ -1845,6 +1857,11 @@ fn hoist_loop_invariants(
                         dst: Reg::Virtual(d),
                         src: crate::minst::Amode::Label { .. },
                     } if gpr_budget > 0 => (d, false),
+                    MInst::MovImm {
+                        width: Width::W64,
+                        dst: Reg::Virtual(d),
+                        imm,
+                    } if dom_all && gpr_budget > 0 && (imm < i64::from(i32::MIN) || imm > i64::from(u32::MAX)) => (d, false),
                     _ if !dom_all => continue,
                     MInst::Lea {
                         dst: Reg::Virtual(d),
@@ -2368,6 +2385,10 @@ fn inst_reads_memory(inst: &MInst) -> bool {
             | MInst::EvexBroadcastI32x4 { .. }
             | MInst::EvexPackedRM { .. }
             | MInst::EvexFmaMem { .. }
+            | MInst::EvexTernlogMem { .. }
+            | MInst::MulxMem { .. }
+            | MInst::AdcxMem { .. }
+            | MInst::AdoxMem { .. }
             | MInst::Vex256FmaMem { .. }
             | MInst::Vex256VarShiftMem { .. }
             | MInst::AluMem { .. }
@@ -2437,6 +2458,10 @@ fn inst_latency(inst: &MInst) -> u16 {
         | MInst::EvexBroadcastI32x4 { .. }
         | MInst::EvexPackedRM { .. }
         | MInst::EvexFmaMem { .. }
+        | MInst::EvexTernlogMem { .. }
+        | MInst::MulxMem { .. }
+        | MInst::AdcxMem { .. }
+        | MInst::AdoxMem { .. }
         | MInst::AluMem { .. }
         | MInst::SseMem { .. }
         | MInst::ImulMem { .. }
@@ -2467,6 +2492,7 @@ fn inst_latency(inst: &MInst) -> u16 {
         | MInst::EvexTestMask { .. }
         | MInst::Imul { .. }
         | MInst::ImulImm { .. }
+        | MInst::Mulx { .. }
         | MInst::BitScan { .. }
         | MInst::Movmsk { .. }
         | MInst::Pextr { .. }

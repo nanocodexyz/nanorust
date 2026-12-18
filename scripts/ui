@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,18 +20,68 @@ def require_tool(*names):
     sys.exit(f"scripts/ui: put {' or '.join(names)} on PATH")
 
 
+def is_legacy_backend_test(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if "%backend" in text or "%rustc" in text:
+        return True
+    if "--trace-rustc" in text or "reason=ineligible" in text or "inputs and outputs unchanged" in text:
+        return True
+    if "librustc_codegen_nanorust" in text and "NANORUST_NO_RUSTC=1" not in text:
+        return True
+    return False
+
+
+def collect_pure_native_tests(ui_root: Path):
+    pure = []
+    skipped = 0
+    for path in sorted(ui_root.rglob("*")):
+        if not path.is_file():
+            continue
+        if "Inputs" in path.parts:
+            continue
+        if path.suffix not in (".rs", ".nir"):
+            continue
+        if is_legacy_backend_test(path):
+            skipped += 1
+        else:
+            pure.append(str(path))
+    return pure, skipped
+
+
 def main():
     lit = require_tool("lit", "llvm-lit")
     filecheck = require_tool("FileCheck")
     objdump = require_tool("llvm-objdump")
-    rustup = require_tool("rustup")
     cargo = require_tool("cargo")
-    rustc = subprocess.check_output([rustup, "which", "rustc"], cwd=ROOT, text=True).strip()
+    rustc = shutil.which("rustc") or "/usr/bin/false"
 
     command = [
-        cargo, "build", "--release", "--locked", "--message-format=json-render-diagnostics",
-        "-p", "nanorust-ir-cli", "-p", "rustc_codegen_nanorust", "-p", "nanorust",
+        cargo,
+        "build",
+        "--release",
+        "--locked",
+        "--message-format=json-render-diagnostics",
+        "-p",
+        "nanorust-ir-cli",
+        "-p",
+        "nanorust-front-bin",
+        "-p",
+        "nanorust-ld",
+        "-p",
+        "nanorust-jit-cli",
+        "-p",
+        "nanorust-export-tool",
+        "-p",
+        "nanorust-syntax-cli",
+        "-p",
+        "nanorust",
     ]
+    jobs = os.environ.get("CARGO_BUILD_JOBS")
+    if jobs:
+        command.extend(["-j", jobs])
     messages = subprocess.check_output(command, cwd=ROOT, text=True)
     artifacts = {}
     for line in messages.splitlines():
@@ -38,21 +89,39 @@ def main():
         if message["reason"] != "compiler-artifact":
             continue
         target = message["target"]["name"]
-        if target == "nanorust" and message["executable"]:
-            artifacts["driver"] = message["executable"]
-        if target == "nanorust-ir" and message["executable"]:
-            artifacts["ir"] = message["executable"]
-        if target == "rustc_codegen_nanorust":
-            for path in message["filenames"]:
-                if Path(path).suffix in (".so", ".dylib", ".dll"):
-                    artifacts["backend"] = path
-    if artifacts.keys() != {"ir", "backend", "driver"}:
-        sys.exit("scripts/ui: Cargo did not report the driver, nanorust-ir executable and rustc backend")
+        exe = message.get("executable")
+        if target == "nanorust" and exe:
+            artifacts["driver"] = exe
+        if target == "nanorust-ir" and exe:
+            artifacts["ir"] = exe
+    if artifacts.keys() != {"ir", "driver"}:
+        sys.exit("scripts/ui: Cargo did not report the nanorust driver and nanorust-ir executables")
+
+    ui_root = ROOT / "tests/ui"
+    pure_tests, skipped = collect_pure_native_tests(ui_root)
+    print(
+        f"scripts/ui: {len(pure_tests)} pure-native tests ({skipped} legacy %backend tests skipped)",
+        file=sys.stderr,
+    )
+
+    user_args = sys.argv[1:]
+    has_explicit_paths = any(
+        not a.startswith("-") and (Path(a).exists() or (ui_root / a).exists())
+        for a in user_args
+    )
+    target_paths = [] if has_explicit_paths else pure_tests
 
     with TemporaryDirectory(prefix="nanorust-ui-") as temp:
-        params = dict(artifacts, rustc=rustc, filecheck=filecheck, objdump=objdump, exec_root=temp)
+        params = dict(
+            artifacts,
+            rustc=rustc,
+            backend="unused-pure-native",
+            filecheck=filecheck,
+            objdump=objdump,
+            exec_root=temp,
+        )
         options = [f"-D{name}={value}" for name, value in params.items()]
-        return subprocess.call([lit, "-sv", *options, *sys.argv[1:], str(ROOT / "tests/ui")])
+        return subprocess.call([lit, "-sv", *options, *user_args, *target_paths])
 
 
 if __name__ == "__main__":

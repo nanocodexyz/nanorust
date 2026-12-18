@@ -1032,6 +1032,9 @@ impl RegallocScratch {
         }
         std::mem::swap(&mut out.operand_starts, &mut self.operand_starts);
         if self.multi_block && !func.edge_args.is_empty() {
+            if out.spill_slots > 1 {
+                self.coalesce_edge_spill_slots(func, out);
+            }
             self.edge_moves(func, env, out);
         }
         if !out.remat_defs.is_empty() {
@@ -3268,8 +3271,16 @@ impl RegallocScratch {
             };
             let denom = spill_span_denom(eff_len);
             let mut w = uses.saturating_mul(SPILL_WEIGHT_SCALE) / denom;
-            if self.remat_def[vreg] != INST_NONE {
-                w /= 16;
+            let remat = self.remat_def[vreg];
+            if remat != INST_NONE {
+                let rcost = func.insts[remat as usize].remat_cost();
+                if rcost >= 3 && self.vreg_max_depth[vreg] > 0 {
+                    w /= 2;
+                } else if rcost >= 2 && self.vreg_max_depth[vreg] > 0 {
+                    w /= 4;
+                } else {
+                    w /= 16;
+                }
             }
             self.weight[vreg] = if uses > 0 { w.max(1) } else { 0 };
         }
@@ -4051,7 +4062,7 @@ impl RegallocScratch {
                     }
                     let arm_div = distinct_arms.min(64);
                     let inner_div = distinct_arms.min(64);
-                    let call_div = distinct_arms.min(16);
+                    let call_div = distinct_arms.min(64);
                     let merge_thresh = (distinct_arms as usize / 2).max(4);
                     let hdr_w = sbi.loop_weight;
                     for b in 1..block_count {
@@ -4076,7 +4087,9 @@ impl RegallocScratch {
                             self.block_info[b].loop_weight = scaled;
                         }
                         if is_call_blk {
-                            self.block_info[b].save_weight = (hdr_w / call_div).max(2);
+                            let guarded = pe - ps == 1 && self.preds[ps] as usize != s && func.block_edges(self.preds[ps]).len() >= 2;
+                            let div = if guarded { call_div.saturating_mul(4) } else { call_div };
+                            self.block_info[b].save_weight = (hdr_w / div).max(1);
                         } else {
                             self.block_info[b].save_weight = (hdr_w / arm_div).max(4);
                         }
@@ -5392,7 +5405,7 @@ impl RegallocScratch {
                     return None;
                 }
                 hits += 1;
-                if hits > 12 {
+                if hits > 128 {
                     return None;
                 }
                 cost = cost.saturating_add(2 * self.block_save_weight(self.inst_block_of(inst) as usize));
@@ -5429,7 +5442,7 @@ impl RegallocScratch {
                     return None;
                 }
                 hits += 1;
-                if hits > 12 {
+                if hits > 128 {
                     return None;
                 }
                 cost = cost.saturating_add(2 * self.block_save_weight(self.inst_block_of(inst) as usize));
@@ -6123,8 +6136,10 @@ impl RegallocScratch {
                     }
                 }
                 if first_free.is_none() && cold_only {
+                    self.ensure_use_weight(func);
+                    let cold_budget = (self.use_weight[vreg as usize] / 2).max(16);
                     let call_save = self.call_save_cost(func);
-                    if call_save.is_some_and(|cs| cs <= 16) {
+                    if call_save.is_some_and(|cs| cs <= cold_budget) {
                         let mut caller_fallback: Option<PReg> = None;
                         for &preg in order {
                             if !self.call_clobber_set.contains(preg) {
@@ -6138,7 +6153,7 @@ impl RegallocScratch {
                                 && !self.fixed_conflict(preg)
                                 && self.cold_only_clobbers(func, preg)
                                 && let Some(cost) = self.save_cost_with_call(preg, call_save)
-                                && cost <= 16
+                                && cost <= cold_budget
                             {
                                 if !partner_hot_call
                                     && ((self.all_single_range || !self.vreg_union_conflict(partner, preg))
@@ -6254,8 +6269,10 @@ impl RegallocScratch {
                     }
                 }
 
+                self.ensure_use_weight(func);
+                let cold_budget = (self.use_weight[vreg as usize] / 2).max(16);
                 let call_save = self.call_save_cost(func);
-                if call_save.is_some_and(|cs| cs <= 16) {
+                if call_save.is_some_and(|cs| cs <= cold_budget) {
                     for &preg in order {
                         if !self.call_clobber_set.contains(preg) {
                             continue;
@@ -6268,7 +6285,7 @@ impl RegallocScratch {
                             && !self.fixed_conflict(preg)
                             && self.cold_only_clobbers(func, preg)
                             && let Some(cost) = self.save_cost_with_call(preg, call_save)
-                            && cost <= 16
+                            && cost <= cold_budget
                         {
                             self.record_saves(vreg, preg);
                             self.assign(vreg, preg, first_to);
@@ -6351,14 +6368,14 @@ impl RegallocScratch {
         let mut skip_caller = false;
         let no_non_call_clobbers = self.clobber_touched.is_empty();
         let mut saved: Option<(u64, bool, bool, PReg)> = None;
-        let mut best_evict: Option<(u64, u64, bool, PReg, bool, bool)> = None;
+        let mut best_evict: Option<(u64, u64, u32, bool, PReg, bool, bool)> = None;
         for &preg in order {
             let call_clob = self.current_crosses_call && self.call_clobber_set.contains(preg);
             if call_clob && skip_caller {
                 continue;
             }
             let p_idx = preg.index();
-            let limit = best_evict.map_or(own_weight, |(lowest, _, _, _, _, _)| lowest.saturating_add(1));
+            let limit = best_evict.map_or(own_weight, |(lowest, _, _, _, _, _, _)| lowest.saturating_add(1));
             if self.active_end[p_idx] >= from {
                 let owner = self.active_owner[p_idx];
                 if owner == OWNER_TINY || (owner != VREG_NONE && self.weight[owner as usize] >= limit) {
@@ -6391,7 +6408,7 @@ impl RegallocScratch {
                         skip_caller = true;
                         continue;
                     };
-                    let save_budget = own_uses.saturating_mul(2) / 3;
+                    let save_budget = own_uses.saturating_mul(3) / 4;
                     if c_cost >= save_budget {
                         skip_caller = true;
                         continue;
@@ -6464,8 +6481,9 @@ impl RegallocScratch {
             }
             let mut cost = save_penalty;
             let mut raw_cost = save_raw.unwrap_or(0);
+            let mut min_next_use = u32::MAX;
             let mut loop_victim_uses = 0u64;
-            let mut all_remat = true;
+            let mut all_cheap_remat = true;
             let mut evictable = true;
             let check_mod = (from & 1) != 0;
             for idx_v in 0..self.victims.len() {
@@ -6474,12 +6492,41 @@ impl RegallocScratch {
                     evictable = false;
                     break;
                 }
-                cost = cost.saturating_add(self.weight[owner as usize]);
                 let oidx = owner as usize;
-                let owner_remat = self.remat_def[oidx] != INST_NONE;
-                if !owner_remat {
-                    all_remat = false;
+                let owner_remat_inst = self.remat_def[oidx];
+                let owner_remat = owner_remat_inst != INST_NONE;
+                let owner_rcost = if owner_remat {
+                    func.insts[owner_remat_inst as usize].remat_cost()
+                } else {
+                    0
+                };
+                if !owner_remat || (owner_rcost >= 3 && self.vreg_max_depth[oidx] > 0) {
+                    all_cheap_remat = false;
                 }
+                let mut w_owner = self.weight[oidx];
+                if !owner_remat && own_depth > 0 && self.vreg_max_depth[oidx] == own_depth {
+                    if !self.refs_built {
+                        self.ensure_refs(func);
+                    }
+                    let rf = self.refs_start[oidx] as usize;
+                    let rl = self.refs_start[oidx + 1] as usize;
+                    let pos_idx = self.refs[rf..rl].partition_point(|&op| self.operand_positions(op as usize).0 < from);
+                    let nu = if pos_idx < rl - rf {
+                        self.operand_positions(self.refs[rf + pos_idx] as usize).0
+                    } else {
+                        u32::MAX
+                    };
+                    if nu < min_next_use {
+                        min_next_use = nu;
+                    }
+                    let dist = nu.saturating_sub(from);
+                    if dist <= 16 {
+                        w_owner = w_owner.saturating_mul(3) / 2;
+                    } else if dist >= 64 {
+                        w_owner = (w_owner.saturating_mul(3) / 4).max(1);
+                    }
+                }
+                cost = cost.saturating_add(w_owner);
                 if !owner_remat && self.vreg_max_depth[oidx] > 0 {
                     if self.vreg_max_depth[oidx] > own_depth && self.use_weight[oidx] > own_uses {
                         evictable = false;
@@ -6494,7 +6541,11 @@ impl RegallocScratch {
                     }
                 }
                 let owner_raw = if owner_remat {
-                    self.use_weight[oidx] / 4
+                    if owner_rcost >= 3 && self.vreg_max_depth[oidx] > 0 {
+                        self.use_weight[oidx] / 2
+                    } else {
+                        self.use_weight[oidx] / 4
+                    }
                 } else {
                     self.use_weight[oidx]
                 };
@@ -6515,16 +6566,18 @@ impl RegallocScratch {
             }
             if evictable && cost < own_weight {
                 let hinted = hints.contains(&Some(preg));
-                let prefer_clean_remat = all_remat && !clobbered;
-                if best_evict.is_none_or(|(lowest, _, was_hinted, _, was_clob, was_remat)| {
+                let prefer_clean_remat = all_cheap_remat && !clobbered;
+                if best_evict.is_none_or(|(lowest, _, prev_nu, was_hinted, _, was_clob, was_remat)| {
                     let prev_clean = was_remat && !was_clob;
                     if prefer_clean_remat != prev_clean {
                         prefer_clean_remat
                     } else {
-                        cost < lowest || (cost == lowest && hinted && !was_hinted)
+                        cost < lowest
+                            || (cost == lowest && min_next_use > prev_nu)
+                            || (cost == lowest && min_next_use == prev_nu && hinted && !was_hinted)
                     }
                 }) {
-                    best_evict = Some((cost, raw_cost, hinted, preg, clobbered, all_remat));
+                    best_evict = Some((cost, raw_cost, min_next_use, hinted, preg, clobbered, all_cheap_remat));
                     self.best_victims.clear();
                     self.best_victims.extend_from_slice(&self.victims);
                 }
@@ -6532,7 +6585,7 @@ impl RegallocScratch {
         }
         let saved_candidate = saved.map(|(raw_sc, _, _, preg)| (raw_sc, raw_sc.saturating_mul(SPILL_WEIGHT_SCALE) / own_denom, preg));
         match (saved_candidate, best_evict) {
-            (Some((save_raw, save_penalty, save_preg)), Some((evict_cost, evict_raw, _, _, evict_clob, evict_remat)))
+            (Some((save_raw, save_penalty, save_preg)), Some((evict_cost, evict_raw, _, _, _, evict_clob, evict_remat)))
                 if !(evict_remat && !evict_clob) && (save_raw <= evict_raw || save_penalty <= evict_cost) =>
             {
                 self.record_saves(vreg, save_preg);
@@ -6542,7 +6595,7 @@ impl RegallocScratch {
                 self.record_saves(vreg, save_preg);
                 self.assign(vreg, save_preg, first_to);
             }
-            (_, Some((_, _, _, preg, needs_save, _))) => {
+            (_, Some((_, _, _, _, preg, needs_save, _))) => {
                 self.evict_cached(func, out, from);
                 if needs_save {
                     self.record_saves(vreg, preg);
@@ -7467,6 +7520,227 @@ impl RegallocScratch {
                 }
                 self.edge_pending = edge_pending;
                 self.edge_out = edge_out;
+            }
+        }
+    }
+
+    fn coalesce_edge_spill_slots<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
+        let slot_count = out.spill_slots as usize;
+        if slot_count <= 1 {
+            return;
+        }
+        struct EdgeTransfer {
+            term_use: u32,
+            term_end: u32,
+            pairs: Vec<(Option<u32>, Option<u32>)>,
+        }
+        let mut candidates: Vec<(u32, u32)> = Vec::new();
+        let mut edge_transfers: Vec<EdgeTransfer> = Vec::new();
+        for (block_index, block) in func.blocks.iter().enumerate() {
+            let edges = func.block_edges(block_index as u32);
+            if edges.len() != 1 {
+                continue;
+            }
+            let edge = edges[0];
+            let params = func.block_params(edge.block);
+            if params.is_empty() {
+                continue;
+            }
+            let term = block.insts_end - 1;
+            let term_use = use_position(term, block_index as u32);
+            let term_end = self.block_pos[block_index].1;
+            let mut pairs: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+            for (param, arg) in params.iter().zip(func.edge_args_of(&edge)) {
+                let ps = match self.homes[param.index()] {
+                    Home::Spilled { slot } if is_remat_slot(slot).is_none() => Some(slot),
+                    _ => None,
+                };
+                let aslot = match self.homes[arg.index()] {
+                    Home::Spilled { slot } if is_remat_slot(slot).is_none() => Some(slot),
+                    _ => None,
+                };
+                if ps.is_some() || aslot.is_some() {
+                    pairs.push((ps, aslot));
+                }
+                if let (Some(p_s), Some(a_s)) = (ps, aslot)
+                    && p_s != a_s
+                    && self.slot_ends[p_s as usize].0 == self.slot_ends[a_s as usize].0
+                {
+                    candidates.push((a_s, p_s));
+                }
+            }
+            if !pairs.is_empty() {
+                edge_transfers.push(EdgeTransfer { term_use, term_end, pairs });
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut raw_ivs: Vec<Vec<(u32, u32)>> = vec![Vec::new(); slot_count];
+        for vreg in 0..func.vreg_classes.len() {
+            if let Home::Spilled { slot } = self.homes[vreg]
+                && is_remat_slot(slot).is_none()
+            {
+                let si = slot as usize;
+                if self.vreg_is_single(vreg as u32) {
+                    if self.span[vreg].0 != POSITION_NONE {
+                        raw_ivs[si].push(self.span[vreg]);
+                    }
+                } else {
+                    let range = self.vreg_ranges(vreg as u32);
+                    raw_ivs[si].extend_from_slice(&self.ranges[range]);
+                }
+            }
+        }
+        for edit in &out.edits {
+            let block = self.inst_block_of(edit.inst);
+            let pos = use_position(edit.inst, block) + u32::from(edit.after);
+            if let Location::Slot(s) = edit.from
+                && is_remat_slot(s).is_none()
+            {
+                raw_ivs[s as usize].push((pos, pos));
+            }
+            if let Location::Slot(s) = edit.to
+                && is_remat_slot(s).is_none()
+            {
+                raw_ivs[s as usize].push((pos, pos));
+            }
+        }
+        for &(slot, a, b) in &self.slot_extra_ivs {
+            if (slot as usize) < slot_count {
+                raw_ivs[slot as usize].push((a, b));
+            }
+        }
+        let mut group_ivs: Vec<Vec<(u32, u32)>> = Vec::with_capacity(slot_count);
+        for mut ivs in raw_ivs {
+            ivs.sort_unstable();
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ivs.len());
+            for (a, b) in ivs {
+                if let Some(last) = merged.last_mut()
+                    && a <= last.1.saturating_add(1)
+                {
+                    if b > last.1 {
+                        last.1 = b;
+                    }
+                } else {
+                    merged.push((a, b));
+                }
+            }
+            group_ivs.push(merged);
+        }
+        let mut parent: Vec<u32> = (0..slot_count as u32).collect();
+        let find = |parent: &mut [u32], mut x: u32| -> u32 {
+            while parent[x as usize] != x {
+                parent[x as usize] = parent[parent[x as usize] as usize];
+                x = parent[x as usize];
+            }
+            x
+        };
+        let mut merged_any = false;
+        let mut tmp_merge: Vec<(u32, u32)> = Vec::new();
+        for (s_from, s_to) in candidates {
+            let ra = find(&mut parent, s_from);
+            let rb = find(&mut parent, s_to);
+            if ra == rb || self.slot_ends[ra as usize].0 != self.slot_ends[rb as usize].0 {
+                continue;
+            }
+            if sorted_intervals_overlap(&group_ivs[ra as usize], &group_ivs[rb as usize]) {
+                continue;
+            }
+            let mut edge_ok = true;
+            for transfer in &edge_transfers {
+                let term_use = transfer.term_use;
+                let term_end = transfer.term_end;
+                let pairs = &transfer.pairs;
+                let mut ra_param = false;
+                let mut rb_param = false;
+                let mut ra_arg = false;
+                let mut rb_arg = false;
+                for &(ps, aslot) in pairs {
+                    let pr = ps.map(|s| find(&mut parent, s));
+                    let ar = aslot.map(|s| find(&mut parent, s));
+                    if pr == Some(ra) {
+                        ra_param = true;
+                    }
+                    if pr == Some(rb) {
+                        rb_param = true;
+                    }
+                    if ar == Some(ra) {
+                        ra_arg = true;
+                    }
+                    if ar == Some(rb) {
+                        rb_arg = true;
+                    }
+                }
+                if (ra_param && rb_param) || (ra_arg && rb_arg) {
+                    edge_ok = false;
+                    break;
+                }
+                if ra_param {
+                    let mut paired_with_rb = false;
+                    for &(ps, aslot) in pairs {
+                        if ps.map(|s| find(&mut parent, s)) == Some(ra) && aslot.map(|s| find(&mut parent, s)) == Some(rb) {
+                            paired_with_rb = true;
+                            break;
+                        }
+                    }
+                    if !paired_with_rb && (rb_arg || sorted_intervals_overlap(&group_ivs[rb as usize], &[(term_use, term_end)])) {
+                        edge_ok = false;
+                        break;
+                    }
+                }
+                if rb_param {
+                    let mut paired_with_ra = false;
+                    for &(ps, aslot) in pairs {
+                        if ps.map(|s| find(&mut parent, s)) == Some(rb) && aslot.map(|s| find(&mut parent, s)) == Some(ra) {
+                            paired_with_ra = true;
+                            break;
+                        }
+                    }
+                    if !paired_with_ra && (ra_arg || sorted_intervals_overlap(&group_ivs[ra as usize], &[(term_use, term_end)])) {
+                        edge_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !edge_ok {
+                continue;
+            }
+            let root = ra.min(rb);
+            let other = ra.max(rb);
+            parent[other as usize] = root;
+            tmp_merge.clear();
+            merge_sorted_intervals(&group_ivs[root as usize], &group_ivs[other as usize], &mut tmp_merge);
+            group_ivs[root as usize].clear();
+            group_ivs[root as usize].extend_from_slice(&tmp_merge);
+            group_ivs[other as usize].clear();
+            merged_any = true;
+        }
+        if !merged_any {
+            return;
+        }
+        for home in &mut self.homes[..func.vreg_classes.len()] {
+            if let Home::Spilled { slot } = home
+                && is_remat_slot(*slot).is_none()
+            {
+                *slot = find(&mut parent, *slot);
+            }
+        }
+        for edit in &mut out.edits {
+            if let Location::Slot(s) = edit.from
+                && is_remat_slot(s).is_none()
+            {
+                edit.from = Location::Slot(find(&mut parent, s));
+            }
+            if let Location::Slot(s) = edit.to
+                && is_remat_slot(s).is_none()
+            {
+                edit.to = Location::Slot(find(&mut parent, s));
+            }
+        }
+        for item in &mut self.slot_extra_ivs {
+            if (item.0 as usize) < slot_count {
+                item.0 = find(&mut parent, item.0);
             }
         }
     }

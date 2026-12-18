@@ -164,10 +164,7 @@ impl Toolchain {
                 Path::new(&sysroot).join("bin").join("rustc")
             }
         };
-        let nanorust = nanorust.or_else(|| {
-            let default = PathBuf::from("target/release/librustc_codegen_nanorust.so");
-            default.exists().then(|| std::fs::canonicalize(&default).unwrap_or(default))
-        });
+        let nanorust = nanorust.filter(|path| path.exists());
         let sysroot = rustc.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
         let aarch64 = sysroot.join("lib/rustlib").join(AARCH64_TARGET).exists()
             && Command::new(AARCH64_LINKER)

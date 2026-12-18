@@ -272,19 +272,3 @@ dependencies = [
  "nanorust-object",
  "nanorust-sim-core",
 ]
-
-[[package]]
-name = "rustc_codegen_nanorust"
-version = "0.1.0"
-dependencies = [
- "nanorust-asm",
- "nanorust-backend",
- "nanorust-export",
- "nanorust-fncache",
- "nanorust-front",
- "nanorust-ir",
- "nanorust-lto",
- "nanorust-opt",
- "nanorust-sim-core",
- "nanorust-syntax",
-]

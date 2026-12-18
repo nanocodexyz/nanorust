@@ -30,11 +30,16 @@ pub enum ThinProfile {
     Speed,
     Size,
     SizeMin,
+    Auto,
 }
 
 impl ThinProfile {
     pub const fn is_size(self) -> bool {
-        !matches!(self, Self::Speed)
+        matches!(self, Self::Size | Self::SizeMin)
+    }
+
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
     }
 
     pub const fn from_opt(opt: OptLevel) -> Self {
@@ -47,7 +52,7 @@ impl ThinProfile {
 
     pub const fn opt_level(self) -> OptLevel {
         match self {
-            Self::Speed => OptLevel::Speed,
+            Self::Speed | Self::Auto => OptLevel::Speed,
             Self::Size => OptLevel::Size,
             Self::SizeMin => OptLevel::SizeMin,
         }
@@ -452,6 +457,8 @@ fn is_cold_symbol_name(name: &str) -> bool {
         || name.contains("assert_failed")
         || name.contains("assert_matches_failed")
         || name.contains("abort_internal")
+        || name.contains("__front_fmt_")
+        || name.contains("__front_drop_glue_")
         || name.contains("slice_index_fail")
         || name.contains("slice_start_index_len_fail")
         || name.contains("slice_end_index_len_fail")
@@ -1397,7 +1404,26 @@ fn extract_one_summary(
     None
 }
 
+#[inline]
+fn is_auto_summary_candidate(module: &Module, index: usize, func: &Function, body: &Body) -> bool {
+    if func.cold || is_cold_symbol_name(&func.name) || func.inline == InlineHint::Never {
+        return false;
+    }
+    if nanorust_backend::classify_function_tier(module, FuncId::new(index)) == nanorust_backend::FunctionTier::Hot {
+        return true;
+    }
+    matches!(func.inline, InlineHint::Always | InlineHint::Hint) || body.insts.len() <= 96
+}
+
+pub fn extract_summaries_auto(module: &Module, threads: usize) -> (Vec<Signature>, Vec<ThinSummary>, Vec<u8>) {
+    extract_summaries_mode(module, threads, true)
+}
+
 pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Vec<ThinSummary>, Vec<u8>) {
+    extract_summaries_mode(module, threads, false)
+}
+
+fn extract_summaries_mode(module: &Module, threads: usize, auto_only: bool) -> (Vec<Signature>, Vec<ThinSummary>, Vec<u8>) {
     assert!(threads >= 1);
     let datas = DataTable::from_slice(&module.datas);
     let datas_ref = &datas;
@@ -1434,6 +1460,9 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
     let mut work: Vec<(usize, u32)> = Vec::new();
     for (index, func) in module.funcs.iter().enumerate() {
         if let Some(body) = &func.body {
+            if auto_only && !is_auto_summary_candidate(module, index, func, body) {
+                continue;
+            }
             work.push((index, (body.insts.len() + body.blocks.len()).max(1) as u32));
         }
     }
@@ -2360,57 +2389,102 @@ fn body_slot_bytes(body: &Body) -> u32 {
     body.slots.iter().fold(0u32, |total, slot| total.saturating_add(slot.size))
 }
 
+#[inline]
+fn next_cfg_succ(body: &Body, bi: usize, edge_idx: u32) -> Option<usize> {
+    let &term = body.blocks[bi].insts.last()?;
+    match body.insts[term.index()] {
+        InstData::Jump { dest } => (edge_idx == 0).then(|| body.block_call(dest).block.index()),
+        InstData::Brif { then_dest, else_dest, .. } => match edge_idx {
+            0 => Some(body.block_call(then_dest).block.index()),
+            1 => Some(body.block_call(else_dest).block.index()),
+            _ => None,
+        },
+        InstData::Invoke { normal, cleanup, .. } => match edge_idx {
+            0 => Some(body.block_call(normal).block.index()),
+            1 => Some(body.block_call(cleanup).block.index()),
+            _ => None,
+        },
+        InstData::Switch { table, .. } => {
+            let jt = &body.jump_tables[table.index()];
+            if edge_idx == 0 {
+                Some(body.block_call(jt.default).block.index())
+            } else {
+                jt.cases
+                    .get((edge_idx - 1) as usize)
+                    .map(|&(_, c)| body.block_call(c).block.index())
+            }
+        }
+        _ => None,
+    }
+}
+
 fn body_has_loop(body: &Body) -> bool {
-    let n = body.blocks.len();
-    if body.layout.len() <= 1 || n <= 1 {
+    let n_layout = body.layout.len();
+    if n_layout == 0 {
         return false;
     }
-    let mut order = vec![u32::MAX; n];
-    for (idx, &b) in body.layout.iter().enumerate() {
-        order[b.index()] = idx as u32;
+    let entry = body.entry().index();
+    if n_layout == 1 {
+        let mut e = 0u32;
+        while let Some(s) = next_cfg_succ(body, entry, e) {
+            if s == entry {
+                return true;
+            }
+            e += 1;
+        }
+        return false;
     }
-    for (idx, &b) in body.layout.iter().enumerate() {
-        let cur = idx as u32;
-        let Some(&term) = body.blocks[b.index()].insts.last() else {
-            continue;
-        };
-        let mut back = false;
-        match body.insts[term.index()] {
-            InstData::Jump { dest } => {
-                if order[body.block_call(dest).block.index()] <= cur {
-                    back = true;
-                }
-            }
-            InstData::Brif { then_dest, else_dest, .. } => {
-                if order[body.block_call(then_dest).block.index()] <= cur || order[body.block_call(else_dest).block.index()] <= cur {
-                    back = true;
-                }
-            }
-            InstData::Switch { table, .. } => {
-                let jt = &body.jump_tables[table.index()];
-                if order[body.block_call(jt.default).block.index()] <= cur {
-                    back = true;
-                } else {
-                    for &(_, call) in &jt.cases {
-                        if order[body.block_call(call).block.index()] <= cur {
-                            back = true;
-                            break;
-                        }
+    let n_blocks = body.blocks.len();
+    if n_blocks <= 128 {
+        let mut color = [0u8; 128];
+        let mut stack = [(0u16, 0u32); 128];
+        let mut top = 1usize;
+        color[entry] = 1;
+        stack[0] = (entry as u16, 0);
+        while top > 0 {
+            let (bi_u16, edge_idx) = stack[top - 1];
+            let bi = bi_u16 as usize;
+            if let Some(succ) = next_cfg_succ(body, bi, edge_idx) {
+                stack[top - 1].1 = edge_idx + 1;
+                match color[succ] {
+                    1 => return true,
+                    0 => {
+                        color[succ] = 1;
+                        stack[top] = (succ as u16, 0);
+                        top += 1;
                     }
+                    _ => {}
                 }
+            } else {
+                color[bi] = 2;
+                top -= 1;
             }
-            InstData::Invoke { normal, cleanup, .. }
-                if order[body.block_call(normal).block.index()] <= cur || order[body.block_call(cleanup).block.index()] <= cur =>
-            {
-                back = true;
+        }
+        false
+    } else {
+        let mut color = vec![0u8; n_blocks];
+        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
+        color[entry] = 1;
+        stack.push((entry as u32, 0));
+        while let Some((bi_u32, edge_idx)) = stack.last().copied() {
+            let bi = bi_u32 as usize;
+            if let Some(succ) = next_cfg_succ(body, bi, edge_idx) {
+                stack.last_mut().expect("non-empty").1 = edge_idx + 1;
+                match color[succ] {
+                    1 => return true,
+                    0 => {
+                        color[succ] = 1;
+                        stack.push((succ as u32, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color[bi] = 2;
+                stack.pop();
             }
-            _ => {}
         }
-        if back {
-            return true;
-        }
+        false
     }
-    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2454,7 +2528,7 @@ fn should_inline_site(
             let drop_cap = match profile {
                 ThinProfile::Size => 24,
                 ThinProfile::SizeMin => 16,
-                ThinProfile::Speed => {
+                ThinProfile::Speed | ThinProfile::Auto => {
                     if in_loop {
                         72
                     } else {
@@ -2471,7 +2545,7 @@ fn should_inline_site(
     let mut budget = match callee_func.inline {
         InlineHint::Always => THIN_COST_ALWAYS_MAX,
         InlineHint::Hint => match profile {
-            ThinProfile::Speed => {
+            ThinProfile::Speed | ThinProfile::Auto => {
                 if from_upstream {
                     THIN_COST_HINT_MAX
                 } else {
@@ -2482,7 +2556,7 @@ fn should_inline_site(
             ThinProfile::SizeMin => 12,
         },
         InlineHint::None => match profile {
-            ThinProfile::Speed => {
+            ThinProfile::Speed | ThinProfile::Auto => {
                 if from_upstream {
                     THIN_COST_NORMAL_MAX
                 } else {
@@ -3328,7 +3402,7 @@ fn inline_into_body(
     let mut current_insts = initial_insts;
     let mut caller_slots = body_slot_bytes(body);
     let (growth_max, total_max) = match profile {
-        ThinProfile::Speed => (THIN_CALLER_GROWTH_MAX, THIN_CALLER_TOTAL_MAX),
+        ThinProfile::Speed | ThinProfile::Auto => (THIN_CALLER_GROWTH_MAX, THIN_CALLER_TOTAL_MAX),
         ThinProfile::Size => (180, 560),
         ThinProfile::SizeMin => (80, 400),
     };
@@ -4005,7 +4079,7 @@ fn optimize_modified_bodies(
         }
     }
     let opt_profile = match profile {
-        ThinProfile::Speed => nanorust_opt::OptProfile::Speed,
+        ThinProfile::Speed | ThinProfile::Auto => nanorust_opt::OptProfile::Speed,
         ThinProfile::Size => nanorust_opt::OptProfile::Size,
         ThinProfile::SizeMin => nanorust_opt::OptProfile::SizeMin,
     };
@@ -4108,8 +4182,68 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
     let own_func_ids = input.own_func_ids;
     let own_count = own_func_ids.len();
     let resume = find_resume_func(funcs_ref, upstream_funcs_ref);
+    let own_is_hot: Vec<bool> = if profile.is_auto() {
+        own_func_ids
+            .iter()
+            .enumerate()
+            .map(|(pos, &fid)| {
+                let func = &funcs_ref[fid.index()];
+                if func.cold || is_cold_symbol_name(&func.name) {
+                    return false;
+                }
+                let Some(body) = own_bodies[pos].as_ref() else {
+                    return false;
+                };
+                if func.sig.params.iter().any(|p| p.ty == Type::V128) || func.sig.returns.iter().any(|r| r.ty == Type::V128) {
+                    return true;
+                }
+                if body_has_loop(body) {
+                    return true;
+                }
+                let mut kernel_ops = 0u32;
+                let mut calls = 0u32;
+                for inst in &body.insts {
+                    match *inst {
+                        InstData::Vector { .. } | InstData::VectorShift { .. } | InstData::Shuffle { .. } | InstData::X86 { .. } => {
+                            return true;
+                        }
+                        InstData::Binary { op, args } => {
+                            if matches!(
+                                op,
+                                BinaryOp::Bxor
+                                    | BinaryOp::Rotl
+                                    | BinaryOp::Rotr
+                                    | BinaryOp::Ishl
+                                    | BinaryOp::Ushr
+                                    | BinaryOp::Sshr
+                                    | BinaryOp::Imul
+                                    | BinaryOp::Udiv
+                                    | BinaryOp::Sdiv
+                                    | BinaryOp::Fadd
+                                    | BinaryOp::Fsub
+                                    | BinaryOp::Fmul
+                                    | BinaryOp::Fdiv
+                            ) || body.values[args[0].index()].ty == Type::I128
+                            {
+                                kernel_ops += 1;
+                            }
+                        }
+                        InstData::Call { .. } | InstData::Invoke { .. } => calls += 1,
+                        _ => {}
+                    }
+                }
+                body.insts.len() >= 24 && kernel_ops >= 16 && calls <= 2
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let own_is_hot_ref: &[bool] = &own_is_hot;
 
     let process_one = |pos: usize, body: &mut Body, scratch: &mut InlineScratch| -> (usize, usize, bool, Vec<SpecSite>) {
+        if profile.is_auto() && !own_is_hot_ref[pos] {
+            return (0, 0, false, Vec::new());
+        }
         let has_call = body.layout.iter().any(|&b| {
             body.blocks[b.index()].insts.iter().any(|&i| {
                 matches!(

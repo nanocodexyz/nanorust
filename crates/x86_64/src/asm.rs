@@ -262,6 +262,22 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Inst::AndnRM { width, dst, src1, src2 } => write!(f, "andn {}, {}, {}", gpr(dst, width), gpr(src1, width), mem(&src2, width)),
         Inst::RorxRI { width, dst, src, amount } => write!(f, "rorx {}, {}, {amount}", gpr(dst, width), gpr(src, width)),
         Inst::RorxMI { width, dst, src, amount } => write!(f, "rorx {}, {}, {amount}", gpr(dst, width), mem(&src, width)),
+        Inst::MulxRR {
+            width,
+            dst_hi,
+            dst_lo,
+            src,
+        } => write!(f, "mulx {}, {}, {}", gpr(dst_hi, width), gpr(dst_lo, width), gpr(src, width)),
+        Inst::MulxRM {
+            width,
+            dst_hi,
+            dst_lo,
+            src,
+        } => write!(f, "mulx {}, {}, {}", gpr(dst_hi, width), gpr(dst_lo, width), mem(&src, width)),
+        Inst::AdcxRR { width, dst, src } => write!(f, "adcx {}, {}", gpr(dst, width), gpr(src, width)),
+        Inst::AdcxRM { width, dst, src } => write!(f, "adcx {}, {}", gpr(dst, width), mem(&src, width)),
+        Inst::AdoxRR { width, dst, src } => write!(f, "adox {}, {}", gpr(dst, width), gpr(src, width)),
+        Inst::AdoxRM { width, dst, src } => write!(f, "adox {}, {}", gpr(dst, width), mem(&src, width)),
         Inst::Bswap { width, dst } => write!(f, "bswap {}", gpr(dst, width)),
         Inst::Push { src } => write!(f, "push {}", gpr(src, Width::W64)),
         Inst::Pop { dst } => write!(f, "pop {}", gpr(dst, Width::W64)),
@@ -844,6 +860,34 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 size: Some(width.mem_size()),
             };
             write!(f, "{stem}{suf} {p}{}, {p}{}, {m}", dst.number(), src1.number())
+        }
+        Inst::EvexTernlogRR {
+            qword,
+            width,
+            dst,
+            src1,
+            src2,
+            imm,
+        } => {
+            let name = if qword { "vpternlogq" } else { "vpternlogd" };
+            let p = width.reg_prefix();
+            write!(f, "{name} {p}{}, {p}{}, {p}{}, {imm}", dst.number(), src1.number(), src2.number())
+        }
+        Inst::EvexTernlogRM {
+            qword,
+            width,
+            dst,
+            src1,
+            src2,
+            imm,
+        } => {
+            let name = if qword { "vpternlogq" } else { "vpternlogd" };
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{name} {p}{}, {p}{}, {m}, {imm}", dst.number(), src1.number())
         }
         Inst::EvexCmpMaskRR {
             op,

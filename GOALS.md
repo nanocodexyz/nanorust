@@ -64,6 +64,15 @@ Measured via quiet interleaved A/B against `rustc + LLVM 23 -O3` on the same hos
 
 ---
 
+## Goal 4 — Nextest-Class & Faster `nanorust test` Runner (Queued — Do Not Start Yet)
+
+Once Goals 1-3 are met, build a pure-native `nanorust test` runner that beats `cargo nextest` by 10x+ end-to-end:
+- Lazy demand-driven compilation of only functions reachable from matching `#[test]` roots.
+- Global work-stealing per-test scheduler across all workspace crates simultaneously (zero per-crate barrier), streaming live pass/fail/timing output, substring/filter matching, per-test timeouts, retries, and clean failure diagnostics.
+- Sub-millisecond isolated test execution via pre-warmed JIT / `fork()` worker pool instead of spawning fresh binaries per test.
+
+---
+
 ## Anti-Reward-Hacking Rules
 
 1. Every claim must be backed by fresh measurements on current HEAD, never extrapolated or copied from an earlier commit.

@@ -142,12 +142,12 @@ impl Drop for BgGcLockGuard {
 pub fn store_disk_bytes(store: &Store) -> u64 {
     let blobs: u64 = files_two_deep(&store.layout.blobs()).iter().map(|(_, m)| m.len()).sum();
     let actions: u64 = files_two_deep(&store.layout.actions()).iter().map(|(_, m)| m.len()).sum();
-    let inc: u64 = files_two_deep(&crate::incremental::records_dir(store))
+    let inc: u64 = files_two_deep(&store.layout.root.join("incremental"))
         .iter()
         .map(|(_, m)| m.len())
         .sum();
-    let fns = crate::fnstore::total_bytes(&store.layout.root);
-    blobs.saturating_add(actions).saturating_add(inc).saturating_add(fns)
+    let native: u64 = files_two_deep(&store.layout.root.join("native")).iter().map(|(_, m)| m.len()).sum();
+    blobs.saturating_add(actions).saturating_add(inc).saturating_add(native)
 }
 
 fn write_bg_est(store_root: &Path, bytes: u64) {
@@ -265,7 +265,7 @@ pub fn parse_size(text: &str) -> Option<u64> {
 
 fn open() -> Result<Store, String> {
     let config = Config::from_env();
-    let root = config.store.ok_or("store disabled by NANORUST_NO_STORE")?;
+    let root = config.store;
     Store::open(&root).map_err(|error: StoreError| error.to_string())
 }
 
@@ -317,7 +317,7 @@ struct PushSummary {
     failed: usize,
 }
 
-fn push_entries(store: &Store, mirror: &crate::mirror::Mirror, label: &str) -> PushSummary {
+fn push_entries(store: &Store, mirror: &crate::http::Mirror, label: &str) -> PushSummary {
     let mut entries: Vec<(Digest, Digest)> = Vec::new();
     for (directory, _) in files_two_deep(&store.layout.manifests()) {
         let Some(pre_key) = directory.file_name().and_then(|name| name.to_str()).and_then(Digest::from_hex) else {
@@ -385,7 +385,7 @@ fn push_entries(store: &Store, mirror: &crate::mirror::Mirror, label: &str) -> P
 
 fn push_all(store: &Store) -> i32 {
     let config = Config::from_env();
-    let Some(mirror) = crate::mirror::direct_from_env(&config.home) else {
+    let Some(mirror) = crate::http::direct_from_env(&config.home) else {
         eprintln!(
             "nanorust store push: set NANORUST_REMOTE=http://host:port[,http://host2:port] (or it was unreachable in the last minute)"
         );
@@ -531,8 +531,8 @@ fn warm(store: &Store, args: &[String]) -> i32 {
     let mut uploaded = 0usize;
     if exit_code == 0 && push {
         let config = Config::from_env();
-        if crate::mirror::remote_url(&config.home).is_some() {
-            match crate::mirror::direct_from_env(&config.home) {
+        if crate::http::remote_url(&config.home).is_some() {
+            match crate::http::direct_from_env(&config.home) {
                 Some(mirror) => {
                     let summary = push_entries(store, &mirror, "warm");
                     uploaded = summary.sent;
@@ -655,13 +655,11 @@ fn gc_internal(store: &Store, limit: u64, quiet: bool) -> i32 {
         });
         paths.push(path);
     }
-    for (path, metadata) in files_two_deep(&crate::incremental::records_dir(store)) {
+    for (path, metadata) in files_two_deep(&store.layout.root.join("native")) {
         let Some(key) = digest_of(&path) else { continue };
-        let referenced = crate::incremental::read_record(&path)
-            .map(|record| crate::incremental::blobs_of(&record))
-            .unwrap_or_default();
+        let referenced = crate::store::read_native_entry_blobs(&path);
         entries.push(retain::Entry {
-            kind: retain::Kind::Incremental,
+            kind: retain::Kind::Action,
             key,
             age: age(&metadata),
             blobs: referenced,
@@ -730,15 +728,6 @@ fn gc_internal(store: &Store, limit: u64, quiet: bool) -> i32 {
             human_bytes(freed),
             human_bytes(live_bytes),
             human_bytes(limit)
-        );
-    }
-    let functions = crate::fnstore::gc(&store.layout.root, now);
-    if !quiet && functions.removed > 0 {
-        say!(
-            "removed {} function record sets ({}) unused for 3 days; {} kept",
-            functions.removed,
-            human_bytes(functions.freed_bytes),
-            functions.kept
         );
     }
     write_bg_est(&store.layout.root, store_disk_bytes(store));

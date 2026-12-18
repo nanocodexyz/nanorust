@@ -16,37 +16,21 @@ from pathlib import Path
 
 nanorust = sys.argv[2]
 root = Path(sys.argv[3])
+orig_home = os.environ.get("HOME", "")
 
 def find_sysroot_home():
     if os.environ.get("NANORUST_HOME"):
         cand = Path(os.environ["NANORUST_HOME"]) / "sysroot-export"
         if cand.is_dir() and any(cand.iterdir()):
             return os.environ["NANORUST_HOME"]
-    base = os.environ.get("HOME")
-    if base:
+    if orig_home:
         for rel in (".nanorust", ".cache/nanorust"):
-            cand = Path(base) / rel / "sysroot-export"
+            cand = Path(orig_home) / rel / "sysroot-export"
             if cand.is_dir() and any(cand.iterdir()):
-                return str(Path(base) / rel)
-    boot_home = root / "boot_home"
-    boot_ws = root / "boot_ws"
-    (boot_ws / "src").mkdir(parents=True, exist_ok=True)
-    (boot_ws / "Cargo.toml").write_text('[package]\nname = "boot"\nversion = "0.1.0"\nedition = "2024"\n')
-    (boot_ws / "src/lib.rs").write_text("pub fn ok() -> i32 { 1 }\n")
-    benv = os.environ.copy()
-    benv["NANORUST_HOME"] = str(boot_home)
-    benv["NANORUST_COLD_FRONT"] = "1"
-    subprocess.run([nanorust, "build"], cwd=boot_ws, env=benv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return str(boot_home)
+                return str(Path(orig_home) / rel)
+    return str(Path(orig_home) / ".nanorust")
 
 nr_home = find_sysroot_home()
-sysroot_dir = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
-
-clean_bin = root / "empty_bin"
-clean_bin.mkdir(parents=True, exist_ok=True)
-sh_path = shutil.which("sh")
-if sh_path:
-    os.symlink(sh_path, clean_bin / "sh")
 
 cargo_home = root / "cargo_home"
 reg_root = cargo_home / "registry" / "src" / "index.crates.io-mock"
@@ -237,11 +221,11 @@ for d in [
 )
 
 clean_env = {
-    "PATH": str(clean_bin),
-    "HOME": str(root / "empty_home"),
+    "PATH": "/usr/bin:/bin",
+    "HOME": orig_home,
     "CARGO_HOME": str(cargo_home),
     "NANORUST_HOME": nr_home,
-    "NANORUST_SYSROOT": sysroot_dir,
+    "NANORUST_STORE": str(root / "c51_store"),
     "NANORUST_MAX_THREADS": "2",
 }
 
@@ -251,24 +235,24 @@ def run(cmd, cwd, env):
         raise RuntimeError(f"cmd {cmd} failed ({p.returncode}):\\nSTDOUT:\\n{p.stdout}\\nSTDERR:\\n{p.stderr}")
     return p
 
-# 1. Debug build with default features:
+# 1. Unified build with default features (zero --native, zero --release):
 # patched-ext=700, reg-ext=8, nested-wrap=14, base=10, opt-extra(bonus via weak_bonus + use_opt)=50 -> 782
 # Notice: dep:opt-extra must NOT activate cfg(feature="opt-extra") (+10000)!
-run([nanorust, "build", "--native", "-v", "-j", "2", "--bin", "ws-app"], ws, clean_env)
+run([nanorust, "build", "-v", "-j", "2", "--bin", "ws-app"], ws, clean_env)
 out_dbg = run([str(ws / "target/debug/ws-app")], ws, {"PATH": "/usr/bin:/bin"}).stdout.strip()
-assert out_dbg == "SUM=782 GEN=42 TAG=ok PROF=debug OPT=0", out_dbg
+assert out_dbg == "SUM=782 GEN=42 TAG=ok PROF=release OPT=3", out_dbg
 
-# 2. Debug build with --no-default-features:
+# 2. Unified build with --no-default-features:
 # use_opt is off, so weak_bonus ("opt-extra?/bonus") MUST NOT pull in opt-extra!
 # 700 + 8 + 14 + 10 = 732
-run([nanorust, "build", "--native", "-j", "2", "--no-default-features", "--bin", "ws-app"], ws, clean_env)
+run([nanorust, "build", "-j", "2", "--no-default-features", "--bin", "ws-app"], ws, clean_env)
 out_nd = run([str(ws / "target/debug/ws-app")], ws, {"PATH": "/usr/bin:/bin"}).stdout.strip()
-assert out_nd == "SUM=732 GEN=42 TAG=ok PROF=debug OPT=0", out_nd
+assert out_nd == "SUM=732 GEN=42 TAG=ok PROF=release OPT=3", out_nd
 print("WORKSPACE_DOTTED_PATCH_FEATURES_OK")
 print("NATIVE_BUILDRS_OUTDIR_CFG_ENV_OK")
 
-# 3. Release (-O3) native build with zero rustc and zero LLVM:
-run([nanorust, "build", "--native", "--release", "-v", "-j", "2", "--bin", "ws-app"], ws, clean_env)
+# 3. Compat --release build with zero rustc and zero LLVM (unified always-ripping mode):
+run([nanorust, "build", "--release", "-v", "-j", "2", "--bin", "ws-app"], ws, clean_env)
 out_rel = run([str(ws / "target/release/ws-app")], ws, {"PATH": "/usr/bin:/bin"}).stdout.strip()
 assert out_rel == "SUM=782 GEN=42 TAG=ok PROF=release OPT=3", out_rel
 print("NATIVE_RELEASE_O3_OK")

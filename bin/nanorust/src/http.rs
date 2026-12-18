@@ -229,12 +229,6 @@ impl Remote {
         })
     }
 
-    pub fn token_source(&self) -> Option<crate::config::TokenSource> {
-        self.token_source
-            .clone()
-            .or_else(|| self.token.clone().map(crate::config::TokenSource::Static))
-    }
-
     fn bearer_token(&self) -> Option<String> {
         match &self.token_source {
             Some(source) => source.current(),
@@ -309,19 +303,6 @@ impl Remote {
         }
         let mut conn = Connection::new(self.connect()?);
         let (response, keep) = self.exchange(&mut conn, method, path, body)?;
-        if keep {
-            self.put_pooled(conn);
-        }
-        Ok(response)
-    }
-
-    pub fn probe(&self, path: &str, timeout: Duration) -> io::Result<Response> {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        let stream = self.connect()?;
-        stream.set_timeouts(timeout, timeout)?;
-        let mut conn = Connection::new(stream);
-        let (response, keep) = self.exchange(&mut conn, "GET", path, &[])?;
-        conn.reader.get_ref().set_timeouts(IO_TIMEOUT, IO_TIMEOUT)?;
         if keep {
             self.put_pooled(conn);
         }
@@ -1063,5 +1044,435 @@ fn extract_xml_tags(xml: &str, tag: &str, out: &mut Vec<String>) {
         let Some(end) = after_open.find(&close) else { break };
         out.push(xml_unescape(&after_open[..end]));
         rest = &after_open[end + close.len()..];
+    }
+}
+
+pub const DOWN_BACKOFF: Duration = Duration::from_secs(60);
+pub const REMOTE_ENDPOINTS_MAX: usize = 256;
+pub const REMOTE_FILE: &str = "remote";
+
+static SHARED_REMOTES: Mutex<std::collections::BTreeMap<(String, String), std::sync::Arc<Remote>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn shared_remote(url: &str, token: Option<crate::config::TokenSource>) -> Result<std::sync::Arc<Remote>, String> {
+    let key = (
+        url.to_string(),
+        token.as_ref().map(crate::config::TokenSource::set_key).unwrap_or_default(),
+    );
+    {
+        let map = SHARED_REMOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
+    let created = std::sync::Arc::new(Remote::parse(url, token)?);
+    let mut map = SHARED_REMOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = map.get(&key) {
+        return Ok(existing.clone());
+    }
+    if map.len() >= REMOTE_ENDPOINTS_MAX {
+        map.clear();
+    }
+    map.insert(key, created.clone());
+    Ok(created)
+}
+
+pub struct Shard {
+    pub url: String,
+    pub remote: std::sync::Arc<Remote>,
+    meet: std::sync::atomic::AtomicBool,
+}
+
+pub struct Mirror {
+    pub shards: Vec<Shard>,
+    urls: Vec<String>,
+    down_marker: Option<PathBuf>,
+}
+
+pub fn remote_url(home: &std::path::Path) -> Option<String> {
+    if let Ok(url) = std::env::var("NANORUST_REMOTE") {
+        return Some(url).filter(|url| !url.is_empty() && url != "off");
+    }
+    let shared = crate::config::home_dir().join(".nanorust").join(REMOTE_FILE);
+    [home.join(REMOTE_FILE), shared]
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| text.lines().next().map(|line| line.trim().to_string()))
+        .filter(|url| !url.is_empty() && url != "off")
+}
+
+pub fn direct_from_env(home: &std::path::Path) -> Option<Mirror> {
+    let url = remote_url(home)?;
+    let token = crate::config::TokenSource::from_env();
+    let mirror = match Mirror::new(&url, token, Some(home.join("remote-down"))) {
+        Ok(mirror) => mirror,
+        Err(error) => {
+            eprintln!("nanorust: warning: NANORUST_REMOTE ignored: {error}");
+            return None;
+        }
+    };
+    (!mirror.recently_down()).then_some(mirror)
+}
+
+pub fn object_path(store: &crate::store::Store, object: &Object) -> PathBuf {
+    match object {
+        Object::Blob(digest) => store.layout.blob(digest),
+        Object::Action(key) => store.layout.action(key),
+        Object::Manifests(pre_key) => store.layout.manifest_dir(pre_key),
+        Object::Manifest(pre_key, manifest) => store.layout.manifest(pre_key, manifest),
+        Object::Incremental(lineage) => {
+            let hex = lineage.hex();
+            store.layout.root.join("incremental").join(&hex[..2]).join(hex)
+        }
+    }
+}
+
+pub fn store_object_verified(store: &crate::store::Store, object: &Object, bytes: &[u8]) -> Result<bool, String> {
+    let path = object_path(store, object);
+    if path.is_file() {
+        return Ok(false);
+    }
+    crate::store::write_atomic(&path, bytes, 0o444).map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+fn store_object(store: &crate::store::Store, object: &Object, bytes: &[u8]) -> Result<bool, String> {
+    nanorust::remote::check_upload(object, bytes).map_err(|error| format!("remote sent a bad object: {error}"))?;
+    store_object_verified(store, object, bytes)
+}
+
+impl Mirror {
+    pub fn new(list: &str, token: Option<crate::config::TokenSource>, down_marker: Option<PathBuf>) -> Result<Mirror, String> {
+        let urls = nanorust::shard::parse_list(list);
+        if urls.is_empty() {
+            return Err(format!("{list}: no server"));
+        }
+        if urls.len() > nanorust::shard::SHARDS_MAX {
+            return Err(format!("{} servers is over the {} limit", urls.len(), nanorust::shard::SHARDS_MAX));
+        }
+        let shards = urls
+            .iter()
+            .map(|url| {
+                Ok(Shard {
+                    url: url.clone(),
+                    remote: shared_remote(url, token.clone())?,
+                    meet: std::sync::atomic::AtomicBool::new(true),
+                })
+            })
+            .collect::<Result<Vec<Shard>, String>>()?;
+        Ok(Mirror { shards, urls, down_marker })
+    }
+
+    pub fn connects(&self) -> u64 {
+        self.shards.iter().map(|shard| shard.remote.connects.load(Ordering::Relaxed)).sum()
+    }
+
+    pub fn shard(&self, key: &nanorust::sha256::Digest) -> &Shard {
+        &self.shards[nanorust::shard::owner(key, &self.urls)]
+    }
+
+    pub fn meet(
+        &self,
+        pre_key: &nanorust::sha256::Digest,
+        key: &nanorust::sha256::Digest,
+        ask: &nanorust::meet::Ask,
+    ) -> Result<Option<nanorust::meet::Answer>, String> {
+        let shard = self.shard(pre_key);
+        if !shard.meet.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let response = self.call(shard, "POST", &nanorust::meet::path(pre_key, key), ask.encode().as_bytes())?;
+        if response.status == 404 {
+            shard.meet.store(false, Ordering::Relaxed);
+            return Ok(None);
+        }
+        nanorust::meet::Answer::decode(response.status, &response.body)
+            .map(Some)
+            .ok_or_else(|| format!("remote answered {} to a lease {}", response.status, ask.verb.name()))
+    }
+
+    pub fn recently_down(&self) -> bool {
+        let Some(marker) = &self.down_marker else { return false };
+        std::fs::metadata(marker)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age < DOWN_BACKOFF)
+    }
+
+    fn call(&self, shard: &Shard, method: &str, path: &str, body: &[u8]) -> Result<Response, String> {
+        shard.remote.request(method, path, body).map_err(|error| {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut | io::ErrorKind::NotFound
+            ) && let Some(marker) = &self.down_marker
+            {
+                let _ = crate::store::write_atomic(
+                    marker,
+                    format!(
+                        "{} {error}
+",
+                        shard.url
+                    )
+                    .as_bytes(),
+                    0o644,
+                );
+            }
+            format!("remote {}: {error}", shard.url)
+        })
+    }
+
+    fn batch_call(
+        &self,
+        shard: &Shard,
+        route: nanorust::batch::Route,
+        key: &nanorust::sha256::Digest,
+        body: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let path = nanorust::batch::route_path(route, key);
+        let method = if route == nanorust::batch::Route::Lookup { "GET" } else { "POST" };
+        let response = self.call(shard, method, &path, body)?;
+        match response.status {
+            200 | 201 => Ok(response.body),
+            status => Err(format!(
+                "remote answered {status} for {path}: {}",
+                String::from_utf8_lossy(&response.body).trim()
+            )),
+        }
+    }
+
+    fn get(&self, shard: &Shard, object: &Object) -> Result<Option<Vec<u8>>, String> {
+        let response = self.call(shard, "GET", &nanorust::remote::path_of(object), &[])?;
+        match response.status {
+            200 => Ok(Some(response.body)),
+            404 => Ok(None),
+            status => Err(format!("remote answered {status} for {}", nanorust::remote::path_of(object))),
+        }
+    }
+
+    fn fetch_into(&self, shard: &Shard, store: &crate::store::Store, object: &Object) -> Result<bool, String> {
+        if object_path(store, object).is_file() {
+            return Ok(true);
+        }
+        let Some(bytes) = self.get(shard, object)? else { return Ok(false) };
+        store_object(store, object, &bytes)?;
+        Ok(true)
+    }
+
+    pub fn fetch_any(&self, store: &crate::store::Store, object: &Object) -> Result<bool, String> {
+        let first = nanorust::shard::owner(&nanorust::shard::key_of(object), &self.urls);
+        let order = std::iter::once(first).chain((0..self.shards.len()).filter(|index| *index != first));
+        let mut failure = None;
+        for index in order {
+            match self.fetch_into(&self.shards[index], store, object) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
+        failure.map_or(Ok(false), Err)
+    }
+
+    pub fn pull_manifests(&self, store: &crate::store::Store, pre_key: &nanorust::sha256::Digest) -> Result<usize, String> {
+        let shard = self.shard(pre_key);
+        let body = self.batch_call(shard, nanorust::batch::Route::Lookup, pre_key, &[])?;
+        let mut records: Vec<nanorust::batch::BorrowedRecord<'_>> = Vec::new();
+        nanorust::batch::decode_records_borrowed(&body, &mut records).map_err(|error| format!("remote sent a bad lookup: {error}"))?;
+        let mut manifests: std::collections::BTreeSet<nanorust::sha256::Digest> = std::collections::BTreeSet::new();
+        for record in &records {
+            match &record.object {
+                Object::Manifest(key, manifest) if key == pre_key => {
+                    manifests.insert(*manifest);
+                }
+                Object::Action(_) => {}
+                other => return Err(format!("remote answered a lookup with {other:?}")),
+            }
+        }
+        let actions: std::collections::BTreeSet<nanorust::sha256::Digest> = manifests
+            .iter()
+            .map(|manifest| nanorust::key::action_key(pre_key, manifest))
+            .collect();
+        for record in &records {
+            if let Object::Action(action) = &record.object
+                && !actions.contains(action)
+            {
+                return Err(format!("remote answered a lookup with an unasked action {action}"));
+            }
+            match record.status {
+                nanorust::batch::BorrowedStatus::Present(bytes) => {
+                    store_object(store, &record.object, bytes)?;
+                }
+                nanorust::batch::BorrowedStatus::Missing => {}
+                nanorust::batch::BorrowedStatus::Deferred | nanorust::batch::BorrowedStatus::Large => {
+                    self.fetch_into(shard, store, &record.object)?;
+                }
+            }
+        }
+        Ok(manifests
+            .iter()
+            .filter(|manifest| {
+                store.layout.manifest(pre_key, manifest).is_file()
+                    && store.layout.action(&nanorust::key::action_key(pre_key, manifest)).is_file()
+            })
+            .count())
+    }
+
+    pub fn fetch_objects(&self, store: &crate::store::Store, family: &nanorust::sha256::Digest, objects: &[Object]) -> Result<(), String> {
+        let shard = self.shard(family);
+        let mut queue: Vec<Object> = objects
+            .iter()
+            .filter(|object| !object_path(store, object).is_file())
+            .cloned()
+            .collect();
+        let mut wants_buf = Vec::new();
+        while !queue.is_empty() {
+            let take = queue.len().min(nanorust::batch::BATCH_RECORDS_MAX);
+            let chunk: Vec<Object> = queue.drain(..take).collect();
+            nanorust::batch::encode_wants_into(&chunk, &mut wants_buf);
+            let body = self.batch_call(shard, nanorust::batch::Route::Fetch, family, &wants_buf)?;
+            let mut records: Vec<nanorust::batch::BorrowedRecord<'_>> = Vec::new();
+            nanorust::batch::decode_records_borrowed(&body, &mut records).map_err(|error| format!("remote sent a bad batch: {error}"))?;
+            if !nanorust::batch::answers_borrowed(&chunk, &records) {
+                return Err("remote answered a batch with other objects".to_string());
+            }
+            let mut deferred: Vec<Object> = Vec::new();
+            let mut progressed = false;
+            for record in records {
+                match record.status {
+                    nanorust::batch::BorrowedStatus::Present(bytes) => {
+                        store_object(store, &record.object, bytes)?;
+                        progressed = true;
+                    }
+                    nanorust::batch::BorrowedStatus::Missing => {}
+                    nanorust::batch::BorrowedStatus::Deferred => deferred.push(record.object),
+                    nanorust::batch::BorrowedStatus::Large => {
+                        self.fetch_into(shard, store, &record.object)?;
+                        progressed = true;
+                    }
+                }
+            }
+            if !deferred.is_empty() && !progressed {
+                return Err("remote deferred every object of a batch".to_string());
+            }
+            queue.splice(0..0, deferred);
+        }
+        Ok(())
+    }
+
+    fn put_file(&self, shard: &Shard, object: &Object, bytes: &[u8]) -> Result<(), String> {
+        let path = nanorust::remote::path_of(object);
+        let response = self.call(shard, "PUT", &path, bytes)?;
+        match response.status {
+            200 | 201 => Ok(()),
+            status => Err(format!(
+                "remote answered {status} for PUT {path}: {}",
+                String::from_utf8_lossy(&response.body).trim()
+            )),
+        }
+    }
+
+    fn lacking(
+        &self,
+        shard: &Shard,
+        family: &nanorust::sha256::Digest,
+        objects: &[Object],
+    ) -> Result<std::collections::BTreeSet<Object>, String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut wants_buf = Vec::new();
+        let mut missing = Vec::new();
+        for chunk in objects.chunks(nanorust::batch::BATCH_RECORDS_MAX) {
+            nanorust::batch::encode_wants_into(chunk, &mut wants_buf);
+            let body = self.batch_call(shard, nanorust::batch::Route::Missing, family, &wants_buf)?;
+            nanorust::batch::decode_wants_into(&body, &mut missing).map_err(|error| format!("remote sent a bad batch: {error}"))?;
+            let asked: std::collections::BTreeSet<&Object> = chunk.iter().collect();
+            if missing.iter().any(|object| !asked.contains(object)) {
+                return Err("remote lacks objects it was not asked about".to_string());
+            }
+            out.extend(missing.drain(..));
+        }
+        Ok(out)
+    }
+
+    fn send_frame(
+        &self,
+        shard: &Shard,
+        family: &nanorust::sha256::Digest,
+        frame: &mut Vec<nanorust::batch::Record>,
+        encode_buf: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if frame.is_empty() {
+            return Ok(());
+        }
+        nanorust::batch::encode_records_into(frame, encode_buf);
+        frame.clear();
+        let _ = self.batch_call(shard, nanorust::batch::Route::Upload, family, encode_buf)?;
+        Ok(())
+    }
+
+    fn upload(
+        &self,
+        shard: &Shard,
+        store: &crate::store::Store,
+        family: &nanorust::sha256::Digest,
+        objects: &[Object],
+    ) -> Result<usize, String> {
+        let mut frame: Vec<nanorust::batch::Record> = Vec::new();
+        let mut encode_buf: Vec<u8> = Vec::new();
+        let mut frame_bytes = 0u64;
+        for object in objects {
+            let bytes = std::fs::read(object_path(store, object)).map_err(|error| format!("{object:?}: {error}"))?;
+            let length = bytes.len() as u64;
+            if length > nanorust::batch::BATCH_INLINE_BYTES_MAX {
+                self.send_frame(shard, family, &mut frame, &mut encode_buf)?;
+                frame_bytes = 0;
+                self.put_file(shard, object, &bytes)?;
+                continue;
+            }
+            if frame.len() == nanorust::batch::BATCH_RECORDS_MAX || frame_bytes + length > nanorust::batch::BATCH_BYTES_MAX {
+                self.send_frame(shard, family, &mut frame, &mut encode_buf)?;
+                frame_bytes = 0;
+            }
+            frame_bytes += length;
+            frame.push(nanorust::batch::Record {
+                object: object.clone(),
+                status: nanorust::batch::Status::Present(bytes),
+            });
+        }
+        self.send_frame(shard, family, &mut frame, &mut encode_buf)?;
+        Ok(objects.len())
+    }
+
+    pub fn push_objects(
+        &self,
+        store: &crate::store::Store,
+        family: &nanorust::sha256::Digest,
+        objects: &[Object],
+        gate: Option<&Object>,
+    ) -> Result<usize, String> {
+        let shard = self.shard(family);
+        let lacking = self.lacking(shard, family, objects)?;
+        if gate.is_some_and(|gate| !lacking.contains(gate)) {
+            return Ok(0);
+        }
+        let send: Vec<Object> = objects.iter().filter(|object| lacking.contains(object)).cloned().collect();
+        self.upload(shard, store, family, &send)
+    }
+
+    pub fn push(
+        &self,
+        store: &crate::store::Store,
+        pre_key: &nanorust::sha256::Digest,
+        manifest: &nanorust::sha256::Digest,
+    ) -> Result<usize, String> {
+        let action = Object::Action(nanorust::key::action_key(pre_key, manifest));
+        let action_bytes = std::fs::read(object_path(store, &action)).map_err(|error| error.to_string())?;
+        let manifest_object = Object::Manifest(*pre_key, *manifest);
+        let mut digests = nanorust::key::action_blobs(&action_bytes).unwrap_or_default();
+        digests.sort();
+        digests.dedup();
+        let mut objects: Vec<Object> = digests.into_iter().map(Object::Blob).collect();
+        objects.push(action);
+        objects.push(manifest_object.clone());
+        self.push_objects(store, pre_key, &objects, Some(&manifest_object))
     }
 }

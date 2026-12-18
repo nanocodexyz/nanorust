@@ -4,7 +4,7 @@ use crate::meet::{
 };
 use crate::remote::Object;
 use crate::sha256::Digest;
-use crate::tier::LOOKUP_FRESH_MS;
+pub const LOOKUP_FRESH_MS: u64 = 15_000;
 use nanorust_sim_core::{Canary, armed};
 use std::sync::Arc;
 

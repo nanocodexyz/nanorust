@@ -1,6 +1,6 @@
-use crate::alias::{NO_OWNER, escapes_with_owners_nc_into};
-use crate::cfg::{Cfg, for_each_successor, for_each_successor_block};
-use nanorust_ir::{BinaryOp, Body, CastOp, InstData, StackSlot, Type};
+use crate::alias::{NO_OWNER, Root, escapes_with_owners_nc_into, root_of};
+use crate::cfg::{for_each_successor, for_each_successor_block};
+use nanorust_ir::{BinaryOp, Body, Callee, CastOp, InstData, Module, ParamKind, StackSlot, Type, Value, ValueDef};
 
 const SLOT_COLOR_MAX: usize = 512;
 
@@ -57,6 +57,212 @@ fn add_clique(interfere: &mut [u64], words: usize, active: &[u64]) {
     }
 }
 
+fn const_u64(body: &Body, val: Value) -> Option<u64> {
+    let v = body.resolve(val);
+    let ValueDef::Result(inst, 0) = body.values[v.index()].def else {
+        return None;
+    };
+    if let InstData::Iconst { imm, .. } = body.insts[inst.index()] {
+        u64::try_from(imm).ok()
+    } else {
+        None
+    }
+}
+
+fn byte_mask_for(off: i64, len: u64, slot_size: u32) -> u64 {
+    if off < 0 || slot_size == 0 || slot_size > 64 {
+        return 0;
+    }
+    let start = off as u64;
+    if start >= u64::from(slot_size) {
+        return 0;
+    }
+    let end = start.saturating_add(len).min(u64::from(slot_size));
+    let width = end - start;
+    if width == 0 {
+        return 0;
+    }
+    let bits = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+    bits << start
+}
+
+fn full_mask_for(slot_size: u32) -> u64 {
+    if slot_size == 0 || slot_size > 64 {
+        0
+    } else if slot_size == 64 {
+        u64::MAX
+    } else {
+        (1u64 << slot_size) - 1
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WriteEffect {
+    None,
+    FullKill(u16),
+    PartialBytes(u16, u64),
+}
+
+fn classify_write_effect(
+    module: &Module,
+    body: &Body,
+    inst_data: InstData,
+    owner: &[u32],
+    cand_of: &[u16],
+    cap_mask: &[u64],
+) -> WriteEffect {
+    match inst_data {
+        InstData::Store { flags, offset, args } if !flags.volatile => {
+            let val = args[0];
+            let addr = args[1];
+            let s = owner[addr.index()];
+            if s == NO_OWNER || owner[val.index()] == s {
+                return WriteEffect::None;
+            }
+            let c = cand_of[s as usize];
+            if c == u16::MAX || get_bit(cap_mask, usize::from(c)) {
+                return WriteEffect::None;
+            }
+            let (Root::Slot(rs), off) = root_of(body, addr, i64::from(offset)) else {
+                return WriteEffect::None;
+            };
+            if rs != s {
+                return WriteEffect::None;
+            }
+            let sz = body.slots[s as usize].size;
+            let bytes = u64::from(body.value_type(val).bytes());
+            if off == 0 && bytes >= u64::from(sz) {
+                WriteEffect::FullKill(c)
+            } else {
+                let mask = byte_mask_for(off, bytes, sz);
+                if mask != 0 {
+                    WriteEffect::PartialBytes(c, mask)
+                } else {
+                    WriteEffect::None
+                }
+            }
+        }
+        InstData::Memset { args } => {
+            let dst = args[0];
+            let s = owner[dst.index()];
+            if s == NO_OWNER {
+                return WriteEffect::None;
+            }
+            let c = cand_of[s as usize];
+            if c == u16::MAX || get_bit(cap_mask, usize::from(c)) {
+                return WriteEffect::None;
+            }
+            let (Root::Slot(rs), off) = root_of(body, dst, 0) else {
+                return WriteEffect::None;
+            };
+            let Some(len) = const_u64(body, args[2]) else {
+                return WriteEffect::None;
+            };
+            if rs != s {
+                return WriteEffect::None;
+            }
+            let sz = body.slots[s as usize].size;
+            if off == 0 && len >= u64::from(sz) {
+                WriteEffect::FullKill(c)
+            } else {
+                let mask = byte_mask_for(off, len, sz);
+                if mask != 0 {
+                    WriteEffect::PartialBytes(c, mask)
+                } else {
+                    WriteEffect::None
+                }
+            }
+        }
+        InstData::Memcpy { args } | InstData::Memmove { args } => {
+            let dst = args[0];
+            let src = args[1];
+            let s = owner[dst.index()];
+            if s == NO_OWNER || owner[src.index()] == s {
+                return WriteEffect::None;
+            }
+            let c = cand_of[s as usize];
+            if c == u16::MAX || get_bit(cap_mask, usize::from(c)) {
+                return WriteEffect::None;
+            }
+            let (Root::Slot(rs), off) = root_of(body, dst, 0) else {
+                return WriteEffect::None;
+            };
+            let Some(len) = const_u64(body, args[2]) else {
+                return WriteEffect::None;
+            };
+            if rs != s {
+                return WriteEffect::None;
+            }
+            let sz = body.slots[s as usize].size;
+            if off == 0 && len >= u64::from(sz) {
+                WriteEffect::FullKill(c)
+            } else {
+                let mask = byte_mask_for(off, len, sz);
+                if mask != 0 {
+                    WriteEffect::PartialBytes(c, mask)
+                } else {
+                    WriteEffect::None
+                }
+            }
+        }
+        InstData::Call {
+            callee: Callee::Direct(fid),
+            args,
+        } => {
+            let params = &module.func(fid).sig.params;
+            let call_args = body.list(args);
+            let mut sret_slot = None;
+            for (i, p) in params.iter().enumerate() {
+                if matches!(p.kind, ParamKind::Sret)
+                    && let Some(&arg) = call_args.get(i)
+                {
+                    let s = owner[arg.index()];
+                    if s != NO_OWNER {
+                        let c = cand_of[s as usize];
+                        if c != u16::MAX
+                            && !get_bit(cap_mask, usize::from(c))
+                            && matches!(root_of(body, arg, 0), (Root::Slot(rs), 0) if rs == s)
+                        {
+                            let alias_other = call_args.iter().enumerate().any(|(j, &a)| j != i && owner[a.index()] == s);
+                            if !alias_other {
+                                sret_slot = Some(c);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            match sret_slot {
+                Some(c) => WriteEffect::FullKill(c),
+                None => WriteEffect::None,
+            }
+        }
+        _ => WriteEffect::None,
+    }
+}
+
+fn is_pure_ptr_op(body: &Body, inst: nanorust_ir::Inst, data: InstData, owner: &[u32]) -> bool {
+    match data {
+        InstData::StackAddr { .. } => true,
+        InstData::Binary {
+            op: BinaryOp::Iadd | BinaryOp::Isub,
+            ..
+        } => {
+            let res = body.inst_results(inst)[0];
+            owner[res.index()] != NO_OWNER
+        }
+        InstData::Cast {
+            op: CastOp::Bitcast,
+            to: Type::Ptr,
+            arg,
+        } if body.value_type(arg) == Type::Ptr => {
+            let res = body.inst_results(inst)[0];
+            owner[res.index()] != NO_OWNER
+        }
+        _ => false,
+    }
+}
+
 struct SlotColorScratch {
     slot_mixed_entry: Vec<bool>,
     owner: Vec<u32>,
@@ -64,18 +270,18 @@ struct SlotColorScratch {
     cands: Vec<usize>,
     cand_of: Vec<u16>,
     has_use: Vec<u64>,
-    first_at: Vec<Vec<(usize, u16)>>,
-    last_at: Vec<Vec<(usize, u16)>>,
-    entry_first: Vec<u16>,
-    seen_block_first: Vec<usize>,
-    seen_block_last: Vec<usize>,
-    touched: Vec<u16>,
+    ue_use: Vec<u64>,
+    def_kill: Vec<u64>,
+    killed_bytes: Vec<u64>,
+    touched_bytes: Vec<u16>,
     used_any: Vec<u64>,
     cap_mask: Vec<u64>,
+    first_touch: Vec<usize>,
+    first_touched: Vec<u16>,
     fwd_in: Vec<u64>,
-    bwd_in: Vec<u64>,
-    bwd_out: Vec<u64>,
     fwd_out: Vec<u64>,
+    live_in: Vec<u64>,
+    live_out: Vec<u64>,
     tmp: Vec<u64>,
     interfere: Vec<u64>,
     cur: Vec<u64>,
@@ -85,6 +291,7 @@ struct SlotColorScratch {
     groups_align: Vec<u32>,
     groups_interfere: Vec<u64>,
     remap: Vec<Option<usize>>,
+    inst_touches: Vec<u16>,
 }
 
 impl SlotColorScratch {
@@ -96,18 +303,18 @@ impl SlotColorScratch {
             cands: Vec::new(),
             cand_of: Vec::new(),
             has_use: Vec::new(),
-            first_at: Vec::new(),
-            last_at: Vec::new(),
-            entry_first: Vec::new(),
-            seen_block_first: Vec::new(),
-            seen_block_last: Vec::new(),
-            touched: Vec::new(),
+            ue_use: Vec::new(),
+            def_kill: Vec::new(),
+            killed_bytes: Vec::new(),
+            touched_bytes: Vec::new(),
             used_any: Vec::new(),
             cap_mask: Vec::new(),
+            first_touch: Vec::new(),
+            first_touched: Vec::new(),
             fwd_in: Vec::new(),
-            bwd_in: Vec::new(),
-            bwd_out: Vec::new(),
             fwd_out: Vec::new(),
+            live_in: Vec::new(),
+            live_out: Vec::new(),
             tmp: Vec::new(),
             interfere: Vec::new(),
             cur: Vec::new(),
@@ -117,6 +324,7 @@ impl SlotColorScratch {
             groups_align: Vec::new(),
             groups_interfere: Vec::new(),
             remap: Vec::new(),
+            inst_touches: Vec::new(),
         }
     }
 }
@@ -125,132 +333,33 @@ thread_local! {
     static SLOTCOLOR_SCRATCH: std::cell::RefCell<SlotColorScratch> = const { std::cell::RefCell::new(SlotColorScratch::new()) };
 }
 
-fn collect_uses_into(body: &Body, cfg: &Cfg, words: usize, sc: &mut SlotColorScratch) {
-    let SlotColorScratch {
-        slot_mixed_entry,
-        owner,
-        cand_of,
-        has_use,
-        first_at,
-        last_at,
-        entry_first,
-        seen_block_first,
-        seen_block_last,
-        touched,
-        ..
-    } = sc;
-    let n_blocks = body.blocks.len();
-    has_use.clear();
-    has_use.resize(n_blocks * words, 0);
-    if first_at.len() < n_blocks {
-        first_at.resize_with(n_blocks, Vec::new);
-        last_at.resize_with(n_blocks, Vec::new);
-    }
-    for i in 0..n_blocks {
-        first_at[i].clear();
-        last_at[i].clear();
-    }
-    let entry_idx = body.entry().index();
-    entry_first.clear();
-    for (slot, &mixed) in slot_mixed_entry.iter().enumerate() {
-        if mixed {
-            let c = cand_of[slot];
-            if c != u16::MAX {
-                set_bit(&mut has_use[entry_idx * words..(entry_idx + 1) * words], usize::from(c));
-                entry_first.push(c);
+fn collect_inst_touches(body: &Body, inst: nanorust_ir::Inst, data: InstData, owner: &[u32], cand_of: &[u16], out: &mut Vec<u16>) {
+    out.clear();
+    let mut record = |v: Value| {
+        let s = owner[v.index()];
+        if s != NO_OWNER {
+            let c = cand_of[s as usize];
+            if c != u16::MAX && !out.contains(&c) {
+                out.push(c);
             }
         }
-    }
-    seen_block_first.clear();
-    seen_block_first.resize(cand_of.len(), usize::MAX);
-    seen_block_last.clear();
-    seen_block_last.resize(cand_of.len(), usize::MAX);
-    touched.clear();
-    for &block in &cfg.rpo {
-        let bi = block.index();
-        touched.clear();
-        if bi == entry_idx {
-            for &c in entry_first.iter() {
-                let ci = usize::from(c);
-                if seen_block_first[ci] == usize::MAX {
-                    seen_block_first[ci] = 0;
-                    seen_block_last[ci] = 0;
-                    touched.push(c);
+    };
+    body.for_each_arg(inst, &mut record);
+    if data.is_terminator() {
+        for_each_successor(body, inst, |call| {
+            let target = body.block_call(call).block;
+            let params = &body.blocks[target.index()].params;
+            for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
+                let s = owner[arg.index()];
+                if s != NO_OWNER && owner[param.index()] != s {
+                    record(arg);
                 }
             }
-        }
-        let insts = &body.blocks[bi].insts;
-        for (ii, &inst) in insts.iter().enumerate() {
-            let data = body.insts[inst.index()];
-            if matches!(data, InstData::StackAddr { .. }) {
-                continue;
-            }
-            let pure_ptr_op = match data {
-                InstData::Binary {
-                    op: BinaryOp::Iadd | BinaryOp::Isub,
-                    ..
-                } => {
-                    let res = body.inst_results(inst)[0];
-                    owner[res.index()] != NO_OWNER
-                }
-                InstData::Cast {
-                    op: CastOp::Bitcast,
-                    to: Type::Ptr,
-                    arg,
-                } if body.value_type(arg) == Type::Ptr => {
-                    let res = body.inst_results(inst)[0];
-                    owner[res.index()] != NO_OWNER
-                }
-                _ => false,
-            };
-            if pure_ptr_op {
-                continue;
-            }
-            let mut record = |v: nanorust_ir::Value| {
-                let s = owner[v.index()];
-                if s != NO_OWNER {
-                    let c = cand_of[s as usize];
-                    if c != u16::MAX {
-                        let ci = usize::from(c);
-                        if seen_block_first[ci] == usize::MAX {
-                            seen_block_first[ci] = ii;
-                            touched.push(c);
-                        }
-                        seen_block_last[ci] = ii;
-                    }
-                }
-            };
-            body.for_each_arg(inst, &mut record);
-            if data.is_terminator() {
-                for_each_successor(body, inst, |call| {
-                    let target = body.block_call(call).block;
-                    let params = &body.blocks[target.index()].params;
-                    for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
-                        let s = owner[arg.index()];
-                        if s != NO_OWNER && owner[param.index()] != s {
-                            record(arg);
-                        }
-                    }
-                });
-            }
-        }
-        if !touched.is_empty() {
-            let row = &mut has_use[bi * words..(bi + 1) * words];
-            for &c in touched.iter() {
-                let ci = usize::from(c);
-                set_bit(row, ci);
-                first_at[bi].push((seen_block_first[ci], c));
-                last_at[bi].push((seen_block_last[ci], c));
-                seen_block_first[ci] = usize::MAX;
-                seen_block_last[ci] = usize::MAX;
-            }
-            first_at[bi].sort_unstable();
-            last_at[bi].sort_unstable();
-        }
+        });
     }
 }
 
-pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
+pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
     let slot_count = body.slots.len();
     if slot_count < 2 {
         return false;
@@ -305,19 +414,27 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
             }
         }
         let words = k.div_ceil(64);
-        collect_uses_into(body, &cfg, words, &mut sc);
+        let n_blocks = body.blocks.len();
+        let entry_idx = body.entry().index();
         let SlotColorScratch {
+            slot_mixed_entry,
+            owner,
             escaped,
             cands,
+            cand_of,
             has_use,
-            first_at,
-            last_at,
+            ue_use,
+            def_kill,
+            killed_bytes,
+            touched_bytes,
             used_any,
             cap_mask,
+            first_touch,
+            first_touched,
             fwd_in,
-            bwd_in,
-            bwd_out,
             fwd_out,
+            live_in,
+            live_out,
             tmp,
             interfere,
             cur,
@@ -327,40 +444,127 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
             groups_align,
             groups_interfere,
             remap,
-            ..
+            inst_touches,
         } = &mut *sc;
-        used_any.clear();
-        used_any.resize(words, 0);
-        let n_blocks = body.blocks.len();
-        for &block in &cfg.rpo {
-            let bi = block.index();
-            or_assign(used_any, &has_use[bi * words..(bi + 1) * words]);
-        }
         cap_mask.clear();
         cap_mask.resize(words, 0);
-        let mut live_cands = 0usize;
         for (ci, &slot) in cands.iter().enumerate() {
+            if escaped[slot] || slot_mixed_entry[slot] {
+                set_bit(cap_mask, ci);
+            }
+        }
+        has_use.clear();
+        has_use.resize(n_blocks * words, 0);
+        ue_use.clear();
+        ue_use.resize(n_blocks * words, 0);
+        def_kill.clear();
+        def_kill.resize(n_blocks * words, 0);
+        killed_bytes.clear();
+        killed_bytes.resize(k, 0);
+        touched_bytes.clear();
+        used_any.clear();
+        used_any.resize(words, 0);
+
+        for (slot, &mixed) in slot_mixed_entry.iter().enumerate() {
+            if mixed {
+                let c = cand_of[slot];
+                if c != u16::MAX {
+                    let ci = usize::from(c);
+                    set_bit(&mut has_use[entry_idx * words..(entry_idx + 1) * words], ci);
+                    set_bit(&mut ue_use[entry_idx * words..(entry_idx + 1) * words], ci);
+                    set_bit(used_any, ci);
+                }
+            }
+        }
+
+        for &block in &cfg.rpo {
+            let bi = block.index();
+            let base = bi * words;
+            let insts = &body.blocks[bi].insts;
+            for &c in touched_bytes.iter() {
+                killed_bytes[usize::from(c)] = 0;
+            }
+            touched_bytes.clear();
+            for &inst in insts.iter().rev() {
+                let data = body.insts[inst.index()];
+                if is_pure_ptr_op(body, inst, data, owner) {
+                    continue;
+                }
+                let eff = classify_write_effect(module, body, data, owner, cand_of, cap_mask);
+                collect_inst_touches(body, inst, data, owner, cand_of, inst_touches);
+                let killed_cand = match eff {
+                    WriteEffect::FullKill(c) => {
+                        let ci = usize::from(c);
+                        set_bit(&mut has_use[base..base + words], ci);
+                        set_bit(used_any, ci);
+                        set_bit(&mut def_kill[base..base + words], ci);
+                        clear_bit(&mut ue_use[base..base + words], ci);
+                        if killed_bytes[ci] != 0 {
+                            killed_bytes[ci] = 0;
+                        }
+                        Some(c)
+                    }
+                    WriteEffect::PartialBytes(c, mask) => {
+                        let ci = usize::from(c);
+                        set_bit(&mut has_use[base..base + words], ci);
+                        set_bit(used_any, ci);
+                        let full = full_mask_for(body.slots[cands[ci]].size);
+                        if killed_bytes[ci] == 0 {
+                            touched_bytes.push(c);
+                        }
+                        killed_bytes[ci] |= mask;
+                        if full != 0 && (killed_bytes[ci] & full) == full {
+                            set_bit(&mut def_kill[base..base + words], ci);
+                            clear_bit(&mut ue_use[base..base + words], ci);
+                            killed_bytes[ci] = 0;
+                        } else {
+                            set_bit(&mut ue_use[base..base + words], ci);
+                        }
+                        Some(c)
+                    }
+                    WriteEffect::None => None,
+                };
+                for &c in inst_touches.iter() {
+                    if Some(c) == killed_cand {
+                        continue;
+                    }
+                    let ci = usize::from(c);
+                    set_bit(&mut has_use[base..base + words], ci);
+                    set_bit(used_any, ci);
+                    set_bit(&mut ue_use[base..base + words], ci);
+                    if killed_bytes[ci] != 0 {
+                        killed_bytes[ci] = 0;
+                    }
+                }
+            }
+        }
+        for &c in touched_bytes.iter() {
+            killed_bytes[usize::from(c)] = 0;
+        }
+        touched_bytes.clear();
+
+        let mut live_cands = 0usize;
+        for ci in 0..k {
             if get_bit(used_any, ci) {
                 live_cands += 1;
-                if escaped[slot] {
-                    set_bit(cap_mask, ci);
-                }
             }
         }
         if live_cands < 2 {
             return false;
         }
+
         fwd_in.clear();
         fwd_in.resize(n_blocks * words, 0);
-        bwd_in.clear();
-        bwd_in.resize(n_blocks * words, 0);
-        bwd_out.clear();
-        bwd_out.resize(n_blocks * words, 0);
+        fwd_out.clear();
+        fwd_out.resize(n_blocks * words, 0);
+        live_in.clear();
+        live_in.resize(n_blocks * words, 0);
+        live_out.clear();
+        live_out.resize(n_blocks * words, 0);
+        tmp.clear();
+        tmp.resize(words, 0);
+
         if cfg.rpo.len() > 1 {
-            fwd_out.clear();
-            fwd_out.resize(n_blocks * words, 0);
-            tmp.clear();
-            tmp.resize(words, 0);
             loop {
                 let mut dirty = false;
                 for &block in &cfg.rpo {
@@ -397,16 +601,16 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
                         if cfg.order[si] != crate::cfg::NONE {
                             let sbase = si * words;
                             for w in 0..words {
-                                tmp[w] |= bwd_in[sbase + w];
+                                tmp[w] |= live_in[sbase + w];
                             }
                         }
                     });
-                    bwd_out[base..base + words].copy_from_slice(tmp);
+                    live_out[base..base + words].copy_from_slice(tmp);
                     for w in 0..words {
-                        tmp[w] |= has_use[base + w];
+                        tmp[w] = ue_use[base + w] | (tmp[w] & !def_kill[base + w]);
                     }
-                    if tmp[..] != bwd_in[base..base + words] {
-                        bwd_in[base..base + words].copy_from_slice(tmp);
+                    if tmp[..] != live_in[base..base + words] {
+                        live_in[base..base + words].copy_from_slice(tmp);
                         dirty = true;
                     }
                 }
@@ -415,43 +619,122 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
                 }
             }
         }
+
         interfere.clear();
         interfere.resize(k * words, 0);
         cur.clear();
         cur.resize(words, 0);
+        first_touch.clear();
+        first_touch.resize(k, usize::MAX);
+        first_touched.clear();
+
         for &block in &cfg.rpo {
             let bi = block.index();
             let base = bi * words;
+            let insts = &body.blocks[bi].insts;
+            for &c in first_touched.iter() {
+                first_touch[usize::from(c)] = usize::MAX;
+            }
+            first_touched.clear();
+            for (ii, &inst) in insts.iter().enumerate() {
+                let data = body.insts[inst.index()];
+                if is_pure_ptr_op(body, inst, data, owner) {
+                    continue;
+                }
+                collect_inst_touches(body, inst, data, owner, cand_of, inst_touches);
+                for &c in inst_touches.iter() {
+                    let ci = usize::from(c);
+                    if first_touch[ci] == usize::MAX {
+                        first_touch[ci] = ii;
+                        first_touched.push(c);
+                    }
+                }
+            }
             for w in 0..words {
-                cur[w] = fwd_in[base + w] & (bwd_in[base + w] | cap_mask[w]);
+                let reached_out = fwd_in[base + w] | has_use[base + w];
+                cur[w] = reached_out & (live_out[base + w] | cap_mask[w]);
             }
             add_clique(interfere, words, cur);
-            if first_at[bi].is_empty() {
-                continue;
+            for &c in touched_bytes.iter() {
+                killed_bytes[usize::from(c)] = 0;
             }
-            let firsts = &first_at[bi];
-            let lasts = &last_at[bi];
-            let mut fi = 0usize;
-            let mut li = 0usize;
-            while fi < firsts.len() || li < lasts.len() {
-                let next_f = firsts.get(fi).map_or(usize::MAX, |&(ii, _)| ii);
-                let next_l = lasts.get(li).map_or(usize::MAX, |&(ii, _)| ii);
-                let ii = next_f.min(next_l);
-                while fi < firsts.len() && firsts[fi].0 == ii {
-                    let ci = usize::from(firsts[fi].1);
-                    set_bit(cur, ci);
-                    connect_with_active(interfere, words, ci, cur);
-                    fi += 1;
+            touched_bytes.clear();
+            for (ii, &inst) in insts.iter().enumerate().rev() {
+                let data = body.insts[inst.index()];
+                if is_pure_ptr_op(body, inst, data, owner) {
+                    continue;
                 }
-                while li < lasts.len() && lasts[li].0 == ii {
-                    let ci = usize::from(lasts[li].1);
-                    if !get_bit(cap_mask, ci) && !get_bit(&bwd_out[base..base + words], ci) {
+                let eff = classify_write_effect(module, body, data, owner, cand_of, cap_mask);
+                collect_inst_touches(body, inst, data, owner, cand_of, inst_touches);
+                let write_cand = match eff {
+                    WriteEffect::FullKill(c) | WriteEffect::PartialBytes(c, _) => Some(c),
+                    WriteEffect::None => None,
+                };
+                for &c in inst_touches.iter() {
+                    set_bit(cur, usize::from(c));
+                }
+                if let Some(c) = write_cand {
+                    set_bit(cur, usize::from(c));
+                }
+                for &c in inst_touches.iter() {
+                    connect_with_active(interfere, words, usize::from(c), cur);
+                }
+                if let Some(c) = write_cand {
+                    connect_with_active(interfere, words, usize::from(c), cur);
+                }
+                for &c in inst_touches.iter() {
+                    if Some(c) == write_cand {
+                        continue;
+                    }
+                    let ci = usize::from(c);
+                    if killed_bytes[ci] != 0 {
+                        killed_bytes[ci] = 0;
+                    }
+                    if first_touch[ci] == ii && !get_bit(&fwd_in[base..base + words], ci) {
                         clear_bit(cur, ci);
                     }
-                    li += 1;
+                }
+                match eff {
+                    WriteEffect::FullKill(c) => {
+                        let ci = usize::from(c);
+                        clear_bit(cur, ci);
+                        killed_bytes[ci] = 0;
+                    }
+                    WriteEffect::PartialBytes(c, mask) => {
+                        let ci = usize::from(c);
+                        let full = full_mask_for(body.slots[cands[ci]].size);
+                        if killed_bytes[ci] == 0 {
+                            touched_bytes.push(c);
+                        }
+                        killed_bytes[ci] |= mask;
+                        if (full != 0 && (killed_bytes[ci] & full) == full)
+                            || (first_touch[ci] == ii && !get_bit(&fwd_in[base..base + words], ci))
+                        {
+                            clear_bit(cur, ci);
+                            killed_bytes[ci] = 0;
+                        }
+                    }
+                    WriteEffect::None => {}
+                }
+            }
+            if bi == entry_idx {
+                for (slot, &mixed) in slot_mixed_entry.iter().enumerate() {
+                    if mixed {
+                        let c = cand_of[slot];
+                        if c != u16::MAX {
+                            let ci = usize::from(c);
+                            set_bit(cur, ci);
+                            connect_with_active(interfere, words, ci, cur);
+                        }
+                    }
                 }
             }
         }
+        for &c in touched_bytes.iter() {
+            killed_bytes[usize::from(c)] = 0;
+        }
+        touched_bytes.clear();
+
         order.clear();
         for ci in 0..k {
             if get_bit(used_any, ci) {
@@ -479,10 +762,18 @@ pub fn run(body: &mut Body, nocapture: &[u64]) -> bool {
             let size = body.slots[slot].size;
             let align = body.slots[slot].align;
             let mut chosen: Option<usize> = None;
+            let mut chosen_waste = u32::MAX;
             for g in 0..groups_rep.len() {
                 if !get_bit(&groups_interfere[g * words..(g + 1) * words], ci) {
-                    chosen = Some(g);
-                    break;
+                    let gsz = groups_size[g];
+                    let waste = gsz.abs_diff(size);
+                    if chosen.is_none() || waste < chosen_waste {
+                        chosen = Some(g);
+                        chosen_waste = waste;
+                        if waste == 0 {
+                            break;
+                        }
+                    }
                 }
             }
             if let Some(g) = chosen {

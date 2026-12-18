@@ -3053,7 +3053,8 @@ fn invoke_one_elf(module: &ElfModule, sym_name: &str, abi: TestCallAbi) -> CallO
         Some(addr) => match abi {
             TestCallAbi::Void => {
                 let entry: extern "C-unwind" fn() = unsafe { std::mem::transmute::<usize, extern "C-unwind" fn()>(addr) };
-                match catch_jit_call_with_eh(foreign_eh, entry) {
+                #[allow(clippy::redundant_closure)]
+                match catch_jit_call_with_eh(foreign_eh, || entry()) {
                     Ok(()) => CallOutcome::Ok,
                     Err(msg) => CallOutcome::Panicked(msg),
                 }

@@ -53,6 +53,10 @@ pub trait MachInst {
     fn is_rematerializable(&self) -> bool {
         false
     }
+
+    fn remat_cost(&self) -> u8 {
+        1
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

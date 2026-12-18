@@ -124,6 +124,21 @@ pub fn has_avx512(features: u64) -> bool {
         false
     }
 }
+
+pub fn has_adx(features: u64) -> bool {
+    const REQ: u64 = nanorust_ir::features::BMI2 | nanorust_ir::features::AVX2;
+    if (features & REQ) != REQ {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("adx")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
 pub const BLOCK_NONE: u32 = u32::MAX;
 const INST_ABSORBED: u8 = 1 << 0;
 const INST_FOLDED_LOAD: u8 = 1 << 1;
@@ -981,6 +996,45 @@ impl<'a> Lower<'a> {
                 }
                 if let Some(b) = m.absorb_b {
                     lower.s.inst_flags[b.index()] |= INST_ABSORBED;
+                }
+                continue;
+            }
+            if has_adx(lower.features)
+                && let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Iadd,
+                    args,
+                } = body.insts[inst.index()]
+                && lower.value_type(body.inst_results(inst)[0]) == Type::I128
+            {
+                let mut absorbed_child = None;
+                for &side in &args {
+                    let rv = body.resolve(side);
+                    if lower.use_count(rv) != 1 {
+                        continue;
+                    }
+                    let ValueDef::Result(child, 0) = body.values[rv.index()].def else {
+                        continue;
+                    };
+                    if (lower.s.inst_flags[child.index()] & INST_ABSORBED) != 0 {
+                        continue;
+                    }
+                    if let InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Iadd,
+                        args: cargs,
+                    } = body.insts[child.index()]
+                    {
+                        let child_has_absorbed_grandchild = cargs.iter().any(|&g| {
+                            let rg = body.resolve(g);
+                            matches!(body.values[rg.index()].def, ValueDef::Result(gi, 0) if (lower.s.inst_flags[gi.index()] & INST_ABSORBED) != 0)
+                        });
+                        if !child_has_absorbed_grandchild {
+                            absorbed_child = Some(child);
+                            break;
+                        }
+                    }
+                }
+                if let Some(child) = absorbed_child {
+                    lower.s.inst_flags[child.index()] |= INST_ABSORBED;
                 }
                 continue;
             }

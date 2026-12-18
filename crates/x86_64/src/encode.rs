@@ -1014,6 +1014,49 @@ impl Encoder {
                 self.vex3_rm_imm_bytes(3, 3, width == Width::W64, false, 0xf0, dst.number(), 0, src, 1);
                 self.put(amount);
             }
+            Inst::MulxRR {
+                width,
+                dst_hi,
+                dst_lo,
+                src,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64, "mulx is 32 or 64 bits");
+                self.vex3_rr(
+                    2,
+                    3,
+                    width == Width::W64,
+                    false,
+                    0xf6,
+                    dst_hi.number(),
+                    dst_lo.number(),
+                    src.number(),
+                );
+            }
+            Inst::MulxRM {
+                width,
+                dst_hi,
+                dst_lo,
+                ref src,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64, "mulx is 32 or 64 bits");
+                self.vex3_rm(2, 3, width == Width::W64, false, 0xf6, dst_hi.number(), dst_lo.number(), src);
+            }
+            Inst::AdcxRR { width, dst, src } => {
+                assert!(width == Width::W32 || width == Width::W64, "adcx is 32 or 64 bits");
+                self.op_rr(&[0x66], width == Width::W64, &[0x0f, 0x38, 0xf6], dst.number(), src.number(), false);
+            }
+            Inst::AdcxRM { width, dst, ref src } => {
+                assert!(width == Width::W32 || width == Width::W64, "adcx is 32 or 64 bits");
+                self.op_rm(&[0x66], width == Width::W64, &[0x0f, 0x38, 0xf6], dst.number(), src, false, 0);
+            }
+            Inst::AdoxRR { width, dst, src } => {
+                assert!(width == Width::W32 || width == Width::W64, "adox is 32 or 64 bits");
+                self.op_rr(&[0xf3], width == Width::W64, &[0x0f, 0x38, 0xf6], dst.number(), src.number(), false);
+            }
+            Inst::AdoxRM { width, dst, ref src } => {
+                assert!(width == Width::W32 || width == Width::W64, "adox is 32 or 64 bits");
+                self.op_rm(&[0xf3], width == Width::W64, &[0x0f, 0x38, 0xf6], dst.number(), src, false, 0);
+            }
             Inst::Bswap { width, dst } => {
                 assert!(width == Width::W32 || width == Width::W64, "bswap is 32 or 64 bits");
                 self.rex(width == Width::W64, 0, 0, dst.number(), false);
@@ -1660,6 +1703,28 @@ impl Encoder {
                     VexFmaKind::Fnmsub231 => 0xbe,
                 };
                 self.evex_rm(2, 1, w, width.ll(), opcode, dst.number(), src1.number(), &src2, 0, width.bytes());
+            }
+            Inst::EvexTernlogRR {
+                qword,
+                width,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                self.evex_rr(3, 1, qword, width.ll(), 0x25, dst.number(), src1.number(), src2.number());
+                self.bytes.push(imm);
+            }
+            Inst::EvexTernlogRM {
+                qword,
+                width,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                self.evex_rm(3, 1, qword, width.ll(), 0x25, dst.number(), src1.number(), &src2, 1, width.bytes());
+                self.bytes.push(imm);
             }
             Inst::EvexCmpMaskRR {
                 op,

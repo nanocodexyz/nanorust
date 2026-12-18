@@ -605,7 +605,12 @@ fn late(
             dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
-        if body.slots.len() >= 2 && slotcolor::run(body, nocapture) {
+        if !size_opt && body.blocks[0].insts.len() >= 12 && vecopt::run_with_noalias(body, noalias) {
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            single_changed = true;
+        }
+        if body.slots.len() >= 2 && slotcolor::run(module, body, nocapture) {
             if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
                 step_ro(module, body, Pass::Dce, observer, noalias, readonly);
             }
@@ -988,7 +993,7 @@ fn late(
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
     }
     let mut post_changed = false;
-    if body.slots.len() >= 2 && slotcolor::run(body, nocapture) {
+    if body.slots.len() >= 2 && slotcolor::run(module, body, nocapture) {
         if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }

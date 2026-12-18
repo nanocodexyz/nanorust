@@ -347,6 +347,38 @@ pub enum MInst {
         src: Amode,
         amount: u8,
     },
+    Mulx {
+        width: Width,
+        dst_hi: Reg,
+        dst_lo: Reg,
+        src: Reg,
+    },
+    MulxMem {
+        width: Width,
+        dst_hi: Reg,
+        dst_lo: Reg,
+        src: Amode,
+    },
+    Adcx {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    AdcxMem {
+        width: Width,
+        dst: Reg,
+        src: Amode,
+    },
+    Adox {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    AdoxMem {
+        width: Width,
+        dst: Reg,
+        src: Amode,
+    },
     Bswap {
         width: Width,
         dst: Reg,
@@ -727,6 +759,22 @@ pub enum MInst {
         src1: Reg,
         src2: Amode,
     },
+    EvexTernlog {
+        qword: bool,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        imm: u8,
+    },
+    EvexTernlogMem {
+        qword: bool,
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+        imm: u8,
+    },
     EvexCmpMaskToGpr {
         op: EvexCmpMaskOp,
         width: EvexWidth,
@@ -968,6 +1016,26 @@ impl MInst {
                 src2.visit(f);
                 f(dst, Def);
             }
+            MInst::Mulx { dst_hi, dst_lo, src, .. } => {
+                fixed(f, Gpr::Rdx, Use);
+                f(src, Use);
+                f(dst_hi, Def);
+                f(dst_lo, Def);
+            }
+            MInst::MulxMem { dst_hi, dst_lo, src, .. } => {
+                fixed(f, Gpr::Rdx, Use);
+                src.visit(f);
+                f(dst_hi, Def);
+                f(dst_lo, Def);
+            }
+            MInst::Adcx { dst, src, .. } | MInst::Adox { dst, src, .. } => {
+                f(dst, Mod);
+                f(src, Use);
+            }
+            MInst::AdcxMem { dst, src, .. } | MInst::AdoxMem { dst, src, .. } => {
+                f(dst, Mod);
+                src.visit(f);
+            }
             MInst::Punpcklqdq { dst, src } | MInst::Movhlps { dst, src } | MInst::RoundScalarVec { dst, src, .. } => {
                 f(dst, Mod);
                 f(src, Use);
@@ -1079,12 +1147,12 @@ impl MInst {
                 src2.visit(f);
                 f(dst, Def);
             }
-            MInst::EvexFma { dst, src1, src2, .. } => {
+            MInst::EvexFma { dst, src1, src2, .. } | MInst::EvexTernlog { dst, src1, src2, .. } => {
                 f(dst, Mod);
                 f(src1, Use);
                 f(src2, Use);
             }
-            MInst::EvexFmaMem { dst, src1, src2, .. } => {
+            MInst::EvexFmaMem { dst, src1, src2, .. } | MInst::EvexTernlogMem { dst, src1, src2, .. } => {
                 f(dst, Mod);
                 f(src1, Use);
                 src2.visit(f);
@@ -1231,6 +1299,12 @@ impl MInst {
             | MInst::Extend { .. }
             | MInst::Rorx { .. }
             | MInst::RorxMem { .. }
+            | MInst::Mulx { .. }
+            | MInst::MulxMem { .. }
+            | MInst::Adcx { .. }
+            | MInst::AdcxMem { .. }
+            | MInst::Adox { .. }
+            | MInst::AdoxMem { .. }
             | MInst::FloatZero { .. }
             | MInst::MovToXmm { .. }
             | MInst::MovFromXmm { .. }
@@ -1278,6 +1352,8 @@ impl MInst {
             | MInst::EvexAlignD { .. }
             | MInst::EvexFma { .. }
             | MInst::EvexFmaMem { .. }
+            | MInst::EvexTernlog { .. }
+            | MInst::EvexTernlogMem { .. }
             | MInst::EvexCmpMaskToGpr { .. }
             | MInst::Sse { .. }
             | MInst::Logic { .. }
@@ -1476,6 +1552,14 @@ impl MInst {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
                 }
+                | MInst::EvexTernlog {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexTernlogMem {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
                 | MInst::EvexCmpMaskToGpr {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
@@ -1529,6 +1613,14 @@ impl MInst {
                     width: EvexWidth::W512,
                     ..
                 }
+                | MInst::EvexTernlog {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexTernlogMem {
+                    width: EvexWidth::W512,
+                    ..
+                }
                 | MInst::EvexCmpMaskToGpr {
                     width: EvexWidth::W512,
                     ..
@@ -1551,6 +1643,12 @@ impl MInst {
                 let b1 = gpr_bit(pregs[1]);
                 let _ = op;
                 (b0 | b1, 0)
+            }
+            MInst::Mulx { .. } => (gpr_bit(pregs[0]) | gpr_bit(pregs[1]), gpr_bit(pregs[2]) | gpr_bit(pregs[3])),
+            MInst::MulxMem { ref src, .. } => {
+                let mut cursor = 1usize;
+                let used = gpr_bit(pregs[0]) | src.gpr_use_mask(pregs, &mut cursor);
+                (used, gpr_bit(pregs[cursor]) | gpr_bit(pregs[cursor + 1]))
             }
             MInst::AluImm { .. }
             | MInst::Shift { .. }
@@ -1608,6 +1706,8 @@ impl MInst {
             }
             MInst::AluMem { ref src, .. }
             | MInst::ImulMem { ref src, .. }
+            | MInst::AdcxMem { ref src, .. }
+            | MInst::AdoxMem { ref src, .. }
             | MInst::CmovMem { ref src, .. }
             | MInst::SseMem { ref src, .. } => {
                 let mut cursor = 1usize;
@@ -1618,6 +1718,8 @@ impl MInst {
             | MInst::Bt { .. }
             | MInst::Ucomi { .. }
             | MInst::Imul { .. }
+            | MInst::Adcx { .. }
+            | MInst::Adox { .. }
             | MInst::Cmov { .. }
             | MInst::Sse { .. }
             | MInst::Logic { .. }
@@ -1693,6 +1795,28 @@ impl MachInst for MInst {
                 operands.push(Operand::use_of(src1));
                 src2.push_operands(operands);
                 operands.push(Operand::def_of(dst));
+            }
+            MInst::Mulx { dst_hi, dst_lo, src, .. } => {
+                operands.push(Operand::use_of(gpr_reg(Gpr::Rdx)));
+                operands.push(Operand::use_of(src));
+                operands.push(Operand::def_of(dst_hi));
+                operands.push(Operand::def_of(dst_lo));
+            }
+            MInst::MulxMem {
+                dst_hi, dst_lo, ref src, ..
+            } => {
+                operands.push(Operand::use_of(gpr_reg(Gpr::Rdx)));
+                src.push_operands(operands);
+                operands.push(Operand::def_of(dst_hi));
+                operands.push(Operand::def_of(dst_lo));
+            }
+            MInst::Adcx { dst, src, .. } | MInst::Adox { dst, src, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src));
+            }
+            MInst::AdcxMem { dst, ref src, .. } | MInst::AdoxMem { dst, ref src, .. } => {
+                operands.push(Operand::mod_of(dst));
+                src.push_operands(operands);
             }
             MInst::MovImm { dst, .. } | MInst::Setcc { dst, .. } | MInst::FloatZero { dst } => {
                 operands.push(Operand::def_of(dst));
@@ -1953,12 +2077,12 @@ impl MachInst for MInst {
                 src2.push_operands(operands);
                 operands.push(Operand::def_of(dst));
             }
-            MInst::EvexFma { dst, src1, src2, .. } => {
+            MInst::EvexFma { dst, src1, src2, .. } | MInst::EvexTernlog { dst, src1, src2, .. } => {
                 operands.push(Operand::mod_of(dst));
                 operands.push(Operand::use_of(src1));
                 operands.push(Operand::use_of(src2));
             }
-            MInst::EvexFmaMem { dst, src1, ref src2, .. } => {
+            MInst::EvexFmaMem { dst, src1, ref src2, .. } | MInst::EvexTernlogMem { dst, src1, ref src2, .. } => {
                 operands.push(Operand::mod_of(dst));
                 operands.push(Operand::use_of(src1));
                 src2.push_operands(operands);
@@ -2033,6 +2157,21 @@ impl MachInst for MInst {
                         },
                 }
         )
+    }
+
+    fn remat_cost(&self) -> u8 {
+        match *self {
+            MInst::MovImm {
+                width: Width::W64, imm, ..
+            } if imm < i64::from(i32::MIN) || imm > i64::from(u32::MAX) => 4,
+            MInst::Lea {
+                src: Amode::Label { .. }, ..
+            } => 3,
+            MInst::Lea {
+                src: Amode::Symbol { .. }, ..
+            } => 2,
+            _ => 1,
+        }
     }
 
     fn is_terminator(&self) -> bool {

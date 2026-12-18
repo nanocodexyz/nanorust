@@ -626,6 +626,7 @@ struct Emitter {
     live_list: Vec<u64>,
     call_sites_buf: Vec<CallSite>,
     fast_leaf: fast_x86::FastLeafState,
+    direct: fast_x86::DirectState,
     track_branches: bool,
     branches: Vec<(u32, u32, u8)>,
     branch_prefix: Vec<u32>,
@@ -795,6 +796,7 @@ impl Emitter {
             live_list: Vec::new(),
             call_sites_buf: Vec::new(),
             fast_leaf: fast_x86::FastLeafState::new(),
+            direct: fast_x86::DirectState::new(),
             track_branches: false,
             branches: Vec::new(),
             branch_prefix: Vec::new(),
@@ -4791,6 +4793,49 @@ pub fn compile_function_borrowed_meta<R>(
         }
         let (cfi, personality) = fill_metadata(&mut e, module, func);
         Ok(f(&e.code, &e.relocs, cfi, &e.call_sites_buf, personality))
+    })
+}
+
+pub fn compile_function_into_buf<R>(
+    module: &Module,
+    func: FuncId,
+    debug: bool,
+    out_code: &mut Vec<u8>,
+    f: impl FnOnce(&[u8], &[CodeReloc], &[(u32, Cfi)], &[CallSite], Option<RelocTarget>) -> R,
+) -> Result<R> {
+    EMITTER.with(|emitter| {
+        let mut guard = emitter.borrow_mut();
+        let e = &mut *guard;
+        let base_len = out_code.len();
+        let canary = nanorust_sim_core::armed_canary();
+        if debug && canary == nanorust_sim_core::Canary::None {
+            let function = module.func(func);
+            let Some(body) = &function.body else {
+                return unsupported("function without a body");
+            };
+            if fast_x86::try_compile_fast_leaf(&mut e.fast_leaf, &mut e.code, body, &function.sig) {
+                e.frameless = true;
+                e.relocs.clear();
+                e.calls.clear();
+                e.pads.clear();
+                out_code.extend_from_slice(&e.code);
+                let (cfi, personality) = fill_metadata(e, module, func);
+                return Ok(f(&out_code[base_len..], &e.relocs, cfi, &e.call_sites_buf, personality));
+            }
+            if fast_x86::try_compile_direct_single_pass(&mut e.direct, out_code, &mut e.relocs, &mut e.calls, &mut e.pads, module, func) {
+                e.frameless = false;
+                let (cfi, personality) = fill_metadata(e, module, func);
+                return Ok(f(&out_code[base_len..], &e.relocs, cfi, &e.call_sites_buf, personality));
+            }
+        }
+        if debug {
+            compile_into_emitter_debug_general(e, module, func, canary == nanorust_sim_core::Canary::TemplateDebugBackEdgeLiveness)?;
+        } else {
+            compile_into_emitter(e, module, func)?;
+        }
+        out_code.extend_from_slice(&e.code);
+        let (cfi, personality) = fill_metadata(e, module, func);
+        Ok(f(&out_code[base_len..], &e.relocs, cfi, &e.call_sites_buf, personality))
     })
 }
 
@@ -9746,12 +9791,32 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         e.pads.clear();
         return Ok(());
     }
+    if !back_edge_canary {
+        e.code.clear();
+        if fast_x86::try_compile_direct_single_pass(&mut e.direct, &mut e.code, &mut e.relocs, &mut e.calls, &mut e.pads, module, func) {
+            e.frameless = false;
+            return Ok(());
+        }
+    }
+    compile_into_emitter_debug_general(e, module, func, back_edge_canary)
+}
+
+fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: FuncId, back_edge_canary: bool) -> Result<()> {
+    let canary = nanorust_sim_core::armed_canary();
+    if canary != nanorust_sim_core::Canary::None && !back_edge_canary {
+        return compile_into_emitter(e, module, func);
+    }
+    let function = module.func(func);
+    let Some(body) = &function.body else {
+        return unsupported("function without a body");
+    };
     if function.sig.call_conv != nanorust_ir::CallConv::C {
         return unsupported("non-C calling convention");
     }
     if function.sig.variadic.is_some() {
         return unsupported("variadic function");
     }
+
     let value_count = body.values.len();
     let mut dvals = std::mem::take(&mut e.dvals);
     if dvals.len() < value_count {

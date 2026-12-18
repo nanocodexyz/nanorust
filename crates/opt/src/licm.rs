@@ -1833,6 +1833,7 @@ fn promote(
                         tested[i] = true;
                         has_store |= other.store;
                         group.push(other);
+                    } else if !other.store && memory.is_readonly_data(other.loc) {
                     } else if memory.may_alias(other.loc, candidate.loc) {
                         aliased = true;
                     }

@@ -30,7 +30,7 @@ no_rustc_env = {"PATH": "/usr/bin:/bin", "HOME": home}
 
 stage1_dir = root / "stage1"
 run(
-    [nanorust, "build", "--native", "-j", "2", "--target-dir", str(stage1_dir), "--bin", "nanorust-syntax"],
+    [nanorust, "build", "-j", "2", "--target-dir", str(stage1_dir), "--bin", "nanorust-syntax"],
     repo_root,
     no_rustc_env,
 )
@@ -105,7 +105,7 @@ ws = root / "ws_selfhost"
     '    }\n'
     '}\n'
 )
-run([nanorust, "build", "--native", "-j", "2", "--bin", "myapp"], ws, no_rustc_env)
+run([nanorust, "build", "-j", "2", "--bin", "myapp"], ws, no_rustc_env)
 r_app = run([str(ws / "target" / "debug" / "myapp")], ws, no_rustc_env)
 assert r_app.stdout.strip() == "FEATURES_PASS", r_app.stdout
 print("NATIVE_SELFHOST_FEATURES_OK")

@@ -1,6 +1,6 @@
 use crate::config::{FileStamp, TokenSource, file_stamp};
 use crate::http::{self, RequestBuffers, S3Client, S3Config, s3_manifest_prefix, s3_object_key};
-use crate::mirror::{Mirror, object_path, store_object_verified};
+use crate::http::{Mirror, object_path, store_object_verified};
 use crate::store::Store;
 use nanorust::batch::{self, BorrowedRecord, BorrowedStatus, Route, Slot};
 use nanorust::cas_core::{
@@ -670,18 +670,18 @@ fn store_has_existing_files(store: &Store) -> bool {
     dir_has_any_entry(&store.layout.blobs())
         || dir_has_any_entry(&store.layout.actions())
         || dir_has_any_entry(&store.layout.manifests())
-        || dir_has_any_entry(&crate::incremental::records_dir(store))
+        || dir_has_any_entry(&store.layout.root.join("incremental"))
 }
 
 fn verify_upload_object(object: &Object, bytes: &[u8]) -> Result<(), String> {
-    if nanorust::tier::admit(object, bytes).is_ok() {
+    if nanorust::remote::check_upload(object, bytes).is_ok() {
         return Ok(());
     }
     if matches!(object, Object::Blob(_)) && nanorust::lz4::is_frame(bytes) {
         let decoded = nanorust::lz4::decompress_frame(bytes).map_err(|err| err.to_string())?;
-        return nanorust::tier::admit(object, &decoded);
+        return nanorust::remote::check_upload(object, &decoded).map_err(|e| e.to_string());
     }
-    nanorust::tier::admit(object, bytes)
+    nanorust::remote::check_upload(object, bytes).map_err(|e| e.to_string())
 }
 
 fn logical_upload_bytes<'a>(object: &Object, bytes: &'a [u8]) -> Result<(std::borrow::Cow<'a, [u8]>, bool), String> {
@@ -1009,7 +1009,7 @@ impl Server {
         };
         walk_two_deep(&self.store.layout.blobs(), ObjectKind::Blob);
         walk_two_deep(&self.store.layout.actions(), ObjectKind::Action);
-        walk_two_deep(&crate::incremental::records_dir(&self.store), ObjectKind::Incremental);
+        walk_two_deep(&self.store.layout.root.join("incremental"), ObjectKind::Incremental);
         if let Ok(fans) = fs::read_dir(self.store.layout.manifests()) {
             for fan in fans.filter_map(Result::ok) {
                 let Ok(pre_keys) = fs::read_dir(fan.path()) else { continue };

@@ -654,6 +654,21 @@ impl Lower<'_> {
         let left = self.get_one(args[0])?;
         let right = self.get_one(args[1])?;
         if int_width(ty) == Width::W64 {
+            if !signed && (self.features & nanorust_ir::features::BMI2) != 0 {
+                let dead_lo = self.int();
+                self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: gpr_reg(Gpr::Rdx),
+                    src: virt(left),
+                });
+                self.push(MInst::Mulx {
+                    width: Width::W64,
+                    dst_hi: virt(dst),
+                    dst_lo: virt(dead_lo),
+                    src: virt(right),
+                });
+                return Ok(());
+            }
             self.push(MInst::Copy {
                 class: RegClass::Int,
                 dst: gpr_reg(Gpr::Rax),
@@ -1550,6 +1565,83 @@ impl Lower<'_> {
                 return Ok(());
             }
         }
+        if op == BinaryOp::Iadd && crate::lower::has_adx(self.features) {
+            let match_inner_add = |v: Value| -> Option<[Value; 2]> {
+                let rv = self.body.resolve(v);
+                let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[rv.index()].def else {
+                    return None;
+                };
+                if !self.is_absorbed(def_inst) {
+                    return None;
+                }
+                if let InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: inner,
+                } = self.body.insts[def_inst.index()]
+                {
+                    return Some(inner);
+                }
+                None
+            };
+            let triple = if let Some([a, b]) = match_inner_add(args[0]) {
+                Some((a, b, args[1]))
+            } else if let Some([a, b]) = match_inner_add(args[1]) {
+                Some((a, b, args[0]))
+            } else {
+                None
+            };
+            if let Some((a, b, c)) = triple {
+                let (a_lo, a_hi) = self.get_two(a)?;
+                let (b_lo, b_hi) = self.get_two(b)?;
+                let (c_lo, c_hi) = self.get_two(c)?;
+                self.copy(RegClass::Int, lo, a_lo);
+                self.copy(RegClass::Int, hi, a_hi);
+                let b_hi_zero = self.wide_high_is_zero(b);
+                let c_hi_zero = self.wide_high_is_zero(c);
+                let (b_hi_reg, c_hi_reg) = if b_hi_zero || c_hi_zero {
+                    let zero = self.int();
+                    self.push(MInst::MovImm {
+                        width: Width::W32,
+                        dst: virt(zero),
+                        imm: 0,
+                    });
+                    self.push(MInst::TestImm {
+                        width: Width::W8,
+                        left: virt(zero),
+                        imm: 0,
+                    });
+                    (if b_hi_zero { zero } else { b_hi }, if c_hi_zero { zero } else { c_hi })
+                } else {
+                    self.push(MInst::TestImm {
+                        width: Width::W8,
+                        left: virt(lo),
+                        imm: 0,
+                    });
+                    (b_hi, c_hi)
+                };
+                self.push(MInst::Adcx {
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(b_lo),
+                });
+                self.push(MInst::Adox {
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(c_lo),
+                });
+                self.push(MInst::Adcx {
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(b_hi_reg),
+                });
+                self.push(MInst::Adox {
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(c_hi_reg),
+                });
+                return Ok(());
+            }
+        }
         let (left_lo, left_hi) = self.get_two(args[0])?;
         let (right_lo, right_hi) = self.get_two(args[1])?;
         let (low_op, high_op) = match op {
@@ -1561,26 +1653,40 @@ impl Lower<'_> {
             BinaryOp::Imul => {
                 let left_hi_zero = self.wide_high_is_zero(args[0]);
                 let right_hi_zero = self.wide_high_is_zero(args[1]);
-                self.push(MInst::Copy {
-                    class: RegClass::Int,
-                    dst: gpr_reg(Gpr::Rax),
-                    src: virt(left_lo),
-                });
-                self.push(MInst::MulDiv {
-                    op: XUnary::Mul,
-                    width: Width::W64,
-                    src: virt(right_lo),
-                });
-                self.push(MInst::Copy {
-                    class: RegClass::Int,
-                    dst: virt(lo),
-                    src: gpr_reg(Gpr::Rax),
-                });
-                self.push(MInst::Copy {
-                    class: RegClass::Int,
-                    dst: virt(hi),
-                    src: gpr_reg(Gpr::Rdx),
-                });
+                if (self.features & nanorust_ir::features::BMI2) != 0 {
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: gpr_reg(Gpr::Rdx),
+                        src: virt(left_lo),
+                    });
+                    self.push(MInst::Mulx {
+                        width: Width::W64,
+                        dst_hi: virt(hi),
+                        dst_lo: virt(lo),
+                        src: virt(right_lo),
+                    });
+                } else {
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: gpr_reg(Gpr::Rax),
+                        src: virt(left_lo),
+                    });
+                    self.push(MInst::MulDiv {
+                        op: XUnary::Mul,
+                        width: Width::W64,
+                        src: virt(right_lo),
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: virt(lo),
+                        src: gpr_reg(Gpr::Rax),
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: virt(hi),
+                        src: gpr_reg(Gpr::Rdx),
+                    });
+                }
                 if !left_hi_zero {
                     let cross_a = self.int();
                     self.copy(RegClass::Int, cross_a, left_hi);

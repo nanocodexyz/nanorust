@@ -1,6 +1,6 @@
 use crate::FxBuild;
 use crate::codec::{Reader, Writer};
-use crate::thin::{ThinSummary, extract_summaries};
+use crate::thin::{ThinSummary, extract_summaries, extract_summaries_auto};
 use nanorust_backend::{OptLevel, Precompiled, Target};
 use nanorust_fncache::{Key, KeyContext, SALT_BYTES, with_pooled_keyer};
 use nanorust_ir::{Data, FuncId, InlineHint, Linkage, Module, Signature, SymbolRef, Visibility};
@@ -303,7 +303,9 @@ pub fn summarize(
     let datas = upstream.datas.clone();
     let data_kept: Vec<bool> = datas.iter().map(|data| always_kept(&data.name)).collect();
     let names = build_name_table(&funcs, &datas);
-    let (inline_sigs, inline_bodies, inline_body_bytes) = if context.opt.is_optimized() {
+    let (inline_sigs, inline_bodies, inline_body_bytes) = if nanorust_backend::auto_tier() {
+        extract_summaries_auto(upstream, threads)
+    } else if context.opt.is_optimized() {
         extract_summaries(upstream, threads)
     } else {
         (Vec::new(), Vec::new(), Vec::new())

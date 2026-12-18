@@ -206,6 +206,13 @@ pub enum PairKind {
         c: PairOperand,
         folded_load: Option<u32>,
     },
+    Ternlog {
+        qword: bool,
+        a: PairOperand,
+        b: PairOperand,
+        c: PairOperand,
+        imm: u8,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -266,6 +273,13 @@ pub enum InstAction {
         right: bool,
         qword: bool,
     },
+    EmitEvexTernlog {
+        a: Value,
+        b: Value,
+        c: Value,
+        imm: u8,
+        qword: bool,
+    },
     EmitEvexByteCount {
         op: EvexCmpMaskOp,
         lhs: ZmmOperand,
@@ -317,6 +331,13 @@ pub enum ZmmKind {
         b: ZmmOperand,
         c: ZmmOperand,
         folded_load: Option<(Value, i32)>,
+    },
+    Ternlog {
+        qword: bool,
+        a: ZmmOperand,
+        b: ZmmOperand,
+        c: ZmmOperand,
+        imm: u8,
     },
     BlockParam {
         vreg: VReg,
@@ -1623,6 +1644,38 @@ impl Lower<'_> {
                     }
                 }
 
+                let bi = plan.inst_block[i_lo.index()];
+                let ready_before_lo = |plan: &Avx2Plan, v: Value| -> bool {
+                    let rv = body.resolve(v);
+                    let (pi, _) = plan.value_pair[rv.index()];
+                    if pi != PAIR_NONE {
+                        let p = plan.pairs[pi as usize];
+                        let mut found_emit = false;
+                        for sv in [p.lo, p.hi] {
+                            match body.values[sv.index()].def {
+                                ValueDef::Result(di, _) => {
+                                    if plan.inst_action[di.index()] == InstAction::EmitPair(pi) {
+                                        found_emit = true;
+                                        if plan.inst_block[di.index()] == bi && plan.inst_pos[di.index()] >= idx as u32 {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                ValueDef::Param(..) => {
+                                    found_emit = true;
+                                }
+                                ValueDef::Alias(_) | ValueDef::Unused => return false,
+                            }
+                        }
+                        return found_emit;
+                    }
+                    match body.values[rv.index()].def {
+                        ValueDef::Result(def_i, _) => plan.inst_block[def_i.index()] != bi || plan.inst_pos[def_i.index()] < idx as u32,
+                        ValueDef::Param(..) => true,
+                        ValueDef::Alias(_) | ValueDef::Unused => false,
+                    }
+                };
+
                 if let InstData::Vector { op, lanes, args: args_lo } = d_lo
                     && let Some((vex_op, commutative)) = map_vector_op(op, lanes)
                 {
@@ -1644,7 +1697,6 @@ impl Lower<'_> {
                             && l2 == lanes
                             && body.resolve(args_hi[0]) != v_lo
                             && body.resolve(args_hi[1]) != v_lo
-                            && !intervening_uses_lo
                         {
                             let a0 = body.resolve(args_lo[0]);
                             let a1 = body.resolve(args_hi[0]);
@@ -1672,8 +1724,10 @@ impl Lower<'_> {
                             };
                             if a1_ok {
                                 let (fa_hi, fb_hi) = if b1_ok { (a1, b1) } else { (b1, a1) };
-                                matched = Some((i_hi, fa_hi, fb_hi));
-                                break;
+                                if !intervening_uses_lo || (ready_before_lo(&plan, fa_hi) && ready_before_lo(&plan, fb_hi)) {
+                                    matched = Some((i_hi, fa_hi, fb_hi, intervening_uses_lo));
+                                    break;
+                                }
                             }
                         }
                         body.for_each_arg(i_hi, |arg| {
@@ -1682,7 +1736,7 @@ impl Lower<'_> {
                             }
                         });
                     }
-                    if let Some((i_hi, fa_hi, fb_hi)) = matched {
+                    if let Some((i_hi, fa_hi, fb_hi, emit_at_lo)) = matched {
                         let v_hi = body.inst_results(i_hi)[0];
                         let lhs = resolve_operand(&mut plan, args_lo[0], fa_hi);
                         let rhs = resolve_operand(&mut plan, args_lo[1], fb_hi);
@@ -1698,8 +1752,13 @@ impl Lower<'_> {
                                 folded_load: None,
                             },
                         );
-                        plan.inst_action[i_lo.index()] = InstAction::Skip;
-                        plan.inst_action[i_hi.index()] = InstAction::EmitPair(pair_idx);
+                        if emit_at_lo {
+                            plan.inst_action[i_lo.index()] = InstAction::EmitPair(pair_idx);
+                            plan.inst_action[i_hi.index()] = InstAction::Skip;
+                        } else {
+                            plan.inst_action[i_lo.index()] = InstAction::Skip;
+                            plan.inst_action[i_hi.index()] = InstAction::EmitPair(pair_idx);
+                        }
                         idx += 1;
                         continue;
                     }
@@ -1728,7 +1787,6 @@ impl Lower<'_> {
                                 && op2 == op
                                 && l2 == lanes
                                 && body.resolve(args_hi[0]) != v_lo
-                                && !intervening_uses_lo
                             {
                                 let cnt_hi = body.resolve(args_hi[1]);
                                 let same_cnt =
@@ -1739,8 +1797,11 @@ impl Lower<'_> {
                                     (body.values[a0.index()].def, body.values[a1.index()].def),
                                     (ValueDef::Param(bx, ix), ValueDef::Param(by, iy)) if bx == by && iy == ix + 1
                                 );
-                                if same_cnt && (plan.lookup_pair(a0, a1).is_some() || a0 == a1 || adj_param) {
-                                    matched = Some((i_hi, a1));
+                                if same_cnt
+                                    && (plan.lookup_pair(a0, a1).is_some() || a0 == a1 || adj_param)
+                                    && (!intervening_uses_lo || ready_before_lo(&plan, a1))
+                                {
+                                    matched = Some((i_hi, a1, intervening_uses_lo));
                                     break;
                                 }
                             }
@@ -1750,7 +1811,7 @@ impl Lower<'_> {
                                 }
                             });
                         }
-                        if let Some((i_hi, a_hi)) = matched {
+                        if let Some((i_hi, a_hi, emit_at_lo)) = matched {
                             let v_hi = body.inst_results(i_hi)[0];
                             let cnt_hi = match body.insts[i_hi.index()] {
                                 InstData::VectorShift { args, .. } => body.resolve(args[1]),
@@ -1777,8 +1838,13 @@ impl Lower<'_> {
                                 }
                             };
                             let pair_idx = register_pair(&mut plan, v_lo, v_hi, kind);
-                            plan.inst_action[i_lo.index()] = InstAction::Skip;
-                            plan.inst_action[i_hi.index()] = InstAction::EmitPair(pair_idx);
+                            if emit_at_lo {
+                                plan.inst_action[i_lo.index()] = InstAction::EmitPair(pair_idx);
+                                plan.inst_action[i_hi.index()] = InstAction::Skip;
+                            } else {
+                                plan.inst_action[i_lo.index()] = InstAction::Skip;
+                                plan.inst_action[i_hi.index()] = InstAction::EmitPair(pair_idx);
+                            }
                             idx += 1;
                             continue;
                         }
@@ -2422,8 +2488,12 @@ impl Lower<'_> {
         }
 
         if plan.pairs.is_empty() && plan.i64_pair_params.is_empty() {
-            if crate::lower::has_avx512(self.features) && self.fold_128_evex_rotates(&mut plan) {
-                plan.active = true;
+            if crate::lower::has_avx512(self.features) {
+                let mut folded = self.fold_128_evex_rotates(&mut plan);
+                folded |= self.fold_128_evex_ternlog(&mut plan);
+                if folded {
+                    plan.active = true;
+                }
             }
             self.s.avx2 = plan;
             return;
@@ -4107,7 +4177,9 @@ impl Lower<'_> {
 
         if crate::lower::has_avx512(self.features) {
             self.fold_ymm_rotates(&mut plan);
+            self.fold_ymm_ternlog(&mut plan);
             self.fold_128_evex_rotates(&mut plan);
+            self.fold_128_evex_ternlog(&mut plan);
             self.build_zmm_quads(&mut plan);
         }
 
@@ -4276,8 +4348,18 @@ impl Lower<'_> {
             if plan.inst_action[il.index()] == InstAction::EmitPair(pl) {
                 plan.inst_action[il.index()] = InstAction::Skip;
             }
+            if let ValueDef::Result(il_lo, 0) = body.values[p_l.lo.index()].def
+                && plan.inst_action[il_lo.index()] == InstAction::EmitPair(pl)
+            {
+                plan.inst_action[il_lo.index()] = InstAction::Skip;
+            }
             if plan.inst_action[ir.index()] == InstAction::EmitPair(pr) {
                 plan.inst_action[ir.index()] = InstAction::Skip;
+            }
+            if let ValueDef::Result(ir_lo, 0) = body.values[p_r.lo.index()].def
+                && plan.inst_action[ir_lo.index()] == InstAction::EmitPair(pr)
+            {
+                plan.inst_action[ir_lo.index()] = InstAction::Skip;
             }
             plan.pairs[i].kind = PairKind::RotateImm {
                 right: false,
@@ -4368,6 +4450,190 @@ impl Lower<'_> {
                     imm,
                     right: false,
                     qword: lanes == Lanes::I64x2,
+                };
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn eval_vex_bitop(op: VexPackedOp, x: u8, y: u8) -> Option<u8> {
+        match op {
+            VexPackedOp::Vpand => Some(x & y),
+            VexPackedOp::Vpor => Some(x | y),
+            VexPackedOp::Vpxor => Some(x ^ y),
+            VexPackedOp::Vpandn => Some((!x) & y),
+            _ => None,
+        }
+    }
+
+    fn eval_ir_bitop(op: VectorOp, x: u8, y: u8) -> Option<u8> {
+        match op {
+            VectorOp::And => Some(x & y),
+            VectorOp::Or => Some(x | y),
+            VectorOp::Xor => Some(x ^ y),
+            VectorOp::AndNot => Some((!x) & y),
+            _ => None,
+        }
+    }
+
+    fn fold_ymm_ternlog(&self, plan: &mut Avx2Plan) {
+        let body = self.body;
+        const TA: u8 = 0xf0;
+        const TB: u8 = 0xcc;
+        const TC: u8 = 0xaa;
+        for i in 0..plan.pairs.len() {
+            if plan.pairs[i].folded_away {
+                continue;
+            }
+            let PairKind::Binary {
+                op: outer_op,
+                lhs,
+                rhs,
+                folded_load: None,
+                ..
+            } = plan.pairs[i].kind
+            else {
+                continue;
+            };
+            if Self::eval_vex_bitop(outer_op, TA, TB).is_none() {
+                continue;
+            }
+            let ValueDef::Result(io, 0) = body.values[plan.pairs[i].hi.index()].def else {
+                continue;
+            };
+            let bi = plan.inst_block[io.index()];
+            let try_side = |plan: &Avx2Plan,
+                            cand: PairOperand,
+                            other: PairOperand,
+                            inner_is_rhs: bool|
+             -> Option<(u32, PairOperand, PairOperand, PairOperand, u8)> {
+                let PairOperand::Pair(pi) = cand else {
+                    return None;
+                };
+                if (pi as usize) >= plan.pair_uses.len() || plan.pair_uses[pi as usize] != 1 {
+                    return None;
+                }
+                let inner = plan.pairs[pi as usize];
+                if inner.folded_away || plan.scalar_uses[inner.lo.index()] != 0 || plan.scalar_uses[inner.hi.index()] != 0 {
+                    return None;
+                }
+                let PairKind::Binary {
+                    op: inner_op,
+                    lhs: il,
+                    rhs: ir,
+                    folded_load: None,
+                    ..
+                } = inner.kind
+                else {
+                    return None;
+                };
+                let ValueDef::Result(ii, 0) = body.values[inner.hi.index()].def else {
+                    return None;
+                };
+                if plan.inst_block[ii.index()] != bi {
+                    return None;
+                }
+                let (a, b, c, imm) = if inner_is_rhs {
+                    let mid = Self::eval_vex_bitop(inner_op, TB, TC)?;
+                    let imm = Self::eval_vex_bitop(outer_op, TA, mid)?;
+                    (other, il, ir, imm)
+                } else {
+                    let mid = Self::eval_vex_bitop(inner_op, TA, TB)?;
+                    let imm = Self::eval_vex_bitop(outer_op, mid, TC)?;
+                    (il, ir, other, imm)
+                };
+                Some((pi, a, b, c, imm))
+            };
+            let matched = try_side(plan, rhs, lhs, true).or_else(|| try_side(plan, lhs, rhs, false));
+            let Some((pi, a, b, c, imm)) = matched else {
+                continue;
+            };
+            let inner = plan.pairs[pi as usize];
+            let ValueDef::Result(ii, 0) = body.values[inner.hi.index()].def else {
+                continue;
+            };
+            plan.pairs[pi as usize].folded_away = true;
+            if plan.inst_action[ii.index()] == InstAction::EmitPair(pi) {
+                plan.inst_action[ii.index()] = InstAction::Skip;
+            }
+            if let ValueDef::Result(ii_lo, 0) = body.values[inner.lo.index()].def
+                && plan.inst_action[ii_lo.index()] == InstAction::EmitPair(pi)
+            {
+                plan.inst_action[ii_lo.index()] = InstAction::Skip;
+            }
+            plan.pairs[i].kind = PairKind::Ternlog { qword: true, a, b, c, imm };
+        }
+    }
+
+    fn fold_128_evex_ternlog(&self, plan: &mut Avx2Plan) -> bool {
+        let body = self.body;
+        const TA: u8 = 0xf0;
+        const TB: u8 = 0xcc;
+        const TC: u8 = 0xaa;
+        let mut any = false;
+        for &block in &body.layout {
+            let bi = block.index() as u32;
+            for &inst in &body.blocks[block.index()].insts {
+                if plan.inst_action[inst.index()] != InstAction::Normal {
+                    continue;
+                }
+                let InstData::Vector {
+                    op: outer_op,
+                    lanes,
+                    args: [oa, ob],
+                } = body.insts[inst.index()]
+                else {
+                    continue;
+                };
+                if Self::eval_ir_bitop(outer_op, TA, TB).is_none() {
+                    continue;
+                }
+                let ra = body.resolve(oa);
+                let rb = body.resolve(ob);
+                let check_inner =
+                    |plan: &Avx2Plan, cand: Value, other: Value, inner_is_rhs: bool| -> Option<(Inst, Value, Value, Value, u8)> {
+                        if self.s.use_counts[cand.index()] != 1 {
+                            return None;
+                        }
+                        let ValueDef::Result(ii, 0) = body.values[cand.index()].def else {
+                            return None;
+                        };
+                        if plan.inst_block[ii.index()] != bi || plan.inst_action[ii.index()] != InstAction::Normal {
+                            return None;
+                        }
+                        let InstData::Vector {
+                            op: inner_op,
+                            args: [ia, ib],
+                            ..
+                        } = body.insts[ii.index()]
+                        else {
+                            return None;
+                        };
+                        let ia = body.resolve(ia);
+                        let ib = body.resolve(ib);
+                        let (a, b, c, imm) = if inner_is_rhs {
+                            let mid = Self::eval_ir_bitop(inner_op, TB, TC)?;
+                            let imm = Self::eval_ir_bitop(outer_op, TA, mid)?;
+                            (other, ia, ib, imm)
+                        } else {
+                            let mid = Self::eval_ir_bitop(inner_op, TA, TB)?;
+                            let imm = Self::eval_ir_bitop(outer_op, mid, TC)?;
+                            (ia, ib, other, imm)
+                        };
+                        Some((ii, a, b, c, imm))
+                    };
+                let matched = check_inner(plan, rb, ra, true).or_else(|| check_inner(plan, ra, rb, false));
+                let Some((ii, a, b, c, imm)) = matched else {
+                    continue;
+                };
+                plan.inst_action[ii.index()] = InstAction::Skip;
+                plan.inst_action[inst.index()] = InstAction::EmitEvexTernlog {
+                    a,
+                    b,
+                    c,
+                    imm,
+                    qword: matches!(lanes, Lanes::I64x2 | Lanes::F64x2),
                 };
                 any = true;
             }
@@ -4935,6 +5201,44 @@ impl Lower<'_> {
                                     [d0, None, None],
                                 )
                             }),
+                            (
+                                PairKind::Ternlog {
+                                    qword: q0,
+                                    a: a0,
+                                    b: b0,
+                                    c: c0,
+                                    imm: imm0,
+                                },
+                                PairKind::Ternlog {
+                                    qword: q1,
+                                    a: a1,
+                                    b: b1,
+                                    c: c1,
+                                    imm: imm1,
+                                },
+                            ) if q0 == q1 && imm0 == imm1 => {
+                                if let (Some(za), Some(zb), Some(zc)) = (
+                                    resolve_zop(plan, &pair_to_quad, a0, a1),
+                                    resolve_zop(plan, &pair_to_quad, b0, b1),
+                                    resolve_zop(plan, &pair_to_quad, c0, c1),
+                                ) {
+                                    let d0 = if let ZmmOperand::Quad(q) = za { Some(q) } else { None };
+                                    let d1 = if let ZmmOperand::Quad(q) = zb { Some(q) } else { None };
+                                    let d2 = if let ZmmOperand::Quad(q) = zc { Some(q) } else { None };
+                                    Some((
+                                        ZmmKind::Ternlog {
+                                            qword: q0,
+                                            a: za,
+                                            b: zb,
+                                            c: zc,
+                                            imm: imm0,
+                                        },
+                                        [d0, d1, d2],
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
                             (
                                 PairKind::Fma {
                                     precision: pr0,
@@ -5695,6 +5999,16 @@ impl Lower<'_> {
                     },
                     None,
                 ),
+                ZmmKind::Ternlog { qword, a, b, c, imm } => (
+                    ZmmKind::Ternlog {
+                        qword,
+                        a: remap_op(a),
+                        b: remap_op(b),
+                        c: remap_op(c),
+                        imm,
+                    },
+                    None,
+                ),
                 ZmmKind::BlockParam { vreg } => (ZmmKind::BlockParam { vreg }, Some(vreg)),
             };
             plan.quads.push(ZmmQuad {
@@ -6380,6 +6694,23 @@ impl Lower<'_> {
                     mask: virt(rm),
                 });
             }
+            PairKind::Ternlog { qword, a, b, c, imm } => {
+                let ra = self.get_ymm_operand(a)?;
+                let rb = self.get_ymm_operand(b)?;
+                let rc = self.get_ymm_operand(c)?;
+                self.push(MInst::VexMovYmm {
+                    dst: virt(dst),
+                    src: virt(ra),
+                });
+                self.push(MInst::EvexTernlog {
+                    qword,
+                    width: EvexWidth::W256,
+                    dst: virt(dst),
+                    src1: virt(rb),
+                    src2: virt(rc),
+                    imm,
+                });
+            }
             PairKind::Fma {
                 precision,
                 a,
@@ -6624,6 +6955,22 @@ impl Lower<'_> {
                 });
                 Ok(true)
             }
+            InstAction::EmitEvexTernlog { a, b, c, imm, qword } => {
+                let ra = self.get_one(a)?;
+                let rb = self.get_one(b)?;
+                let rc = self.get_one(c)?;
+                let dst = self.result(inst, 0).one();
+                self.copy(RegClass::Float, dst, ra);
+                self.push(MInst::EvexTernlog {
+                    qword,
+                    width: EvexWidth::W128,
+                    dst: virt(dst),
+                    src1: virt(rb),
+                    src2: virt(rc),
+                    imm,
+                });
+                Ok(true)
+            }
             InstAction::EmitEvexByteCount { op, lhs, rhs, acc, acc_ty } => {
                 let a = self.get_zmm_operand(lhs)?;
                 let b = self.get_zmm_operand(rhs)?;
@@ -6769,6 +7116,20 @@ impl Lower<'_> {
                     width: EvexWidth::W512,
                     dst: virt(dst),
                     src: virt(a),
+                    imm,
+                });
+            }
+            ZmmKind::Ternlog { qword, a, b, c, imm } => {
+                let ra = self.get_zmm_operand(a)?;
+                let rb = self.get_zmm_operand(b)?;
+                let rc = self.get_zmm_operand(c)?;
+                self.copy(RegClass::Float, dst, ra);
+                self.push(MInst::EvexTernlog {
+                    qword,
+                    width: EvexWidth::W512,
+                    dst: virt(dst),
+                    src1: virt(rb),
+                    src2: virt(rc),
                     imm,
                 });
             }

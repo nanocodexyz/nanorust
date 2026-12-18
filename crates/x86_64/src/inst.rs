@@ -1088,6 +1088,38 @@ pub enum Inst {
         src: Mem,
         amount: u8,
     },
+    MulxRR {
+        width: Width,
+        dst_hi: Gpr,
+        dst_lo: Gpr,
+        src: Gpr,
+    },
+    MulxRM {
+        width: Width,
+        dst_hi: Gpr,
+        dst_lo: Gpr,
+        src: Mem,
+    },
+    AdcxRR {
+        width: Width,
+        dst: Gpr,
+        src: Gpr,
+    },
+    AdcxRM {
+        width: Width,
+        dst: Gpr,
+        src: Mem,
+    },
+    AdoxRR {
+        width: Width,
+        dst: Gpr,
+        src: Gpr,
+    },
+    AdoxRM {
+        width: Width,
+        dst: Gpr,
+        src: Mem,
+    },
     Bswap {
         width: Width,
         dst: Gpr,
@@ -1503,6 +1535,22 @@ pub enum Inst {
         src1: Xmm,
         src2: Mem,
     },
+    EvexTernlogRR {
+        qword: bool,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+        imm: u8,
+    },
+    EvexTernlogRM {
+        qword: bool,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+        imm: u8,
+    },
     EvexCmpMaskRR {
         op: EvexCmpMaskOp,
         width: EvexWidth,
@@ -1723,6 +1771,14 @@ impl Inst {
                     ..
                 }
                 | Inst::EvexFmaMem {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexTernlogRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexTernlogRM {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
                 }
