@@ -5,9 +5,39 @@ use nanorust_ir::{
 };
 use nanorust_sim_core::Prng;
 
+mod calls;
+mod loops;
+mod peepholes;
+mod shapes;
+
+use calls::{Helpers, LIBC_PER_MILLE, Libc, declare_helpers, declare_libc};
+use shapes::{
+    FLAT_HUGE_INSTS, FLAT_HUGE_PER_MILLE, FLAT_INSTS, FLAT_PER_MILLE, SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT,
+    VARIABLE_LENGTH_BYTES_MAX, VARIABLE_LENGTH_PER_MILLE, WIDE_ATOMIC_PER_MILLE, swap_if,
+};
+
 pub const FUNCTIONS_MAX: u64 = 5;
 pub const ARM_SEED_SALT: u64 = 0x6172_6d6f_7073_0001;
-pub const ARM_PER_MILLE: u64 = 500;
+pub const ARM_MODULE_PER_MILLE: u64 = 250;
+pub const ARM_CONSTANT_OPERAND_PER_MILLE: u64 = 500;
+pub const ARM_CONSTANT_OPERAND_MAX: u64 = 64;
+pub const WIDE_SEED_SALT: u64 = 0x7769_6465_6e65_0001;
+pub const TAIL_CALL_PER_MILLE: u64 = 500;
+pub const SYSV_INT_ARG_REGISTERS: u32 = 6;
+pub const SYSV_FLOAT_ARG_REGISTERS: u32 = 8;
+pub const AAPCS64_INT_ARG_REGISTERS: u32 = 8;
+pub const AAPCS64_FLOAT_ARG_REGISTERS: u32 = 8;
+pub const STACK_ALIGN_BYTES: u32 = 16;
+pub const INDEX_SPREAD_MIN: u64 = 4;
+pub const PTR_ARITHMETIC_IN_I64_PER_MILLE: u64 = 300;
+pub const SHARED_SWITCH_PER_MILLE: u64 = 300;
+pub const SHARED_SWITCH_CASES_MIN: u64 = 3;
+pub const SHARED_SWITCH_START_MAX: u64 = 8;
+pub const OFFSET_INDEX_PER_MILLE: u64 = 330;
+pub const ODD_STRIDE: u64 = 3;
+pub const ODD_STRIDE_PER_MILLE: u64 = 150;
+pub const STRUCTURED_SHUFFLE_PER_MILLE: u64 = 500;
+pub const SWAP_CHUNKS: [u32; 3] = [2, 2, 4];
 pub const PARAMS_MAX: u64 = 9;
 pub const DATAS_MAX: u64 = 2;
 pub const DATA_BYTES: u32 = 64;
@@ -65,6 +95,7 @@ struct Features {
     frem: bool,
     atomics: bool,
     vectors: bool,
+    arm: bool,
 }
 
 impl Features {
@@ -86,6 +117,8 @@ struct FunctionGen<'a> {
     scalars: Vec<Type>,
     prng: &'a mut Prng,
     arm_prng: &'a mut Prng,
+    arm_next: &'a mut usize,
+    wide: &'a mut Prng,
     pool: Vec<Value>,
     slots: Vec<StackSlot>,
     callees: &'a [(FuncId, Signature, u64, SigId)],
@@ -97,11 +130,20 @@ struct FunctionGen<'a> {
     multiplier: u64,
     cost: u64,
     tiny: bool,
+    shape: &'a mut Prng,
+    shapes: bool,
+    libc: Option<Libc>,
+    helpers: Option<Helpers>,
+    flat: bool,
+    big_frame: bool,
 }
 
 pub fn generate(seed: u64) -> Generated {
     let mut prng = Prng::new(seed);
     let mut arm_prng = Prng::new(seed ^ ARM_SEED_SALT);
+    let mut wide = Prng::new(seed ^ WIDE_SEED_SALT);
+    let arm = arm_prng.chance(ARM_MODULE_PER_MILLE);
+    let mut arm_next = arm_prng.index(ArmOp::ALL.len());
     let features = Features {
         wide: prng.chance(500),
         floats: prng.chance(700),
@@ -109,10 +151,15 @@ pub fn generate(seed: u64) -> Generated {
         frem: prng.chance(500),
         atomics: prng.chance(400),
         vectors: prng.chance(300),
+        arm,
     };
     let scalars = features.scalars();
     let abi_scalars = features.abi_scalars();
     let mut module = Module::new();
+    let mut shape = Prng::new(seed ^ SHAPE_SEED_SALT);
+    let shapes = shape.chance(SHAPE_MODULE_PER_MILLE);
+    let libc = (shapes && shape.chance(LIBC_PER_MILLE)).then(|| declare_libc(&mut module));
+    let helpers = shapes.then(|| declare_helpers(&mut module, &mut shape));
     let count = prng.between(1, FUNCTIONS_MAX);
     let mut declared: Vec<(FuncId, Signature, u64, SigId)> = Vec::new();
     let mut datas = Vec::new();
@@ -144,6 +191,7 @@ pub fn generate(seed: u64) -> Generated {
             relocs: Vec::new(),
         }),
     });
+    datas.extend(helpers.map(|helpers| (helpers.zeros, false)));
     let mut side = Prng::new(seed ^ NOALIAS_SEED_SALT);
     let mut invoke_prng = Prng::new(seed ^ INVOKE_SEED_SALT);
     let mut exports = Vec::new();
@@ -176,11 +224,14 @@ pub fn generate(seed: u64) -> Generated {
         let entry = builder.entry_block();
         let mut pool: Vec<Value> = builder.block_params(entry).to_vec();
         let noalias = if noalias { pool.pop() } else { None };
+        let flat = shapes && !tiny && shape.chance(FLAT_PER_MILLE);
         let mut function = FunctionGen {
             features,
             scalars: scalars.clone(),
             prng: &mut prng,
             arm_prng: &mut arm_prng,
+            arm_next: &mut arm_next,
+            wide: &mut wide,
             pool,
             slots: Vec::new(),
             callees: &declared,
@@ -192,6 +243,12 @@ pub fn generate(seed: u64) -> Generated {
             multiplier: 1,
             cost: 0,
             tiny,
+            shape: &mut shape,
+            shapes,
+            libc,
+            helpers,
+            flat,
+            big_frame: false,
         };
         let slots = function.prng.between(0, SLOTS_MAX);
         let mut aligns = Vec::new();
@@ -207,13 +264,14 @@ pub fn generate(seed: u64) -> Generated {
             let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
             builder.memset(addr, zero, length);
         }
-        let filled = if side.chance(FILL_PER_MILLE) {
-            fill_loop(&mut builder, &mut side, &function.pool)
+        let filled = if side.chance(FILL_PER_MILLE) && !flat {
+            let variants = shapes.then_some(&mut *function.shape);
+            fill_loop(&mut builder, &mut side, &function.pool, variants)
         } else {
             Vec::new()
         };
         function.region(&mut builder, 0);
-        let invoke_vals = if !declared.is_empty() && !tiny && invoke_prng.chance(INVOKE_PER_MILLE) {
+        let invoke_vals = if !declared.is_empty() && !tiny && invoke_prng.chance(INVOKE_PER_MILLE) && !flat {
             function.emit_invoke_patterns(&mut builder, &mut invoke_prng)
         } else {
             Vec::new()
@@ -234,10 +292,33 @@ pub fn generate(seed: u64) -> Generated {
             }
         }
         let folded = function.fold(&mut builder, &observed);
-        let first = function.narrow(&mut builder, folded, returns[0]);
-        let mut values = vec![first];
-        values.extend(returns[1..].iter().map(|ty| function.value(&mut builder, *ty)));
-        builder.ret(&values);
+        match tail_callee(&declared, &sig, function.cost, function.wide) {
+            Some((callee, callee_sig, callee_cost, callee_sig_id)) => {
+                function.cost += callee_cost;
+                let mut args = Vec::with_capacity(callee_sig.params.len());
+                let mut carried = false;
+                for ty in callee_sig.param_types() {
+                    if !carried && ty.is_int() {
+                        args.push(function.narrow(&mut builder, folded, ty));
+                        carried = true;
+                    } else {
+                        args.push(function.value(&mut builder, ty));
+                    }
+                }
+                if function.wide.chance(300) {
+                    let target = builder.func_addr(callee);
+                    builder.tail_call_indirect(callee_sig_id, target, &args);
+                } else {
+                    builder.tail_call(callee, &args);
+                }
+            }
+            None => {
+                let first = function.narrow(&mut builder, folded, returns[0]);
+                let mut values = vec![first];
+                values.extend(returns[1..].iter().map(|ty| function.value(&mut builder, *ty)));
+                builder.ret(&values);
+            }
+        }
         let cost = function.cost + 1;
         module.funcs[id.index()].body = Some(builder.finish());
         declared.push((id, sig, cost, sig_id));
@@ -245,7 +326,142 @@ pub fn generate(seed: u64) -> Generated {
             exports.push(id);
         }
     }
+    exports.extend(helpers.map(|helpers| helpers.leaf));
     Generated { module, exports }
+}
+
+fn index_spread(range: u64) -> u64 {
+    if range < 2 { 0 } else { 1 << (63 - (range - 1).leading_zeros()) }
+}
+
+fn arm_shift_operand(op: ArmOp) -> Option<(usize, u64, u64)> {
+    match op {
+        ArmOp::Shrn16 => Some((1, 1, 8)),
+        ArmOp::Shrn32 => Some((1, 1, 16)),
+        ArmOp::Shrn64 => Some((1, 1, 32)),
+        ArmOp::Sli8 => Some((2, 0, 7)),
+        ArmOp::Sli16 => Some((2, 0, 15)),
+        ArmOp::Sli32 => Some((2, 0, 31)),
+        ArmOp::Sli64 => Some((2, 0, 63)),
+        ArmOp::Rshrn16 => Some((1, 1, 8)),
+        ArmOp::Rshrn32 => Some((1, 1, 16)),
+        ArmOp::Rshrn64 => Some((1, 1, 32)),
+        ArmOp::FcvtzsFixed32
+        | ArmOp::FcvtzuFixed32
+        | ArmOp::ScvtfFixed32
+        | ArmOp::UcvtfFixed32
+        | ArmOp::FcvtzsFixedS32
+        | ArmOp::FcvtzuFixedS32
+        | ArmOp::ScvtfFixedS32
+        | ArmOp::UcvtfFixedS32 => Some((1, 1, 32)),
+        ArmOp::FcvtzsFixed64
+        | ArmOp::FcvtzuFixed64
+        | ArmOp::ScvtfFixed64
+        | ArmOp::UcvtfFixed64
+        | ArmOp::FcvtzsFixedD64
+        | ArmOp::FcvtzuFixedD64
+        | ArmOp::ScvtfFixedD64
+        | ArmOp::UcvtfFixedD64 => Some((1, 1, 64)),
+        _ => None,
+    }
+}
+
+fn sysv_stack_bytes(types: &[Type]) -> u32 {
+    let (mut ints, mut floats, mut stack) = (0u32, 0u32, 0u32);
+    for ty in types {
+        match ty {
+            Type::F32 | Type::F64 => {
+                if floats < SYSV_FLOAT_ARG_REGISTERS {
+                    floats += 1;
+                } else {
+                    stack += 8;
+                }
+            }
+            Type::I128 => {
+                if ints + 2 <= SYSV_INT_ARG_REGISTERS {
+                    ints += 2;
+                } else {
+                    stack = stack.next_multiple_of(16) + 16;
+                }
+            }
+            _ => {
+                if ints < SYSV_INT_ARG_REGISTERS {
+                    ints += 1;
+                } else {
+                    stack += 8;
+                }
+            }
+        }
+    }
+    stack.next_multiple_of(STACK_ALIGN_BYTES)
+}
+
+fn aapcs64_stack_bytes(types: &[Type], darwin: bool) -> u32 {
+    let (mut ints, mut floats, mut stack) = (0u32, 0u32, 0u32);
+    let slot = |stack: &mut u32, ty: Type| {
+        let size = if darwin { ty.bytes() } else { 8 };
+        *stack = stack.next_multiple_of(size) + size;
+    };
+    for ty in types {
+        match ty {
+            Type::F32 | Type::F64 => {
+                if floats < AAPCS64_FLOAT_ARG_REGISTERS {
+                    floats += 1;
+                } else {
+                    slot(&mut stack, *ty);
+                }
+            }
+            Type::I128 => {
+                let aligned = if darwin { ints } else { ints.next_multiple_of(2) };
+                if aligned + 2 <= AAPCS64_INT_ARG_REGISTERS {
+                    ints = aligned + 2;
+                } else {
+                    ints = AAPCS64_INT_ARG_REGISTERS;
+                    stack = stack.next_multiple_of(16) + 16;
+                }
+            }
+            _ => {
+                if ints < AAPCS64_INT_ARG_REGISTERS {
+                    ints += 1;
+                } else {
+                    slot(&mut stack, *ty);
+                }
+            }
+        }
+    }
+    stack.next_multiple_of(STACK_ALIGN_BYTES)
+}
+
+fn stack_fits(callee: &Signature, caller: &Signature) -> bool {
+    let (callee, caller) = (callee.param_types(), caller.param_types());
+    sysv_stack_bytes(&callee) <= sysv_stack_bytes(&caller)
+        && aapcs64_stack_bytes(&callee, false) <= aapcs64_stack_bytes(&caller, false)
+        && aapcs64_stack_bytes(&callee, true) <= aapcs64_stack_bytes(&caller, true)
+}
+
+fn tail_callee(
+    declared: &[(FuncId, Signature, u64, SigId)],
+    sig: &Signature,
+    cost: u64,
+    wide: &mut Prng,
+) -> Option<(FuncId, Signature, u64, SigId)> {
+    if !wide.chance(TAIL_CALL_PER_MILLE) {
+        return None;
+    }
+    let candidates: Vec<&(FuncId, Signature, u64, SigId)> = declared
+        .iter()
+        .filter(|(_, callee, callee_cost, _)| {
+            callee.return_types() == sig.return_types()
+                && !callee.params.iter().any(|param| matches!(param.kind, ParamKind::NoAlias { .. }))
+                && callee.param_types().iter().any(|ty| ty.is_int())
+                && stack_fits(callee, sig)
+                && cost + callee_cost <= FUNCTION_COST_MAX
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(candidates[wide.index(candidates.len())].clone())
 }
 
 pub fn arguments(prng: &mut Prng, params: &[Type]) -> Vec<u128> {
@@ -456,19 +672,42 @@ impl FunctionGen<'_> {
         let half = u64::from(SLOT_BYTES / bytes) / 2;
         let wide = self.prng.chance(500);
         let raw = self.value(builder, if wide { Type::I64 } else { Type::I32 });
-        let index = if wide {
-            builder.cast(CastOp::Bitcast, Type::Ptr, raw)
+        let odd = index_spread(half / ODD_STRIDE) >= INDEX_SPREAD_MIN && self.wide.chance(ODD_STRIDE_PER_MILLE);
+        let stride = if odd { ODD_STRIDE } else { 1 };
+        let range = half / stride;
+        let spread = index_spread(range);
+        let offset_index = spread >= INDEX_SPREAD_MIN && (odd || self.wide.chance(OFFSET_INDEX_PER_MILLE));
+        let index_ty = if self.wide.chance(PTR_ARITHMETIC_IN_I64_PER_MILLE) {
+            Type::I64
         } else {
-            builder.cast(CastOp::Zext, Type::Ptr, raw)
+            Type::Ptr
         };
-        let mask = builder.iconst(Type::Ptr, u128::from(half - 1));
-        let index = builder.binary(BinaryOp::Band, index, mask);
-        let scaled = if self.prng.chance(600) && bytes > 1 {
-            let amount = builder.iconst(Type::Ptr, u128::from(bytes.trailing_zeros()));
+        let index = match (wide, index_ty) {
+            (true, Type::I64) => raw,
+            (true, _) => builder.cast(CastOp::Bitcast, index_ty, raw),
+            (false, _) => builder.cast(CastOp::Zext, index_ty, raw),
+        };
+        let limit = if offset_index { spread } else { range };
+        let mask = builder.iconst(index_ty, u128::from(limit - 1));
+        let mut index = builder.binary(BinaryOp::Band, index, mask);
+        if offset_index {
+            let k = builder.iconst(index_ty, u128::from(self.wide.between(1, range - spread)));
+            index = builder.binary(BinaryOp::Iadd, index, k);
+        }
+        let scaled = if stride > 1 {
+            let size = builder.iconst(index_ty, u128::from(u64::from(bytes) * stride));
+            builder.binary(BinaryOp::Imul, index, size)
+        } else if self.prng.chance(600) && bytes > 1 {
+            let amount = builder.iconst(index_ty, u128::from(bytes.trailing_zeros()));
             builder.binary(BinaryOp::Ishl, index, amount)
         } else {
-            let size = builder.iconst(Type::Ptr, u128::from(bytes));
+            let size = builder.iconst(index_ty, u128::from(bytes));
             builder.binary(BinaryOp::Imul, index, size)
+        };
+        let scaled = if index_ty == Type::Ptr {
+            scaled
+        } else {
+            builder.cast(CastOp::Bitcast, Type::Ptr, scaled)
         };
         let base = self.region_addr(builder, region, 0);
         let mut addr = if self.prng.chance(500) {
@@ -500,7 +739,8 @@ impl FunctionGen<'_> {
 
     fn atomic(&mut self, builder: &mut FunctionBuilder) -> Option<Value> {
         let region = self.prng.index(self.region_count());
-        let ty = if self.features.wide && self.prng.chance(15) {
+        let wide = self.features.wide && self.prng.chance(15);
+        let ty = if wide || (self.features.wide && self.shapes && self.shape.chance(WIDE_ATOMIC_PER_MILLE)) {
             Type::I128
         } else {
             *self.prng.pick(&[Type::I8, Type::I16, Type::I32, Type::I64])
@@ -561,6 +801,20 @@ impl FunctionGen<'_> {
         builder.cast(CastOp::Bitcast, Type::V128, wide)
     }
 
+    fn canonical_lanes(&mut self, builder: &mut FunctionBuilder, lanes: Lanes, value: Value) -> Value {
+        let ordered = builder.vector(VectorOp::CmpEq, lanes, value, value);
+        let kept = builder.vector(VectorOp::And, lanes, value, ordered);
+        let unordered = builder.vector(VectorOp::CmpUnord, lanes, value, value);
+        let nan = if lanes.lane() == Type::F32 {
+            builder.fconst(Type::F32, 0x7fc0_0000)
+        } else {
+            builder.fconst(Type::F64, 0x7ff8_0000_0000_0000)
+        };
+        let nan = builder.splat(lanes, nan);
+        let patch = builder.vector(VectorOp::And, lanes, unordered, nan);
+        builder.vector(VectorOp::Or, lanes, kept, patch)
+    }
+
     fn lane_value(&mut self, builder: &mut FunctionBuilder, lanes: Lanes) -> Value {
         let value = self.value(builder, lanes.lane());
         if lanes.is_float() { self.canonical(builder, value) } else { value }
@@ -571,6 +825,7 @@ impl FunctionGen<'_> {
         let lanes = *self.prng.pick(Lanes::ALL);
         match self.prng.weighted(&[8, 3, 2, 3, 2, 2, 2, 1]) {
             0 => {
+                let arithmetic = |op: VectorOp| matches!(op, VectorOp::Add | VectorOp::Sub | VectorOp::Mul | VectorOp::Div);
                 let legal: Vec<VectorOp> = VectorOp::ALL
                     .iter()
                     .copied()
@@ -578,6 +833,7 @@ impl FunctionGen<'_> {
                     .filter(|op| !(*op == VectorOp::PackU && lanes == Lanes::I32x4))
                     .filter(|op| {
                         !lanes.is_float()
+                            || (self.shapes && arithmetic(*op))
                             || matches!(
                                 op,
                                 VectorOp::And
@@ -595,7 +851,12 @@ impl FunctionGen<'_> {
                     .collect();
                 let op = legal[self.prng.index(legal.len())];
                 let b = self.vector_value(builder);
-                builder.vector(op, lanes, a, b)
+                let made = builder.vector(op, lanes, a, b);
+                if lanes.is_float() && arithmetic(op) {
+                    self.canonical_lanes(builder, lanes, made)
+                } else {
+                    made
+                }
             }
             1 => {
                 let legal: Vec<VectorShiftOp> = VectorShiftOp::ALL.iter().copied().filter(|op| op.legal(lanes)).collect();
@@ -635,43 +896,117 @@ impl FunctionGen<'_> {
                 for byte in &mut mask {
                     *byte = self.prng.below(32) as u8;
                 }
+                if self.wide.chance(STRUCTURED_SHUFFLE_PER_MILLE) {
+                    mask = self.structured_mask();
+                }
                 builder.shuffle(a, b, mask)
             }
             6 => {
                 let lanes = if lanes == Lanes::I16x8 { Lanes::I8x16 } else { lanes };
                 builder.movemask(lanes, a)
             }
-            _ if self.arm_prng.chance(ARM_PER_MILLE) => {
-                let op = *self.prng.pick(ArmOp::ALL);
-                let types = op.operand_types();
-                let mut operands = vec![a];
-                for ty in &types[1..op.arity()] {
-                    let operand = if *ty == Type::V128 {
-                        self.vector_value(builder)
-                    } else {
-                        self.value(builder, *ty)
-                    };
-                    operands.push(operand);
-                }
-                if types[0] != Type::V128 {
-                    operands[0] = self.value(builder, types[0]);
-                }
-                let result = builder.arm(op, &operands);
-                match op.result_type() {
-                    Type::V128 => result,
-                    Type::I64 => builder.splat(Lanes::I64x2, result),
-                    Type::I16 => builder.splat(Lanes::I16x8, result),
-                    Type::I8 => builder.splat(Lanes::I8x16, result),
-                    Type::F32 => builder.splat(Lanes::F32x4, result),
-                    Type::F64 => builder.splat(Lanes::F64x2, result),
-                    _ => builder.splat(Lanes::I32x4, result),
-                }
-            }
             _ => {
                 let op = *self.prng.pick(&[X86Op::Pmaddwd, X86Op::Psadbw]);
                 let b = self.vector_value(builder);
                 builder.x86(op, &[a, b], 0)
             }
+        }
+    }
+
+    fn structured_mask(&mut self) -> [u8; 16] {
+        let source = if self.wide.chance(500) { 0u8 } else { 16u8 };
+        let mut mask = [0u8; 16];
+        match self.wide.below(6) {
+            0 => {
+                for word in 0..8 {
+                    let pick = self.wide.below(16) as u8;
+                    mask[2 * word] = 2 * pick;
+                    mask[2 * word + 1] = 2 * pick + 1;
+                }
+            }
+            1 | 2 => {
+                let low_half = self.wide.chance(500);
+                for word in 0..8u8 {
+                    let fixed = if low_half { word >= 4 } else { word < 4 };
+                    let pick = if fixed {
+                        word
+                    } else if low_half {
+                        self.wide.below(4) as u8
+                    } else {
+                        4 + self.wide.below(4) as u8
+                    };
+                    let byte = source + 2 * pick;
+                    mask[2 * usize::from(word)] = byte;
+                    mask[2 * usize::from(word) + 1] = byte + 1;
+                }
+            }
+            3 => {
+                for dword in 0..4 {
+                    let pick = self.wide.below(8) as u8;
+                    for byte in 0..4 {
+                        mask[4 * dword + byte] = 4 * pick + byte as u8;
+                    }
+                }
+            }
+            4 => {
+                let width = 1u8 << self.wide.below(4);
+                let high = if self.wide.chance(500) { 8u8 } else { 0 };
+                let (first, second) = if self.wide.chance(500) { (0u8, 16u8) } else { (16, 0) };
+                let mut at = 0usize;
+                for element in 0..8 / width {
+                    for side in [first, second] {
+                        for byte in 0..width {
+                            mask[at] = side + high + element * width + byte;
+                            at += 1;
+                        }
+                    }
+                }
+            }
+            _ => {
+                let start = 1 + self.wide.below(15) as u8;
+                let single = self.wide.chance(500);
+                for (index, byte) in mask.iter_mut().enumerate() {
+                    let at = start + index as u8;
+                    *byte = if single { source + at % 16 } else { at };
+                }
+            }
+        }
+        mask
+    }
+
+    fn arm(&mut self, builder: &mut FunctionBuilder) -> Value {
+        let op = ArmOp::ALL[*self.arm_next % ArmOp::ALL.len()];
+        *self.arm_next += 1;
+        let types = op.operand_types();
+        let mut operands = Vec::with_capacity(op.arity());
+        let shift = arm_shift_operand(op);
+        for (position, ty) in types[..op.arity()].iter().enumerate() {
+            let operand = if let Some((_, low, high)) = shift.filter(|(at, _, _)| *at == position) {
+                builder.iconst(*ty, u128::from(self.arm_prng.between(low, high)) & ty.mask())
+            } else if *ty == Type::V128 {
+                self.vector_value(builder)
+            } else if ty.is_int() && self.arm_prng.chance(ARM_CONSTANT_OPERAND_PER_MILLE) {
+                let amount = self.arm_prng.below(ARM_CONSTANT_OPERAND_MAX);
+                if *ty == Type::I64 && self.arm_prng.chance(300) {
+                    let narrow = builder.iconst(Type::I32, u128::from(amount));
+                    builder.cast(CastOp::Zext, Type::I64, narrow)
+                } else {
+                    builder.iconst(*ty, u128::from(amount) & ty.mask())
+                }
+            } else {
+                self.value(builder, *ty)
+            };
+            operands.push(operand);
+        }
+        let result = builder.arm(op, &operands);
+        match op.result_type() {
+            Type::V128 => result,
+            Type::I64 => builder.splat(Lanes::I64x2, result),
+            Type::I16 => builder.splat(Lanes::I16x8, result),
+            Type::I8 => builder.splat(Lanes::I8x16, result),
+            Type::F32 => builder.splat(Lanes::F32x4, result),
+            Type::F64 => builder.splat(Lanes::F64x2, result),
+            _ => builder.splat(Lanes::I32x4, result),
         }
     }
 
@@ -687,8 +1022,10 @@ impl FunctionGen<'_> {
             2
         };
         let escapes = if self.noalias.is_some() { 40 } else { 0 };
+        let arm = if self.features.arm { 4 } else { 0 };
+        let swaps = if self.slots.is_empty() { 0 } else { 2 };
         let made = match self.prng.weighted(&[
-            12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory, memory, memory, atomics, vectors, 2, escapes,
+            12, 5, 3, 4, 3, 6, memory, memory, calls, 2, calls, memory, memory, memory, atomics, vectors, 2, escapes, arm, swaps,
         ]) {
             0 => self.binary(builder, ty),
             1 => self.unary(builder, ty),
@@ -788,8 +1125,18 @@ impl FunctionGen<'_> {
                 let source = self.prng.index(self.region_count());
                 let length = self.prng.between(0, u64::from(SLOT_BYTES / 2));
                 let start = self.prng.below(u64::from(SLOT_BYTES) - length);
+                let variable = self.shapes && self.shape.chance(VARIABLE_LENGTH_PER_MILLE);
+                let start = if variable {
+                    start.min(u64::from(SLOT_BYTES) - VARIABLE_LENGTH_BYTES_MAX)
+                } else {
+                    start
+                };
                 let dst = self.region_addr(builder, destination, i32::try_from(start).expect("small"));
-                let len = builder.iconst(Type::I64, u128::from(length));
+                let len = if variable {
+                    self.masked(builder, Type::I64, VARIABLE_LENGTH_BYTES_MAX)
+                } else {
+                    builder.iconst(Type::I64, u128::from(length))
+                };
                 match self.prng.below(3) {
                     0 => {
                         let byte = self.value(builder, Type::I8);
@@ -823,9 +1170,46 @@ impl FunctionGen<'_> {
                 Some(value) => value,
                 None => return,
             },
+            18 => self.arm(builder),
+            19 => {
+                self.swap(builder);
+                return;
+            }
             _ => self.constant(builder, ty),
         };
         self.pool.push(made);
+    }
+
+    fn swap(&mut self, builder: &mut FunctionBuilder) {
+        let vector = self.features.vectors && self.wide.chance(400);
+        let (ty, chunk, chunks) = if vector {
+            (Type::V128, 16u32, 2u32)
+        } else {
+            (Type::I64, 8u32, *self.wide.pick(&SWAP_CHUNKS))
+        };
+        let span = chunk * chunks;
+        let first = self.wide.index(self.slots.len());
+        let (a, offset_a, b, offset_b) = if self.slots.len() == 1 || self.wide.chance(250) {
+            let base = builder.stack_addr(self.slots[first], 0);
+            (base, 0, base, span)
+        } else {
+            let second = (first + 1 + self.wide.index(self.slots.len() - 1)) % self.slots.len();
+            let slots_fit = u64::from((SLOT_BYTES - span) / chunk) + 1;
+            let offset_a = self.wide.below(slots_fit) as u32 * chunk;
+            let offset_b = self.wide.below(slots_fit) as u32 * chunk;
+            let a = builder.stack_addr(self.slots[first], 0);
+            let b = builder.stack_addr(self.slots[second], 0);
+            (a, offset_a, b, offset_b)
+        };
+        let flags = MemFlags::aligned(chunk);
+        for index in 0..chunks {
+            let at_a = i32::try_from(offset_a + index * chunk).expect("small");
+            let at_b = i32::try_from(offset_b + index * chunk).expect("small");
+            let from_a = builder.load(ty, flags, a, at_a);
+            let from_b = builder.load(ty, flags, b, at_b);
+            builder.store(flags, from_b, a, at_a);
+            builder.store(flags, from_a, b, at_b);
+        }
     }
 
     fn escape(&mut self, builder: &mut FunctionBuilder, ty: Type) -> Option<Value> {
@@ -1039,9 +1423,23 @@ impl FunctionGen<'_> {
 
     fn region(&mut self, builder: &mut FunctionBuilder, depth: u32) {
         let count = self.prng.between(1, if self.tiny { 4 } else { INSTS_PER_REGION_MAX });
+        let count = if self.flat && depth == 0 {
+            if self.shape.chance(FLAT_HUGE_PER_MILLE) {
+                FLAT_HUGE_INSTS
+            } else {
+                FLAT_INSTS
+            }
+        } else {
+            count
+        };
         for _ in 0..count {
+            if self.shapes && !self.tiny && self.shape.chance(SHAPE_PER_MILLE) {
+                self.shape(builder, depth);
+            }
             let nested = if depth < REGION_DEPTH_MAX && !self.tiny { 1 } else { 0 };
-            match self.prng.weighted(&[20, 2 * nested, 2 * nested, nested]) {
+            let nested = if self.flat && depth > 0 { 0 } else { nested };
+            let loops = if self.flat { 0 } else { 2 * nested };
+            match self.prng.weighted(&[20, 2 * nested, loops, nested]) {
                 0 => self.inst(builder),
                 1 => self.diamond(builder, depth),
                 2 => self.counted_loop(builder, depth),
@@ -1106,7 +1504,9 @@ impl FunctionGen<'_> {
         let scrutinee = self.value(builder, ty);
         let mask = builder.iconst(ty, u128::from(SWITCH_SPAN - 1));
         let mut arg = builder.binary(BinaryOp::Band, scrutinee, mask);
+        let shared = self.wide.chance(SHARED_SWITCH_PER_MILLE);
         let stride = u128::from(*self.prng.pick(&[1u64, 1, 1, 2, 3, 16]));
+        let stride = if shared && stride > 3 { 1 } else { stride };
         if stride != 1 {
             let factor = builder.iconst(ty, stride);
             arg = builder.binary(BinaryOp::Imul, arg, factor);
@@ -1117,27 +1517,38 @@ impl FunctionGen<'_> {
             2 => (1u128 << (ty.bits() - 1)) - self.prng.below(SWITCH_SPAN) as u128,
             _ => scalar_bits(self.prng, ty),
         } & ty.mask();
+        let start = if shared {
+            u128::from(self.wide.below(SHARED_SWITCH_START_MAX))
+        } else {
+            start
+        };
         if start != 0 {
             let offset = builder.iconst(ty, start);
             arg = builder.binary(BinaryOp::Iadd, arg, offset);
         }
         let saved = self.pool.len();
         let count = self.prng.between(1, SWITCH_CASES_MAX);
+        let count = if shared { count.max(SHARED_SWITCH_CASES_MIN) } else { count };
         let mut steps: Vec<u64> = (0..SWITCH_SPAN).collect();
         for index in 0..steps.len() {
             let other = index + self.prng.index(steps.len() - index);
             steps.swap(index, other);
         }
         steps.truncate(count as usize);
+        let target = shared.then(|| builder.create_block());
         let cases: Vec<(u128, Block)> = steps
             .iter()
-            .map(|step| ((start + u128::from(*step) * stride) & ty.mask(), builder.create_block()))
+            .map(|step| {
+                let block = target.unwrap_or_else(|| builder.create_block());
+                ((start + u128::from(*step) * stride) & ty.mask(), block)
+            })
             .collect();
         let default = builder.create_block();
         let merge = self.open_merge(builder, &types);
         builder.switch(arg, &cases, default);
-        for (_, block) in cases {
-            self.enter(builder, block, depth, merge, &types);
+        let distinct = if shared { 1 } else { cases.len() };
+        for (_, block) in &cases[..distinct] {
+            self.enter(builder, *block, depth, merge, &types);
         }
         self.enter(builder, default, depth, merge, &types);
         self.land(builder, merge, saved);
@@ -1423,7 +1834,12 @@ impl FunctionGen<'_> {
     }
 }
 
-fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -> Vec<Value> {
+fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value], mut variants: Option<&mut Prng>) -> Vec<Value> {
+    let mut variant = |per_mille: u64| variants.as_mut().is_some_and(|shape| shape.chance(per_mille));
+    let uniform = variant(loops::FILL_UNIFORM_PER_MILLE);
+    let displaced = variant(300);
+    let commuted = variant(300);
+    let multiplied = variant(300);
     let shift = side.below(4) as u32;
     let stride = 1u32 << shift;
     let ty = Type::int_of_bytes(stride).expect("power of two up to 8");
@@ -1445,9 +1861,10 @@ fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -
         },
         None => builder.iconst(Type::I64, u128::from(side.below(u64::from(elements)))),
     };
-    let mask = builder.iconst(Type::I64, u128::from(elements - 1));
+    let mask = builder.iconst(Type::I64, u128::from(if displaced { elements / 2 - 1 } else { elements - 1 }));
     let bound = builder.binary(BinaryOp::Band, raw, mask);
-    let value = builder.iconst(ty, u128::from(side.next_u64()) & ty.mask());
+    let bits = u128::from(side.next_u64()) & ty.mask();
+    let value = builder.iconst(ty, if uniform { (bits & 0xff) * (ty.mask() / 0xff) } else { bits });
     let header = builder.create_block();
     let index = builder.append_block_param(header, Type::I64);
     let body = builder.create_block();
@@ -1462,14 +1879,24 @@ fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -
     let wide = builder.cast(CastOp::Bitcast, Type::Ptr, index);
     let scaled = if shift == 0 {
         wide
+    } else if multiplied {
+        let size = builder.iconst(Type::Ptr, u128::from(stride));
+        builder.binary(BinaryOp::Imul, wide, size)
     } else {
         let amount = builder.iconst(Type::Ptr, u128::from(shift));
         builder.binary(BinaryOp::Ishl, wide, amount)
     };
-    let addr = builder.binary(BinaryOp::Iadd, base, scaled);
-    builder.store(MemFlags::aligned(stride), value, addr, 0);
+    let (left, right) = swap_if(commuted, base, scaled);
+    let addr = builder.binary(BinaryOp::Iadd, left, right);
+    builder.store(
+        MemFlags::aligned(stride),
+        value,
+        addr,
+        if displaced { i32::try_from(stride).expect("small") } else { 0 },
+    );
     let one = builder.iconst(Type::I64, 1);
-    let next = builder.binary(BinaryOp::Iadd, index, one);
+    let (left, right) = swap_if(commuted, index, one);
+    let next = builder.binary(BinaryOp::Iadd, left, right);
     builder.jump(header, &[next]);
     builder.seal_block(header);
     builder.switch_to_block(exit);
