@@ -1,5 +1,6 @@
 use super::ast::{Expr, Function, Int, Item, Part, Program, Stmt, Ty};
 use super::expr::{Access, CONTAINER_LENGTH_MAX, Gen, Param, Sig, Var, Variant};
+use super::neon::NEON_STMT_PER_MILLE;
 use super::prelude::PRELUDE;
 
 pub const STRUCTS_MAX: u64 = 4;
@@ -31,6 +32,7 @@ impl Gen {
         }
         if self.simd {
             items.push(Item::Text(super::simd::SIMD_ITEMS.to_string()));
+            items.push(Item::Text(self.neon_items()));
         }
         let structs = self.between(0, STRUCTS_MAX);
         let enums = self.between(0, ENUMS_MAX);
@@ -403,7 +405,13 @@ impl Gen {
                 break;
             }
             self.budget -= 1;
+            if self.simd && self.neon.chance(NEON_STMT_PER_MILLE) {
+                body.push(self.neon_stmt());
+            }
             self.stmt(0, &mut body);
+        }
+        if self.simd {
+            body.push(self.neon_stmt());
         }
         body.push(Stmt::line("println!(\"{} {}\", *h, DROPS.load(Ordering::SeqCst));", Vec::new()));
         if self.chance(100) {

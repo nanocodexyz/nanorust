@@ -90,6 +90,7 @@ pub struct Gen {
     pub scale: u64,
     pub corpus: bool,
     pub simd: bool,
+    pub neon: Prng,
 }
 
 impl Gen {
@@ -128,6 +129,7 @@ impl Gen {
             scale,
             corpus,
             simd,
+            neon: Prng::new(seed ^ super::neon::NEON_STREAM),
         }
     }
 
