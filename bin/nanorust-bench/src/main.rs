@@ -18,7 +18,7 @@ use timing::Scenario;
 
 pub type Fallible<T> = Result<T, String>;
 
-pub const TOOLCHAIN_DEFAULT: &str = "nightly-2026-11-13";
+pub const TOOLCHAIN_DEFAULT: &str = "stable";
 pub const RUNS_DEFAULT: u64 = 3;
 pub const RUNS_MAX: u64 = 100;
 pub const TIMEOUT_SECONDS_DEFAULT: u64 = 3600;
@@ -28,7 +28,7 @@ const USAGE: &str = "usage: nanorust-bench backend --ir DIR[,DIR] [--opt none|sp
        nanorust-bench compare BASE NEW [--runtime-percent 1] [--compile-percent 2]
        nanorust-bench [build|test|census|runtime] [--corpus bench/corpus.txt] [--corpus-root DIR] [--work DIR] [--repos a,b]
   [--compilers llvm,nanorust,cold-front] [--profiles debug,release] [--scenarios cold,noop,edit,comment,worktree] [--release-scenarios cold] [--cold-front] [--runs 3]
-  [--toolchain nightly-2026-11-13] [--nanorust PATH] [--nanorust-backend PATH] [--timeout-seconds 3600] [--jobs N] [--scale-jobs 4,16,48,96] [--env NAME=VALUE]... [--markdown]";
+  [--toolchain stable] [--nanorust PATH] [--timeout-seconds 3600] [--jobs N] [--scale-jobs 4,16,48,96] [--env NAME=VALUE]... [--markdown]";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -91,7 +91,6 @@ fn parse(args: &[String]) -> Fallible<Options> {
     let mut jobs = None;
     let mut scale_jobs: Vec<u64> = Vec::new();
     let mut env = Vec::new();
-    let mut nanorust_backend = None;
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
@@ -127,7 +126,6 @@ fn parse(args: &[String]) -> Fallible<Options> {
             "--timeout-seconds" => timeout_seconds = number(&value()?)?,
             "--toolchain" => toolchain = value()?,
             "--nanorust" => nanorust = Some(PathBuf::from(value()?)),
-            "--nanorust-backend" => nanorust_backend = Some(PathBuf::from(value()?)),
             "--jobs" => jobs = Some(number(&value()?)?),
             "--scale-jobs" => {
                 let raw = list(&value()?);
@@ -194,7 +192,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     release_scenarios.sort();
     release_scenarios.dedup();
     let work = std::path::absolute(&work).map_err(|error| format!("work dir {}: {error}", work.display()))?;
-    let mut tools = Tools::discover(toolchain, nanorust, jobs, env, nanorust_backend)?;
+    let mut tools = Tools::discover(toolchain, nanorust, jobs, env)?;
     if compilers.contains(&Compiler::Nanorust) || compilers.contains(&Compiler::ColdFront) {
         tools.check_nanorust_backend();
     }

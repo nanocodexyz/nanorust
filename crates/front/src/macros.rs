@@ -122,6 +122,189 @@ pub fn expand_only_parsed(
     (current, file)
 }
 
+fn load_macro_use_mod_text(base_dir: &Path, mod_name: &str, reader: FileReader<'_>) -> Option<String> {
+    let c1 = base_dir.join(format!("{mod_name}.rs"));
+    if let Some(s) = c1.to_str()
+        && let Some(bytes) = reader(s)
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        return Some(text);
+    }
+    let c2 = base_dir.join(mod_name).join("mod.rs");
+    if let Some(s) = c2.to_str()
+        && let Some(bytes) = reader(s)
+        && let Ok(text) = String::from_utf8(bytes)
+    {
+        return Some(text);
+    }
+    None
+}
+
+fn normalize_nested_path_macro_rep(source: &str) -> Option<String> {
+    if !source.contains("macro_rules!") || !source.contains(")::+") {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if i + 3 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'(' && bytes[i + 2] == b'$' {
+            let id_start = i + 3;
+            let mut j = id_start;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j > id_start {
+                let ident = &source[id_start..j];
+                if source[j..].starts_with(":ident)::+") {
+                    out.push('$');
+                    out.push_str(ident);
+                    out.push_str(":path");
+                    i = j + ":ident)::+".len();
+                    changed = true;
+                    continue;
+                }
+                if source[j..].starts_with(")::+") {
+                    out.push('$');
+                    out.push_str(ident);
+                    i = j + ")::+".len();
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        let ch = source[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+fn expand_macro_use_mods(
+    source: &str,
+    path: &str,
+    edition: Edition,
+    cfg: Option<&[(String, Option<String>)]>,
+    menv: &MacroEnv<'_>,
+) -> Option<String> {
+    if !crate::program::has_macro_invocation(source) {
+        return None;
+    }
+    let norm_src = normalize_nested_path_macro_rep(source);
+    let working = norm_src.as_deref().unwrap_or(source);
+    let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+    let env_pairs: Vec<(&str, &str)> = menv
+        .env
+        .map(|m| m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
+        .unwrap_or_default();
+    let env_opt = (!env_pairs.is_empty()).then_some(env_pairs.as_slice());
+    let mut macro_lib = nanorust_syntax::expand::Library::default();
+    if let Some(reader) = menv.read_file
+        && let Some(parent) = Path::new(path).parent()
+    {
+        let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let mut loaded_keys: BTreeSet<String> = BTreeSet::new();
+        let mut add_mods_from = |dir: &Path, text: &str, lib: &mut nanorust_syntax::expand::Library| {
+            if !text.contains("macro_use") {
+                return;
+            }
+            for m in crate::program::collect_macro_use_modules(text) {
+                let key = format!("{}::{m}", dir.display());
+                if !loaded_keys.insert(key) {
+                    continue;
+                }
+                if let Some(mod_text) = load_macro_use_mod_text(dir, &m, reader)
+                    && mod_text.contains("macro_rules!")
+                {
+                    let n = normalize_nested_path_macro_rep(&mod_text);
+                    lib.add_crate_source_edition("crate", "", n.as_deref().unwrap_or(&mod_text), edition);
+                }
+            }
+        };
+        let own_dir = if matches!(stem, "lib" | "main" | "mod") {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        add_mods_from(&own_dir, working, &mut macro_lib);
+        let mut cur_dir = Some(parent);
+        for _ in 0..4 {
+            let Some(dir) = cur_dir else {
+                break;
+            };
+            let mut hit_root = false;
+            for fname in ["mod.rs", "lib.rs", "main.rs"] {
+                let cand = dir.join(fname);
+                let is_root = fname != "mod.rs";
+                if let Some(cs) = cand.to_str() {
+                    if cs == path {
+                        if is_root {
+                            hit_root = true;
+                        }
+                        continue;
+                    }
+                    if let Some(bytes) = reader(cs)
+                        && let Ok(anc_text) = String::from_utf8(bytes)
+                    {
+                        add_mods_from(dir, &anc_text, &mut macro_lib);
+                        if anc_text.contains("macro_rules!") {
+                            let n = normalize_nested_path_macro_rep(&anc_text);
+                            macro_lib.add_crate_source_edition("crate", "", n.as_deref().unwrap_or(&anc_text), edition);
+                        }
+                        if !macro_lib.is_empty() && macro_lib.any_invoked_in(&anc_text) {
+                            let anc_opts = nanorust_syntax::expand::Options {
+                                edition,
+                                file_name: cs,
+                                crate_name: "",
+                                cfg: &cfg_pairs,
+                                env: env_opt,
+                                library: Some(&macro_lib),
+                                read: None,
+                            };
+                            if let Ok(anc_exp) = nanorust_syntax::expand::expand_with(&anc_text, &anc_opts)
+                                && anc_exp.source.contains("macro_rules!")
+                            {
+                                let n = normalize_nested_path_macro_rep(&anc_exp.source);
+                                macro_lib.add_crate_source_edition("crate", "", n.as_deref().unwrap_or(&anc_exp.source), edition);
+                            }
+                        }
+                        if is_root {
+                            hit_root = true;
+                        }
+                    }
+                }
+            }
+            if hit_root {
+                break;
+            }
+            cur_dir = dir.parent();
+        }
+    }
+    let has_lib_hit = !macro_lib.is_empty() && macro_lib.any_invoked_in(working);
+    if !has_lib_hit && norm_src.is_none() {
+        return None;
+    }
+    let options = nanorust_syntax::expand::Options {
+        edition,
+        file_name: path,
+        crate_name: "",
+        cfg: &cfg_pairs,
+        env: env_opt,
+        library: (!macro_lib.is_empty()).then_some(&macro_lib),
+        read: None,
+    };
+    let Ok(exp) = nanorust_syntax::expand::expand_with(working, &options) else {
+        return None;
+    };
+    let out = if exp.source.contains("__nanorust_format_args__") {
+        exp.source.replace("__nanorust_format_args__", "format_args!")
+    } else {
+        exp.source
+    };
+    (out != source).then_some(out)
+}
+
 fn expand_inner(
     source: &str,
     path: &str,
@@ -131,7 +314,13 @@ fn expand_inner(
     menv: &MacroEnv<'_>,
     only_fns: Option<&BTreeSet<&str>>,
 ) -> (String, File) {
-    let mut current = source.to_string();
+    let mut current = if only_fns.is_none()
+        && let Some(expanded) = expand_macro_use_mods(source, path, edition, cfg, menv)
+    {
+        expanded
+    } else {
+        source.to_string()
+    };
     let mut file = File::default();
     if file.parse(&current, edition).is_some() {
         return (current, file);
@@ -197,9 +386,20 @@ fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> (String,
         out.push_str(&source[cursor..start]);
         let orig_newlines = source[start..end].bytes().filter(|&b| b == b'\n').count();
         let repl_newlines = text.bytes().filter(|&b| b == b'\n').count();
+        let must_keep_newlines = text.as_bytes().windows(2).any(|w| w[0] == b'/' && w[1] == b'/')
+            || text.contains("\\\n")
+            || text.contains("\\\r\n")
+            || text.contains("r\"")
+            || text.contains("r#\"")
+            || repl_newlines > orig_newlines + 4;
         if repl_newlines <= orig_newlines {
             out.push_str(&text);
             for _ in 0..(orig_newlines - repl_newlines) {
+                out.push('\n');
+            }
+        } else if must_keep_newlines {
+            out.push_str(&text);
+            if !text.ends_with('\n') {
                 out.push('\n');
             }
         } else {
@@ -517,6 +717,14 @@ fn collect_edits(
                 && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg, false)
             {
                 edits.push((span_start, span_end, repl));
+            } else if name == "include"
+                && let Some(repl) = expand_include(source, file, open + 1, close, path, menv)
+            {
+                edits.push((span_start, span_end, repl));
+            } else if name == "bitflags"
+                && let Some(repl) = expand_bitflags(source, file, open + 1, close)
+            {
+                edits.push((span_start, span_end, repl));
             }
             continue;
         }
@@ -819,7 +1027,14 @@ fn expand_one(
         }
         "addr_of" if !inner.is_empty() => Some(format!("(&raw const ({inner}))")),
         "addr_of_mut" if !inner.is_empty() => Some(format!("(&raw mut ({inner}))")),
+        "pin" if !inner.is_empty() => Some(format!("(unsafe {{ ::core::pin::Pin::new_unchecked(&mut {{ {inner} }}) }})")),
+        "ready" if !inner.is_empty() => Some(format!(
+            "(match ({inner}) {{ ::core::task::Poll::Ready(t) => t, ::core::task::Poll::Pending => return ::core::task::Poll::Pending }})"
+        )),
         "thread_local" if is_stmt => expand_thread_local(source, file, tok_start, tok_end),
+        "bitflags" if is_stmt => expand_bitflags(source, file, tok_start, tok_end),
+        "include" => expand_include(source, file, tok_start, tok_end, path, menv),
+        "json" => expand_json_macro(source, file, tok_start, tok_end),
         "vec" => {
             let standalone = is_standalone_mode(source, cfg);
             if tok_start == tok_end {
@@ -1179,49 +1394,30 @@ fn expand_one(
             Some(if has { "true".to_string() } else { "false".to_string() })
         }
         "concat" => {
-            let joined = eval_concat_tokens(source, file, tok_start, tok_end)?;
+            let joined = eval_concat_tokens_env(source, file, tok_start, tok_end, path, menv)?;
             Some(string_literal(&joined))
         }
         "env" => {
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
             let first = parts.first().copied()?;
-            if first.1 != first.0 + 1 || !matches!(kinds[first.0], T::Str | T::RawStr) {
-                return None;
-            }
-            let key = unescape(slice_text(source, file, first.0, first.1))?;
-            if let Some(val) = menv.env.and_then(|e| e.get(&key)) {
-                return Some(string_literal(val));
-            }
-            if let Ok(val) = std::env::var(&key) {
-                return Some(string_literal(&val));
-            }
-            if key == "CARGO_PKG_VERSION" {
-                return Some(string_literal("0.1.0"));
-            }
-            None
+            let key = eval_str_expr(source, file, first.0, first.1, path, menv)?;
+            let val = resolve_env_value(&key, menv)?;
+            Some(string_literal(&val))
         }
         "option_env" => {
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
             let first = parts.first().copied()?;
-            if first.1 != first.0 + 1 || !matches!(kinds[first.0], T::Str | T::RawStr) {
-                return None;
-            }
-            let key = unescape(slice_text(source, file, first.0, first.1))?;
-            match menv.env.and_then(|e| e.get(&key)) {
-                Some(val) => Some(format!("::core::option::Option::Some({})", string_literal(val))),
+            let key = eval_str_expr(source, file, first.0, first.1, path, menv)?;
+            match menv.env.and_then(|e| e.get(&key)).cloned().or_else(|| std::env::var(&key).ok()) {
+                Some(val) => Some(format!("::core::option::Option::Some({})", string_literal(&val))),
                 None => Some("::core::option::Option::None::<&'static str>".to_string()),
             }
         }
         "include_str" | "include_bytes" => {
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
             let first = parts.first().copied()?;
-            if first.1 != first.0 + 1 || !matches!(kinds[first.0], T::Str | T::RawStr) {
-                return None;
-            }
-            let rel = unescape(slice_text(source, file, first.0, first.1))?;
-            let read = menv.read_file?;
-            let resolved = resolve_relative_path(path, &rel);
-            let bytes = read(&resolved)?;
+            let rel = eval_str_expr(source, file, first.0, first.1, path, menv)?;
+            let bytes = read_macro_file(path, &rel, menv)?;
             if name == "include_str" {
                 let text = String::from_utf8(bytes).ok()?;
                 Some(string_literal(&text))
@@ -1524,6 +1720,8 @@ fn source_needs_standalone_prelude(source: &str) -> bool {
         || source.contains("None")
         || source.contains("Ok(")
         || source.contains("Err(")
+        || source.contains("std::")
+        || source.contains("ExitCode")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1950,7 +2148,8 @@ fn inject_standalone_prelude(source: &str, file: &File, path: &str) -> Option<St
         let need_any_fmt = need_fmt_display || need_fmt_debug || need_fmt_hex;
         let need_str_eq = out.contains("SaStrEq");
         let need_eq = out.contains("SaEq") || need_str_eq || out.contains("derive");
-        let need_alloc = out.contains("Vec") || out.contains("Box") || out.contains("String") || need_any_fmt || need_str_eq;
+        let need_std = out.contains("std::") || out.contains("ExitCode");
+        let need_alloc = out.contains("Vec") || out.contains("Box") || out.contains("String") || need_any_fmt || need_str_eq || need_std;
         out.push_str("\n#[allow(unused_imports)]\nuse self::__sa_rt::*;\n");
         out.push_str("pub mod __sa_rt {\n");
         out.push_str(STANDALONE_CORE_SRC);
@@ -1983,12 +2182,133 @@ fn inject_standalone_prelude(source: &str, file: &File, path: &str) -> Option<St
         if need_any_fmt {
             emit_standalone_fmt(&mut out, need_fmt_display, need_fmt_debug, need_fmt_hex);
         }
+        if need_std {
+            out.push_str(STANDALONE_STD_SRC);
+        }
         out.push_str("}\n");
     } else {
         out.push_str("\n#[allow(unused_imports)]\nuse crate::__sa_rt::*;\n");
     }
     Some(out)
 }
+
+const STANDALONE_STD_SRC: &str = r#"
+pub mod std {
+    pub mod process {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct ExitCode(pub u8);
+        impl ExitCode {
+            pub const SUCCESS: Self = Self(0);
+            pub const FAILURE: Self = Self(1);
+            pub fn from(code: u8) -> Self { Self(code) }
+        }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct ExitStatus(pub i32);
+        impl ExitStatus {
+            pub fn success(&self) -> bool { self.0 == 0 }
+            pub fn code(&self) -> super::super::Option<i32> { super::super::Option::Some(self.0) }
+        }
+        pub struct Output {
+            pub status: ExitStatus,
+            pub stdout: super::super::Vec<u8>,
+            pub stderr: super::super::Vec<u8>,
+        }
+        pub struct Command {
+            _prog: super::super::String,
+        }
+        impl Command {
+            pub fn new(_prog: &str) -> Self { Self { _prog: super::super::String::new() } }
+            pub fn arg(&mut self, _arg: &str) -> &mut Self { self }
+            pub fn args(&mut self, _args: &[&str]) -> &mut Self { self }
+            pub fn output(&mut self) -> super::super::Result<Output, super::super::String> {
+                super::super::Result::Err(super::super::String::new())
+            }
+            pub fn status(&mut self) -> super::super::Result<ExitStatus, super::super::String> {
+                super::super::Result::Err(super::super::String::new())
+            }
+        }
+        pub fn exit(_code: i32) -> ! {
+            unsafe { super::super::__nanorust_panic_abort() }
+        }
+    }
+    pub mod path {
+        pub struct Path {
+            _inner: u8,
+        }
+        impl Path {
+            pub fn new<S: ?Sized>(_s: &S) -> &Path {
+                unsafe { &*(1usize as *const Path) }
+            }
+            pub fn is_dir(&self) -> bool { false }
+            pub fn is_file(&self) -> bool { false }
+            pub fn is_absolute(&self) -> bool { false }
+            pub fn exists(&self) -> bool { false }
+            pub fn join(&self, _p: &str) -> PathBuf { PathBuf::new() }
+            pub fn parent(&self) -> super::super::Option<&Path> { super::super::Option::None }
+            pub fn file_name(&self) -> super::super::Option<&str> { super::super::Option::None }
+            pub fn extension(&self) -> super::super::Option<&str> { super::super::Option::None }
+            pub fn display(&self) -> &str { "" }
+            pub fn to_str(&self) -> super::super::Option<&str> { super::super::Option::Some("") }
+            pub fn to_path_buf(&self) -> PathBuf { PathBuf::new() }
+        }
+        pub struct PathBuf {
+            inner: super::super::String,
+        }
+        impl PathBuf {
+            pub fn new() -> Self { Self { inner: super::super::String::new() } }
+            pub fn from(_s: super::super::String) -> Self { Self { inner: _s } }
+            pub fn as_path(&self) -> &Path { Path::new(&self.inner) }
+            pub fn is_dir(&self) -> bool { false }
+            pub fn is_file(&self) -> bool { false }
+            pub fn is_absolute(&self) -> bool { false }
+            pub fn exists(&self) -> bool { false }
+            pub fn join(&self, _p: &str) -> PathBuf { PathBuf::new() }
+            pub fn parent(&self) -> super::super::Option<&Path> { super::super::Option::None }
+            pub fn file_name(&self) -> super::super::Option<&str> { super::super::Option::None }
+            pub fn extension(&self) -> super::super::Option<&str> { super::super::Option::None }
+            pub fn display(&self) -> &str { "" }
+            pub fn to_str(&self) -> super::super::Option<&str> { super::super::Option::Some("") }
+        }
+    }
+    pub mod env {
+        pub fn var(_key: &str) -> super::super::Result<super::super::String, super::super::String> {
+            super::super::Result::Err(super::super::String::new())
+        }
+        pub fn var_os(_key: &str) -> super::super::Option<super::super::String> {
+            super::super::Option::None
+        }
+        pub fn args() -> super::super::Vec<super::super::String> {
+            super::super::Vec::new()
+        }
+        pub fn vars() -> super::super::Vec<(super::super::String, super::super::String)> {
+            super::super::Vec::new()
+        }
+        pub fn current_dir() -> super::super::Result<super::path::PathBuf, super::super::String> {
+            super::super::Result::Ok(super::path::PathBuf::new())
+        }
+    }
+    pub mod fs {
+        pub struct DirEntry {
+            path: super::path::PathBuf,
+        }
+        impl DirEntry {
+            pub fn path(&self) -> super::path::PathBuf { super::path::PathBuf::new() }
+        }
+        pub fn read(_path: &super::path::Path) -> super::super::Result<super::super::Vec<u8>, super::super::String> {
+            super::super::Result::Err(super::super::String::new())
+        }
+        pub fn read_to_string(_path: &super::path::Path) -> super::super::Result<super::super::String, super::super::String> {
+            super::super::Result::Err(super::super::String::new())
+        }
+        pub fn write(_path: &super::path::Path, _contents: &[u8]) -> super::super::Result<(), super::super::String> {
+            super::super::Result::Ok(())
+        }
+        pub fn read_dir(_path: &super::path::Path) -> super::super::Result<super::super::Vec<super::super::Result<DirEntry, super::super::String>>, super::super::String> {
+            super::super::Result::Ok(super::super::Vec::new())
+        }
+    }
+}
+"#;
 
 const STANDALONE_CORE_SRC: &str = r#"
 unsafe extern "C" {
@@ -2717,7 +3037,86 @@ struct FmtArgs {
     args: Vec<String>,
 }
 
+fn resolve_env_value(key: &str, menv: &MacroEnv<'_>) -> Option<String> {
+    if let Some(val) = menv.env.and_then(|e| e.get(key)) {
+        return Some(val.clone());
+    }
+    if let Ok(val) = std::env::var(key) {
+        return Some(val);
+    }
+    if key == "CARGO_PKG_VERSION" {
+        return Some("0.1.0".to_string());
+    }
+    None
+}
+
+fn read_macro_file(path: &str, rel: &str, menv: &MacroEnv<'_>) -> Option<Vec<u8>> {
+    let resolved = resolve_relative_path(path, rel);
+    if let Some(read) = menv.read_file {
+        return read(&resolved);
+    }
+    std::fs::read(&resolved).ok()
+}
+
+fn eval_str_expr(source: &str, file: &File, a: usize, b: usize, path: &str, menv: &MacroEnv<'_>) -> Option<String> {
+    if a >= b {
+        return None;
+    }
+    let kinds = &file.tokens.kind;
+    if b == a + 1 && matches!(kinds[a], T::Str | T::RawStr) {
+        return unescape(slice_text(source, file, a, b));
+    }
+    let bang = (a..b).find(|&t| kinds[t] == T::Bang)?;
+    if bang + 1 >= b || !kinds[bang + 1].is_open() {
+        return None;
+    }
+    let open = bang + 1;
+    let close = matching_close(kinds, open, b)?;
+    if close + 1 != b {
+        return None;
+    }
+    let mname = macro_name(source, file, a, bang);
+    match mname.as_str() {
+        "concat" => eval_concat_tokens_env(source, file, open + 1, close, path, menv),
+        "env" => {
+            let parts = split_top_level(kinds, open + 1, close, T::Comma);
+            let first = parts.first().copied()?;
+            let key = eval_str_expr(source, file, first.0, first.1, path, menv)?;
+            resolve_env_value(&key, menv)
+        }
+        "stringify" => {
+            let s = file.tokens.end[open] as usize;
+            let e = file.tokens.start[close] as usize;
+            if s <= e && e <= source.len() {
+                Some(source[s..e].trim().to_string())
+            } else {
+                None
+            }
+        }
+        "file" => Some(path.to_string()),
+        "module_path" => Some(String::new()),
+        "line" => {
+            let span_start = file.tokens.start[a] as usize;
+            let line = source[..span_start].bytes().filter(|&byte| byte == b'\n').count() + 1;
+            Some(line.to_string())
+        }
+        "column" => {
+            let span_start = file.tokens.start[a] as usize;
+            let col = match source[..span_start].rfind('\n') {
+                Some(pos) => source[pos + 1..span_start].chars().count() + 1,
+                None => source[..span_start].chars().count() + 1,
+            };
+            Some(col.to_string())
+        }
+        _ => None,
+    }
+}
+
 fn eval_concat_tokens(source: &str, file: &File, tok_start: usize, tok_end: usize) -> Option<String> {
+    eval_concat_tokens_env(source, file, tok_start, tok_end, "", &MacroEnv::default())
+}
+
+fn eval_concat_tokens_env(source: &str, file: &File, tok_start: usize, tok_end: usize, path: &str, menv: &MacroEnv<'_>) -> Option<String> {
     let kinds = &file.tokens.kind;
     let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
     let mut joined = String::new();
@@ -2730,11 +3129,272 @@ fn eval_concat_tokens(source: &str, file: &File, tok_start: usize, tok_end: usiz
         } else if b == a + 2 && kinds[a] == T::Minus && matches!(kinds[a + 1], T::Int | T::Float) {
             concat_piece(kinds[a + 1], slice_text(source, file, a + 1, b), true)?
         } else {
-            return None;
+            eval_str_expr(source, file, a, b, path, menv)?
         };
         joined.push_str(&piece);
     }
     Some(joined)
+}
+
+fn expand_include(source: &str, file: &File, tok_start: usize, tok_end: usize, path: &str, menv: &MacroEnv<'_>) -> Option<String> {
+    let kinds = &file.tokens.kind;
+    let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+    let first = parts.first().copied()?;
+    let rel = eval_str_expr(source, file, first.0, first.1, path, menv)?;
+    let bytes = read_macro_file(path, &rel, menv)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn expand_bitflags(source: &str, file: &File, lo: usize, hi: usize) -> Option<String> {
+    let kinds = &file.tokens.kind;
+    let mut i = lo;
+    let mut out = String::new();
+    let mut count = 0usize;
+    while i < hi {
+        let attrs_start = i;
+        while i < hi && kinds[i] == T::Pound {
+            i += 1;
+            if i < hi && kinds[i] == T::OpenBracket {
+                let c = matching_close(kinds, i, hi)?;
+                i = c + 1;
+            }
+        }
+        let attrs_txt = if i > attrs_start {
+            slice_text(source, file, attrs_start, i)
+        } else {
+            ""
+        };
+        let vis_start = i;
+        if i < hi && kinds[i] == T::KwPub {
+            i += 1;
+            if i < hi && kinds[i] == T::OpenParen {
+                let c = matching_close(kinds, i, hi)?;
+                i = c + 1;
+            }
+        }
+        let vis_txt = if i > vis_start {
+            slice_text(source, file, vis_start, i)
+        } else {
+            ""
+        };
+        if i >= hi || kinds[i] != T::KwStruct {
+            return None;
+        }
+        i += 1;
+        if i >= hi || !kinds[i].is_ident_like() {
+            return None;
+        }
+        let name = slice_text(source, file, i, i + 1);
+        i += 1;
+        if i >= hi || kinds[i] != T::Colon {
+            return None;
+        }
+        i += 1;
+        let ty_start = i;
+        while i < hi && kinds[i] != T::OpenBrace {
+            i += 1;
+        }
+        if i >= hi || ty_start >= i {
+            return None;
+        }
+        let repr_ty = slice_text(source, file, ty_start, i).trim();
+        let body_close = matching_close(kinds, i, hi)?;
+        let mut consts: Vec<(String, String, String)> = Vec::new();
+        let mut ci = i + 1;
+        while ci < body_close {
+            let ca_start = ci;
+            while ci < body_close && kinds[ci] == T::Pound {
+                ci += 1;
+                if ci < body_close && kinds[ci] == T::OpenBracket {
+                    let c = matching_close(kinds, ci, body_close)?;
+                    ci = c + 1;
+                }
+            }
+            let ca_txt = if ci > ca_start {
+                slice_text(source, file, ca_start, ci).to_string()
+            } else {
+                String::new()
+            };
+            if ci >= body_close {
+                break;
+            }
+            if kinds[ci] != T::KwConst {
+                return None;
+            }
+            ci += 1;
+            if ci >= body_close || !kinds[ci].is_ident_like() {
+                return None;
+            }
+            let cname = slice_text(source, file, ci, ci + 1).to_string();
+            ci += 1;
+            if ci >= body_close || kinds[ci] != T::Eq {
+                return None;
+            }
+            ci += 1;
+            let val_start = ci;
+            let mut depth = 0usize;
+            while ci < body_close {
+                if kinds[ci].is_open() {
+                    depth += 1;
+                } else if kinds[ci].is_close() {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && kinds[ci] == T::Semi {
+                    break;
+                }
+                ci += 1;
+            }
+            if ci >= body_close || val_start >= ci {
+                return None;
+            }
+            let val_txt = slice_text(source, file, val_start, ci).trim().to_string();
+            consts.push((ca_txt, cname, val_txt));
+            ci += 1;
+        }
+        let all_expr = if consts.is_empty() {
+            "0".to_string()
+        } else {
+            consts
+                .iter()
+                .map(|(_, cn, _)| format!("Self::{cn}.0"))
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        if !attrs_txt.is_empty() {
+            out.push_str(attrs_txt);
+            out.push('\n');
+        }
+        out.push_str(
+            "#[repr(transparent)]
+",
+        );
+        if !vis_txt.is_empty() {
+            out.push_str(vis_txt);
+            out.push(' ');
+        }
+        out.push_str(&format!(
+            "struct {name}({repr_ty});
+impl {name} {{
+"
+        ));
+        for (ca, cn, cv) in &consts {
+            if !ca.is_empty() {
+                out.push_str(ca);
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "    pub const {cn}: Self = Self({cv});
+"
+            ));
+        }
+        out.push_str(&format!(
+            "    pub const fn empty() -> Self {{ Self(0) }}
+             pub const fn all() -> Self {{ Self({all_expr}) }}
+             pub const fn bits(&self) -> {repr_ty} {{ self.0 }}
+             pub const fn from_bits(bits: {repr_ty}) -> core::option::Option<Self> {{ if (bits & !Self::all().0) == 0 {{ core::option::Option::Some(Self(bits)) }} else {{ core::option::Option::None }} }}
+             pub const fn from_bits_truncate(bits: {repr_ty}) -> Self {{ Self(bits & Self::all().0) }}
+             pub const fn from_bits_retain(bits: {repr_ty}) -> Self {{ Self(bits) }}
+             pub const fn is_empty(&self) -> bool {{ self.0 == 0 }}
+             pub const fn is_all(&self) -> bool {{ (self.0 & Self::all().0) == Self::all().0 }}
+             pub const fn contains(&self, other: Self) -> bool {{ (self.0 & other.0) == other.0 }}
+             pub const fn intersects(&self, other: Self) -> bool {{ (self.0 & other.0) != 0 }}
+             pub fn insert(&mut self, other: Self) {{ self.0 |= other.0; }}
+             pub fn remove(&mut self, other: Self) {{ self.0 &= !other.0; }}
+             pub fn toggle(&mut self, other: Self) {{ self.0 ^= other.0; }}
+             pub fn set(&mut self, other: Self, value: bool) {{ if value {{ self.0 |= other.0; }} else {{ self.0 &= !other.0; }} }}
+             pub const fn union(self, other: Self) -> Self {{ Self(self.0 | other.0) }}
+             pub const fn intersection(self, other: Self) -> Self {{ Self(self.0 & other.0) }}
+             pub const fn difference(self, other: Self) -> Self {{ Self(self.0 & !other.0) }}
+             pub const fn symmetric_difference(self, other: Self) -> Self {{ Self(self.0 ^ other.0) }}
+             pub const fn complement(self) -> Self {{ Self(!self.0 & Self::all().0) }}
+             }}
+             impl core::ops::BitOr for {name} {{ type Output = Self; fn bitor(self, rhs: Self) -> Self {{ Self(self.0 | rhs.0) }} }}
+             impl core::ops::BitOrAssign for {name} {{ fn bitor_assign(&mut self, rhs: Self) {{ self.0 |= rhs.0; }} }}
+             impl core::ops::BitAnd for {name} {{ type Output = Self; fn bitand(self, rhs: Self) -> Self {{ Self(self.0 & rhs.0) }} }}
+             impl core::ops::BitAndAssign for {name} {{ fn bitand_assign(&mut self, rhs: Self) {{ self.0 &= rhs.0; }} }}
+             impl core::ops::BitXor for {name} {{ type Output = Self; fn bitxor(self, rhs: Self) -> Self {{ Self(self.0 ^ rhs.0) }} }}
+             impl core::ops::BitXorAssign for {name} {{ fn bitxor_assign(&mut self, rhs: Self) {{ self.0 ^= rhs.0; }} }}
+             impl core::ops::Sub for {name} {{ type Output = Self; fn sub(self, rhs: Self) -> Self {{ Self(self.0 & !rhs.0) }} }}
+             impl core::ops::SubAssign for {name} {{ fn sub_assign(&mut self, rhs: Self) {{ self.0 &= !rhs.0; }} }}
+             impl core::ops::Not for {name} {{ type Output = Self; fn not(self) -> Self {{ Self(!self.0 & Self::all().0) }} }}
+"
+        ));
+        count += 1;
+        i = body_close + 1;
+    }
+    (count > 0).then_some(out)
+}
+
+fn expand_json_macro(source: &str, file: &File, lo: usize, hi: usize) -> Option<String> {
+    if lo >= hi {
+        return None;
+    }
+    let kinds = &file.tokens.kind;
+    if hi == lo + 1 {
+        let txt = slice_text(source, file, lo, hi);
+        if txt == "null" {
+            return Some("serde_json::Value::Null".to_string());
+        }
+        if kinds[lo] == T::KwTrue {
+            return Some("serde_json::Value::Bool(true)".to_string());
+        }
+        if kinds[lo] == T::KwFalse {
+            return Some("serde_json::Value::Bool(false)".to_string());
+        }
+        if matches!(kinds[lo], T::Str | T::RawStr) {
+            return Some(format!("serde_json::Value::String(String::from({txt}))"));
+        }
+    }
+    if kinds[lo] == T::OpenBracket
+        && let Some(close) = matching_close(kinds, lo, hi)
+        && close + 1 == hi
+    {
+        let elems = split_top_level(kinds, lo + 1, close, T::Comma);
+        let mut out = String::from("{ let mut __nr_ja = Vec::new();");
+        for (a, b) in elems {
+            if a >= b {
+                continue;
+            }
+            let ev = expand_json_macro(source, file, a, b)?;
+            out.push_str(&format!(" __nr_ja.push({ev});"));
+        }
+        out.push_str(" serde_json::Value::Array(__nr_ja) }");
+        return Some(out);
+    }
+    if kinds[lo] == T::OpenBrace
+        && let Some(close) = matching_close(kinds, lo, hi)
+        && close + 1 == hi
+    {
+        let entries = split_top_level(kinds, lo + 1, close, T::Comma);
+        let mut out = String::from("{ let mut __nr_jm = serde_json::Map::new();");
+        for (a, b) in entries {
+            if a >= b {
+                continue;
+            }
+            let mut colon = None;
+            let mut depth = 0usize;
+            for (t, &k) in kinds.iter().enumerate().take(b).skip(a) {
+                if k.is_open() {
+                    depth += 1;
+                } else if k.is_close() {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && k == T::Colon {
+                    colon = Some(t);
+                    break;
+                }
+            }
+            let colon = colon?;
+            let key_txt = slice_text(source, file, a, colon);
+            let val_expr = expand_json_macro(source, file, colon + 1, b)?;
+            out.push_str(&format!(" __nr_jm.insert(String::from({key_txt}), {val_expr});"));
+        }
+        out.push_str(" serde_json::Value::Object(__nr_jm) }");
+        return Some(out);
+    }
+    let expr = slice_text(source, file, lo, hi);
+    if expr.is_empty() {
+        return None;
+    }
+    Some(format!("serde_json::to_value(&({expr})).unwrap()"))
 }
 
 fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<FmtArgs> {
@@ -3172,14 +3832,8 @@ fn default_host_cfg() -> &'static [(String, Option<String>)] {
 fn is_passthrough_attr_path(path: &str) -> bool {
     matches!(
         path,
-        "serde"
-            | "tracing::instrument"
+        "tracing::instrument"
             | "instrument"
-            | "thiserror::error"
-            | "error"
-            | "clap"
-            | "arg"
-            | "command"
             | "bytemuck"
             | "arbitrary"
             | "cfg_eval"
@@ -3187,7 +3841,6 @@ fn is_passthrough_attr_path(path: &str) -> bool {
             | "async_trait"
             | "tokio::main"
             | "tokio::test"
-            | "strum"
             | "educe"
             | "derivative"
             | "schemars"

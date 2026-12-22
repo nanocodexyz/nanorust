@@ -143,7 +143,7 @@ ws_num = root / "ws_num"
     "    assert!(std::alloc::Layout::from_size_align(64, 3).is_err());\n"
     "}\n"
 )
-r_num = run([nanorust, "test", "--native"], ws_num, no_rustc_env)
+r_num = run([nanorust, "test"], ws_num, no_rustc_env)
 assert "1 passed; 0 failed" in r_num.stdout, r_num.stdout
 print("NATIVE_NUM_LAYOUT_LOWERINGS_OK")
 
@@ -151,7 +151,7 @@ print("NATIVE_NUM_LAYOUT_LOWERINGS_OK")
 stage1_dir = root / "stage1"
 for bin_name in ["nanorust-export", "nanorust-ir", "nanorust-jit"]:
     run(
-        [nanorust, "build", "--native", "-j", "2", "--target-dir", str(stage1_dir), "--bin", bin_name],
+        [nanorust, "build", "-j", "2", "--target-dir", str(stage1_dir), "--bin", bin_name],
         repo_root,
         no_rustc_env,
     )
@@ -159,7 +159,7 @@ for bin_name in ["nanorust-export", "nanorust-ir", "nanorust-jit"]:
 
 # Warm no-op fast path on Stage-1 native build
 r_s1_warm = run(
-    [nanorust, "build", "--native", "-j", "2", "--target-dir", str(stage1_dir), "--bin", "nanorust-export"],
+    [nanorust, "build", "-j", "2", "--target-dir", str(stage1_dir), "--bin", "nanorust-export"],
     repo_root,
     no_rustc_env,
 )

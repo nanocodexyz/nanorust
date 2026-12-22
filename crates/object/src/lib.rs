@@ -165,6 +165,8 @@ pub struct Section {
     pub relocations: Vec<Relocation>,
     pub group: Option<GroupId>,
     pub retain: bool,
+    pub(crate) rodata_pieces: Vec<(u32, u32, u16)>,
+    pub(crate) rodata_pieces_valid: bool,
 }
 
 impl Section {
@@ -522,6 +524,8 @@ impl Object {
                 sec.zero_fill_bytes = 0;
                 sec.group = None;
                 sec.retain = false;
+                sec.rodata_pieces.clear();
+                sec.rodata_pieces_valid = true;
                 self.section_pool.push(sec);
             }
         }
@@ -584,6 +588,8 @@ impl Object {
                 relocations: Vec::new(),
                 group: None,
                 retain: false,
+                rodata_pieces: Vec::new(),
+                rodata_pieces_valid: true,
             }
         };
         self.sections.push(sec);
@@ -617,6 +623,8 @@ impl Object {
                 relocations: Vec::new(),
                 group: None,
                 retain: false,
+                rodata_pieces: Vec::new(),
+                rodata_pieces_valid: true,
             }
         };
         self.sections.push(sec);
@@ -642,6 +650,8 @@ impl Object {
                 relocations: Vec::new(),
                 group: None,
                 retain: false,
+                rodata_pieces: Vec::new(),
+                rodata_pieces_valid: true,
             }
         };
         self.sections.push(sec);
@@ -676,6 +686,13 @@ impl Object {
         let start = align_up(section.bytes.len() as u64, align_bytes);
         section.bytes.resize(start as usize, fill);
         section.bytes.extend_from_slice(bytes);
+        if section.rodata_pieces_valid && section.kind == SectionKind::ReadOnly && section.name == ".rodata" && !bytes.is_empty() {
+            if let (Ok(off), Ok(len), Ok(al)) = (u32::try_from(start), u32::try_from(bytes.len()), u16::try_from(align_bytes)) {
+                section.rodata_pieces.push((off, len, al));
+            } else {
+                section.rodata_pieces_valid = false;
+            }
+        }
         start
     }
 
@@ -683,6 +700,13 @@ impl Object {
         let start = self.append(id, &[], align_bytes);
         let section = &mut self.sections[id.index()];
         section.bytes.resize((start + size_bytes) as usize, 0);
+        if section.rodata_pieces_valid && section.kind == SectionKind::ReadOnly && section.name == ".rodata" && size_bytes > 0 {
+            if let (Ok(off), Ok(len), Ok(al)) = (u32::try_from(start), u32::try_from(size_bytes), u16::try_from(align_bytes)) {
+                section.rodata_pieces.push((off, len, al));
+            } else {
+                section.rodata_pieces_valid = false;
+            }
+        }
         start
     }
 

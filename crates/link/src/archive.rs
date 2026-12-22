@@ -32,6 +32,31 @@ pub fn is_thin(bytes: &[u8]) -> bool {
     bytes.starts_with(THIN_MAGIC)
 }
 
+pub fn single_elf_member(bytes: &[u8]) -> Option<&[u8]> {
+    if !is_archive(bytes) {
+        return None;
+    }
+    let archive = Archive::parse_headers(bytes).ok()?;
+    let mut at = archive.first_member();
+    let mut found: Option<&[u8]> = None;
+    while at < bytes.len() {
+        let member = archive.member_at(at).ok()?;
+        at = member.next;
+        if member.name == b"/" || member.name == b"/SYM64/" || member.name == b"//" || is_symdef(member.name) {
+            continue;
+        }
+        if crate::elf::kind(member.data) == Some(crate::elf::ET_REL) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(member.data);
+        } else if is_archive(member.data) {
+            return None;
+        }
+    }
+    found
+}
+
 pub struct Member<'a> {
     pub name: &'a [u8],
     pub data: &'a [u8],

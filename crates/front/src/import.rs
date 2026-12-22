@@ -466,7 +466,17 @@ fn search_layout_in_recs(world: &mut World, ty: Ty, rec_ids: &[u16]) -> Option<u
                     if ty_id == NONE {
                         continue;
                     }
-                    if rec.ty_kind(ty_id) != want || rec.ty_ops(ty_id)[0] != rec_def {
+                    let rk = rec.ty_kind(ty_id);
+                    let matched = if want == schema::Ty::Closure {
+                        rk == schema::Ty::Closure && rec.ty_ops(ty_id)[0] == rec_def
+                    } else {
+                        (matches!(
+                            rk,
+                            schema::Ty::Adt | schema::Ty::Closure | schema::Ty::Coroutine | schema::Ty::CoroutineWitness
+                        ) && rec.ty_ops(ty_id)[0] == rec_def)
+                            || (rk == schema::Ty::Alias && rec.ty_ops(ty_id)[0] == schema::ALIAS_OPAQUE && rec.ty_ops(ty_id)[1] == rec_def)
+                    };
+                    if !matched {
                         continue;
                     }
                     if world.rec_ty(rec_id, ty_id) == Some(ty) {

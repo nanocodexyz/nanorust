@@ -1,5 +1,5 @@
 use crate::inst::{AluOp, BitImmOp, DoubleShiftOp, Scale, ShiftOp, UnaryOp as XUnary};
-use crate::lower::{Lower, Lowered, Vals, int_width, op_width, unsupported};
+use crate::lower::{INST_ABSORBED, Lower, Lowered, MulAddRow, MulAddStep, Vals, int_width, op_width, unsupported};
 use crate::minst::{Amode, MInst, gpr_reg};
 use crate::regs::{Cond, Gpr, Width};
 use nanorust_codegen::{Reg, RegClass, VReg};
@@ -135,6 +135,57 @@ impl Lower<'_> {
                     dst: virt(dst),
                     bit,
                 });
+                return Ok(());
+            }
+        }
+        if op == BinaryOp::Band && (self.features & nanorust_ir::features::BMI1 != 0) && matches!(ty, Type::I32 | Type::I64) {
+            let all_ones = ty.mask();
+            let extract_bnot = |val: Value| -> Option<Value> {
+                let rv = self.body.resolve(val);
+                let nanorust_ir::ValueDef::Result(b_inst, 0) = self.body.values[rv].def else {
+                    return None;
+                };
+                if !self.is_absorbed(b_inst) {
+                    return None;
+                }
+                match self.body.insts[b_inst] {
+                    InstData::Unary { op: UnaryOp::Bnot, arg } => Some(arg),
+                    InstData::Binary {
+                        op: BinaryOp::Bxor,
+                        args: xargs,
+                    } if self.const_of(xargs[1]) == Some(all_ones) => Some(xargs[0]),
+                    InstData::Binary {
+                        op: BinaryOp::Bxor,
+                        args: xargs,
+                    } if self.const_of(xargs[0]) == Some(all_ones) => Some(xargs[1]),
+                    _ => None,
+                }
+            };
+            let matched = if let Some(x) = extract_bnot(args[0]) {
+                Some((x, args[1]))
+            } else {
+                extract_bnot(args[1]).map(|x| (x, args[0]))
+            };
+            if let Some((inv_arg, other_arg)) = matched {
+                let width = op_width(ty);
+                let src1 = self.get_one(inv_arg)?;
+                if let Some((offset, addr)) = self.folded_load_of(other_arg) {
+                    let src2 = self.amode(addr, offset)?;
+                    self.push(MInst::AndnMem {
+                        width,
+                        dst: virt(dst),
+                        src1: virt(src1),
+                        src2,
+                    });
+                } else {
+                    let src2 = self.get_one(other_arg)?;
+                    self.push(MInst::Andn {
+                        width,
+                        dst: virt(dst),
+                        src1: virt(src1),
+                        src2: virt(src2),
+                    });
+                }
                 return Ok(());
             }
         }
@@ -603,6 +654,21 @@ impl Lower<'_> {
         let left = self.get_one(args[0])?;
         let right = self.get_one(args[1])?;
         if int_width(ty) == Width::W64 {
+            if !signed && (self.features & nanorust_ir::features::BMI2) != 0 {
+                let dead_lo = self.int();
+                self.push(MInst::Copy {
+                    class: RegClass::Int,
+                    dst: gpr_reg(Gpr::Rdx),
+                    src: virt(left),
+                });
+                self.push(MInst::Mulx {
+                    width: Width::W64,
+                    dst_hi: virt(dst),
+                    dst_lo: virt(dead_lo),
+                    src: virt(right),
+                });
+                return Ok(());
+            }
             self.push(MInst::Copy {
                 class: RegClass::Int,
                 dst: gpr_reg(Gpr::Rax),
@@ -1087,6 +1153,16 @@ impl Lower<'_> {
                 });
                 return Ok(());
             }
+            if rotate && amount != 0 && (self.features & nanorust_ir::features::BMI2 != 0) && matches!(width, Width::W32 | Width::W64) {
+                let ror_amount = if op == BinaryOp::Rotl { (bits as u8) - amount } else { amount };
+                self.push(MInst::Rorx {
+                    width,
+                    dst: virt(dst),
+                    src: virt(prepared),
+                    amount: ror_amount,
+                });
+                return Ok(());
+            }
             self.copy(RegClass::Int, dst, prepared);
             if amount != 0 {
                 self.push(MInst::Shift {
@@ -1489,6 +1565,83 @@ impl Lower<'_> {
                 return Ok(());
             }
         }
+        if op == BinaryOp::Iadd && crate::lower::has_adx(self.features) {
+            let match_inner_add = |v: Value| -> Option<[Value; 2]> {
+                let rv = self.body.resolve(v);
+                let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[rv].def else {
+                    return None;
+                };
+                if !self.is_absorbed(def_inst) {
+                    return None;
+                }
+                if let InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: inner,
+                } = self.body.insts[def_inst]
+                {
+                    return Some(inner);
+                }
+                None
+            };
+            let triple = if let Some([a, b]) = match_inner_add(args[0]) {
+                Some((a, b, args[1]))
+            } else if let Some([a, b]) = match_inner_add(args[1]) {
+                Some((a, b, args[0]))
+            } else {
+                None
+            };
+            if let Some((a, b, c)) = triple {
+                let (a_lo, a_hi) = self.get_two(a)?;
+                let (b_lo, b_hi) = self.get_two(b)?;
+                let (c_lo, c_hi) = self.get_two(c)?;
+                self.copy(RegClass::Int, lo, a_lo);
+                self.copy(RegClass::Int, hi, a_hi);
+                let b_hi_zero = self.wide_high_is_zero(b);
+                let c_hi_zero = self.wide_high_is_zero(c);
+                let (b_hi_reg, c_hi_reg) = if b_hi_zero || c_hi_zero {
+                    let zero = self.int();
+                    self.push(MInst::MovImm {
+                        width: Width::W32,
+                        dst: virt(zero),
+                        imm: 0,
+                    });
+                    self.push(MInst::TestImm {
+                        width: Width::W8,
+                        left: virt(zero),
+                        imm: 0,
+                    });
+                    (if b_hi_zero { zero } else { b_hi }, if c_hi_zero { zero } else { c_hi })
+                } else {
+                    self.push(MInst::TestImm {
+                        width: Width::W8,
+                        left: virt(lo),
+                        imm: 0,
+                    });
+                    (b_hi, c_hi)
+                };
+                self.push(MInst::Adcx {
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(b_lo),
+                });
+                self.push(MInst::Adox {
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(c_lo),
+                });
+                self.push(MInst::Adcx {
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(b_hi_reg),
+                });
+                self.push(MInst::Adox {
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(c_hi_reg),
+                });
+                return Ok(());
+            }
+        }
         let (left_lo, left_hi) = self.get_two(args[0])?;
         let (right_lo, right_hi) = self.get_two(args[1])?;
         let (low_op, high_op) = match op {
@@ -1500,26 +1653,40 @@ impl Lower<'_> {
             BinaryOp::Imul => {
                 let left_hi_zero = self.wide_high_is_zero(args[0]);
                 let right_hi_zero = self.wide_high_is_zero(args[1]);
-                self.push(MInst::Copy {
-                    class: RegClass::Int,
-                    dst: gpr_reg(Gpr::Rax),
-                    src: virt(left_lo),
-                });
-                self.push(MInst::MulDiv {
-                    op: XUnary::Mul,
-                    width: Width::W64,
-                    src: virt(right_lo),
-                });
-                self.push(MInst::Copy {
-                    class: RegClass::Int,
-                    dst: virt(lo),
-                    src: gpr_reg(Gpr::Rax),
-                });
-                self.push(MInst::Copy {
-                    class: RegClass::Int,
-                    dst: virt(hi),
-                    src: gpr_reg(Gpr::Rdx),
-                });
+                if (self.features & nanorust_ir::features::BMI2) != 0 {
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: gpr_reg(Gpr::Rdx),
+                        src: virt(left_lo),
+                    });
+                    self.push(MInst::Mulx {
+                        width: Width::W64,
+                        dst_hi: virt(hi),
+                        dst_lo: virt(lo),
+                        src: virt(right_lo),
+                    });
+                } else {
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: gpr_reg(Gpr::Rax),
+                        src: virt(left_lo),
+                    });
+                    self.push(MInst::MulDiv {
+                        op: XUnary::Mul,
+                        width: Width::W64,
+                        src: virt(right_lo),
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: virt(lo),
+                        src: gpr_reg(Gpr::Rax),
+                    });
+                    self.push(MInst::Copy {
+                        class: RegClass::Int,
+                        dst: virt(hi),
+                        src: gpr_reg(Gpr::Rdx),
+                    });
+                }
                 if !left_hi_zero {
                     let cross_a = self.int();
                     self.copy(RegClass::Int, cross_a, left_hi);
@@ -2165,5 +2332,1296 @@ impl Lower<'_> {
             }
             _ => self.lower_cast_float(inst, op, from, to, arg),
         }
+    }
+
+    pub(crate) fn detect_muladd_rows(&mut self, insts: &[Inst]) {
+        use nanorust_ir::ValueDef;
+        let mut pos_of: Vec<u32> = vec![u32::MAX; self.body.insts.len()];
+        for (idx, &inst) in insts.iter().enumerate() {
+            pos_of[inst.index()] = idx as u32;
+        }
+        let mut has_mem_write_prefix: Vec<u32> = Vec::with_capacity(insts.len() + 1);
+        let mut writes = 0u32;
+        has_mem_write_prefix.push(0);
+        for &inst in insts {
+            let writes_mem = matches!(
+                self.body.insts[inst],
+                InstData::Store { .. }
+                    | InstData::Call { .. }
+                    | InstData::Invoke { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+                    | InstData::Fence { .. }
+                    | InstData::Memcpy { .. }
+                    | InstData::Memmove { .. }
+                    | InstData::Memset { .. }
+            );
+            if writes_mem {
+                writes += 1;
+            }
+            has_mem_write_prefix.push(writes);
+        }
+
+        let as_zext_u64 = |v: Value| -> Option<(Value, Inst)> {
+            let rv = self.body.resolve(v);
+            let ValueDef::Result(di, 0) = self.body.values[rv].def else {
+                return None;
+            };
+            if let InstData::Cast {
+                op: CastOp::Zext,
+                to: Type::I128,
+                arg,
+            } = self.body.insts[di]
+                && self.value_type(arg) == Type::I64
+            {
+                return Some((self.body.resolve(arg), di));
+            }
+            None
+        };
+
+        let is_ushr64 = |v: Value| -> Option<(Value, Inst)> {
+            let rv = self.body.resolve(v);
+            let ValueDef::Result(di, 0) = self.body.values[rv].def else {
+                return None;
+            };
+            if let InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: [src, sh],
+            } = self.body.insts[di]
+                && self.value_type(rv) == Type::I128
+                && self.const_of(sh) == Some(64)
+            {
+                return Some((self.body.resolve(src), di));
+            }
+            None
+        };
+
+        struct StepCand {
+            x64: Value,
+            x_zext: Inst,
+            y64: Value,
+            y_zext: Inst,
+            mul_inst: Inst,
+            add1_inst: Option<Inst>,
+            add2_inst: Option<Inst>,
+            acc_val: Option<Value>,
+            acc_zext: Option<Inst>,
+            in_carry_val: Option<Value>,
+            out_lo: Option<(Value, Inst)>,
+            carry_out: (Value, Inst),
+        }
+
+        let mut trunc_user: Vec<Option<(Value, Inst)>> = vec![None; self.body.values.len()];
+        let mut ushr_user: Vec<Option<(Value, Inst)>> = vec![None; self.body.values.len()];
+        let mut add_users: Vec<Vec<Inst>> = vec![Vec::new(); self.body.values.len()];
+        for &inst in insts {
+            match self.body.insts[inst] {
+                InstData::Cast {
+                    op: CastOp::Trunc,
+                    to: Type::I64,
+                    arg,
+                } => {
+                    let ra = self.body.resolve(arg);
+                    if self.value_type(ra) == Type::I128 && trunc_user[ra.index()].is_none() {
+                        trunc_user[ra.index()] = Some((self.body.inst_results(inst)[0], inst));
+                    }
+                }
+                InstData::Binary {
+                    op: BinaryOp::Ushr,
+                    args: [arg, sh],
+                } if self.const_of(sh) == Some(64) => {
+                    let ra = self.body.resolve(arg);
+                    if self.value_type(ra) == Type::I128 && ushr_user[ra.index()].is_none() {
+                        ushr_user[ra.index()] = Some((self.body.inst_results(inst)[0], inst));
+                    }
+                }
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [a, b],
+                } if self.value_type(self.body.inst_results(inst)[0]) == Type::I128 => {
+                    let ra = self.body.resolve(a);
+                    let rb = self.body.resolve(b);
+                    add_users[ra.index()].push(inst);
+                    if rb != ra {
+                        add_users[rb.index()].push(inst);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut steps: Vec<StepCand> = Vec::new();
+        for &inst in insts {
+            let InstData::Binary {
+                op: BinaryOp::Imul,
+                args: [ma, mb],
+            } = self.body.insts[inst]
+            else {
+                continue;
+            };
+            let mul_val = self.body.inst_results(inst)[0];
+            if self.value_type(mul_val) != Type::I128 {
+                continue;
+            }
+            let (Some((x64, x_zext)), Some((y64, y_zext))) = (as_zext_u64(ma), as_zext_u64(mb)) else {
+                continue;
+            };
+            if self.use_count(mul_val) == 0 {
+                continue;
+            }
+
+            let mut matched: Option<StepCand> = None;
+            let try_sum = |sum_v: Value,
+                           add1_inst: Option<Inst>,
+                           add2_inst: Option<Inst>,
+                           acc_val: Option<Value>,
+                           acc_zext: Option<Inst>,
+                           in_carry_val: Option<Value>|
+             -> Option<StepCand> {
+                let carry_out = ushr_user[sum_v.index()]?;
+                let out_lo = trunc_user[sum_v.index()];
+                let expected_uses = 1 + u32::from(out_lo.is_some());
+                if self.use_count(sum_v) != expected_uses {
+                    return None;
+                }
+                let mut last_pos = pos_of[carry_out.1.index()];
+                if let Some((_, ti)) = out_lo {
+                    last_pos = last_pos.max(pos_of[ti.index()]);
+                }
+                if last_pos == u32::MAX {
+                    return None;
+                }
+                Some(StepCand {
+                    x64,
+                    x_zext,
+                    y64,
+                    y_zext,
+                    mul_inst: inst,
+                    add1_inst,
+                    add2_inst,
+                    acc_val,
+                    acc_zext,
+                    in_carry_val,
+                    out_lo,
+                    carry_out,
+                })
+            };
+
+            if add_users[mul_val.index()].is_empty() {
+                matched = try_sum(mul_val, None, None, None, None, None);
+            } else if self.use_count(mul_val) == 1 && add_users[mul_val.index()].len() == 1 {
+                let a1 = add_users[mul_val.index()][0];
+                let a1_val = self.body.inst_results(a1)[0];
+                let InstData::Binary { args: [aa, ab], .. } = self.body.insts[a1] else {
+                    continue;
+                };
+                let other1 = if self.body.resolve(aa) == mul_val {
+                    self.body.resolve(ab)
+                } else {
+                    self.body.resolve(aa)
+                };
+                if add_users[a1_val.index()].is_empty() {
+                    if let Some((acc64, az)) = as_zext_u64(other1) {
+                        matched = try_sum(a1_val, Some(a1), None, Some(acc64), Some(az), None);
+                    } else if is_ushr64(other1).is_some() {
+                        matched = try_sum(a1_val, Some(a1), None, None, None, Some(other1));
+                    }
+                } else if self.use_count(a1_val) == 1 && add_users[a1_val.index()].len() == 1 {
+                    let a2 = add_users[a1_val.index()][0];
+                    let a2_val = self.body.inst_results(a2)[0];
+                    let InstData::Binary { args: [ba, bb], .. } = self.body.insts[a2] else {
+                        continue;
+                    };
+                    let other2 = if self.body.resolve(ba) == a1_val {
+                        self.body.resolve(bb)
+                    } else {
+                        self.body.resolve(ba)
+                    };
+                    if let Some((acc64, az)) = as_zext_u64(other1) {
+                        if is_ushr64(other2).is_some() {
+                            matched = try_sum(a2_val, Some(a1), Some(a2), Some(acc64), Some(az), Some(other2));
+                        }
+                    } else if let Some((acc64, az)) = as_zext_u64(other2) {
+                        if is_ushr64(other1).is_some() {
+                            matched = try_sum(a2_val, Some(a1), Some(a2), Some(acc64), Some(az), Some(other1));
+                        }
+                    } else if is_ushr64(other1).is_some() && is_ushr64(other2).is_some() {
+                        matched = try_sum(a2_val, Some(a1), Some(a2), Some(other1), None, Some(other2));
+                    }
+                }
+            }
+            if let Some(sc) = matched {
+                steps.push(sc);
+            }
+        }
+
+        if steps.len() < 2 {
+            return;
+        }
+
+        let mut step_by_carry: Vec<u32> = vec![u32::MAX; self.body.values.len()];
+        for (si, st) in steps.iter().enumerate() {
+            step_by_carry[st.carry_out.0.index()] = si as u32;
+        }
+        let mut step_used: Vec<bool> = vec![false; steps.len()];
+        let mut inst_claimed: Vec<bool> = vec![false; self.body.insts.len()];
+        let mut absorbed_val_uses: Vec<u32> = vec![0; self.body.values.len()];
+        type CandidateRow = (MulAddRow, Vec<Inst>, Vec<(Value, Inst)>);
+        let mut candidate_rows: Vec<CandidateRow> = Vec::new();
+
+        for start in 0..steps.len() {
+            if step_used[start] {
+                continue;
+            }
+            if let Some(ic) = steps[start].in_carry_val {
+                let prev = step_by_carry[ic.index()];
+                if prev != u32::MAX && !step_used[prev as usize] {
+                    continue;
+                }
+            }
+            let first = &steps[start];
+            let has_acc = first.acc_val.is_some();
+            if first.in_carry_val.is_some() {
+                continue;
+            }
+
+            let mut best_chain: Vec<usize> = Vec::new();
+            let mut best_mult = first.x64;
+            for cand_m in [first.x64, first.y64] {
+                let mut chain = vec![start];
+                let mut cur_carry = first.carry_out.0;
+                loop {
+                    if self.use_count(cur_carry) != 1 {
+                        break;
+                    }
+                    let mut next_idx = None;
+                    for (si, st) in steps.iter().enumerate() {
+                        if step_used[si] || chain.contains(&si) {
+                            continue;
+                        }
+                        if st.x64 != cand_m && st.y64 != cand_m {
+                            continue;
+                        }
+                        if has_acc {
+                            if st.acc_val.is_none() {
+                                continue;
+                            }
+                            let matches_c = st.in_carry_val == Some(cur_carry) || (st.acc_zext.is_none() && st.acc_val == Some(cur_carry));
+                            if matches_c {
+                                next_idx = Some(si);
+                                break;
+                            }
+                        } else if st.acc_val.is_none() && st.in_carry_val == Some(cur_carry) {
+                            next_idx = Some(si);
+                            break;
+                        }
+                    }
+                    let Some(ni) = next_idx else {
+                        break;
+                    };
+                    chain.push(ni);
+                    cur_carry = steps[ni].carry_out.0;
+                }
+                if chain.len() > best_chain.len() {
+                    best_chain = chain;
+                    best_mult = cand_m;
+                }
+            }
+            if best_chain.len() < 2 {
+                continue;
+            }
+
+            let mut row_insts: Vec<Inst> = Vec::new();
+            let mut max_pos = 0u32;
+            let mut trigger_inst = steps[best_chain[0]].carry_out.1;
+            let mut valid = true;
+            for (ci, &si) in best_chain.iter().enumerate() {
+                let st = &steps[si];
+                row_insts.push(st.mul_inst);
+                if let Some(a1) = st.add1_inst {
+                    row_insts.push(a1);
+                }
+                if let Some(a2) = st.add2_inst {
+                    row_insts.push(a2);
+                }
+                if let Some((_, ti)) = st.out_lo {
+                    row_insts.push(ti);
+                }
+                row_insts.push(st.carry_out.1);
+                if ci + 1 < best_chain.len() && self.use_count(st.carry_out.0) != 1 {
+                    valid = false;
+                    break;
+                }
+                for &ri in &[
+                    Some(st.mul_inst),
+                    st.add1_inst,
+                    st.add2_inst,
+                    st.out_lo.map(|x| x.1),
+                    Some(st.carry_out.1),
+                ] {
+                    if let Some(ii) = ri {
+                        let p = pos_of[ii.index()];
+                        if p == u32::MAX || inst_claimed[ii.index()] {
+                            valid = false;
+                            break;
+                        }
+                        if p >= max_pos {
+                            max_pos = p;
+                            trigger_inst = ii;
+                        }
+                    }
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+
+            let last_step = &steps[*best_chain.last().unwrap()];
+            let mut final_carry_i128 = Some(last_step.carry_out.0);
+            let mut final_carry_i64 = None;
+            if self.use_count(last_step.carry_out.0) == 1
+                && let Some((c64, c64_inst)) = trunc_user[last_step.carry_out.0.index()]
+                && pos_of[c64_inst.index()] != u32::MAX
+                && !inst_claimed[c64_inst.index()]
+            {
+                let cp = pos_of[c64_inst.index()];
+                if cp >= max_pos {
+                    max_pos = cp;
+                    trigger_inst = c64_inst;
+                }
+                row_insts.push(c64_inst);
+                final_carry_i128 = None;
+                final_carry_i64 = Some(c64);
+            }
+
+            let mut outputs: Vec<Value> = Vec::new();
+            for &si in &best_chain {
+                if let Some((ov, _)) = steps[si].out_lo {
+                    outputs.push(ov);
+                }
+            }
+            if let Some(v) = final_carry_i128 {
+                outputs.push(v);
+            }
+            if let Some(v) = final_carry_i64 {
+                outputs.push(v);
+            }
+            let mut early_use = false;
+            for &ii in &insts[..max_pos as usize] {
+                if row_insts.contains(&ii) {
+                    continue;
+                }
+                self.body.for_each_arg(ii, |a| {
+                    let ra = self.body.resolve(a);
+                    if outputs.contains(&ra) {
+                        early_use = true;
+                    }
+                });
+                if early_use {
+                    break;
+                }
+            }
+            if early_use {
+                continue;
+            }
+
+            let mut row_steps: Vec<MulAddStep> = Vec::with_capacity(best_chain.len());
+            let mut zext_refs: Vec<(Value, Inst)> = Vec::new();
+            for (ci, &si) in best_chain.iter().enumerate() {
+                let st = &steps[si];
+                let (b_val, b_zext, m_zext) = if st.x64 == best_mult {
+                    (st.y64, st.y_zext, st.x_zext)
+                } else {
+                    (st.x64, st.x_zext, st.y_zext)
+                };
+                zext_refs.push((self.body.inst_results(m_zext)[0], m_zext));
+                zext_refs.push((self.body.inst_results(b_zext)[0], b_zext));
+                if let Some(az) = st.acc_zext {
+                    zext_refs.push((self.body.inst_results(az)[0], az));
+                }
+                let mut acc_val = st.acc_val;
+                if has_acc && ci > 0 && st.acc_zext.is_none() {
+                    let prev_carry = steps[best_chain[ci - 1]].carry_out.0;
+                    if st.acc_val == Some(prev_carry) {
+                        acc_val = st.in_carry_val;
+                    }
+                }
+                let mut b_mem = None;
+                if let ValueDef::Result(ld_inst, 0) = self.body.values[b_val].def
+                    && let InstData::Load {
+                        ty: Type::I64,
+                        addr,
+                        offset,
+                        flags,
+                    } = self.body.insts[ld_inst]
+                    && !flags.volatile
+                {
+                    let lp = pos_of[ld_inst.index()];
+                    if lp != u32::MAX && lp < max_pos && has_mem_write_prefix[lp as usize] == has_mem_write_prefix[max_pos as usize] {
+                        b_mem = Some((self.body.resolve(addr), offset));
+                    }
+                }
+                row_steps.push(MulAddStep {
+                    b_val,
+                    b_mem,
+                    acc_val,
+                    out_lo: st.out_lo.map(|x| x.0),
+                });
+            }
+
+            let mut inputs_ready = true;
+            let mut check_before = |v: Value| {
+                if let ValueDef::Result(di, _) = self.body.values[v].def {
+                    let p = pos_of[di.index()];
+                    if p != u32::MAX && p > max_pos {
+                        inputs_ready = false;
+                    }
+                }
+            };
+            check_before(best_mult);
+            for rs in &row_steps {
+                if let Some((addr, _)) = rs.b_mem {
+                    check_before(addr);
+                } else {
+                    check_before(rs.b_val);
+                }
+                if let Some(av) = rs.acc_val {
+                    check_before(av);
+                }
+            }
+            if !inputs_ready {
+                continue;
+            }
+
+            for &si in &best_chain {
+                step_used[si] = true;
+            }
+            for &ri in &row_insts {
+                inst_claimed[ri.index()] = true;
+            }
+            for &(zv, _) in &zext_refs {
+                absorbed_val_uses[zv.index()] += 1;
+            }
+            candidate_rows.push((
+                MulAddRow {
+                    trigger_inst: trigger_inst.0,
+                    multiplier: best_mult,
+                    steps: row_steps,
+                    final_carry_i128,
+                    final_carry_i64,
+                },
+                row_insts,
+                zext_refs,
+            ));
+        }
+
+        if candidate_rows.is_empty() {
+            return;
+        }
+
+        let mut absorbed_b_uses: Vec<u32> = vec![0; self.body.values.len()];
+        let mut zext_insts_to_check: Vec<(Value, Inst)> = Vec::new();
+        for (row, row_insts, zext_refs) in &candidate_rows {
+            for &ri in row_insts {
+                if ri.0 == row.trigger_inst {
+                    self.s.inst_flags[ri] &= !INST_ABSORBED;
+                } else {
+                    self.s.inst_flags[ri] |= INST_ABSORBED;
+                }
+            }
+            for &(zv, zi) in zext_refs {
+                if pos_of[zi.index()] != u32::MAX
+                    && absorbed_val_uses[zv.index()] == self.use_count(zv)
+                    && (self.s.inst_flags[zi] & INST_ABSORBED) == 0
+                {
+                    self.s.inst_flags[zi] |= INST_ABSORBED;
+                    zext_insts_to_check.push((zv, zi));
+                }
+            }
+            for rs in &row.steps {
+                if rs.b_mem.is_some() {
+                    absorbed_b_uses[rs.b_val.index()] += 1;
+                }
+            }
+            self.s.muladd_rows.push(row.clone());
+        }
+
+        let mut b_zext_absorbed_uses: Vec<u32> = vec![0; self.body.values.len()];
+        for &(_, zi) in &zext_insts_to_check {
+            if let InstData::Cast { arg, .. } = self.body.insts[zi] {
+                let ra = self.body.resolve(arg);
+                b_zext_absorbed_uses[ra.index()] += 1;
+            }
+        }
+        for (row, _, _) in &candidate_rows {
+            for rs in &row.steps {
+                if rs.b_mem.is_some()
+                    && let ValueDef::Result(ld_inst, 0) = self.body.values[rs.b_val].def
+                    && pos_of[ld_inst.index()] != u32::MAX
+                    && b_zext_absorbed_uses[rs.b_val.index()] == self.use_count(rs.b_val)
+                    && !candidate_rows.iter().any(|(r, _, _)| r.multiplier == rs.b_val)
+                {
+                    self.s.inst_flags[ld_inst] |= INST_ABSORBED;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn try_lower_muladd_row(&mut self, inst: Inst) -> Lowered<bool> {
+        let Some(pos) = self.s.muladd_rows.iter().position(|r| r.trigger_inst == inst.0) else {
+            return Ok(false);
+        };
+        let row = self.s.muladd_rows[pos].clone();
+        let all_no_acc = row.steps.iter().all(|s| s.acc_val.is_none());
+        let k = row.steps.len();
+
+        let m_reg = self.get_one(row.multiplier)?;
+        let mut b_ops: Vec<Result<(VReg, i32), VReg>> = Vec::with_capacity(k);
+        for step in &row.steps {
+            if let Some((addr, disp)) = step.b_mem {
+                b_ops.push(Ok((self.get_one(addr)?, disp)));
+            } else {
+                b_ops.push(Err(self.get_one(step.b_val)?));
+            }
+        }
+
+        if all_no_acc {
+            self.push(MInst::Copy {
+                class: RegClass::Int,
+                dst: gpr_reg(Gpr::Rdx),
+                src: virt(m_reg),
+            });
+            let mut prev_hi: Option<VReg> = None;
+            for (j, step) in row.steps.iter().enumerate() {
+                let lo = if j == 0 {
+                    step.out_lo.map(|v| self.result_vals(v).one()).unwrap_or_else(|| self.int())
+                } else {
+                    self.int()
+                };
+                let hi = self.int();
+                match b_ops[j] {
+                    Ok((base, disp)) => self.push(MInst::MulxMem {
+                        width: Width::W64,
+                        dst_hi: virt(hi),
+                        dst_lo: virt(lo),
+                        src: Amode::Base {
+                            base: virt(base),
+                            index: None,
+                            disp,
+                        },
+                    }),
+                    Err(br) => self.push(MInst::Mulx {
+                        width: Width::W64,
+                        dst_hi: virt(hi),
+                        dst_lo: virt(lo),
+                        src: virt(br),
+                    }),
+                }
+                if let Some(ph) = prev_hi {
+                    let dst = step.out_lo.map(|v| self.result_vals(v).one()).unwrap_or_else(|| self.int());
+                    self.copy(RegClass::Int, dst, ph);
+                    self.push(MInst::Alu {
+                        op: if j == 1 { AluOp::Add } else { AluOp::Adc },
+                        width: Width::W64,
+                        dst: virt(dst),
+                        src: virt(lo),
+                    });
+                }
+                prev_hi = Some(hi);
+            }
+            let carry_out = self.int();
+            self.copy(RegClass::Int, carry_out, prev_hi.expect("row nonempty"));
+            self.push(MInst::AluImm {
+                op: AluOp::Adc,
+                width: Width::W64,
+                dst: virt(carry_out),
+                imm: 0,
+            });
+            if let Some(c64) = row.final_carry_i64 {
+                let dst = self.result_vals(c64).one();
+                self.copy(RegClass::Int, dst, carry_out);
+            }
+            if let Some(c128) = row.final_carry_i128 {
+                let (c_lo, c_hi) = self.result_vals(c128).two();
+                self.copy(RegClass::Int, c_lo, carry_out);
+                self.mov_imm(c_hi, 0);
+            }
+            return Ok(true);
+        }
+
+        let mut acc_regs: Vec<VReg> = Vec::with_capacity(k);
+        for step in &row.steps {
+            let av = step.acc_val.expect("muladd acc");
+            let src_lo = if self.value_type(av) == Type::I128 {
+                self.get_two(av)?.0
+            } else {
+                self.get_one(av)?
+            };
+            let dst = step.out_lo.map(|v| self.result_vals(v).one()).unwrap_or_else(|| self.int());
+            self.copy(RegClass::Int, dst, src_lo);
+            acc_regs.push(dst);
+        }
+        let zero = self.int();
+        self.push(MInst::MovImm {
+            width: Width::W32,
+            dst: virt(zero),
+            imm: 0,
+        });
+        self.push(MInst::TestImm {
+            width: Width::W8,
+            left: virt(zero),
+            imm: 0,
+        });
+        self.push(MInst::Copy {
+            class: RegClass::Int,
+            dst: gpr_reg(Gpr::Rdx),
+            src: virt(m_reg),
+        });
+        let mut last_hi: Option<VReg> = None;
+        for (j, b_op) in b_ops.iter().enumerate() {
+            let lo = self.int();
+            let hi = self.int();
+            match *b_op {
+                Ok((base, disp)) => self.push(MInst::MulxMem {
+                    width: Width::W64,
+                    dst_hi: virt(hi),
+                    dst_lo: virt(lo),
+                    src: Amode::Base {
+                        base: virt(base),
+                        index: None,
+                        disp,
+                    },
+                }),
+                Err(br) => self.push(MInst::Mulx {
+                    width: Width::W64,
+                    dst_hi: virt(hi),
+                    dst_lo: virt(lo),
+                    src: virt(br),
+                }),
+            }
+            self.push(MInst::Adcx {
+                width: Width::W64,
+                dst: virt(acc_regs[j]),
+                src: virt(lo),
+            });
+            if j + 1 < k {
+                self.push(MInst::Adox {
+                    width: Width::W64,
+                    dst: virt(acc_regs[j + 1]),
+                    src: virt(hi),
+                });
+            } else {
+                last_hi = Some(hi);
+            }
+        }
+        let carry_out = self.int();
+        self.copy(RegClass::Int, carry_out, last_hi.expect("row nonempty"));
+        self.push(MInst::Adox {
+            width: Width::W64,
+            dst: virt(carry_out),
+            src: virt(zero),
+        });
+        self.push(MInst::Adcx {
+            width: Width::W64,
+            dst: virt(carry_out),
+            src: virt(zero),
+        });
+        if let Some(c64) = row.final_carry_i64 {
+            let dst = self.result_vals(c64).one();
+            self.copy(RegClass::Int, dst, carry_out);
+        }
+        if let Some(c128) = row.final_carry_i128 {
+            let (c_lo, c_hi) = self.result_vals(c128).two();
+            self.copy(RegClass::Int, c_lo, carry_out);
+            self.copy(RegClass::Int, c_hi, zero);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn detect_ifma_batches(&mut self, insts: &[Inst]) {
+        use crate::inst::{EvexIfmaOp, EvexWidth};
+        use crate::lower::IfmaBatch;
+        use nanorust_ir::ValueDef;
+        const MASK52: u128 = (1u128 << 52) - 1;
+        let body = self.body;
+
+        let mut pos_map: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+        for (idx, &inst) in insts.iter().enumerate() {
+            pos_map.insert(inst.0, idx);
+        }
+
+        let match_mask52 = |v: Value| -> Option<(Value, Inst)> {
+            let rv = body.resolve(v);
+            let ValueDef::Result(i, 0) = body.values[rv].def else {
+                return None;
+            };
+            let InstData::Binary {
+                op: BinaryOp::Band,
+                args: [a, b],
+            } = body.insts[i]
+            else {
+                return None;
+            };
+            if self.const_of(b) == Some(MASK52) {
+                Some((body.resolve(a), i))
+            } else if self.const_of(a) == Some(MASK52) {
+                Some((body.resolve(b), i))
+            } else {
+                None
+            }
+        };
+
+        let match_load64 = |v: Value| -> Option<(Value, i32, Inst, usize)> {
+            let rv = body.resolve(v);
+            let ValueDef::Result(i, 0) = body.values[rv].def else {
+                return None;
+            };
+            let &pos = pos_map.get(&i.0)?;
+            let InstData::Load {
+                ty: Type::I64,
+                flags,
+                offset,
+                addr,
+            } = body.insts[i]
+            else {
+                return None;
+            };
+            if flags.volatile {
+                return None;
+            }
+            Some((body.resolve(addr), offset, i, pos))
+        };
+
+        let match_prod52 = |v: Value| -> Option<(EvexIfmaOp, Value, Value, Vec<Inst>)> {
+            let rv = body.resolve(v);
+            let mut chain: Vec<Inst> = Vec::new();
+            let (op, prod_v) = if let Some((inner, bi)) = match_mask52(rv) {
+                chain.push(bi);
+                let ValueDef::Result(ti, 0) = body.values[inner].def else {
+                    return None;
+                };
+                if let InstData::Binary {
+                    op: BinaryOp::Imul,
+                    args: [ma, mb],
+                } = body.insts[ti]
+                    && body.value_type(inner) == Type::I64
+                {
+                    chain.push(ti);
+                    let (a_raw, am_i) = match_mask52(ma)?;
+                    let (b_raw, bm_i) = match_mask52(mb)?;
+                    chain.push(am_i);
+                    chain.push(bm_i);
+                    if chain.iter().any(|ci| !pos_map.contains_key(&ci.0)) {
+                        return None;
+                    }
+                    return Some((EvexIfmaOp::Vpmadd52luq, a_raw, b_raw, chain));
+                }
+                let InstData::Cast {
+                    op: CastOp::Trunc,
+                    to: Type::I64,
+                    arg,
+                } = body.insts[ti]
+                else {
+                    return None;
+                };
+                chain.push(ti);
+                let rarg = body.resolve(arg);
+                if let ValueDef::Result(si, 0) = body.values[rarg].def
+                    && let InstData::Binary {
+                        op: BinaryOp::Ushr,
+                        args: [sa, sb],
+                    } = body.insts[si]
+                    && self.const_of(sb) == Some(52)
+                {
+                    chain.push(si);
+                    (EvexIfmaOp::Vpmadd52huq, body.resolve(sa))
+                } else {
+                    (EvexIfmaOp::Vpmadd52luq, rarg)
+                }
+            } else {
+                let ValueDef::Result(ti, 0) = body.values[rv].def else {
+                    return None;
+                };
+                let InstData::Cast {
+                    op: CastOp::Trunc,
+                    to: Type::I64,
+                    arg,
+                } = body.insts[ti]
+                else {
+                    return None;
+                };
+                chain.push(ti);
+                let rarg = body.resolve(arg);
+                let ValueDef::Result(si, 0) = body.values[rarg].def else {
+                    return None;
+                };
+                let InstData::Binary {
+                    op: BinaryOp::Ushr,
+                    args: [sa, sb],
+                } = body.insts[si]
+                else {
+                    return None;
+                };
+                if self.const_of(sb) != Some(52) {
+                    return None;
+                }
+                chain.push(si);
+                (EvexIfmaOp::Vpmadd52huq, body.resolve(sa))
+            };
+            let ValueDef::Result(mi, 0) = body.values[prod_v].def else {
+                return None;
+            };
+            let InstData::Binary {
+                op: BinaryOp::Imul,
+                args: [za, zb],
+            } = body.insts[mi]
+            else {
+                return None;
+            };
+            chain.push(mi);
+            let peel_zext = |z: Value, ch: &mut Vec<Inst>| -> Option<Value> {
+                let rz = body.resolve(z);
+                let ValueDef::Result(zi, 0) = body.values[rz].def else {
+                    return None;
+                };
+                let InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I128,
+                    arg,
+                } = body.insts[zi]
+                else {
+                    return None;
+                };
+                if body.value_type(arg) != Type::I64 {
+                    return None;
+                }
+                ch.push(zi);
+                Some(body.resolve(arg))
+            };
+            let a52 = peel_zext(za, &mut chain)?;
+            let b52 = peel_zext(zb, &mut chain)?;
+            let (a_raw, am_i) = match_mask52(a52)?;
+            let (b_raw, bm_i) = match_mask52(b52)?;
+            chain.push(am_i);
+            chain.push(bm_i);
+            if chain.iter().any(|ci| !pos_map.contains_key(&ci.0)) {
+                return None;
+            }
+            Some((op, a_raw, b_raw, chain))
+        };
+
+        struct IfmaLane {
+            store_inst: Inst,
+            store_pos: usize,
+            op: EvexIfmaOp,
+            dst_addr: Value,
+            dst_off: i32,
+            acc: Option<(Value, i32, Inst, usize)>,
+            a: (Value, i32, Inst, usize),
+            b: (Value, i32, Inst, usize),
+            chain: Vec<Inst>,
+        }
+
+        let mut lanes: Vec<IfmaLane> = Vec::new();
+        for (pos, &inst) in insts.iter().enumerate() {
+            if self.s.inst_flags[inst] != 0 {
+                continue;
+            }
+            let InstData::Store {
+                flags,
+                offset: dst_off,
+                args: [sv, dst_addr],
+            } = body.insts[inst]
+            else {
+                continue;
+            };
+            if flags.volatile || body.value_type(sv) != Type::I64 {
+                continue;
+            }
+            let rsv = body.resolve(sv);
+            let matched = if let ValueDef::Result(ai, 0) = body.values[rsv].def
+                && pos_map.contains_key(&ai.0)
+                && let InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [x, y],
+                } = body.insts[ai]
+            {
+                if let Some((op, a_raw, b_raw, mut ch)) = match_prod52(x) {
+                    ch.push(ai);
+                    match_load64(y).map(|acc| (op, Some(acc), a_raw, b_raw, ch))
+                } else if let Some((op, a_raw, b_raw, mut ch)) = match_prod52(y) {
+                    ch.push(ai);
+                    match_load64(x).map(|acc| (op, Some(acc), a_raw, b_raw, ch))
+                } else {
+                    None
+                }
+            } else {
+                match_prod52(rsv).map(|(op, a_raw, b_raw, ch)| (op, None, a_raw, b_raw, ch))
+            };
+            let Some((op, acc, a_raw, b_raw, chain)) = matched else {
+                continue;
+            };
+            let (Some(al), Some(bl)) = (match_load64(a_raw), match_load64(b_raw)) else {
+                continue;
+            };
+            lanes.push(IfmaLane {
+                store_inst: inst,
+                store_pos: pos,
+                op,
+                dst_addr: body.resolve(dst_addr),
+                dst_off,
+                acc,
+                a: al,
+                b: bl,
+                chain,
+            });
+        }
+        if lanes.len() < 2 {
+            return;
+        }
+        let sig_params = &self.sig.params;
+        let is_noalias_param = |v: Value| -> Option<u32> {
+            if let ValueDef::Param(blk, idx) = body.values[body.resolve(v)].def
+                && blk.0 == 0
+                && sig_params
+                    .get(idx as usize)
+                    .is_some_and(|p| matches!(p.kind, nanorust_ir::ParamKind::NoAlias { .. }))
+            {
+                Some(idx)
+            } else {
+                None
+            }
+        };
+        let stack_slot_of = |v: Value| -> Option<u32> {
+            if let ValueDef::Result(i, 0) = body.values[body.resolve(v)].def
+                && let InstData::StackAddr { slot, .. } = body.insts[i]
+            {
+                Some(slot.0)
+            } else {
+                None
+            }
+        };
+        let range_disjoint = |a: Value, a_off: i32, a_len: i64, b: Value, b_off: i32, b_len: i64| -> bool {
+            let ra = body.resolve(a);
+            let rb = body.resolve(b);
+            if ra == rb {
+                let ao = i64::from(a_off);
+                let bo = i64::from(b_off);
+                return ao.checked_add(a_len).is_some_and(|e| e <= bo) || bo.checked_add(b_len).is_some_and(|e| e <= ao);
+            }
+            if let (Some(sa), Some(sb)) = (stack_slot_of(ra), stack_slot_of(rb)) {
+                return sa != sb;
+            }
+            if (stack_slot_of(ra).is_some() && matches!(body.values[rb].def, ValueDef::Param(blk, _) if blk.0 == 0))
+                || (stack_slot_of(rb).is_some() && matches!(body.values[ra].def, ValueDef::Param(blk, _) if blk.0 == 0))
+            {
+                return true;
+            }
+            if let (ValueDef::Param(ba, pa), ValueDef::Param(bb, pb)) = (body.values[ra].def, body.values[rb].def)
+                && ba.0 == 0
+                && bb.0 == 0
+                && pa != pb
+                && (is_noalias_param(ra).is_some() || is_noalias_param(rb).is_some())
+            {
+                return true;
+            }
+            false
+        };
+
+        let mut used = vec![false; lanes.len()];
+        let mut absorb_candidates: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut replaced_stores: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut groups: std::collections::BTreeMap<(u32, u8), Vec<usize>> = std::collections::BTreeMap::new();
+        for (idx, ln) in lanes.iter().enumerate() {
+            let op_key = match ln.op {
+                EvexIfmaOp::Vpmadd52luq => 0u8,
+                EvexIfmaOp::Vpmadd52huq => 1u8,
+            };
+            groups.entry((ln.dst_addr.0, op_key)).or_default().push(idx);
+        }
+        for (_, mut idxs) in groups {
+            idxs.sort_by_key(|&i| (lanes[i].dst_off, lanes[i].store_pos));
+            for &(w_lanes, evex_w) in &[(8usize, EvexWidth::W512), (4usize, EvexWidth::W256), (2usize, EvexWidth::W128)] {
+                let mut g = 0usize;
+                while g + w_lanes <= idxs.len() {
+                    let slice = &idxs[g..g + w_lanes];
+                    if slice.iter().any(|&i| used[i]) {
+                        g += 1;
+                        continue;
+                    }
+                    let d0 = lanes[slice[0]].dst_off;
+                    let dst_contig = slice
+                        .iter()
+                        .enumerate()
+                        .all(|(k, &i)| lanes[i].dst_off == d0.wrapping_add((k as i32) * 8));
+                    if !dst_contig {
+                        g += 1;
+                        continue;
+                    }
+                    let check_ab = |swap: bool| -> Option<(Value, i32, Value, i32)> {
+                        let first = &lanes[slice[0]];
+                        let (a0_addr, a0_off, _, _) = if swap { first.b } else { first.a };
+                        let (b0_addr, b0_off, _, _) = if swap { first.a } else { first.b };
+                        for (k, &i) in slice.iter().enumerate() {
+                            let ln = &lanes[i];
+                            let (aa, ao, _, _) = if swap { ln.b } else { ln.a };
+                            let (ba, bo, _, _) = if swap { ln.a } else { ln.b };
+                            if aa != a0_addr || ao != a0_off.wrapping_add((k as i32) * 8) {
+                                return None;
+                            }
+                            if ba != b0_addr || bo != b0_off.wrapping_add((k as i32) * 8) {
+                                return None;
+                            }
+                        }
+                        Some((a0_addr, a0_off, b0_addr, b0_off))
+                    };
+                    let Some((a_addr, a_off, b_addr, b_off)) = check_ab(false).or_else(|| check_ab(true)) else {
+                        g += 1;
+                        continue;
+                    };
+                    let acc_src = if lanes[slice[0]].acc.is_none() {
+                        if slice.iter().all(|&i| lanes[i].acc.is_none()) {
+                            Some(None)
+                        } else {
+                            None
+                        }
+                    } else if let Some((ac0_addr, ac0_off, _, _)) = lanes[slice[0]].acc {
+                        let ok_acc = slice.iter().enumerate().all(|(k, &i)| {
+                            matches!(lanes[i].acc, Some((aa, ao, _, _)) if aa == ac0_addr && ao == ac0_off.wrapping_add((k as i32) * 8))
+                        });
+                        if ok_acc { Some(Some((ac0_addr, ac0_off))) } else { None }
+                    } else {
+                        None
+                    };
+                    let Some(acc_src) = acc_src else {
+                        g += 1;
+                        continue;
+                    };
+                    let mut min_p = usize::MAX;
+                    let mut max_p = 0usize;
+                    let mut group_stores: Vec<usize> = Vec::with_capacity(w_lanes);
+                    for &i in slice {
+                        let ln = &lanes[i];
+                        min_p = min_p.min(ln.a.3).min(ln.b.3).min(ln.store_pos);
+                        if let Some((_, _, _, ap)) = ln.acc {
+                            min_p = min_p.min(ap);
+                        }
+                        max_p = max_p.max(ln.store_pos);
+                        group_stores.push(ln.store_pos);
+                    }
+                    let dst_addr = lanes[slice[0]].dst_addr;
+                    let batch_bytes = (w_lanes as i64) * 8;
+                    let mut clean = true;
+                    for p in (min_p + 1)..max_p {
+                        if group_stores.contains(&p) {
+                            continue;
+                        }
+                        let d = body.insts[insts[p]];
+                        match d {
+                            InstData::Store {
+                                flags,
+                                offset: soff,
+                                args: [sv, saddr],
+                            } => {
+                                let slen = i64::from(body.value_type(body.resolve(sv)).bytes());
+                                let disj = !flags.volatile
+                                    && range_disjoint(saddr, soff, slen, dst_addr, d0, batch_bytes)
+                                    && range_disjoint(saddr, soff, slen, a_addr, a_off, batch_bytes)
+                                    && range_disjoint(saddr, soff, slen, b_addr, b_off, batch_bytes)
+                                    && acc_src.is_none_or(|(aa, ao)| range_disjoint(saddr, soff, slen, aa, ao, batch_bytes));
+                                if !disj {
+                                    clean = false;
+                                    break;
+                                }
+                            }
+                            InstData::Call { .. }
+                            | InstData::TailCall { .. }
+                            | InstData::Memcpy { .. }
+                            | InstData::Memmove { .. }
+                            | InstData::Memset { .. }
+                            | InstData::Fence { .. }
+                            | InstData::AtomicLoad { .. }
+                            | InstData::AtomicStore { .. }
+                            | InstData::AtomicRmw { .. }
+                            | InstData::AtomicCas { .. } => {
+                                clean = false;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !clean {
+                        g += 1;
+                        continue;
+                    }
+                    let emit_at = insts[max_p];
+                    let op = lanes[slice[0]].op;
+                    for &i in slice {
+                        used[i] = true;
+                        let ln = &lanes[i];
+                        replaced_stores.insert(ln.store_inst.0);
+                        if ln.store_inst != emit_at {
+                            self.s.inst_flags[ln.store_inst] |= INST_ABSORBED;
+                        }
+                        for &ci in &ln.chain {
+                            absorb_candidates.insert(ci.0);
+                        }
+                        for li in [Some(ln.a.2), Some(ln.b.2), ln.acc.map(|x| x.2)].into_iter().flatten() {
+                            absorb_candidates.insert(li.0);
+                        }
+                    }
+                    self.s.ifma_batches.push(IfmaBatch {
+                        emit_at,
+                        op,
+                        width: evex_w,
+                        dst_addr,
+                        dst_off: d0,
+                        acc_src,
+                        a_addr,
+                        a_off,
+                        b_addr,
+                        b_off,
+                    });
+                    g += w_lanes;
+                }
+            }
+        }
+        if !replaced_stores.is_empty() {
+            let mut dead_uses: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+            for &ci in insts.iter().rev() {
+                if replaced_stores.contains(&ci.0) {
+                    if let InstData::Store { args: [sv, _], .. } = body.insts[ci] {
+                        *dead_uses.entry(body.resolve(sv).0).or_insert(0) += 1;
+                    }
+                    continue;
+                }
+                if !absorb_candidates.contains(&ci.0) {
+                    continue;
+                }
+                let results = body.inst_results(ci);
+                if results.len() != 1 {
+                    continue;
+                }
+                let res = results[0];
+                if dead_uses.get(&res.0).copied().unwrap_or(0) != self.use_count(res) {
+                    continue;
+                }
+                self.s.inst_flags[ci] |= INST_ABSORBED;
+                match body.insts[ci] {
+                    InstData::Binary { args: [x, y], .. } => {
+                        *dead_uses.entry(body.resolve(x).0).or_insert(0) += 1;
+                        *dead_uses.entry(body.resolve(y).0).or_insert(0) += 1;
+                    }
+                    InstData::Cast { arg, .. } => {
+                        *dead_uses.entry(body.resolve(arg).0).or_insert(0) += 1;
+                    }
+                    InstData::Load { addr, .. } => {
+                        *dead_uses.entry(body.resolve(addr).0).or_insert(0) += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn try_lower_ifma_batch(&mut self, inst: Inst) -> Lowered<bool> {
+        use crate::inst::{EvexPackedOp, EvexWidth};
+        let Some(pos) = self.s.ifma_batches.iter().position(|b| b.emit_at == inst) else {
+            return Ok(false);
+        };
+        let batch = self.s.ifma_batches[pos];
+        let acc_reg = self.float();
+        if let Some((acc_addr, acc_off)) = batch.acc_src {
+            let acc_mem = self.amode(acc_addr, acc_off)?;
+            match batch.width {
+                EvexWidth::W512 => self.push(MInst::EvexLoadZmm {
+                    dst: virt(acc_reg),
+                    src: acc_mem,
+                    fp: false,
+                }),
+                EvexWidth::W256 => self.push(MInst::VexLoadDquYmm {
+                    dst: virt(acc_reg),
+                    src: acc_mem,
+                }),
+                EvexWidth::W128 => self.push(MInst::VectorLoad {
+                    dst: virt(acc_reg),
+                    src: acc_mem,
+                }),
+            }
+        } else {
+            self.push(MInst::EvexPackedRR {
+                op: EvexPackedOp::Vpxord,
+                width: batch.width,
+                dst: virt(acc_reg),
+                src1: virt(acc_reg),
+                src2: virt(acc_reg),
+            });
+        }
+        let a_addr_res = self.body.resolve(batch.a_addr);
+        let dst_addr_res = self.body.resolve(batch.dst_addr);
+        let cur_idx = self.current_inst_index();
+        let cached_a = self.s.ifma_a_cache.and_then(|(ca, co, cw, creg, prev_idx)| {
+            if ca == a_addr_res && co == batch.a_off && cw == batch.width && prev_idx < cur_idx {
+                let insts = self.block_insts();
+                let clean = insts[prev_idx + 1..cur_idx].iter().all(|&mid| self.is_absorbed(mid));
+                if clean { Some(creg) } else { None }
+            } else {
+                None
+            }
+        });
+        let a_reg = if let Some(creg) = cached_a {
+            creg
+        } else {
+            let r = self.float();
+            let a_mem = self.amode(batch.a_addr, batch.a_off)?;
+            match batch.width {
+                EvexWidth::W512 => self.push(MInst::EvexLoadZmm {
+                    dst: virt(r),
+                    src: a_mem,
+                    fp: false,
+                }),
+                EvexWidth::W256 => self.push(MInst::VexLoadDquYmm { dst: virt(r), src: a_mem }),
+                EvexWidth::W128 => self.push(MInst::VectorLoad { dst: virt(r), src: a_mem }),
+            }
+            r
+        };
+        let b_mem = self.amode(batch.b_addr, batch.b_off)?;
+        self.push(MInst::EvexIfmaMem {
+            op: batch.op,
+            width: batch.width,
+            dst: virt(acc_reg),
+            src1: virt(a_reg),
+            src2: b_mem,
+        });
+        let dst_mem = self.amode(batch.dst_addr, batch.dst_off)?;
+        match batch.width {
+            EvexWidth::W512 => self.push(MInst::EvexStoreZmm {
+                src: virt(acc_reg),
+                dst: dst_mem,
+                fp: false,
+            }),
+            EvexWidth::W256 => self.push(MInst::VexStoreDquYmm {
+                src: virt(acc_reg),
+                dst: dst_mem,
+            }),
+            EvexWidth::W128 => self.push(MInst::VectorStore {
+                src: virt(acc_reg),
+                dst: dst_mem,
+            }),
+        }
+        let disjoint_dst_a = a_addr_res != dst_addr_res
+            && (self.s.param_noalias.iter().any(|&(p, _)| {
+                matches!(self.s.vals[dst_addr_res], Some(Vals::One(dv)) if dv == p)
+                    || matches!(self.s.vals[a_addr_res], Some(Vals::One(av)) if av == p)
+            }));
+        if disjoint_dst_a {
+            self.s.ifma_a_cache = Some((a_addr_res, batch.a_off, batch.width, a_reg, cur_idx));
+        } else {
+            self.s.ifma_a_cache = None;
+        }
+        Ok(true)
     }
 }

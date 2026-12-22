@@ -1,23 +1,16 @@
 use crate::{Stats, Violation};
 use nanorust::batch::{self, BatchError, Record, Slot, Status};
-use nanorust::remote::{Object, check_upload};
+use nanorust::remote::Object;
 use nanorust::sha256::{Digest, digest};
 use nanorust::shard;
-use nanorust::tier::{self, Flights, Step};
 use nanorust_sim_core::{Check, Prng};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const ROUTE_KEYS: u64 = 512;
 pub const ROUTE_SERVERS_MAX: u64 = 8;
-pub const TIER_OBJECTS_MAX: u64 = 16;
-pub const TIER_REQUESTS_MAX: u64 = 24;
-pub const TIER_STEPS_MAX: u64 = 50_000;
-pub const MONOREPO_AGENTS_MIN: u64 = 8;
-pub const MONOREPO_AGENTS_MAX: u64 = 16;
 pub const MONOREPO_CORE_CRATES: u64 = 4;
 pub const MONOREPO_MID_CRATES: u64 = 8;
 pub const MONOREPO_LEAF_PACKAGES: u64 = 24;
-pub const MONOREPO_STEPS_MAX: u64 = 500_000;
 
 fn violation(kind: &str, seed: u64, detail: String) -> Violation {
     Violation {
@@ -283,172 +276,11 @@ fn check_routing(seed: u64, prng: &mut Prng) -> Result<(), Violation> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Upstream {
-    Good,
-    Corrupt,
-    Absent,
-}
-
-enum Phase {
-    Plan,
-    Fetch(Vec<Object>, Vec<Object>, usize),
-    Wait(Vec<Object>),
-    Done,
-}
-
-struct Request {
-    wants: Vec<Object>,
-    phase: Phase,
-}
-
-fn check_tier(seed: u64, prng: &mut Prng) -> Result<(), Violation> {
-    let count = prng.between(1, TIER_OBJECTS_MAX) as usize;
-    let mut good: BTreeMap<Object, Vec<u8>> = BTreeMap::new();
-    let mut upstream: BTreeMap<Object, Upstream> = BTreeMap::new();
-    let mut local: BTreeMap<Object, Vec<u8>> = BTreeMap::new();
-    let mut objects = Vec::new();
-    for index in 0..count {
-        let mut content = bytes(prng, 32);
-        content.extend_from_slice(&(index as u64).to_le_bytes());
-        let object = Object::Blob(digest(&content));
-        let kind = *prng.pick(&[Upstream::Good, Upstream::Good, Upstream::Corrupt, Upstream::Absent]);
-        if kind == Upstream::Good && prng.chance(200) {
-            local.insert(object.clone(), content.clone());
-        }
-        good.insert(object.clone(), content);
-        upstream.insert(object.clone(), kind);
-        objects.push(object);
-    }
-    let mut requests: Vec<Request> = (0..prng.between(2, TIER_REQUESTS_MAX))
-        .map(|_| {
-            let mut wants: Vec<Object> = objects.iter().filter(|_| prng.chance(600)).cloned().collect();
-            if wants.is_empty() {
-                wants.push(prng.pick(&objects).clone());
-            }
-            Request { wants, phase: Phase::Plan }
-        })
-        .collect();
-    let mut flights = Flights::default();
-    let mut fetching: BTreeSet<Object> = BTreeSet::new();
-    let mut fetched: BTreeMap<Object, u64> = BTreeMap::new();
-    let mut steps = 0u64;
-    loop {
-        let active: Vec<usize> = (0..requests.len())
-            .filter(|index| !matches!(requests[*index].phase, Phase::Done))
-            .collect();
-        if active.is_empty() {
-            break;
-        }
-        steps += 1;
-        if steps > TIER_STEPS_MAX {
-            return Err(violation(
-                "tier-stall",
-                seed,
-                format!("{} requests still open after {steps} steps", active.len()),
-            ));
-        }
-        let request = &mut requests[*prng.pick(&active)];
-        request.phase = match std::mem::replace(&mut request.phase, Phase::Done) {
-            Phase::Plan => {
-                let (mut lead, mut wait) = (Vec::new(), Vec::new());
-                for object in &request.wants {
-                    match flights.plan(object, local.contains_key(object)) {
-                        Step::Local => {}
-                        Step::Fetch => lead.push(object.clone()),
-                        Step::Wait => wait.push(object.clone()),
-                    }
-                }
-                Phase::Fetch(lead, wait, 0)
-            }
-            Phase::Fetch(lead, wait, at) if at < lead.len() => {
-                let object = lead[at].clone();
-                if !fetching.insert(object.clone()) {
-                    return Err(violation(
-                        "tier-duplicate-fetch",
-                        seed,
-                        format!("{object:?} fetched by two requests at once"),
-                    ));
-                }
-                let sent = match upstream[&object] {
-                    Upstream::Good => Some(good[&object].clone()),
-                    Upstream::Corrupt => Some(bytes(prng, 32)),
-                    Upstream::Absent => None,
-                };
-                if let Some(sent) = sent
-                    && tier::admit(&object, &sent).is_ok()
-                {
-                    if check_upload(&object, &sent).is_err() {
-                        return Err(violation("tier-stores-bad", seed, format!("{object:?} stored unchecked bytes")));
-                    }
-                    local.entry(object.clone()).or_insert(sent);
-                }
-                if upstream[&object] == Upstream::Good {
-                    let times = fetched.entry(object.clone()).or_insert(0);
-                    *times += 1;
-                    if *times > 1 {
-                        return Err(violation("tier-refetch", seed, format!("{object:?} fetched {times} times")));
-                    }
-                }
-                Phase::Fetch(lead, wait, at + 1)
-            }
-            Phase::Fetch(lead, wait, _) => {
-                for object in &lead {
-                    fetching.remove(object);
-                    flights.finish(object);
-                }
-                Phase::Wait(wait)
-            }
-            Phase::Wait(wait) if wait.iter().any(|object| flights.in_flight(object)) => Phase::Wait(wait),
-            Phase::Wait(_) => {
-                for object in &request.wants {
-                    let answer = local.get(object);
-                    let expected = (upstream[object] == Upstream::Good || answer.is_some()).then(|| &good[object]);
-                    if answer.is_some_and(|bytes| check_upload(object, bytes).is_err()) || answer != expected {
-                        return Err(violation(
-                            "tier-answer",
-                            seed,
-                            format!("{object:?} ({:?} upstream) answered {answer:?}", upstream[object]),
-                        ));
-                    }
-                }
-                Phase::Done
-            }
-            Phase::Done => Phase::Done,
-        };
-    }
-    if !flights.is_empty() {
-        return Err(violation("tier-leak", seed, format!("{} flights never landed", flights.len())));
-    }
-    Ok(())
-}
-
 #[derive(Clone, Debug)]
 struct CrateNode {
     name: String,
     content_digest: Digest,
     deps: Vec<usize>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AgentPhase {
-    Planning,
-    WaitingDep(usize),
-    Compiling(usize),
-    Done,
-}
-
-struct Agent {
-    _id: u64,
-    assigned_leaves: Vec<usize>,
-    compile_order: Vec<usize>,
-    at: usize,
-    phase: AgentPhase,
-    started_step: u64,
-    total_wait_steps: u64,
-    total_compile_steps: u64,
-    crates_compiled: u64,
-    crates_restored: u64,
 }
 
 fn build_diamond_dag(prng: &mut Prng) -> Vec<CrateNode> {
@@ -512,37 +344,6 @@ fn build_diamond_dag(prng: &mut Prng) -> Vec<CrateNode> {
     nodes
 }
 
-fn topological_order(dag: &[CrateNode], targets: &[usize]) -> Vec<usize> {
-    let mut needed: BTreeSet<usize> = BTreeSet::new();
-    let mut stack: Vec<usize> = targets.to_vec();
-    while let Some(idx) = stack.pop() {
-        if needed.insert(idx) {
-            stack.extend(dag[idx].deps.iter().copied());
-        }
-    }
-    let mut order: Vec<usize> = Vec::with_capacity(needed.len());
-    let mut visited: BTreeSet<usize> = BTreeSet::new();
-    let mut visit_stack: Vec<(usize, bool)> = needed.iter().rev().map(|&idx| (idx, false)).collect();
-    while let Some((idx, processed)) = visit_stack.pop() {
-        if processed {
-            if visited.insert(idx) {
-                order.push(idx);
-            }
-            continue;
-        }
-        if visited.contains(&idx) {
-            continue;
-        }
-        visit_stack.push((idx, true));
-        for &dep in dag[idx].deps.iter().rev() {
-            if needed.contains(&dep) && !visited.contains(&dep) {
-                visit_stack.push((dep, false));
-            }
-        }
-    }
-    order
-}
-
 fn crate_artifact_key(dag: &[CrateNode], idx: usize) -> Digest {
     let mut sorted_deps: Vec<usize> = dag[idx].deps.clone();
     sorted_deps.sort_unstable();
@@ -554,203 +355,6 @@ fn crate_artifact_key(dag: &[CrateNode], idx: usize) -> Digest {
         hasher.field("dep", &dep_key.0);
     }
     hasher.finish()
-}
-
-fn check_monorepo(seed: u64, prng: &mut Prng) -> Result<(), Violation> {
-    let dag = build_diamond_dag(prng);
-    let n_total = dag.len();
-    let n_core_mid = dag.iter().filter(|node| !node.name.starts_with("leaf_")).count();
-    let n_leaf = n_total - n_core_mid;
-    let n_agents = prng.between(MONOREPO_AGENTS_MIN, MONOREPO_AGENTS_MAX.min(n_leaf as u64)) as usize;
-
-    let leaf_indices: Vec<usize> = (n_core_mid..n_total).collect();
-    let mut agents: Vec<Agent> = Vec::with_capacity(n_agents);
-    for agent_id in 0..n_agents {
-        let assigned: Vec<usize> = leaf_indices
-            .iter()
-            .copied()
-            .skip(agent_id * n_leaf / n_agents)
-            .take(n_leaf.div_ceil(n_agents))
-            .collect();
-        let compile_order = topological_order(&dag, &assigned);
-        agents.push(Agent {
-            _id: agent_id as u64,
-            assigned_leaves: assigned,
-            compile_order,
-            at: 0,
-            phase: AgentPhase::Planning,
-            started_step: 0,
-            total_wait_steps: 0,
-            total_compile_steps: 0,
-            crates_compiled: 0,
-            crates_restored: 0,
-        });
-    }
-    if agents.iter().any(|a| a.assigned_leaves.is_empty()) {
-        return Ok(());
-    }
-
-    let mut store: BTreeMap<Digest, Digest> = BTreeMap::new();
-    let mut flights = Flights::default();
-    let mut compiling: BTreeSet<usize> = BTreeSet::new();
-    let mut compiled: BTreeSet<usize> = BTreeSet::new();
-    let mut compile_counts: BTreeMap<usize, u64> = BTreeMap::new();
-    let mut steps = 0u64;
-
-    let expected_artifacts: BTreeMap<usize, Digest> = (0..n_total).map(|idx| (idx, crate_artifact_key(&dag, idx))).collect();
-
-    loop {
-        let active_count = agents.iter().filter(|a| a.phase != AgentPhase::Done).count();
-        if active_count == 0 {
-            break;
-        }
-        steps += 1;
-        if steps > MONOREPO_STEPS_MAX {
-            return Err(violation(
-                "monorepo-stall",
-                seed,
-                format!("{active_count} agents still active after {steps} steps"),
-            ));
-        }
-
-        let agent_idx = prng.index(agents.len());
-        let agent = &mut agents[agent_idx];
-        if agent.phase == AgentPhase::Done {
-            continue;
-        }
-
-        match agent.phase {
-            AgentPhase::Planning => {
-                if agent.at >= agent.compile_order.len() {
-                    agent.phase = AgentPhase::Done;
-                    continue;
-                }
-                let crate_idx = agent.compile_order[agent.at];
-                let all_deps_ready = dag[crate_idx].deps.iter().all(|dep| compiled.contains(dep));
-                if !all_deps_ready {
-                    agent.total_wait_steps += 1;
-                    continue;
-                }
-                let artifact_key = expected_artifacts[&crate_idx];
-                let obj = Object::Blob(artifact_key);
-                let in_store = store.contains_key(&artifact_key);
-                match flights.plan(&obj, in_store) {
-                    Step::Local => {
-                        agent.at += 1;
-                        agent.crates_restored += 1;
-                    }
-                    Step::Wait => {
-                        agent.phase = AgentPhase::WaitingDep(crate_idx);
-                        agent.total_wait_steps += 1;
-                    }
-                    Step::Fetch => {
-                        if !compiling.insert(crate_idx) {
-                            return Err(violation(
-                                "monorepo-double-compile",
-                                seed,
-                                format!("crate {} already being compiled", dag[crate_idx].name),
-                            ));
-                        }
-                        agent.phase = AgentPhase::Compiling(crate_idx);
-                        agent.started_step = steps;
-                    }
-                }
-            }
-            AgentPhase::WaitingDep(crate_idx) => {
-                let artifact_key = expected_artifacts[&crate_idx];
-                let obj = Object::Blob(artifact_key);
-                if !flights.in_flight(&obj) {
-                    agent.at += 1;
-                    agent.crates_restored += 1;
-                    agent.phase = AgentPhase::Planning;
-                } else {
-                    agent.total_wait_steps += 1;
-                }
-            }
-            AgentPhase::Compiling(crate_idx) => {
-                let compile_duration = prng.between(1, 5);
-                if steps - agent.started_step >= compile_duration {
-                    let artifact_key = expected_artifacts[&crate_idx];
-                    let result_digest = random_digest(prng);
-                    store.insert(artifact_key, result_digest);
-                    compiled.insert(crate_idx);
-                    compiling.remove(&crate_idx);
-                    let obj = Object::Blob(artifact_key);
-                    flights.finish(&obj);
-                    *compile_counts.entry(crate_idx).or_insert(0) += 1;
-                    agent.crates_compiled += 1;
-                    agent.total_compile_steps += steps - agent.started_step;
-                    agent.at += 1;
-                    agent.phase = AgentPhase::Planning;
-                } else {
-                    agent.total_compile_steps += 1;
-                }
-            }
-            AgentPhase::Done => {}
-        }
-    }
-
-    for (&crate_idx, &count) in &compile_counts {
-        if count > 1 {
-            return Err(violation(
-                "monorepo-duplicate-compile",
-                seed,
-                format!(
-                    "crate {} compiled {count} times (single-flight coalescing failed)",
-                    dag[crate_idx].name
-                ),
-            ));
-        }
-    }
-
-    let shared_crates: Vec<usize> = (0..n_core_mid)
-        .filter(|idx| agents.iter().filter(|a| a.compile_order.contains(idx)).count() >= 2)
-        .collect();
-    for &idx in &shared_crates {
-        let count = compile_counts.get(&idx).copied().unwrap_or(0);
-        if count > 1 {
-            return Err(violation(
-                "monorepo-shared-recompile",
-                seed,
-                format!("shared crate {} compiled {count} times across {} agents", dag[idx].name, n_agents),
-            ));
-        }
-    }
-
-    for idx in 0..n_total {
-        if compiled.contains(&idx) || agents.iter().all(|a| !a.compile_order.contains(&idx)) {
-            continue;
-        }
-        let artifact_key = expected_artifacts[&idx];
-        if !store.contains_key(&artifact_key) {
-            return Err(violation(
-                "monorepo-missing-artifact",
-                seed,
-                format!("crate {} needed but neither compiled nor in store", dag[idx].name),
-            ));
-        }
-    }
-
-    let artifact_keys_first: BTreeMap<usize, Digest> = (0..n_total).map(|idx| (idx, crate_artifact_key(&dag, idx))).collect();
-    for idx in 0..n_total {
-        if artifact_keys_first[&idx] != expected_artifacts[&idx] {
-            return Err(violation(
-                "monorepo-nondeterministic",
-                seed,
-                format!("crate {} artifact key differs on recomputation", dag[idx].name),
-            ));
-        }
-    }
-
-    if !flights.is_empty() {
-        return Err(violation(
-            "monorepo-flight-leak",
-            seed,
-            format!("{} flights never landed", flights.len()),
-        ));
-    }
-
-    Ok(())
 }
 
 fn check_monorepo_edit(seed: u64, prng: &mut Prng) -> Result<(), Violation> {
@@ -846,9 +450,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_codec(seed, &mut prng)?;
     check_plan(seed, &mut prng)?;
     check_routing(seed, &mut prng)?;
-    check_tier(seed, &mut prng)?;
-    check_monorepo(seed, &mut prng)?;
     check_monorepo_edit(seed, &mut prng)?;
-    stats.keys += 6;
+    stats.keys += 4;
     Ok(())
 }

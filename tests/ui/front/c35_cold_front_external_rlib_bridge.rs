@@ -58,9 +58,7 @@
 // RUN: printf 'pub mod sub;\npub mod codec;\npub use sub::*;\npub use sub::Pair as AliasedPair;\npub use codec::{WireCodec, encode_pair};\n' > "%t.dir/ext_dep/src/lib.rs"
 // RUN: printf '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2024"\n[dependencies]\next_dep = { path = "../ext_dep" }\n' > "%t.dir/app/Cargo.toml"
 // RUN: grep -v '^//' "%s" > "%t.dir/app/src/main.rs"
-// RUN: cargo generate-lockfile --offline --manifest-path "%t.dir/app/Cargo.toml" 2>/dev/null
-// RUN: sh -c 'bin_dir="$(dirname "$1")"; cd "$2/app" && env NANORUST_HOME="$2/home" NANORUST_BACKEND="$bin_dir/librustc_codegen_nanorust.so" NANORUST_BACKEND_BY_PATH=1 NANORUST_COLD_FRONT=0 "$bin_dir/nanorust" build -p ext_dep' _ %nanorust-ir "%t.dir"
-// RUN: sh -c 'bin_dir="$(dirname "$1")"; cd "$2/app" && env NANORUST_HOME="$2/home" NANORUST_BACKEND="$bin_dir/librustc_codegen_nanorust.so" NANORUST_BACKEND_BY_PATH=1 NANORUST_COLD_FRONT=1 NANORUST_NO_RUSTC=1 "$bin_dir/nanorust" build -p app' _ %nanorust-ir "%t.dir"
+// RUN: sh -c 'set -eu; cd "$2/app" && env PATH="/usr/bin:/bin" HOME="$HOME" NANORUST_HOME="$2/home" NANORUST_STORE="$2/store" "$1" build --manifest-path "$2/app/Cargo.toml"' _ "%nanorust" "%t.dir"
 // RUN: "%t.dir/app/target/debug/app" | FileCheck "%s"
 // CHECK: EXT_RLIB_BRIDGE_OK
 

@@ -2873,10 +2873,138 @@ fn safe_load_align(module: &Module, body: &Body, root: Root, off: i64, orig: u32
     orig_p2.min(base_align).min(off_align).max(1)
 }
 
+fn promote_const_data_slots(module: &Module, body: &mut Body) -> bool {
+    let nslots = body.slots.len();
+    if nslots == 0 {
+        return false;
+    }
+    let mut init_copy: Vec<Option<(Block, Inst, DataId)>> = vec![None; nslots];
+    let mut bad: Vec<bool> = vec![false; nslots];
+    let mut load_blocks: Vec<Vec<Block>> = vec![Vec::new(); nslots];
+    for &blk in &body.layout {
+        for &inst in &body.blocks[blk].insts {
+            let data = body.insts[inst];
+            match data {
+                InstData::StackAddr { .. } => {}
+                InstData::Binary {
+                    op: BinaryOp::Iadd | BinaryOp::Isub,
+                    ..
+                }
+                | InstData::Cast { op: CastOp::Bitcast, .. } => {}
+                InstData::Load { addr, flags, .. } => {
+                    if let (Root::Slot(s), _) = root_of(body, addr, 0) {
+                        let si = s as usize;
+                        if flags.volatile {
+                            bad[si] = true;
+                        } else if si < nslots && !bad[si] && !load_blocks[si].contains(&blk) {
+                            load_blocks[si].push(blk);
+                        }
+                    }
+                }
+                InstData::Memcpy { args: [dst, src, len_v] } => {
+                    if let (Root::Slot(ds), doff) = root_of(body, dst, 0) {
+                        let di = ds as usize;
+                        let valid_const = doff == 0
+                            && init_copy[di].is_none()
+                            && iconst_of(body, len_v) == Some(u128::from(body.slots.raw[di].size))
+                            && match root_of(body, src, 0) {
+                                (Root::Data(did), 0) => {
+                                    let d = module.data(DataId::new(did as usize));
+                                    let dlen = match &d.init {
+                                        Some(nanorust_ir::DataInit::Bytes { bytes, .. }) => bytes.len(),
+                                        Some(nanorust_ir::DataInit::Zeros(z)) => *z as usize,
+                                        _ => 0,
+                                    };
+                                    !d.mutable && !d.tls && d.align >= body.slots.raw[di].align && dlen >= body.slots.raw[di].size as usize
+                                }
+                                _ => false,
+                            };
+                        if valid_const {
+                            if let (Root::Data(did), 0) = root_of(body, src, 0) {
+                                init_copy[di] = Some((blk, inst, DataId::new(did as usize)));
+                            }
+                        } else {
+                            bad[di] = true;
+                        }
+                    }
+                    if let (Root::Slot(ss), _) = root_of(body, src, 0) {
+                        bad[ss as usize] = true;
+                    }
+                }
+                _ => {
+                    body.for_each_arg(inst, |v| {
+                        if let (Root::Slot(s), _) = root_of(body, v, 0) {
+                            bad[s as usize] = true;
+                        }
+                    });
+                }
+            }
+        }
+    }
+    let any_cand = (0..nslots).any(|s| !bad[s] && init_copy[s].is_some());
+    if !any_cand {
+        return false;
+    }
+    let cfg = crate::cfg::borrow_cfg(body);
+    let mut promote: Vec<Option<(Inst, DataId)>> = vec![None; nslots];
+    let mut changed = false;
+    for s in 0..nslots {
+        if bad[s] {
+            continue;
+        }
+        let Some((mblk, minst, did)) = init_copy[s] else {
+            continue;
+        };
+        let mut dom_ok = true;
+        for &lb in &load_blocks[s] {
+            if lb == mblk {
+                let insts = &body.blocks[mblk].insts;
+                let mpos = insts.iter().position(|&x| x == minst).unwrap_or(usize::MAX);
+                let has_before = insts[..mpos].iter().any(|&x| {
+                    matches!(body.insts[x], InstData::Load { addr, .. } if matches!(root_of(body, addr, 0).0, Root::Slot(rs) if rs as usize == s))
+                });
+                if has_before {
+                    dom_ok = false;
+                    break;
+                }
+            } else if !cfg.dominates(mblk, lb) {
+                dom_ok = false;
+                break;
+            }
+        }
+        if dom_ok {
+            promote[s] = Some((minst, did));
+            changed = true;
+        }
+    }
+    drop(cfg);
+    if !changed {
+        return false;
+    }
+    for &blk in &body.layout {
+        let insts = &mut body.blocks[blk].insts;
+        insts.retain(|&inst| {
+            for p in promote.iter().flatten() {
+                if p.0 == inst {
+                    return false;
+                }
+            }
+            if let InstData::StackAddr { slot, offset } = body.insts[inst]
+                && let Some((_, did)) = promote[slot.0 as usize]
+            {
+                body.insts[inst] = InstData::DataAddr { data: did, offset };
+            }
+            true
+        });
+    }
+    true
+}
+
 pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u32>], nocapture: &[u64]) -> bool {
     if body.slots.is_empty() {
         return false;
     }
+    let promoted_const = promote_const_data_slots(module, body);
     let mut has_slot_memcpy = false;
     for &block in &body.layout {
         for &inst in &body.blocks[block].insts {
@@ -2893,7 +3021,7 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
         }
     }
     if !has_slot_memcpy {
-        return false;
+        return promoted_const;
     }
     let cfg = crate::cfg::borrow_cfg(body);
     let memory = borrow_memory(module, body, &cfg, noalias, nocapture);
@@ -2949,7 +3077,7 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
             insts,
             out,
         } = &mut *sc;
-        let mut changed = false;
+        let mut changed = promoted_const;
         for &block in &cfg.rpo {
             facts.clear();
             if let Some(p) = single_pred[block.index()] {

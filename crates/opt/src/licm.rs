@@ -1739,8 +1739,52 @@ fn promote(
         let block_of = defined_in.get(value.index()).copied().unwrap_or(u32::MAX);
         block_of == u32::MAX || !in_loop[block_of as usize]
     };
+    const PROMOTE_BATCH_MAX: usize = 64;
+    struct PromoteItem {
+        addr: Value,
+        offset: i32,
+        ty: Type,
+        outer: MemFlags,
+        needs_dirty: bool,
+        group: Vec<Access>,
+    }
+    let is_deref_non_trapping = |data: &InstData| -> bool {
+        if !can_trap(body, data) {
+            return true;
+        }
+        let (addr, offset, ty, flags) = match *data {
+            InstData::Load { ty, flags, offset, addr } if !flags.volatile => (addr, offset, ty, flags),
+            InstData::Store { flags, offset, args } if !flags.volatile => (args[1], offset, body.value_type(args[0]), flags),
+            _ => return false,
+        };
+        let (root, base) = root_of(body, addr, i64::from(offset));
+        match root {
+            Root::Slot(s) => base >= 0 && base + i64::from(ty.bytes()) <= i64::from(body.slots.raw[s as usize].size),
+            Root::Value(v) => {
+                (dom_nonnull.get(v.index()).copied().unwrap_or(false)
+                    && memory.noalias_param_bytes(v, noalias).is_some_and(|bytes| {
+                        base >= 0
+                            && (base as u64)
+                                .checked_add(u64::from(ty.bytes()))
+                                .is_some_and(|end| end <= u64::from(bytes))
+                    }))
+                    || dom_derefs.iter().any(|&(dloc, dalign)| {
+                        dloc.root == root
+                            && dloc.offset <= base
+                            && base + i64::from(ty.bytes()) <= dloc.offset + i64::from(dloc.size)
+                            && dalign >= flags.align()
+                            && ((base - dloc.offset) as u64).is_multiple_of(u64::from(flags.align().max(1)))
+                    })
+            }
+            _ => false,
+        }
+    };
     let mut tested: Vec<bool> = vec![false; accesses.len()];
+    let mut items: Vec<PromoteItem> = Vec::new();
     for (cand_idx, candidate) in accesses.iter().enumerate() {
+        if items.len() >= PROMOTE_BATCH_MAX {
+            break;
+        }
         if tested[cand_idx] || !invariant(candidate.addr) {
             continue;
         }
@@ -1787,6 +1831,7 @@ fn promote(
                         tested[i] = true;
                         has_store |= other.store;
                         group.push(other);
+                    } else if !other.store && memory.is_readonly_data(other.loc) {
                     } else if memory.may_alias(other.loc, candidate.loc) {
                         aliased = true;
                     }
@@ -1836,7 +1881,7 @@ fn promote(
                 || body.blocks[lp.header]
                     .insts
                     .iter()
-                    .take_while(|&&inst| !can_trap(body, &body.insts[inst]) || group.iter().any(|a| a.inst == inst))
+                    .take_while(|&&inst| is_deref_non_trapping(&body.insts[inst]) || group.iter().any(|a| a.inst == inst))
                     .any(|&inst| group.iter().any(|a| a.inst == inst));
             if !header_deref {
                 continue;
@@ -1856,7 +1901,7 @@ fn promote(
                     uncond_header_store = true;
                     break;
                 }
-                if can_trap(body, &body.insts[inst]) {
+                if !is_deref_non_trapping(&body.insts[inst]) {
                     break;
                 }
             }
@@ -1882,28 +1927,53 @@ fn promote(
                 }
             }
         }
-        let Some(pre) = pre else {
+        if pre.is_none() {
             return true;
-        };
+        }
         let align_log2 = group.iter().map(|access| access.flags.align_log2).min().expect("non-empty group");
         let outer = MemFlags {
             align_log2,
             volatile: false,
         };
-        let ty = candidate.ty;
+        items.push(PromoteItem {
+            addr: candidate.addr,
+            offset: candidate.offset,
+            ty: candidate.ty,
+            outer,
+            needs_dirty,
+            group,
+        });
+    }
+    if items.is_empty() {
+        return false;
+    }
+    let pre = pre.expect("preheader checked above");
+    struct PromotedSlot {
+        addr: Value,
+        offset: i32,
+        ty: Type,
+        outer: MemFlags,
+        inner: MemFlags,
+        shadow_addr: Value,
+        first: Value,
+        dirty_addr: Option<Value>,
+    }
+    let mut slots_out: Vec<PromotedSlot> = Vec::with_capacity(items.len());
+    let term = body.blocks[pre].insts.pop().expect("preheader terminator");
+    for item in &items {
+        let ty = item.ty;
         let inner = MemFlags::aligned(ty.bytes());
         let shadow = body.make_slot(ty.bytes(), ty.bytes());
-        let dirty_slot = needs_dirty.then(|| body.make_slot(1, 1));
-        let term = body.blocks[pre].insts.pop().expect("preheader terminator");
+        let dirty_slot = item.needs_dirty.then(|| body.make_slot(1, 1));
         let shadow_addr = body.append_inst(pre, InstData::StackAddr { slot: shadow, offset: 0 }, &[Type::Ptr]);
         let shadow_addr = body.inst_results(shadow_addr)[0];
         let first = body.append_inst(
             pre,
             InstData::Load {
                 ty,
-                flags: outer,
-                offset: candidate.offset,
-                addr: candidate.addr,
+                flags: item.outer,
+                offset: item.offset,
+                addr: item.addr,
             },
             &[ty],
         );
@@ -1933,38 +2003,58 @@ fn promote(
             );
             addr
         });
-        body.blocks[pre].insts.push(term);
-        for access in &group {
+        slots_out.push(PromotedSlot {
+            addr: item.addr,
+            offset: item.offset,
+            ty,
+            outer: item.outer,
+            inner,
+            shadow_addr,
+            first,
+            dirty_addr,
+        });
+    }
+    body.blocks[pre].insts.push(term);
+    let mut dirty_store_marks: Vec<(Inst, Value)> = Vec::new();
+    for (item, pslot) in items.iter().zip(slots_out.iter()) {
+        for access in &item.group {
             body.insts[access.inst] = match body.insts[access.inst] {
                 InstData::Load { ty, .. } => InstData::Load {
                     ty,
-                    flags: inner,
+                    flags: pslot.inner,
                     offset: 0,
-                    addr: shadow_addr,
+                    addr: pslot.shadow_addr,
                 },
                 InstData::Store { args, .. } => InstData::Store {
-                    flags: inner,
+                    flags: pslot.inner,
                     offset: 0,
-                    args: [args[0], shadow_addr],
+                    args: [args[0], pslot.shadow_addr],
                 },
                 other => other,
             };
+            if access.store
+                && let Some(d_addr) = pslot.dirty_addr
+            {
+                dirty_store_marks.push((access.inst, d_addr));
+            }
         }
-        if let Some(d_addr) = dirty_addr {
-            let one_flags = MemFlags::aligned(1);
-            for &block in &lp.blocks {
-                if !body.blocks[block]
-                    .insts
-                    .iter()
-                    .any(|i| group.iter().any(|a| a.store && a.inst == *i))
-                {
-                    continue;
-                }
-                let old = std::mem::take(&mut body.blocks[block].insts);
-                let mut next = Vec::with_capacity(old.len() + 4);
-                for inst in old {
-                    next.push(inst);
-                    if group.iter().any(|a| a.store && a.inst == inst) {
+    }
+    if !dirty_store_marks.is_empty() {
+        let one_flags = MemFlags::aligned(1);
+        for &block in &lp.blocks {
+            if !body.blocks[block]
+                .insts
+                .iter()
+                .any(|i| dirty_store_marks.iter().any(|&(si, _)| si == *i))
+            {
+                continue;
+            }
+            let old = std::mem::take(&mut body.blocks[block].insts);
+            let mut next = Vec::with_capacity(old.len() + 8);
+            for inst in old {
+                next.push(inst);
+                for &(si, d_addr) in &dirty_store_marks {
+                    if si == inst {
                         let one_inst = body.make_inst(InstData::Iconst { ty: Type::I8, imm: 1 }, &[Type::I8]);
                         let one_val = body.inst_results(one_inst)[0];
                         let st = body.make_inst(
@@ -1979,31 +2069,80 @@ fn promote(
                         next.push(st);
                     }
                 }
-                body.blocks[block].insts = next;
             }
+            body.blocks[block].insts = next;
         }
-        let mut exits: Vec<nanorust_ir::BlockCall> = Vec::new();
-        for block in &lp.blocks {
-            let Some(term) = body.terminator(*block) else { continue };
-            crate::cfg::for_each_successor(body, term, |call| {
-                if !in_loop[body.block_calls[call].block.index()] {
-                    exits.push(call);
-                }
-            });
+    }
+    let mut exits: Vec<nanorust_ir::BlockCall> = Vec::new();
+    for block in &lp.blocks {
+        let Some(term) = body.terminator(*block) else { continue };
+        crate::cfg::for_each_successor(body, term, |call| {
+            if !in_loop[body.block_calls[call].block.index()] {
+                exits.push(call);
+            }
+        });
+    }
+    let dirty_indices: Vec<usize> = slots_out
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| s.dirty_addr.map(|_| idx))
+        .collect();
+    for call in exits {
+        let data = body.block_call(call);
+        let target = data.block;
+        let args = body.list(data.args).to_vec();
+        let exit = body.make_block();
+        body.blocks[exit].cold = body.blocks[target].cold;
+        let types: Vec<Type> = body.block_params(target).iter().map(|param| body.value_type(*param)).collect();
+        let params: Vec<Value> = types.iter().map(|ty| body.append_block_param(exit, *ty)).collect();
+        for pslot in &slots_out {
+            if pslot.dirty_addr.is_some() {
+                continue;
+            }
+            let value = body.append_inst(
+                exit,
+                InstData::Load {
+                    ty: pslot.ty,
+                    flags: pslot.inner,
+                    offset: 0,
+                    addr: pslot.shadow_addr,
+                },
+                &[pslot.ty],
+            );
+            let value = body.inst_results(value)[0];
+            let stored = if armed(Canary::OptLicm) { pslot.first } else { value };
+            body.append_inst(
+                exit,
+                InstData::Store {
+                    flags: pslot.outer,
+                    offset: pslot.offset,
+                    args: [stored, pslot.addr],
+                },
+                &[],
+            );
         }
-        for call in exits {
-            let data = body.block_call(call);
-            let target = data.block;
-            let args = body.list(data.args).to_vec();
-            let exit = body.make_block();
-            body.blocks[exit].cold = body.blocks[target].cold;
-            let types: Vec<Type> = body.block_params(target).iter().map(|param| body.value_type(*param)).collect();
-            let params: Vec<Value> = types.iter().map(|ty| body.append_block_param(exit, *ty)).collect();
-            if let Some(d_addr) = dirty_addr {
+        set_call(body, call, exit, &args);
+        body.layout.push(exit);
+        if dirty_indices.is_empty() {
+            let dest = body.make_block_call(target, &params);
+            body.append_inst(exit, InstData::Jump { dest }, &[]);
+        } else {
+            let mut cur = exit;
+            for (pos, &sidx) in dirty_indices.iter().enumerate() {
+                let pslot = &slots_out[sidx];
+                let d_addr = pslot.dirty_addr.expect("dirty index has dirty addr");
                 let wb = body.make_block();
                 body.blocks[wb].cold = body.blocks[target].cold;
+                let is_last = pos + 1 == dirty_indices.len();
+                let cont = if is_last {
+                    None
+                } else {
+                    let b = body.make_block();
+                    body.blocks[b].cold = body.blocks[target].cold;
+                    Some(b)
+                };
                 let flag = body.append_inst(
-                    exit,
+                    cur,
                     InstData::Load {
                         ty: Type::I8,
                         flags: MemFlags::aligned(1),
@@ -2014,9 +2153,12 @@ fn promote(
                 );
                 let flag = body.inst_results(flag)[0];
                 let then_dest = body.make_block_call(wb, &[]);
-                let else_dest = body.make_block_call(target, &params);
+                let else_dest = match cont {
+                    Some(c) => body.make_block_call(c, &[]),
+                    None => body.make_block_call(target, &params),
+                };
                 body.append_inst(
-                    exit,
+                    cur,
                     InstData::Brif {
                         cond: flag,
                         then_dest,
@@ -2027,60 +2169,38 @@ fn promote(
                 let value = body.append_inst(
                     wb,
                     InstData::Load {
-                        ty,
-                        flags: inner,
+                        ty: pslot.ty,
+                        flags: pslot.inner,
                         offset: 0,
-                        addr: shadow_addr,
+                        addr: pslot.shadow_addr,
                     },
-                    &[ty],
+                    &[pslot.ty],
                 );
                 let value = body.inst_results(value)[0];
-                let stored = if armed(Canary::OptLicm) { first } else { value };
+                let stored = if armed(Canary::OptLicm) { pslot.first } else { value };
                 body.append_inst(
                     wb,
                     InstData::Store {
-                        flags: outer,
-                        offset: candidate.offset,
-                        args: [stored, candidate.addr],
+                        flags: pslot.outer,
+                        offset: pslot.offset,
+                        args: [stored, pslot.addr],
                     },
                     &[],
                 );
-                let wb_dest = body.make_block_call(target, &params);
+                let wb_dest = match cont {
+                    Some(c) => body.make_block_call(c, &[]),
+                    None => body.make_block_call(target, &params),
+                };
                 body.append_inst(wb, InstData::Jump { dest: wb_dest }, &[]);
-                set_call(body, call, exit, &args);
-                body.layout.push(exit);
                 body.layout.push(wb);
-            } else {
-                let value = body.append_inst(
-                    exit,
-                    InstData::Load {
-                        ty,
-                        flags: inner,
-                        offset: 0,
-                        addr: shadow_addr,
-                    },
-                    &[ty],
-                );
-                let value = body.inst_results(value)[0];
-                let stored = if armed(Canary::OptLicm) { first } else { value };
-                body.append_inst(
-                    exit,
-                    InstData::Store {
-                        flags: outer,
-                        offset: candidate.offset,
-                        args: [stored, candidate.addr],
-                    },
-                    &[],
-                );
-                let dest = body.make_block_call(target, &params);
-                body.append_inst(exit, InstData::Jump { dest }, &[]);
-                set_call(body, call, exit, &args);
-                body.layout.push(exit);
+                if let Some(c) = cont {
+                    body.layout.push(c);
+                    cur = c;
+                }
             }
         }
-        return true;
     }
-    false
+    true
 }
 
 #[allow(clippy::too_many_arguments)]

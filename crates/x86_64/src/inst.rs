@@ -821,6 +821,30 @@ impl EvexCmpMaskOp {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum EvexIfmaOp {
+    Vpmadd52luq,
+    Vpmadd52huq,
+}
+
+pub const EVEX_IFMA_OPS: [EvexIfmaOp; 2] = [EvexIfmaOp::Vpmadd52luq, EvexIfmaOp::Vpmadd52huq];
+
+impl EvexIfmaOp {
+    pub fn opcode(self) -> u8 {
+        match self {
+            EvexIfmaOp::Vpmadd52luq => 0xb4,
+            EvexIfmaOp::Vpmadd52huq => 0xb5,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EvexIfmaOp::Vpmadd52luq => "vpmadd52luq",
+            EvexIfmaOp::Vpmadd52huq => "vpmadd52huq",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum DoubleShiftOp {
     Shld,
     Shrd,
@@ -1088,6 +1112,62 @@ pub enum Inst {
         width: Width,
         dst: Gpr,
         src: Gpr,
+    },
+    AndnRR {
+        width: Width,
+        dst: Gpr,
+        src1: Gpr,
+        src2: Gpr,
+    },
+    AndnRM {
+        width: Width,
+        dst: Gpr,
+        src1: Gpr,
+        src2: Mem,
+    },
+    RorxRI {
+        width: Width,
+        dst: Gpr,
+        src: Gpr,
+        amount: u8,
+    },
+    RorxMI {
+        width: Width,
+        dst: Gpr,
+        src: Mem,
+        amount: u8,
+    },
+    MulxRR {
+        width: Width,
+        dst_hi: Gpr,
+        dst_lo: Gpr,
+        src: Gpr,
+    },
+    MulxRM {
+        width: Width,
+        dst_hi: Gpr,
+        dst_lo: Gpr,
+        src: Mem,
+    },
+    AdcxRR {
+        width: Width,
+        dst: Gpr,
+        src: Gpr,
+    },
+    AdcxRM {
+        width: Width,
+        dst: Gpr,
+        src: Mem,
+    },
+    AdoxRR {
+        width: Width,
+        dst: Gpr,
+        src: Gpr,
+    },
+    AdoxRM {
+        width: Width,
+        dst: Gpr,
+        src: Mem,
     },
     Bswap {
         width: Width,
@@ -1434,6 +1514,10 @@ pub enum Inst {
         dst: Xmm,
         src: Mem,
     },
+    EvexBroadcastQFromGpr {
+        dst: Xmm,
+        src: Gpr,
+    },
     EvexExtractI64x4 {
         dst: Xmm,
         src: Xmm,
@@ -1504,12 +1588,65 @@ pub enum Inst {
         src1: Xmm,
         src2: Mem,
     },
+    EvexTernlogRR {
+        qword: bool,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+        imm: u8,
+    },
+    EvexTernlogRM {
+        qword: bool,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+        imm: u8,
+    },
     EvexCmpMaskRR {
         op: EvexCmpMaskOp,
         width: EvexWidth,
         dst_k: u8,
         src1: Xmm,
         src2: Xmm,
+    },
+    EvexCmpMaskRM {
+        op: EvexCmpMaskOp,
+        width: EvexWidth,
+        dst_k: u8,
+        src1: Xmm,
+        src2: Mem,
+    },
+    EvexCmpImmRR {
+        unsigned: bool,
+        width: EvexWidth,
+        dst_k: u8,
+        src1: Xmm,
+        src2: Xmm,
+        imm: u8,
+    },
+    EvexCmpImmRM {
+        unsigned: bool,
+        width: EvexWidth,
+        dst_k: u8,
+        src1: Xmm,
+        src2: Mem,
+        imm: u8,
+    },
+    EvexIfmaRR {
+        op: EvexIfmaOp,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+    },
+    EvexIfmaRM {
+        op: EvexIfmaOp,
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
     },
     KmovQFromK {
         dst: Gpr,
@@ -1693,6 +1830,7 @@ impl Inst {
                 | Inst::EvexStoreZmm { .. }
                 | Inst::EvexMovZmm { .. }
                 | Inst::EvexBroadcastI32x4 { .. }
+                | Inst::EvexBroadcastQFromGpr { .. }
                 | Inst::EvexExtractI64x4 { .. }
                 | Inst::EvexInsertI64x4 { .. }
                 | Inst::EvexPackedRR {
@@ -1727,7 +1865,35 @@ impl Inst {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
                 }
+                | Inst::EvexTernlogRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexTernlogRM {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
                 | Inst::EvexCmpMaskRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexCmpMaskRM {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexCmpImmRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexCmpImmRM {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexIfmaRR {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexIfmaRM {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
                 }

@@ -2619,7 +2619,7 @@ impl<'a> Builder<'a> {
                 if let Some(info) = self.extract_place(callee, 0) {
                     self.eval_place_subexprs(callee);
                     match ckind {
-                        ClosureKind::FnOnce => self.push_op(Op::Move {
+                        ClosureKind::FnOnce | ClosureKind::Async => self.push_op(Op::Move {
                             place: info.place,
                             node: callee,
                         }),

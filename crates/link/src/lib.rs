@@ -17,7 +17,7 @@ mod state;
 mod version;
 
 pub use image::build_id_holds;
-pub use patch::{DeltaPatch, patch_delta, state_path};
+pub use patch::{DeltaPatch, apply_state_edits, patch_delta, patch_delta_archive, state_path};
 pub use state::IDENTITY_BYTES;
 
 pub use args::{Icf, Machine, Options};
@@ -246,9 +246,6 @@ pub fn link(
     let mut options = args::parse(arguments, files)?;
     if options.print_version {
         return Ok(Outcome::Version);
-    }
-    if !options.pie && !options.shared {
-        return Err(LinkError::Unsupported("non-PIE executable".to_string()));
     }
     if options.machine.is_some_and(|machine| machine != Machine::X86_64) {
         return Err(LinkError::Unsupported("target other than x86-64".to_string()));

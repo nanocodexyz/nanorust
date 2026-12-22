@@ -6,7 +6,7 @@ mod rlib;
 
 use nanorust_front::macros::MacroEnv;
 use nanorust_front::program::{
-    ColdConfig, ColdProgram, WorkspaceDep, build, build_crate_with_deps_timed_cached, expand_file_with_library, parse_file,
+    ColdConfig, ColdProgram, LazyConfig, WorkspaceDep, build, build_crate_with_deps_timed_cached_lazy, expand_file_with_library, parse_file,
 };
 use nanorust_front::{Error, collect::SourceFile};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
@@ -68,7 +68,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let Some(command) = args.get(1) else {
         eprintln!(
-            "usage: nanorust-front dump FILE | check FILE [--strict] [-v] | run FILE ENTRY | ir FILE | compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [--emit-rlib OUT.rlib] [--emit-nrx OUT.nrx] [--strict] [-v] | compile-workspace [DIR...] [--jobs N] [--emit-dir DIR] [--emit-obj] [--emit-rlib] [--emit-nrx] [--strict] [-v] | compile-graph [WORKSPACE_DIR|Cargo.toml] [--strict] [--jobs N] [--emit-dir DIR] [--emit-obj] [--deps DIR|NRX]... [-p NAME]... [--plan] [-v] | parse-bench [PATH...] [--jobs N] [--rounds R] [--edition auto|2021|2024] [--strict]"
+            "usage: nanorust-front dump FILE | check FILE [--strict] [-v] | run FILE ENTRY | ir FILE | compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [--emit-rlib OUT.rlib] [--emit-nrx OUT.nrx] [--lazy] [--lazy-root NAME]... [--whole-workspace] [--strict] [-v] | compile-workspace [DIR...] [--jobs N] [--emit-dir DIR] [--emit-obj] [--emit-rlib] [--emit-nrx] [--strict] [-v] | compile-graph [WORKSPACE_DIR|Cargo.toml] [--strict] [--jobs N] [--emit-dir DIR] [--emit-obj] [--deps DIR|NRX]... [-p NAME]... [--bin NAME] [--lazy] [--lazy-root NAME]... [--plan] [-v] | parse-bench [PATH...] [--jobs N] [--rounds R] [--edition auto|2021|2024] [--strict]"
         );
         return ExitCode::from(2);
     };
@@ -653,56 +653,29 @@ pub(crate) fn discover_sysroot_export() -> Option<std::path::PathBuf> {
     dirs.pop()
 }
 
-fn parse_manifest_dep_paths(manifest_dir: &std::path::Path) -> (Option<String>, Vec<std::path::PathBuf>) {
+fn discover_workspace_dep_paths(start_dir: &std::path::Path) -> BTreeMap<String, std::path::PathBuf> {
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        let manifest = dir.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&manifest)
+            && text.contains("[workspace]")
+        {
+            return graph::parse_workspace_dep_paths(&text, dir);
+        }
+        cur = dir.parent();
+    }
+    BTreeMap::new()
+}
+
+fn parse_manifest_dep_paths(
+    manifest_dir: &std::path::Path,
+    ws_dep_paths: &BTreeMap<String, std::path::PathBuf>,
+) -> (Option<String>, Vec<std::path::PathBuf>) {
     let manifest = manifest_dir.join("Cargo.toml");
     let Ok(text) = std::fs::read_to_string(&manifest) else {
         return (None, Vec::new());
     };
-    let mut section = String::new();
-    let mut pkg_name: Option<String> = None;
-    let mut lib_name: Option<String> = None;
-    let mut dep_dirs = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed.to_string();
-            continue;
-        }
-        if section == "[package]" {
-            if let Some((k, v)) = trimmed.split_once('=')
-                && k.trim() == "name"
-            {
-                pkg_name = Some(v.trim().trim_matches('"').replace('-', "_"));
-            }
-        } else if section == "[lib]" {
-            if let Some((k, v)) = trimmed.split_once('=')
-                && k.trim() == "name"
-            {
-                lib_name = Some(v.trim().trim_matches('"').to_string());
-            }
-        } else if section == "[dependencies]"
-            && let Some((_, rhs)) = trimmed.split_once('=')
-            && let Some(idx) = rhs.find("path")
-        {
-            let rest = &rhs[idx + 4..];
-            if let Some((_, after_eq)) = rest.split_once('=') {
-                let trimmed_val = after_eq.trim();
-                if let Some(q1) = trimmed_val.find('"')
-                    && let Some(q2) = trimmed_val[q1 + 1..].find('"')
-                {
-                    let rel = &trimmed_val[q1 + 1..q1 + 1 + q2];
-                    let joined = manifest_dir.join(rel);
-                    if let Ok(canon) = std::fs::canonicalize(&joined) {
-                        dep_dirs.push(canon);
-                    }
-                }
-            }
-        }
-    }
-    (lib_name.or(pkg_name), dep_dirs)
+    graph::parse_member_crate_and_dep_paths(&text, manifest_dir, ws_dep_paths)
 }
 
 pub(crate) fn discover_workspace_deps(root_path: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
@@ -718,19 +691,21 @@ pub(crate) fn discover_workspace_deps(root_path: &std::path::Path) -> Vec<(Strin
     let Some(start_dir) = manifest_dir else {
         return Vec::new();
     };
+    let ws_dep_paths = discover_workspace_dep_paths(&start_dir);
     let mut visited: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     let mut order: Vec<(String, std::path::PathBuf)> = Vec::new();
     visited.insert(start_dir.clone());
     fn visit(
         dir: &std::path::Path,
+        ws_dep_paths: &BTreeMap<String, std::path::PathBuf>,
         visited: &mut std::collections::HashSet<std::path::PathBuf>,
         order: &mut Vec<(String, std::path::PathBuf)>,
         include_self: bool,
     ) {
-        let (name, deps) = parse_manifest_dep_paths(dir);
+        let (name, deps) = parse_manifest_dep_paths(dir, ws_dep_paths);
         for dep in deps {
             if visited.insert(dep.clone()) {
-                visit(&dep, visited, order, true);
+                visit(&dep, ws_dep_paths, visited, order, true);
             }
         }
         if include_self && let Some(crate_name) = name {
@@ -743,7 +718,7 @@ pub(crate) fn discover_workspace_deps(root_path: &std::path::Path) -> Vec<(Strin
     let root_canon = std::fs::canonicalize(root_path).ok();
     let lib_canon = std::fs::canonicalize(start_dir.join("src").join("lib.rs")).ok();
     let include_self = lib_canon.is_some() && root_canon != lib_canon;
-    visit(&start_dir, &mut visited, &mut order, include_self);
+    visit(&start_dir, &ws_dep_paths, &mut visited, &mut order, include_self);
     order
 }
 
@@ -794,9 +769,20 @@ pub(crate) fn discover_cargo_env(root_path: &std::path::Path) -> BTreeMap<String
 }
 
 fn cmd_compile_crate(args: &[String]) -> ExitCode {
+    let owned_args = args.to_vec();
+    std::thread::Builder::new()
+        .name("compile-crate".to_string())
+        .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
+        .spawn(move || cmd_compile_crate_inner(&owned_args))
+        .expect("spawn compile-crate thread")
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+fn cmd_compile_crate_inner(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!(
-            "usage: nanorust-front compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--extern [NAME=]NRX]... [--no-sysroot] [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [--emit-rlib OUT.rlib] [--emit-nrx OUT.nrx] [--strict] [-v]"
+            "usage: nanorust-front compile-crate ROOT.rs [--crate NAME] [--deps DIR|NRX]... [--extern [NAME=]NRX]... [--no-sysroot] [--edition 2021|2024] [--emit-ir OUT.ir] [--emit-obj OUT.o] [--emit-rlib OUT.rlib] [--emit-nrx OUT.nrx] [--lazy] [--lazy-root NAME]... [--whole-workspace] [--strict] [-v]"
         );
         return ExitCode::from(2);
     }
@@ -813,6 +799,9 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
     let mut use_sysroot = true;
     let mut edition = Edition::E2024;
     let mut strict = strict_from_env();
+    let mut lazy = ColdConfig::lazy_bin();
+    let mut whole_workspace = false;
+    let mut lazy_roots: Vec<String> = Vec::new();
     let mut verbose = false;
     let mut env_vars = discover_cargo_env(&root_path);
     let mut i = 1usize;
@@ -873,6 +862,19 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                     _ => Edition::E2024,
                 };
                 i += 2;
+            }
+            "--lazy" => {
+                lazy = true;
+                i += 1;
+            }
+            "--lazy-root" if i + 1 < args.len() => {
+                lazy = true;
+                lazy_roots.push(args[i + 1].clone());
+                i += 2;
+            }
+            "--whole-workspace" => {
+                whole_workspace = true;
+                i += 1;
             }
             "--strict" => {
                 strict = true;
@@ -1218,7 +1220,21 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
             .and_then(|bytes| nanorust_front::verdict::ItemVerdictCache::decode(&bytes))
             .unwrap_or_default()
     });
-    match build_crate_with_deps_timed_cached(root, &mut load, deps, config, false, loaded_verdict_cache.as_mut()) {
+    let lazy_cfg = lazy.then_some(LazyConfig {
+        enabled: true,
+        whole_workspace,
+        include_pub_roots: false,
+        roots: lazy_roots,
+    });
+    match build_crate_with_deps_timed_cached_lazy(
+        root,
+        &mut load,
+        deps,
+        config,
+        false,
+        loaded_verdict_cache.as_mut(),
+        lazy_cfg.as_ref(),
+    ) {
         Ok((mut built, timings)) => {
             let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
             if strict {

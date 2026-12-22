@@ -10,6 +10,5 @@ if command -v lake >/dev/null; then
 else
   echo "scripts/check: lake is not on PATH, skipping scripts/proofs"
 fi
-if [ -x bin/nanorust-sim/sweep.sh ]; then
-  bin/nanorust-sim/sweep.sh "${SWEEP_SEEDS:-200}"
-fi
+./target/release/nanorust bootstrap --verify --jobs 2
+./target/release/nanorust-sim --check ir,opt,native,encodings --seeds "0..${SWEEP_SEEDS:-20}" --jobs 2

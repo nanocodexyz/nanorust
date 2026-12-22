@@ -495,8 +495,8 @@ fn early(
         } else {
             step(module, body, Pass::Cfg, observer, noalias)
         };
-        if cfg_changed && !armed(Canary::EarlyCfgSkipsFold) {
-            step(module, body, Pass::Fold, observer, noalias);
+        if cfg_changed && !armed(Canary::EarlyCfgSkipsFold) && step(module, body, Pass::Fold, observer, noalias) {
+            step(module, body, Pass::Dce, observer, noalias);
         }
     }
     if branchy(body) && escape_nc.has_alloc_call_fast(module, body) && (!module.func(func).cold || body.blocks.len() <= 64) {
@@ -674,7 +674,12 @@ fn late(
             dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
-        if body.slots.len() >= 2 && slotcolor::run(body, nocapture) {
+        if !size_opt && body.blocks[body.entry()].insts.len() >= 12 && vecopt::run_with_noalias(body, noalias) {
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            single_changed = true;
+        }
+        if body.slots.len() >= 2 && slotcolor::run(module, body, nocapture) {
             if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
                 step_ro(module, body, Pass::Dce, observer, noalias, readonly);
             }
@@ -694,8 +699,10 @@ fn late(
     let mut cyc = has_cycle(body);
     let mut ran_thread_cleanup = false;
     let mut loop_changed = false;
-    if is_cold && cyc {
-        changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
+    if is_cold && cyc && step_ro(module, body, Pass::Fill, observer, noalias, readonly) {
+        changed = true;
+        loop_changed = true;
+        cyc = has_cycle(body);
     }
     if !is_cold {
         let byte_loop_max = if size_opt { 32 } else { memcmp::BYTE_LOOP_MAX_BYTES };
@@ -1011,6 +1018,14 @@ fn late(
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
+        if has_cycle(body) && step_ro(module, body, Pass::Fill, observer, noalias, readonly) {
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            if size_opt {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+            }
+        }
         if !is_cold && !size_opt && has_cycle(body) && unroll::run_fixed(body) {
             early(
                 module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
@@ -1051,7 +1066,7 @@ fn late(
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
     }
     let mut post_changed = false;
-    if body.slots.len() >= 2 && slotcolor::run(body, nocapture) {
+    if body.slots.len() >= 2 && slotcolor::run(module, body, nocapture) {
         if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }

@@ -258,6 +258,26 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Inst::CmovRR { cond, width, dst, src } => write!(f, "cmov{} {}, {}", cond.suffix(), gpr(dst, width), gpr(src, width)),
         Inst::CmovRM { cond, width, dst, src } => write!(f, "cmov{} {}, {}", cond.suffix(), gpr(dst, width), mem(&src, width)),
         Inst::BitCount { op, width, dst, src } => write!(f, "{} {}, {}", bit_count_name(op), gpr(dst, width), gpr(src, width)),
+        Inst::AndnRR { width, dst, src1, src2 } => write!(f, "andn {}, {}, {}", gpr(dst, width), gpr(src1, width), gpr(src2, width)),
+        Inst::AndnRM { width, dst, src1, src2 } => write!(f, "andn {}, {}, {}", gpr(dst, width), gpr(src1, width), mem(&src2, width)),
+        Inst::RorxRI { width, dst, src, amount } => write!(f, "rorx {}, {}, {amount}", gpr(dst, width), gpr(src, width)),
+        Inst::RorxMI { width, dst, src, amount } => write!(f, "rorx {}, {}, {amount}", gpr(dst, width), mem(&src, width)),
+        Inst::MulxRR {
+            width,
+            dst_hi,
+            dst_lo,
+            src,
+        } => write!(f, "mulx {}, {}, {}", gpr(dst_hi, width), gpr(dst_lo, width), gpr(src, width)),
+        Inst::MulxRM {
+            width,
+            dst_hi,
+            dst_lo,
+            src,
+        } => write!(f, "mulx {}, {}, {}", gpr(dst_hi, width), gpr(dst_lo, width), mem(&src, width)),
+        Inst::AdcxRR { width, dst, src } => write!(f, "adcx {}, {}", gpr(dst, width), gpr(src, width)),
+        Inst::AdcxRM { width, dst, src } => write!(f, "adcx {}, {}", gpr(dst, width), mem(&src, width)),
+        Inst::AdoxRR { width, dst, src } => write!(f, "adox {}, {}", gpr(dst, width), gpr(src, width)),
+        Inst::AdoxRM { width, dst, src } => write!(f, "adox {}, {}", gpr(dst, width), mem(&src, width)),
         Inst::Bswap { width, dst } => write!(f, "bswap {}", gpr(dst, width)),
         Inst::Push { src } => write!(f, "push {}", gpr(src, Width::W64)),
         Inst::Pop { dst } => write!(f, "pop {}", gpr(dst, Width::W64)),
@@ -696,6 +716,9 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Inst::EvexBroadcastI32x4 { dst, src } => {
             write!(f, "vbroadcasti32x4 zmm{}, {}", dst.number(), vector(&src))
         }
+        Inst::EvexBroadcastQFromGpr { dst, src } => {
+            write!(f, "vpbroadcastq zmm{}, {}", dst.number(), gpr(src, Width::W64))
+        }
         Inst::EvexExtractI64x4 { dst, src, imm } => {
             write!(f, "vextracti64x4 ymm{}, zmm{}, {}", dst.number(), src.number(), imm & 1)
         }
@@ -841,6 +864,34 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             };
             write!(f, "{stem}{suf} {p}{}, {p}{}, {m}", dst.number(), src1.number())
         }
+        Inst::EvexTernlogRR {
+            qword,
+            width,
+            dst,
+            src1,
+            src2,
+            imm,
+        } => {
+            let name = if qword { "vpternlogq" } else { "vpternlogd" };
+            let p = width.reg_prefix();
+            write!(f, "{name} {p}{}, {p}{}, {p}{}, {imm}", dst.number(), src1.number(), src2.number())
+        }
+        Inst::EvexTernlogRM {
+            qword,
+            width,
+            dst,
+            src1,
+            src2,
+            imm,
+        } => {
+            let name = if qword { "vpternlogq" } else { "vpternlogd" };
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{name} {p}{}, {p}{}, {m}, {imm}", dst.number(), src1.number())
+        }
         Inst::EvexCmpMaskRR {
             op,
             width,
@@ -850,6 +901,72 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         } => {
             let p = width.reg_prefix();
             write!(f, "{} k{}, {p}{}, {p}{}", op.name(), dst_k & 7, src1.number(), src2.number())
+        }
+        Inst::EvexCmpMaskRM {
+            op,
+            width,
+            dst_k,
+            src1,
+            src2,
+        } => {
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{} k{}, {p}{}, {m}", op.name(), dst_k & 7, src1.number())
+        }
+        Inst::EvexCmpImmRR {
+            unsigned,
+            width,
+            dst_k,
+            src1,
+            src2,
+            imm,
+        } => {
+            let name = if unsigned { "vpcmpub" } else { "vpcmpb" };
+            let p = width.reg_prefix();
+            write!(f, "{name} k{}, {p}{}, {p}{}, {}", dst_k & 7, src1.number(), src2.number(), imm & 7)
+        }
+        Inst::EvexCmpImmRM {
+            unsigned,
+            width,
+            dst_k,
+            src1,
+            src2,
+            imm,
+        } => {
+            let name = if unsigned { "vpcmpub" } else { "vpcmpb" };
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{name} k{}, {p}{}, {m}, {}", dst_k & 7, src1.number(), imm & 7)
+        }
+        Inst::EvexIfmaRR {
+            op,
+            width,
+            dst,
+            src1,
+            src2,
+        } => {
+            let p = width.reg_prefix();
+            write!(f, "{} {p}{}, {p}{}, {p}{}", op.name(), dst.number(), src1.number(), src2.number())
+        }
+        Inst::EvexIfmaRM {
+            op,
+            width,
+            dst,
+            src1,
+            src2,
+        } => {
+            let p = width.reg_prefix();
+            let m = MemText {
+                mem: &src2,
+                size: Some(width.mem_size()),
+            };
+            write!(f, "{} {p}{}, {p}{}, {m}", op.name(), dst.number(), src1.number())
         }
         Inst::KmovQFromK { dst, src_k } => write!(f, "kmovq {}, k{}", gpr(dst, Width::W64), src_k & 7),
         Inst::KortestQ { a_k, b_k } => write!(f, "kortestq k{}, k{}", a_k & 7, b_k & 7),

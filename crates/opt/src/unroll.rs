@@ -1153,18 +1153,37 @@ fn split_shared_tail(body: &mut Body) -> bool {
 }
 
 fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: Vec<Block>, in_loop: &DenseBitSet<Block>) -> Option<Plan> {
-    let mut exits: Vec<Block> = Vec::new();
     let header_tests = body.terminator(header).is_some_and(|term| match body.insts[term] {
         InstData::Brif { then_dest, else_dest, .. } => {
             in_loop.contains(body.block_call(then_dest).block) != in_loop.contains(body.block_call(else_dest).block)
         }
         _ => false,
     });
-    let latch_exit = if header_tests {
-        None
-    } else {
-        latch_test(body, cfg, header, latches, in_loop)
-    };
+    if header_tests {
+        if let Some(plan) = plan_loop_with_exit(body, cfg, header, latches, blocks.clone(), in_loop, None) {
+            return Some(plan);
+        }
+        if !latches.contains(&header)
+            && let Some(le) = latch_test(body, cfg, header, latches, in_loop)
+        {
+            return plan_loop_with_exit(body, cfg, header, latches, blocks, in_loop, Some(le));
+        }
+        return None;
+    }
+    let latch_exit = latch_test(body, cfg, header, latches, in_loop);
+    plan_loop_with_exit(body, cfg, header, latches, blocks, in_loop, latch_exit)
+}
+
+fn plan_loop_with_exit(
+    body: &Body,
+    cfg: &Cfg,
+    header: Block,
+    latches: &[Block],
+    blocks: Vec<Block>,
+    in_loop: &DenseBitSet<Block>,
+    latch_exit: Option<(Block, BlockCall)>,
+) -> Option<Plan> {
+    let mut exits: Vec<Block> = Vec::new();
     let mut side_exits = 0usize;
     for block in &blocks {
         for inst in &body.blocks[*block].insts {

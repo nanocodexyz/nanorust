@@ -626,6 +626,7 @@ struct Emitter {
     live_list: Vec<u64>,
     call_sites_buf: Vec<CallSite>,
     fast_leaf: fast_x86::FastLeafState,
+    direct: fast_x86::DirectState,
     track_branches: bool,
     branches: Vec<(u32, u32, u8)>,
     branch_prefix: Vec<u32>,
@@ -795,6 +796,7 @@ impl Emitter {
             live_list: Vec::new(),
             call_sites_buf: Vec::new(),
             fast_leaf: fast_x86::FastLeafState::new(),
+            direct: fast_x86::DirectState::new(),
             track_branches: false,
             branches: Vec::new(),
             branch_prefix: Vec::new(),
@@ -4726,7 +4728,7 @@ pub fn prewarm_hot_stencils() {
     stencil::prewarm_hot_stencils();
 }
 
-const STANDARD_CFI: [(u32, Cfi); 3] = [
+pub const STANDARD_CFI: [(u32, Cfi); 3] = [
     (1, Cfi::DefCfaOffset(16)),
     (
         1,
@@ -4796,6 +4798,79 @@ pub fn compile_function_borrowed_meta<R>(
         let (cfi, personality) = fill_metadata(&mut e, module, func);
         Ok(f(&e.code, &e.relocs, cfi, &e.call_sites_buf, personality))
     })
+}
+
+pub struct TemplateEmitter<'a> {
+    e: &'a mut Emitter,
+    canary: nanorust_sim_core::Canary,
+}
+
+impl TemplateEmitter<'_> {
+    #[inline]
+    pub fn compile_into_buf<R>(
+        &mut self,
+        module: &Module,
+        func: FuncId,
+        debug: bool,
+        out_code: &mut Vec<u8>,
+        f: impl FnOnce(&[u8], &[CodeReloc], &[(u32, Cfi)], &[CallSite], Option<RelocTarget>) -> R,
+    ) -> Result<R> {
+        let e = &mut *self.e;
+        let base_len = out_code.len();
+        let canary = self.canary;
+        if debug && canary == nanorust_sim_core::Canary::None {
+            let function = module.func(func);
+            let Some(body) = &function.body else {
+                return unsupported("function without a body");
+            };
+            if body.layout.len() == 1
+                && body.slots.is_empty()
+                && fast_x86::try_compile_fast_leaf(&mut e.fast_leaf, &mut e.code, body, &function.sig)
+            {
+                e.frameless = true;
+                e.relocs.clear();
+                e.calls.clear();
+                e.pads.clear();
+                out_code.extend_from_slice(&e.code);
+                let (cfi, personality) = fill_metadata(e, module, func);
+                return Ok(f(&out_code[base_len..], &e.relocs, cfi, &e.call_sites_buf, personality));
+            }
+            if fast_x86::try_compile_direct_single_pass(&mut e.direct, out_code, &mut e.relocs, &mut e.calls, &mut e.pads, module, func) {
+                e.frameless = false;
+                let (cfi, personality) = fill_metadata(e, module, func);
+                return Ok(f(&out_code[base_len..], &e.relocs, cfi, &e.call_sites_buf, personality));
+            }
+        }
+        if debug {
+            compile_into_emitter_debug_general(e, module, func, canary == nanorust_sim_core::Canary::TemplateDebugBackEdgeLiveness)?;
+        } else {
+            compile_into_emitter(e, module, func)?;
+        }
+        out_code.extend_from_slice(&e.code);
+        let (cfi, personality) = fill_metadata(e, module, func);
+        Ok(f(&out_code[base_len..], &e.relocs, cfi, &e.call_sites_buf, personality))
+    }
+}
+
+pub fn with_emitter<R>(f: impl FnOnce(&mut TemplateEmitter<'_>) -> R) -> R {
+    EMITTER.with(|emitter| {
+        let mut guard = emitter.borrow_mut();
+        let mut te = TemplateEmitter {
+            e: &mut guard,
+            canary: nanorust_sim_core::armed_canary(),
+        };
+        f(&mut te)
+    })
+}
+
+pub fn compile_function_into_buf<R>(
+    module: &Module,
+    func: FuncId,
+    debug: bool,
+    out_code: &mut Vec<u8>,
+    f: impl FnOnce(&[u8], &[CodeReloc], &[(u32, Cfi)], &[CallSite], Option<RelocTarget>) -> R,
+) -> Result<R> {
+    with_emitter(|te| te.compile_into_buf(module, func, debug, out_code, f))
 }
 
 pub fn compile_function_borrowed<R>(module: &Module, func: FuncId, f: impl FnOnce(&[u8], &[CodeReloc]) -> R) -> Result<R> {
@@ -4880,8 +4955,7 @@ fn debug_touch_arg_cold(
     slot_uses: &mut [u32],
     any_slot_uses: &mut bool,
     any_ubd: &mut bool,
-    b_start: u32,
-    cross_uses: &mut Vec<(u32, u32)>,
+    blk_cross: &mut bool,
 ) -> (Value, Def) {
     let vi = rv.index();
     ensure_lazy_def(body, defs, stacks, dvals, vi);
@@ -4891,8 +4965,8 @@ fn debug_touch_arg_cold(
         if dv.born == u32::MAX {
             dv.born = pos;
         }
-        if dv.last < b_start && (dv.flags & DV_WIDE) == 0 {
-            cross_uses.push((vi as u32, bi_u32));
+        if (dv.flags & DV_WIDE) == 0 {
+            *blk_cross = true;
         }
         dv.last = pos;
         *any_ubd = true;
@@ -4924,8 +4998,7 @@ fn debug_touch_arg_fast(
     slot_uses: &mut [u32],
     any_slot_uses: &mut bool,
     any_ubd: &mut bool,
-    b_start: u32,
-    cross_uses: &mut Vec<(u32, u32)>,
+    blk_cross: &mut bool,
 ) -> (Value, Def) {
     let rv = if has_alias { body.resolve(value) } else { value };
     let vi = rv.index();
@@ -4940,8 +5013,8 @@ fn debug_touch_arg_fast(
         }
         if db != u32::MAX {
             dv.flags = flags | DV_SHARED;
-            if dv.last < b_start && (flags & DV_WIDE) == 0 {
-                cross_uses.push((vi as u32, bi_u32));
+            if (flags & DV_WIDE) == 0 {
+                *blk_cross = true;
             }
             dv.last = pos;
             return (rv, Def::None);
@@ -4957,8 +5030,7 @@ fn debug_touch_arg_fast(
             slot_uses,
             any_slot_uses,
             any_ubd,
-            b_start,
-            cross_uses,
+            blk_cross,
         );
     }
     if dv.def_block != bi_u32 {
@@ -5001,8 +5073,7 @@ fn debug_use_mat_fast(
     order: &mut Vec<Value>,
     any_slot_uses: &mut bool,
     any_ubd: &mut bool,
-    b_start: u32,
-    cross_uses: &mut Vec<(u32, u32)>,
+    blk_cross: &mut bool,
 ) {
     let (rv, def) = debug_touch_arg_fast(
         has_alias,
@@ -5016,8 +5087,7 @@ fn debug_use_mat_fast(
         slot_uses,
         any_slot_uses,
         any_ubd,
-        b_start,
-        cross_uses,
+        blk_cross,
     );
     if def != Def::None {
         debug_mark_mat(rv, pos, dvals, order);
@@ -5179,6 +5249,8 @@ fn debug_emit_move_val(f: &Function<'_>, e: &mut Emitter, dvals: &[DebugVal], ar
             fast_x86::emit_debug_copy(&mut e.code, use_rsp, rsp_bias, from, to, in_rax, false);
             e.rax = Some(to);
             e.zf_slot = None;
+        } else if e.pending == Some(from) {
+            debug_flush_pending(e, use_rsp, rsp_bias, None);
         }
     }
 }
@@ -5621,13 +5693,13 @@ fn try_emit_inst_debug(
                 return Ok(true);
             }
             let cc = if let Some(c) = e.flags.take() {
-                e.pending = None;
+                debug_flush_pending(e, use_rsp, rsp_bias, None);
                 c
             } else {
                 let w = width(body.value_type(cond))?;
                 let cs = debug_mat(f, e, dvals, rcond);
                 let in_rax = e.rax == Some(cs);
-                e.pending = None;
+                debug_flush_pending(e, use_rsp, rsp_bias, in_rax.then_some(cs));
                 let mut buf = fast_x86::DebugBuf::open(&mut e.code, 32);
                 fast_x86::buf_test_cond(&mut buf, use_rsp, rsp_bias, w, cs, in_rax);
                 buf.sync(&mut e.code);
@@ -5816,6 +5888,258 @@ fn buf_emit_branch(buf: &mut fast_x86::DebugBuf, e: &mut Emitter, cond: Option<u
     }
 }
 
+#[inline(always)]
+fn buf_edge_no_cycle(f: &Function<'_>, dvals: &[DebugVal], call: BlockCall, has_alias: bool) -> bool {
+    let body = f.body;
+    let data = body.block_call(call);
+    let args = body.list(data.args);
+    if args.len() <= 1 {
+        return true;
+    }
+    let params = &body.blocks[data.block].params;
+    for (j, &arg) in args.iter().enumerate() {
+        let r = if has_alias { body.resolve(arg) } else { arg };
+        let ri = r.index();
+        let slot_a = if (dvals[ri].flags & DV_DEF) == 0 { f.slots[ri] } else { 0 };
+        for (i, &p) in params.iter().enumerate() {
+            if i != j && (p == r || (slot_a != 0 && slot_a == f.slots[p.index()])) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn buf_emit_move_val(
+    buf: &mut fast_x86::DebugBuf,
+    f: &Function<'_>,
+    e: &Emitter,
+    dvals: &[DebugVal],
+    arg: Value,
+    to: i32,
+    has_alias: bool,
+    use_rsp: bool,
+    rsp_bias: i32,
+    rax: &mut i32,
+    pending: &mut i32,
+    flags: u8,
+    zf_slot: &mut i32,
+    rcx_zero: &mut bool,
+) {
+    let rarg = if has_alias { f.body.resolve(arg) } else { arg };
+    let ai = rarg.index();
+    if (dvals[ai].flags & DV_DEF) != 0 {
+        match e.defs[ai] {
+            Def::Const(imm) => {
+                if imm == 0 && flags == 0xff {
+                    fast_x86::buf_zero_store(buf, use_rsp, rsp_bias, 3, to, *rcx_zero);
+                    *rcx_zero = true;
+                    if *rax == to {
+                        *rax = 0;
+                    }
+                } else {
+                    if i32::try_from(imm).is_err() && *pending != 0 {
+                        fast_x86::buf_spill_rax(buf, use_rsp, rsp_bias, *pending);
+                        *pending = 0;
+                    }
+                    fast_x86::buf_const_store64(buf, use_rsp, rsp_bias, imm, to);
+                    if i32::try_from(imm).is_err() {
+                        *rax = to;
+                    } else if *rax == to {
+                        *rax = 0;
+                    }
+                }
+                *zf_slot = 0;
+            }
+            Def::Stack(disp) => {
+                if *pending != 0 {
+                    fast_x86::buf_spill_rax(buf, use_rsp, rsp_bias, *pending);
+                    *pending = 0;
+                }
+                fast_x86::buf_stack_addr_store(buf, use_rsp, rsp_bias, disp, to);
+                *rax = to;
+                *zf_slot = 0;
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        let from = f.slots[ai];
+        if from != to {
+            let in_rax = *rax == from;
+            if *pending != 0 && (!in_rax || *pending != from) {
+                fast_x86::buf_spill_rax(buf, use_rsp, rsp_bias, *pending);
+            }
+            *pending = 0;
+            fast_x86::buf_copy(buf, use_rsp, rsp_bias, from, to, in_rax, false);
+            *rax = to;
+            *zf_slot = 0;
+        } else if *pending == from {
+            fast_x86::buf_spill_rax(buf, use_rsp, rsp_bias, *pending);
+            *pending = 0;
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn buf_emit_edge_unchecked(
+    buf: &mut fast_x86::DebugBuf,
+    f: &Function<'_>,
+    e: &mut Emitter,
+    dvals: &[DebugVal],
+    call: BlockCall,
+    fall: bool,
+    has_alias: bool,
+    use_rsp: bool,
+    rsp_bias: i32,
+    rax: &mut i32,
+    pending: &mut i32,
+    flags: u8,
+    zf_slot: &mut i32,
+    rcx_zero: &mut bool,
+) {
+    let body = f.body;
+    let data = body.block_call(call);
+    let args = body.list(data.args);
+    let params = &body.blocks[data.block].params;
+    if !args.is_empty() {
+        buf.ensure(&mut e.code, args.len().saturating_mul(28) + 32);
+        let first = if args.len() > 1 && *rax != 0 {
+            let rax_slot = *rax;
+            params.iter().zip(args).position(|(&param, &arg)| {
+                let r = if has_alias { body.resolve(arg) } else { arg };
+                !is_wide(body.values[param].ty)
+                    && (dvals[r.index()].flags & DV_DEF) == 0
+                    && f.slots[r.index()] == rax_slot
+                    && f.slots[param.index()] != rax_slot
+            })
+        } else {
+            None
+        };
+        if let Some(k) = first {
+            buf_emit_move_val(
+                buf,
+                f,
+                e,
+                dvals,
+                args[k],
+                f.slots[params[k].index()],
+                has_alias,
+                use_rsp,
+                rsp_bias,
+                rax,
+                pending,
+                flags,
+                zf_slot,
+                rcx_zero,
+            );
+        }
+        for (idx, (&param, &arg)) in params.iter().zip(args).enumerate() {
+            if first == Some(idx) {
+                continue;
+            }
+            if is_wide(body.values[param].ty) {
+                let r = if has_alias { body.resolve(arg) } else { arg };
+                let from = f.slots[r.index()];
+                let to = f.slots[param.index()];
+                if from != to {
+                    fast_x86::buf_copy128(buf, use_rsp, rsp_bias, from, to);
+                }
+            } else {
+                buf_emit_move_val(
+                    buf,
+                    f,
+                    e,
+                    dvals,
+                    arg,
+                    f.slots[param.index()],
+                    has_alias,
+                    use_rsp,
+                    rsp_bias,
+                    rax,
+                    pending,
+                    flags,
+                    zf_slot,
+                    rcx_zero,
+                );
+            }
+        }
+    }
+    if fall {
+        *pending = 0;
+    }
+    if !fall || f.next != Some(data.block) {
+        buf_emit_branch(buf, e, None, data.block);
+        *rax = 0;
+        *zf_slot = 0;
+        *rcx_zero = false;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn buf_emit_libcall(
+    buf: &mut fast_x86::DebugBuf,
+    f: &Function<'_>,
+    e: &mut Emitter,
+    dvals: &[DebugVal],
+    name: &'static str,
+    args: [Value; 3],
+    set: bool,
+    has_alias: bool,
+    use_rsp: bool,
+    rsp_bias: i32,
+    rax: &mut i32,
+    pending: &mut i32,
+    flags: &mut u8,
+    zf_slot: &mut i32,
+    rcx_zero: &mut bool,
+) -> Result<()> {
+    buf.ensure(&mut e.code, 96);
+    let body = f.body;
+    for (reg_i, &arg) in args.iter().enumerate() {
+        let rarg = if has_alias { body.resolve(arg) } else { arg };
+        let rai = rarg.index();
+        let ty = body.values[arg].ty;
+        let param_kind = if set && reg_i == 1 { ParamKind::Zext } else { ParamKind::Plain };
+        if (dvals[rai].flags & DV_DEF) != 0 {
+            match e.defs[rai] {
+                Def::Const(imm) => {
+                    fast_x86::buf_arg_imm(buf, reg_i, extend_const(param_kind, ty, imm));
+                }
+                Def::Stack(disp) => {
+                    fast_x86::buf_arg_stack_addr(buf, use_rsp, rsp_bias, reg_i, disp);
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            let from = f.slots[rai];
+            let kind = extend_kind(param_kind, ty)?;
+            if *rax == from {
+                if *pending == from {
+                    *pending = 0;
+                }
+                fast_x86::buf_arg_from_rax_kind(buf, reg_i, kind);
+            } else {
+                fast_x86::buf_arg_load(buf, use_rsp, rsp_bias, reg_i, kind, from);
+            }
+        }
+    }
+    if *pending != 0 {
+        fast_x86::buf_spill_rax(buf, use_rsp, rsp_bias, *pending);
+    }
+    let start = fast_x86::buf_call_direct_pair(buf, &mut e.relocs, use_rsp, rsp_bias, RelocTarget::Extern(name), None, None);
+    e.calls.push((start, start + 5, u32::MAX));
+    *rax = 0;
+    *pending = 0;
+    *flags = 0xff;
+    *zf_slot = 0;
+    *rcx_zero = false;
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -5924,9 +6248,39 @@ fn emit_debug_blocks_inner(
             }
             buf.ensure(&mut e.code, 128);
             match inst_data {
-                InstData::Trap => {
+                InstData::Trap | InstData::Unreachable => {
                     pending = 0;
                     buf.extend_from_slice(&[0x0f, 0x0b]);
+                    continue;
+                }
+                InstData::Iconst { ty: Type::I128, imm } => {
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
+                    if dvals[ri].uses == 0 {
+                        continue;
+                    }
+                    let dst = f.slots[ri];
+                    let lo = imm as i64;
+                    let hi = (imm >> 64) as i64;
+                    if (i32::try_from(lo).is_err() || i32::try_from(hi).is_err()) && pending != 0 {
+                        fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                        pending = 0;
+                    }
+                    if lo == 0 && flags == 0xff {
+                        fast_x86::buf_zero_store(&mut buf, use_rsp, rsp_bias, 3, dst, rcx_zero);
+                        rcx_zero = true;
+                    } else {
+                        fast_x86::buf_const_store64(&mut buf, use_rsp, rsp_bias, lo, dst);
+                    }
+                    if hi == 0 && flags == 0xff {
+                        fast_x86::buf_zero_store(&mut buf, use_rsp, rsp_bias, 3, dst + 8, rcx_zero);
+                        rcx_zero = true;
+                    } else {
+                        fast_x86::buf_const_store64(&mut buf, use_rsp, rsp_bias, hi, dst + 8);
+                    }
+                    if i32::try_from(lo).is_err() || i32::try_from(hi).is_err() || rax == dst || rax == dst + 8 {
+                        rax = 0;
+                    }
+                    zf_slot = 0;
                     continue;
                 }
                 InstData::Load { ty, offset, addr, .. } => {
@@ -6647,81 +7001,23 @@ fn emit_debug_blocks_inner(
                     }
                 }
                 InstData::Jump { dest } => {
-                    let target = body.block_call(dest);
-                    let args = body.list(target.args);
-                    if args.is_empty() {
-                        pending = 0;
-                        if next_blk != Some(target.block) {
-                            buf_emit_branch(&mut buf, e, None, target.block);
-                            rax = 0;
-                            zf_slot = 0;
-                            rcx_zero = false;
-                        }
-                        continue;
-                    }
-                    if args.len() == 1 {
-                        let param = body.blocks[target.block].params[0];
-                        let rarg = if has_alias { body.resolve(args[0]) } else { args[0] };
-                        let ai = rarg.index();
-                        let to = f.slots[param.index()];
-                        if is_wide(values[param].ty) {
-                            let from = f.slots[ai];
-                            if from != to {
-                                fast_x86::buf_copy128(&mut buf, use_rsp, rsp_bias, from, to);
-                            }
-                        } else if (dvals[ai].flags & DV_DEF) != 0 {
-                            match e.defs[ai] {
-                                Def::Const(imm) => {
-                                    if imm == 0 && flags == 0xff {
-                                        fast_x86::buf_zero_store(&mut buf, use_rsp, rsp_bias, 3, to, rcx_zero);
-                                        rcx_zero = true;
-                                        if rax == to {
-                                            rax = 0;
-                                        }
-                                    } else {
-                                        if i32::try_from(imm).is_err() && pending != 0 {
-                                            fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
-                                        }
-                                        fast_x86::buf_const_store64(&mut buf, use_rsp, rsp_bias, imm, to);
-                                        if i32::try_from(imm).is_err() {
-                                            rax = to;
-                                        } else if rax == to {
-                                            rax = 0;
-                                        }
-                                    }
-                                    zf_slot = 0;
-                                }
-                                Def::Stack(disp) => {
-                                    if pending != 0 {
-                                        fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
-                                    }
-                                    fast_x86::buf_stack_addr_store(&mut buf, use_rsp, rsp_bias, disp, to);
-                                    rax = to;
-                                    zf_slot = 0;
-                                }
-                                _ => unreachable!(),
-                            }
-                        } else {
-                            let from = f.slots[ai];
-                            if from != to {
-                                let in_rax = rax == from;
-                                if pending != 0 && (!in_rax || pending != from) {
-                                    fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
-                                }
-                                fast_x86::buf_copy(&mut buf, use_rsp, rsp_bias, from, to, in_rax, false);
-                                rax = to;
-                                zf_slot = 0;
-                            } else if pending == from {
-                                fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
-                            }
-                        }
-                        pending = 0;
-                        if next_blk != Some(target.block) {
-                            buf_emit_branch(&mut buf, e, None, target.block);
-                            rax = 0;
-                            zf_slot = 0;
-                            rcx_zero = false;
-                        }
+                    if buf_edge_no_cycle(f, dvals, dest, has_alias) {
+                        buf_emit_edge_unchecked(
+                            &mut buf,
+                            f,
+                            e,
+                            dvals,
+                            dest,
+                            true,
+                            has_alias,
+                            use_rsp,
+                            rsp_bias,
+                            &mut rax,
+                            &mut pending,
+                            flags,
+                            &mut zf_slot,
+                            &mut rcx_zero,
+                        );
                         continue;
                     }
                 }
@@ -6729,26 +7025,38 @@ fn emit_debug_blocks_inner(
                     cond,
                     then_dest,
                     else_dest,
-                } if body.block_call(then_dest).args.is_empty() && body.block_call(else_dest).args.is_empty() => {
+                } if buf_edge_no_cycle(f, dvals, then_dest, has_alias) && buf_edge_no_cycle(f, dvals, else_dest, has_alias) => {
                     let rcond = if has_alias { body.resolve(cond) } else { cond };
                     let rci = rcond.index();
                     if (dvals[rci].flags & DV_DEF) != 0
                         && let Def::Const(imm) = e.defs[rci]
                     {
-                        pending = 0;
-                        let target = body.block_call(if imm != 0 { then_dest } else { else_dest }).block;
-                        if next_blk != Some(target) {
-                            buf_emit_branch(&mut buf, e, None, target);
-                            rax = 0;
-                            zf_slot = 0;
-                            rcx_zero = false;
-                        }
+                        let target = if imm != 0 { then_dest } else { else_dest };
+                        buf_emit_edge_unchecked(
+                            &mut buf,
+                            f,
+                            e,
+                            dvals,
+                            target,
+                            true,
+                            has_alias,
+                            use_rsp,
+                            rsp_bias,
+                            &mut rax,
+                            &mut pending,
+                            flags,
+                            &mut zf_slot,
+                            &mut rcx_zero,
+                        );
                         continue;
                     }
                     let cc = if flags != 0xff {
                         let c = flags;
                         flags = 0xff;
-                        pending = 0;
+                        if pending != 0 {
+                            fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                            pending = 0;
+                        }
                         c
                     } else {
                         let w = debug_width(values[cond].ty);
@@ -6768,22 +7076,109 @@ fn emit_debug_blocks_inner(
                         }
                         let cs = f.slots[rci];
                         let in_rax = rax == cs;
+                        if pending != 0 && !(in_rax && pending == cs) {
+                            fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                        }
                         pending = 0;
                         fast_x86::buf_test_cond(&mut buf, use_rsp, rsp_bias, w, cs, in_rax);
                         COND_NE
                     };
+                    let then_empty = body.block_call(then_dest).args.is_empty();
+                    let else_empty = body.block_call(else_dest).args.is_empty();
                     let then_blk = body.block_call(then_dest).block;
                     let else_blk = body.block_call(else_dest).block;
-                    if next_blk == Some(then_blk) {
+                    if then_empty && else_empty {
+                        if next_blk == Some(then_blk) {
+                            buf_emit_branch(&mut buf, e, Some(cc ^ 1), else_blk);
+                        } else if next_blk == Some(else_blk) {
+                            buf_emit_branch(&mut buf, e, Some(cc), then_blk);
+                        } else {
+                            buf_emit_branch(&mut buf, e, Some(cc), then_blk);
+                            buf_emit_branch(&mut buf, e, None, else_blk);
+                            rax = 0;
+                            zf_slot = 0;
+                            rcx_zero = false;
+                        }
+                    } else if then_empty {
+                        buf_emit_branch(&mut buf, e, Some(cc), then_blk);
+                        buf_emit_edge_unchecked(
+                            &mut buf,
+                            f,
+                            e,
+                            dvals,
+                            else_dest,
+                            true,
+                            has_alias,
+                            use_rsp,
+                            rsp_bias,
+                            &mut rax,
+                            &mut pending,
+                            flags,
+                            &mut zf_slot,
+                            &mut rcx_zero,
+                        );
+                    } else if else_empty {
                         buf_emit_branch(&mut buf, e, Some(cc ^ 1), else_blk);
-                    } else if next_blk == Some(else_blk) {
-                        buf_emit_branch(&mut buf, e, Some(cc), then_blk);
+                        buf_emit_edge_unchecked(
+                            &mut buf,
+                            f,
+                            e,
+                            dvals,
+                            then_dest,
+                            true,
+                            has_alias,
+                            use_rsp,
+                            rsp_bias,
+                            &mut rax,
+                            &mut pending,
+                            flags,
+                            &mut zf_slot,
+                            &mut rcx_zero,
+                        );
                     } else {
-                        buf_emit_branch(&mut buf, e, Some(cc), then_blk);
-                        buf_emit_branch(&mut buf, e, None, else_blk);
+                        buf.extend_from_slice(&[0x0f, 0x80 + (cc ^ 1), 0, 0, 0, 0]);
+                        let skip_at = buf.len() as u32 - 4;
+                        let skip_idx = e.branches.len();
+                        e.branches.push((skip_at, 0, 1));
+                        buf_emit_edge_unchecked(
+                            &mut buf,
+                            f,
+                            e,
+                            dvals,
+                            then_dest,
+                            false,
+                            has_alias,
+                            use_rsp,
+                            rsp_bias,
+                            &mut rax,
+                            &mut pending,
+                            flags,
+                            &mut zf_slot,
+                            &mut rcx_zero,
+                        );
+                        let else_off = buf.len() as u32;
+                        e.branches[skip_idx].1 = 0x8000_0000 | else_off;
                         rax = 0;
+                        pending = 0;
+                        flags = 0xff;
                         zf_slot = 0;
                         rcx_zero = false;
+                        buf_emit_edge_unchecked(
+                            &mut buf,
+                            f,
+                            e,
+                            dvals,
+                            else_dest,
+                            true,
+                            has_alias,
+                            use_rsp,
+                            rsp_bias,
+                            &mut rax,
+                            &mut pending,
+                            flags,
+                            &mut zf_slot,
+                            &mut rcx_zero,
+                        );
                     }
                     continue;
                 }
@@ -6850,6 +7245,157 @@ fn emit_debug_blocks_inner(
                             zf_slot = 0;
                             rcx_zero = false;
                         }
+                        continue;
+                    }
+                    if matches!(op, CastOp::Zext | CastOp::Sext)
+                        && to == Type::I128
+                        && !is_wide(values[arg].ty)
+                        && !matches!(values[arg].ty, Type::F32 | Type::F64)
+                    {
+                        let w = debug_width(values[arg].ty);
+                        let dst = f.slots[ri];
+                        let rarg = if has_alias { body.resolve(arg) } else { arg };
+                        let rai = rarg.index();
+                        if (dvals[rai].flags & DV_DEF) != 0 && e.stored[rai] != e.epoch {
+                            buf_materialize_cold(
+                                f,
+                                e,
+                                &mut buf,
+                                rarg,
+                                &mut rax,
+                                &mut pending,
+                                &mut flags,
+                                &mut zf_slot,
+                                &mut zf_w,
+                                &mut rcx_zero,
+                            );
+                        }
+                        let a_slot = f.slots[rai];
+                        let in_rax = rax == a_slot;
+                        if pending != 0 && (!in_rax || pending != a_slot) {
+                            fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                        }
+                        pending = 0;
+                        if op == CastOp::Zext {
+                            fast_x86::buf_zext_to_i128(&mut buf, use_rsp, rsp_bias, w, a_slot, dst, in_rax, rcx_zero && flags == 0xff);
+                            rcx_zero = true;
+                        } else {
+                            fast_x86::buf_sext_to_i128(&mut buf, use_rsp, rsp_bias, w, a_slot, dst);
+                            rcx_zero = false;
+                        }
+                        rax = 0;
+                        flags = 0xff;
+                        zf_slot = 0;
+                        continue;
+                    }
+                    if op == CastOp::Trunc && values[arg].ty == Type::I128 && !is_wide(to) && !matches!(to, Type::F32 | Type::F64) {
+                        let dst = f.slots[ri];
+                        let keep = rdv.uses == 1 && (rdv.flags & DV_SHARED) == 0;
+                        let rarg = if has_alias { body.resolve(arg) } else { arg };
+                        let a_slot = f.slots[rarg.index()];
+                        if pending != 0 {
+                            fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                        }
+                        fast_x86::buf_trunc_from_i128(&mut buf, use_rsp, rsp_bias, a_slot, dst, keep);
+                        rax = dst;
+                        pending = if keep { dst } else { 0 };
+                        flags = 0xff;
+                        zf_slot = 0;
+                        rcx_zero = false;
+                        continue;
+                    }
+                }
+                InstData::Select { args } if !is_wide(values[args[1]].ty) => {
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
+                    let rdv = dvals[ri];
+                    if rdv.uses == 0 {
+                        continue;
+                    }
+                    let w = debug_width(values[args[0]].ty);
+                    let dst = f.slots[ri];
+                    let keep = rdv.uses == 1 && (rdv.flags & (DV_SHARED | DV_DEF)) == 0;
+                    let r0 = if has_alias { body.resolve(args[0]) } else { args[0] };
+                    let r1 = if has_alias { body.resolve(args[1]) } else { args[1] };
+                    let r2 = if has_alias { body.resolve(args[2]) } else { args[2] };
+                    for rv in [r0, r1, r2] {
+                        let rvi = rv.index();
+                        if (dvals[rvi].flags & DV_DEF) != 0 && e.stored[rvi] != e.epoch {
+                            buf_materialize_cold(
+                                f,
+                                e,
+                                &mut buf,
+                                rv,
+                                &mut rax,
+                                &mut pending,
+                                &mut flags,
+                                &mut zf_slot,
+                                &mut zf_w,
+                                &mut rcx_zero,
+                            );
+                        }
+                    }
+                    let cond_slot = f.slots[r0.index()];
+                    let t_slot = f.slots[r1.index()];
+                    let f_slot = f.slots[r2.index()];
+                    let cond_in_rax = rax == cond_slot && cond_slot != t_slot && cond_slot != f_slot;
+                    if pending != 0 && !(cond_in_rax && pending == cond_slot) {
+                        fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                    }
+                    fast_x86::buf_select(&mut buf, use_rsp, rsp_bias, w, cond_slot, t_slot, f_slot, dst, cond_in_rax, keep);
+                    rax = dst;
+                    pending = if keep { dst } else { 0 };
+                    flags = 0xff;
+                    zf_slot = 0;
+                    if !cond_in_rax {
+                        rcx_zero = false;
+                    }
+                    continue;
+                }
+                InstData::Switch { arg, table } => {
+                    let sw = &body.jump_tables[table];
+                    if body.block_call_args(sw.default).is_empty()
+                        && sw.cases.iter().all(|&(_, call)| body.block_call_args(call).is_empty())
+                    {
+                        let w = debug_width(values[arg].ty);
+                        let rarg = if has_alias { body.resolve(arg) } else { arg };
+                        let rai = rarg.index();
+                        if (dvals[rai].flags & DV_DEF) != 0 && e.stored[rai] != e.epoch {
+                            buf_materialize_cold(
+                                f,
+                                e,
+                                &mut buf,
+                                rarg,
+                                &mut rax,
+                                &mut pending,
+                                &mut flags,
+                                &mut zf_slot,
+                                &mut zf_w,
+                                &mut rcx_zero,
+                            );
+                        }
+                        let slot = f.slots[rai];
+                        let in_rax = rax == slot && w == 3;
+                        if pending != 0 && !(in_rax && pending == slot) {
+                            fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                        }
+                        pending = 0;
+                        buf.ensure(&mut e.code, sw.cases.len().saturating_mul(24) + 32);
+                        if !in_rax {
+                            fast_x86::buf_load_rax(&mut buf, use_rsp, rsp_bias, w, slot);
+                        }
+                        for &(key, call) in &sw.cases {
+                            let rel_at = fast_x86::buf_switch_cmp(&mut buf, key as u64 as i64);
+                            let target = body.block_call(call).block;
+                            e.branches.push((rel_at, target.index() as u32, 1));
+                        }
+                        let def_block = body.block_call(sw.default).block;
+                        if next_blk != Some(def_block) {
+                            buf_emit_branch(&mut buf, e, None, def_block);
+                        }
+                        rax = 0;
+                        flags = 0xff;
+                        zf_slot = 0;
+                        rcx_zero = false;
                         continue;
                     }
                 }
@@ -6983,6 +7529,136 @@ fn emit_debug_blocks_inner(
                             continue;
                         }
                     }
+                    buf_emit_libcall(
+                        &mut buf,
+                        f,
+                        e,
+                        dvals,
+                        "memcpy",
+                        args,
+                        false,
+                        has_alias,
+                        use_rsp,
+                        rsp_bias,
+                        &mut rax,
+                        &mut pending,
+                        &mut flags,
+                        &mut zf_slot,
+                        &mut rcx_zero,
+                    )?;
+                    continue;
+                }
+                InstData::Memmove { args } => {
+                    buf_emit_libcall(
+                        &mut buf,
+                        f,
+                        e,
+                        dvals,
+                        "memmove",
+                        args,
+                        false,
+                        has_alias,
+                        use_rsp,
+                        rsp_bias,
+                        &mut rax,
+                        &mut pending,
+                        &mut flags,
+                        &mut zf_slot,
+                        &mut rcx_zero,
+                    )?;
+                    continue;
+                }
+                InstData::Memset { args } => {
+                    let rlen = if has_alias { body.resolve(args[2]) } else { args[2] };
+                    if (dvals[rlen.index()].flags & DV_DEF) != 0
+                        && let Def::Const(len) = e.defs[rlen.index()]
+                    {
+                        if len == 0 {
+                            continue;
+                        }
+                        if (1..=SMALL_COPY_BYTES_MAX).contains(&len) {
+                            let r0 = if has_alias { body.resolve(args[0]) } else { args[0] };
+                            let r1 = if has_alias { body.resolve(args[1]) } else { args[1] };
+                            let r0i = r0.index();
+                            let r1i = r1.index();
+                            let dst = if (dvals[r0i].flags & DV_DEF) != 0
+                                && let Def::Stack(d) = e.defs[r0i]
+                            {
+                                fast_x86::CopyAddr::Stack(d)
+                            } else {
+                                if (dvals[r0i].flags & DV_DEF) != 0 && e.stored[r0i] != e.epoch {
+                                    buf_materialize_cold(
+                                        f,
+                                        e,
+                                        &mut buf,
+                                        r0,
+                                        &mut rax,
+                                        &mut pending,
+                                        &mut flags,
+                                        &mut zf_slot,
+                                        &mut zf_w,
+                                        &mut rcx_zero,
+                                    );
+                                }
+                                let s = f.slots[r0i];
+                                if rax == s {
+                                    fast_x86::CopyAddr::Rax
+                                } else {
+                                    fast_x86::CopyAddr::Slot(s)
+                                }
+                            };
+                            let (val_imm, val_slot) = if (dvals[r1i].flags & DV_DEF) != 0
+                                && let Def::Const(v) = e.defs[r1i]
+                            {
+                                (Some(v as u8), 0)
+                            } else {
+                                if (dvals[r1i].flags & DV_DEF) != 0 && e.stored[r1i] != e.epoch {
+                                    buf_materialize_cold(
+                                        f,
+                                        e,
+                                        &mut buf,
+                                        r1,
+                                        &mut rax,
+                                        &mut pending,
+                                        &mut flags,
+                                        &mut zf_slot,
+                                        &mut zf_w,
+                                        &mut rcx_zero,
+                                    );
+                                }
+                                (None, f.slots[r1i])
+                            };
+                            let used_rax = matches!(dst, fast_x86::CopyAddr::Rax);
+                            if pending != 0 && !used_rax {
+                                fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                            }
+                            pending = 0;
+                            fast_x86::buf_memset_direct(&mut buf, use_rsp, rsp_bias, dst, val_imm, val_slot, len as usize);
+                            rax = 0;
+                            flags = 0xff;
+                            rcx_zero = false;
+                            zf_slot = 0;
+                            continue;
+                        }
+                    }
+                    buf_emit_libcall(
+                        &mut buf,
+                        f,
+                        e,
+                        dvals,
+                        "memset",
+                        args,
+                        true,
+                        has_alias,
+                        use_rsp,
+                        rsp_bias,
+                        &mut rax,
+                        &mut pending,
+                        &mut flags,
+                        &mut zf_slot,
+                        &mut rcx_zero,
+                    )?;
+                    continue;
                 }
                 InstData::Call { callee, args } => {
                     let results = body.inst_results(inst);
@@ -7013,7 +7689,7 @@ fn emit_debug_blocks_inner(
                     args,
                     normal,
                     cleanup,
-                } if body.block_call(normal).args.is_empty() => {
+                } if buf_edge_no_cycle(f, dvals, normal, has_alias) => {
                     let results = body.inst_results(inst);
                     let pad = e.pads.len() as u32;
                     e.pads.push((0, cleanup));
@@ -7036,16 +7712,35 @@ fn emit_debug_blocks_inner(
                         &mut zf_w,
                         &mut rcx_zero,
                     )? {
-                        let nb = body.block_call(normal).block;
-                        if next_blk != Some(nb) {
-                            if pending != 0 {
-                                fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
-                                pending = 0;
+                        if body.block_call(normal).args.is_empty() {
+                            let nb = body.block_call(normal).block;
+                            if next_blk != Some(nb) {
+                                if pending != 0 {
+                                    fast_x86::buf_spill_rax(&mut buf, use_rsp, rsp_bias, pending);
+                                    pending = 0;
+                                }
+                                buf_emit_branch(&mut buf, e, None, nb);
+                                rax = 0;
+                                zf_slot = 0;
+                                rcx_zero = false;
                             }
-                            buf_emit_branch(&mut buf, e, None, nb);
-                            rax = 0;
-                            zf_slot = 0;
-                            rcx_zero = false;
+                        } else {
+                            buf_emit_edge_unchecked(
+                                &mut buf,
+                                f,
+                                e,
+                                dvals,
+                                normal,
+                                true,
+                                has_alias,
+                                use_rsp,
+                                rsp_bias,
+                                &mut rax,
+                                &mut pending,
+                                flags,
+                                &mut zf_slot,
+                                &mut rcx_zero,
+                            );
                         }
                         continue;
                     }
@@ -7471,8 +8166,6 @@ fn debug_pass2_inner(
     let mut stacks = std::mem::take(&mut e.stacks);
     let mut slot_uses = std::mem::take(&mut e.slot_uses);
     let mut back_edges = std::mem::take(&mut e.back_edges);
-    let mut cross_uses = std::mem::take(&mut e.scc_work);
-    cross_uses.clear();
     let block_start = &mut e.block_start[..block_count];
     let fwd_reach = &mut e.has_fwd_pred[..block_count];
 
@@ -7490,6 +8183,7 @@ fn debug_pass2_inner(
         let bi_u32 = bi as u32;
         let reach = fwd_reach[bi] & 1;
         let mut blk_ubd = false;
+        let mut blk_cross = false;
         let b_start = pos;
         block_start[bi] = b_start;
         let mut blk_param_words = 0u64;
@@ -7557,8 +8251,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     if da != Def::None && !(matches!(da, Def::Stack(_)) && offset.abs() <= 0x1000_0000) {
                         debug_mark_mat(ra, pos, dvals, &mut order);
@@ -7587,8 +8280,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     let (ra, da) = debug_touch_arg_fast(
                         has_alias,
@@ -7602,8 +8294,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     if da != Def::None && !(matches!(da, Def::Stack(_)) && offset.abs() <= 0x1000_0000) {
                         debug_mark_mat(ra, pos, dvals, &mut order);
@@ -7681,8 +8372,8 @@ fn debug_pass2_inner(
                                 } else {
                                     dv.flags |= DV_SHARED;
                                 }
-                                if dv.last < b_start && (dv.flags & DV_WIDE) == 0 {
-                                    cross_uses.push((vi as u32, bi_u32));
+                                if (dv.flags & DV_WIDE) == 0 {
+                                    blk_cross = true;
                                 }
                                 dv.last = pos;
                             }
@@ -7747,8 +8438,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     let (rb, d1) = debug_touch_arg_fast(
                         has_alias,
@@ -7762,8 +8452,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     if d0 != Def::None || d1 != Def::None {
                         if (dvals[ra.index()].flags & DV_WIDE) == 0 {
@@ -7804,8 +8493,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     let (rb, d1) = debug_touch_arg_fast(
                         has_alias,
@@ -7819,8 +8507,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     if d0 != Def::None || d1 != Def::None {
                         if (dvals[ra.index()].flags & DV_WIDE) == 0 {
@@ -7880,8 +8567,7 @@ fn debug_pass2_inner(
                         &mut order,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     debug_use_mat_fast(
                         has_alias,
@@ -7896,8 +8582,7 @@ fn debug_pass2_inner(
                         &mut order,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     debug_use_mat_fast(
                         has_alias,
@@ -7912,8 +8597,7 @@ fn debug_pass2_inner(
                         &mut order,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     let res = pool[results_tbl.raw[ii].start as usize];
                     let dv = &mut dvals[res.index()];
@@ -7962,8 +8646,7 @@ fn debug_pass2_inner(
                         &mut order,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     let dv = &mut dvals[ri];
                     dv.def_block = bi_u32;
@@ -8009,8 +8692,7 @@ fn debug_pass2_inner(
                         &mut order,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     let dv = &mut dvals[ri];
                     dv.def_block = bi_u32;
@@ -8028,7 +8710,7 @@ fn debug_pass2_inner(
                         Callee::Direct(target) => &module.func(target).sig,
                         Callee::Indirect(sig) => module.sig(sig),
                     };
-                    if !sig.params.is_empty() {
+                    if sig.params.len() > 3 || sig.params.iter().any(|p| matches!(p.kind, ParamKind::ByVal { .. })) {
                         let (mut ints, mut floats, mut stack) = (0usize, 0usize, 0usize);
                         for param in &sig.params {
                             if let ParamKind::ByVal { size, align } = param.kind {
@@ -8083,8 +8765,7 @@ fn debug_pass2_inner(
                             &mut order,
                             &mut any_slot_uses,
                             &mut blk_ubd,
-                            b_start,
-                            &mut cross_uses,
+                            &mut blk_cross,
                         );
                     }
                     for &arg in &list[skip..] {
@@ -8100,8 +8781,7 @@ fn debug_pass2_inner(
                             &mut slot_uses,
                             &mut any_slot_uses,
                             &mut blk_ubd,
-                            b_start,
-                            &mut cross_uses,
+                            &mut blk_cross,
                         );
                         if def != Def::None && (dvals[rv.index()].flags & (DV_WIDE | DV_FLOAT)) != 0 {
                             debug_mark_mat(rv, pos, dvals, &mut order);
@@ -8119,7 +8799,7 @@ fn debug_pass2_inner(
                         Callee::Direct(target) => &module.func(target).sig,
                         Callee::Indirect(sig) => module.sig(sig),
                     };
-                    if !sig.params.is_empty() {
+                    if sig.params.len() > 3 || sig.params.iter().any(|p| matches!(p.kind, ParamKind::ByVal { .. })) {
                         let (mut ints, mut floats, mut stack) = (0usize, 0usize, 0usize);
                         for param in &sig.params {
                             if let ParamKind::ByVal { size, align } = param.kind {
@@ -8174,8 +8854,7 @@ fn debug_pass2_inner(
                             &mut order,
                             &mut any_slot_uses,
                             &mut blk_ubd,
-                            b_start,
-                            &mut cross_uses,
+                            &mut blk_cross,
                         );
                     }
                     for &arg in &list[skip..] {
@@ -8191,8 +8870,7 @@ fn debug_pass2_inner(
                             &mut slot_uses,
                             &mut any_slot_uses,
                             &mut blk_ubd,
-                            b_start,
-                            &mut cross_uses,
+                            &mut blk_cross,
                         );
                         if def != Def::None && (dvals[rv.index()].flags & (DV_WIDE | DV_FLOAT)) != 0 {
                             debug_mark_mat(rv, pos, dvals, &mut order);
@@ -8212,8 +8890,7 @@ fn debug_pass2_inner(
                                 &mut slot_uses,
                                 &mut any_slot_uses,
                                 &mut blk_ubd,
-                                b_start,
-                                &mut cross_uses,
+                                &mut blk_cross,
                             );
                             if def != Def::None && (dvals[rv.index()].flags & DV_WIDE) != 0 {
                                 debug_mark_mat(rv, pos, dvals, &mut order);
@@ -8246,8 +8923,7 @@ fn debug_pass2_inner(
                             &mut slot_uses,
                             &mut any_slot_uses,
                             &mut blk_ubd,
-                            b_start,
-                            &mut cross_uses,
+                            &mut blk_cross,
                         );
                         if def != Def::None && (dvals[rv.index()].flags & (DV_WIDE | DV_FLOAT)) != 0 {
                             debug_mark_mat(rv, pos, dvals, &mut order);
@@ -8270,8 +8946,7 @@ fn debug_pass2_inner(
                             &mut slot_uses,
                             &mut any_slot_uses,
                             &mut blk_ubd,
-                            b_start,
-                            &mut cross_uses,
+                            &mut blk_cross,
                         );
                         if def != Def::None && (dvals[rv.index()].flags & DV_WIDE) != 0 {
                             debug_mark_mat(rv, pos, dvals, &mut order);
@@ -8309,8 +8984,7 @@ fn debug_pass2_inner(
                         &mut order,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     for call in [then_dest, else_dest] {
                         for &arg in body.block_call_args(call) {
@@ -8326,8 +9000,7 @@ fn debug_pass2_inner(
                                 &mut slot_uses,
                                 &mut any_slot_uses,
                                 &mut blk_ubd,
-                                b_start,
-                                &mut cross_uses,
+                                &mut blk_cross,
                             );
                             if def != Def::None && (dvals[rv.index()].flags & DV_WIDE) != 0 {
                                 debug_mark_mat(rv, pos, dvals, &mut order);
@@ -8362,8 +9035,7 @@ fn debug_pass2_inner(
                         &mut order,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     let sw = &body.jump_tables[table];
                     for &a in body.block_call_args(sw.default) {
@@ -8379,8 +9051,7 @@ fn debug_pass2_inner(
                             &mut slot_uses,
                             &mut any_slot_uses,
                             &mut blk_ubd,
-                            b_start,
-                            &mut cross_uses,
+                            &mut blk_cross,
                         );
                         if def != Def::None && (dvals[rv.index()].flags & DV_WIDE) != 0 {
                             debug_mark_mat(rv, pos, dvals, &mut order);
@@ -8411,8 +9082,7 @@ fn debug_pass2_inner(
                                 &mut slot_uses,
                                 &mut any_slot_uses,
                                 &mut blk_ubd,
-                                b_start,
-                                &mut cross_uses,
+                                &mut blk_cross,
                             );
                             if def != Def::None && (dvals[rv.index()].flags & DV_WIDE) != 0 {
                                 debug_mark_mat(rv, pos, dvals, &mut order);
@@ -8447,8 +9117,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     let (r1, d1) = debug_touch_arg_fast(
                         has_alias,
@@ -8462,8 +9131,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     debug_touch_arg_fast(
                         has_alias,
@@ -8477,8 +9145,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     if d0 != Def::None && !matches!(d0, Def::Stack(_)) {
                         debug_mark_mat(r0, pos, dvals, &mut order);
@@ -8503,8 +9170,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     let (r1, d1) = debug_touch_arg_fast(
                         has_alias,
@@ -8518,8 +9184,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     debug_touch_arg_fast(
                         has_alias,
@@ -8533,8 +9198,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     if d0 != Def::None && !matches!(d0, Def::Stack(_)) {
                         debug_mark_mat(r0, pos, dvals, &mut order);
@@ -8559,8 +9223,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     debug_touch_arg_fast(
                         has_alias,
@@ -8574,8 +9237,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     debug_touch_arg_fast(
                         has_alias,
@@ -8589,8 +9251,7 @@ fn debug_pass2_inner(
                         &mut slot_uses,
                         &mut any_slot_uses,
                         &mut blk_ubd,
-                        b_start,
-                        &mut cross_uses,
+                        &mut blk_cross,
                     );
                     pos += 1;
                     continue;
@@ -8615,8 +9276,7 @@ fn debug_pass2_inner(
                             &mut order,
                             &mut any_slot_uses,
                             &mut blk_ubd,
-                            b_start,
-                            &mut cross_uses,
+                            &mut blk_cross,
                         );
                     });
                 }
@@ -8637,15 +9297,64 @@ fn debug_pass2_inner(
             any_ubd = true;
             fwd_reach[bi] |= 8;
         }
-        if !blk_ubd && body.blocks.raw[bi].insts.len() == 1 {
-            match insts_data[body.blocks.raw[bi].insts[0]] {
-                InstData::Trap | InstData::Unreachable => {
-                    fwd_reach[bi] |= 2;
+        if !blk_ubd && let Some(&last_inst) = body.blocks.raw[bi].insts.last() {
+            let dead_kind: u8 = match insts_data[last_inst] {
+                InstData::Trap | InstData::Unreachable | InstData::Return { .. } | InstData::TailCall { .. } => 2,
+                InstData::Jump { dest } => {
+                    let ti = body.block_call(dest).block.index();
+                    if block_start[ti] != u32::MAX {
+                        let f = fwd_reach[ti];
+                        if (f & 2) != 0 {
+                            2
+                        } else if (f & 4) != 0 {
+                            4
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
                 }
-                InstData::Return { args } if args.len == 0 => {
-                    fwd_reach[bi] |= 2;
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    let t0 = body.block_call(then_dest).block.index();
+                    let t1 = body.block_call(else_dest).block.index();
+                    if block_start[t0] != u32::MAX && block_start[t1] != u32::MAX {
+                        let f0 = fwd_reach[t0];
+                        let f1 = fwd_reach[t1];
+                        if (f0 & 2) != 0 && (f1 & 2) != 0 {
+                            2
+                        } else if (f0 & 6) != 0 && (f1 & 6) != 0 {
+                            4
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
                 }
-                _ => {}
+                InstData::Invoke { normal, cleanup, .. } => {
+                    let t0 = body.block_call(normal).block.index();
+                    let t1 = body.block_call(cleanup).block.index();
+                    if block_start[t0] != u32::MAX && block_start[t1] != u32::MAX {
+                        let f0 = fwd_reach[t0];
+                        let f1 = fwd_reach[t1];
+                        if (f0 & 2) != 0 && (f1 & 2) != 0 {
+                            2
+                        } else if (f0 & 6) != 0 && (f1 & 6) != 0 {
+                            4
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            if dead_kind == 2 && !blk_cross {
+                fwd_reach[bi] |= 2;
+            } else if dead_kind != 0 {
+                fwd_reach[bi] |= 4;
             }
         }
     }
@@ -8655,7 +9364,6 @@ fn debug_pass2_inner(
     e.stacks = stacks;
     e.slot_uses = slot_uses;
     e.back_edges = back_edges;
-    e.scc_work = cross_uses;
 
     DebugPass2Out {
         pos,
@@ -8847,6 +9555,20 @@ fn refine_debug_shared_liveness(
     dvals: &mut [DebugVal],
     slots: &mut [i32],
 ) -> i32 {
+    e.scc_work.clear();
+    for &block in &body.layout {
+        let bi_u32 = block.index() as u32;
+        for &inst in &body.blocks[block].insts {
+            body.for_each_arg(inst, |val| {
+                let rv = body.resolve(val);
+                let vi = rv.index();
+                let dv = dvals[vi];
+                if (dv.flags & (DV_DEF | DV_WIDE)) == 0 && dv.def_block != bi_u32 {
+                    e.scc_work.push((vi as u32, bi_u32));
+                }
+            });
+        }
+    }
     let mut any_overlap = false;
     for &(vi_u32, _) in &e.scc_work {
         let dv = dvals[vi_u32 as usize];
@@ -9111,12 +9833,32 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
         e.pads.clear();
         return Ok(());
     }
+    if !back_edge_canary {
+        e.code.clear();
+        if fast_x86::try_compile_direct_single_pass(&mut e.direct, &mut e.code, &mut e.relocs, &mut e.calls, &mut e.pads, module, func) {
+            e.frameless = false;
+            return Ok(());
+        }
+    }
+    compile_into_emitter_debug_general(e, module, func, back_edge_canary)
+}
+
+fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: FuncId, back_edge_canary: bool) -> Result<()> {
+    let canary = nanorust_sim_core::armed_canary();
+    if canary != nanorust_sim_core::Canary::None && !back_edge_canary {
+        return compile_into_emitter(e, module, func);
+    }
+    let function = module.func(func);
+    let Some(body) = &function.body else {
+        return unsupported("function without a body");
+    };
     if function.sig.call_conv != nanorust_ir::CallConv::C {
         return unsupported("non-C calling convention");
     }
     if function.sig.variadic.is_some() {
         return unsupported("variadic function");
     }
+
     let value_count = body.values.len();
     let mut dvals = std::mem::take(&mut e.dvals);
     if dvals.len() < value_count {
@@ -9170,7 +9912,6 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     if slot_count > 0 {
         e.slot_uses[..slot_count].fill(0);
     }
-    ensure_cap(&mut e.code, inst_count.saturating_mul(16) + 64, 1024);
     let block_count = body.blocks.len();
     if e.block_start.len() < block_count {
         e.block_start.resize(block_count, u32::MAX);
@@ -9314,28 +10055,81 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
                 slots[value.index()] = -8 * locals;
             }
         } else if shared_len > 0 && !back_edge_canary && !e.back_edges.is_empty() && (has_non_rpo || any_ubd) {
-            let mut min_back_dst = u32::MAX;
-            let mut max_back_src = 0u32;
-            for &(s_tag, d) in &e.back_edges {
-                let s = s_tag & !(1u32 << 31);
-                if d < min_back_dst {
-                    min_back_dst = d;
+            for edge in &mut e.back_edges {
+                edge.0 &= !(1u32 << 31);
+            }
+            if e.back_edges.len() > 1 {
+                e.back_edges.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+                let mut w = 0usize;
+                for r in 1..e.back_edges.len() {
+                    let (rs, rd) = e.back_edges[r];
+                    if rd <= e.back_edges[w].0 {
+                        if rs > e.back_edges[w].0 {
+                            e.back_edges[w].0 = rs;
+                        }
+                    } else {
+                        w += 1;
+                        e.back_edges[w] = (rs, rd);
+                    }
                 }
-                if s > max_back_src {
-                    max_back_src = s;
+                e.back_edges.truncate(w + 1);
+            }
+            let spans = e.back_edges.as_slice();
+            let mn = spans.len();
+            let min_back_dst = spans[0].1;
+            let max_back_src = spans[mn - 1].0;
+            let mut live_sorted = true;
+            let mut prev_born = 0u32;
+            for &value in &e.param_order {
+                let vi = value.index();
+                let dv = dvals[vi];
+                let mut b = dv.born;
+                let mut l = dv.last;
+                if b <= l {
+                    if (dv.flags & DV_DEF) == 0 && l >= min_back_dst && b <= max_back_src {
+                        let mut j = if mn <= 8 { 0 } else { spans.partition_point(|&(s, _)| s < b) };
+                        while j < mn {
+                            let (s, d) = spans[j];
+                            if d > l {
+                                break;
+                            }
+                            if s >= b {
+                                if d < b {
+                                    b = d;
+                                }
+                                if s > l {
+                                    l = s;
+                                }
+                            }
+                            j += 1;
+                        }
+                        dvals[vi].born = b;
+                        dvals[vi].last = l;
+                    }
+                    if b < prev_born {
+                        live_sorted = false;
+                    }
+                    prev_born = b;
+                    e.live_list.push((u64::from(b) << 32) | (vi as u64));
                 }
             }
-            let shared_locals = refine_debug_shared_liveness(
-                body,
-                entry_block,
-                max_pos,
-                max_blk_locals,
-                min_back_dst,
-                max_back_src,
-                e,
-                &mut dvals,
-                &mut slots,
-            );
+            if !live_sorted {
+                e.live_list.sort_unstable();
+            }
+            let mut shared_locals = alloc_shared_slots_heap(&e.live_list, &dvals, max_blk_locals, &mut e.scc_work, &mut e.free, &mut slots);
+            if 8 * (max_blk_locals as u64 + shared_locals as u64) + total_slot_bytes > FRAME_BYTES_MAX {
+                shared_locals = refine_debug_shared_liveness(
+                    body,
+                    entry_block,
+                    max_pos,
+                    max_blk_locals,
+                    min_back_dst,
+                    max_back_src,
+                    e,
+                    &mut dvals,
+                    &mut slots,
+                );
+            }
             locals = max_blk_locals + shared_locals;
             if locals > 16 {
                 apply_debug_top16(locals, sret_param, &e.order, &dvals, &mut e.scc_min, &mut e.scc_max, &mut slots);
@@ -9488,7 +10282,8 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             let has_back = !e.back_edges.is_empty();
             let mut shared_locals =
                 alloc_shared_slots_heap(&e.live_list, &dvals, max_blk_locals, &mut e.back_edges, &mut e.free, &mut slots);
-            if !back_edge_canary && has_back && extended_cnt > 32 && shared_locals > 64 {
+            let _ = extended_cnt;
+            if !back_edge_canary && has_back && 8 * (max_blk_locals as u64 + shared_locals as u64) + total_slot_bytes > FRAME_BYTES_MAX {
                 shared_locals = refine_debug_shared_liveness(
                     body,
                     entry_block,

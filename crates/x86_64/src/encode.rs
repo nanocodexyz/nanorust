@@ -338,6 +338,7 @@ impl Encoder {
 
     #[allow(clippy::too_many_arguments)]
     fn vex3_rr(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
+        assert!(reg < 16 && vvvv < 16 && rm < 16, "vex requires 4-bit registers");
         let r = (reg >> 3) & 1;
         let b = (rm >> 3) & 1;
         if map == 1 && !w && b == 0 {
@@ -362,6 +363,7 @@ impl Encoder {
 
     #[allow(clippy::too_many_arguments)]
     fn vex3_rm_imm_bytes(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, mem: &Mem, imm_bytes: u32) {
+        assert!(reg < 16 && vvvv < 16, "vex requires 4-bit registers");
         let r = (reg >> 3) & 1;
         let (x, b) = match *mem {
             Mem::Base { base, index, .. } => (index.map_or(0, |(idx, _)| (idx.number() >> 3) & 1), (base.number() >> 3) & 1),
@@ -385,10 +387,13 @@ impl Encoder {
     #[allow(clippy::too_many_arguments)]
     fn evex_rr(&mut self, map: u8, pp: u8, w: bool, ll: u8, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
         let r = (reg >> 3) & 1;
+        let r_prime = (reg >> 4) & 1;
         let b = (rm >> 3) & 1;
-        let p0 = ((r ^ 1) << 7) | (1 << 6) | ((b ^ 1) << 5) | (1 << 4) | (map & 0x07);
+        let x = (rm >> 4) & 1;
+        let v_prime = (vvvv >> 4) & 1;
+        let p0 = ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | ((r_prime ^ 1) << 4) | (map & 0x07);
         let p1 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | 0x04 | (pp & 0x03);
-        let p2 = ((ll & 0x03) << 5) | 0x08;
+        let p2 = ((ll & 0x03) << 5) | ((v_prime ^ 1) << 3);
         let modrm = 0xc0 | ((reg & 7) << 3) | (rm & 7);
         self.bytes.extend_from_slice(&[0x62, p0, p1, p2, opcode, modrm]);
     }
@@ -396,13 +401,15 @@ impl Encoder {
     #[allow(clippy::too_many_arguments)]
     fn evex_rm(&mut self, map: u8, pp: u8, w: bool, ll: u8, opcode: u8, reg: u8, vvvv: u8, mem: &Mem, imm_bytes: u32, disp8_scale: i32) {
         let r = (reg >> 3) & 1;
+        let r_prime = (reg >> 4) & 1;
+        let v_prime = (vvvv >> 4) & 1;
         let (x, b) = match *mem {
             Mem::Base { base, index, .. } => (index.map_or(0, |(idx, _)| (idx.number() >> 3) & 1), (base.number() >> 3) & 1),
             _ => (0, 0),
         };
-        let p0 = ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | (1 << 4) | (map & 0x07);
+        let p0 = ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | ((r_prime ^ 1) << 4) | (map & 0x07);
         let p1 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | 0x04 | (pp & 0x03);
-        let p2 = ((ll & 0x03) << 5) | 0x08;
+        let p2 = ((ll & 0x03) << 5) | ((v_prime ^ 1) << 3);
         self.bytes.extend_from_slice(&[0x62, p0, p1, p2, opcode]);
         self.evex_mem_operand(reg, mem, imm_bytes, disp8_scale);
     }
@@ -986,6 +993,77 @@ impl Encoder {
                 self.put_slice(width_prefix(width));
                 self.op_rr(rep, width == Width::W64, &[0x0f, opcode], dst.number(), src.number(), false);
             }
+            Inst::AndnRR { width, dst, src1, src2 } => {
+                assert!(width == Width::W32 || width == Width::W64, "andn is 32 or 64 bits");
+                self.vex3_rr(2, 0, width == Width::W64, false, 0xf2, dst.number(), src1.number(), src2.number());
+            }
+            Inst::AndnRM {
+                width,
+                dst,
+                src1,
+                ref src2,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64, "andn is 32 or 64 bits");
+                self.vex3_rm(2, 0, width == Width::W64, false, 0xf2, dst.number(), src1.number(), src2);
+            }
+            Inst::RorxRI { width, dst, src, amount } => {
+                assert!(width == Width::W32 || width == Width::W64, "rorx is 32 or 64 bits");
+                self.vex3_rr(3, 3, width == Width::W64, false, 0xf0, dst.number(), 0, src.number());
+                self.put(amount);
+            }
+            Inst::RorxMI {
+                width,
+                dst,
+                ref src,
+                amount,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64, "rorx is 32 or 64 bits");
+                self.vex3_rm_imm_bytes(3, 3, width == Width::W64, false, 0xf0, dst.number(), 0, src, 1);
+                self.put(amount);
+            }
+            Inst::MulxRR {
+                width,
+                dst_hi,
+                dst_lo,
+                src,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64, "mulx is 32 or 64 bits");
+                self.vex3_rr(
+                    2,
+                    3,
+                    width == Width::W64,
+                    false,
+                    0xf6,
+                    dst_hi.number(),
+                    dst_lo.number(),
+                    src.number(),
+                );
+            }
+            Inst::MulxRM {
+                width,
+                dst_hi,
+                dst_lo,
+                ref src,
+            } => {
+                assert!(width == Width::W32 || width == Width::W64, "mulx is 32 or 64 bits");
+                self.vex3_rm(2, 3, width == Width::W64, false, 0xf6, dst_hi.number(), dst_lo.number(), src);
+            }
+            Inst::AdcxRR { width, dst, src } => {
+                assert!(width == Width::W32 || width == Width::W64, "adcx is 32 or 64 bits");
+                self.op_rr(&[0x66], width == Width::W64, &[0x0f, 0x38, 0xf6], dst.number(), src.number(), false);
+            }
+            Inst::AdcxRM { width, dst, ref src } => {
+                assert!(width == Width::W32 || width == Width::W64, "adcx is 32 or 64 bits");
+                self.op_rm(&[0x66], width == Width::W64, &[0x0f, 0x38, 0xf6], dst.number(), src, false, 0);
+            }
+            Inst::AdoxRR { width, dst, src } => {
+                assert!(width == Width::W32 || width == Width::W64, "adox is 32 or 64 bits");
+                self.op_rr(&[0xf3], width == Width::W64, &[0x0f, 0x38, 0xf6], dst.number(), src.number(), false);
+            }
+            Inst::AdoxRM { width, dst, ref src } => {
+                assert!(width == Width::W32 || width == Width::W64, "adox is 32 or 64 bits");
+                self.op_rm(&[0xf3], width == Width::W64, &[0x0f, 0x38, 0xf6], dst.number(), src, false, 0);
+            }
             Inst::Bswap { width, dst } => {
                 assert!(width == Width::W32 || width == Width::W64, "bswap is 32 or 64 bits");
                 self.rex(width == Width::W64, 0, 0, dst.number(), false);
@@ -1515,6 +1593,9 @@ impl Encoder {
             Inst::EvexBroadcastI32x4 { dst, src } => {
                 self.evex_rm(2, 1, false, 2, 0x5a, dst.number(), 0, &src, 0, 16);
             }
+            Inst::EvexBroadcastQFromGpr { dst, src } => {
+                self.evex_rr(2, 1, true, 2, 0x7c, dst.number(), 0, src.number());
+            }
             Inst::EvexExtractI64x4 { dst, src, imm } => {
                 self.evex_rr(3, 1, true, 2, 0x3b, src.number(), 0, dst.number());
                 self.bytes.push(imm & 1);
@@ -1633,6 +1714,28 @@ impl Encoder {
                 };
                 self.evex_rm(2, 1, w, width.ll(), opcode, dst.number(), src1.number(), &src2, 0, width.bytes());
             }
+            Inst::EvexTernlogRR {
+                qword,
+                width,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                self.evex_rr(3, 1, qword, width.ll(), 0x25, dst.number(), src1.number(), src2.number());
+                self.bytes.push(imm);
+            }
+            Inst::EvexTernlogRM {
+                qword,
+                width,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                self.evex_rm(3, 1, qword, width.ll(), 0x25, dst.number(), src1.number(), &src2, 1, width.bytes());
+                self.bytes.push(imm);
+            }
             Inst::EvexCmpMaskRR {
                 op,
                 width,
@@ -1642,6 +1745,69 @@ impl Encoder {
             } => {
                 let (map, pp, w, opcode) = op.encoding();
                 self.evex_rr(map, pp, w, width.ll(), opcode, dst_k & 7, src1.number(), src2.number());
+            }
+            Inst::EvexCmpMaskRM {
+                op,
+                width,
+                dst_k,
+                src1,
+                src2,
+            } => {
+                let (map, pp, w, opcode) = op.encoding();
+                self.evex_rm(map, pp, w, width.ll(), opcode, dst_k & 7, src1.number(), &src2, 0, width.bytes());
+            }
+            Inst::EvexCmpImmRR {
+                unsigned,
+                width,
+                dst_k,
+                src1,
+                src2,
+                imm,
+            } => {
+                let opcode = if unsigned { 0x3e } else { 0x3f };
+                self.evex_rr(3, 1, false, width.ll(), opcode, dst_k & 7, src1.number(), src2.number());
+                self.bytes.push(imm & 7);
+            }
+            Inst::EvexCmpImmRM {
+                unsigned,
+                width,
+                dst_k,
+                src1,
+                src2,
+                imm,
+            } => {
+                let opcode = if unsigned { 0x3e } else { 0x3f };
+                self.evex_rm(3, 1, false, width.ll(), opcode, dst_k & 7, src1.number(), &src2, 1, width.bytes());
+                self.bytes.push(imm & 7);
+            }
+            Inst::EvexIfmaRR {
+                op,
+                width,
+                dst,
+                src1,
+                src2,
+            } => {
+                self.evex_rr(2, 1, true, width.ll(), op.opcode(), dst.number(), src1.number(), src2.number());
+            }
+            Inst::EvexIfmaRM {
+                op,
+                width,
+                dst,
+                src1,
+                src2,
+            } => {
+                self.evex_rm(
+                    2,
+                    1,
+                    true,
+                    width.ll(),
+                    op.opcode(),
+                    dst.number(),
+                    src1.number(),
+                    &src2,
+                    0,
+                    width.bytes(),
+                );
             }
             Inst::KmovQFromK { dst, src_k } => {
                 self.vex3_rr(1, 3, true, false, 0x93, dst.number(), 0, src_k & 7);

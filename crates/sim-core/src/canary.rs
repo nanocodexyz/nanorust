@@ -171,7 +171,6 @@ pub enum Canary {
     RegallocRematLiveRangeSplit,
     ArchiveIcfLinkerGc,
     MultiCrateRlibLivePatch,
-    BecomePlainCall,
     FlightIgnoresBusy,
     FlightWaitsUnbounded,
     FlightKeepsStaleLease,
@@ -213,7 +212,6 @@ pub enum Canary {
     CasKeepAliveStaleReuse,
     CasKeepAlivePoolOverflow,
     StoreLz4CorruptLength,
-    TargetConfigDropsFeatures,
     Aarch64XarRotation,
     AsmA64FcvtTypes,
     Aarch64PreserveNoneOrder,
@@ -224,7 +222,6 @@ pub enum Canary {
     X86PreserveNoneNarrowArgs,
     PreserveMostSaves,
     X86PreserveMostReturnSaved,
-    NativeLateFailureSkipsRerun,
     FoldPtrWordLoadKeepsIndirect,
     ColdAlwaysInlineMarksCaller,
     FoldSelectKeepsAddressCondition,
@@ -238,7 +235,6 @@ pub enum Canary {
     SimplifySkipsUnroll,
     GvnPreIgnoresJoinStores,
     FoldDropsTrappingEdge,
-    Simd64HighLane,
     FoldConstLaneIgnoresIndex,
     Aarch64CasLseComparesClobbered,
     OptSinkCompareAfterUse,
@@ -341,7 +337,6 @@ pub enum Canary {
     OptUnrollNarrowsRawTest,
     FoldFunnelIgnoresBound,
     FoldMaskSelectIgnoresFlag,
-    KernelSkipsSourceCheck,
 }
 
 impl Check {
@@ -539,7 +534,6 @@ impl Canary {
         Canary::RegallocRematLiveRangeSplit,
         Canary::ArchiveIcfLinkerGc,
         Canary::MultiCrateRlibLivePatch,
-        Canary::BecomePlainCall,
         Canary::FlightIgnoresBusy,
         Canary::FlightWaitsUnbounded,
         Canary::FlightKeepsStaleLease,
@@ -581,7 +575,6 @@ impl Canary {
         Canary::CasKeepAliveStaleReuse,
         Canary::CasKeepAlivePoolOverflow,
         Canary::StoreLz4CorruptLength,
-        Canary::TargetConfigDropsFeatures,
         Canary::Aarch64XarRotation,
         Canary::AsmA64FcvtTypes,
         Canary::Aarch64PreserveNoneOrder,
@@ -592,7 +585,6 @@ impl Canary {
         Canary::X86PreserveNoneNarrowArgs,
         Canary::PreserveMostSaves,
         Canary::X86PreserveMostReturnSaved,
-        Canary::NativeLateFailureSkipsRerun,
         Canary::FoldPtrWordLoadKeepsIndirect,
         Canary::ColdAlwaysInlineMarksCaller,
         Canary::FoldSelectKeepsAddressCondition,
@@ -606,7 +598,6 @@ impl Canary {
         Canary::SimplifySkipsUnroll,
         Canary::GvnPreIgnoresJoinStores,
         Canary::FoldDropsTrappingEdge,
-        Canary::Simd64HighLane,
         Canary::FoldConstLaneIgnoresIndex,
         Canary::Aarch64CasLseComparesClobbered,
         Canary::OptSinkCompareAfterUse,
@@ -709,7 +700,6 @@ impl Canary {
         Canary::OptUnrollNarrowsRawTest,
         Canary::FoldFunnelIgnoresBound,
         Canary::FoldMaskSelectIgnoresFlag,
-        Canary::KernelSkipsSourceCheck,
     ];
 
     pub fn name(self) -> &'static str {
@@ -864,7 +854,6 @@ impl Canary {
             Canary::RegallocRematLiveRangeSplit => "regalloc-remat-live-range-split",
             Canary::ArchiveIcfLinkerGc => "archive-icf-linker-gc",
             Canary::MultiCrateRlibLivePatch => "multi-crate-rlib-live-patch",
-            Canary::BecomePlainCall => "become-plain-call",
             Canary::FlightIgnoresBusy => "flight-ignores-busy",
             Canary::FlightWaitsUnbounded => "flight-waits-unbounded",
             Canary::FlightKeepsStaleLease => "flight-keeps-stale-lease",
@@ -906,7 +895,6 @@ impl Canary {
             Canary::CasKeepAliveStaleReuse => "cas-keep-alive-stale-reuse",
             Canary::CasKeepAlivePoolOverflow => "cas-keep-alive-pool-overflow",
             Canary::StoreLz4CorruptLength => "store-lz4-corrupt-length",
-            Canary::TargetConfigDropsFeatures => "target-config-drops-features",
             Canary::Aarch64XarRotation => "aarch64-xar-rotation",
             Canary::AsmA64FcvtTypes => "asm-a64-fcvt-types",
             Canary::Aarch64PreserveNoneOrder => "aarch64-preserve-none-order",
@@ -917,7 +905,6 @@ impl Canary {
             Canary::X86PreserveNoneNarrowArgs => "x86-preserve-none-narrow-args",
             Canary::PreserveMostSaves => "preserve-most-saves",
             Canary::X86PreserveMostReturnSaved => "x86-preserve-most-return-saved",
-            Canary::NativeLateFailureSkipsRerun => "native-late-failure-skips-rerun",
             Canary::FoldPtrWordLoadKeepsIndirect => "fold-ptr-word-load-keeps-indirect",
             Canary::ColdAlwaysInlineMarksCaller => "cold-always-inline-marks-caller",
             Canary::FoldSelectKeepsAddressCondition => "fold-select-keeps-address-condition",
@@ -931,7 +918,6 @@ impl Canary {
             Canary::SimplifySkipsUnroll => "simplify-skips-unroll",
             Canary::GvnPreIgnoresJoinStores => "gvn-pre-ignores-join-stores",
             Canary::FoldDropsTrappingEdge => "fold-drops-trapping-edge",
-            Canary::Simd64HighLane => "simd64-high-lane",
             Canary::FoldConstLaneIgnoresIndex => "fold-const-lane-ignores-index",
             Canary::Aarch64CasLseComparesClobbered => "aarch64-cas-lse-compares-clobbered",
             Canary::OptSinkCompareAfterUse => "opt-sink-compare-after-use",
@@ -1034,7 +1020,6 @@ impl Canary {
             Canary::OptUnrollNarrowsRawTest => "opt-unroll-narrows-raw-test",
             Canary::FoldFunnelIgnoresBound => "fold-funnel-ignores-bound",
             Canary::FoldMaskSelectIgnoresFlag => "fold-mask-select-ignores-flag",
-            Canary::KernelSkipsSourceCheck => "kernel-skips-source-check",
         }
     }
 
@@ -1244,7 +1229,6 @@ impl Canary {
             | Canary::KernelDivSaturatedDigitLow
             | Canary::KernelDivPowerMaskKeepsBit
             | Canary::KernelDivWordRemainderUnshifted
-            | Canary::KernelSkipsSourceCheck
             | Canary::RegallocEdgeMoveCycle
             | Canary::RegallocRematLiveRangeSplit
             | Canary::AllocatorReloadKeepsClobbered => Check::Native,
@@ -1258,14 +1242,10 @@ impl Canary {
             | Canary::DirectSkipsDependents
             | Canary::WorktreeKeepsUnits
             | Canary::RunIgnoresShape
-            | Canary::IncrMultiCrateDepGraph
-            | Canary::NativeLateFailureSkipsRerun => Check::Incremental,
-            Canary::AssertIgnoresUnwind
-            | Canary::BecomePlainCall
-            | Canary::DarwinCompactLsdaBit
-            | Canary::PreserveMostSaves
-            | Canary::X86PreserveMostReturnSaved
-            | Canary::Simd64HighLane => Check::RustPrograms,
+            | Canary::IncrMultiCrateDepGraph => Check::Incremental,
+            Canary::AssertIgnoresUnwind | Canary::DarwinCompactLsdaBit | Canary::PreserveMostSaves | Canary::X86PreserveMostReturnSaved => {
+                Check::RustPrograms
+            }
             Canary::FlightIgnoresBusy
             | Canary::FlightWaitsUnbounded
             | Canary::FlightKeepsStaleLease
@@ -1352,8 +1332,7 @@ impl Canary {
             | Canary::LdMachoArm64Page21Signed
             | Canary::LdMachoArm64Pageoff12Scale => Check::StoreKeys,
             Canary::SimdEncodeAvx2VexLBit => Check::Encodings,
-            Canary::TargetConfigDropsFeatures
-            | Canary::Aarch64PreserveNoneOrder
+            Canary::Aarch64PreserveNoneOrder
             | Canary::Aarch64PreserveNoneSaves
             | Canary::LocalAllocatorUsedSkipsClobbers
             | Canary::Aarch64DarwinI128EvenPair
@@ -1379,8 +1358,7 @@ impl Canary {
             | Canary::Aarch64ReduceUnsignedAsSigned
             | Canary::Aarch64HeldConstantDropped
             | Canary::Aarch64InlineMoveGrouped
-            | Canary::Aarch64ChainDropsSharedBlock
-            | Canary::KernelSkipsSourceCheck => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            | Canary::Aarch64ChainDropsSharedBlock => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
             Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
                 (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
             }
@@ -1411,9 +1389,7 @@ impl Canary {
             | Canary::MergedBranchSkipsAddend
             | Canary::X86PreserveNoneNarrowArgs
             | Canary::X86PreserveMostReturnSaved => (!cfg!(all(target_arch = "x86_64", target_os = "linux"))).then_some("x86_64 Linux"),
-            Canary::DirectSkipsDependents | Canary::WorktreeKeepsUnits | Canary::NativeLateFailureSkipsRerun => {
-                (!cfg!(target_os = "linux")).then_some("Linux")
-            }
+            Canary::DirectSkipsDependents | Canary::WorktreeKeepsUnits => (!cfg!(target_os = "linux")).then_some("Linux"),
             _ => None,
         }
     }

@@ -879,6 +879,17 @@ impl Library {
                 .find_map(|krate| exact(krate, ""))
                 .or_else(|| exact("crate", "")),
             Some(krate) => exact(krate, module)
+                .or_else(|| {
+                    if module.is_empty() {
+                        None
+                    } else {
+                        let suffix = format!("::{module}");
+                        indices
+                            .iter()
+                            .map(|&idx| &self.macros[idx])
+                            .find(|candidate| candidate.krate == krate && candidate.module.ends_with(&suffix))
+                    }
+                })
                 .or_else(|| exact(krate, ""))
                 .or_else(|| {
                     indices
@@ -1145,10 +1156,11 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
         "option_env" | "env" => {
             let parts = split_commas(input, end);
             let (start, stop) = *parts.first()?;
-            if stop != start + 1 {
-                return None;
-            }
-            let key = crate::builtin::unescape(&input.tok(start).text)?;
+            let key = if stop == start + 1 {
+                crate::builtin::unescape(&input.tok(start).text)?
+            } else {
+                eager_literal(input, start, stop, context, scratch)?
+            };
             let value = context
                 .options
                 .env?
@@ -1168,15 +1180,19 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
             out.extend(text_toks(") }", edition));
             Some(out)
         }
-        "include_str" | "include_bytes" => {
+        "include" | "include_str" | "include_bytes" => {
             let parts = split_commas(input, end);
             let (start, stop) = *parts.first()?;
-            if stop != start + 1 {
-                return None;
-            }
-            let relative = crate::builtin::unescape(&input.tok(start).text)?;
+            let relative = if stop == start + 1 {
+                crate::builtin::unescape(&input.tok(start).text)?
+            } else {
+                eager_literal(input, start, stop, context, scratch)?
+            };
             let bytes = (context.options.read?)(&relative)?;
-            if name == "include_str" {
+            if name == "include" {
+                let included = std::str::from_utf8(&bytes).ok()?;
+                Some(text_toks(included, edition))
+            } else if name == "include_str" {
                 text(&crate::builtin::string_literal(std::str::from_utf8(&bytes).ok()?))
             } else {
                 let mut literal = String::from("b\"");
@@ -1297,7 +1313,10 @@ fn eager_literal(input: &Input, start: usize, end: usize, context: &BuiltinConte
         return None;
     }
     let name = input.tok(at).text;
-    if !matches!(name.as_str(), "concat" | "stringify" | "line" | "column" | "file" | "module_path") {
+    if !matches!(
+        name.as_str(),
+        "concat" | "stringify" | "line" | "column" | "file" | "module_path" | "env"
+    ) {
         return None;
     }
     let open = at + 2;
@@ -1622,6 +1641,13 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                     })
                 } else if segments.len() == 1 {
                     options.library.and_then(|library| library.find(None, "", name))
+                } else if matches!(segments[0], "super" | "self") {
+                    let mut start = 1;
+                    while start + 1 < segments.len() && matches!(segments[start], "super" | "self") {
+                        start += 1;
+                    }
+                    let rel_mod = segments[start..segments.len() - 1].join("::");
+                    options.library.and_then(|library| library.find(Some("crate"), &rel_mod, name))
                 } else if options.library.is_some_and(|library| library.has_crate(segments[0])) {
                     options
                         .library
@@ -2047,6 +2073,17 @@ fn imported_macro(imports: &[(String, Vec<String>)], scopes: &[u32], enclosing: 
     let visible = |at: usize| enclosing.contains(&scopes[at]);
     for (at, (local, path)) in imports.iter().enumerate() {
         if local == name && path.len() >= 2 && visible(at) {
+            if matches!(path[0].as_str(), "super" | "self") {
+                let mut start = 1;
+                while start + 1 < path.len() && matches!(path[start].as_str(), "super" | "self") {
+                    start += 1;
+                }
+                return Some((
+                    "crate".to_string(),
+                    path[start..path.len() - 1].join("::"),
+                    path[path.len() - 1].clone(),
+                ));
+            }
             let krate = if path[0].is_empty() {
                 path.get(1)?.clone()
             } else {
@@ -2057,6 +2094,13 @@ fn imported_macro(imports: &[(String, Vec<String>)], scopes: &[u32], enclosing: 
     }
     for (at, (local, path)) in imports.iter().enumerate() {
         if local == "*" && !path.is_empty() && visible(at) && !armed(Canary::SyntaxMacroGlobImportIgnored) {
+            if matches!(path[0].as_str(), "super" | "self") {
+                let mut start = 1;
+                while start < path.len() && matches!(path[start].as_str(), "super" | "self") {
+                    start += 1;
+                }
+                return Some(("crate".to_string(), path[start..].join("::"), name.to_string()));
+            }
             return Some((path[0].clone(), path[1..].join("::"), name.to_string()));
         }
     }

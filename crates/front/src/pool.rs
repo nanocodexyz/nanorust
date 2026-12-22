@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub const WORKERS_MAX: usize = 128;
-pub const WORKER_STACK_BYTES_MAX: usize = 16 * 1024 * 1024;
+pub const WORKER_STACK_BYTES_MAX: usize = 32 * 1024 * 1024;
 pub const SPIN_ITERS_MAX: usize = 64;
 pub const MIN_ITEMS_PER_WORKER_PARSE: usize = 2;
-pub const MIN_ITEMS_PER_WORKER_CHECK: usize = 8;
-pub const MIN_ITEMS_PER_WORKER_LOWER: usize = 8;
+pub const MIN_ITEMS_PER_WORKER_CHECK: usize = 4;
+pub const MIN_ITEMS_PER_WORKER_LOWER: usize = 4;
 pub const MIN_ITEMS_PER_WORKER_MONO: usize = 2;
 pub const MIN_ITEMS_PER_WORKER_VERIFY: usize = 16;
 pub const MIN_ITEMS_PER_WORKER_GRAPH: usize = 1;
@@ -265,7 +265,6 @@ fn worker_loop(worker_idx: usize, slot: Arc<WorkerSlot>, shared: Arc<SharedJob>)
             let _dg = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
             shared.done_cvar.notify_one();
         }
-        crate::program::gc_retired_lower_sessions_fast();
     }
 }
 

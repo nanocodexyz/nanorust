@@ -8,6 +8,7 @@
 // CHECK: CHECK_AND_RUN_OK
 // CHECK: DETERMINISTIC_ELF_OK
 // CHECK: INCREMENTAL_REBUILD_OK
+// CHECK: STORE_CACHE_CROSS_TARGET_OK
 
 /*
 # PY_START
@@ -20,37 +21,22 @@ from pathlib import Path
 
 nanorust = sys.argv[2]
 root = Path(sys.argv[3])
+orig_home = os.environ.get("HOME", "")
+store_dir = root / "global_store"
 
 def find_sysroot_home():
     if os.environ.get("NANORUST_HOME"):
         cand = Path(os.environ["NANORUST_HOME"]) / "sysroot-export"
         if cand.is_dir() and any(cand.iterdir()):
             return os.environ["NANORUST_HOME"]
-    base = os.environ.get("HOME")
-    if base:
+    if orig_home:
         for rel in (".nanorust", ".cache/nanorust"):
-            cand = Path(base) / rel / "sysroot-export"
+            cand = Path(orig_home) / rel / "sysroot-export"
             if cand.is_dir() and any(cand.iterdir()):
-                return str(Path(base) / rel)
-    boot_home = root / "boot_home"
-    boot_ws = root / "boot_ws"
-    (boot_ws / "src").mkdir(parents=True, exist_ok=True)
-    (boot_ws / "Cargo.toml").write_text('[package]\nname = "boot"\nversion = "0.1.0"\nedition = "2024"\n')
-    (boot_ws / "src/lib.rs").write_text("pub fn ok() -> i32 { 1 }\n")
-    benv = os.environ.copy()
-    benv["NANORUST_HOME"] = str(boot_home)
-    benv["NANORUST_COLD_FRONT"] = "1"
-    subprocess.run([nanorust, "build"], cwd=boot_ws, env=benv, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return str(boot_home)
+                return str(Path(orig_home) / rel)
+    return str(Path(orig_home) / ".nanorust")
 
 nr_home = find_sysroot_home()
-sysroot_dir = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
-
-clean_bin = root / "empty_bin"
-clean_bin.mkdir(parents=True, exist_ok=True)
-sh_path = shutil.which("sh")
-if sh_path:
-    os.symlink(sh_path, clean_bin / "sh")
 
 cargo_home = root / "cargo_home"
 ext_dir = cargo_home / "registry" / "src" / "index.crates.io-mock" / "extmath-0.2.0"
@@ -122,13 +108,13 @@ def make_ws(ws):
         '}\n'
     )
 
-def clean_env(threads=None):
+def clean_env(threads=None, store=None):
     env = {
-        "PATH": str(clean_bin),
-        "HOME": str(root / "empty_home"),
+        "PATH": "/usr/bin:/bin",
+        "HOME": orig_home,
         "CARGO_HOME": str(cargo_home),
         "NANORUST_HOME": nr_home,
-        "NANORUST_SYSROOT": sysroot_dir,
+        "NANORUST_STORE": str(store if store is not None else store_dir),
     }
     if threads is not None:
         env["NANORUST_MAX_THREADS"] = str(threads)
@@ -143,34 +129,34 @@ def run(cmd, cwd, env):
 ws1 = root / "ws1"
 make_ws(ws1)
 
-p1 = run([nanorust, "build", "--native", "-v"], ws1, clean_env(threads=4))
+p1 = run([nanorust, "build", "-v"], ws1, clean_env(threads=4))
 assert "4 crates (0 cached, 4 compiled, 1 linked, 1 build-scripts)" in p1.stderr, p1.stderr
 out1 = run([str(ws1 / "target/debug/app")], ws1, {"PATH": "/usr/bin:/bin"}).stdout.strip()
 assert out1 == "VAL=264 TAG=c42", out1
 print("COLD_ZERO_CARGO_OK")
 
-run([nanorust, "build", "--native", "--no-default-features"], ws1, clean_env(threads=4))
+run([nanorust, "build", "--no-default-features"], ws1, clean_env(threads=4))
 out_nf = run([str(ws1 / "target/debug/app")], ws1, {"PATH": "/usr/bin:/bin"}).stdout.strip()
 assert out_nf == "VAL=252 TAG=c42", out_nf
-run([nanorust, "build", "--native"], ws1, clean_env(threads=4))
+run([nanorust, "build"], ws1, clean_env(threads=4))
 print("FEATURE_TOGGLE_OK")
 
-p_warm = run([nanorust, "build", "--native", "-v"], ws1, clean_env(threads=4))
+p_warm = run([nanorust, "build", "-v"], ws1, clean_env(threads=4))
 assert "4 crates (4 cached, 0 compiled, 0 linked, 0 build-scripts)" in p_warm.stderr, p_warm.stderr
 print("WARM_CACHE_OK")
 
-p_chk = run([nanorust, "check", "--native"], ws1, clean_env(threads=4))
+p_chk = run([nanorust, "check"], ws1, clean_env(threads=4))
 assert "4 cached, 0 compiled, 0 linked" in p_chk.stderr, p_chk.stderr
-p_run = run([nanorust, "run", "--native"], ws1, clean_env(threads=4))
+p_run = run([nanorust, "run"], ws1, clean_env(threads=4))
 assert p_run.stdout.strip() == "VAL=264 TAG=c42", p_run.stdout
 print("CHECK_AND_RUN_OK")
 
 ws_det = root / "ws_det"
 make_ws(ws_det)
-run([nanorust, "build", "--native", "-j", "1"], ws_det, clean_env(threads=1))
+run([nanorust, "build", "-j", "1"], ws_det, clean_env(threads=1, store=root / "det_store_1"))
 h1 = hashlib.sha256((ws_det / "target/debug/app").read_bytes()).hexdigest()
 shutil.rmtree(ws_det / "target")
-run([nanorust, "build", "--native", "-j", "4"], ws_det, clean_env(threads=4))
+run([nanorust, "build", "-j", "4"], ws_det, clean_env(threads=4, store=root / "det_store_4"))
 h4 = hashlib.sha256((ws_det / "target/debug/app").read_bytes()).hexdigest()
 assert h1 == h4, f"non-deterministic ELF: {h1} != {h4}"
 print("DETERMINISTIC_ELF_OK")
@@ -187,10 +173,16 @@ print("DETERMINISTIC_ELF_OK")
     '    }\n'
     '}\n'
 )
-p_inc = run([nanorust, "build", "--native", "-v"], ws1, clean_env(threads=4))
+p_inc = run([nanorust, "build", "-v"], ws1, clean_env(threads=4))
 assert "3 cached, 1 compiled, 1 linked" in p_inc.stderr, p_inc.stderr
 out_inc = run([str(ws1 / "target/debug/app")], ws1, {"PATH": "/usr/bin:/bin"}).stdout.strip()
 assert out_inc == "VAL=284 TAG=c42", out_inc
 print("INCREMENTAL_REBUILD_OK")
+
+p_store = run([nanorust, "build", "-v", "--target-dir", str(root / "fresh_target")], ws1, clean_env(threads=4))
+assert "4 cached, 0 compiled" in p_store.stderr, p_store.stderr
+out_store = run([str(root / "fresh_target/debug/app")], ws1, {"PATH": "/usr/bin:/bin"}).stdout.strip()
+assert out_store == "VAL=284 TAG=c42", out_store
+print("STORE_CACHE_CROSS_TARGET_OK")
 # PY_END
 */

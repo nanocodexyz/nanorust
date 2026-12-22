@@ -103,7 +103,6 @@ pub struct Toolchain {
 }
 
 const MAIN_OPENING: &str = "fn main() {";
-const DELEGATE_LLVM_ENV: &str = "NANORUST_DELEGATE_LLVM";
 const EARLIER_STATEMENT: &str = r#"println!("nanorust-ld earlier version");"#;
 
 const SLOT_READ: &str = r#"if let Some(text) = std::hint::black_box(&NANORUST_LD_SLOT).0 { println!("{text}"); } NANORUST_LD_TLS.with(|cell| cell.set(std::hint::black_box(cell.get()) + 1));"#;
@@ -165,10 +164,7 @@ impl Toolchain {
                 Path::new(&sysroot).join("bin").join("rustc")
             }
         };
-        let nanorust = nanorust.or_else(|| {
-            let default = default_plugin();
-            default.exists().then(|| std::fs::canonicalize(&default).unwrap_or(default))
-        });
+        let nanorust = nanorust.filter(|path| path.exists());
         let sysroot = rustc.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
         let aarch64 = sysroot.join("lib/rustlib").join(AARCH64_TARGET).exists()
             && Command::new(AARCH64_LINKER)
@@ -253,20 +249,7 @@ impl Toolchain {
     }
 
     fn invoke(&self, backend: Backend, optimize: bool, build: &Build, dir: &Path, arguments: &[&str]) -> Result<(), CompileError> {
-        self.invoke_with(backend, optimize, build, dir, arguments, &[])
-    }
-
-    fn invoke_with(
-        &self,
-        backend: Backend,
-        optimize: bool,
-        build: &Build,
-        dir: &Path,
-        arguments: &[&str],
-        env: &[(&str, &str)],
-    ) -> Result<(), CompileError> {
         let mut command = Command::new(&self.rustc);
-        command.envs(env.iter().copied());
         command
             .current_dir(dir)
             .args(["--edition", "2024", "--cap-lints", "allow"])
@@ -371,103 +354,37 @@ impl Toolchain {
     }
 
     pub fn compile_split(&self, split: Split, dir: &Path, library: &str, binary: &str, build: &Build) -> Result<PathBuf, CompileError> {
-        self.compile_split_named(split, dir, "genlib", library, binary, build)
-    }
-
-    pub fn compile_split_named(
-        &self,
-        split: Split,
-        dir: &Path,
-        crate_name: &str,
-        library: &str,
-        binary: &str,
-        build: &Build,
-    ) -> Result<PathBuf, CompileError> {
         let dir = dir.join(split.name());
         std::fs::create_dir_all(&dir).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
         std::fs::write(dir.join("gen.rs"), self.mutated(split.library, split.optimize, library))
             .map_err(|error| CompileError::Failed(format!("write: {error}")))?;
         std::fs::write(dir.join("main.rs"), self.mutated(split.binary, split.optimize, binary))
             .map_err(|error| CompileError::Failed(format!("write: {error}")))?;
-        let rlib = format!("lib{crate_name}.rlib");
         self.invoke(
             split.library,
             split.optimize,
             build,
             &dir,
-            &["--crate-type", "lib", "--crate-name", crate_name, "-o", &rlib, "gen.rs"],
+            &["--crate-type", "lib", "--crate-name", "genlib", "-o", "libgenlib.rlib", "gen.rs"],
         )?;
-        let extern_arg = format!("{crate_name}={rlib}");
         self.invoke(
             split.binary,
             split.optimize,
             build,
             &dir,
-            &["--crate-name", "main", "--extern", &extern_arg, "-L", ".", "-o", "main", "main.rs"],
+            &[
+                "--crate-name",
+                "main",
+                "--extern",
+                "genlib=libgenlib.rlib",
+                "-L",
+                ".",
+                "-o",
+                "main",
+                "main.rs",
+            ],
         )?;
         Ok(dir.join("main"))
-    }
-
-    pub fn fallback_hashes(
-        &self,
-        dir: &Path,
-        library: &str,
-        optimize: bool,
-        build: &Build,
-    ) -> Result<Vec<(Backend, String, String)>, CompileError> {
-        let mut backends = vec![Backend::Nanorust];
-        if self.aarch64 {
-            backends.push(Backend::NanorustAarch64);
-        }
-        let mut found = Vec::new();
-        for backend in backends {
-            let dir = dir.join("fallback-hash").join(backend.short());
-            std::fs::create_dir_all(&dir).map_err(|error| CompileError::Failed(format!("mkdir: {error}")))?;
-            std::fs::write(dir.join("gen.rs"), library).map_err(|error| CompileError::Failed(format!("write: {error}")))?;
-            let mut hashes = Vec::new();
-            for (output, env) in [
-                ("libgenlib-nanorust.rmeta", &[][..]),
-                ("libgenlib-llvm.rmeta", &[(DELEGATE_LLVM_ENV, "1")][..]),
-            ] {
-                let _ = std::fs::remove_dir_all(dir.join("incremental"));
-                self.invoke_with(
-                    backend,
-                    optimize,
-                    build,
-                    &dir,
-                    &[
-                        "--crate-type",
-                        "lib",
-                        "--crate-name",
-                        "genlib",
-                        "--emit=metadata",
-                        "-o",
-                        output,
-                        "gen.rs",
-                    ],
-                    env,
-                )?;
-                hashes.push(self.crate_hash(&dir.join(output))?);
-            }
-            let llvm = hashes.pop().expect("two hashes");
-            let nanorust = hashes.pop().expect("two hashes");
-            found.push((backend, nanorust, llvm));
-        }
-        Ok(found)
-    }
-
-    fn crate_hash(&self, metadata: &Path) -> Result<String, CompileError> {
-        let output = Command::new(&self.rustc)
-            .arg("-Zls=root")
-            .arg(metadata)
-            .output()
-            .map_err(|error| CompileError::Failed(format!("rustc -Zls: {error}")))?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        text.lines()
-            .find_map(|line| line.strip_prefix("hash "))
-            .and_then(|rest| rest.split_whitespace().next())
-            .map(str::to_string)
-            .ok_or_else(|| CompileError::Failed(format!("no crate hash in rustc -Zls=root {}", metadata.display())))
     }
 
     pub fn run(&self, binary: &Path, timeout: Duration) -> Result<Outcome, String> {
@@ -849,8 +766,4 @@ pub fn verify_jit_hotpatch(verbose: bool) -> Result<(), String> {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub fn verify_jit_hotpatch(_verbose: bool) -> Result<(), String> {
     Ok(())
-}
-
-pub fn default_plugin() -> PathBuf {
-    PathBuf::from(format!("target/release/librustc_codegen_nanorust{}", std::env::consts::DLL_SUFFIX))
 }

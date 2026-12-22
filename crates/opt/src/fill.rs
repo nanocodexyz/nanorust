@@ -142,7 +142,11 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, header: Bl
     }
     let ty = body.value_type(value);
     let stride = ty.bytes();
-    if !ty.is_int() || ty == Type::Ptr || !matches!(stride, 1 | 2 | 4 | 8) || !outside(&blocks, body, inst_block, value) {
+    if !ty.is_int()
+        || ty == Type::Ptr
+        || !matches!(stride, 1 | 2 | 4 | 8)
+        || (!outside(&blocks, body, inst_block, value) && iconst_of(body, value).is_none())
+    {
         return None;
     }
     let (base, scaled) = match def_data(body, addr)? {
@@ -299,7 +303,11 @@ fn find_single(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, hea
     }
     let ty = body.value_type(value);
     let stride = ty.bytes();
-    if !ty.is_int() || ty == Type::Ptr || !matches!(stride, 1 | 2 | 4 | 8) || !outside(&blocks, body, inst_block, value) {
+    if !ty.is_int()
+        || ty == Type::Ptr
+        || !matches!(stride, 1 | 2 | 4 | 8)
+        || (!outside(&blocks, body, inst_block, value) && iconst_of(body, value).is_none())
+    {
         return None;
     }
     let (base, scaled) = match def_data(body, addr)? {
@@ -611,7 +619,7 @@ fn apply_memset(body: &mut Body, fill: &Fill, fill_byte: Option<u8>) {
 
 fn apply(body: &mut Body, fill: &Fill) {
     if fill.stride == 1 {
-        apply_memset(body, fill, None);
+        apply_memset(body, fill, uniform_fill_byte(body, fill.value, 1));
         return;
     }
     if let Some(byte) = uniform_fill_byte(body, fill.value, fill.stride) {
@@ -627,7 +635,13 @@ fn apply(body: &mut Body, fill: &Fill) {
     let per_vector = u128::from(VECTOR_BYTES / fill.stride);
     let step = if armed(Canary::OptFill) { per_vector + 1 } else { per_vector };
     let term = body.blocks[fill.pre].insts.pop().expect("preheader terminator");
-    let splat = value_of(body, fill.pre, InstData::Splat { lanes, arg: fill.value }, Type::V128);
+    let splat_arg = if let Some(imm) = iconst_of(body, fill.value) {
+        let ty = body.value_type(fill.value);
+        value_of(body, fill.pre, InstData::Iconst { ty, imm: imm & ty.mask() }, ty)
+    } else {
+        fill.value
+    };
+    let splat = value_of(body, fill.pre, InstData::Splat { lanes, arg: splat_arg }, Type::V128);
     let bound = if let Some(imm) = fill.bound_const {
         value_of(body, fill.pre, InstData::Iconst { ty: Type::I64, imm }, Type::I64)
     } else {

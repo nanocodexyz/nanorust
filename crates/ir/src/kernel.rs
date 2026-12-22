@@ -1,8 +1,6 @@
 use crate::types::{Type, named_enum};
 use nanorust_kernels::u256;
 
-pub const KERNEL_SOURCE: &str = include_str!("../../kernels/src/u256.rs");
-
 named_enum!(Kernel {
     U256Add = "u256.add",
     U256Sub = "u256.sub",

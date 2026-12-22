@@ -1,13 +1,13 @@
 use crate::config::Config;
-use nanorust::invocation;
+use crate::store::Store;
 use nanorust::sha256::Sha256 as Hasher;
 use nanorust_export::{Builder as NrxBuilder, S as NrxS, schema as nrx_schema};
 use nanorust_front::collect::SourceFile;
 use nanorust_front::lower::{cold_fn_symbol, fn_abi};
 use nanorust_front::macros::MacroEnv;
 use nanorust_front::program::{
-    ColdConfig, ColdProgram, SharedBaseDeps, SharedDepRecord, build_crate_with_deps_timed, build_crate_with_shared_deps_timed,
-    expand_file_with_library, max_threads, parse_file,
+    ColdConfig, ColdProgram, LazyConfig, SharedBaseDeps, SharedDepRecord, build_crate_with_deps_timed_aliases,
+    build_crate_with_deps_timed_cached_lazy, build_crate_with_shared_deps_timed_lazy, expand_file_with_library, max_threads, parse_file,
 };
 use nanorust_front::ty::{K as FrontK, Ty as FrontTy};
 use nanorust_front::world::{
@@ -27,8 +27,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Instant, UNIX_EPOCH};
 
-const MAX_FEATURE_ROUNDS: usize = 64;
-const MAX_GRAPH_NODES: usize = 2048;
+const MAX_FEATURE_ROUNDS: usize = 128;
+const MAX_GRAPH_NODES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NativeAction {
@@ -63,29 +63,10 @@ pub(crate) struct NativeOpts {
     pub(crate) quiet: bool,
     pub(crate) standalone: bool,
     pub(crate) jit: bool,
-    pub(crate) daemon: bool,
-    pub(crate) socket: Option<PathBuf>,
     pub(crate) test_list: bool,
     pub(crate) test_ignored: bool,
     pub(crate) test_filters: Vec<String>,
     pub(crate) run_args: Vec<String>,
-}
-
-pub(crate) struct DaemonFastSingleMeta {
-    pub(crate) root_file: PathBuf,
-    pub(crate) suite_name: String,
-    pub(crate) edition: Edition,
-    pub(crate) is_bin: bool,
-    pub(crate) dep_objs: Vec<Vec<u8>>,
-}
-
-pub(crate) struct DaemonCompilePlan {
-    pub(crate) suites: Vec<Vec<Vec<u8>>>,
-    pub(crate) watched: Vec<(PathBuf, bool)>,
-    pub(crate) suites_count: u32,
-    pub(crate) tests_count: u32,
-    pub(crate) list_stdout: Option<String>,
-    pub(crate) fast_single: Option<DaemonFastSingleMeta>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -93,11 +74,22 @@ struct DepSpec {
     dep_key: String,
     package: Option<String>,
     path: Option<String>,
+    resolved_path: Option<PathBuf>,
     version: Option<String>,
+    git: Option<String>,
+    rev: Option<String>,
+    branch: Option<String>,
+    tag: Option<String>,
     workspace: bool,
     optional: bool,
-    default_features: bool,
+    default_features: Option<bool>,
     features: Vec<String>,
+}
+
+impl DepSpec {
+    fn effective_default_features(&self) -> bool {
+        self.default_features.unwrap_or(true)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -106,7 +98,7 @@ struct BinTarget {
     path: PathBuf,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct PackageManifest {
     name: String,
     version: String,
@@ -115,21 +107,62 @@ struct PackageManifest {
     version_workspace: bool,
     build_script: Option<String>,
     build_disabled: bool,
+    links: Option<String>,
     lib_name: Option<String>,
     lib_path: Option<String>,
+    lib_proc_macro: bool,
+    has_lib_table: bool,
+    autolib: bool,
+    autobins: bool,
     bins: Vec<(String, String)>,
     deps: Vec<DepSpec>,
     build_deps: Vec<DepSpec>,
     features: BTreeMap<String, Vec<String>>,
 }
 
+impl Default for PackageManifest {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            version: String::new(),
+            edition: None,
+            edition_workspace: false,
+            version_workspace: false,
+            build_script: None,
+            build_disabled: false,
+            links: None,
+            lib_name: None,
+            lib_path: None,
+            lib_proc_macro: false,
+            has_lib_table: false,
+            autolib: true,
+            autobins: true,
+            bins: Vec::new(),
+            deps: Vec::new(),
+            build_deps: Vec::new(),
+            features: BTreeMap::new(),
+        }
+    }
+}
+
+impl PackageManifest {
+    fn needs_workspace(&self) -> bool {
+        self.edition_workspace
+            || self.version_workspace
+            || self.deps.iter().any(|d| d.workspace)
+            || self.build_deps.iter().any(|d| d.workspace)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct WorkspaceManifest {
     members: Vec<String>,
+    default_members: Vec<String>,
     exclude: Vec<String>,
     edition: Option<Edition>,
     version: Option<String>,
     deps: BTreeMap<String, DepSpec>,
+    patches: BTreeMap<String, BTreeMap<String, DepSpec>>,
     has_workspace: bool,
 }
 
@@ -149,11 +182,14 @@ struct ResolvedPackage {
     dir: PathBuf,
     manifest_path: PathBuf,
     lib_target: Option<(String, PathBuf)>,
+    is_proc_macro: bool,
     bin_targets: Vec<BinTarget>,
     build_script: Option<PathBuf>,
+    links: Option<String>,
     deps: Vec<DepSpec>,
     build_deps: Vec<DepSpec>,
     features_table: BTreeMap<String, Vec<String>>,
+    explicit_dep_features: BTreeSet<String>,
     is_workspace_member: bool,
 }
 
@@ -168,6 +204,7 @@ struct DagNode {
     root: PathBuf,
     manifest_dir: PathBuf,
     deps: Vec<usize>,
+    dep_aliases: BTreeMap<String, String>,
     active_features: BTreeSet<String>,
     extra_cfgs: Vec<(String, Option<String>)>,
     extra_env: BTreeMap<String, String>,
@@ -175,10 +212,21 @@ struct DagNode {
     link_search: Vec<PathBuf>,
 }
 
+struct ResolvedGraph {
+    ws_root: PathBuf,
+    packages: Vec<ResolvedPackage>,
+    selected_roots: Vec<usize>,
+    visited_list: Vec<usize>,
+    pkg_features: Vec<BTreeSet<String>>,
+    resolved_edges: Vec<Vec<(String, usize)>>,
+    resolved_build_edges: Vec<Vec<(String, usize)>>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct BuildScriptResult {
     cfgs: Vec<(String, Option<String>)>,
     envs: BTreeMap<String, String>,
+    metadata: BTreeMap<String, String>,
     link_libs: Vec<String>,
     link_search: Vec<PathBuf>,
     ran: bool,
@@ -201,6 +249,11 @@ struct NodeError {
     message: String,
 }
 
+struct SysrootSymMap {
+    exact: HashSet<String>,
+    by_canon: HashMap<String, String>,
+}
+
 struct SysrootPaths {
     standalone: bool,
     lib_dir: PathBuf,
@@ -210,6 +263,9 @@ struct SysrootPaths {
     shared_base: OnceLock<Result<SharedBaseDeps, String>>,
     alloc_prefix: Option<String>,
     catch_unwind_cleanup: Option<String>,
+    needs_remap: bool,
+    home: PathBuf,
+    sym_map: OnceLock<SysrootSymMap>,
 }
 
 impl SysrootPaths {
@@ -241,20 +297,32 @@ impl SysrootPaths {
             Err(err) => Err(err.clone()),
         }
     }
+
+    fn remap_module_imports(&self, module: &mut nanorust_ir::Module) {
+        if self.standalone || !self.needs_remap {
+            return;
+        }
+        let map = self.sym_map.get_or_init(|| load_or_build_sysroot_sym_map(&self.rlibs, &self.home));
+        for func in &mut module.funcs {
+            if func.body.is_none() && func.name.starts_with("_R") && !map.exact.contains(&func.name) {
+                let c = canonicalize_v0_sym(&func.name);
+                if let Some(mapped) = map.by_canon.get(&c) {
+                    func.name = mapped.clone();
+                }
+            }
+        }
+        for data in &mut module.datas {
+            if data.init.is_none() && data.name.starts_with("_R") && !map.exact.contains(&data.name) {
+                let c = canonicalize_v0_sym(&data.name);
+                if let Some(mapped) = map.by_canon.get(&c) {
+                    data.name = mapped.clone();
+                }
+            }
+        }
+    }
 }
 
 pub fn run(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool, force_jit: bool) -> i32 {
-    run_ext(
-        subcommand,
-        args,
-        cwd,
-        force_standalone,
-        force_jit,
-        crate::config::env_flag("NANORUST_JIT_DAEMON"),
-    )
-}
-
-pub fn run_ext(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool, force_jit: bool, force_daemon: bool) -> i32 {
     let started = Instant::now();
     let action = match subcommand {
         "build" | "b" => NativeAction::Build,
@@ -262,33 +330,27 @@ pub fn run_ext(subcommand: &str, args: &[String], cwd: &Path, force_standalone: 
         "run" | "r" => NativeAction::Run,
         "test" | "t" => NativeAction::Test,
         other => {
-            eprintln!("nanorust --native: unsupported subcommand '{other}' (supported: build, check, run, test)");
+            eprintln!("nanorust: unsupported subcommand '{other}' (supported: build, check, run, test)");
             return 2;
         }
     };
-    let opts = match parse_opts(action, args, force_standalone, force_jit, force_daemon) {
+    let opts = match parse_opts(action, args, force_standalone, force_jit) {
         Ok(o) => o,
         Err(err) => {
-            eprintln!("nanorust --native: {err}");
+            eprintln!("nanorust: {err}");
             return 2;
         }
     };
     match execute(&opts, cwd, started) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("nanorust --native: {err}");
+            eprintln!("nanorust: {err}");
             1
         }
     }
 }
 
-fn parse_opts(
-    action: NativeAction,
-    args: &[String],
-    force_standalone: bool,
-    force_jit: bool,
-    force_daemon: bool,
-) -> Result<NativeOpts, String> {
+fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool, force_jit: bool) -> Result<NativeOpts, String> {
     let mut opts = NativeOpts {
         action,
         manifest_path: None,
@@ -305,10 +367,8 @@ fn parse_opts(
         jobs: max_threads(),
         verbose: false,
         quiet: false,
-        standalone: force_standalone,
-        jit: force_jit,
-        daemon: force_daemon,
-        socket: None,
+        standalone: force_standalone || crate::config::env_flag("NANORUST_STANDALONE"),
+        jit: force_jit || crate::config::env_flag("NANORUST_TEST_JIT"),
         test_list: false,
         test_ignored: false,
         test_filters: Vec::new(),
@@ -403,11 +463,7 @@ fn parse_opts(
             "-q" | "--quiet" => opts.quiet = true,
             "--standalone" => opts.standalone = true,
             "--jit" => opts.jit = true,
-            "--daemon" => opts.daemon = true,
-            "--socket" => {
-                i += 1;
-                opts.socket = Some(PathBuf::from(args.get(i).ok_or("--socket requires a value")?));
-            }
+            "--native" | "--cold-front" | "--lazy" | "--no-store" | "--no-rustc" | "--trace-rustc" | "--all-targets" => {}
             "--list" if action == NativeAction::Test => opts.test_list = true,
             "--ignored" if action == NativeAction::Test => opts.test_ignored = true,
             "--nocapture" | "--no-fail-fast" if action == NativeAction::Test => {}
@@ -423,9 +479,6 @@ fn parse_opts(
             }
             _ if arg.starts_with("--sysroot-nrx=") => {
                 opts.sysroot_nrx = Some(PathBuf::from(&arg["--sysroot-nrx=".len()..]));
-            }
-            _ if arg.starts_with("--socket=") => {
-                opts.socket = Some(PathBuf::from(&arg["--socket=".len()..]));
             }
             _ if arg.starts_with("--package=") => {
                 opts.packages.push(arg["--package=".len()..].to_string());
@@ -450,13 +503,13 @@ fn parse_opts(
                 opts.jobs = parsed.max(1);
             }
             _ if arg.starts_with('-') => {
-                return Err(format!("unsupported flag '{arg}' in --native mode"));
+                return Err(format!("unsupported flag '{arg}'"));
             }
             _ if action == NativeAction::Test => {
                 opts.test_filters.push(arg.to_string());
             }
             _ => {
-                return Err(format!("unexpected argument '{arg}' in --native mode"));
+                return Err(format!("unexpected argument '{arg}'"));
             }
         }
         i += 1;
@@ -464,213 +517,275 @@ fn parse_opts(
     Ok(opts)
 }
 
-fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, String> {
-    if opts.daemon && opts.standalone && opts.jit && matches!(opts.action, NativeAction::Test | NativeAction::Run) {
-        return crate::jit_daemon::run_via_daemon(opts, cwd);
+fn auto_tier_enabled() -> bool {
+    env::var("NANORUST_TIER").as_deref() == Ok("auto")
+}
+
+fn host_target_features() -> u64 {
+    static FEATS: OnceLock<u64> = OnceLock::new();
+    *FEATS.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use nanorust_ir::features;
+            let mut mask = 0u64;
+            if std::arch::is_x86_feature_detected!("sse3") {
+                mask |= features::SSE3;
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                mask |= features::SSSE3;
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                mask |= features::SSE41;
+            }
+            if std::arch::is_x86_feature_detected!("sse4.2") {
+                mask |= features::SSE42;
+            }
+            if std::arch::is_x86_feature_detected!("popcnt") {
+                mask |= features::POPCNT;
+            }
+            if std::arch::is_x86_feature_detected!("avx") {
+                mask |= features::AVX;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                mask |= features::AVX2;
+            }
+            if std::arch::is_x86_feature_detected!("bmi1") {
+                mask |= features::BMI1;
+            }
+            if std::arch::is_x86_feature_detected!("bmi2") {
+                mask |= features::BMI2;
+            }
+            if std::arch::is_x86_feature_detected!("lzcnt") {
+                mask |= features::LZCNT;
+            }
+            if std::arch::is_x86_feature_detected!("sha") {
+                mask |= features::SHA;
+            }
+            if std::arch::is_x86_feature_detected!("aes") {
+                mask |= features::AES;
+            }
+            if std::arch::is_x86_feature_detected!("pclmulqdq") {
+                mask |= features::PCLMULQDQ;
+            }
+            if std::arch::is_x86_feature_detected!("fma") {
+                mask |= features::FMA;
+            }
+            if std::arch::is_x86_feature_detected!("cmpxchg16b") {
+                mask |= features::CX16;
+            }
+            mask
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            nanorust_ir::features::NEON
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            0
+        }
+    })
+}
+
+fn apply_host_target_features(module: &mut nanorust_ir::Module) {
+    let feats = host_target_features();
+    if feats == 0 {
+        return;
     }
+    for func in &mut module.funcs {
+        func.target_features |= feats;
+    }
+}
+
+fn guard_fast_tier_brif_pending(module: &mut nanorust_ir::Module) {
+    if !auto_tier_enabled() {
+        return;
+    }
+    for func in &mut module.funcs {
+        let Some(body) = func.body.as_mut() else {
+            continue;
+        };
+        let n_blocks = body.blocks.len();
+        for bi in 0..n_blocks {
+            let len = body.blocks.raw[bi].insts.len();
+            if len < 2 {
+                continue;
+            }
+            let brif_inst = body.blocks.raw[bi].insts[len - 1];
+            let prev_inst = body.blocks.raw[bi].insts[len - 2];
+            let nanorust_ir::InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } = body.insts[brif_inst]
+            else {
+                continue;
+            };
+            let prev_res = body.inst_results(prev_inst);
+            if prev_res.is_empty() {
+                continue;
+            }
+            let needs_guard = prev_res
+                .iter()
+                .any(|&r| r != cond || body.block_call_args(then_dest).contains(&r) || body.block_call_args(else_dest).contains(&r));
+            if !needs_guard {
+                continue;
+            }
+            let cond_ty = body.value_type(cond);
+            if !matches!(
+                cond_ty,
+                nanorust_ir::Type::I8 | nanorust_ir::Type::I16 | nanorust_ir::Type::I32 | nanorust_ir::Type::I64
+            ) {
+                continue;
+            }
+            let copy_inst = nanorust_ir::Inst::new(body.insts.len());
+            let copy_val = body.make_value(cond_ty, nanorust_ir::ValueDef::Result(copy_inst, 0));
+            let res_list = body.make_list(&[copy_val]);
+            body.insts.push(nanorust_ir::InstData::Binary {
+                op: nanorust_ir::BinaryOp::Band,
+                args: [cond, cond],
+            });
+            body.results.push(res_list);
+            body.insts[brif_inst] = nanorust_ir::InstData::Brif {
+                cond: copy_val,
+                then_dest,
+                else_dest,
+            };
+            body.blocks.raw[bi].insts.insert(len - 1, copy_inst);
+        }
+    }
+}
+
+pub(crate) fn probe_sysroot_lib_dir() -> Option<PathBuf> {
+    find_sysroot_lib_dirs(None, host_triple()).into_iter().next()
+}
+
+pub(crate) fn probe_check_source(
+    source_name: &str,
+    source: &str,
+    crate_name: &str,
+    edition: Edition,
+    extra_cfgs: &[(String, Option<String>)],
+) -> Result<(), String> {
+    let config = Config::from_env();
+    let probe_opts = NativeOpts {
+        action: NativeAction::Check,
+        manifest_path: None,
+        target_dir: None,
+        sysroot: None,
+        sysroot_nrx: None,
+        packages: Vec::new(),
+        bins: Vec::new(),
+        lib_only: true,
+        release: false,
+        no_default_features: false,
+        all_features: false,
+        features: Vec::new(),
+        jobs: 1,
+        verbose: false,
+        quiet: true,
+        standalone: false,
+        jit: false,
+        test_list: false,
+        test_ignored: false,
+        test_filters: Vec::new(),
+        run_args: Vec::new(),
+    };
+    let sysroot = discover_sysroot(&probe_opts, &config)?;
+    let mut cfg = default_host_cfg();
+    cfg.extend(extra_cfgs.iter().cloned());
+    cfg.sort();
+    cfg.dedup();
+    let env_vars = BTreeMap::new();
+    let disk_read = |p: &str| fs::read(p).ok();
+    let menv = MacroEnv {
+        env: Some(&env_vars),
+        read_file: Some(&disk_read),
+    };
+    let mut macro_lib = nanorust_syntax::expand::Library::default();
+    if source.contains("macro_rules!") {
+        macro_lib.add_crate_source_edition("crate", "", source, edition);
+    }
+    let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
+    let root_sf = expand_file_with_library(source_name, source, edition, true, Some(&cfg), &menv, lib_ref);
+    if root_sf.source.contains("compile_error!") {
+        return Err("probe triggered compile_error!".to_string());
+    }
+    let cfg_clone = cfg.clone();
+    let env_clone = env_vars.clone();
+    let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+        let parent_path = Path::new(parent);
+        let dir = parent_path.parent()?;
+        let stem = parent_path.file_stem()?.to_str()?;
+        let candidates = if matches!(stem, "lib" | "main" | "mod" | "probe") {
+            [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+        } else {
+            [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+        };
+        for candidate in candidates {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                let ps = candidate.to_string_lossy().into_owned();
+                let mod_read = |p: &str| fs::read(p).ok();
+                let mod_env = MacroEnv {
+                    env: Some(&env_clone),
+                    read_file: Some(&mod_read),
+                };
+                return Some(expand_file_with_library(
+                    &ps,
+                    &text,
+                    edition,
+                    true,
+                    Some(&cfg_clone),
+                    &mod_env,
+                    lib_ref,
+                ));
+            }
+        }
+        None
+    };
+    let cold_cfg = ColdConfig {
+        crate_name: crate_name.to_string(),
+        cfg: Some(cfg),
+        overflow_checks: false,
+        panic_symbols: build_panic_symbols(&sysroot),
+        workspace_deps: Vec::new(),
+    };
+    let base_deps = sysroot.base_deps(1)?;
+    let (built, _) = build_crate_with_shared_deps_timed_lazy(root_sf, &mut load, base_deps, &[], cold_cfg, None, None, None)
+        .map_err(|e| format!("probe front error: {e:?}"))?;
+    if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
+        return Err(format_refusal_summary(&built));
+    }
+    Ok(())
+}
+
+fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, String> {
     let manifest_file = locate_manifest(opts.manifest_path.as_deref(), cwd)?;
     if let Some(code) = try_fast_warm_path(opts, &manifest_file, started)? {
         return Ok(code);
     }
     let config_owned = Config::from_env();
     let config = &config_owned;
-    let (ws_root, ws_manifest, member_dirs) = load_workspace(&manifest_file)?;
-    let mut lock_pkgs: Option<Vec<LockPackage>> = None;
-    let mut registry_roots: Option<Vec<PathBuf>> = None;
+    let ResolvedGraph {
+        ws_root,
+        packages,
+        selected_roots,
+        visited_list,
+        pkg_features,
+        resolved_edges,
+        resolved_build_edges,
+    } = resolve_workspace_graph(opts, &manifest_file, cwd, true)?;
     let sysroot = discover_sysroot(opts, config)?;
-
-    let mut packages: Vec<ResolvedPackage> = Vec::new();
-    let mut pkg_by_dir: HashMap<PathBuf, usize> = HashMap::new();
-    let mut member_by_name: BTreeMap<String, usize> = BTreeMap::new();
-
-    for dir in &member_dirs {
-        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        if pkg_by_dir.contains_key(&canon) {
-            continue;
-        }
-        let mpath = canon.join("Cargo.toml");
-        let Ok(text) = fs::read_to_string(&mpath) else {
-            continue;
-        };
-        let pm = parse_package_manifest(&text);
-        if pm.name.is_empty() {
-            continue;
-        }
-        let resolved = resolve_package(&canon, &mpath, pm, &ws_manifest, true);
-        let idx = packages.len();
-        member_by_name.insert(resolved.name.clone(), idx);
-        pkg_by_dir.insert(canon, idx);
-        packages.push(resolved);
-    }
-
-    if packages.is_empty() {
-        return Err(format!("no packages found under {}", ws_root.display()));
-    }
-
-    let root_pkg_dir =
-        fs::canonicalize(manifest_file.parent().unwrap_or(cwd)).unwrap_or_else(|_| manifest_file.parent().unwrap_or(cwd).to_path_buf());
-    let selected_roots: Vec<usize> = if !opts.packages.is_empty() {
-        let mut out = Vec::new();
-        for name in &opts.packages {
-            let idx = member_by_name
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("package '{name}' not found in workspace {}", ws_root.display()))?;
-            if !out.contains(&idx) {
-                out.push(idx);
-            }
-        }
-        out
-    } else if !opts.bins.is_empty() {
-        let mut out = Vec::new();
-        for bname in &opts.bins {
-            let found = packages
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.is_workspace_member && p.bin_targets.iter().any(|b| b.name == *bname))
-                .map(|(i, _)| i)
-                .ok_or_else(|| format!("binary target '{bname}' not found in workspace"))?;
-            if !out.contains(&found) {
-                out.push(found);
-            }
-        }
-        out
-    } else if let Some(&idx) = pkg_by_dir.get(&root_pkg_dir) {
-        vec![idx]
-    } else {
-        (0..packages.len()).filter(|&i| packages[i].is_workspace_member).collect()
-    };
-
-    let mut pkg_features: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
-    for &root_idx in &selected_roots {
-        if opts.all_features {
-            for k in packages[root_idx].features_table.keys() {
-                pkg_features[root_idx].insert(k.clone());
-            }
-        } else {
-            if !opts.no_default_features && packages[root_idx].features_table.contains_key("default") {
-                pkg_features[root_idx].insert("default".to_string());
-            }
-            for feat in &opts.features {
-                pkg_features[root_idx].insert(feat.clone());
-            }
-        }
-    }
-
-    let mut resolved_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
-    let mut resolved_build_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
-    let mut visited_pkgs: HashSet<usize> = HashSet::new();
-    let mut queue: Vec<usize> = selected_roots.clone();
-
-    while let Some(pkg_idx) = queue.pop() {
-        if !visited_pkgs.insert(pkg_idx) {
-            continue;
-        }
-        expand_local_features(&packages[pkg_idx], &mut pkg_features[pkg_idx]);
-        let active_feats = pkg_features[pkg_idx].clone();
-        let pkg_dir = packages[pkg_idx].dir.clone();
-        let deps = packages[pkg_idx].deps.clone();
-        let bdeps = packages[pkg_idx].build_deps.clone();
-
-        for dep in &deps {
-            if dep.optional && !is_optional_dep_enabled(dep, &active_feats) {
-                continue;
-            }
-            let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
-            let rr = registry_roots.get_or_insert_with(discover_registry_roots);
-            let dep_idx = resolve_dep_package(
-                dep,
-                &pkg_dir,
-                &ws_root,
-                &ws_manifest,
-                lp,
-                rr,
-                &mut packages,
-                &mut pkg_by_dir,
-                &member_by_name,
-            )?;
-            while pkg_features.len() < packages.len() {
-                pkg_features.push(BTreeSet::new());
-                resolved_edges.push(Vec::new());
-                resolved_build_edges.push(Vec::new());
-            }
-            apply_dep_features(dep, &active_feats, &packages[dep_idx], &mut pkg_features[dep_idx]);
-            if !resolved_edges[pkg_idx].iter().any(|(_, idx)| *idx == dep_idx) {
-                resolved_edges[pkg_idx].push((dep.dep_key.clone(), dep_idx));
-            }
-            if !visited_pkgs.contains(&dep_idx) {
-                queue.push(dep_idx);
-            }
-        }
-        for bdep in &bdeps {
-            if bdep.optional {
-                continue;
-            }
-            let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
-            let rr = registry_roots.get_or_insert_with(discover_registry_roots);
-            let dep_idx = resolve_dep_package(
-                bdep,
-                &pkg_dir,
-                &ws_root,
-                &ws_manifest,
-                lp,
-                rr,
-                &mut packages,
-                &mut pkg_by_dir,
-                &member_by_name,
-            )?;
-            while pkg_features.len() < packages.len() {
-                pkg_features.push(BTreeSet::new());
-                resolved_edges.push(Vec::new());
-                resolved_build_edges.push(Vec::new());
-            }
-            apply_dep_features(bdep, &active_feats, &packages[dep_idx], &mut pkg_features[dep_idx]);
-            if !resolved_build_edges[pkg_idx].iter().any(|(_, idx)| *idx == dep_idx) {
-                resolved_build_edges[pkg_idx].push((bdep.dep_key.clone(), dep_idx));
-            }
-            if !visited_pkgs.contains(&dep_idx) {
-                queue.push(dep_idx);
-            }
-        }
-    }
-
-    for _ in 0..MAX_FEATURE_ROUNDS {
-        let mut changed = false;
-        for pkg_idx in 0..packages.len() {
-            if !visited_pkgs.contains(&pkg_idx) {
-                continue;
-            }
-            let before = pkg_features[pkg_idx].len();
-            expand_local_features(&packages[pkg_idx], &mut pkg_features[pkg_idx]);
-            if pkg_features[pkg_idx].len() > before {
-                changed = true;
-            }
-            let active = pkg_features[pkg_idx].clone();
-            let deps_copy = packages[pkg_idx].deps.clone();
-            for (dep_key, dep_idx) in resolved_edges[pkg_idx].clone() {
-                if let Some(dep_spec) = deps_copy.iter().find(|d| d.dep_key == dep_key) {
-                    let b2 = pkg_features[dep_idx].len();
-                    apply_dep_features(dep_spec, &active, &packages[dep_idx], &mut pkg_features[dep_idx]);
-                    if pkg_features[dep_idx].len() > b2 {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
 
     let target_dir = opts
         .target_dir
         .clone()
         .or_else(|| env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
         .unwrap_or_else(|| ws_root.join("target"));
+    let store = Store::open(&config.store).ok();
     let profile_name = if opts.release { "release" } else { "debug" };
     let profile_dir = target_dir.join(profile_name);
-    let cache_dir = target_dir.join("native").join(profile_name).join("cache");
-    let build_dir = target_dir.join("native").join(profile_name).join("build");
+    let cache_dir = target_dir.join("native").join("debug").join("cache");
+    let build_dir = target_dir.join("native").join("debug").join("build");
     let skip_extra_dirs = opts.jit && sysroot.standalone && matches!(opts.action, NativeAction::Test | NativeAction::Run);
     fs::create_dir_all(&cache_dir).map_err(|e| format!("create {}: {e}", cache_dir.display()))?;
     if !skip_extra_dirs {
@@ -680,11 +795,14 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
 
     let mut nodes: Vec<DagNode> = Vec::new();
     let mut lib_node_for_pkg: HashMap<usize, usize> = HashMap::new();
-    let mut visited_list: Vec<usize> = visited_pkgs.iter().copied().collect();
-    visited_list.sort_unstable();
+    let mut proc_macro_count = 0usize;
 
     for &pkg_idx in &visited_list {
         let pkg = &packages[pkg_idx];
+        if pkg.is_proc_macro {
+            proc_macro_count += 1;
+            continue;
+        }
         if let Some((crate_name, root)) = &pkg.lib_target {
             let nid = nodes.len();
             lib_node_for_pkg.insert(pkg_idx, nid);
@@ -698,6 +816,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                 root: root.clone(),
                 manifest_dir: pkg.dir.clone(),
                 deps: Vec::new(),
+                dep_aliases: BTreeMap::new(),
                 active_features: pkg_features[pkg_idx].clone(),
                 extra_cfgs: Vec::new(),
                 extra_env: BTreeMap::new(),
@@ -707,12 +826,19 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         }
     }
 
+    let node_crate_names: Vec<String> = nodes.iter().map(|n| n.crate_name.clone()).collect();
     for node in &mut nodes {
         let pkg_idx = node.pkg_idx;
-        let mut dep_ids: Vec<usize> = resolved_edges[pkg_idx]
-            .iter()
-            .filter_map(|(_, dep_pkg)| lib_node_for_pkg.get(dep_pkg).copied())
-            .collect();
+        let mut dep_ids: Vec<usize> = Vec::new();
+        for (dep_key, dep_pkg) in &resolved_edges[pkg_idx] {
+            if let Some(&dnid) = lib_node_for_pkg.get(dep_pkg) {
+                dep_ids.push(dnid);
+                let alias = dep_key.replace('-', "_");
+                if alias != node_crate_names[dnid] {
+                    node.dep_aliases.insert(alias, node_crate_names[dnid].clone());
+                }
+            }
+        }
         dep_ids.sort_unstable();
         dep_ids.dedup();
         node.deps = dep_ids;
@@ -726,10 +852,17 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                 if !opts.bins.is_empty() && !opts.bins.iter().any(|b| b == &bin.name) {
                     continue;
                 }
-                let mut dep_ids: Vec<usize> = resolved_edges[pkg_idx]
-                    .iter()
-                    .filter_map(|(_, dep_pkg)| lib_node_for_pkg.get(dep_pkg).copied())
-                    .collect();
+                let mut dep_ids: Vec<usize> = Vec::new();
+                let mut dep_aliases: BTreeMap<String, String> = BTreeMap::new();
+                for (dep_key, dep_pkg) in &resolved_edges[pkg_idx] {
+                    if let Some(&dnid) = lib_node_for_pkg.get(dep_pkg) {
+                        dep_ids.push(dnid);
+                        let alias = dep_key.replace('-', "_");
+                        if alias != node_crate_names[dnid] {
+                            dep_aliases.insert(alias, node_crate_names[dnid].clone());
+                        }
+                    }
+                }
                 if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
                     dep_ids.push(own_lib);
                 }
@@ -747,6 +880,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                     root: bin.path.clone(),
                     manifest_dir: pkg.dir.clone(),
                     deps: dep_ids,
+                    dep_aliases,
                     active_features: pkg_features[pkg_idx].clone(),
                     extra_cfgs: Vec::new(),
                     extra_env: BTreeMap::new(),
@@ -761,121 +895,56 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         return Err(format!("crate graph exceeds bound ({MAX_GRAPH_NODES})"));
     }
 
-    if nodes.iter().any(|n| !n.deps.is_empty()) {
-        let _ = topo_sort_levels(&nodes)?;
+    let bs_total = visited_list
+        .iter()
+        .filter(|&&i| !packages[i].is_proc_macro && packages[i].build_script.is_some())
+        .count();
+    if opts.verbose {
+        eprintln!(
+            "nanorust-native: resolved {} packages ({} targets, {bs_total} build-scripts, {proc_macro_count} proc-macros)",
+            visited_list.len(),
+            nodes.len()
+        );
+    }
+
+    let topo_levels = topo_sort_levels(&nodes)?;
+    let mut topo_rank: Vec<usize> = vec![0; nodes.len()];
+    for (rank, nid) in topo_levels.into_iter().flatten().enumerate() {
+        topo_rank[nid] = rank;
     }
     let transitive_deps = compute_transitive_deps(&nodes);
 
     let mut build_scripts_run = 0usize;
     let mut pkg_build_results: HashMap<usize, BuildScriptResult> = HashMap::new();
     let mut compiled: Vec<Option<CompiledUnit>> = (0..nodes.len()).map(|_| None).collect();
-    let mut cached_count = 0usize;
-    let mut compiled_count = 0usize;
+    let mut bs_in_progress: HashSet<usize> = HashSet::new();
 
     for &pkg_idx in &visited_list {
-        let Some(bs_path) = packages[pkg_idx].build_script.clone() else {
+        if packages[pkg_idx].is_proc_macro || packages[pkg_idx].build_script.is_none() {
             continue;
-        };
-        if !resolved_build_edges[pkg_idx].is_empty() {
-            let bdep_nids: Vec<usize> = resolved_build_edges[pkg_idx]
-                .iter()
-                .filter_map(|(_, p)| lib_node_for_pkg.get(p).copied())
-                .collect();
-            for &bnid in &bdep_nids {
-                if compiled[bnid].is_none() {
-                    let sub_trans = &transitive_deps[bnid];
-                    for &dep_id in sub_trans {
-                        if compiled[dep_id].is_none() {
-                            let unit = compile_unit(
-                                &nodes[dep_id],
-                                &nodes,
-                                &transitive_deps[dep_id],
-                                &compiled,
-                                &sysroot,
-                                &cache_dir,
-                                opts.release,
-                                opts.jobs,
-                                None,
-                                None,
-                            )
-                            .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
-                            if unit.cached {
-                                cached_count += 1;
-                            } else {
-                                compiled_count += 1;
-                            }
-                            compiled[dep_id] = Some(unit);
-                        }
-                    }
-                    let unit = compile_unit(
-                        &nodes[bnid],
-                        &nodes,
-                        &transitive_deps[bnid],
-                        &compiled,
-                        &sysroot,
-                        &cache_dir,
-                        opts.release,
-                        opts.jobs,
-                        None,
-                        None,
-                    )
-                    .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
-                    if unit.cached {
-                        cached_count += 1;
-                    } else {
-                        compiled_count += 1;
-                    }
-                    compiled[bnid] = Some(unit);
-                }
-            }
         }
-        let bdep_rlibs: Vec<PathBuf> = resolved_build_edges[pkg_idx]
-            .iter()
-            .filter_map(|(_, p)| lib_node_for_pkg.get(p).copied())
-            .flat_map(|nid| {
-                let mut v: Vec<usize> = transitive_deps[nid].clone();
-                v.push(nid);
-                v
-            })
-            .filter_map(|nid| compiled[nid].as_ref().map(|u| u.rlib_path.clone()))
-            .collect();
-        let bdep_nrx: Vec<&'static [u8]> = resolved_build_edges[pkg_idx]
-            .iter()
-            .filter_map(|(_, p)| lib_node_for_pkg.get(p).copied())
-            .flat_map(|nid| {
-                let mut v: Vec<usize> = transitive_deps[nid].clone();
-                v.push(nid);
-                v
-            })
-            .filter_map(|nid| compiled[nid].as_ref().map(|u| u.nrx))
-            .collect();
-        let bs_res = run_native_build_script(
-            &packages[pkg_idx],
-            &bs_path,
-            &pkg_features[pkg_idx],
-            &bdep_nrx,
-            &bdep_rlibs,
+        ensure_pkg_build_script(
+            pkg_idx,
+            &packages,
+            &pkg_features,
+            &resolved_edges,
+            &resolved_build_edges,
+            &lib_node_for_pkg,
+            &topo_rank,
+            &mut nodes,
+            &transitive_deps,
+            &mut compiled,
+            &mut pkg_build_results,
+            &mut bs_in_progress,
+            &mut build_scripts_run,
             &sysroot,
+            &cache_dir,
             &build_dir,
             config,
             opts.release,
             opts.jobs,
+            opts.verbose,
         )?;
-        if bs_res.ran {
-            build_scripts_run += 1;
-        }
-        pkg_build_results.insert(pkg_idx, bs_res);
-    }
-
-    for node in &mut nodes {
-        if let Some(bs) = pkg_build_results.get(&node.pkg_idx) {
-            node.extra_cfgs.extend(bs.cfgs.iter().cloned());
-            for (k, v) in &bs.envs {
-                node.extra_env.insert(k.clone(), v.clone());
-            }
-            node.link_libs.extend(bs.link_libs.iter().cloned());
-            node.link_search.extend(bs.link_search.iter().cloned());
-        }
     }
 
     let heights = compute_node_heights(&nodes);
@@ -1001,6 +1070,34 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                                     elapsed_ms: 0,
                                 });
                             }
+                            struct PanicWake<'a> {
+                                shared: &'a (Mutex<SchedState>, Condvar),
+                                busy: &'a AtomicUsize,
+                                crate_name: &'a str,
+                                armed: bool,
+                            }
+                            impl Drop for PanicWake<'_> {
+                                fn drop(&mut self) {
+                                    if self.armed {
+                                        self.busy.fetch_sub(1, Ordering::Relaxed);
+                                        if let Ok(mut st) = self.shared.0.lock() {
+                                            if st.first_err.is_none() {
+                                                st.first_err = Some(NodeError {
+                                                    crate_name: self.crate_name.to_string(),
+                                                    message: "worker panicked during compilation".to_string(),
+                                                });
+                                            }
+                                            self.shared.1.notify_all();
+                                        }
+                                    }
+                                }
+                            }
+                            let mut guard = PanicWake {
+                                shared: &shared,
+                                busy: &busy_crates,
+                                crate_name: &nodes[nid].crate_name,
+                                armed: true,
+                            };
                             let outcome = compile_unit(
                                 &nodes[nid],
                                 &nodes,
@@ -1008,11 +1105,12 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                                 &dep_view,
                                 &sysroot,
                                 &cache_dir,
-                                opts.release,
+                                store.as_ref(),
                                 opts.jobs,
                                 Some(&worker_cap),
                                 Some(&intra_pool_lock),
                             );
+                            guard.armed = false;
                             busy_crates.fetch_sub(1, Ordering::Relaxed);
                             let mut st = shared.0.lock().unwrap();
                             match outcome {
@@ -1058,12 +1156,14 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         if let Some(err) = st.first_err {
             return Err(format!("crate '{}': {}", err.crate_name, err.message));
         }
-        for unit in compiled.iter().flatten() {
-            if unit.cached {
-                cached_count += 1;
-            } else {
-                compiled_count += 1;
-            }
+    }
+    let mut cached_count = 0usize;
+    let mut compiled_count = 0usize;
+    for unit in compiled.iter().flatten() {
+        if unit.cached {
+            cached_count += 1;
+        } else {
+            compiled_count += 1;
         }
     }
 
@@ -1107,7 +1207,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         run_objs.push(unit.obj_path.clone());
         let watched = collect_fast_inputs(&manifest_file, &ws_root, &packages, &visited_list, &nodes, false);
         write_fast_run_stamp(opts, &manifest_file, &target_dir, &watched, &run_objs);
-        let rc = crate::jit_daemon::run_standalone_elf_inproc_paths(&run_objs)?;
+        let rc = run_standalone_elf_inproc_paths(&run_objs)?;
         if !opts.quiet && rc == 0 {
             let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
             eprintln!("nanorust-native run (jit): wall {wall_ms:.1}ms");
@@ -1123,6 +1223,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                 .as_ref()
                 .ok_or_else(|| format!("missing compiled binary '{bin_name}'"))?;
             let mut dep_rlibs: Vec<PathBuf> = Vec::new();
+            let mut dep_objs: Vec<(String, PathBuf)> = Vec::new();
             let mut extra_libs: Vec<String> = nodes[*nid].link_libs.clone();
             let mut extra_search: Vec<PathBuf> = nodes[*nid].link_search.clone();
             let mut trans_sorted: Vec<(&str, usize)> = transitive_deps[*nid].iter().map(|&d| (nodes[d].crate_name.as_str(), d)).collect();
@@ -1130,6 +1231,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             for (_, dep_id) in trans_sorted {
                 if let Some(du) = compiled[dep_id].as_ref() {
                     dep_rlibs.push(du.rlib_path.clone());
+                    dep_objs.push((nodes[dep_id].crate_name.clone(), du.obj_path.clone()));
                 }
                 extra_libs.extend(nodes[dep_id].link_libs.iter().cloned());
                 extra_search.extend(nodes[dep_id].link_search.iter().cloned());
@@ -1137,6 +1239,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             let out_bin = profile_dir.join(bin_name);
             let did_link = link_native_executable(
                 &unit.obj_path,
+                &dep_objs,
                 &dep_rlibs,
                 &extra_libs,
                 &extra_search,
@@ -1194,7 +1297,7 @@ fn compile_unit(
     compiled: &[Option<CompiledUnit>],
     sysroot: &SysrootPaths,
     cache_dir: &Path,
-    release: bool,
+    store: Option<&Store>,
     jobs: usize,
     worker_cap: Option<&(dyn Fn(usize) -> usize + Sync)>,
     pool_lock: Option<&Mutex<()>>,
@@ -1238,20 +1341,29 @@ fn compile_unit(
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut key_hasher = Hasher::new();
-    key_hasher.field("v", b"nanorust-native-v9");
+    key_hasher.field("v", b"nanorust-native-v12");
+    key_hasher.field("host", host_triple().as_bytes());
+    key_hasher.field("target_features", &host_target_features().to_le_bytes());
+    key_hasher.field("auto_tier", &[u8::from(auto_tier_enabled())]);
     key_hasher.field("standalone", &[u8::from(sysroot.standalone)]);
     key_hasher.field("crate", node.crate_name.as_bytes());
     key_hasher.field("kind", &[if node.kind == TargetKind::Bin { 1 } else { 0 }]);
-    key_hasher.field("release", &[u8::from(release)]);
     key_hasher.field("edition", format!("{:?}", node.edition).as_bytes());
     if let Some(prefix) = &sysroot.alloc_prefix {
         key_hasher.field("alloc_prefix", prefix.as_bytes());
+    }
+    if let Some(cleanup) = &sysroot.catch_unwind_cleanup {
+        key_hasher.field("std_cleanup", cleanup.as_bytes());
     }
     for (k, v) in &cfg {
         key_hasher.field("cfg_k", k.as_bytes());
         key_hasher.field("cfg_v", v.as_deref().unwrap_or("").as_bytes());
     }
+    let uses_out_dir = source_files.iter().any(|(_, text)| text.contains("OUT_DIR"));
     for (k, v) in &env_vars {
+        if k == "OUT_DIR" && !uses_out_dir {
+            continue;
+        }
         key_hasher.field("env_k", k.as_bytes());
         key_hasher.field("env_v", v.as_bytes());
     }
@@ -1259,6 +1371,10 @@ fn compile_unit(
         let rel = path.strip_prefix(&node.manifest_dir).unwrap_or(path);
         key_hasher.field("src_path", rel.to_string_lossy().as_bytes());
         key_hasher.field("src_bytes", text.as_bytes());
+    }
+    for (alias, target) in &node.dep_aliases {
+        key_hasher.field("alias_k", alias.as_bytes());
+        key_hasher.field("alias_v", target.as_bytes());
     }
     for (_, dep_id) in &dep_entries {
         if let Some(du) = compiled[*dep_id].as_ref() {
@@ -1271,31 +1387,12 @@ fn compile_unit(
     let obj_path = cache_dir.join(format!("{}-{short_key}.o", node.crate_name));
     let rlib_path = cache_dir.join(format!("lib{}-{short_key}.rlib", node.crate_name));
 
-    if node.kind == TargetKind::Bin && obj_path.is_file() {
-        return Ok(CompiledUnit {
-            nrx: &[],
-            dep_rec: None,
-            nrx_hash: String::new(),
-            obj_path,
-            rlib_path,
-            cached: true,
-            bodies: 0,
-            lowered: 0,
-            elapsed_ms: started.elapsed().as_millis(),
-        });
-    }
-    if nrx_path.is_file()
-        && obj_path.is_file()
-        && rlib_path.is_file()
-        && let Ok(nrx_vec) = fs::read(&nrx_path)
-    {
-        let nrx_hash = hash_bytes(&nrx_vec);
-        let leaked: &'static [u8] = Box::leak(nrx_vec.into_boxed_slice());
-        if let Ok(parsed) = SharedDepRecord::from_bytes(leaked, false) {
+    if node.kind == TargetKind::Bin {
+        if obj_path.is_file() || store.is_some_and(|st| st.restore_native_entry(&key, &obj_path, None, None)) {
             return Ok(CompiledUnit {
-                nrx: leaked,
-                dep_rec: Some(Arc::new(parsed)),
-                nrx_hash,
+                nrx: &[],
+                dep_rec: None,
+                nrx_hash: String::new(),
                 obj_path,
                 rlib_path,
                 cached: true,
@@ -1303,6 +1400,26 @@ fn compile_unit(
                 lowered: 0,
                 elapsed_ms: started.elapsed().as_millis(),
             });
+        }
+    } else {
+        let local_ready = nrx_path.is_file() && obj_path.is_file() && rlib_path.is_file();
+        let ready = local_ready || store.is_some_and(|st| st.restore_native_entry(&key, &obj_path, Some(&nrx_path), Some(&rlib_path)));
+        if ready && let Ok(nrx_vec) = fs::read(&nrx_path) {
+            let nrx_hash = hash_bytes(&nrx_vec);
+            let leaked: &'static [u8] = Box::leak(nrx_vec.into_boxed_slice());
+            if let Ok(parsed) = SharedDepRecord::from_bytes(leaked, false) {
+                return Ok(CompiledUnit {
+                    nrx: leaked,
+                    dep_rec: Some(Arc::new(parsed)),
+                    nrx_hash,
+                    obj_path,
+                    rlib_path,
+                    cached: true,
+                    bodies: 0,
+                    lowered: 0,
+                    elapsed_ms: started.elapsed().as_millis(),
+                });
+            }
         }
     }
 
@@ -1399,13 +1516,42 @@ fn compile_unit(
     let cold_cfg = ColdConfig {
         crate_name: compile_crate_name,
         cfg: Some(cfg),
-        overflow_checks: !release,
+        overflow_checks: false,
         panic_symbols,
         workspace_deps: Vec::new(),
     };
+    let bin_lazy = LazyConfig {
+        enabled: true,
+        whole_workspace: false,
+        include_pub_roots: false,
+        roots: Vec::new(),
+    };
+    let lazy_opt = (node.kind == TargetKind::Bin).then_some(&bin_lazy);
 
-    let (mut built, _) = build_crate_with_shared_deps_timed(root_sf, &mut load, base_deps, &extra_deps, cold_cfg, worker_cap, pool_lock)
-        .map_err(|err| fail(format!("front error: {err:?}")))?;
+    let (mut built, _) = if node.dep_aliases.is_empty() {
+        build_crate_with_shared_deps_timed_lazy(
+            root_sf,
+            &mut load,
+            base_deps,
+            &extra_deps,
+            cold_cfg,
+            worker_cap,
+            pool_lock,
+            lazy_opt,
+        )
+        .map_err(|err| fail(format!("front error: {err:?}")))?
+    } else {
+        let sys_nrx = sysroot.nrx_records().map_err(fail)?;
+        let mut all_nrx: Vec<&'static [u8]> = Vec::with_capacity(sys_nrx.len() + dep_entries.len());
+        all_nrx.extend_from_slice(sys_nrx);
+        for (_, dep_id) in &dep_entries {
+            if let Some(du) = compiled[*dep_id].as_ref() {
+                all_nrx.push(du.nrx);
+            }
+        }
+        build_crate_with_deps_timed_aliases(root_sf, &mut load, all_nrx, cold_cfg, &node.dep_aliases, true)
+            .map_err(|err| fail(format!("front error: {err:?}")))?
+    };
 
     if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
         return Err(fail(format_refusal_summary(&built)));
@@ -1414,11 +1560,17 @@ fn compile_unit(
     if node.kind == TargetKind::Bin {
         wrap_void_main_for_bin(&mut built.module);
     }
+    sysroot.remap_module_imports(&mut built.module);
+    apply_host_target_features(&mut built.module);
+    guard_fast_tier_brif_pending(&mut built.module);
 
     let obj_bytes =
-        nanorust_front::patch::compile_object_with_opt(&built.module, release).map_err(|err| fail(format!("codegen failed: {err}")))?;
+        nanorust_front::patch::compile_object_with_opt(&built.module, true).map_err(|err| fail(format!("codegen failed: {err}")))?;
     write_atomic(&obj_path, &obj_bytes, 0o644).map_err(fail)?;
     if node.kind == TargetKind::Bin {
+        if let Some(st) = store {
+            st.record_native_entry(&key, &obj_bytes, None, None);
+        }
         return Ok(CompiledUnit {
             nrx: &[],
             dep_rec: None,
@@ -1437,6 +1589,9 @@ fn compile_unit(
 
     write_atomic(&rlib_path, &rlib_bytes, 0o644).map_err(fail)?;
     write_atomic(&nrx_path, &nrx_bytes, 0o644).map_err(fail)?;
+    if let Some(st) = store {
+        st.record_native_entry(&key, &obj_bytes, Some(&nrx_bytes), Some(&rlib_bytes));
+    }
 
     let nrx_hash = hash_bytes(&nrx_bytes);
     let leaked: &'static [u8] = Box::leak(nrx_bytes.into_boxed_slice());
@@ -1472,12 +1627,216 @@ fn format_refusal_summary(built: &ColdProgram) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn ensure_pkg_build_script(
+    pkg_idx: usize,
+    packages: &[ResolvedPackage],
+    pkg_features: &[BTreeSet<String>],
+    resolved_edges: &[Vec<(String, usize)>],
+    resolved_build_edges: &[Vec<(String, usize)>],
+    lib_node_for_pkg: &HashMap<usize, usize>,
+    topo_rank: &[usize],
+    nodes: &mut [DagNode],
+    transitive_deps: &[Vec<usize>],
+    compiled: &mut [Option<CompiledUnit>],
+    pkg_build_results: &mut HashMap<usize, BuildScriptResult>,
+    bs_in_progress: &mut HashSet<usize>,
+    build_scripts_run: &mut usize,
+    sysroot: &SysrootPaths,
+    cache_dir: &Path,
+    build_dir: &Path,
+    config: &Config,
+    release: bool,
+    jobs: usize,
+    verbose: bool,
+) -> Result<(), String> {
+    if pkg_build_results.contains_key(&pkg_idx) {
+        return Ok(());
+    }
+    let Some(bs_path) = packages[pkg_idx].build_script.clone() else {
+        return Ok(());
+    };
+    if !bs_in_progress.insert(pkg_idx) {
+        return Ok(());
+    }
+
+    let mut dep_meta_env: BTreeMap<String, String> = BTreeMap::new();
+    let direct_edges = resolved_edges[pkg_idx].clone();
+    for (_, dep_pkg_idx) in &direct_edges {
+        if let Some(links) = packages[*dep_pkg_idx].links.clone() {
+            if packages[*dep_pkg_idx].build_script.is_some() && !pkg_build_results.contains_key(dep_pkg_idx) {
+                ensure_pkg_build_script(
+                    *dep_pkg_idx,
+                    packages,
+                    pkg_features,
+                    resolved_edges,
+                    resolved_build_edges,
+                    lib_node_for_pkg,
+                    topo_rank,
+                    nodes,
+                    transitive_deps,
+                    compiled,
+                    pkg_build_results,
+                    bs_in_progress,
+                    build_scripts_run,
+                    sysroot,
+                    cache_dir,
+                    build_dir,
+                    config,
+                    release,
+                    jobs,
+                    verbose,
+                )?;
+            }
+            if let Some(dep_res) = pkg_build_results.get(dep_pkg_idx) {
+                let links_upper = links.to_ascii_uppercase().replace('-', "_");
+                for (mk, mv) in &dep_res.metadata {
+                    let key_upper = mk.to_ascii_uppercase().replace('-', "_");
+                    dep_meta_env.insert(format!("DEP_{links_upper}_{key_upper}"), mv.clone());
+                }
+            }
+        }
+    }
+
+    let bdep_edges = resolved_build_edges[pkg_idx].clone();
+    let mut bdep_aliases: BTreeMap<String, String> = BTreeMap::new();
+    let mut bdep_all_nids: Vec<usize> = Vec::new();
+    for (dep_key, bpkg) in &bdep_edges {
+        let Some(&bnid) = lib_node_for_pkg.get(bpkg) else {
+            continue;
+        };
+        let alias = dep_key.replace('-', "_");
+        if alias != nodes[bnid].crate_name {
+            bdep_aliases.insert(alias, nodes[bnid].crate_name.clone());
+        }
+        for &nid in &transitive_deps[bnid] {
+            bdep_all_nids.push(nid);
+        }
+        bdep_all_nids.push(bnid);
+    }
+    bdep_all_nids.sort_unstable_by_key(|&nid| (topo_rank.get(nid).copied().unwrap_or(nid), nid));
+    bdep_all_nids.dedup();
+    for &nid in &bdep_all_nids {
+        let dep_pkg_idx = nodes[nid].pkg_idx;
+        if packages[dep_pkg_idx].build_script.is_some() && !pkg_build_results.contains_key(&dep_pkg_idx) {
+            ensure_pkg_build_script(
+                dep_pkg_idx,
+                packages,
+                pkg_features,
+                resolved_edges,
+                resolved_build_edges,
+                lib_node_for_pkg,
+                topo_rank,
+                nodes,
+                transitive_deps,
+                compiled,
+                pkg_build_results,
+                bs_in_progress,
+                build_scripts_run,
+                sysroot,
+                cache_dir,
+                build_dir,
+                config,
+                release,
+                jobs,
+                verbose,
+            )?;
+        }
+        if compiled[nid].is_none() {
+            let bs_store = Store::open(&config.store).ok();
+            let unit = compile_unit(
+                &nodes[nid],
+                nodes,
+                &transitive_deps[nid],
+                compiled,
+                sysroot,
+                cache_dir,
+                bs_store.as_ref(),
+                jobs,
+                None,
+                None,
+            )
+            .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
+            compiled[nid] = Some(unit);
+        }
+    }
+
+    let mut bdep_rlibs: Vec<PathBuf> = Vec::new();
+    let mut bdep_recs: Vec<Arc<SharedDepRecord>> = Vec::new();
+    let mut bdep_nrx: Vec<&'static [u8]> = Vec::new();
+    let mut bdep_hashes: Vec<String> = Vec::new();
+    let mut bdep_link_libs: Vec<String> = Vec::new();
+    let mut bdep_link_search: Vec<PathBuf> = Vec::new();
+    for &nid in &bdep_all_nids {
+        if let Some(u) = compiled[nid].as_ref() {
+            bdep_rlibs.push(u.rlib_path.clone());
+            bdep_nrx.push(u.nrx);
+            bdep_hashes.push(u.nrx_hash.clone());
+            if let Some(rec) = &u.dep_rec {
+                bdep_recs.push(Arc::clone(rec));
+            }
+        }
+        bdep_link_libs.extend(nodes[nid].link_libs.iter().cloned());
+        bdep_link_search.extend(nodes[nid].link_search.iter().cloned());
+    }
+
+    let bs_res = run_native_build_script(
+        &packages[pkg_idx],
+        &bs_path,
+        &pkg_features[pkg_idx],
+        &dep_meta_env,
+        &bdep_recs,
+        &bdep_nrx,
+        &bdep_hashes,
+        &bdep_rlibs,
+        &bdep_link_libs,
+        &bdep_link_search,
+        &bdep_aliases,
+        sysroot,
+        build_dir,
+        config,
+        release,
+        jobs,
+    )?;
+    if bs_res.ran {
+        *build_scripts_run += 1;
+        if verbose {
+            eprintln!(
+                "  [build-script] {} (cfgs={} envs={} libs={})",
+                packages[pkg_idx].name,
+                bs_res.cfgs.len(),
+                bs_res.envs.len(),
+                bs_res.link_libs.len()
+            );
+        }
+    }
+    for node in nodes.iter_mut() {
+        if node.pkg_idx == pkg_idx {
+            node.extra_cfgs.extend(bs_res.cfgs.iter().cloned());
+            for (k, v) in &bs_res.envs {
+                node.extra_env.insert(k.clone(), v.clone());
+            }
+            node.link_libs.extend(bs_res.link_libs.iter().cloned());
+            node.link_search.extend(bs_res.link_search.iter().cloned());
+        }
+    }
+    pkg_build_results.insert(pkg_idx, bs_res);
+    bs_in_progress.remove(&pkg_idx);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_native_build_script(
     pkg: &ResolvedPackage,
     bs_path: &Path,
     active_features: &BTreeSet<String>,
+    dep_meta_env: &BTreeMap<String, String>,
+    bdep_recs: &[Arc<SharedDepRecord>],
     bdep_nrx: &[&'static [u8]],
+    bdep_hashes: &[String],
     bdep_rlibs: &[PathBuf],
+    bdep_link_libs: &[String],
+    bdep_link_search: &[PathBuf],
+    bdep_aliases: &BTreeMap<String, String>,
     sysroot: &SysrootPaths,
     build_dir: &Path,
     config: &Config,
@@ -1486,13 +1845,28 @@ fn run_native_build_script(
 ) -> Result<BuildScriptResult, String> {
     let source = fs::read_to_string(bs_path).map_err(|e| format!("read {}: {e}", bs_path.display()))?;
     let mut kh = Hasher::new();
-    kh.field("v", b"nanorust-native-bs-v1");
+    kh.field("v", b"nanorust-native-bs-v4");
     kh.field("pkg", pkg.name.as_bytes());
     kh.field("ver", pkg.version.as_bytes());
+    kh.field("edition", format!("{:?}", pkg.edition).as_bytes());
     kh.field("release", &[u8::from(release)]);
+    if let Some(links) = &pkg.links {
+        kh.field("links", links.as_bytes());
+    }
     kh.field("src", source.as_bytes());
     for f in active_features {
         kh.field("feat", f.as_bytes());
+    }
+    for (mk, mv) in dep_meta_env {
+        kh.field("dep_meta_k", mk.as_bytes());
+        kh.field("dep_meta_v", mv.as_bytes());
+    }
+    for (ak, av) in bdep_aliases {
+        kh.field("balias_k", ak.as_bytes());
+        kh.field("balias_v", av.as_bytes());
+    }
+    for bh in bdep_hashes {
+        kh.field("bdep", bh.as_bytes());
     }
     let key = &kh.finish().hex()[..20];
     let pkg_build_dir = build_dir.join(format!("{}-{key}", pkg.name));
@@ -1501,6 +1875,7 @@ fn run_native_build_script(
     fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
 
     if stamp_path.is_file()
+        && out_dir.is_dir()
         && let Ok(stdout) = fs::read_to_string(&stamp_path)
     {
         let mut parsed = parse_build_script_stdout(&stdout, &out_dir);
@@ -1510,23 +1885,69 @@ fn run_native_build_script(
 
     let bs_bin = pkg_build_dir.join("build-script-build");
     if !bs_bin.is_file() {
-        let cfg = default_host_cfg();
+        let mut cfg = default_host_cfg();
+        for feat in active_features {
+            cfg.push(("feature".to_string(), Some(feat.clone())));
+        }
+        cfg.sort();
+        cfg.dedup();
         let mut env_vars = BTreeMap::new();
         env_vars.insert("CARGO_MANIFEST_DIR".to_string(), pkg.dir.to_string_lossy().into_owned());
         env_vars.insert("CARGO_PKG_NAME".to_string(), pkg.name.clone());
         env_vars.insert("CARGO_PKG_VERSION".to_string(), pkg.version.clone());
+        let mut vparts = pkg.version.split('.');
+        env_vars.insert("CARGO_PKG_VERSION_MAJOR".to_string(), vparts.next().unwrap_or("0").to_string());
+        env_vars.insert("CARGO_PKG_VERSION_MINOR".to_string(), vparts.next().unwrap_or("0").to_string());
+        env_vars.insert(
+            "CARGO_PKG_VERSION_PATCH".to_string(),
+            vparts.next().unwrap_or("0").split('-').next().unwrap_or("0").to_string(),
+        );
+        env_vars.insert("CARGO_PKG_VERSION_PRE".to_string(), String::new());
         let disk_read = |p: &str| fs::read(p).ok();
         let menv = MacroEnv {
             env: Some(&env_vars),
             read_file: Some(&disk_read),
         };
+        let mut macro_lib = nanorust_syntax::expand::Library::default();
+        if source.contains("macro_rules!") {
+            macro_lib.add_crate_source_edition("crate", "", &source, pkg.edition);
+        }
+        let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
         let bs_str = bs_path.to_string_lossy().into_owned();
-        let root_sf = expand_file_with_library(&bs_str, &source, pkg.edition, true, Some(&cfg), &menv, None);
-        let mut load = |_: &str, _: &str, _: &str| -> Option<SourceFile> { None };
-        let sys_nrx = sysroot.nrx_records()?;
-        let mut deps = Vec::with_capacity(sys_nrx.len() + bdep_nrx.len());
-        deps.extend_from_slice(sys_nrx);
-        deps.extend_from_slice(bdep_nrx);
+        let root_sf = expand_file_with_library(&bs_str, &source, pkg.edition, true, Some(&cfg), &menv, lib_ref);
+        let cfg_clone = cfg.clone();
+        let env_clone = env_vars.clone();
+        let edition = pkg.edition;
+        let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+            let parent_path = Path::new(parent);
+            let dir = parent_path.parent()?;
+            let stem = parent_path.file_stem()?.to_str()?;
+            let candidates = if matches!(stem, "build" | "lib" | "main" | "mod") {
+                [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+            } else {
+                [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+            };
+            for candidate in candidates {
+                if let Ok(text) = fs::read_to_string(&candidate) {
+                    let ps = candidate.to_string_lossy().into_owned();
+                    let mod_read = |p: &str| fs::read(p).ok();
+                    let mod_env = MacroEnv {
+                        env: Some(&env_clone),
+                        read_file: Some(&mod_read),
+                    };
+                    return Some(expand_file_with_library(
+                        &ps,
+                        &text,
+                        edition,
+                        true,
+                        Some(&cfg_clone),
+                        &mod_env,
+                        lib_ref,
+                    ));
+                }
+            }
+            None
+        };
         let cold_cfg = ColdConfig {
             crate_name: "build_script_build".to_string(),
             cfg: Some(cfg),
@@ -1534,34 +1955,93 @@ fn run_native_build_script(
             panic_symbols: build_panic_symbols(sysroot),
             workspace_deps: Vec::new(),
         };
-        let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, deps, cold_cfg)
-            .map_err(|e| format!("build.rs {} front error: {e:?}", bs_path.display()))?;
+        let bs_lazy = LazyConfig {
+            enabled: true,
+            whole_workspace: false,
+            include_pub_roots: false,
+            roots: Vec::new(),
+        };
+        let (mut built, _) = if bdep_aliases.is_empty() && bdep_recs.len() == bdep_nrx.len() {
+            let base_deps = sysroot.base_deps(jobs)?;
+            build_crate_with_shared_deps_timed_lazy(root_sf, &mut load, base_deps, bdep_recs, cold_cfg, None, None, Some(&bs_lazy))
+                .map_err(|e| format!("build.rs {} front error: {e:?}", bs_path.display()))?
+        } else {
+            let sys_nrx = sysroot.nrx_records()?;
+            let mut deps = Vec::with_capacity(sys_nrx.len() + bdep_nrx.len());
+            deps.extend_from_slice(sys_nrx);
+            deps.extend_from_slice(bdep_nrx);
+            build_crate_with_deps_timed_aliases(root_sf, &mut load, deps, cold_cfg, bdep_aliases, true)
+                .map_err(|e| format!("build.rs {} front error: {e:?}", bs_path.display()))?
+        };
         if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
             return Err(format!("build.rs {}: {}", bs_path.display(), format_refusal_summary(&built)));
         }
         wrap_void_main_for_bin(&mut built.module);
+        sysroot.remap_module_imports(&mut built.module);
+        apply_host_target_features(&mut built.module);
+        guard_fast_tier_brif_pending(&mut built.module);
         let obj =
             nanorust_front::patch::compile_object(&built.module).map_err(|e| format!("build.rs {} codegen: {e}", bs_path.display()))?;
         let obj_path = pkg_build_dir.join("build_script_build.o");
         write_atomic(&obj_path, &obj, 0o644)?;
-        link_native_executable(&obj_path, bdep_rlibs, &[], &[], sysroot, config, &bs_bin, &pkg_build_dir)?;
+        link_native_executable(
+            &obj_path,
+            &[],
+            bdep_rlibs,
+            bdep_link_libs,
+            bdep_link_search,
+            sysroot,
+            config,
+            &bs_bin,
+            &pkg_build_dir,
+        )?;
     }
 
-    let host = invocation::host_triple();
+    let host = host_triple();
+    let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("nanorust"));
+    let mut vparts = pkg.version.split('.');
+    let ver_major = vparts.next().unwrap_or("0").to_string();
+    let ver_minor = vparts.next().unwrap_or("0").to_string();
+    let ver_patch = vparts.next().unwrap_or("0").split('-').next().unwrap_or("0").to_string();
     let mut cmd = Command::new(&bs_bin);
     cmd.current_dir(&pkg.dir)
+        .env("RUSTC", &self_exe)
+        .env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .env("NANORUST_PROBE_RUSTC", "1")
         .env("CARGO_MANIFEST_DIR", &pkg.dir)
         .env("CARGO_MANIFEST_PATH", &pkg.manifest_path)
         .env("OUT_DIR", &out_dir)
         .env("CARGO_PKG_NAME", &pkg.name)
         .env("CARGO_PKG_VERSION", &pkg.version)
+        .env("CARGO_PKG_VERSION_MAJOR", ver_major)
+        .env("CARGO_PKG_VERSION_MINOR", ver_minor)
+        .env("CARGO_PKG_VERSION_PATCH", ver_patch)
+        .env("CARGO_PKG_VERSION_PRE", "")
         .env("TARGET", host)
         .env("HOST", host)
-        .env("OPT_LEVEL", if release { "3" } else { "0" })
-        .env("PROFILE", if release { "release" } else { "debug" })
-        .env("DEBUG", if release { "false" } else { "true" })
+        .env("OPT_LEVEL", "3")
+        .env("PROFILE", "release")
+        .env("DEBUG", "false")
         .env("NUM_JOBS", jobs.to_string())
         .stdin(Stdio::null());
+    let mut cfg_env: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in default_host_cfg() {
+        let env_key = format!("CARGO_CFG_{}", k.to_ascii_uppercase().replace('-', "_"));
+        let entry = cfg_env.entry(env_key).or_default();
+        if let Some(val) = v {
+            entry.push(val);
+        }
+    }
+    for (k, vals) in cfg_env {
+        cmd.env(k, vals.join(","));
+    }
+    if let Some(links) = &pkg.links {
+        cmd.env("CARGO_MANIFEST_LINKS", links);
+    }
+    for (mk, mv) in dep_meta_env {
+        cmd.env(mk, mv);
+    }
     for feat in active_features {
         let key_name = format!("CARGO_FEATURE_{}", feat.to_ascii_uppercase().replace('-', "_"));
         cmd.env(key_name, "1");
@@ -1587,10 +2067,10 @@ fn parse_build_script_stdout(stdout: &str, out_dir: &Path) -> BuildScriptResult 
     let mut res = BuildScriptResult::default();
     res.envs.insert("OUT_DIR".to_string(), out_dir.to_string_lossy().into_owned());
     for line in stdout.lines() {
-        let rest = if let Some(r) = line.strip_prefix("cargo::") {
-            r
+        let (is_modern, rest) = if let Some(r) = line.strip_prefix("cargo::") {
+            (true, r)
         } else if let Some(r) = line.strip_prefix("cargo:") {
-            r
+            (false, r)
         } else {
             continue;
         };
@@ -1607,23 +2087,80 @@ fn parse_build_script_stdout(stdout: &str, out_dir: &Path) -> BuildScriptResult 
                 res.envs.insert(k.trim().to_string(), v.to_string());
             }
         } else if let Some(lib_raw) = rest.strip_prefix("rustc-link-lib=") {
-            let name = lib_raw.rsplit_once('=').map_or(lib_raw, |(_, n)| n).trim();
+            let (kind_spec, raw_name) = lib_raw.rsplit_once('=').map_or(("", lib_raw), |(k, n)| (k.trim(), n));
+            let name = raw_name.trim();
             if !name.is_empty() {
-                res.link_libs.push(name.to_string());
+                let is_framework = kind_spec.starts_with("framework");
+                if !(cfg!(target_os = "linux") && is_framework) {
+                    if kind_spec.contains("+verbatim") {
+                        res.link_libs.push(format!(":{name}"));
+                    } else {
+                        res.link_libs.push(name.to_string());
+                    }
+                }
             }
         } else if let Some(search_raw) = rest.strip_prefix("rustc-link-search=") {
-            let path = search_raw.rsplit_once('=').map_or(search_raw, |(_, p)| p).trim();
-            if !path.is_empty() {
+            let (kind_spec, raw_path) = search_raw.split_once('=').map_or(("", search_raw), |(k, p)| {
+                if matches!(k.trim(), "dependency" | "crate" | "native" | "framework" | "all") {
+                    (k.trim(), p)
+                } else {
+                    ("", search_raw)
+                }
+            });
+            let path = raw_path.trim();
+            if !path.is_empty() && !(cfg!(target_os = "linux") && kind_spec == "framework") {
                 res.link_search.push(PathBuf::from(path));
+            }
+        } else if is_modern {
+            if let Some(meta_raw) = rest.strip_prefix("metadata=")
+                && let Some((k, v)) = meta_raw.split_once('=')
+            {
+                let key = k.trim();
+                if !key.is_empty() {
+                    res.metadata.insert(key.to_string(), v.to_string());
+                }
+            }
+        } else if !rest.starts_with("rustc-")
+            && !rest.starts_with("rerun-")
+            && !rest.starts_with("warning=")
+            && !rest.starts_with("error=")
+            && let Some((k, v)) = rest.split_once('=')
+        {
+            let key = k.trim();
+            if !key.is_empty() {
+                res.metadata.insert(key.to_string(), v.to_string());
             }
         }
     }
     res
 }
 
+fn sync_stable_link_input(src: &Path, dst: &Path) -> Result<(), String> {
+    if let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(dst))
+        && sm.dev() == dm.dev()
+        && sm.ino() == dm.ino()
+        && sm.len() == dm.len()
+    {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    if fs::hard_link(src, &tmp).is_err() {
+        fs::copy(src, &tmp).map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    }
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("rename {} -> {}: {e}", tmp.display(), dst.display())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn link_native_executable(
     bin_obj: &Path,
+    dep_objs: &[(String, PathBuf)],
     dep_rlibs: &[PathBuf],
     extra_libs: &[String],
     extra_search: &[PathBuf],
@@ -1633,14 +2170,21 @@ fn link_native_executable(
     cache_dir: &Path,
 ) -> Result<bool, String> {
     let mut lh = Hasher::new();
-    lh.field("v", b"nanorust-native-link-v2");
+    lh.field("v", b"nanorust-native-link-v3");
     lh.field("standalone", &[u8::from(sysroot.standalone)]);
     lh.field("bin_obj", bin_obj.to_string_lossy().as_bytes());
     if let Ok(m) = fs::metadata(bin_obj) {
         lh.field("bin_len", &m.len().to_le_bytes());
     }
-    for r in dep_rlibs {
-        lh.field("dep_rlib", r.to_string_lossy().as_bytes());
+    if !dep_objs.is_empty() {
+        for (name, p) in dep_objs {
+            lh.field("dep_name", name.as_bytes());
+            lh.field("dep_obj", p.to_string_lossy().as_bytes());
+        }
+    } else {
+        for r in dep_rlibs {
+            lh.field("dep_rlib", r.to_string_lossy().as_bytes());
+        }
     }
     for l in extra_libs {
         lh.field("lib", l.as_bytes());
@@ -1649,13 +2193,28 @@ fn link_native_executable(
         lh.field("search", s.to_string_lossy().as_bytes());
     }
     let link_key = lh.finish().hex();
-    let key_file = cache_dir.join(format!("{}.linkkey", bin_out.file_name().and_then(|n| n.to_str()).unwrap_or("bin")));
+    let bin_stem = bin_out.file_name().and_then(|n| n.to_str()).unwrap_or("bin");
+    let key_file = cache_dir.join(format!("{bin_stem}.linkkey"));
     if bin_out.is_file() && fs::read_to_string(&key_file).ok().as_deref() == Some(link_key.as_str()) {
         return Ok(false);
     }
 
-    let ld_bin = find_nanorust_ld().ok_or_else(|| "cannot locate sibling nanorust-ld binary".to_string())?;
+    if let Some(parent) = bin_out.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
 
+    let ld_bin = find_nanorust_ld().ok_or_else(|| "cannot locate sibling nanorust-ld binary".to_string())?;
+    let inputs_dir = cache_dir.join("link-inputs").join(bin_stem);
+    let stable_bin_obj = inputs_dir.join(format!("{bin_stem}.bin.o"));
+    sync_stable_link_input(bin_obj, &stable_bin_obj)?;
+    let mut stable_dep_objs: Vec<PathBuf> = Vec::with_capacity(dep_objs.len());
+    for (idx, (crate_name, obj_path)) in dep_objs.iter().enumerate() {
+        let stable_path = inputs_dir.join(format!("dep_{idx:04}_{crate_name}.o"));
+        sync_stable_link_input(obj_path, &stable_path)?;
+        stable_dep_objs.push(stable_path);
+    }
+
+    let direct_ld = sysroot.standalone || find_linux_x86_64_crt().is_some();
     let tmp_out = bin_out.with_extension("native-tmp");
     let linked = if sysroot.standalone {
         let crt_path = ensure_standalone_crt_file(cache_dir)?;
@@ -1664,12 +2223,19 @@ fn link_native_executable(
         cmd.args(["-m", "elf_x86_64", "-pie", "-nostdlib", "--gc-sections", "-e", "_start"])
             .arg(&crt_path)
             .arg(&rt_path)
-            .arg(bin_obj)
-            .arg("--start-group");
-        for rlib in dep_rlibs {
-            cmd.arg(rlib);
+            .arg(&stable_bin_obj);
+        if !stable_dep_objs.is_empty() {
+            for obj in &stable_dep_objs {
+                cmd.arg(obj);
+            }
+        } else {
+            cmd.arg("--start-group");
+            for rlib in dep_rlibs {
+                cmd.arg(rlib);
+            }
+            cmd.arg("--end-group");
         }
-        cmd.arg("--end-group").arg("-o").arg(&tmp_out).stdin(Stdio::null());
+        cmd.arg("-o").arg(bin_out).stdin(Stdio::null());
         cmd.output().map_err(|e| format!("spawn nanorust-ld: {e}"))?
     } else if let Some(crt) = find_linux_x86_64_crt() {
         let shim_path = ensure_alloc_shim_file(sysroot, cache_dir)?;
@@ -1686,16 +2252,27 @@ fn link_native_executable(
         .arg(&crt.scrt1)
         .arg(&crt.crti)
         .arg(&crt.crtbegin)
-        .arg(bin_obj)
-        .arg(&shim_path)
-        .arg("--start-group");
-        for rlib in dep_rlibs {
-            cmd.arg(rlib);
+        .arg(&stable_bin_obj)
+        .arg(&shim_path);
+        if !stable_dep_objs.is_empty() {
+            for obj in &stable_dep_objs {
+                cmd.arg(obj);
+            }
+            cmd.arg("--start-group");
+            for rlib in &sysroot.rlibs {
+                cmd.arg(rlib);
+            }
+            cmd.arg("--end-group");
+        } else {
+            cmd.arg("--start-group");
+            for rlib in dep_rlibs {
+                cmd.arg(rlib);
+            }
+            for rlib in &sysroot.rlibs {
+                cmd.arg(rlib);
+            }
+            cmd.arg("--end-group");
         }
-        for rlib in &sysroot.rlibs {
-            cmd.arg(rlib);
-        }
-        cmd.arg("--end-group");
         for sdir in extra_search {
             cmd.arg("-L").arg(sdir);
         }
@@ -1710,7 +2287,7 @@ fn link_native_executable(
             .arg(&crt.crtend)
             .arg(&crt.crtn)
             .arg("-o")
-            .arg(&tmp_out)
+            .arg(bin_out)
             .stdin(Stdio::null());
         cmd.output().map_err(|e| format!("spawn nanorust-ld: {e}"))?
     } else {
@@ -1748,13 +2325,19 @@ fn link_native_executable(
     };
 
     if !linked.status.success() {
-        let _ = fs::remove_file(&tmp_out);
+        if !direct_ld {
+            let _ = fs::remove_file(&tmp_out);
+        }
         let stderr = String::from_utf8_lossy(&linked.stderr);
         let first = stderr.lines().take(8).collect::<Vec<_>>().join(" | ");
         return Err(format!("nanorust-ld failed linking {}: {first}", bin_out.display()));
     }
-    let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o755));
-    fs::rename(&tmp_out, bin_out).map_err(|e| format!("install {}: {e}", bin_out.display()))?;
+    if !direct_ld {
+        let _ = fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o755));
+        fs::rename(&tmp_out, bin_out).map_err(|e| format!("install {}: {e}", bin_out.display()))?;
+    } else {
+        let _ = fs::set_permissions(bin_out, fs::Permissions::from_mode(0o755));
+    }
     let _ = write_atomic(&key_file, link_key.as_bytes(), 0o644);
     Ok(true)
 }
@@ -1851,31 +2434,126 @@ fn standalone_sysroot() -> SysrootPaths {
         shared_base: OnceLock::new(),
         alloc_prefix: None,
         catch_unwind_cleanup: None,
+        needs_remap: false,
+        home: PathBuf::new(),
+        sym_map: OnceLock::new(),
     }
+}
+
+fn extract_std_disambiguator(bytes: &[u8]) -> Option<String> {
+    for prefix in [
+        b"_RNvNtNtCs".as_slice(),
+        b"_RNvNvNtCs".as_slice(),
+        b"_RNvNtCs".as_slice(),
+        b"_RNvCs".as_slice(),
+    ] {
+        let mut from = 0usize;
+        while let Some(rel) = bytes[from..].windows(prefix.len()).position(|w| w == prefix) {
+            let tag_start = from + rel + prefix.len();
+            let mut tag_end = tag_start;
+            while tag_end < bytes.len() && bytes[tag_end].is_ascii_alphanumeric() && tag_end - tag_start <= 20 {
+                tag_end += 1;
+            }
+            if tag_end > tag_start
+                && bytes[tag_end..].starts_with(b"_3std")
+                && let Ok(tag) = std::str::from_utf8(&bytes[tag_start..tag_end])
+            {
+                return Some(tag.to_string());
+            }
+            from = tag_start;
+        }
+    }
+    None
+}
+
+fn nrx_dir_std_disambiguator(dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(dir).ok()?;
+    let std_nrx = entries.flatten().map(|e| e.path()).find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| (n.starts_with("std-") || n == "std.nrx") && n.ends_with(".nrx"))
+    })?;
+    let bytes = fs::read(std_nrx).ok()?;
+    extract_std_disambiguator(&bytes)
 }
 
 fn discover_sysroot(opts: &NativeOpts, config: &Config) -> Result<SysrootPaths, String> {
     if opts.standalone {
         return Ok(standalone_sysroot());
     }
-    let host = invocation::host_triple();
-    let Some(lib_dir) = find_sysroot_lib_dir(opts.sysroot.as_deref(), host) else {
+    let host = host_triple();
+    let lib_dirs = find_sysroot_lib_dirs(opts.sysroot.as_deref(), host);
+    if lib_dirs.is_empty() {
         if opts.sysroot.is_some() {
             return Err("cannot locate Rust sysroot lib directory at specified --sysroot path".to_string());
         }
         return Ok(standalone_sysroot());
-    };
-    let Some(nrx_dir) = find_sysroot_nrx_dir(opts.sysroot_nrx.as_deref(), config) else {
+    }
+    let nrx_dirs = find_sysroot_nrx_dirs(opts.sysroot_nrx.as_deref(), config);
+    if nrx_dirs.is_empty() {
         if opts.sysroot_nrx.is_some() {
             return Err("cannot locate sysroot .nrx export directory at specified --sysroot-nrx path".to_string());
         }
         return Ok(standalone_sysroot());
-    };
-    let rlibs = ordered_sysroot_rlibs(&lib_dir);
-    if rlibs.is_empty() {
-        return Ok(standalone_sysroot());
     }
-    let (alloc_prefix, catch_unwind_cleanup) = load_or_discover_std_symbols(&lib_dir, &config.home);
+    let nrx_tags: Vec<(PathBuf, Option<String>)> = nrx_dirs
+        .into_iter()
+        .map(|d| {
+            let tag = nrx_dir_std_disambiguator(&d);
+            (d, tag)
+        })
+        .collect();
+    struct SysrootCandidate {
+        lib_dir: PathBuf,
+        nrx_dir: PathBuf,
+        rlibs: Vec<PathBuf>,
+        alloc_prefix: Option<String>,
+        catch_unwind_cleanup: Option<String>,
+    }
+    let mut first_valid: Option<SysrootCandidate> = None;
+    let mut chosen: Option<SysrootCandidate> = None;
+    for lib_dir in &lib_dirs {
+        let rlibs = ordered_sysroot_rlibs(lib_dir);
+        if rlibs.is_empty() {
+            continue;
+        }
+        let (alloc_prefix, catch_unwind_cleanup) = load_or_discover_std_symbols(lib_dir, &config.home);
+        let lib_tag = catch_unwind_cleanup
+            .as_deref()
+            .and_then(|s| extract_std_disambiguator(s.as_bytes()));
+        if first_valid.is_none() {
+            first_valid = Some(SysrootCandidate {
+                lib_dir: lib_dir.clone(),
+                nrx_dir: nrx_tags[0].0.clone(),
+                rlibs: rlibs.clone(),
+                alloc_prefix: alloc_prefix.clone(),
+                catch_unwind_cleanup: catch_unwind_cleanup.clone(),
+            });
+        }
+        if let Some(ref ltag) = lib_tag
+            && let Some((ndir, _)) = nrx_tags.iter().find(|(_, ntag)| ntag.as_deref() == Some(ltag.as_str()))
+        {
+            chosen = Some(SysrootCandidate {
+                lib_dir: lib_dir.clone(),
+                nrx_dir: ndir.clone(),
+                rlibs,
+                alloc_prefix,
+                catch_unwind_cleanup,
+            });
+            break;
+        }
+    }
+    let exact_match = chosen.is_some();
+    let Some(SysrootCandidate {
+        lib_dir,
+        nrx_dir,
+        rlibs,
+        alloc_prefix,
+        catch_unwind_cleanup,
+    }) = chosen.or(first_valid)
+    else {
+        return Ok(standalone_sysroot());
+    };
     Ok(SysrootPaths {
         standalone: false,
         lib_dir,
@@ -1885,6 +2563,9 @@ fn discover_sysroot(opts: &NativeOpts, config: &Config) -> Result<SysrootPaths, 
         shared_base: OnceLock::new(),
         alloc_prefix,
         catch_unwind_cleanup,
+        needs_remap: !exact_match,
+        home: config.home.clone(),
+        sym_map: OnceLock::new(),
     })
 }
 
@@ -1958,7 +2639,7 @@ fn load_or_discover_std_symbols(syslib: &Path, home: &Path) -> (Option<String>, 
     (alloc, cleanup)
 }
 
-fn find_sysroot_lib_dir(explicit: Option<&Path>, host: &str) -> Option<PathBuf> {
+fn find_sysroot_lib_dirs(explicit: Option<&Path>, host: &str) -> Vec<PathBuf> {
     let resolve_candidate = |p: &Path| -> Option<PathBuf> {
         if has_libstd_rlib(p) {
             return Some(p.to_path_buf());
@@ -1969,46 +2650,61 @@ fn find_sysroot_lib_dir(explicit: Option<&Path>, host: &str) -> Option<PathBuf> 
         }
         None
     };
-    if let Some(p) = explicit
-        && let Some(found) = resolve_candidate(p)
-    {
-        return Some(found);
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    if let Some(p) = explicit {
+        if let Some(found) = resolve_candidate(p) {
+            push_unique(found);
+        }
+        return out;
     }
+    let mut tc_dirs: Vec<PathBuf> = Vec::new();
     for var in ["NANORUST_SYSROOT", "NANORUST_CACHED_SYSROOT"] {
         if let Ok(val) = env::var(var)
             && !val.is_empty()
-            && let Some(found) = resolve_candidate(Path::new(&val))
         {
-            return Some(found);
+            let raw = Path::new(&val);
+            if let Some(found) = resolve_candidate(raw) {
+                push_unique(found);
+            }
+            for anc in raw.ancestors() {
+                if anc.file_name().and_then(|n| n.to_str()) == Some("toolchains") {
+                    tc_dirs.push(anc.to_path_buf());
+                    break;
+                }
+            }
         }
     }
-    let mut rustup_homes: Vec<PathBuf> = Vec::new();
     if let Ok(rh) = env::var("RUSTUP_HOME")
         && !rh.is_empty()
     {
-        rustup_homes.push(PathBuf::from(rh));
+        tc_dirs.push(PathBuf::from(rh).join("toolchains"));
     }
     if let Ok(home) = env::var("HOME") {
-        rustup_homes.push(PathBuf::from(home).join(".rustup"));
+        tc_dirs.push(PathBuf::from(home).join(".rustup").join("toolchains"));
     }
-    rustup_homes.push(PathBuf::from("/opt/hand-tools/.rustup"));
-    for rh in rustup_homes {
-        let tc_dir = rh.join("toolchains");
-        let pinned = tc_dir.join(format!("{}-{host}", crate::config::PINNED_TOOLCHAIN));
-        if let Some(found) = resolve_candidate(&pinned) {
-            return Some(found);
+    tc_dirs.push(PathBuf::from("/opt/hand-tools/.rustup/toolchains"));
+    let mut visited_tc: HashSet<PathBuf> = HashSet::new();
+    for tc_dir in tc_dirs {
+        if !visited_tc.insert(tc_dir.clone()) {
+            continue;
         }
         if let Ok(entries) = fs::read_dir(&tc_dir) {
             let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             dirs.sort();
             for d in dirs.into_iter().rev() {
                 if let Some(found) = resolve_candidate(&d) {
-                    return Some(found);
+                    push_unique(found);
                 }
             }
         }
     }
-    None
+    out
 }
 
 fn has_libstd_rlib(dir: &Path) -> bool {
@@ -2022,7 +2718,7 @@ fn has_libstd_rlib(dir: &Path) -> bool {
     })
 }
 
-fn find_sysroot_nrx_dir(explicit: Option<&Path>, config: &Config) -> Option<PathBuf> {
+fn find_sysroot_nrx_dirs(explicit: Option<&Path>, config: &Config) -> Vec<PathBuf> {
     let has_core_std = |dir: &Path| -> bool {
         let Ok(entries) = fs::read_dir(dir) else {
             return false;
@@ -2043,40 +2739,49 @@ fn find_sysroot_nrx_dir(explicit: Option<&Path>, config: &Config) -> Option<Path
         }
         has_core && has_std
     };
-    if let Some(p) = explicit
-        && has_core_std(p)
-    {
-        return Some(p.to_path_buf());
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if seen.insert(p.clone()) {
+            out.push(p);
+        }
+    };
+    if let Some(p) = explicit {
+        if has_core_std(p) {
+            push_unique(p.to_path_buf());
+        }
+        return out;
     }
     if let Ok(val) = env::var("NANORUST_SYSROOT_NRX")
         && !val.is_empty()
     {
         let p = PathBuf::from(val);
         if has_core_std(&p) {
-            return Some(p);
+            push_unique(p);
         }
     }
-    let base = config.home.join("sysroot-export");
-    if let Ok(entries) = fs::read_dir(&base) {
-        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| has_core_std(p)).collect();
-        dirs.sort();
-        if let Some(last) = dirs.pop() {
-            return Some(last);
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        let fallback = PathBuf::from(home).join(".nanorust").join("sysroot-export");
-        if fallback != base
-            && let Ok(entries) = fs::read_dir(&fallback)
-        {
+    let mut push_base = |base: &Path| {
+        if let Ok(entries) = fs::read_dir(base) {
             let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| has_core_std(p)).collect();
             dirs.sort();
-            if let Some(last) = dirs.pop() {
-                return Some(last);
+            for d in dirs.into_iter().rev() {
+                push_unique(d);
             }
         }
+    };
+    let base = config.home.join("sysroot-export");
+    push_base(&base);
+    if let Ok(home) = env::var("HOME") {
+        let fallback = PathBuf::from(home).join(".nanorust").join("sysroot-export");
+        if fallback != base {
+            push_base(&fallback);
+        }
     }
-    None
+    out
+}
+
+fn find_sysroot_nrx_dir(explicit: Option<&Path>, config: &Config) -> Option<PathBuf> {
+    find_sysroot_nrx_dirs(explicit, config).into_iter().next()
 }
 
 fn load_nrx_dir(dir: &Path) -> Result<Vec<&'static [u8]>, String> {
@@ -2235,7 +2940,8 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
         .as_deref()
         .ok_or_else(|| format!("cannot locate ___rdl_alloc prefix in {}", sysroot.lib_dir.display()))?;
     let mut h = Hasher::new();
-    h.field("alloc_shim_v1", prefix.as_bytes());
+    h.field("alloc_shim_v2", prefix.as_bytes());
+    h.field("target_features", &host_target_features().to_le_bytes());
     let path = cache_dir.join(format!("alloc-shim-{}.o", &h.finish().hex()[..16]));
     if path.is_file() {
         return Ok(path);
@@ -2253,7 +2959,7 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
             sig: sig.clone(),
             linkage: nanorust_ir::Linkage::Import,
             visibility: nanorust_ir::Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: nanorust_ir::InlineHint::None,
             cold: false,
             body: None,
@@ -2267,7 +2973,7 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
             sig,
             linkage: nanorust_ir::Linkage::Export,
             visibility: nanorust_ir::Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: nanorust_ir::InlineHint::None,
             cold: false,
             body: Some(builder.finish()),
@@ -2330,7 +3036,7 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
             sig,
             linkage: nanorust_ir::Linkage::Export,
             visibility: nanorust_ir::Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: nanorust_ir::InlineHint::None,
             cold: true,
             body: Some(builder.finish()),
@@ -2344,7 +3050,7 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
         sig,
         linkage: nanorust_ir::Linkage::Export,
         visibility: nanorust_ir::Visibility::Default,
-        target_features: 0,
+        target_features: host_target_features(),
         inline: nanorust_ir::InlineHint::None,
         cold: false,
         body: Some(builder.finish()),
@@ -2391,7 +3097,7 @@ fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
         sig: wrapper_sig,
         linkage: nanorust_ir::Linkage::Export,
         visibility: nanorust_ir::Visibility::Default,
-        target_features: 0,
+        target_features: host_target_features(),
         inline: nanorust_ir::InlineHint::None,
         cold: false,
         body: Some(builder.finish()),
@@ -2520,18 +3226,20 @@ fn extract_elf64_defined_globals(obj: &[u8]) -> Vec<String> {
     syms
 }
 
-fn default_host_cfg() -> Vec<(String, Option<String>)> {
+pub(crate) fn default_host_cfg() -> Vec<(String, Option<String>)> {
     let mut cfg = Vec::new();
     if cfg!(target_os = "linux") {
         cfg.push(("unix".to_string(), None));
         cfg.push(("target_os".to_string(), Some("linux".to_string())));
         cfg.push(("target_family".to_string(), Some("unix".to_string())));
         cfg.push(("target_env".to_string(), Some("gnu".to_string())));
+        cfg.push(("target_vendor".to_string(), Some("unknown".to_string())));
     } else if cfg!(target_os = "macos") {
         cfg.push(("unix".to_string(), None));
         cfg.push(("target_os".to_string(), Some("macos".to_string())));
         cfg.push(("target_family".to_string(), Some("unix".to_string())));
         cfg.push(("target_env".to_string(), Some(String::new())));
+        cfg.push(("target_vendor".to_string(), Some("apple".to_string())));
     }
     if cfg!(target_arch = "x86_64") {
         cfg.push(("target_arch".to_string(), Some("x86_64".to_string())));
@@ -2626,6 +3334,7 @@ fn load_workspace(manifest_file: &Path) -> Result<(PathBuf, WorkspaceManifest, V
             break;
         }
     }
+    ws_dir = fs::canonicalize(&ws_dir).unwrap_or(ws_dir);
 
     let mut members: Vec<PathBuf> = Vec::new();
     if ws_manifest.has_workspace {
@@ -2638,8 +3347,22 @@ fn load_workspace(manifest_file: &Path) -> Result<(PathBuf, WorkspaceManifest, V
         for pat in &ws_manifest.members {
             for dir in expand_member_pattern(&ws_dir, pat) {
                 let canon = fs::canonicalize(&dir).unwrap_or(dir);
-                if !excluded.contains(&canon) && canon.join("Cargo.toml").is_file() {
+                if !excluded.iter().any(|ex| canon == *ex || canon.starts_with(ex)) && canon.join("Cargo.toml").is_file() {
                     members.push(canon);
+                }
+            }
+        }
+        for wspec in ws_manifest.deps.values() {
+            if let Some(rel) = &wspec.path {
+                let dir = ws_dir.join(rel);
+                if dir.join("Cargo.toml").is_file() {
+                    let canon = fs::canonicalize(&dir).unwrap_or(dir);
+                    if canon.starts_with(&ws_dir)
+                        && !excluded.iter().any(|ex| canon == *ex || canon.starts_with(ex))
+                        && !members.contains(&canon)
+                    {
+                        members.push(canon);
+                    }
                 }
             }
         }
@@ -2660,23 +3383,147 @@ fn load_workspace(manifest_file: &Path) -> Result<(PathBuf, WorkspaceManifest, V
     Ok((ws_dir, ws_manifest, members))
 }
 
+fn find_owning_workspace(
+    dir: &Path,
+    root_ws_root: &Path,
+    root_ws_manifest: &WorkspaceManifest,
+    ws_cache: &mut HashMap<PathBuf, Option<(PathBuf, WorkspaceManifest)>>,
+) -> Option<(PathBuf, WorkspaceManifest)> {
+    let mut cur = dir.to_path_buf();
+    let stop_at_root = dir.starts_with(root_ws_root);
+    loop {
+        if cur == root_ws_root {
+            return Some((root_ws_root.to_path_buf(), root_ws_manifest.clone()));
+        }
+        if let Some(cached) = ws_cache.get(&cur) {
+            if cached.is_some() {
+                return cached.clone();
+            }
+        } else {
+            let cand = cur.join("Cargo.toml");
+            let found = if cand.is_file()
+                && let Ok(text) = fs::read_to_string(&cand)
+            {
+                let parsed = parse_workspace_manifest(&text);
+                if parsed.has_workspace { Some((cur.clone(), parsed)) } else { None }
+            } else {
+                None
+            };
+            ws_cache.insert(cur.clone(), found.clone());
+            if found.is_some() {
+                return found;
+            }
+        }
+        if let Some(fname) = cur.file_name().and_then(|s| s.to_str())
+            && matches!(fname, "src" | "checkouts")
+            && cur
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .is_some_and(|p| matches!(p, "registry" | "git"))
+        {
+            return None;
+        }
+        if !cur.pop() {
+            return None;
+        }
+        if stop_at_root && !cur.starts_with(root_ws_root) {
+            return Some((root_ws_root.to_path_buf(), root_ws_manifest.clone()));
+        }
+    }
+}
+
+fn inherit_dep_from_workspace(
+    dep: &mut DepSpec,
+    pkg_dir: &Path,
+    ws_root: &Path,
+    ws: &WorkspaceManifest,
+    fallback_ws: Option<(&Path, &WorkspaceManifest)>,
+) {
+    if dep.workspace {
+        let target_name = dep.package.as_deref().unwrap_or(&dep.dep_key);
+        let found = ws
+            .deps
+            .get(&dep.dep_key)
+            .or_else(|| ws.deps.get(target_name))
+            .map(|w| (ws_root, w))
+            .or_else(|| fallback_ws.and_then(|(fr, fw)| fw.deps.get(&dep.dep_key).or_else(|| fw.deps.get(target_name)).map(|w| (fr, w))));
+        if let Some((wr, wspec)) = found {
+            if dep.package.is_none() {
+                dep.package = wspec.package.clone();
+            }
+            if dep.path.is_none()
+                && dep.resolved_path.is_none()
+                && let Some(wp) = &wspec.path
+            {
+                dep.resolved_path = Some(wr.join(wp));
+            }
+            if dep.version.is_none() {
+                dep.version = wspec.version.clone();
+            }
+            if dep.git.is_none() {
+                dep.git = wspec.git.clone();
+                if dep.rev.is_none() {
+                    dep.rev = wspec.rev.clone();
+                }
+                if dep.branch.is_none() {
+                    dep.branch = wspec.branch.clone();
+                }
+                if dep.tag.is_none() {
+                    dep.tag = wspec.tag.clone();
+                }
+            }
+            dep.default_features = match (wspec.default_features, dep.default_features) {
+                (Some(false), Some(true)) => Some(true),
+                (Some(false), _) => Some(false),
+                (_, Some(false)) => Some(false),
+                _ => Some(true),
+            };
+            for wf in &wspec.features {
+                if !dep.features.contains(wf) {
+                    dep.features.push(wf.clone());
+                }
+            }
+        }
+    }
+    if dep.resolved_path.is_none()
+        && let Some(rel) = &dep.path
+    {
+        dep.resolved_path = Some(pkg_dir.join(rel));
+    }
+}
+
 fn resolve_package(
     dir: &Path,
     manifest_path: &Path,
-    pm: PackageManifest,
+    mut pm: PackageManifest,
+    ws_root: &Path,
     ws: &WorkspaceManifest,
+    fallback_ws: Option<(&Path, &WorkspaceManifest)>,
     is_workspace_member: bool,
 ) -> ResolvedPackage {
     let edition = if pm.edition_workspace {
-        ws.edition.unwrap_or(Edition::E2021)
+        ws.edition
+            .or_else(|| fallback_ws.and_then(|(_, fw)| fw.edition))
+            .unwrap_or(Edition::E2021)
     } else {
-        pm.edition.or(ws.edition).unwrap_or(Edition::E2021)
+        pm.edition.unwrap_or(Edition::E2021)
     };
     let version = if pm.version_workspace || pm.version.is_empty() {
-        ws.version.clone().unwrap_or_else(|| "0.1.0".to_string())
+        ws.version
+            .clone()
+            .or_else(|| fallback_ws.and_then(|(_, fw)| fw.version.clone()))
+            .unwrap_or_else(|| "0.1.0".to_string())
     } else {
         pm.version
     };
+
+    for dep in &mut pm.deps {
+        inherit_dep_from_workspace(dep, dir, ws_root, ws, fallback_ws);
+    }
+    for bdep in &mut pm.build_deps {
+        inherit_dep_from_workspace(bdep, dir, ws_root, ws, fallback_ws);
+    }
 
     let lib_target = if let Some(lp) = &pm.lib_path {
         let p = dir.join(lp);
@@ -2686,7 +3533,7 @@ fn resolve_package(
         } else {
             None
         }
-    } else {
+    } else if pm.has_lib_table || pm.autolib {
         let p = dir.join("src/lib.rs");
         if p.is_file() {
             let name = pm.lib_name.clone().unwrap_or_else(|| pm.name.replace('-', "_"));
@@ -2694,6 +3541,8 @@ fn resolve_package(
         } else {
             None
         }
+    } else {
+        None
     };
 
     let mut bin_targets: Vec<BinTarget> = Vec::new();
@@ -2706,38 +3555,40 @@ fn resolve_package(
             });
         }
     }
-    if bin_targets.is_empty() {
-        let main_rs = dir.join("src/main.rs");
-        if main_rs.is_file() {
-            bin_targets.push(BinTarget {
-                name: pm.name.clone(),
-                path: main_rs,
-            });
+    if pm.autobins {
+        if bin_targets.is_empty() {
+            let main_rs = dir.join("src/main.rs");
+            if main_rs.is_file() {
+                bin_targets.push(BinTarget {
+                    name: pm.name.clone(),
+                    path: main_rs,
+                });
+            }
         }
-    }
-    let src_bin = dir.join("src/bin");
-    if let Ok(entries) = fs::read_dir(&src_bin) {
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        paths.sort();
-        for p in paths {
-            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
-                if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        let src_bin = dir.join("src/bin");
+        if let Ok(entries) = fs::read_dir(&src_bin) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                        && !bin_targets.iter().any(|b| b.name == stem)
+                    {
+                        bin_targets.push(BinTarget {
+                            name: stem.to_string(),
+                            path: p,
+                        });
+                    }
+                } else if p.is_dir()
+                    && p.join("main.rs").is_file()
+                    && let Some(stem) = p.file_name().and_then(|s| s.to_str())
                     && !bin_targets.iter().any(|b| b.name == stem)
                 {
                     bin_targets.push(BinTarget {
                         name: stem.to_string(),
-                        path: p,
+                        path: p.join("main.rs"),
                     });
                 }
-            } else if p.is_dir()
-                && p.join("main.rs").is_file()
-                && let Some(stem) = p.file_name().and_then(|s| s.to_str())
-                && !bin_targets.iter().any(|b| b.name == stem)
-            {
-                bin_targets.push(BinTarget {
-                    name: stem.to_string(),
-                    path: p.join("main.rs"),
-                });
             }
         }
     }
@@ -2752,6 +3603,15 @@ fn resolve_package(
         p.is_file().then_some(p)
     };
 
+    let mut explicit_dep_features = BTreeSet::new();
+    for items in pm.features.values() {
+        for item in items {
+            if let Some(dk) = item.strip_prefix("dep:") {
+                explicit_dep_features.insert(dk.to_string());
+            }
+        }
+    }
+
     ResolvedPackage {
         name: pm.name,
         version,
@@ -2759,68 +3619,480 @@ fn resolve_package(
         dir: dir.to_path_buf(),
         manifest_path: manifest_path.to_path_buf(),
         lib_target,
+        is_proc_macro: pm.lib_proc_macro,
         bin_targets,
         build_script,
+        links: pm.links,
         deps: pm.deps,
         build_deps: pm.build_deps,
         features_table: pm.features,
+        explicit_dep_features,
         is_workspace_member,
     }
+}
+
+fn resolve_workspace_graph(opts: &NativeOpts, manifest_file: &Path, cwd: &Path, include_build_deps: bool) -> Result<ResolvedGraph, String> {
+    let (ws_root, ws_manifest, member_dirs) = load_workspace(manifest_file)?;
+    let mut lock_pkgs: Option<Vec<LockPackage>> = None;
+    let mut registry_roots: Option<Vec<PathBuf>> = None;
+    let mut git_index: Option<GitCheckoutIndex> = None;
+    let mut ws_cache: HashMap<PathBuf, Option<(PathBuf, WorkspaceManifest)>> = HashMap::new();
+    ws_cache.insert(ws_root.clone(), Some((ws_root.clone(), ws_manifest.clone())));
+
+    let mut packages: Vec<ResolvedPackage> = Vec::new();
+    let mut pkg_by_dir: HashMap<PathBuf, usize> = HashMap::new();
+    let mut member_by_name: BTreeMap<String, usize> = BTreeMap::new();
+
+    for dir in &member_dirs {
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if pkg_by_dir.contains_key(&canon) {
+            continue;
+        }
+        let mpath = canon.join("Cargo.toml");
+        let Ok(text) = fs::read_to_string(&mpath) else {
+            continue;
+        };
+        let pm = parse_package_manifest(&text);
+        if pm.name.is_empty() {
+            continue;
+        }
+        let resolved = resolve_package(&canon, &mpath, pm, &ws_root, &ws_manifest, None, true);
+        let idx = packages.len();
+        member_by_name.insert(resolved.name.clone(), idx);
+        pkg_by_dir.insert(canon, idx);
+        packages.push(resolved);
+    }
+
+    if packages.is_empty() {
+        return Err(format!("no packages found under {}", ws_root.display()));
+    }
+
+    let root_pkg_dir =
+        fs::canonicalize(manifest_file.parent().unwrap_or(cwd)).unwrap_or_else(|_| manifest_file.parent().unwrap_or(cwd).to_path_buf());
+    let selected_roots: Vec<usize> = if !opts.packages.is_empty() {
+        let mut out = Vec::new();
+        for name in &opts.packages {
+            let idx = if let Some(&m) = member_by_name.get(name) {
+                m
+            } else if let Some(rel) = ws_manifest
+                .deps
+                .get(name)
+                .or_else(|| ws_manifest.deps.values().find(|d| d.package.as_deref() == Some(name.as_str())))
+                .and_then(|d| d.path.as_deref())
+                .or_else(|| find_workspace_patch(&ws_manifest, name, None).and_then(|p| p.path.as_deref()))
+            {
+                let abs = ws_root.join(rel);
+                load_or_get_package(&abs, &ws_root, &ws_manifest, &mut ws_cache, &mut packages, &mut pkg_by_dir)?
+            } else {
+                return Err(format!("package '{name}' not found in workspace {}", ws_root.display()));
+            };
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+        out
+    } else if !opts.bins.is_empty() {
+        let mut out = Vec::new();
+        for bname in &opts.bins {
+            let found = packages
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.is_workspace_member && p.bin_targets.iter().any(|b| b.name == *bname))
+                .map(|(i, _)| i)
+                .ok_or_else(|| format!("binary target '{bname}' not found in workspace"))?;
+            if !out.contains(&found) {
+                out.push(found);
+            }
+        }
+        out
+    } else if let Some(&idx) = pkg_by_dir.get(&root_pkg_dir) {
+        vec![idx]
+    } else if !ws_manifest.default_members.is_empty() {
+        let mut out = Vec::new();
+        for pat in &ws_manifest.default_members {
+            for d in expand_member_pattern(&ws_root, pat) {
+                let canon = fs::canonicalize(&d).unwrap_or(d);
+                if let Some(&idx) = pkg_by_dir.get(&canon)
+                    && !out.contains(&idx)
+                {
+                    out.push(idx);
+                }
+            }
+        }
+        if out.is_empty() {
+            (0..packages.len()).filter(|&i| packages[i].is_workspace_member).collect()
+        } else {
+            out
+        }
+    } else {
+        (0..packages.len()).filter(|&i| packages[i].is_workspace_member).collect()
+    };
+
+    let mut pkg_features: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
+    let mut pkg_opt_deps: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
+    let mut pkg_dep_feats: Vec<BTreeMap<String, BTreeSet<String>>> = vec![BTreeMap::new(); packages.len()];
+    let mut resolved_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
+    let mut resolved_build_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
+    let mut active_pkgs: BTreeSet<usize> = BTreeSet::new();
+
+    for &root_idx in &selected_roots {
+        active_pkgs.insert(root_idx);
+        if opts.all_features {
+            for k in packages[root_idx].features_table.keys() {
+                pkg_features[root_idx].insert(k.clone());
+            }
+            for dep in packages[root_idx].deps.iter().chain(packages[root_idx].build_deps.iter()) {
+                if dep.optional {
+                    pkg_opt_deps[root_idx].insert(dep.dep_key.clone());
+                    if !packages[root_idx].explicit_dep_features.contains(&dep.dep_key) {
+                        pkg_features[root_idx].insert(dep.dep_key.clone());
+                    }
+                }
+            }
+        } else {
+            if !opts.no_default_features && packages[root_idx].features_table.contains_key("default") {
+                pkg_features[root_idx].insert("default".to_string());
+            }
+            for feat in &opts.features {
+                if let Some((pkg_prefix, sub_feat)) = feat.split_once('/') {
+                    if pkg_prefix == packages[root_idx].name {
+                        pkg_features[root_idx].insert(sub_feat.to_string());
+                    } else {
+                        pkg_dep_feats[root_idx]
+                            .entry(pkg_prefix.to_string())
+                            .or_default()
+                            .insert(sub_feat.to_string());
+                        if packages[root_idx].deps.iter().any(|d| d.optional && d.dep_key == pkg_prefix) {
+                            pkg_opt_deps[root_idx].insert(pkg_prefix.to_string());
+                            if !packages[root_idx].explicit_dep_features.contains(pkg_prefix) {
+                                pkg_features[root_idx].insert(pkg_prefix.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    pkg_features[root_idx].insert(feat.clone());
+                }
+            }
+        }
+    }
+
+    for _ in 0..MAX_FEATURE_ROUNDS {
+        let mut changed = false;
+        let active_snap: Vec<usize> = active_pkgs.iter().copied().collect();
+        for pkg_idx in active_snap {
+            if packages[pkg_idx].is_proc_macro {
+                continue;
+            }
+            if expand_local_features_full(
+                &packages[pkg_idx],
+                &mut pkg_features[pkg_idx],
+                &mut pkg_opt_deps[pkg_idx],
+                &mut pkg_dep_feats[pkg_idx],
+            ) {
+                changed = true;
+            }
+            let parent_name = packages[pkg_idx].name.clone();
+            let parent_ver = packages[pkg_idx].version.clone();
+            let deps = packages[pkg_idx].deps.clone();
+            let bdeps = if include_build_deps && packages[pkg_idx].build_script.is_some() {
+                packages[pkg_idx].build_deps.clone()
+            } else {
+                Vec::new()
+            };
+            let enabled_opts = pkg_opt_deps[pkg_idx].clone();
+            let forwarded = pkg_dep_feats[pkg_idx].clone();
+
+            for dep in &deps {
+                if dep.optional && !enabled_opts.contains(&dep.dep_key) {
+                    continue;
+                }
+                let dep_idx = if let Some(&(_, existing)) = resolved_edges[pkg_idx].iter().find(|(k, _)| k == &dep.dep_key) {
+                    existing
+                } else {
+                    let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
+                    let rr = registry_roots.get_or_insert_with(discover_registry_roots);
+                    let gi = git_index.get_or_insert_with(GitCheckoutIndex::new);
+                    let idx = resolve_dep_package(
+                        dep,
+                        &parent_name,
+                        &parent_ver,
+                        &ws_root,
+                        &ws_manifest,
+                        lp,
+                        rr,
+                        gi,
+                        &mut ws_cache,
+                        &mut packages,
+                        &mut pkg_by_dir,
+                        &member_by_name,
+                    )?;
+                    while pkg_features.len() < packages.len() {
+                        pkg_features.push(BTreeSet::new());
+                        pkg_opt_deps.push(BTreeSet::new());
+                        pkg_dep_feats.push(BTreeMap::new());
+                        resolved_edges.push(Vec::new());
+                        resolved_build_edges.push(Vec::new());
+                    }
+                    resolved_edges[pkg_idx].push((dep.dep_key.clone(), idx));
+                    active_pkgs.insert(idx);
+                    changed = true;
+                    idx
+                };
+                let extra_from_parent = forwarded.get(&dep.dep_key);
+                if apply_dep_features_full(dep, extra_from_parent, &packages[dep_idx], &mut pkg_features[dep_idx]) {
+                    changed = true;
+                }
+            }
+
+            for bdep in &bdeps {
+                if bdep.optional && !enabled_opts.contains(&bdep.dep_key) {
+                    continue;
+                }
+                let dep_idx = if let Some(&(_, existing)) = resolved_build_edges[pkg_idx].iter().find(|(k, _)| k == &bdep.dep_key) {
+                    existing
+                } else {
+                    let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
+                    let rr = registry_roots.get_or_insert_with(discover_registry_roots);
+                    let gi = git_index.get_or_insert_with(GitCheckoutIndex::new);
+                    let idx = resolve_dep_package(
+                        bdep,
+                        &parent_name,
+                        &parent_ver,
+                        &ws_root,
+                        &ws_manifest,
+                        lp,
+                        rr,
+                        gi,
+                        &mut ws_cache,
+                        &mut packages,
+                        &mut pkg_by_dir,
+                        &member_by_name,
+                    )?;
+                    while pkg_features.len() < packages.len() {
+                        pkg_features.push(BTreeSet::new());
+                        pkg_opt_deps.push(BTreeSet::new());
+                        pkg_dep_feats.push(BTreeMap::new());
+                        resolved_edges.push(Vec::new());
+                        resolved_build_edges.push(Vec::new());
+                    }
+                    resolved_build_edges[pkg_idx].push((bdep.dep_key.clone(), idx));
+                    active_pkgs.insert(idx);
+                    changed = true;
+                    idx
+                };
+                let extra_from_parent = forwarded.get(&bdep.dep_key);
+                if apply_dep_features_full(bdep, extra_from_parent, &packages[dep_idx], &mut pkg_features[dep_idx]) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let visited_list: Vec<usize> = active_pkgs.into_iter().collect();
+    Ok(ResolvedGraph {
+        ws_root,
+        packages,
+        selected_roots,
+        visited_list,
+        pkg_features,
+        resolved_edges,
+        resolved_build_edges,
+    })
+}
+
+fn normalize_patch_source(src: &str) -> String {
+    let trimmed = src.trim().trim_end_matches('/');
+    trimmed.strip_suffix(".git").unwrap_or(trimmed).to_string()
+}
+
+fn find_workspace_patch<'a>(ws_manifest: &'a WorkspaceManifest, target_name: &str, dep_git: Option<&str>) -> Option<&'a DepSpec> {
+    if ws_manifest.patches.is_empty() {
+        return None;
+    }
+    let primary_key = if let Some(git_url) = dep_git {
+        normalize_patch_source(git_url)
+    } else {
+        "crates-io".to_string()
+    };
+    if let Some(table) = ws_manifest.patches.get(&primary_key) {
+        if let Some(spec) = table.get(target_name) {
+            return Some(spec);
+        }
+        if let Some(spec) = table.values().find(|s| s.package.as_deref() == Some(target_name)) {
+            return Some(spec);
+        }
+    }
+    for (src_key, table) in &ws_manifest.patches {
+        if *src_key == primary_key {
+            continue;
+        }
+        if let Some(git_url) = dep_git
+            && normalize_patch_source(src_key) == normalize_patch_source(git_url)
+        {
+            if let Some(spec) = table.get(target_name) {
+                return Some(spec);
+            }
+            if let Some(spec) = table.values().find(|s| s.package.as_deref() == Some(target_name)) {
+                return Some(spec);
+            }
+        }
+    }
+    None
+}
+
+fn find_lock_package<'a>(
+    lock_pkgs: &'a [LockPackage],
+    parent_name: &str,
+    parent_ver: &str,
+    target_name: &str,
+    version_req: Option<&str>,
+    prefer_git: Option<&str>,
+) -> Option<&'a LockPackage> {
+    if lock_pkgs.is_empty() {
+        return None;
+    }
+    let parent = lock_pkgs
+        .iter()
+        .find(|lp| lp.name == parent_name && lp.version == parent_ver)
+        .or_else(|| lock_pkgs.iter().find(|lp| lp.name == parent_name));
+    if let Some(p) = parent {
+        let mut candidates: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+        for dep_entry in &p.deps {
+            let mut parts = dep_entry.splitn(3, ' ');
+            let Some(dname) = parts.next() else {
+                continue;
+            };
+            if dname != target_name {
+                continue;
+            }
+            let dver = parts.next();
+            let dsrc = parts.next().map(|s| s.trim_matches(|c| c == '(' || c == ')'));
+            candidates.push((dver, dsrc));
+        }
+        for (dver, dsrc) in candidates {
+            if let Some(lp) = lock_pkgs.iter().find(|lp| {
+                lp.name == target_name && dver.is_none_or(|v| lp.version == v) && dsrc.is_none_or(|s| lp.source.as_deref() == Some(s))
+            }) {
+                return Some(lp);
+            }
+        }
+    }
+    let mut matching: Vec<&LockPackage> = lock_pkgs.iter().filter(|lp| lp.name == target_name).collect();
+    if matching.is_empty() {
+        return None;
+    }
+    if matching.len() == 1 {
+        return Some(matching[0]);
+    }
+    if let Some(git_url) = prefer_git {
+        let norm = normalize_patch_source(git_url);
+        if let Some(lp) = matching.iter().copied().find(|lp| {
+            lp.source.as_deref().is_some_and(|s| {
+                s.starts_with("git+") && normalize_patch_source(s.trim_start_matches("git+").split(['?', '#']).next().unwrap_or("")) == norm
+            })
+        }) {
+            return Some(lp);
+        }
+    }
+    if let Some(req) = version_req
+        && let Some(lp) = matching.iter().copied().find(|lp| version_matches_req(&lp.version, req))
+    {
+        return Some(lp);
+    }
+    matching.sort_by_key(|a| parse_semver_tuple(&a.version));
+    matching.pop()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_dep_package(
     dep: &DepSpec,
-    pkg_dir: &Path,
-    ws_root: &Path,
-    ws_manifest: &WorkspaceManifest,
+    parent_name: &str,
+    parent_ver: &str,
+    root_ws_root: &Path,
+    root_ws_manifest: &WorkspaceManifest,
     lock_pkgs: &[LockPackage],
     registry_roots: &[PathBuf],
+    git_index: &mut GitCheckoutIndex,
+    ws_cache: &mut HashMap<PathBuf, Option<(PathBuf, WorkspaceManifest)>>,
     packages: &mut Vec<ResolvedPackage>,
     pkg_by_dir: &mut HashMap<PathBuf, usize>,
     member_by_name: &BTreeMap<String, usize>,
 ) -> Result<usize, String> {
     let target_name = dep.package.as_deref().unwrap_or(&dep.dep_key);
-    let path_rel = dep.path.clone();
-    let mut version_req = dep.version.clone();
-    if dep.workspace
-        && let Some(wspec) = ws_manifest.deps.get(&dep.dep_key).or_else(|| ws_manifest.deps.get(target_name))
-    {
-        if path_rel.is_none()
-            && let Some(wp) = &wspec.path
-        {
-            let abs = ws_root.join(wp);
+    if let Some(abs) = &dep.resolved_path {
+        let canon = fs::canonicalize(abs).unwrap_or_else(|_| abs.clone());
+        return load_or_get_package(&canon, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
+    }
+    if let Some(patch) = find_workspace_patch(root_ws_manifest, target_name, dep.git.as_deref()) {
+        if let Some(rel) = &patch.path {
+            let abs = root_ws_root.join(rel);
             let canon = fs::canonicalize(&abs).unwrap_or(abs);
-            return load_or_get_package(&canon, ws_manifest, packages, pkg_by_dir);
+            return load_or_get_package(&canon, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
         }
-        if version_req.is_none() {
-            version_req = wspec.version.clone();
+        if let Some(git_url) = &patch.git
+            && let Some(git_dir) = git_index.find_by_git_spec(target_name, git_url, patch.rev.as_deref())
+        {
+            return load_or_get_package(&git_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
         }
     }
-    if let Some(rel) = path_rel {
-        let abs = pkg_dir.join(rel);
-        let canon = fs::canonicalize(&abs).unwrap_or(abs);
-        return load_or_get_package(&canon, ws_manifest, packages, pkg_by_dir);
+    let locked = find_lock_package(
+        lock_pkgs,
+        parent_name,
+        parent_ver,
+        target_name,
+        dep.version.as_deref(),
+        dep.git.as_deref(),
+    );
+    if let Some(lp) = locked {
+        match lp.source.as_deref() {
+            None => {
+                if let Some(&idx) = member_by_name.get(target_name) {
+                    return Ok(idx);
+                }
+            }
+            Some(src) if src.starts_with("registry+") => {
+                if let Some(reg_dir) = find_registry_package_dir(registry_roots, target_name, Some(&lp.version), dep.version.as_deref()) {
+                    return load_or_get_package(&reg_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
+                }
+            }
+            Some(src) if src.starts_with("git+") => {
+                if let Some(git_dir) = git_index.find_by_lock_source(target_name, src) {
+                    return load_or_get_package(&git_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
+                }
+            }
+            _ => {}
+        }
     }
-    if let Some(&idx) = member_by_name.get(target_name) {
+    if dep.git.is_none()
+        && let Some(&idx) = member_by_name.get(target_name)
+    {
         return Ok(idx);
     }
-    let locked_ver = lock_pkgs
-        .iter()
-        .find(|lp| lp.name == target_name && lp.source.as_deref().is_some_and(|s| s.starts_with("registry+")))
+    if let Some(git_url) = &dep.git
+        && let Some(git_dir) = git_index.find_by_git_spec(target_name, git_url, dep.rev.as_deref())
+    {
+        return load_or_get_package(&git_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
+    }
+    let locked_ver = locked
+        .filter(|lp| lp.source.as_deref().is_some_and(|s| s.starts_with("registry+")))
         .map(|lp| lp.version.as_str());
-    if let Some(reg_dir) = find_registry_package_dir(registry_roots, target_name, locked_ver, version_req.as_deref()) {
-        return load_or_get_package(&reg_dir, ws_manifest, packages, pkg_by_dir);
+    if let Some(reg_dir) = find_registry_package_dir(registry_roots, target_name, locked_ver, dep.version.as_deref()) {
+        return load_or_get_package(&reg_dir, root_ws_root, root_ws_manifest, ws_cache, packages, pkg_by_dir);
     }
     Err(format!(
-        "cannot resolve dependency '{target_name}' (version {:?}) from workspace or local cargo registry",
-        locked_ver.or(version_req.as_deref())
+        "cannot resolve dependency '{target_name}' (version {:?}) from workspace, patches, git checkouts, or local cargo registry",
+        locked_ver.or(dep.version.as_deref())
     ))
 }
 
 fn load_or_get_package(
     dir: &Path,
-    ws_manifest: &WorkspaceManifest,
+    root_ws_root: &Path,
+    root_ws_manifest: &WorkspaceManifest,
+    ws_cache: &mut HashMap<PathBuf, Option<(PathBuf, WorkspaceManifest)>>,
     packages: &mut Vec<ResolvedPackage>,
     pkg_by_dir: &mut HashMap<PathBuf, usize>,
 ) -> Result<usize, String> {
@@ -2831,20 +4103,37 @@ fn load_or_get_package(
     let mpath = canon.join("Cargo.toml");
     let text = fs::read_to_string(&mpath).map_err(|e| format!("read {}: {e}", mpath.display()))?;
     let pm = parse_package_manifest(&text);
-    let resolved = resolve_package(&canon, &mpath, pm, ws_manifest, false);
+    let owned_ws = if pm.needs_workspace() {
+        find_owning_workspace(&canon, root_ws_root, root_ws_manifest, ws_cache)
+    } else {
+        None
+    };
+    let resolved = if let Some((own_root, own_ws)) = &owned_ws {
+        let fallback = if own_root != root_ws_root {
+            Some((root_ws_root, root_ws_manifest))
+        } else {
+            None
+        };
+        resolve_package(&canon, &mpath, pm, own_root, own_ws, fallback, false)
+    } else {
+        resolve_package(&canon, &mpath, pm, root_ws_root, root_ws_manifest, None, false)
+    };
     let idx = packages.len();
     pkg_by_dir.insert(canon, idx);
     packages.push(resolved);
     Ok(idx)
 }
 
-fn discover_registry_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let cargo_home = env::var_os("CARGO_HOME")
+fn cargo_home_dir() -> Option<PathBuf> {
+    env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
-    if let Some(ch) = cargo_home {
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
+}
+
+fn discover_registry_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(ch) = cargo_home_dir() {
         let src_dir = ch.join("registry").join("src");
         if let Ok(entries) = fs::read_dir(&src_dir) {
             let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -2853,6 +4142,190 @@ fn discover_registry_roots() -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+struct GitCheckoutIndex {
+    checkouts_dir: Option<PathBuf>,
+    scanned_revs: HashMap<PathBuf, HashMap<String, PathBuf>>,
+}
+
+impl GitCheckoutIndex {
+    fn new() -> Self {
+        let checkouts_dir = cargo_home_dir().map(|ch| ch.join("git").join("checkouts")).filter(|p| p.is_dir());
+        Self {
+            checkouts_dir,
+            scanned_revs: HashMap::new(),
+        }
+    }
+
+    fn scan_rev_dir(&mut self, rev_dir: &Path) -> &HashMap<String, PathBuf> {
+        if !self.scanned_revs.contains_key(rev_dir) {
+            let mut map = HashMap::new();
+            let mut stack = vec![rev_dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let toml = dir.join("Cargo.toml");
+                if toml.is_file()
+                    && let Ok(text) = fs::read_to_string(&toml)
+                {
+                    let pm = parse_package_manifest(&text);
+                    if !pm.name.is_empty() {
+                        map.entry(pm.name).or_insert_with(|| dir.clone());
+                    }
+                }
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    let mut kids: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                    kids.sort();
+                    for kid in kids {
+                        if kid.is_dir()
+                            && let Some(name) = kid.file_name().and_then(|s| s.to_str())
+                            && !matches!(name, ".git" | "target" | "node_modules")
+                        {
+                            stack.push(kid);
+                        }
+                    }
+                }
+            }
+            self.scanned_revs.insert(rev_dir.to_path_buf(), map);
+        }
+        &self.scanned_revs[rev_dir]
+    }
+
+    fn find_by_lock_source(&mut self, pkg_name: &str, lock_source: &str) -> Option<PathBuf> {
+        let body = lock_source.strip_prefix("git+").unwrap_or(lock_source);
+        let (url_part, rev_hash) = match body.split_once('#') {
+            Some((u, h)) => (u, Some(h)),
+            None => (body, None),
+        };
+        let clean_url = url_part.split('?').next().unwrap_or(url_part);
+        self.find_by_git_spec(pkg_name, clean_url, rev_hash)
+    }
+
+    fn find_by_git_spec(&mut self, pkg_name: &str, git_url: &str, rev: Option<&str>) -> Option<PathBuf> {
+        let checkouts = self.checkouts_dir.clone()?;
+        let norm = normalize_patch_source(git_url);
+        let repo_stem = norm.rsplit('/').next().unwrap_or("");
+        let repo_prefix = format!("{repo_stem}-");
+        let Ok(entries) = fs::read_dir(&checkouts) else {
+            return None;
+        };
+        let mut repo_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| repo_stem.is_empty() || n.starts_with(&repo_prefix))
+            })
+            .collect();
+        repo_dirs.sort();
+        for repo_dir in repo_dirs {
+            let Ok(revs) = fs::read_dir(&repo_dir) else {
+                continue;
+            };
+            let mut rev_dirs: Vec<PathBuf> = revs.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            rev_dirs.sort();
+            if let Some(target_rev) = rev {
+                let short = &target_rev[..target_rev.len().min(7)];
+                for rdir in &rev_dirs {
+                    if rdir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| target_rev.starts_with(n) || n.starts_with(short))
+                        && let Some(found) = self.scan_rev_dir(rdir).get(pkg_name)
+                    {
+                        return Some(found.clone());
+                    }
+                }
+            }
+            for rdir in &rev_dirs {
+                if let Some(found) = self.scan_rev_dir(rdir).get(pkg_name) {
+                    return Some(found.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+fn parse_semver_tuple(ver: &str) -> (u64, u64, u64) {
+    let core = ver.split(['-', '+']).next().unwrap_or(ver);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn parse_req_parts(raw: &str) -> (u64, Option<u64>, Option<u64>) {
+    let core = raw.trim().split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u64>().ok());
+    let patch = parts.next().and_then(|s| s.parse::<u64>().ok());
+    (major, minor, patch)
+}
+
+fn version_matches_clause(ver: (u64, u64, u64), clause: &str) -> bool {
+    let c = clause.trim();
+    if c.is_empty() || c == "*" {
+        return true;
+    }
+    if let Some(rest) = c.strip_prefix(">=") {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return ver >= (maj, min.unwrap_or(0), pat.unwrap_or(0));
+    }
+    if let Some(rest) = c.strip_prefix("<=") {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return match (min, pat) {
+            (None, _) => ver.0 <= maj,
+            (Some(mi), None) => (ver.0, ver.1) <= (maj, mi),
+            (Some(mi), Some(pa)) => ver <= (maj, mi, pa),
+        };
+    }
+    if let Some(rest) = c.strip_prefix('>') {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return ver > (maj, min.unwrap_or(0), pat.unwrap_or(0));
+    }
+    if let Some(rest) = c.strip_prefix('<') {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return ver < (maj, min.unwrap_or(0), pat.unwrap_or(0));
+    }
+    if let Some(rest) = c.strip_prefix('=') {
+        let (maj, min, pat) = parse_req_parts(rest);
+        return ver.0 == maj && min.is_none_or(|m| ver.1 == m) && pat.is_none_or(|p| ver.2 == p);
+    }
+    if let Some(rest) = c.strip_prefix('~') {
+        let (maj, min, pat) = parse_req_parts(rest);
+        let lo = (maj, min.unwrap_or(0), pat.unwrap_or(0));
+        let hi = match min {
+            None => (maj + 1, 0, 0),
+            Some(mi) => (maj, mi + 1, 0),
+        };
+        return ver >= lo && ver < hi;
+    }
+    let rest = c.strip_prefix('^').unwrap_or(c);
+    let (maj, min, pat) = parse_req_parts(rest);
+    let lo = (maj, min.unwrap_or(0), pat.unwrap_or(0));
+    let hi = if maj > 0 {
+        (maj + 1, 0, 0)
+    } else if let Some(mi) = min {
+        if mi > 0 {
+            (0, mi + 1, 0)
+        } else if let Some(pa) = pat {
+            (0, 0, pa + 1)
+        } else {
+            (0, 1, 0)
+        }
+    } else {
+        (1, 0, 0)
+    };
+    ver >= lo && ver < hi
+}
+
+fn version_matches_req(ver: &str, req: &str) -> bool {
+    let v = parse_semver_tuple(ver);
+    req.split(',').all(|clause| version_matches_clause(v, clause))
 }
 
 fn find_registry_package_dir(roots: &[PathBuf], name: &str, locked_ver: Option<&str>, version_req: Option<&str>) -> Option<PathBuf> {
@@ -2866,8 +4339,7 @@ fn find_registry_package_dir(roots: &[PathBuf], name: &str, locked_ver: Option<&
         }
     }
     let prefix = format!("{name}-");
-    let clean_req = version_req.map(|r| r.trim_start_matches(['^', '~', '=', '>', '<', ' ']));
-    let mut matches: Vec<PathBuf> = Vec::new();
+    let mut matches: Vec<((u64, u64, u64), PathBuf)> = Vec::new();
     for root in roots {
         if let Ok(entries) = fs::read_dir(root) {
             for e in entries.flatten() {
@@ -2876,15 +4348,15 @@ fn find_registry_package_dir(roots: &[PathBuf], name: &str, locked_ver: Option<&
                     && let Some(ver) = fname.strip_prefix(&prefix)
                     && ver.as_bytes().first().is_some_and(u8::is_ascii_digit)
                     && p.join("Cargo.toml").is_file()
-                    && clean_req.is_none_or(|req| ver.starts_with(req))
+                    && version_req.is_none_or(|req| version_matches_req(ver, req))
                 {
-                    matches.push(p);
+                    matches.push((parse_semver_tuple(ver), p));
                 }
             }
         }
     }
-    matches.sort();
-    matches.pop()
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches.pop().map(|(_, p)| p)
 }
 
 fn load_cargo_lock(ws_root: &Path) -> Vec<LockPackage> {
@@ -2952,49 +4424,92 @@ fn load_cargo_lock(ws_root: &Path) -> Vec<LockPackage> {
     out
 }
 
-fn expand_local_features(pkg: &ResolvedPackage, active: &mut BTreeSet<String>) {
+fn expand_local_features_full(
+    pkg: &ResolvedPackage,
+    active_features: &mut BTreeSet<String>,
+    enabled_opt_deps: &mut BTreeSet<String>,
+    dep_forwarded: &mut BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    let mut any_changed = false;
     for _ in 0..MAX_FEATURE_ROUNDS {
-        let snapshot: Vec<String> = active.iter().cloned().collect();
-        let before = active.len();
+        let mut round_changed = false;
+        let snapshot: Vec<String> = active_features.iter().cloned().collect();
         for f in snapshot {
+            if pkg.deps.iter().chain(pkg.build_deps.iter()).any(|d| d.optional && d.dep_key == f)
+                && !pkg.explicit_dep_features.contains(&f)
+                && enabled_opt_deps.insert(f.clone())
+            {
+                round_changed = true;
+            }
             if let Some(items) = pkg.features_table.get(&f) {
                 for item in items {
-                    if !item.contains('/') {
-                        let clean = item.strip_prefix("dep:").unwrap_or(item);
-                        active.insert(clean.to_string());
+                    if let Some(dk) = item.strip_prefix("dep:") {
+                        if enabled_opt_deps.insert(dk.to_string()) {
+                            round_changed = true;
+                        }
+                    } else if let Some((dk, sub)) = item.split_once("?/") {
+                        if dep_forwarded.entry(dk.to_string()).or_default().insert(sub.to_string()) {
+                            round_changed = true;
+                        }
+                    } else if let Some((dk, sub)) = item.split_once('/') {
+                        let is_opt = pkg.deps.iter().chain(pkg.build_deps.iter()).any(|d| d.optional && d.dep_key == dk);
+                        if is_opt {
+                            if enabled_opt_deps.insert(dk.to_string()) {
+                                round_changed = true;
+                            }
+                            if !pkg.explicit_dep_features.contains(dk) && active_features.insert(dk.to_string()) {
+                                round_changed = true;
+                            }
+                        }
+                        if dep_forwarded.entry(dk.to_string()).or_default().insert(sub.to_string()) {
+                            round_changed = true;
+                        }
+                    } else {
+                        if active_features.insert(item.clone()) {
+                            round_changed = true;
+                        }
+                        if pkg
+                            .deps
+                            .iter()
+                            .chain(pkg.build_deps.iter())
+                            .any(|d| d.optional && d.dep_key == *item)
+                            && !pkg.explicit_dep_features.contains(item)
+                            && enabled_opt_deps.insert(item.clone())
+                        {
+                            round_changed = true;
+                        }
                     }
                 }
             }
         }
-        if active.len() == before {
+        if round_changed {
+            any_changed = true;
+        } else {
             break;
         }
     }
+    any_changed
 }
 
-fn is_optional_dep_enabled(dep: &DepSpec, active: &BTreeSet<String>) -> bool {
-    if active.contains(&dep.dep_key) {
-        return true;
-    }
-    let dep_prefix = format!("{}/", dep.dep_key);
-    let q_prefix = format!("{}?/", dep.dep_key);
-    active.iter().any(|f| f.starts_with(&dep_prefix) || f.starts_with(&q_prefix))
-}
-
-fn apply_dep_features(dep: &DepSpec, parent_active: &BTreeSet<String>, dep_pkg: &ResolvedPackage, dep_active: &mut BTreeSet<String>) {
-    if dep.default_features && dep_pkg.features_table.contains_key("default") {
+fn apply_dep_features_full(
+    dep: &DepSpec,
+    forwarded_from_parent: Option<&BTreeSet<String>>,
+    dep_pkg: &ResolvedPackage,
+    dep_active: &mut BTreeSet<String>,
+) -> bool {
+    let before = dep_active.len();
+    if dep.effective_default_features() && dep_pkg.features_table.contains_key("default") {
         dep_active.insert("default".to_string());
     }
     for f in &dep.features {
         dep_active.insert(f.clone());
     }
-    let slash_prefix = format!("{}/", dep.dep_key);
-    let q_prefix = format!("{}?/", dep.dep_key);
-    for pf in parent_active {
-        if let Some(sub) = pf.strip_prefix(&slash_prefix).or_else(|| pf.strip_prefix(&q_prefix)) {
-            dep_active.insert(sub.to_string());
+    if let Some(subs) = forwarded_from_parent {
+        for sub in subs {
+            dep_active.insert(sub.clone());
         }
     }
+    dep_active.len() > before
 }
 
 fn topo_sort_levels(nodes: &[DagNode]) -> Result<Vec<Vec<usize>>, String> {
@@ -3116,37 +4631,272 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn strip_toml_comment(line: &str) -> &str {
+fn split_toml_statements(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
     let mut in_dq = false;
     let mut in_sq = false;
+    let mut in_ml_dq = false;
+    let mut in_ml_sq = false;
     let mut esc = false;
-    for (idx, b) in line.bytes().enumerate() {
-        if esc {
-            esc = false;
+    let mut depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_ml_dq {
+            if esc {
+                esc = false;
+                cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                esc = true;
+                cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'"' && bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+                in_ml_dq = false;
+                cur.push_str("\"\"\"");
+                i += 3;
+                continue;
+            }
+            cur.push(b as char);
+            i += 1;
             continue;
         }
-        if b == b'\\' && in_dq {
-            esc = true;
+        if in_ml_sq {
+            if b == b'\'' && bytes.get(i + 1) == Some(&b'\'') && bytes.get(i + 2) == Some(&b'\'') {
+                in_ml_sq = false;
+                cur.push_str("'''");
+                i += 3;
+                continue;
+            }
+            cur.push(b as char);
+            i += 1;
             continue;
         }
-        if b == b'"' && !in_sq {
-            in_dq = !in_dq;
-        } else if b == b'\'' && !in_dq {
-            in_sq = !in_sq;
-        } else if b == b'#' && !in_dq && !in_sq {
-            return &line[..idx];
+        if in_dq {
+            if esc {
+                esc = false;
+                cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                esc = true;
+                cur.push(b as char);
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            cur.push(b as char);
+            i += 1;
+            continue;
         }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' && bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') {
+            in_ml_dq = true;
+            cur.push_str("\"\"\"");
+            i += 3;
+            continue;
+        }
+        if b == b'\'' && bytes.get(i + 1) == Some(&b'\'') && bytes.get(i + 2) == Some(&b'\'') {
+            in_ml_sq = true;
+            cur.push_str("'''");
+            i += 3;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+            cur.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+            cur.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'[' || b == b'{' {
+            depth += 1;
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b']' || b == b'}' {
+            depth = depth.saturating_sub(1);
+            cur.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'\n' || b == b'\r' {
+            if depth == 0 {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+                cur.clear();
+            } else {
+                cur.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        cur.push(b as char);
+        i += 1;
     }
-    line
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
 }
 
 fn unquote_toml_str(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
-        Some(t[1..t.len() - 1].to_string())
-    } else {
-        None
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return Some(t[1..t.len() - 1].to_string());
     }
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        if !inner.contains('\\') {
+            return Some(inner.to_string());
+        }
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {}
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn parse_toml_dotted_segments(raw: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut start = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b'.' {
+            let part = raw[start..i].trim();
+            if !part.is_empty() {
+                segs.push(unquote_toml_str(part).unwrap_or_else(|| part.to_string()));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        segs.push(unquote_toml_str(tail).unwrap_or_else(|| tail.to_string()));
+    }
+    segs
+}
+
+fn split_toml_kv(stmt: &str) -> Option<(&str, &str)> {
+    let bytes = stmt.as_bytes();
+    let mut i = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = true;
+        } else if b == b'\'' {
+            in_sq = true;
+        } else if b == b'=' {
+            return Some((stmt[..i].trim(), stmt[i + 1..].trim()));
+        }
+        i += 1;
+    }
+    None
 }
 
 fn extract_quoted_strings(text: &str, out: &mut Vec<String>) {
@@ -3186,28 +4936,104 @@ fn parse_edition_str(s: &str) -> Option<Edition> {
     }
 }
 
-fn parse_inline_dep(dep_key: &str, val: &str) -> DepSpec {
-    let mut spec = DepSpec {
-        dep_key: dep_key.to_string(),
-        default_features: true,
-        ..DepSpec::default()
-    };
+fn apply_dep_field(spec: &mut DepSpec, k: &str, v: &str) {
+    match k {
+        "path" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.path = Some(s);
+            }
+        }
+        "version" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.version = Some(s);
+            }
+        }
+        "package" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.package = Some(s);
+            }
+        }
+        "git" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.git = Some(s);
+            }
+        }
+        "rev" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.rev = Some(s);
+            }
+        }
+        "branch" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.branch = Some(s);
+            }
+        }
+        "tag" => {
+            if let Some(s) = unquote_toml_str(v) {
+                spec.tag = Some(s);
+            }
+        }
+        "workspace" => spec.workspace = v.trim() == "true",
+        "optional" => spec.optional = v.trim() == "true",
+        "default-features" | "default_features" => {
+            let tv = v.trim();
+            if tv == "false" {
+                spec.default_features = Some(false);
+            } else if tv == "true" {
+                spec.default_features = Some(true);
+            }
+        }
+        "features" => {
+            let mut feats = Vec::new();
+            extract_quoted_strings(v, &mut feats);
+            for f in feats {
+                if !spec.features.contains(&f) {
+                    spec.features.push(f);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_inline_dep_into(spec: &mut DepSpec, val: &str) {
     let trimmed = val.trim();
     if let Some(ver) = unquote_toml_str(trimmed) {
         spec.version = Some(ver);
-        return spec;
+        return;
     }
     let inner = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(trimmed);
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
-    let mut in_q = false;
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
     for (i, b) in inner.bytes().enumerate() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            continue;
+        }
         match b {
-            b'"' | b'\'' => in_q = !in_q,
-            b'[' | b'{' if !in_q => depth += 1,
-            b']' | b'}' if !in_q => depth = depth.saturating_sub(1),
-            b',' if !in_q && depth == 0 => {
+            b'"' => in_dq = true,
+            b'\'' => in_sq = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
                 parts.push(&inner[start..i]);
                 start = i + 1;
             }
@@ -3218,87 +5044,169 @@ fn parse_inline_dep(dep_key: &str, val: &str) -> DepSpec {
         parts.push(&inner[start..]);
     }
     for part in parts {
-        let Some((k, v)) = part.split_once('=') else {
+        let Some((k, v)) = split_toml_kv(part) else {
             continue;
         };
-        let k = k.trim();
-        let v = v.trim();
-        match k {
-            "path" => spec.path = unquote_toml_str(v),
-            "version" => spec.version = unquote_toml_str(v),
-            "package" => spec.package = unquote_toml_str(v),
-            "workspace" => spec.workspace = v == "true",
-            "optional" => spec.optional = v == "true",
-            "default-features" | "default_features" => spec.default_features = v != "false",
-            "features" => extract_quoted_strings(v, &mut spec.features),
-            _ => {}
+        let key = unquote_toml_str(k).unwrap_or_else(|| k.to_string());
+        apply_dep_field(spec, &key, v);
+    }
+}
+
+fn merge_dep_spec_into(dst: &mut DepSpec, src: DepSpec) {
+    if dst.package.is_none() {
+        dst.package = src.package;
+    }
+    if dst.path.is_none() {
+        dst.path = src.path;
+    }
+    if dst.version.is_none() {
+        dst.version = src.version;
+    }
+    if dst.git.is_none() {
+        dst.git = src.git;
+        if dst.rev.is_none() {
+            dst.rev = src.rev;
+        }
+        if dst.branch.is_none() {
+            dst.branch = src.branch;
+        }
+        if dst.tag.is_none() {
+            dst.tag = src.tag;
         }
     }
-    spec
+    dst.workspace = dst.workspace || src.workspace;
+    dst.optional = dst.optional && src.optional;
+    let dst_df = if dst.workspace {
+        dst.default_features
+    } else {
+        Some(dst.effective_default_features())
+    };
+    let src_df = if src.workspace {
+        src.default_features
+    } else {
+        Some(src.default_features.unwrap_or(true))
+    };
+    dst.default_features = match (dst_df, src_df) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    };
+    for f in src.features {
+        if !dst.features.contains(&f) {
+            dst.features.push(f);
+        }
+    }
+}
+
+fn apply_dep_list_entry(list: &mut Vec<DepSpec>, lhs: &str, v: &str) {
+    let segs = parse_toml_dotted_segments(lhs);
+    let Some(dep_key) = segs.first() else {
+        return;
+    };
+    if segs.len() >= 2 {
+        update_subtable_dep(list, dep_key, &segs[1], v);
+        return;
+    }
+    let mut parsed = DepSpec {
+        dep_key: dep_key.clone(),
+        ..DepSpec::default()
+    };
+    apply_inline_dep_into(&mut parsed, v);
+    if let Some(existing) = list.iter_mut().find(|d| d.dep_key == *dep_key) {
+        merge_dep_spec_into(existing, parsed);
+    } else {
+        list.push(parsed);
+    }
+}
+
+fn apply_dep_map_entry(map: &mut BTreeMap<String, DepSpec>, lhs: &str, v: &str) {
+    let segs = parse_toml_dotted_segments(lhs);
+    let Some(dep_key) = segs.first() else {
+        return;
+    };
+    let spec = map.entry(dep_key.clone()).or_insert_with(|| DepSpec {
+        dep_key: dep_key.clone(),
+        ..DepSpec::default()
+    });
+    if segs.len() >= 2 {
+        apply_dep_field(spec, &segs[1], v);
+    } else {
+        apply_inline_dep_into(spec, v);
+    }
 }
 
 fn parse_workspace_manifest(text: &str) -> WorkspaceManifest {
     let mut ws = WorkspaceManifest::default();
-    let mut section = String::new();
-    let mut in_array: Option<&str> = None;
-    for raw in text.lines() {
-        let line = strip_toml_comment(raw).trim();
-        if line.is_empty() {
+    let mut sec_segs: Vec<String> = Vec::new();
+    for stmt in split_toml_statements(text) {
+        if stmt.starts_with("[[") && stmt.ends_with("]]") {
+            let hdr = stmt[2..stmt.len() - 2].trim();
+            sec_segs = parse_toml_dotted_segments(hdr);
             continue;
         }
-        if let Some(arr) = in_array {
-            match arr {
-                "members" => extract_quoted_strings(line, &mut ws.members),
-                "exclude" => extract_quoted_strings(line, &mut ws.exclude),
-                _ => {}
-            }
-            if line.contains(']') {
-                in_array = None;
-            }
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line.trim_matches(|c| c == '[' || c == ']').trim().to_string();
-            if section == "workspace" || section.starts_with("workspace.") {
+        if stmt.starts_with('[') && stmt.ends_with(']') {
+            let hdr = stmt[1..stmt.len() - 1].trim();
+            sec_segs = parse_toml_dotted_segments(hdr);
+            if sec_segs.first().map(String::as_str) == Some("workspace") {
                 ws.has_workspace = true;
             }
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else {
+        let Some((lhs, v)) = split_toml_kv(&stmt) else {
             continue;
         };
-        let k = k.trim();
-        let v = v.trim();
-        match section.as_str() {
-            "workspace" => match k {
-                "members" => {
-                    extract_quoted_strings(v, &mut ws.members);
-                    if v.contains('[') && !v.contains(']') {
-                        in_array = Some("members");
+        let s0 = sec_segs.first().map(String::as_str);
+        let s1 = sec_segs.get(1).map(String::as_str);
+        let s2 = sec_segs.get(2).map(String::as_str);
+        match (s0, s1, s2) {
+            (Some("workspace"), None, None) => {
+                let ksegs = parse_toml_dotted_segments(lhs);
+                match ksegs.first().map(String::as_str) {
+                    Some("members") => extract_quoted_strings(v, &mut ws.members),
+                    Some("default-members") => extract_quoted_strings(v, &mut ws.default_members),
+                    Some("exclude") => extract_quoted_strings(v, &mut ws.exclude),
+                    _ => {}
+                }
+            }
+            (Some("workspace"), Some("package"), None) => {
+                let ksegs = parse_toml_dotted_segments(lhs);
+                match ksegs.first().map(String::as_str) {
+                    Some("edition") => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            ws.edition = parse_edition_str(&s);
+                        }
                     }
-                }
-                "exclude" => {
-                    extract_quoted_strings(v, &mut ws.exclude);
-                    if v.contains('[') && !v.contains(']') {
-                        in_array = Some("exclude");
+                    Some("version") => {
+                        ws.version = unquote_toml_str(v);
                     }
+                    _ => {}
                 }
-                _ => {}
-            },
-            "workspace.package" => match k {
-                "edition" => {
-                    if let Some(s) = unquote_toml_str(v) {
-                        ws.edition = parse_edition_str(&s);
-                    }
-                }
-                "version" => {
-                    ws.version = unquote_toml_str(v);
-                }
-                _ => {}
-            },
-            "workspace.dependencies" => {
-                let spec = parse_inline_dep(k, v);
-                ws.deps.insert(k.to_string(), spec);
+            }
+            (Some("workspace"), Some("dependencies"), None) => {
+                apply_dep_map_entry(&mut ws.deps, lhs, v);
+            }
+            (Some("workspace"), Some("dependencies"), Some(dep_key)) => {
+                let spec = ws.deps.entry(dep_key.to_string()).or_insert_with(|| DepSpec {
+                    dep_key: dep_key.to_string(),
+                    ..DepSpec::default()
+                });
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                apply_dep_field(spec, &key, v);
+            }
+            (Some("patch"), Some(src), None) => {
+                let norm = normalize_patch_source(src);
+                let table = ws.patches.entry(norm).or_default();
+                apply_dep_map_entry(table, lhs, v);
+            }
+            (Some("patch"), Some(src), Some(dep_key)) => {
+                let norm = normalize_patch_source(src);
+                let table = ws.patches.entry(norm).or_default();
+                let spec = table.entry(dep_key.to_string()).or_insert_with(|| DepSpec {
+                    dep_key: dep_key.to_string(),
+                    ..DepSpec::default()
+                });
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                apply_dep_field(spec, &key, v);
             }
             _ => {}
         }
@@ -3306,29 +5214,145 @@ fn parse_workspace_manifest(text: &str) -> WorkspaceManifest {
     ws
 }
 
-fn target_cfg_matches_host(section: &str) -> bool {
-    let lower = section.to_ascii_lowercase();
-    if lower.contains("windows")
-        || lower.contains("macos")
-        || lower.contains("apple")
-        || lower.contains("wasm")
-        || lower.contains("freebsd")
-    {
-        if lower.contains("not(") {
-            return true;
+enum CfgTok {
+    Ident(String),
+    Str(String),
+    LParen,
+    RParen,
+    Comma,
+    Eq,
+}
+
+fn tokenize_cfg(input: &str) -> Vec<CfgTok> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
         }
+        match b {
+            b'(' => {
+                out.push(CfgTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(CfgTok::RParen);
+                i += 1;
+            }
+            b',' => {
+                out.push(CfgTok::Comma);
+                i += 1;
+            }
+            b'=' => {
+                out.push(CfgTok::Eq);
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let q = b;
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    if bytes[i] == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                    out.push(CfgTok::Str(s.to_string()));
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            _ if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                    out.push(CfgTok::Ident(s.to_string()));
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn eval_cfg_expr(toks: &[CfgTok], pos: &mut usize, host_cfg: &[(String, Option<String>)]) -> bool {
+    let Some(CfgTok::Ident(name)) = toks.get(*pos) else {
+        return false;
+    };
+    let name = name.as_str();
+    *pos += 1;
+    if matches!(toks.get(*pos), Some(CfgTok::LParen)) {
+        *pos += 1;
+        let mut args = Vec::new();
+        while *pos < toks.len() && !matches!(toks.get(*pos), Some(CfgTok::RParen)) {
+            args.push(eval_cfg_expr(toks, pos, host_cfg));
+            if matches!(toks.get(*pos), Some(CfgTok::Comma)) {
+                *pos += 1;
+            } else {
+                break;
+            }
+        }
+        if matches!(toks.get(*pos), Some(CfgTok::RParen)) {
+            *pos += 1;
+        }
+        return match name {
+            "all" => args.into_iter().all(|v| v),
+            "any" => args.into_iter().any(|v| v),
+            "not" => !args.first().copied().unwrap_or(false),
+            _ => false,
+        };
+    }
+    if matches!(toks.get(*pos), Some(CfgTok::Eq)) {
+        *pos += 1;
+        let val = match toks.get(*pos) {
+            Some(CfgTok::Str(s)) => {
+                *pos += 1;
+                s.as_str()
+            }
+            Some(CfgTok::Ident(s)) => {
+                *pos += 1;
+                s.as_str()
+            }
+            _ => return false,
+        };
+        return host_cfg.iter().any(|(k, v)| k == name && v.as_deref() == Some(val));
+    }
+    if name == "true" {
+        return true;
+    }
+    if name == "false" {
         return false;
     }
-    true
+    host_cfg.iter().any(|(k, v)| k == name && v.is_none())
+}
+
+fn target_spec_matches_host(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    if let Some(inner) = trimmed.strip_prefix("cfg(").and_then(|s| s.strip_suffix(')')) {
+        let toks = tokenize_cfg(inner);
+        let host_cfg = default_host_cfg();
+        let mut pos = 0usize;
+        return eval_cfg_expr(&toks, &mut pos, &host_cfg);
+    }
+    trimmed == host_triple()
 }
 
 fn parse_package_manifest(text: &str) -> PackageManifest {
     let mut pm = PackageManifest::default();
-    let mut section = String::new();
+    let mut sec_segs: Vec<String> = Vec::new();
     let mut is_array_table = false;
     let mut cur_bin_name = String::new();
     let mut cur_bin_path = String::new();
-    let mut in_feature: Option<String> = None;
 
     let flush_bin = |pm: &mut PackageManifest, name: &mut String, path: &mut String| {
         if !name.is_empty() {
@@ -3342,42 +5366,34 @@ fn parse_package_manifest(text: &str) -> PackageManifest {
         }
     };
 
-    for raw in text.lines() {
-        let line = strip_toml_comment(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(feat_key) = in_feature.as_ref() {
-            let entry = pm.features.entry(feat_key.clone()).or_default();
-            extract_quoted_strings(line, entry);
-            if line.contains(']') {
-                in_feature = None;
-            }
-            continue;
-        }
-        if line.starts_with("[[") && line.ends_with("]]") {
-            if is_array_table && section == "bin" {
+    for stmt in split_toml_statements(text) {
+        if stmt.starts_with("[[") && stmt.ends_with("]]") {
+            if is_array_table && sec_segs.first().map(String::as_str) == Some("bin") && sec_segs.len() == 1 {
                 flush_bin(&mut pm, &mut cur_bin_name, &mut cur_bin_path);
             }
-            section = line[2..line.len() - 2].trim().to_string();
+            let hdr = stmt[2..stmt.len() - 2].trim();
+            sec_segs = parse_toml_dotted_segments(hdr);
             is_array_table = true;
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            if is_array_table && section == "bin" {
+        if stmt.starts_with('[') && stmt.ends_with(']') {
+            if is_array_table && sec_segs.first().map(String::as_str) == Some("bin") && sec_segs.len() == 1 {
                 flush_bin(&mut pm, &mut cur_bin_name, &mut cur_bin_path);
             }
-            section = line[1..line.len() - 1].trim().to_string();
+            let hdr = stmt[1..stmt.len() - 1].trim();
+            sec_segs = parse_toml_dotted_segments(hdr);
             is_array_table = false;
+            if sec_segs.len() == 1 && sec_segs[0] == "lib" {
+                pm.has_lib_table = true;
+            }
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else {
+        let Some((lhs, v)) = split_toml_kv(&stmt) else {
             continue;
         };
-        let k = k.trim();
-        let v = v.trim();
-        if is_array_table && section == "bin" {
-            match k {
+        if is_array_table && sec_segs.len() == 1 && sec_segs[0] == "bin" {
+            let k = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+            match k.as_str() {
                 "name" => {
                     if let Some(s) = unquote_toml_str(v) {
                         cur_bin_name = s;
@@ -3392,80 +5408,113 @@ fn parse_package_manifest(text: &str) -> PackageManifest {
             }
             continue;
         }
-        match section.as_str() {
-            "package" => match k {
-                "name" => {
-                    if let Some(s) = unquote_toml_str(v) {
-                        pm.name = s;
+        let s0 = sec_segs.first().map(String::as_str);
+        let s1 = sec_segs.get(1).map(String::as_str);
+        let s2 = sec_segs.get(2).map(String::as_str);
+        let s3 = sec_segs.get(3).map(String::as_str);
+        match (s0, s1, s2, s3) {
+            (Some("package"), None, None, None) => {
+                let ksegs = parse_toml_dotted_segments(lhs);
+                match (ksegs.first().map(String::as_str), ksegs.get(1).map(String::as_str)) {
+                    (Some("name"), None) => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            pm.name = s;
+                        }
                     }
-                }
-                "version" => {
-                    if let Some(s) = unquote_toml_str(v) {
-                        pm.version = s;
-                    } else if v.contains("workspace") && v.contains("true") {
-                        pm.version_workspace = true;
+                    (Some("version"), None) => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            pm.version = s;
+                        } else if v.contains("workspace") && v.contains("true") {
+                            pm.version_workspace = true;
+                        }
                     }
-                }
-                "version.workspace" => {
-                    if v == "true" {
-                        pm.version_workspace = true;
+                    (Some("version"), Some("workspace")) => {
+                        if v.trim() == "true" {
+                            pm.version_workspace = true;
+                        }
                     }
-                }
-                "edition" => {
-                    if let Some(s) = unquote_toml_str(v) {
-                        pm.edition = parse_edition_str(&s);
-                    } else if v.contains("workspace") && v.contains("true") {
-                        pm.edition_workspace = true;
+                    (Some("edition"), None) => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            pm.edition = parse_edition_str(&s);
+                        } else if v.contains("workspace") && v.contains("true") {
+                            pm.edition_workspace = true;
+                        }
                     }
-                }
-                "edition.workspace" => {
-                    if v == "true" {
-                        pm.edition_workspace = true;
+                    (Some("edition"), Some("workspace")) => {
+                        if v.trim() == "true" {
+                            pm.edition_workspace = true;
+                        }
                     }
-                }
-                "build" => {
-                    if v == "false" {
-                        pm.build_disabled = true;
-                    } else if let Some(s) = unquote_toml_str(v) {
-                        pm.build_script = Some(s);
+                    (Some("build"), None) => {
+                        if v.trim() == "false" {
+                            pm.build_disabled = true;
+                        } else if let Some(s) = unquote_toml_str(v) {
+                            pm.build_script = Some(s);
+                        }
                     }
+                    (Some("autolib"), None) => {
+                        if v.trim() == "false" {
+                            pm.autolib = false;
+                        }
+                    }
+                    (Some("autobins"), None) if v.trim() == "false" => {
+                        pm.autobins = false;
+                    }
+                    (Some("links"), None) => {
+                        if let Some(s) = unquote_toml_str(v) {
+                            pm.links = Some(s);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            "lib" => match k {
-                "name" => pm.lib_name = unquote_toml_str(v),
-                "path" => pm.lib_path = unquote_toml_str(v),
-                _ => {}
-            },
-            "features" => {
-                let fkey = unquote_toml_str(k).unwrap_or_else(|| k.to_string());
-                let entry = pm.features.entry(fkey.clone()).or_default();
+            }
+            (Some("lib"), None, None, None) => {
+                let k = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                match k.as_str() {
+                    "name" => pm.lib_name = unquote_toml_str(v),
+                    "path" => pm.lib_path = unquote_toml_str(v),
+                    "proc-macro" | "proc_macro" => pm.lib_proc_macro = v.trim() == "true",
+                    "crate-type" | "crate_type" if v.contains("proc-macro") => pm.lib_proc_macro = true,
+                    _ => {}
+                }
+            }
+            (Some("features"), None, None, None) => {
+                let fkey = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                let entry = pm.features.entry(fkey).or_default();
                 extract_quoted_strings(v, entry);
-                if v.contains('[') && !v.contains(']') {
-                    in_feature = Some(fkey);
-                }
             }
-            "dependencies" => {
-                pm.deps.push(parse_inline_dep(k, v));
+            (Some("dependencies"), None, None, None) => {
+                apply_dep_list_entry(&mut pm.deps, lhs, v);
             }
-            "build-dependencies" => {
-                pm.build_deps.push(parse_inline_dep(k, v));
+            (Some("build-dependencies"), None, None, None) => {
+                apply_dep_list_entry(&mut pm.build_deps, lhs, v);
             }
-            other if other.starts_with("dependencies.") => {
-                let dep_key = &other["dependencies.".len()..];
-                update_subtable_dep(&mut pm.deps, dep_key, k, v);
+            (Some("dependencies"), Some(dep_key), None, None) => {
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                update_subtable_dep(&mut pm.deps, dep_key, &key, v);
             }
-            other if other.starts_with("build-dependencies.") => {
-                let dep_key = &other["build-dependencies.".len()..];
-                update_subtable_dep(&mut pm.build_deps, dep_key, k, v);
+            (Some("build-dependencies"), Some(dep_key), None, None) => {
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                update_subtable_dep(&mut pm.build_deps, dep_key, &key, v);
             }
-            other if other.starts_with("target.") && other.ends_with(".dependencies") && target_cfg_matches_host(other) => {
-                pm.deps.push(parse_inline_dep(k, v));
+            (Some("target"), Some(spec), Some("dependencies"), None) if target_spec_matches_host(spec) => {
+                apply_dep_list_entry(&mut pm.deps, lhs, v);
+            }
+            (Some("target"), Some(spec), Some("dependencies"), Some(dep_key)) if target_spec_matches_host(spec) => {
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                update_subtable_dep(&mut pm.deps, dep_key, &key, v);
+            }
+            (Some("target"), Some(spec), Some("build-dependencies"), None) if target_spec_matches_host(spec) => {
+                apply_dep_list_entry(&mut pm.build_deps, lhs, v);
+            }
+            (Some("target"), Some(spec), Some("build-dependencies"), Some(dep_key)) if target_spec_matches_host(spec) => {
+                let key = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
+                update_subtable_dep(&mut pm.build_deps, dep_key, &key, v);
             }
             _ => {}
         }
     }
-    if is_array_table && section == "bin" {
+    if is_array_table && sec_segs.len() == 1 && sec_segs[0] == "bin" {
         flush_bin(&mut pm, &mut cur_bin_name, &mut cur_bin_path);
     }
     pm
@@ -3477,21 +5526,11 @@ fn update_subtable_dep(list: &mut Vec<DepSpec>, dep_key: &str, k: &str, v: &str)
     } else {
         list.push(DepSpec {
             dep_key: dep_key.to_string(),
-            default_features: true,
             ..DepSpec::default()
         });
         list.last_mut().expect("pushed dep")
     };
-    match k {
-        "path" => spec.path = unquote_toml_str(v),
-        "version" => spec.version = unquote_toml_str(v),
-        "package" => spec.package = unquote_toml_str(v),
-        "workspace" => spec.workspace = v == "true",
-        "optional" => spec.optional = v == "true",
-        "default-features" | "default_features" => spec.default_features = v != "false",
-        "features" => extract_quoted_strings(v, &mut spec.features),
-        _ => {}
-    }
+    apply_dep_field(spec, k, v);
 }
 
 fn hash_bytes(bytes: &[u8]) -> String {
@@ -4633,7 +6672,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         sig: mmap_sig,
         linkage: Linkage::Import,
         visibility: Visibility::Default,
-        target_features: 0,
+        target_features: host_target_features(),
         inline: InlineHint::None,
         cold: false,
         body: None,
@@ -4646,7 +6685,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         sig: munmap_sig,
         linkage: Linkage::Import,
         visibility: Visibility::Default,
-        target_features: 0,
+        target_features: host_target_features(),
         inline: InlineHint::None,
         cold: false,
         body: None,
@@ -4675,8 +6714,12 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
         let s_addr = b.binary(BinaryOp::Iadd, src, iv_p);
         let d_addr = b.binary(BinaryOp::Iadd, dst, iv_p);
+        let vbyte = MemFlags {
+            align_log2: 0,
+            volatile: true,
+        };
         let byte = b.load(Type::I8, MemFlags::aligned(1), s_addr, 0);
-        b.store(MemFlags::aligned(1), byte, d_addr, 0);
+        b.store(vbyte, byte, d_addr, 0);
         let next_i = b.binary(BinaryOp::Iadd, iv, one);
         b.def_var(i_var, next_i);
         b.jump(loop_bb, &[]);
@@ -4687,7 +6730,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: memcpy_sig.clone(),
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -4725,8 +6768,12 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
         let s_addr = b.binary(BinaryOp::Iadd, src, iv_p);
         let d_addr = b.binary(BinaryOp::Iadd, dst, iv_p);
+        let vbyte = MemFlags {
+            align_log2: 0,
+            volatile: true,
+        };
         let byte = b.load(Type::I8, MemFlags::aligned(1), s_addr, 0);
-        b.store(MemFlags::aligned(1), byte, d_addr, 0);
+        b.store(vbyte, byte, d_addr, 0);
         let next_i = b.binary(BinaryOp::Iadd, iv, one);
         b.def_var(i_var, next_i);
         b.jump(fwd_loop, &[]);
@@ -4744,7 +6791,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         let s_addr2 = b.binary(BinaryOp::Iadd, src, idx_p);
         let d_addr2 = b.binary(BinaryOp::Iadd, dst, idx_p);
         let byte2 = b.load(Type::I8, MemFlags::aligned(1), s_addr2, 0);
-        b.store(MemFlags::aligned(1), byte2, d_addr2, 0);
+        b.store(vbyte, byte2, d_addr2, 0);
         b.def_var(i_var, idx);
         b.jump(bwd_loop, &[]);
 
@@ -4755,7 +6802,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: memcpy_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -4784,7 +6831,15 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         b.switch_to_block(body_bb);
         let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
         let d_addr = b.binary(BinaryOp::Iadd, dst, iv_p);
-        b.store(MemFlags::aligned(1), byte, d_addr, 0);
+        b.store(
+            MemFlags {
+                align_log2: 0,
+                volatile: true,
+            },
+            byte,
+            d_addr,
+            0,
+        );
         let next_i = b.binary(BinaryOp::Iadd, iv, one);
         b.def_var(i_var, next_i);
         b.jump(loop_bb, &[]);
@@ -4795,7 +6850,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: memset_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -4847,7 +6902,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: memcmp_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -4885,7 +6940,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: strlen_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -4941,7 +6996,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: alloc_sig.clone(),
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -4959,7 +7014,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: alloc_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -4993,7 +7048,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: dealloc_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -5026,7 +7081,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
             sig: realloc_sig,
             linkage: Linkage::Export,
             visibility: Visibility::Default,
-            target_features: 0,
+            target_features: host_target_features(),
             inline: InlineHint::None,
             cold: false,
             body: Some(b.finish()),
@@ -5392,8 +7447,10 @@ fn run_native_tests(
                 harness.push_str("}\n");
             }
             let mut dep_ids: Vec<usize> = Vec::new();
+            let mut dep_aliases: BTreeMap<String, String> = BTreeMap::new();
             if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
                 dep_ids.extend_from_slice(&transitive_deps[own_lib]);
+                dep_aliases = nodes[own_lib].dep_aliases.clone();
                 if extra_lib_dep.is_some() {
                     dep_ids.push(own_lib);
                 }
@@ -5416,12 +7473,16 @@ fn run_native_tests(
             let mut dep_rlibs: Vec<PathBuf> = Vec::new();
             let mut dep_objs: Vec<PathBuf> = Vec::new();
             let mut kh = Hasher::new();
-            kh.field("v", b"nanorust-native-test-obj-v2");
+            kh.field("v", b"nanorust-native-test-obj-v3");
             kh.field("suite", suite_name.as_bytes());
             kh.field("standalone", &[u8::from(sysroot.standalone)]);
             kh.field("release", &[u8::from(opts.release)]);
             kh.field("edition", &[pkg.edition as u8]);
             kh.field("harness", harness.as_bytes());
+            for (ak, av) in &dep_aliases {
+                kh.field("alias_k", ak.as_bytes());
+                kh.field("alias_v", av.as_bytes());
+            }
             for &did in &dep_ids {
                 if let Some(du) = compiled[did].as_ref() {
                     kh.field("dep", du.nrx_hash.as_bytes());
@@ -5450,17 +7511,31 @@ fn run_native_tests(
                 let cold_cfg = ColdConfig {
                     crate_name: suite_name.clone(),
                     cfg: Some(cfg),
-                    overflow_checks: !opts.release,
+                    overflow_checks: false,
                     panic_symbols: build_panic_symbols(sysroot),
                     workspace_deps: Vec::new(),
                 };
-                let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, deps, cold_cfg)
-                    .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?;
+                let test_lazy = LazyConfig {
+                    enabled: true,
+                    whole_workspace: false,
+                    include_pub_roots: false,
+                    roots: Vec::new(),
+                };
+                let (mut built, _) = if dep_aliases.is_empty() {
+                    build_crate_with_deps_timed_cached_lazy(root_sf, &mut load, deps, cold_cfg, true, None, Some(&test_lazy))
+                        .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?
+                } else {
+                    build_crate_with_deps_timed_aliases(root_sf, &mut load, deps, cold_cfg, &dep_aliases, true)
+                        .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?
+                };
                 if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
                     return Err(format!("test suite '{suite_name}': {}", format_refusal_summary(&built)));
                 }
                 wrap_void_main_for_bin(&mut built.module);
-                let obj = nanorust_front::patch::compile_object_with_opt(&built.module, opts.release)
+                sysroot.remap_module_imports(&mut built.module);
+                apply_host_target_features(&mut built.module);
+                guard_fast_tier_brif_pending(&mut built.module);
+                let obj = nanorust_front::patch::compile_object_with_opt(&built.module, true)
                     .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
                 write_atomic(&obj_path, &obj, 0o644)?;
                 in_mem_obj = Some(obj);
@@ -5502,12 +7577,12 @@ fn run_native_tests(
                 if read_ok {
                     let mut slices: Vec<&[u8]> = dep_bufs.iter().map(Vec::as_slice).collect();
                     slices.push(root_bytes.as_slice());
-                    crate::jit_daemon::run_standalone_elf_inproc_slices(&slices)
+                    run_standalone_elf_inproc_slices(&slices)
                 } else {
-                    crate::jit_daemon::run_standalone_elf_inproc_paths(suite_objs)
+                    run_standalone_elf_inproc_paths(suite_objs)
                 }
             } else {
-                crate::jit_daemon::run_standalone_elf_inproc_paths(suite_objs)
+                run_standalone_elf_inproc_paths(suite_objs)
             };
             if let Ok(rc) = inproc_res {
                 rc
@@ -5527,7 +7602,7 @@ fn run_native_tests(
                 st.code().unwrap_or(1)
             } else {
                 let test_bin = profile_dir.join(format!("test_{suite_name}"));
-                link_native_executable(obj_path, dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
+                link_native_executable(obj_path, &[], dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
                 let st = Command::new(&test_bin)
                     .current_dir(cwd)
                     .status()
@@ -5536,7 +7611,7 @@ fn run_native_tests(
             }
         } else {
             let test_bin = profile_dir.join(format!("test_{suite_name}"));
-            link_native_executable(obj_path, dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
+            link_native_executable(obj_path, &[], dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
             let st = Command::new(&test_bin)
                 .current_dir(cwd)
                 .status()
@@ -5917,6 +7992,9 @@ fn collect_fast_inputs(
         if let Some((_, lib_p)) = &pkg.lib_target {
             add(lib_p.clone(), false);
         }
+        if let Some(bs) = &pkg.build_script {
+            add(bs.clone(), false);
+        }
         for bin in &pkg.bin_targets {
             add(bin.path.clone(), false);
         }
@@ -6145,7 +8223,7 @@ fn try_fast_warm_path(opts: &NativeOpts, manifest_file: &Path, started: Instant)
             suites.push(objs);
         }
         for suite_objs in &suites {
-            match crate::jit_daemon::run_standalone_elf_inproc_paths(suite_objs) {
+            match run_standalone_elf_inproc_paths(suite_objs) {
                 Ok(0) => {}
                 Ok(rc) => return Ok(Some(rc)),
                 Err(_) => return Ok(None),
@@ -6184,7 +8262,7 @@ fn try_fast_warm_path(opts: &NativeOpts, manifest_file: &Path, started: Instant)
             }
             objs.push(p);
         }
-        let Ok(rc) = crate::jit_daemon::run_standalone_elf_inproc_paths(&objs) else {
+        let Ok(rc) = run_standalone_elf_inproc_paths(&objs) else {
             return Ok(None);
         };
         if !opts.quiet && rc == 0 {
@@ -6219,659 +8297,805 @@ fn load_submodule_file(parent: &str, name: &str, edition: Edition, cfg: &[(Strin
     None
 }
 
-pub(crate) fn locate_manifest_pub(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf, String> {
-    locate_manifest(explicit, cwd)
+pub(crate) fn host_triple() -> &'static str {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "x86_64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "aarch64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "aarch64-apple-darwin"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "x86_64-apple-darwin"
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64")
+    )))]
+    {
+        "x86_64-unknown-linux-gnu"
+    }
 }
 
-pub(crate) fn compile_single_standalone_test_obj(
-    suite_name: &str,
-    root_file: &Path,
-    src_text: &str,
-    edition: Edition,
-    release: bool,
-    test_ignored: bool,
-    test_filters: &[String],
-) -> Result<(Vec<u8>, usize), String> {
-    let mut tests = Vec::new();
-    scan_tests_in_source(src_text, "", &mut tests);
-    let mut selected: Vec<&DiscoveredTest> = Vec::new();
-    let mut ignored_count = 0usize;
-    for t in &tests {
-        if !test_filters.is_empty() && !test_filters.iter().any(|f| t.full_name.contains(f.as_str())) {
-            continue;
-        }
-        if t.ignored && !test_ignored {
-            ignored_count += 1;
-            continue;
-        }
-        if !t.ignored && test_ignored {
-            continue;
-        }
-        selected.push(t);
-    }
-    let mut harness = String::with_capacity(src_text.len() + 512);
-    harness.push_str(src_text);
-    harness.push('\n');
-    harness.push_str("unsafe extern \"C\" { fn __nanorust_write_stdout(ptr: *const u8, len: usize) -> isize; }\n");
-    harness.push_str("fn main() -> i32 {\n");
-    for (ti, t) in selected.iter().enumerate() {
-        harness.push_str(&format!("    {}();\n", t.call_path));
-        let msg = format!("test {} ... ok\n", t.full_name);
-        harness.push_str(&format!(
-            "    let m{ti} = b{msg:?};\n    unsafe {{ __nanorust_write_stdout(&m{ti}[0] as *const u8, {}); }}\n",
-            msg.len()
-        ));
-    }
-    let summary = format!("test result: ok. {} passed; 0 failed; {ignored_count} ignored\n", selected.len());
-    harness.push_str(&format!(
-        "    let ms = b{summary:?};\n    unsafe {{ __nanorust_write_stdout(&ms[0] as *const u8, {}); }}\n",
-        summary.len()
-    ));
-    harness.push_str("    0\n}\n");
-
-    let mut cfg = default_host_cfg();
-    cfg.push(("nanorust_standalone".to_string(), None));
-    cfg.push(("test".to_string(), None));
-    cfg.sort();
-    cfg.dedup();
-    let env_vars: BTreeMap<String, String> = BTreeMap::new();
-    let disk_read = |p: &str| fs::read(p).ok();
-    let menv = MacroEnv {
-        env: Some(&env_vars),
-        read_file: Some(&disk_read),
-    };
-    let hs = root_file.to_string_lossy().into_owned();
-    let root_sf = expand_file_with_library(&hs, &harness, edition, true, Some(&cfg), &menv, None);
-    let cfg_mod = cfg.clone();
-    let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> { load_submodule_file(parent, name, edition, &cfg_mod) };
-    let sysroot = standalone_sysroot();
-    let cold_cfg = ColdConfig {
-        crate_name: suite_name.to_string(),
-        cfg: Some(cfg),
-        overflow_checks: !release,
-        panic_symbols: build_panic_symbols(&sysroot),
-        workspace_deps: Vec::new(),
-    };
-    let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, Vec::new(), cold_cfg)
-        .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?;
-    if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
-        return Err(format!("test suite '{suite_name}': {}", format_refusal_summary(&built)));
-    }
-    wrap_void_main_for_bin(&mut built.module);
-    let obj = nanorust_front::patch::compile_object_with_opt(&built.module, release)
-        .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
-    Ok((obj, selected.len()))
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn mmap(addr: *mut std::ffi::c_void, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
 }
 
-pub(crate) fn compile_single_standalone_bin_obj(
-    crate_name: &str,
-    root_file: &Path,
-    src_text: &str,
-    edition: Edition,
-    release: bool,
-) -> Result<Vec<u8>, String> {
-    let mut cfg = default_host_cfg();
-    cfg.push(("nanorust_standalone".to_string(), None));
-    cfg.sort();
-    cfg.dedup();
-    let env_vars: BTreeMap<String, String> = BTreeMap::new();
-    let disk_read = |p: &str| fs::read(p).ok();
-    let menv = MacroEnv {
-        env: Some(&env_vars),
-        read_file: Some(&disk_read),
-    };
-    let hs = root_file.to_string_lossy().into_owned();
-    let root_sf = expand_file_with_library(&hs, src_text, edition, true, Some(&cfg), &menv, None);
-    let cfg_mod = cfg.clone();
-    let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> { load_submodule_file(parent, name, edition, &cfg_mod) };
-    let sysroot = standalone_sysroot();
-    let cold_cfg = ColdConfig {
-        crate_name: crate_name.to_string(),
-        cfg: Some(cfg),
-        overflow_checks: !release,
-        panic_symbols: build_panic_symbols(&sysroot),
-        workspace_deps: Vec::new(),
-    };
-    let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, Vec::new(), cold_cfg)
-        .map_err(|e| format!("bin '{crate_name}' front error: {e:?}"))?;
-    if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
-        return Err(format!("bin '{crate_name}': {}", format_refusal_summary(&built)));
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_alloc(size: usize, align: usize) -> *mut u8 {
+    let align = align.max(1).next_power_of_two();
+    if size == 0 {
+        return align as *mut u8;
     }
-    wrap_void_main_for_bin(&mut built.module);
-    nanorust_front::patch::compile_object_with_opt(&built.module, release).map_err(|e| format!("bin '{crate_name}' codegen: {e}"))
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, align) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { std::alloc::alloc(layout) }
 }
 
-pub(crate) fn compile_standalone_for_daemon(opts: &NativeOpts, manifest_file: &Path, cwd: &Path) -> Result<DaemonCompilePlan, String> {
-    let (ws_root, ws_manifest, member_dirs) = load_workspace(manifest_file)?;
-    let mut lock_pkgs: Option<Vec<LockPackage>> = None;
-    let mut registry_roots: Option<Vec<PathBuf>> = None;
-    let sysroot = standalone_sysroot();
-
-    let mut packages: Vec<ResolvedPackage> = Vec::new();
-    let mut pkg_by_dir: HashMap<PathBuf, usize> = HashMap::new();
-    let mut member_by_name: BTreeMap<String, usize> = BTreeMap::new();
-
-    for dir in &member_dirs {
-        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        if pkg_by_dir.contains_key(&canon) {
-            continue;
-        }
-        let mpath = canon.join("Cargo.toml");
-        let Ok(text) = fs::read_to_string(&mpath) else {
-            continue;
-        };
-        let pm = parse_package_manifest(&text);
-        if pm.name.is_empty() {
-            continue;
-        }
-        let resolved = resolve_package(&canon, &mpath, pm, &ws_manifest, true);
-        let idx = packages.len();
-        member_by_name.insert(resolved.name.clone(), idx);
-        pkg_by_dir.insert(canon, idx);
-        packages.push(resolved);
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+    let align = align.max(1).next_power_of_two();
+    if size == 0 {
+        return align as *mut u8;
     }
-    if packages.is_empty() {
-        return Err(format!("no packages found under {}", ws_root.display()));
-    }
-
-    let root_pkg_dir =
-        fs::canonicalize(manifest_file.parent().unwrap_or(cwd)).unwrap_or_else(|_| manifest_file.parent().unwrap_or(cwd).to_path_buf());
-    let selected_roots: Vec<usize> = if !opts.packages.is_empty() {
-        let mut out = Vec::new();
-        for name in &opts.packages {
-            let idx = member_by_name
-                .get(name)
-                .copied()
-                .ok_or_else(|| format!("package '{name}' not found in workspace {}", ws_root.display()))?;
-            if !out.contains(&idx) {
-                out.push(idx);
-            }
-        }
-        out
-    } else if !opts.bins.is_empty() {
-        let mut out = Vec::new();
-        for bname in &opts.bins {
-            let found = packages
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.is_workspace_member && p.bin_targets.iter().any(|b| b.name == *bname))
-                .map(|(i, _)| i)
-                .ok_or_else(|| format!("binary target '{bname}' not found in workspace"))?;
-            if !out.contains(&found) {
-                out.push(found);
-            }
-        }
-        out
-    } else if let Some(&idx) = pkg_by_dir.get(&root_pkg_dir) {
-        vec![idx]
-    } else {
-        (0..packages.len()).filter(|&i| packages[i].is_workspace_member).collect()
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, align) else {
+        return std::ptr::null_mut();
     };
+    unsafe { std::alloc::alloc_zeroed(layout) }
+}
 
-    let mut pkg_features: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
-    for &root_idx in &selected_roots {
-        if opts.all_features {
-            for k in packages[root_idx].features_table.keys() {
-                pkg_features[root_idx].insert(k.clone());
-            }
-        } else {
-            if !opts.no_default_features && packages[root_idx].features_table.contains_key("default") {
-                pkg_features[root_idx].insert("default".to_string());
-            }
-            for feat in &opts.features {
-                pkg_features[root_idx].insert(feat.clone());
-            }
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_dealloc(ptr: *mut u8, size: usize, align: usize) {
+    if size == 0 || (ptr as usize) < 4096 {
+        return;
+    }
+    let align = align.max(1).next_power_of_two();
+    if let Ok(layout) = std::alloc::Layout::from_size_align(size, align) {
+        unsafe { std::alloc::dealloc(ptr, layout) };
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
+    let align = align.max(1).next_power_of_two();
+    if old_size == 0 || (ptr as usize) < 4096 {
+        return inproc_sa_alloc(new_size, align);
+    }
+    if new_size == 0 {
+        inproc_sa_dealloc(ptr, old_size, align);
+        return align as *mut u8;
+    }
+    let Ok(layout) = std::alloc::Layout::from_size_align(old_size, align) else {
+        return std::ptr::null_mut();
+    };
+    unsafe { std::alloc::realloc(ptr, layout, new_size) }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_write_stdout(ptr: *const u8, len: usize) -> isize {
+    if len == 0 || ptr.is_null() {
+        return 0;
+    }
+    unsafe { write(1, ptr.cast::<std::ffi::c_void>(), len) }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_write_stderr(ptr: *const u8, len: usize) -> isize {
+    if len == 0 || ptr.is_null() {
+        return 0;
+    }
+    unsafe { write(2, ptr.cast::<std::ffi::c_void>(), len) }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_mmap(len: usize) -> *mut u8 {
+    unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0).cast::<u8>() }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_munmap(ptr: *mut u8, len: usize) -> isize {
+    unsafe { munmap(ptr.cast::<std::ffi::c_void>(), len) as isize }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_panic_abort() -> ! {
+    std::process::exit(101);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if len > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    }
+    dst
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
+    if len > 0 {
+        unsafe { std::ptr::copy(src, dst, len) };
+    }
+    dst
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_memset(dst: *mut u8, val: i32, len: usize) -> *mut u8 {
+    if len > 0 {
+        unsafe { std::ptr::write_bytes(dst, val as u8, len) };
+    }
+    dst
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_memcmp(a: *const u8, b: *const u8, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    let sa = unsafe { std::slice::from_raw_parts(a, len) };
+    let sb = unsafe { std::slice::from_raw_parts(b, len) };
+    for i in 0..len {
+        if sa[i] != sb[i] {
+            return i32::from(sa[i]) - i32::from(sb[i]);
         }
     }
+    0
+}
 
-    let mut resolved_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
-    let mut visited_pkgs: HashSet<usize> = HashSet::new();
-    let mut queue: Vec<usize> = selected_roots.clone();
-    while let Some(pkg_idx) = queue.pop() {
-        if !visited_pkgs.insert(pkg_idx) {
-            continue;
-        }
-        expand_local_features(&packages[pkg_idx], &mut pkg_features[pkg_idx]);
-        let active_feats = pkg_features[pkg_idx].clone();
-        let pkg_dir = packages[pkg_idx].dir.clone();
-        let deps = packages[pkg_idx].deps.clone();
-        for dep in &deps {
-            if dep.optional && !is_optional_dep_enabled(dep, &active_feats) {
-                continue;
-            }
-            let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
-            let rr = registry_roots.get_or_insert_with(discover_registry_roots);
-            let dep_idx = resolve_dep_package(
-                dep,
-                &pkg_dir,
-                &ws_root,
-                &ws_manifest,
-                lp,
-                rr,
-                &mut packages,
-                &mut pkg_by_dir,
-                &member_by_name,
-            )?;
-            while pkg_features.len() < packages.len() {
-                pkg_features.push(BTreeSet::new());
-                resolved_edges.push(Vec::new());
-            }
-            apply_dep_features(dep, &active_feats, &packages[dep_idx], &mut pkg_features[dep_idx]);
-            if !resolved_edges[pkg_idx].iter().any(|(_, idx)| *idx == dep_idx) {
-                resolved_edges[pkg_idx].push((dep.dep_key.clone(), dep_idx));
-            }
-            if !visited_pkgs.contains(&dep_idx) {
-                queue.push(dep_idx);
-            }
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_strlen(s: *const u8) -> usize {
+    let mut n = 0usize;
+    unsafe {
+        while *s.add(n) != 0 {
+            n += 1;
         }
     }
+    n
+}
 
-    let target_dir = opts
-        .target_dir
-        .clone()
-        .or_else(|| env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
-        .unwrap_or_else(|| ws_root.join("target"));
-    let profile_name = if opts.release { "release" } else { "debug" };
-    let cache_dir = target_dir.join("native").join(profile_name).join("cache");
-    fs::create_dir_all(&cache_dir).map_err(|e| format!("create {}: {e}", cache_dir.display()))?;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_udivti3(a: u128, b: u128) -> u128 {
+    a / b
+}
 
-    let mut nodes: Vec<DagNode> = Vec::new();
-    let mut lib_node_for_pkg: HashMap<usize, usize> = HashMap::new();
-    let mut visited_list: Vec<usize> = visited_pkgs.iter().copied().collect();
-    visited_list.sort_unstable();
-    for &pkg_idx in &visited_list {
-        let pkg = &packages[pkg_idx];
-        if let Some((crate_name, root)) = &pkg.lib_target {
-            let nid = nodes.len();
-            lib_node_for_pkg.insert(pkg_idx, nid);
-            nodes.push(DagNode {
-                pkg_idx,
-                pkg_name: pkg.name.clone(),
-                crate_name: crate_name.clone(),
-                version: pkg.version.clone(),
-                edition: pkg.edition,
-                kind: TargetKind::Lib,
-                root: root.clone(),
-                manifest_dir: pkg.dir.clone(),
-                deps: Vec::new(),
-                active_features: pkg_features[pkg_idx].clone(),
-                extra_cfgs: Vec::new(),
-                extra_env: BTreeMap::new(),
-                link_libs: Vec::new(),
-                link_search: Vec::new(),
-            });
-        }
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_divti3(a: i128, b: i128) -> i128 {
+    a / b
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_umodti3(a: u128, b: u128) -> u128 {
+    a % b
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn inproc_sa_modti3(a: i128, b: i128) -> i128 {
+    a % b
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn inproc_sa_builtin(name: &str) -> Option<u64> {
+    let addr = match name {
+        "__nanorust_alloc" => inproc_sa_alloc as *const () as usize,
+        "__nanorust_alloc_zeroed" => inproc_sa_alloc_zeroed as *const () as usize,
+        "__nanorust_dealloc" => inproc_sa_dealloc as *const () as usize,
+        "__nanorust_realloc" => inproc_sa_realloc as *const () as usize,
+        "__nanorust_write_stdout" => inproc_sa_write_stdout as *const () as usize,
+        "__nanorust_write_stderr" => inproc_sa_write_stderr as *const () as usize,
+        "__nanorust_mmap" => inproc_sa_mmap as *const () as usize,
+        "__nanorust_munmap" => inproc_sa_munmap as *const () as usize,
+        "__nanorust_panic"
+        | "__nanorust_panic_abort"
+        | "__nanorust_abort"
+        | "panic_bounds_check"
+        | "panic_const_add_overflow"
+        | "panic_const_sub_overflow"
+        | "panic_const_mul_overflow"
+        | "panic_const_div_overflow"
+        | "panic_const_rem_overflow"
+        | "panic_const_div_by_zero"
+        | "panic_const_rem_by_zero"
+        | "panic_const_shl_overflow"
+        | "panic_const_shr_overflow"
+        | "panic_const_neg_overflow"
+        | "panic_misaligned_pointer_dereference" => inproc_sa_panic_abort as *const () as usize,
+        "memcpy" => inproc_sa_memcpy as *const () as usize,
+        "memmove" => inproc_sa_memmove as *const () as usize,
+        "memset" => inproc_sa_memset as *const () as usize,
+        "memcmp" => inproc_sa_memcmp as *const () as usize,
+        "strlen" => inproc_sa_strlen as *const () as usize,
+        "__udivti3" => inproc_sa_udivti3 as *const () as usize,
+        "__divti3" => inproc_sa_divti3 as *const () as usize,
+        "__umodti3" => inproc_sa_umodti3 as *const () as usize,
+        "__modti3" => inproc_sa_modti3 as *const () as usize,
+        _ => return None,
+    };
+    Some(addr as u64)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn elf_u16(b: &[u8], off: usize) -> Option<u16> {
+    let s = b.get(off..off + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn elf_u32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn elf_u64(b: &[u8], off: usize) -> Option<u64> {
+    let s = b.get(off..off + 8)?;
+    Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn elf_i64(b: &[u8], off: usize) -> Option<i64> {
+    Some(elf_u64(b, off)? as i64)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn elf_cstr(strtab: &[u8], off: usize) -> Option<&str> {
+    let tail = strtab.get(off..)?;
+    let end = tail.iter().position(|&c| c == 0)?;
+    std::str::from_utf8(&tail[..end]).ok()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn write_u32_unaligned(dst: *mut u8, val: u32) {
+    unsafe { std::ptr::write_unaligned(dst.cast::<u32>(), val.to_le()) };
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn write_i32_unaligned(dst: *mut u8, val: i32) {
+    unsafe { std::ptr::write_unaligned(dst.cast::<i32>(), val.to_le()) };
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn write_u64_unaligned(dst: *mut u8, val: u64) {
+    unsafe { std::ptr::write_unaligned(dst.cast::<u64>(), val.to_le()) };
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn write_jmp_stub(dst: *mut u8, target: u64) {
+    let mut stub = [0u8; 16];
+    stub[0] = 0xff;
+    stub[1] = 0x25;
+    stub[6..14].copy_from_slice(&target.to_le_bytes());
+    unsafe {
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), dst, 16);
     }
-    for node in &mut nodes {
-        let mut dep_ids: Vec<usize> = resolved_edges[node.pkg_idx]
-            .iter()
-            .filter_map(|(_, dep_pkg)| lib_node_for_pkg.get(dep_pkg).copied())
-            .collect();
-        dep_ids.sort_unstable();
-        dep_ids.dedup();
-        node.deps = dep_ids;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct ParsedSec {
+    sh_type: u32,
+    sh_flags: u64,
+    sh_offset: usize,
+    sh_size: usize,
+    sh_info: usize,
+    sh_addralign: usize,
+    sh_entsize: usize,
+    mapped_off: usize,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct ParsedObjRef<'a> {
+    bytes: &'a [u8],
+    secs: Vec<ParsedSec>,
+    symtab_idx: usize,
+    strtab_idx: usize,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn parse_obj_ref<'a>(bytes: &'a [u8]) -> Result<(ParsedObjRef<'a>, usize), String> {
+    if bytes.len() < 64 || bytes[0..4] != [0x7f, b'E', b'L', b'F'] || bytes[4] != 2 || bytes[5] != 1 {
+        return Err("not elf64 le".to_string());
     }
-
-    let transitive_deps = compute_transitive_deps(&nodes);
-    let mut compiled: Vec<Option<CompiledUnit>> = (0..nodes.len()).map(|_| None).collect();
-
-    if opts.action == NativeAction::Run {
-        let mut selected_bins: Vec<(usize, BinTarget)> = Vec::new();
-        for &pkg_idx in &selected_roots {
-            let pkg = &packages[pkg_idx];
-            for bin in &pkg.bin_targets {
-                if !opts.bins.is_empty() && !opts.bins.iter().any(|b| b == &bin.name) {
-                    continue;
-                }
-                selected_bins.push((pkg_idx, bin.clone()));
-            }
+    if elf_u16(bytes, 16) != Some(1) || elf_u16(bytes, 18) != Some(62) {
+        return Err("not x86_64 rel".to_string());
+    }
+    let shoff = elf_u64(bytes, 40).ok_or("shoff")? as usize;
+    let shentsize = elf_u16(bytes, 58).ok_or("shentsize")? as usize;
+    let shnum = elf_u16(bytes, 60).ok_or("shnum")? as usize;
+    if shentsize < 64 {
+        return Err("bad shentsize".to_string());
+    }
+    let mut secs = Vec::with_capacity(shnum);
+    let mut symtab_idx = usize::MAX;
+    let mut strtab_idx = usize::MAX;
+    let mut relas = 0usize;
+    for si in 0..shnum {
+        let base = shoff + si * shentsize;
+        let sh_type = elf_u32(bytes, base + 4).ok_or("sh_type")?;
+        let sh_flags = elf_u64(bytes, base + 8).ok_or("sh_flags")?;
+        let sh_offset = elf_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
+        let sh_size = elf_u64(bytes, base + 32).ok_or("sh_size")? as usize;
+        let sh_link = elf_u32(bytes, base + 40).ok_or("sh_link")? as usize;
+        let sh_info = elf_u32(bytes, base + 44).ok_or("sh_info")? as usize;
+        let sh_addralign = (elf_u64(bytes, base + 48).ok_or("sh_align")? as usize).max(1);
+        let sh_entsize = elf_u64(bytes, base + 56).ok_or("sh_entsize")? as usize;
+        if sh_type == 2 {
+            symtab_idx = si;
+            strtab_idx = sh_link;
+        } else if sh_type == 4 && sh_entsize > 0 {
+            relas += sh_size / sh_entsize;
         }
-        let (pkg_idx, bin) = match selected_bins.as_slice() {
-            [] => return Err("no binary target selected to run".to_string()),
-            [only] => only.clone(),
-            many => {
-                let names: Vec<&str> = many.iter().map(|(_, b)| b.name.as_str()).collect();
-                return Err(format!("multiple binary targets ({}); pass --bin <name>", names.join(", ")));
-            }
-        };
-        let pkg = &packages[pkg_idx];
-        let mut dep_ids: Vec<usize> = resolved_edges[pkg_idx]
-            .iter()
-            .filter_map(|(_, dep_pkg)| lib_node_for_pkg.get(dep_pkg).copied())
-            .collect();
-        if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
-            dep_ids.extend_from_slice(&transitive_deps[own_lib]);
-            dep_ids.push(own_lib);
-        }
-        dep_ids.sort_unstable();
-        dep_ids.dedup();
-        let levels = topo_sort_levels(&nodes)?;
-        for lvl in &levels {
-            for &nid in lvl {
-                if dep_ids.contains(&nid) && compiled[nid].is_none() {
-                    let unit = compile_unit(
-                        &nodes[nid],
-                        &nodes,
-                        &transitive_deps[nid],
-                        &compiled,
-                        &sysroot,
-                        &cache_dir,
-                        opts.release,
-                        1,
-                        None,
-                        None,
-                    )
-                    .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
-                    compiled[nid] = Some(unit);
-                }
-            }
-        }
-        let src_text = fs::read_to_string(&bin.path).map_err(|e| format!("read {}: {e}", bin.path.display()))?;
-        let crate_name = bin.name.replace('-', "_");
-        let (root_obj, dep_objs) = if dep_ids.is_empty() {
-            let obj = compile_single_standalone_bin_obj(&crate_name, &bin.path, &src_text, pkg.edition, opts.release)?;
-            (obj, Vec::new())
-        } else {
-            let bin_node = DagNode {
-                pkg_idx,
-                pkg_name: pkg.name.clone(),
-                crate_name: crate_name.clone(),
-                version: pkg.version.clone(),
-                edition: pkg.edition,
-                kind: TargetKind::Bin,
-                root: bin.path.clone(),
-                manifest_dir: pkg.dir.clone(),
-                deps: dep_ids.clone(),
-                active_features: pkg_features[pkg_idx].clone(),
-                extra_cfgs: Vec::new(),
-                extra_env: BTreeMap::new(),
-                link_libs: Vec::new(),
-                link_search: Vec::new(),
-            };
-            let unit = compile_unit(
-                &bin_node,
-                &nodes,
-                &dep_ids,
-                &compiled,
-                &sysroot,
-                &cache_dir,
-                opts.release,
-                1,
-                None,
-                None,
-            )
-            .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
-            let root_bytes = fs::read(&unit.obj_path).map_err(|e| format!("read {}: {e}", unit.obj_path.display()))?;
-            let mut dobjs = Vec::with_capacity(dep_ids.len());
-            for &did in &dep_ids {
-                if let Some(du) = compiled[did].as_ref() {
-                    dobjs.push(fs::read(&du.obj_path).map_err(|e| format!("read {}: {e}", du.obj_path.display()))?);
-                }
-            }
-            (root_bytes, dobjs)
-        };
-        let mut suite = dep_objs.clone();
-        suite.push(root_obj);
-        let watched = collect_fast_inputs(manifest_file, &ws_root, &packages, &visited_list, &nodes, false);
-        let fast_single = if dep_ids.is_empty() {
-            Some(DaemonFastSingleMeta {
-                root_file: bin.path,
-                suite_name: crate_name,
-                edition: pkg.edition,
-                is_bin: true,
-                dep_objs,
-            })
-        } else {
-            None
-        };
-        return Ok(DaemonCompilePlan {
-            suites: vec![suite],
-            watched,
-            suites_count: 1,
-            tests_count: 0,
-            list_stdout: None,
-            fast_single,
+        secs.push(ParsedSec {
+            sh_type,
+            sh_flags,
+            sh_offset,
+            sh_size,
+            sh_info,
+            sh_addralign,
+            sh_entsize,
+            mapped_off: usize::MAX,
         });
     }
+    if symtab_idx == usize::MAX || strtab_idx >= secs.len() {
+        return Err("missing symtab".to_string());
+    }
+    Ok((
+        ParsedObjRef {
+            bytes,
+            secs,
+            symtab_idx,
+            strtab_idx,
+        },
+        relas,
+    ))
+}
 
-    let mut need = vec![false; nodes.len()];
-    for &pkg_idx in &selected_roots {
-        let pkg = &packages[pkg_idx];
-        let has_integ = pkg.dir.join("tests").is_dir()
-            && fs::read_dir(pkg.dir.join("tests"))
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("rs"));
-        if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
-            for &d in &transitive_deps[own_lib] {
-                need[d] = true;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_standalone_elf_inproc_slices(obj_slices: &[&[u8]]) -> Result<i32, String> {
+    let mut objs: Vec<ParsedObjRef<'_>> = Vec::with_capacity(obj_slices.len());
+    let mut cursor = 0usize;
+    let mut total_relas = 0usize;
+    for &bytes in obj_slices {
+        let (mut obj, relas) = parse_obj_ref(bytes)?;
+        total_relas += relas;
+        for sec in &mut obj.secs {
+            if sec.sh_flags & 2 != 0 && sec.sh_type != 0x7000_0001 {
+                let align = sec.sh_addralign.next_power_of_two();
+                cursor = (cursor + align - 1) & !(align - 1);
+                sec.mapped_off = cursor;
+                cursor += sec.sh_size;
             }
-            if has_integ {
-                need[own_lib] = true;
+        }
+        objs.push(obj);
+    }
+
+    cursor = (cursor + 15) & !15;
+    let got_base_off = cursor;
+    cursor += total_relas * 8;
+    cursor = (cursor + 15) & !15;
+    let plt_base_off = cursor;
+    cursor += total_relas * 16;
+    let map_len = (cursor.max(4096) + 4095) & !4095;
+
+    struct MmapGuard(*mut std::ffi::c_void, usize);
+    impl Drop for MmapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                munmap(self.0, self.1);
             }
         }
     }
-    if need.iter().any(|&b| b) {
-        let levels = topo_sort_levels(&nodes)?;
-        for lvl in &levels {
-            for &nid in lvl {
-                if need[nid] && compiled[nid].is_none() {
-                    let unit = compile_unit(
-                        &nodes[nid],
-                        &nodes,
-                        &transitive_deps[nid],
-                        &compiled,
-                        &sysroot,
-                        &cache_dir,
-                        opts.release,
-                        1,
-                        None,
-                        None,
-                    )
-                    .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
-                    compiled[nid] = Some(unit);
-                }
-            }
-        }
+    let raw_mem = unsafe { mmap(std::ptr::null_mut(), map_len, 7, 0x22, -1, 0) };
+    if raw_mem.is_null() || raw_mem as isize == -1 {
+        return Err("mmap failed".to_string());
     }
+    let _guard = MmapGuard(raw_mem, map_len);
+    let mem = raw_mem.cast::<u8>();
+    let base_addr = mem as u64;
 
-    let mut suites: Vec<Vec<Vec<u8>>> = Vec::new();
-    let mut total_suites = 0u32;
-    let mut total_tests = 0u32;
-    let mut list_out = String::new();
-    let mut fast_single: Option<DaemonFastSingleMeta> = None;
-    let mut total_test_sources = 0usize;
-
-    for &pkg_idx in &selected_roots {
-        let pkg = &packages[pkg_idx];
-        let mut test_sources: Vec<(String, PathBuf, Option<usize>)> = Vec::new();
-        if let Some((_, lib_path)) = &pkg.lib_target {
-            test_sources.push((format!("{}_unit", pkg.name.replace('-', "_")), lib_path.clone(), None));
-        } else if let Some(first_bin) = pkg.bin_targets.first() {
-            test_sources.push((format!("{}_bin_unit", pkg.name.replace('-', "_")), first_bin.path.clone(), None));
-        }
-        let tests_dir = pkg.dir.join("tests");
-        if tests_dir.is_dir()
-            && let Ok(entries) = fs::read_dir(&tests_dir)
-        {
-            let mut files: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
-                .collect();
-            files.sort();
-            let own_lib = lib_node_for_pkg.get(&pkg_idx).copied();
-            for f in files {
-                let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("test").replace('-', "_");
-                test_sources.push((format!("{}_{stem}", pkg.name.replace('-', "_")), f, own_lib));
+    let mut globals: HashMap<&str, u64> = HashMap::with_capacity(64);
+    for obj in &objs {
+        for sec in &obj.secs {
+            if sec.mapped_off != usize::MAX && sec.sh_type != 8 && sec.sh_size > 0 {
+                let Some(src) = obj.bytes.get(sec.sh_offset..sec.sh_offset + sec.sh_size) else {
+                    return Err("section out of bounds".to_string());
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), mem.add(sec.mapped_off), sec.sh_size);
+                }
             }
         }
-        total_test_sources += test_sources.len();
-
-        for (suite_name, root_file, extra_lib_dep) in test_sources {
-            let src_text = fs::read_to_string(&root_file).map_err(|e| format!("read {}: {e}", root_file.display()))?;
-            if opts.test_list {
-                let mut tests = Vec::new();
-                scan_tests_in_source(&src_text, "", &mut tests);
-                for t in &tests {
-                    if !opts.test_filters.is_empty() && !opts.test_filters.iter().any(|f| t.full_name.contains(f.as_str())) {
-                        continue;
-                    }
-                    if t.ignored && !opts.test_ignored {
-                        continue;
-                    }
-                    if !t.ignored && opts.test_ignored {
-                        continue;
-                    }
-                    list_out.push_str(&format!("{}: test\n", t.full_name));
-                    total_tests += 1;
-                }
+        let sym_sec = &obj.secs[obj.symtab_idx];
+        let str_sec = &obj.secs[obj.strtab_idx];
+        let Some(strtab) = obj.bytes.get(str_sec.sh_offset..str_sec.sh_offset + str_sec.sh_size) else {
+            return Err("strtab out of bounds".to_string());
+        };
+        let ent = sym_sec.sh_entsize.max(24);
+        let nsyms = sym_sec.sh_size / ent;
+        for si in 1..nsyms {
+            let off = sym_sec.sh_offset + si * ent;
+            let st_name = elf_u32(obj.bytes, off).unwrap_or(0) as usize;
+            let st_info = *obj.bytes.get(off + 4).unwrap_or(&0);
+            let bind = st_info >> 4;
+            let st_shndx = elf_u16(obj.bytes, off + 6).unwrap_or(0);
+            let st_value = elf_u64(obj.bytes, off + 8).unwrap_or(0);
+            if bind == 0 || st_shndx == 0 {
                 continue;
             }
-            let mut dep_ids: Vec<usize> = Vec::new();
-            if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
-                dep_ids.extend_from_slice(&transitive_deps[own_lib]);
-                if extra_lib_dep.is_some() {
-                    dep_ids.push(own_lib);
-                }
+            let Some(name) = elf_cstr(strtab, st_name) else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
             }
-            dep_ids.sort_unstable();
-            dep_ids.dedup();
-
-            let (obj, count) = if dep_ids.is_empty() {
-                compile_single_standalone_test_obj(
-                    &suite_name,
-                    &root_file,
-                    &src_text,
-                    pkg.edition,
-                    opts.release,
-                    opts.test_ignored,
-                    &opts.test_filters,
-                )?
+            let addr = if st_shndx == 0xfff1 {
+                st_value
+            } else if (st_shndx as usize) < obj.secs.len() && obj.secs[st_shndx as usize].mapped_off != usize::MAX {
+                base_addr + obj.secs[st_shndx as usize].mapped_off as u64 + st_value
             } else {
-                let mut tests = Vec::new();
-                scan_tests_in_source(&src_text, "", &mut tests);
-                if tests.is_empty() {
-                    continue;
-                }
-                let mut selected: Vec<&DiscoveredTest> = Vec::new();
-                let mut ignored_count = 0usize;
-                for t in &tests {
-                    if !opts.test_filters.is_empty() && !opts.test_filters.iter().any(|f| t.full_name.contains(f.as_str())) {
-                        continue;
-                    }
-                    if t.ignored && !opts.test_ignored {
-                        ignored_count += 1;
-                        continue;
-                    }
-                    if !t.ignored && opts.test_ignored {
-                        continue;
-                    }
-                    selected.push(t);
-                }
-                let mut harness = String::with_capacity(src_text.len() + 512);
-                harness.push_str(&src_text);
-                harness.push('\n');
-                harness.push_str("unsafe extern \"C\" { fn __nanorust_write_stdout(ptr: *const u8, len: usize) -> isize; }\n");
-                harness.push_str("fn main() -> i32 {\n");
-                for (ti, t) in selected.iter().enumerate() {
-                    harness.push_str(&format!("    {}();\n", t.call_path));
-                    let msg = format!("test {} ... ok\n", t.full_name);
-                    harness.push_str(&format!(
-                        "    let m{ti} = b{msg:?};\n    unsafe {{ __nanorust_write_stdout(&m{ti}[0] as *const u8, {}); }}\n",
-                        msg.len()
-                    ));
-                }
-                let summary = format!("test result: ok. {} passed; 0 failed; {ignored_count} ignored\n", selected.len());
-                harness.push_str(&format!(
-                    "    let ms = b{summary:?};\n    unsafe {{ __nanorust_write_stdout(&ms[0] as *const u8, {}); }}\n",
-                    summary.len()
-                ));
-                harness.push_str("    0\n}\n");
-                let mut cfg = default_host_cfg();
-                cfg.push(("nanorust_standalone".to_string(), None));
-                cfg.push(("test".to_string(), None));
-                cfg.sort();
-                cfg.dedup();
-                let env_vars: BTreeMap<String, String> = BTreeMap::new();
-                let disk_read = |p: &str| fs::read(p).ok();
-                let menv = MacroEnv {
-                    env: Some(&env_vars),
-                    read_file: Some(&disk_read),
-                };
-                let hs = root_file.to_string_lossy().into_owned();
-                let root_sf = expand_file_with_library(&hs, &harness, pkg.edition, true, Some(&cfg), &menv, None);
-                let cfg_mod = cfg.clone();
-                let mod_ed = pkg.edition;
-                let mut load =
-                    |parent: &str, name: &str, _: &str| -> Option<SourceFile> { load_submodule_file(parent, name, mod_ed, &cfg_mod) };
-                let mut deps: Vec<&'static [u8]> = Vec::with_capacity(dep_ids.len());
-                for &did in &dep_ids {
-                    if let Some(du) = compiled[did].as_ref() {
-                        deps.push(du.nrx);
-                    }
-                }
-                let cold_cfg = ColdConfig {
-                    crate_name: suite_name.clone(),
-                    cfg: Some(cfg),
-                    overflow_checks: !opts.release,
-                    panic_symbols: build_panic_symbols(&sysroot),
-                    workspace_deps: Vec::new(),
-                };
-                let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, deps, cold_cfg)
-                    .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?;
-                if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
-                    return Err(format!("test suite '{suite_name}': {}", format_refusal_summary(&built)));
-                }
-                wrap_void_main_for_bin(&mut built.module);
-                let obj = nanorust_front::patch::compile_object_with_opt(&built.module, opts.release)
-                    .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
-                (obj, selected.len())
+                continue;
             };
-
-            let mut dep_objs: Vec<Vec<u8>> = Vec::with_capacity(dep_ids.len());
-            for &did in &dep_ids {
-                if let Some(du) = compiled[did].as_ref() {
-                    dep_objs.push(fs::read(&du.obj_path).map_err(|e| format!("read {}: {e}", du.obj_path.display()))?);
-                }
-            }
-            let mut suite_objs = dep_objs.clone();
-            suite_objs.push(obj);
-            suites.push(suite_objs);
-            total_suites += 1;
-            total_tests += count as u32;
-            if total_test_sources == 1 && dep_ids.is_empty() {
-                fast_single = Some(DaemonFastSingleMeta {
-                    root_file,
-                    suite_name,
-                    edition: pkg.edition,
-                    is_bin: false,
-                    dep_objs,
-                });
+            if bind == 1 {
+                globals.insert(name, addr);
+            } else {
+                globals.entry(name).or_insert(addr);
             }
         }
     }
 
-    if opts.test_list {
-        return Ok(DaemonCompilePlan {
-            suites: Vec::new(),
-            watched: Vec::new(),
-            suites_count: 0,
-            tests_count: total_tests,
-            list_stdout: Some(list_out),
-            fast_single: None,
-        });
+    let mut got_cur = got_base_off;
+    let mut plt_cur = plt_base_off;
+    let mut got_slots: HashMap<u64, u64> = HashMap::new();
+    let mut plt_slots: HashMap<u64, u64> = HashMap::new();
+
+    for obj in &objs {
+        let sym_sec = &obj.secs[obj.symtab_idx];
+        let str_sec = &obj.secs[obj.strtab_idx];
+        let strtab = &obj.bytes[str_sec.sh_offset..str_sec.sh_offset + str_sec.sh_size];
+        let sym_ent = sym_sec.sh_entsize.max(24);
+        for sec in &obj.secs {
+            if sec.sh_type != 4 || sec.sh_info >= obj.secs.len() {
+                continue;
+            }
+            let target_sec = &obj.secs[sec.sh_info];
+            if target_sec.mapped_off == usize::MAX {
+                continue;
+            }
+            let rela_ent = sec.sh_entsize.max(24);
+            let nrel = sec.sh_size / rela_ent;
+            for ri in 0..nrel {
+                let roff = sec.sh_offset + ri * rela_ent;
+                let r_offset = elf_u64(obj.bytes, roff).unwrap_or(0) as usize;
+                let r_info = elf_u64(obj.bytes, roff + 8).unwrap_or(0);
+                let r_addend = elf_i64(obj.bytes, roff + 16).unwrap_or(0);
+                let r_type = (r_info & 0xffff_ffff) as u32;
+                let sym_idx = (r_info >> 32) as usize;
+                let soff = sym_sec.sh_offset + sym_idx * sym_ent;
+                let st_name = elf_u32(obj.bytes, soff).unwrap_or(0) as usize;
+                let st_info = *obj.bytes.get(soff + 4).unwrap_or(&0);
+                let bind = st_info >> 4;
+                let st_shndx = elf_u16(obj.bytes, soff + 6).unwrap_or(0);
+                let st_value = elf_u64(obj.bytes, soff + 8).unwrap_or(0);
+
+                let sym_addr = if st_shndx == 0 {
+                    let Some(name) = elf_cstr(strtab, st_name) else {
+                        return Err("bad sym name".to_string());
+                    };
+                    if let Some(&a) = globals.get(name) {
+                        a
+                    } else if let Some(a) = inproc_sa_builtin(name) {
+                        a
+                    } else if bind == 2 {
+                        0
+                    } else {
+                        return Err(format!("unresolved symbol {name}"));
+                    }
+                } else if st_shndx == 0xfff1 {
+                    st_value
+                } else if (st_shndx as usize) < obj.secs.len() && obj.secs[st_shndx as usize].mapped_off != usize::MAX {
+                    base_addr + obj.secs[st_shndx as usize].mapped_off as u64 + st_value
+                } else {
+                    return Err("bad sym section".to_string());
+                };
+
+                let patch_off = target_sec.mapped_off + r_offset;
+                let p_addr = base_addr + patch_off as u64;
+                let dst = unsafe { mem.add(patch_off) };
+                match r_type {
+                    0 => {}
+                    1 => {
+                        let val = (sym_addr as i64).wrapping_add(r_addend) as u64;
+                        write_u64_unaligned(dst, val);
+                    }
+                    2 | 4 => {
+                        let disp = (sym_addr as i128) + (r_addend as i128) - (p_addr as i128);
+                        if let Ok(d32) = i32::try_from(disp) {
+                            write_i32_unaligned(dst, d32);
+                        } else if r_addend == -4 {
+                            let veneer = *plt_slots.entry(sym_addr).or_insert_with(|| {
+                                let v_off = plt_cur;
+                                plt_cur += 16;
+                                write_jmp_stub(unsafe { mem.add(v_off) }, sym_addr);
+                                base_addr + v_off as u64
+                            });
+                            let vdisp = (veneer as i128) + (r_addend as i128) - (p_addr as i128);
+                            let Ok(d32) = i32::try_from(vdisp) else {
+                                return Err("veneer out of range".to_string());
+                            };
+                            write_i32_unaligned(dst, d32);
+                        } else {
+                            return Err("pc32 out of range".to_string());
+                        }
+                    }
+                    9 | 41 | 42 => {
+                        let gslot = *got_slots.entry(sym_addr).or_insert_with(|| {
+                            let g_off = got_cur;
+                            got_cur += 8;
+                            write_u64_unaligned(unsafe { mem.add(g_off) }, sym_addr);
+                            base_addr + g_off as u64
+                        });
+                        let gdisp = (gslot as i128) + (r_addend as i128) - (p_addr as i128);
+                        let Ok(d32) = i32::try_from(gdisp) else {
+                            return Err("gotpcrel out of range".to_string());
+                        };
+                        write_i32_unaligned(dst, d32);
+                    }
+                    10 => {
+                        let val = (sym_addr as i128) + (r_addend as i128);
+                        let Ok(v32) = u32::try_from(val) else {
+                            return Err("r32 out of range".to_string());
+                        };
+                        write_u32_unaligned(dst, v32);
+                    }
+                    11 => {
+                        let val = (sym_addr as i128) + (r_addend as i128);
+                        let Ok(v32) = i32::try_from(val) else {
+                            return Err("r32s out of range".to_string());
+                        };
+                        write_i32_unaligned(dst, v32);
+                    }
+                    _ => {
+                        return Err(format!("unsupported rela {r_type}"));
+                    }
+                }
+            }
+        }
     }
 
-    let watched = collect_fast_inputs(manifest_file, &ws_root, &packages, &selected_roots, &nodes, true);
-    Ok(DaemonCompilePlan {
-        suites,
-        watched,
-        suites_count: total_suites,
-        tests_count: total_tests,
-        list_stdout: None,
-        fast_single,
-    })
+    let Some(&main_addr) = globals.get("main") else {
+        return Err("missing main symbol".to_string());
+    };
+    let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute::<usize, extern "C" fn() -> i32>(main_addr as usize) };
+    Ok(entry())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn run_standalone_elf_inproc_slices(_obj_slices: &[&[u8]]) -> Result<i32, String> {
+    Err("unsupported target".to_string())
+}
+
+fn run_standalone_elf_inproc_paths(obj_paths: &[PathBuf]) -> Result<i32, String> {
+    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(obj_paths.len());
+    for path in obj_paths {
+        let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        bufs.push(bytes);
+    }
+    let slices: Vec<&[u8]> = bufs.iter().map(Vec::as_slice).collect();
+    run_standalone_elf_inproc_slices(&slices)
+}
+
+fn canonicalize_v0_sym(sym: &str) -> String {
+    let b = sym.as_bytes();
+    let mut out = String::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if i + 2 < b.len() && b[i] == b'C' && b[i + 1] == b's' {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j > i + 2 && j < b.len() && b[j] == b'_' {
+                out.push_str("Cs_");
+                i = j + 1;
+                continue;
+            }
+        }
+        if i > 0
+            && i + 2 < b.len()
+            && (b[i] == b'X' || b[i] == b'M')
+            && b[i + 1] == b's'
+            && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')
+        {
+            let mut j = i + 2;
+            while j < b.len() && b[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'_' {
+                out.push(b[i] as char);
+                out.push('_');
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn collect_elf_defined_v0_syms(bytes: &[u8], out: &mut BTreeSet<String>) {
+    if bytes.len() < 64 || bytes[0..4] != [0x7f, b'E', b'L', b'F'] || bytes[4] != 2 || bytes[5] != 1 {
+        return;
+    }
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = bytes.get(off..off + 2)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = bytes.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let s = bytes.get(off..off + 8)?;
+        Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    };
+    let Some(shoff) = read_u64(40).map(|v| v as usize) else {
+        return;
+    };
+    let Some(shentsize) = read_u16(58).map(|v| v as usize) else {
+        return;
+    };
+    let Some(shnum) = read_u16(60).map(|v| v as usize) else {
+        return;
+    };
+    if shentsize < 64 {
+        return;
+    }
+    for si in 0..shnum {
+        let base = shoff.saturating_add(si.saturating_mul(shentsize));
+        let Some(sh_type) = read_u32(base + 4) else {
+            continue;
+        };
+        if sh_type != 2 {
+            continue;
+        }
+        let Some(sym_off) = read_u64(base + 24).map(|v| v as usize) else {
+            continue;
+        };
+        let Some(sym_size) = read_u64(base + 32).map(|v| v as usize) else {
+            continue;
+        };
+        let Some(str_idx) = read_u32(base + 40).map(|v| v as usize) else {
+            continue;
+        };
+        let sym_ent = read_u64(base + 56).map_or(24, |v| (v as usize).max(24));
+        if str_idx >= shnum {
+            continue;
+        }
+        let str_base = shoff.saturating_add(str_idx.saturating_mul(shentsize));
+        let (Some(str_off), Some(str_size)) = (
+            read_u64(str_base + 24).map(|v| v as usize),
+            read_u64(str_base + 32).map(|v| v as usize),
+        ) else {
+            continue;
+        };
+        let Some(strtab) = bytes.get(str_off..str_off.saturating_add(str_size)) else {
+            continue;
+        };
+        let nsyms = sym_size / sym_ent;
+        for idx in 1..nsyms {
+            let soff = sym_off + idx * sym_ent;
+            let (Some(st_name), Some(&st_info), Some(st_shndx)) =
+                (read_u32(soff).map(|v| v as usize), bytes.get(soff + 4), read_u16(soff + 6))
+            else {
+                break;
+            };
+            let bind = st_info >> 4;
+            if (bind == 1 || bind == 2)
+                && st_shndx != 0
+                && let Some(tail) = strtab.get(st_name..)
+            {
+                let end = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+                if end > 2
+                    && tail[0] == b'_'
+                    && tail[1] == b'R'
+                    && let Ok(name) = std::str::from_utf8(&tail[..end])
+                {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn collect_rlib_defined_v0_syms(bytes: &[u8], out: &mut BTreeSet<String>) {
+    if bytes.len() < 8
+        || &bytes[0..8]
+            != b"!<arch>
+"
+    {
+        return;
+    }
+    let mut pos = 8usize;
+    while pos + 60 <= bytes.len() {
+        let hdr = &bytes[pos..pos + 60];
+        let size_str = std::str::from_utf8(&hdr[48..58]).unwrap_or("").trim();
+        let Ok(size) = size_str.parse::<usize>() else {
+            break;
+        };
+        let data_start = pos + 60;
+        let data_end = data_start.saturating_add(size);
+        if data_end > bytes.len() {
+            break;
+        }
+        let member = &bytes[data_start..data_end];
+        if member.len() >= 64 && member[0..4] == [0x7f, b'E', b'L', b'F'] {
+            collect_elf_defined_v0_syms(member, out);
+        }
+        pos = data_end + (data_end & 1);
+    }
+}
+
+fn load_or_build_sysroot_sym_map(rlibs: &[PathBuf], home: &Path) -> SysrootSymMap {
+    let mut sh = Hasher::new();
+    sh.field("v", b"sysroot-symmap-v1");
+    for rlib in rlibs {
+        sh.field("p", rlib.to_string_lossy().as_bytes());
+        if let Ok(m) = fs::metadata(rlib) {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            sh.field("m", &m.len().to_le_bytes());
+            sh.field("t", &mtime.to_le_bytes());
+        }
+    }
+    let tag = sh.finish().hex();
+    let cache_path = home.join(format!("native-sysroot-syms-{}.txt", &tag[..16]));
+    let syms: Vec<String> = if let Ok(text) = fs::read_to_string(&cache_path) {
+        text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()
+    } else {
+        let mut set = BTreeSet::new();
+        for rlib in rlibs {
+            if let Ok(bytes) = fs::read(rlib) {
+                collect_rlib_defined_v0_syms(&bytes, &mut set);
+            }
+        }
+        let list: Vec<String> = set.into_iter().collect();
+        if fs::create_dir_all(home).is_ok() {
+            let body = list.join(
+                "
+",
+            );
+            let _ = write_atomic(&cache_path, body.as_bytes(), 0o644);
+        }
+        list
+    };
+    let mut exact = HashSet::with_capacity(syms.len());
+    let mut by_canon = HashMap::with_capacity(syms.len());
+    for s in syms {
+        let c = canonicalize_v0_sym(&s);
+        by_canon.entry(c).or_insert_with(|| s.clone());
+        exact.insert(s);
+    }
+    SysrootSymMap { exact, by_canon }
 }

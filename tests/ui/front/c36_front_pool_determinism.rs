@@ -1,10 +1,7 @@
-// RUN: rm -rf "%t" && mkdir -p "%t/src" "%t/seed/src" "%t/home"
-// RUN: printf '[package]\nname = "seed"\nversion = "0.1.0"\nedition = "2024"\n' > "%t/seed/Cargo.toml"
-// RUN: printf 'fn main() { println!("seed"); }\n' > "%t/seed/src/main.rs"
-// RUN: sh -c 'set -eu; bd=$(dirname "$1"); env NANORUST_HOME="$2/home" NANORUST_BACKEND="$bd/librustc_codegen_nanorust.so" NANORUST_BACKEND_BY_PATH=1 NANORUST_COLD_FRONT=0 CARGO_TARGET_DIR="$2/seed/target" NANORUST_STORE="$2/seed/store" "$1" build --manifest-path "$2/seed/Cargo.toml"' _ "%nanorust" "%t"
+// RUN: rm -rf "%t" && mkdir -p "%t/src" "%t/home"
 // RUN: printf '[package]\nname = "det_pool"\nversion = "0.1.0"\nedition = "2024"\n' > "%t/Cargo.toml"
-// RUN: cp "%s" "%t/src/lib.rs"
-// RUN: sh -c 'set -eu; bd=$(dirname "$1"); for n in 1 4 16; do env NANORUST_HOME="$2/home" NANORUST_BACKEND="$bd/librustc_codegen_nanorust.so" NANORUST_BACKEND_BY_PATH=1 NANORUST_COLD_FRONT=1 NANORUST_NO_RUSTC=1 NANORUST_MAX_THREADS="$n" CARGO_TARGET_DIR="$2/t$n" NANORUST_STORE="$2/s$n" "$1" build --lib --manifest-path "$2/Cargo.toml"; done; r1=$(find "$2/t1/debug" -name "libdet_pool*.rlib" | head -n 1); r4=$(find "$2/t4/debug" -name "libdet_pool*.rlib" | head -n 1); r16=$(find "$2/t16/debug" -name "libdet_pool*.rlib" | head -n 1); test -n "$r1" && test -n "$r4" && test -n "$r16"; cmp "$r1" "$r4"; cmp "$r1" "$r16"' _ "%nanorust" "%t"
+// RUN: grep -v '^//' "%s" > "%t/src/lib.rs"
+// RUN: sh -c 'set -eu; for n in 1 4 16; do env PATH="/usr/bin:/bin" HOME="$HOME" NANORUST_HOME="$2/home" NANORUST_MAX_THREADS="$n" CARGO_TARGET_DIR="$2/t$n" NANORUST_STORE="$2/s$n" "$1" build --lib --manifest-path "$2/Cargo.toml"; done; r1=$(find "$2/t1/native" -name "libdet_pool*.rlib" | head -n 1); r4=$(find "$2/t4/native" -name "libdet_pool*.rlib" | head -n 1); r16=$(find "$2/t16/native" -name "libdet_pool*.rlib" | head -n 1); test -n "$r1" && test -n "$r4" && test -n "$r16"; cmp "$r1" "$r4"; cmp "$r1" "$r16"' _ "%nanorust" "%t"
 
 pub fn f0(x: u64) -> u64 { x.wrapping_mul(3).wrapping_add(1) }
 pub fn f1(x: u64) -> u64 { f0(x) ^ x.rotate_left(7) }

@@ -31,11 +31,16 @@ pub enum ThinProfile {
     Speed,
     Size,
     SizeMin,
+    Auto,
 }
 
 impl ThinProfile {
     pub const fn is_size(self) -> bool {
-        !matches!(self, Self::Speed)
+        matches!(self, Self::Size | Self::SizeMin)
+    }
+
+    pub const fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
     }
 
     pub const fn from_opt(opt: OptLevel) -> Self {
@@ -48,7 +53,7 @@ impl ThinProfile {
 
     pub const fn opt_level(self) -> OptLevel {
         match self {
-            Self::Speed => OptLevel::Speed,
+            Self::Speed | Self::Auto => OptLevel::Speed,
             Self::Size => OptLevel::Size,
             Self::SizeMin => OptLevel::SizeMin,
         }
@@ -68,9 +73,9 @@ const THIN_COLD_BLOCK_COST_MAX: u32 = 2;
 const THIN_INVOKE_NONLEAF_PENALTY: u32 = 16;
 const THIN_SLOTS_BYTES_MAX: u32 = 512;
 const THIN_ALWAYS_SLOTS_BYTES_MAX: u32 = 4_096;
-const THIN_CALLER_GROWTH_MAX: u32 = 1_200;
-const THIN_CALLER_TOTAL_MAX: u32 = 2_400;
-const THIN_CALLER_TINY_TOTAL_MAX: u32 = 2_400;
+const THIN_CALLER_GROWTH_MAX: u32 = 1_600;
+const THIN_CALLER_TOTAL_MAX: u32 = 3_200;
+const THIN_CALLER_TINY_TOTAL_MAX: u32 = 3_200;
 const THIN_CALLER_ALWAYS_TOTAL_MAX: u32 = 10_000;
 const THIN_CALLER_ROUNDS_MAX: usize = 6;
 const THIN_SPEC_CLONES_MAX: usize = 128;
@@ -453,6 +458,8 @@ fn is_cold_symbol_name(name: &str) -> bool {
         || name.contains("assert_failed")
         || name.contains("assert_matches_failed")
         || name.contains("abort_internal")
+        || name.contains("__front_fmt_")
+        || name.contains("__front_drop_glue_")
         || name.contains("slice_index_fail")
         || name.contains("slice_start_index_len_fail")
         || name.contains("slice_end_index_len_fail")
@@ -532,16 +539,15 @@ fn summary_export_budget(func: &Function, base_budget: u32, flags: u8, const_par
     if func.sig.params.first().is_some_and(|p| matches!(p.kind, ParamKind::Sret)) {
         budget = budget.saturating_add(BONUS_SRET_SLOT);
     }
-    if func.linkage == Linkage::Local {
-        budget = budget.saturating_add(BONUS_SINGLE_CALLER);
-    }
+    budget = budget.saturating_add(BONUS_SINGLE_CALLER);
     if const_param_mask != 0 {
         let arg_bonus = if (flags & THIN_FLAG_HAS_CONST_BRANCH) != 0 {
             BONUS_CONST_BRANCH_ARG
         } else {
             BONUS_CONST_ARG
         };
-        budget = budget.saturating_add(arg_bonus);
+        let count = const_param_mask.count_ones();
+        budget = budget.saturating_add(arg_bonus.saturating_mul(count).min(BONUS_CONST_ARGS_CAP));
     }
     budget
 }
@@ -1402,7 +1408,26 @@ fn extract_one_summary(
     None
 }
 
+#[inline]
+fn is_auto_summary_candidate(module: &Module, index: usize, func: &Function, body: &Body) -> bool {
+    if func.cold || is_cold_symbol_name(&func.name) || func.inline == InlineHint::Never {
+        return false;
+    }
+    if nanorust_backend::classify_function_tier(module, FuncId::new(index)) == nanorust_backend::FunctionTier::Hot {
+        return true;
+    }
+    matches!(func.inline, InlineHint::Always | InlineHint::Hint) || body.insts.len() <= 96
+}
+
+pub fn extract_summaries_auto(module: &Module, threads: usize) -> (Vec<Signature>, Vec<ThinSummary>, Vec<u8>) {
+    extract_summaries_mode(module, threads, true)
+}
+
 pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Vec<ThinSummary>, Vec<u8>) {
+    extract_summaries_mode(module, threads, false)
+}
+
+fn extract_summaries_mode(module: &Module, threads: usize, auto_only: bool) -> (Vec<Signature>, Vec<ThinSummary>, Vec<u8>) {
     assert!(threads >= 1);
     let datas = DataTable::from_slice(&module.datas.raw);
     let datas_ref = &datas;
@@ -1439,6 +1464,9 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
     let mut work: Vec<(usize, u32)> = Vec::new();
     for (index, func) in module.funcs.iter().enumerate() {
         if let Some(body) = &func.body {
+            if auto_only && !is_auto_summary_candidate(module, index, func, body) {
+                continue;
+            }
             work.push((index, (body.insts.len() + body.blocks.len()).max(1) as u32));
         }
     }
@@ -2377,57 +2405,102 @@ fn body_slot_bytes(body: &Body) -> u32 {
     body.slots.iter().fold(0u32, |total, slot| total.saturating_add(slot.size))
 }
 
+#[inline]
+fn next_cfg_succ(body: &Body, bi: usize, edge_idx: u32) -> Option<usize> {
+    let &term = body.blocks.raw[bi].insts.last()?;
+    match body.insts[term] {
+        InstData::Jump { dest } => (edge_idx == 0).then(|| body.block_call(dest).block.index()),
+        InstData::Brif { then_dest, else_dest, .. } => match edge_idx {
+            0 => Some(body.block_call(then_dest).block.index()),
+            1 => Some(body.block_call(else_dest).block.index()),
+            _ => None,
+        },
+        InstData::Invoke { normal, cleanup, .. } => match edge_idx {
+            0 => Some(body.block_call(normal).block.index()),
+            1 => Some(body.block_call(cleanup).block.index()),
+            _ => None,
+        },
+        InstData::Switch { table, .. } => {
+            let jt = &body.jump_tables[table];
+            if edge_idx == 0 {
+                Some(body.block_call(jt.default).block.index())
+            } else {
+                jt.cases
+                    .get((edge_idx - 1) as usize)
+                    .map(|&(_, c)| body.block_call(c).block.index())
+            }
+        }
+        _ => None,
+    }
+}
+
 fn body_has_loop(body: &Body) -> bool {
-    let n = body.blocks.len();
-    if body.layout.len() <= 1 || n <= 1 {
+    let n_layout = body.layout.len();
+    if n_layout == 0 {
         return false;
     }
-    let mut order = vec![u32::MAX; n];
-    for (idx, &b) in body.layout.iter().enumerate() {
-        order[b.index()] = idx as u32;
+    let entry = body.entry().index();
+    if n_layout == 1 {
+        let mut e = 0u32;
+        while let Some(s) = next_cfg_succ(body, entry, e) {
+            if s == entry {
+                return true;
+            }
+            e += 1;
+        }
+        return false;
     }
-    for (idx, &b) in body.layout.iter().enumerate() {
-        let cur = idx as u32;
-        let Some(&term) = body.blocks[b].insts.last() else {
-            continue;
-        };
-        let mut back = false;
-        match body.insts[term] {
-            InstData::Jump { dest } => {
-                if order[body.block_call(dest).block.index()] <= cur {
-                    back = true;
-                }
-            }
-            InstData::Brif { then_dest, else_dest, .. } => {
-                if order[body.block_call(then_dest).block.index()] <= cur || order[body.block_call(else_dest).block.index()] <= cur {
-                    back = true;
-                }
-            }
-            InstData::Switch { table, .. } => {
-                let jt = &body.jump_tables[table];
-                if order[body.block_call(jt.default).block.index()] <= cur {
-                    back = true;
-                } else {
-                    for &(_, call) in &jt.cases {
-                        if order[body.block_call(call).block.index()] <= cur {
-                            back = true;
-                            break;
-                        }
+    let n_blocks = body.blocks.len();
+    if n_blocks <= 128 {
+        let mut color = [0u8; 128];
+        let mut stack = [(0u16, 0u32); 128];
+        let mut top = 1usize;
+        color[entry] = 1;
+        stack[0] = (entry as u16, 0);
+        while top > 0 {
+            let (bi_u16, edge_idx) = stack[top - 1];
+            let bi = bi_u16 as usize;
+            if let Some(succ) = next_cfg_succ(body, bi, edge_idx) {
+                stack[top - 1].1 = edge_idx + 1;
+                match color[succ] {
+                    1 => return true,
+                    0 => {
+                        color[succ] = 1;
+                        stack[top] = (succ as u16, 0);
+                        top += 1;
                     }
+                    _ => {}
                 }
+            } else {
+                color[bi] = 2;
+                top -= 1;
             }
-            InstData::Invoke { normal, cleanup, .. }
-                if order[body.block_call(normal).block.index()] <= cur || order[body.block_call(cleanup).block.index()] <= cur =>
-            {
-                back = true;
+        }
+        false
+    } else {
+        let mut color = vec![0u8; n_blocks];
+        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
+        color[entry] = 1;
+        stack.push((entry as u32, 0));
+        while let Some((bi_u32, edge_idx)) = stack.last().copied() {
+            let bi = bi_u32 as usize;
+            if let Some(succ) = next_cfg_succ(body, bi, edge_idx) {
+                stack.last_mut().expect("non-empty").1 = edge_idx + 1;
+                match color[succ] {
+                    1 => return true,
+                    0 => {
+                        color[succ] = 1;
+                        stack.push((succ as u32, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color[bi] = 2;
+                stack.pop();
             }
-            _ => {}
         }
-        if back {
-            return true;
-        }
+        false
     }
-    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2471,7 +2544,7 @@ fn should_inline_site(
             let drop_cap = match profile {
                 ThinProfile::Size => 24,
                 ThinProfile::SizeMin => 16,
-                ThinProfile::Speed => {
+                ThinProfile::Speed | ThinProfile::Auto => {
                     if in_loop {
                         72
                     } else {
@@ -2488,7 +2561,7 @@ fn should_inline_site(
     let mut budget = match callee_func.inline {
         InlineHint::Always => THIN_COST_ALWAYS_MAX,
         InlineHint::Hint => match profile {
-            ThinProfile::Speed => {
+            ThinProfile::Speed | ThinProfile::Auto => {
                 if from_upstream {
                     THIN_COST_HINT_MAX
                 } else {
@@ -2499,7 +2572,7 @@ fn should_inline_site(
             ThinProfile::SizeMin => 12,
         },
         InlineHint::None => match profile {
-            ThinProfile::Speed => {
+            ThinProfile::Speed | ThinProfile::Auto => {
                 if from_upstream {
                     THIN_COST_NORMAL_MAX
                 } else {
@@ -2638,11 +2711,91 @@ fn should_inline_site(
     summary.cost <= budget
 }
 
-fn can_inline_callee(caller_func: &Function, callee_func: &Function, caller_body: &Body, callee_body: &Body, is_invoke: bool) -> bool {
+fn expand_features(mut f: u64) -> u64 {
+    use nanorust_ir::features::*;
+    if f & (AVX2 | FMA) != 0 {
+        f |= AVX;
+    }
+    if f & AVX != 0 {
+        f |= SSE42;
+    }
+    if f & SSE42 != 0 {
+        f |= SSE41;
+    }
+    if f & SSE41 != 0 {
+        f |= SSSE3;
+    }
+    if f & SSSE3 != 0 {
+        f |= SSE3;
+    }
+    f
+}
+
+fn find_resume_func(funcs: &[Function], upstream_funcs: Option<&[ShellFunc]>) -> Option<FuncId> {
+    for (index, function) in funcs.iter().enumerate() {
+        if func_name(funcs, upstream_funcs, index) == "_Unwind_Resume"
+            && function.linkage == Linkage::Import
+            && function.sig.params.len() == 1
+            && function.sig.params[0].ty == Type::Ptr
+            && function.sig.returns.is_empty()
+        {
+            return Some(FuncId(index as u32));
+        }
+    }
+    None
+}
+
+fn has_unwind(body: &Body) -> bool {
+    body.layout.iter().any(|block| {
+        body.blocks[*block].catch
+            || body.blocks[*block]
+                .insts
+                .iter()
+                .any(|inst| matches!(body.insts[*inst], InstData::Invoke { .. }))
+    })
+}
+
+fn can_inline_unwind(callee: &Body, resume: Option<FuncId>) -> bool {
+    for &block in &callee.layout {
+        let data = &callee.blocks[block];
+        if data.catch {
+            return false;
+        }
+        for (pos, &inst) in data.insts.iter().enumerate() {
+            if let InstData::Call {
+                callee: Callee::Direct(func),
+                args,
+            } = callee.insts[inst]
+                && Some(func) == resume
+            {
+                let list = callee.list(args);
+                if list.len() != 1
+                    || !callee.inst_results(inst).is_empty()
+                    || callee.value_type(list[0]) != Type::Ptr
+                    || pos + 2 != data.insts.len()
+                    || !matches!(callee.insts[data.insts[pos + 1]], InstData::Trap | InstData::Unreachable)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn can_inline_callee(
+    caller_func: &Function,
+    callee_func: &Function,
+    caller_body: &Body,
+    callee_body: &Body,
+    invoke_targets: Option<(BlockCall, BlockCall)>,
+    resume: Option<FuncId>,
+) -> bool {
     if callee_body.layout.is_empty() {
         return false;
     }
-    if callee_func.target_features & !caller_func.target_features != 0 {
+    if callee_func.target_features & !expand_features(caller_func.target_features) != 0 {
         return false;
     }
     if callee_func.sig.variadic.is_some() {
@@ -2651,12 +2804,18 @@ fn can_inline_callee(caller_func: &Function, callee_func: &Function, caller_body
     if callee_func.sig.params.iter().any(|p| matches!(p.kind, ParamKind::ByVal { .. })) {
         return false;
     }
-    if is_invoke {
-        for &b in &callee_body.layout {
-            for &inst in &callee_body.blocks[b].insts {
-                if matches!(callee_body.insts[inst], InstData::Invoke { .. }) {
-                    return false;
-                }
+    if let Some((_, cleanup)) = invoke_targets {
+        let cleanup_data = caller_body.block_call(cleanup);
+        let cleanup_block = cleanup_data.block;
+        let cleanup_args = caller_body.list(cleanup_data.args);
+        if has_unwind(callee_body) {
+            let params = &caller_body.blocks[cleanup_block].params;
+            if caller_body.blocks[cleanup_block].catch
+                || params.len() != 1 + cleanup_args.len()
+                || caller_body.values[params[0]].ty != Type::Ptr
+                || !can_inline_unwind(callee_body, resume)
+            {
+                return false;
             }
         }
     }
@@ -2676,6 +2835,11 @@ fn splice_callee(
     summary_sig_map: &[SigId],
     remap_summary_sigs: bool,
     invoke_targets: Option<(BlockCall, BlockCall)>,
+    resume: Option<FuncId>,
+    upstream_summaries: &[ThinSummary],
+    upstream_by_func: &[u32],
+    own_summaries: &[ThinSummary],
+    own_by_func: &[u32],
     scratch: &mut InlineScratch,
 ) -> bool {
     let entry_block = callee.layout[0];
@@ -2871,8 +3035,13 @@ fn splice_callee(
     scratch.new_blocks.clear();
     let mut prev_nb = Block(u32::MAX);
     let mut cur_block = Block(u32::MAX);
+    let mut skip_next = false;
     for ci_idx in 0..scratch.cloned_inst_ids.len() {
         let (nb, ci, new_inst) = scratch.cloned_inst_ids[ci_idx];
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
         if nb != prev_nb {
             prev_nb = nb;
             cur_block = nb;
@@ -2953,31 +3122,55 @@ fn splice_callee(
                     Callee::Direct(f) => Callee::Direct(f),
                     Callee::Indirect(s) => Callee::Indirect(if remap_summary_sigs { summary_sig_map[s.index()] } else { s }),
                 };
-                let mapped_args = map_list(args, callee, caller, &scratch.val_map);
-                if invoke_targets.is_some() {
-                    let b_after = caller.make_block();
-                    caller.blocks[b_after].cold = caller.blocks[cur_block].cold;
-                    let after_bc = caller.make_block_call(b_after, &[]);
-                    let fresh_cleanup = caller.make_block_call(invoke_cleanup_block, &scratch.invoke_cleanup_args);
+                if invoke_targets.is_some()
+                    && let Callee::Direct(f) = target
+                    && Some(f) == resume
+                {
+                    let exn = map_val(callee.list(args)[0], callee, &scratch.val_map);
+                    scratch.dest_args.clear();
+                    scratch.dest_args.push(exn);
+                    scratch.dest_args.extend_from_slice(&scratch.invoke_cleanup_args);
+                    let dest = caller.make_block_call(invoke_cleanup_block, &scratch.dest_args);
                     let pos_in_cur = caller.blocks[cur_block]
                         .insts
                         .iter()
                         .position(|&x| x == new_inst)
                         .expect("inst in block");
-                    let tail = caller.blocks[cur_block].insts.split_off(pos_in_cur + 1);
-                    caller.blocks[b_after].insts = tail;
-                    scratch.new_blocks.push(b_after);
-                    cur_block = b_after;
-                    InstData::Invoke {
-                        callee: target,
-                        args: mapped_args,
-                        normal: after_bc,
-                        cleanup: fresh_cleanup,
-                    }
+                    caller.blocks[cur_block].insts.truncate(pos_in_cur + 1);
+                    skip_next = true;
+                    InstData::Jump { dest }
                 } else {
-                    InstData::Call {
-                        callee: target,
-                        args: mapped_args,
+                    let mapped_args = map_list(args, callee, caller, &scratch.val_map);
+                    let is_nounwind = match target {
+                        Callee::Direct(f) => lookup_summary(f, upstream_summaries, upstream_by_func, own_summaries, own_by_func)
+                            .is_some_and(|s| (s.attrs & THIN_ATTR_NOUNWIND) != 0),
+                        Callee::Indirect(_) => false,
+                    };
+                    if invoke_targets.is_some() && !is_nounwind {
+                        let b_after = caller.make_block();
+                        caller.blocks[b_after].cold = caller.blocks[cur_block].cold;
+                        let after_bc = caller.make_block_call(b_after, &[]);
+                        let fresh_cleanup = caller.make_block_call(invoke_cleanup_block, &scratch.invoke_cleanup_args);
+                        let pos_in_cur = caller.blocks[cur_block]
+                            .insts
+                            .iter()
+                            .position(|&x| x == new_inst)
+                            .expect("inst in block");
+                        let tail = caller.blocks[cur_block].insts.split_off(pos_in_cur + 1);
+                        caller.blocks[b_after].insts = tail;
+                        scratch.new_blocks.push(b_after);
+                        cur_block = b_after;
+                        InstData::Invoke {
+                            callee: target,
+                            args: mapped_args,
+                            normal: after_bc,
+                            cleanup: fresh_cleanup,
+                        }
+                    } else {
+                        InstData::Call {
+                            callee: target,
+                            args: mapped_args,
+                        }
                     }
                 }
             }
@@ -3225,6 +3418,7 @@ fn inline_into_body(
     own_by_func: &[u32],
     summary_sig_map: &[SigId],
     call_counts: &[u32],
+    resume: Option<FuncId>,
     profile: ThinProfile,
     scratch: &mut InlineScratch,
 ) -> usize {
@@ -3233,7 +3427,7 @@ fn inline_into_body(
     let mut current_insts = initial_insts;
     let mut caller_slots = body_slot_bytes(body);
     let (growth_max, total_max) = match profile {
-        ThinProfile::Speed => (THIN_CALLER_GROWTH_MAX, THIN_CALLER_TOTAL_MAX),
+        ThinProfile::Speed | ThinProfile::Auto => (THIN_CALLER_GROWTH_MAX, THIN_CALLER_TOTAL_MAX),
         ThinProfile::Size => (180, 560),
         ThinProfile::SizeMin => (80, 400),
     };
@@ -3345,7 +3539,7 @@ fn inline_into_body(
                     }
                 }
             };
-            if !can_inline_callee(caller_func, callee_func, body, callee_body, invoke_targets.is_some()) {
+            if !can_inline_callee(caller_func, callee_func, body, callee_body, invoke_targets, resume) {
                 pos += 1;
                 continue;
             }
@@ -3390,6 +3584,11 @@ fn inline_into_body(
                 summary_sig_map,
                 remap_sigs,
                 invoke_targets,
+                resume,
+                upstream_summaries,
+                upstream_by_func,
+                own_summaries,
+                own_by_func,
                 scratch,
             ) {
                 total_inlined += 1;
@@ -3905,7 +4104,7 @@ fn optimize_modified_bodies(
         }
     }
     let opt_profile = match profile {
-        ThinProfile::Speed => nanorust_opt::OptProfile::Speed,
+        ThinProfile::Speed | ThinProfile::Auto => nanorust_opt::OptProfile::Speed,
         ThinProfile::Size => nanorust_opt::OptProfile::Size,
         ThinProfile::SizeMin => nanorust_opt::OptProfile::SizeMin,
     };
@@ -4007,8 +4206,69 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
     let summaries_ref: &[ThinSummary] = input.summaries;
     let own_func_ids = input.own_func_ids;
     let own_count = own_func_ids.len();
+    let resume = find_resume_func(funcs_ref, upstream_funcs_ref);
+    let own_is_hot: Vec<bool> = if profile.is_auto() {
+        own_func_ids
+            .iter()
+            .enumerate()
+            .map(|(pos, &fid)| {
+                let func = &funcs_ref[fid.index()];
+                if func.cold || is_cold_symbol_name(&func.name) {
+                    return false;
+                }
+                let Some(body) = own_bodies[pos].as_ref() else {
+                    return false;
+                };
+                if func.sig.params.iter().any(|p| p.ty == Type::V128) || func.sig.returns.iter().any(|r| r.ty == Type::V128) {
+                    return true;
+                }
+                if body_has_loop(body) {
+                    return true;
+                }
+                let mut kernel_ops = 0u32;
+                let mut calls = 0u32;
+                for inst in &body.insts {
+                    match *inst {
+                        InstData::Vector { .. } | InstData::VectorShift { .. } | InstData::Shuffle { .. } | InstData::X86 { .. } => {
+                            return true;
+                        }
+                        InstData::Binary { op, args } => {
+                            if matches!(
+                                op,
+                                BinaryOp::Bxor
+                                    | BinaryOp::Rotl
+                                    | BinaryOp::Rotr
+                                    | BinaryOp::Ishl
+                                    | BinaryOp::Ushr
+                                    | BinaryOp::Sshr
+                                    | BinaryOp::Imul
+                                    | BinaryOp::Udiv
+                                    | BinaryOp::Sdiv
+                                    | BinaryOp::Fadd
+                                    | BinaryOp::Fsub
+                                    | BinaryOp::Fmul
+                                    | BinaryOp::Fdiv
+                            ) || body.values[args[0]].ty == Type::I128
+                            {
+                                kernel_ops += 1;
+                            }
+                        }
+                        InstData::Call { .. } | InstData::Invoke { .. } => calls += 1,
+                        _ => {}
+                    }
+                }
+                body.insts.len() >= 24 && kernel_ops >= 16 && calls <= 2
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let own_is_hot_ref: &[bool] = &own_is_hot;
 
     let process_one = |pos: usize, body: &mut Body, scratch: &mut InlineScratch| -> (usize, usize, bool, Vec<SpecSite>) {
+        if profile.is_auto() && !own_is_hot_ref[pos] {
+            return (0, 0, false, Vec::new());
+        }
         let has_call = body.layout.iter().any(|&b| {
             body.blocks[b].insts.iter().any(|&i| {
                 matches!(
@@ -4082,6 +4342,7 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
                 &own_by_func,
                 &summary_sig_map,
                 &call_counts,
+                resume,
                 profile,
                 scratch,
             );

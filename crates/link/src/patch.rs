@@ -365,10 +365,12 @@ impl Patcher<'_, '_> {
             R_X86_64_NONE => Some(()),
             R_X86_64_64 => match resolved {
                 Resolved::Address(_) => {
-                    if !writable {
-                        return None;
+                    if self.header.base_vaddr == 0 {
+                        if !writable {
+                            return None;
+                        }
+                        plan.0.push((place, R_X86_64_RELATIVE as u64, s.wrapping_add(a)));
                     }
-                    plan.0.push((place, R_X86_64_RELATIVE as u64, s.wrapping_add(a)));
                     put_u64(bytes, at, s.wrapping_add(a) as u64);
                     Some(())
                 }
@@ -418,7 +420,8 @@ impl Patcher<'_, '_> {
                 }
             }
             R_X86_64_32 | R_X86_64_32S => {
-                if !matches!(resolved, Resolved::Absolute(_) | Resolved::Zero) {
+                let addr_ok = self.header.base_vaddr != 0 && matches!(resolved, Resolved::Address(_));
+                if !addr_ok && !matches!(resolved, Resolved::Absolute(_) | Resolved::Zero) {
                     return None;
                 }
                 let value = s.wrapping_add(a);
@@ -843,13 +846,25 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 work.push(section as u32);
             }
         }
+        let mut global_defs: FastMap<&[u8], u32> = FastMap::default();
         for index in object.first_global..object.symbol_count() {
             let sym = object.symbol(index);
-            if sym.regular()
-                && !discarded.contains(sym.shndx as usize)
-                && !live.contains(sym.shndx as usize)
-                && object.sections[sym.shndx as usize].flags & elf::SHF_ALLOC != 0
-            {
+            if !sym.regular() || discarded.contains(sym.shndx as usize) {
+                continue;
+            }
+            if object.sections[sym.shndx as usize].flags & elf::SHF_ALLOC == 0 {
+                continue;
+            }
+            let name = object.symbol_name(&sym);
+            global_defs.entry(name).or_insert(sym.shndx);
+            let hash = state::symbol_key(name, b"");
+            let check = state::symbol_check(name, b"");
+            let was_placed = self
+                .state
+                .symbol_by_hash(hash, check)
+                .is_some_and(|r| r.kind == state::SYMBOL_DEFINED)
+                || self.state.address_by_hash(hash, check).is_some();
+            if was_placed && !live.contains(sym.shndx as usize) {
                 live.insert(sym.shndx as usize);
                 work.push(sym.shndx);
             }
@@ -863,8 +878,21 @@ impl<'s, 'a> Patcher<'s, 'a> {
                 }
                 let sym = object.symbol(rela.symbol);
                 let local = rela.symbol < object.first_global || sym.binding() == elf::STB_LOCAL;
-                if local && sym.regular() && !discarded.contains(sym.shndx as usize) && live.insert(sym.shndx as usize) {
-                    work.push(sym.shndx);
+                if local {
+                    if sym.regular() && !discarded.contains(sym.shndx as usize) && !live.contains(sym.shndx as usize) {
+                        live.insert(sym.shndx as usize);
+                        work.push(sym.shndx);
+                    }
+                } else if sym.regular() && !discarded.contains(sym.shndx as usize) {
+                    if !live.contains(sym.shndx as usize) {
+                        live.insert(sym.shndx as usize);
+                        work.push(sym.shndx);
+                    }
+                } else if let Some(&target_sec) = global_defs.get(object.symbol_name(&sym))
+                    && !live.contains(target_sec as usize)
+                {
+                    live.insert(target_sec as usize);
+                    work.push(target_sec);
                 }
             }
         }
@@ -956,12 +984,10 @@ impl<'s, 'a> Patcher<'s, 'a> {
         let count = object.sections.len();
         let mut kept = DenseBitSet::new_empty(count);
         let mut old_functions = Vec::new();
-        let Some(table) = (0..count as u32).find(|&section| object.name_is(section, crate::fnid::SECTION)) else {
+        let entries = crate::fnid::fingerprint_functions(object);
+        if entries.is_empty() {
             return (kept, old_functions);
-        };
-        let Some(entries) = crate::fnid::decode(object.data(table)) else {
-            return (kept, old_functions);
-        };
+        }
         let mut old: FastMap<(u64, u64), (u32, state::FunctionRecord)> = FastMap::default();
         for index in entry.record.functions_first..entry.record.functions_first + entry.record.functions_count {
             if let Some(record) = self.state.function(index as usize) {
@@ -1003,28 +1029,35 @@ impl<'s, 'a> Patcher<'s, 'a> {
             kept.insert(section);
             addresses[section] = record.address;
         }
-        for (section, address) in addresses.iter_mut().enumerate().take(count) {
-            if !kept.contains(section) {
-                continue;
+        loop {
+            let mut changed = false;
+            for (section, address) in addresses.iter_mut().enumerate().take(count) {
+                if !kept.contains(section) {
+                    continue;
+                }
+                let table = object.relocations(section as u32);
+                let stable = (0..table.len() / elf::RELA_BYTES).all(|index| {
+                    let rela = elf::rela_at(table, index);
+                    if rela.symbol >= object.symbol_count() {
+                        return false;
+                    }
+                    let sym = object.symbol(rela.symbol);
+                    let local = rela.symbol < object.first_global || sym.binding() == elf::STB_LOCAL;
+                    if !local || !sym.regular() {
+                        return true;
+                    }
+                    let target = sym.shndx as usize;
+                    let code = object.sections[target].flags & elf::SHF_EXECINSTR != 0;
+                    kept.contains(target) || (code && redirected.contains(target)) || (!code && reused.contains(target))
+                });
+                if !stable {
+                    kept.remove(section);
+                    *address = UNPLACED;
+                    changed = true;
+                }
             }
-            let table = object.relocations(section as u32);
-            let stable = (0..table.len() / elf::RELA_BYTES).all(|index| {
-                let rela = elf::rela_at(table, index);
-                if rela.symbol >= object.symbol_count() {
-                    return false;
-                }
-                let sym = object.symbol(rela.symbol);
-                let local = rela.symbol < object.first_global || sym.binding() == elf::STB_LOCAL;
-                if !local || !sym.regular() {
-                    return true;
-                }
-                let target = sym.shndx as usize;
-                let code = object.sections[target].flags & elf::SHF_EXECINSTR != 0;
-                kept.contains(target) || (code && redirected.contains(target)) || (!code && reused.contains(target))
-            });
-            if !stable {
-                kept.remove(section);
-                *address = UNPLACED;
+            if !changed {
+                break;
             }
         }
         (kept, old_functions)
@@ -1351,20 +1384,35 @@ pub fn state_path(output: &str) -> String {
     format!("{output}.nanorust-link")
 }
 
+fn read_patchable_object(kind: u8, raw: &[u8]) -> Option<&[u8]> {
+    match kind {
+        state::INPUT_OBJECT => Some(raw),
+        state::INPUT_ARCHIVE_OBJ => crate::archive::single_elf_member(raw),
+        _ => None,
+    }
+}
+
 fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files, identities: &[Option<state::Identity>]) -> Result<InputChanges, String> {
     assert_eq!(identities.len(), linker.resolved.len());
     let mut suspects = Vec::new();
     for (index, identity) in identities.iter().enumerate() {
         let input = &linker.resolved[index];
         let record = old.input(index);
-        if input.kind == record.kind && input.kind == state::INPUT_OBJECT && identity.is_some_and(|identity| identity != record.identity) {
+        if input.kind == record.kind
+            && state::is_patchable_input(input.kind)
+            && identity.is_some_and(|identity| identity != record.identity)
+        {
             suspects.push(index);
         }
     }
-    let blobs: Vec<&[u8]> = suspects
-        .iter()
-        .map(|&index| files.read(&linker.resolved[index].path).unwrap_or(&[]))
-        .collect();
+    let mut blobs: Vec<&[u8]> = Vec::with_capacity(suspects.len());
+    for &index in &suspects {
+        let input = &linker.resolved[index];
+        let raw = files.read(&input.path).ok_or_else(|| format!("{} is unreadable", input.path))?;
+        let obj =
+            read_patchable_object(input.kind, raw).ok_or_else(|| format!("{} changed and is not a single-object archive", input.path))?;
+        blobs.push(obj);
+    }
     let rehashed: u64 = blobs.iter().map(|blob| blob.len() as u64).sum();
     let mut fresh = suspects.iter().copied().zip(state::content_hashes(&blobs)).peekable();
     let mut changed = Vec::new();
@@ -1378,7 +1426,7 @@ fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files, identities: &
         }
         let (hash, differs) = if identity == record.identity {
             (record.hash, false)
-        } else if input.kind != state::INPUT_OBJECT {
+        } else if !state::is_patchable_input(input.kind) {
             return Err(format!("{} changed and is not an object of this link", linker.resolved[index].path));
         } else {
             let (suspect, hash) = fresh
@@ -1399,10 +1447,63 @@ fn changed_inputs(old: &State, linker: &Linker, files: &dyn Files, identities: &
     Ok((result_identities, changed, rehashed))
 }
 
+fn propagate_cross_changed_live(changed: &mut [Changed]) -> Result<(), String> {
+    if changed.len() <= 1 {
+        return Ok(());
+    }
+    let mut def_sec: FastMap<Vec<u8>, (usize, u32)> = FastMap::default();
+    for (owner, entry) in changed.iter().enumerate() {
+        let object = &entry.object;
+        for index in object.first_global..object.symbol_count() {
+            let sym = object.symbol(index);
+            if sym.regular() && object.sections[sym.shndx as usize].flags & elf::SHF_ALLOC != 0 {
+                def_sec.entry(object.symbol_name(&sym).to_vec()).or_insert((owner, sym.shndx));
+            }
+        }
+    }
+    let mut work: Vec<(usize, u32)> = Vec::new();
+    for (owner, entry) in changed.iter().enumerate() {
+        work.extend(entry.live.iter().map(|sec| (owner, sec as u32)));
+    }
+    while let Some((owner, section)) = work.pop() {
+        let targets: Vec<(usize, u32)> = {
+            let object = &changed[owner].object;
+            let table = object.relocations(section);
+            let mut found = Vec::new();
+            for index in 0..table.len() / elf::RELA_BYTES {
+                let rela = elf::rela_at(table, index);
+                if rela.symbol >= object.symbol_count() {
+                    return Err(format!("{}: relocation symbol out of range", changed[owner].path));
+                }
+                let sym = object.symbol(rela.symbol);
+                let local = rela.symbol < object.first_global || sym.binding() == elf::STB_LOCAL;
+                if local {
+                    if sym.regular() {
+                        found.push((owner, sym.shndx));
+                    }
+                } else if sym.regular() {
+                    found.push((owner, sym.shndx));
+                } else if let Some(&dest) = def_sec.get(object.symbol_name(&sym)) {
+                    found.push(dest);
+                }
+            }
+            found
+        };
+        for (dest_owner, dest_sec) in targets {
+            let s = dest_sec as usize;
+            if s < changed[dest_owner].live.domain_size() && changed[dest_owner].live.insert(s) {
+                work.push((dest_owner, dest_sec));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String> {
     for entry in changed.iter_mut() {
         patcher.decide(entry)?;
     }
+    propagate_cross_changed_live(changed)?;
     for entry in changed.iter_mut() {
         patcher.place(entry)?;
     }
@@ -1497,7 +1598,9 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
         let at = patcher.header.got_start + slot as u64 * GOT_ENTRY_BYTES;
         let value = match resolved {
             Resolved::Address(value) => {
-                patch.dynamics.0.push((at, rel_kind as u64, value as i64));
+                if patcher.header.base_vaddr == 0 {
+                    patch.dynamics.0.push((at, rel_kind as u64, value as i64));
+                }
                 value
             }
             Resolved::Shared { dynsym, .. } => {
@@ -1578,22 +1681,71 @@ fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String
     Ok(patch)
 }
 
+fn file_off(base_vaddr: u64, vaddr: u64) -> Result<usize, String> {
+    vaddr
+        .checked_sub(base_vaddr)
+        .and_then(|off| usize::try_from(off).ok())
+        .ok_or_else(|| "a patch falls outside the output".to_string())
+}
+
 fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Result<(), String> {
     let header = &mut patcher.header;
+    let base_vaddr = header.base_vaddr;
     let mut touched: Vec<(usize, usize)> = Vec::new();
     let new_entries = patch.dynamics.0.len() + patch.dynamics.1.len();
     if header.rela_used + new_entries as u64 > header.rela_capacity {
         return Err("no room for new dynamic relocations".to_string());
     }
     patch.fdes.sort_unstable();
-    if header.eh_count + patch.fdes.len() as u64 > header.eh_capacity {
-        return Err("no room for new unwind entries".to_string());
-    }
-    if !patch.reused.is_empty() && !nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchKeepsStaleRelocations) {
+    let eh_hdr_plan = if header.eh_hdr != 0 && !patch.fdes.is_empty() {
+        let hdr = file_off(base_vaddr, header.eh_hdr)?;
+        let count = header.eh_count as usize;
+        let table_base = hdr + EH_HDR_HEADER_BYTES as usize;
+        let last_pc_rel = if count > 0 {
+            elf::u32_at(out, table_base + (count - 1) * EH_HDR_ENTRY_BYTES as usize) as i32 as i64
+        } else {
+            i64::MIN
+        };
+        let first_new_rel = patch.fdes[0].0 as i64 - header.eh_hdr as i64;
+        if first_new_rel > last_pc_rel {
+            if header.eh_count + patch.fdes.len() as u64 > header.eh_capacity {
+                return Err("no room for new unwind entries".to_string());
+            }
+            Some((hdr, None))
+        } else {
+            let mut entries: Vec<(i32, u32)> = Vec::with_capacity(count + patch.fdes.len());
+            for i in 0..count {
+                let at = table_base + i * EH_HDR_ENTRY_BYTES as usize;
+                entries.push((elf::u32_at(out, at) as i32, elf::u32_at(out, at + 4)));
+            }
+            for &(pc, fde) in &patch.fdes {
+                let pc_rel = (pc as i64 - header.eh_hdr as i64) as i32;
+                let fde_rel = (fde as i64 - header.eh_hdr as i64) as i32 as u32;
+                match entries.binary_search_by_key(&pc_rel, |&(k, _)| k) {
+                    Ok(idx) => entries[idx].1 = fde_rel,
+                    Err(idx) => entries.insert(idx, (pc_rel, fde_rel)),
+                }
+            }
+            if entries.len() as u64 > header.eh_capacity {
+                return Err("no room for new unwind entries".to_string());
+            }
+            Some((hdr, Some(entries)))
+        }
+    } else {
+        if header.eh_count + patch.fdes.len() as u64 > header.eh_capacity {
+            return Err("no room for new unwind entries".to_string());
+        }
+        None
+    };
+    if !patch.reused.is_empty()
+        && header.rela_dyn != 0
+        && header.rela_used > 0
+        && !nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchKeepsStaleRelocations)
+    {
         let reused = &patch.reused;
         let min_addr = reused[0].0;
         let max_end = reused.iter().map(|&(start, len)| start + len).max().unwrap_or(min_addr);
-        let rela_dyn = header.rela_dyn as usize;
+        let rela_dyn = file_off(base_vaddr, header.rela_dyn)?;
         let used = header.rela_used as usize;
         if used <= STALE_SCAN_ENTRIES {
             for index in 0..used {
@@ -1630,14 +1782,14 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
         }
     }
     for &(address, _, len) in &patch.writes {
-        let start = address as usize;
+        let start = file_off(base_vaddr, address)?;
         if start.checked_add(len).is_none_or(|end| end > out.len()) {
             return Err("a patch falls outside the output".to_string());
         }
     }
     let stale_build_id = nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchStaleBuildId);
     for &(address, offset, len) in &patch.writes {
-        let start = address as usize;
+        let start = file_off(base_vaddr, address)?;
         out[start..start + len].copy_from_slice(&patch.data[offset..offset + len]);
         if !stale_build_id {
             touched.push((start, len));
@@ -1660,37 +1812,56 @@ fn apply_patch(patcher: &mut Patcher, patch: &mut Patch, out: &mut [u8]) -> Resu
     }
     let mut index = header.rela_used as usize;
     if new_entries > 0 {
-        touched.push((header.rela_dyn as usize + index * elf::RELA_BYTES, new_entries * elf::RELA_BYTES));
-    }
-    for &(offset, info, addend) in patch.dynamics.0.iter().chain(patch.dynamics.1.iter()) {
-        let at = header.rela_dyn as usize + index * elf::RELA_BYTES;
-        put_u64(out, at, offset);
-        put_u64(out, at + 8, info);
-        put_u64(out, at + 16, addend as u64);
-        index += 1;
+        if header.rela_dyn == 0 {
+            return Err("no .rela.dyn for dynamic relocations".to_string());
+        }
+        let rela_dyn = file_off(base_vaddr, header.rela_dyn)?;
+        touched.push((rela_dyn + index * elf::RELA_BYTES, new_entries * elf::RELA_BYTES));
+        for &(offset, info, addend) in patch.dynamics.0.iter().chain(patch.dynamics.1.iter()) {
+            let at = rela_dyn + index * elf::RELA_BYTES;
+            put_u64(out, at, offset);
+            put_u64(out, at + 8, info);
+            put_u64(out, at + 16, addend as u64);
+            index += 1;
+        }
     }
     header.rela_used = index as u64;
     if header.relasz_address != 0 {
-        put_u64(out, header.relasz_address as usize, header.rela_used * elf::RELA_BYTES as u64);
-        touched.push((header.relasz_address as usize, 8));
+        let relasz = file_off(base_vaddr, header.relasz_address)?;
+        put_u64(out, relasz, header.rela_used * elf::RELA_BYTES as u64);
+        touched.push((relasz, 8));
     }
-    if header.eh_hdr != 0 && !patch.fdes.is_empty() {
-        let hdr = header.eh_hdr as usize;
+    if let Some((hdr, merged_entries)) = eh_hdr_plan {
+        let table_base = hdr + EH_HDR_HEADER_BYTES as usize;
         touched.push((hdr + EH_HDR_COUNT_OFFSET, 4));
-        touched.push((
-            hdr + (EH_HDR_HEADER_BYTES + EH_HDR_ENTRY_BYTES * header.eh_count) as usize,
-            patch.fdes.len() * EH_HDR_ENTRY_BYTES as usize,
-        ));
-        for &(pc, fde) in &patch.fdes {
-            let at = hdr + (EH_HDR_HEADER_BYTES + EH_HDR_ENTRY_BYTES * header.eh_count) as usize;
-            put_u32(out, at, (pc as i64 - header.eh_hdr as i64) as i32 as u32);
-            put_u32(out, at + 4, (fde as i64 - header.eh_hdr as i64) as i32 as u32);
-            header.eh_count += 1;
+        match merged_entries {
+            None => {
+                touched.push((
+                    table_base + header.eh_count as usize * EH_HDR_ENTRY_BYTES as usize,
+                    patch.fdes.len() * EH_HDR_ENTRY_BYTES as usize,
+                ));
+                for &(pc, fde) in &patch.fdes {
+                    let at = table_base + header.eh_count as usize * EH_HDR_ENTRY_BYTES as usize;
+                    put_u32(out, at, (pc as i64 - header.eh_hdr as i64) as i32 as u32);
+                    put_u32(out, at + 4, (fde as i64 - header.eh_hdr as i64) as i32 as u32);
+                    header.eh_count += 1;
+                }
+            }
+            Some(entries) => {
+                let count = entries.len();
+                touched.push((table_base, count * EH_HDR_ENTRY_BYTES as usize));
+                for (i, &(pc_rel, fde_rel)) in entries.iter().enumerate() {
+                    let at = table_base + i * EH_HDR_ENTRY_BYTES as usize;
+                    put_u32(out, at, pc_rel as u32);
+                    put_u32(out, at + 4, fde_rel);
+                }
+                header.eh_count = count as u64;
+            }
         }
         put_u32(out, hdr + EH_HDR_COUNT_OFFSET, header.eh_count as u32);
     }
     if header.build_id != 0 {
-        let at = header.build_id as usize + NOTE_DESC_OFFSET;
+        let at = file_off(base_vaddr, header.build_id)? + NOTE_DESC_OFFSET;
         out[at..at + BUILD_ID_BYTES].fill(0);
         touched.push((at, BUILD_ID_BYTES));
         let id = rehash(patcher.state, out, &touched, &mut patch.state_edits);
@@ -1744,7 +1915,8 @@ pub fn try_patch(
     if old.header.fingerprint != state::fingerprint(arguments) {
         return Err("link arguments changed".to_string());
     }
-    if old.header.is_shared() != options.shared {
+    let expected_base = if !options.pie && !options.shared { 0x40_0000 } else { 0 };
+    if old.header.is_shared() != options.shared || old.header.base_vaddr != expected_base {
         return Err("output mode changed".to_string());
     }
     let version_script_hash = options
@@ -1788,7 +1960,7 @@ pub fn try_patch(
     if !changed.is_empty() {
         let object_bytes = |index: usize| identities[index].0[0];
         let total: u64 = (0..linker.resolved.len())
-            .filter(|&index| linker.resolved[index].kind == state::INPUT_OBJECT)
+            .filter(|&index| state::is_patchable_input(linker.resolved[index].kind))
             .map(object_bytes)
             .sum();
         let moved: u64 = changed.iter().map(|&(index, _)| object_bytes(index)).sum();
@@ -1801,8 +1973,10 @@ pub fn try_patch(
         let parsed_entries: Vec<Result<Changed, String>> = if changed.len() > 1 {
             crate::par::map_limited(changed.len(), 8, |position| {
                 let (index, object) = changed[position];
+                let kind = linker.resolved[index].kind;
                 let path = linker.resolved[index].path.clone();
-                let bytes = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                let raw = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                let bytes = read_patchable_object(kind, raw).ok_or_else(|| format!("{path} changed and is not a single-object archive"))?;
                 let parsed = Object::parse(0, bytes).map_err(|what| format!("{path}: {what}"))?;
                 Ok(Changed {
                     object: parsed,
@@ -1819,8 +1993,11 @@ pub fn try_patch(
             changed
                 .iter()
                 .map(|&(index, object)| {
+                    let kind = linker.resolved[index].kind;
                     let path = linker.resolved[index].path.clone();
-                    let bytes = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                    let raw = files.read(&path).ok_or_else(|| format!("{path} is unreadable"))?;
+                    let bytes =
+                        read_patchable_object(kind, raw).ok_or_else(|| format!("{path} changed and is not a single-object archive"))?;
                     let parsed = Object::parse(0, bytes).map_err(|what| format!("{path}: {what}"))?;
                     Ok(Changed {
                         object: parsed,
@@ -1951,6 +2128,23 @@ pub fn patch_delta(image: &mut [u8], state_bytes: &[u8], delta_object: &[u8]) ->
         trampolines,
         state_edits,
     })
+}
+
+pub fn patch_delta_archive(image: &mut [u8], state_bytes: &[u8], delta_archive: &[u8]) -> Result<DeltaPatch, String> {
+    let member = crate::archive::single_elf_member(delta_archive).ok_or("delta archive does not contain a single ELF object")?;
+    patch_delta(image, state_bytes, member)
+}
+
+pub fn apply_state_edits(state: &mut [u8], edits: &[(u64, Vec<u8>)]) -> Result<(), String> {
+    for (offset, bytes) in edits {
+        let start = usize::try_from(*offset).map_err(|_| "state edit offset overflow".to_string())?;
+        let end = start.checked_add(bytes.len()).ok_or("state edit range overflow")?;
+        if end > state.len() {
+            return Err("state edit out of bounds".to_string());
+        }
+        state[start..end].copy_from_slice(bytes);
+    }
+    Ok(())
 }
 
 const SHA256_K: [u32; 64] = [

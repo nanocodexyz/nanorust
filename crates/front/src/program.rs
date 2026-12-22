@@ -3,9 +3,7 @@ use crate::collect::{Items, SourceFile, collect, lower_signatures};
 use crate::lower::{Ctx, FnAbi, Lower, LowerScratch, cold_fn_symbol, fn_abi};
 use crate::syn::Src;
 use crate::ty::{K, Ty, Tys};
-use crate::world::{
-    AdtRepr, DefKind, Encoding, ImplsBySelfIndex, Layout, NONE, Pass, Prim, Repr, Scalar, WorkerWorldDelta, World, WorldSnapshot,
-};
+use crate::world::{AdtRepr, DefKind, Encoding, ImplsBySelfIndex, Layout, NONE, Pass, Prim, Repr, Scalar, WorkerWorldDelta, World};
 use crate::{Error, R};
 use nanorust_export::{Builder as ExportBuilder, S as ExportSection, schema};
 use nanorust_index::{IndexSlice, IndexVec};
@@ -16,9 +14,44 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static STRICT_NO_FALLBACK: AtomicBool = AtomicBool::new(false);
+static LAZY_BIN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, Default)]
+pub struct LazyConfig {
+    pub enabled: bool,
+    pub whole_workspace: bool,
+    pub include_pub_roots: bool,
+    pub roots: Vec<String>,
+}
 
 pub fn max_threads() -> usize {
     crate::pool::max_workers()
+}
+
+fn build_file_line_starts_par(files: &[SourceFile]) -> std::sync::Arc<Vec<Vec<u32>>> {
+    let n = files.len();
+    let workers = crate::pool::workers_for(n, 4);
+    if workers <= 1 {
+        return std::sync::Arc::new(files.iter().map(|f| crate::lower::build_line_starts(&f.source)).collect());
+    }
+    let next = AtomicUsize::new(0);
+    let mut parts: Vec<Vec<(usize, Vec<u32>)>> = (0..workers).map(|_| Vec::new()).collect();
+    crate::pool::run_workers_mut(&mut parts, |_, out| {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            out.push((i, crate::lower::build_line_starts(&files[i].source)));
+        }
+    });
+    let mut res: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for part in parts {
+        for (i, ls) in part {
+            res[i] = ls;
+        }
+    }
+    std::sync::Arc::new(res)
 }
 
 fn ast_body_weight(world: &World, items: &Items, def: u32) -> usize {
@@ -33,7 +66,11 @@ fn ast_body_weight(world: &World, items: &Items, def: u32) -> usize {
     src.hi(node).saturating_sub(src.lo(node)) as usize
 }
 
-fn parallel_ensure_dep_derives(workspace_deps: Vec<WorkspaceDep>, cfg: Option<&[(String, Option<String>)]>) -> Vec<WorkspaceDep> {
+fn parallel_ensure_dep_derives(
+    workspace_deps: Vec<WorkspaceDep>,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+) -> Vec<WorkspaceDep> {
     let total_files: usize = workspace_deps.iter().map(|d| 1 + d.files.len()).sum();
     let max_workers = max_threads();
     if total_files < 4 || max_workers < 2 {
@@ -41,8 +78,12 @@ fn parallel_ensure_dep_derives(workspace_deps: Vec<WorkspaceDep>, cfg: Option<&[
             .into_iter()
             .map(|dep| WorkspaceDep {
                 name: dep.name,
-                root: ensure_dep_derives(dep.root, cfg),
-                files: dep.files.into_iter().map(|(k, v)| (k, ensure_dep_derives(v, cfg))).collect(),
+                root: ensure_dep_derives(dep.root, overflow_checks, cfg),
+                files: dep
+                    .files
+                    .into_iter()
+                    .map(|(k, v)| (k, ensure_dep_derives(v, overflow_checks, cfg)))
+                    .collect(),
             })
             .collect();
     }
@@ -80,7 +121,7 @@ fn parallel_ensure_dep_derives(workspace_deps: Vec<WorkspaceDep>, cfg: Option<&[
             let Some((slot_idx, dep_idx, path, sf)) = inputs_ref[pos].lock().expect("dep derive lock").take() else {
                 continue;
             };
-            let sf = ensure_dep_derives(sf, cfg);
+            let sf = ensure_dep_derives(sf, overflow_checks, cfg);
             local.push((slot_idx, dep_idx, path, sf));
         }
     });
@@ -150,6 +191,17 @@ impl ColdConfig {
 
     pub fn set_strict_no_fallback(enabled: bool) {
         STRICT_NO_FALLBACK.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn lazy_bin() -> bool {
+        if LAZY_BIN.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::env::var_os("NANORUST_FRONT_LAZY").is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    pub fn set_lazy_bin(enabled: bool) {
+        LAZY_BIN.store(enabled, Ordering::Relaxed);
     }
 }
 
@@ -717,7 +769,7 @@ pub fn build_crate_with_deps_timed(
     deps: Vec<&'static [u8]>,
     config: ColdConfig,
 ) -> R<(ColdProgram, ColdTimings)> {
-    build_crate_with_deps_impl(root, load, deps, None, config, false, None, None, None)
+    build_crate_with_deps_impl(root, load, deps, None, config, false, None, None, None, None)
 }
 
 pub fn build_crate_with_deps_timed_fail_fast(
@@ -726,7 +778,7 @@ pub fn build_crate_with_deps_timed_fail_fast(
     deps: Vec<&'static [u8]>,
     config: ColdConfig,
 ) -> R<(ColdProgram, ColdTimings)> {
-    build_crate_with_deps_impl(root, load, deps, None, config, true, None, None, None)
+    build_crate_with_deps_impl(root, load, deps, None, config, true, None, None, None, None)
 }
 
 pub fn build_crate_with_deps_timed_aliases(
@@ -737,7 +789,7 @@ pub fn build_crate_with_deps_timed_aliases(
     aliases: &BTreeMap<String, String>,
     fail_fast: bool,
 ) -> R<(ColdProgram, ColdTimings)> {
-    let prepared = prepare_and_check_impl_with_aliases(root, load, deps, None, config, fail_fast, None, None, None, None, aliases)?;
+    let prepared = prepare_and_check_impl_with_aliases(root, load, deps, None, config, fail_fast, None, None, None, None, aliases, None)?;
     let (program, _, timings) = lower_and_finish_impl(prepared, None, None, false)?;
     Ok((program, timings))
 }
@@ -1175,7 +1227,20 @@ pub fn build_crate_with_deps_timed_cached(
     fail_fast: bool,
     verdict_cache: Option<&mut crate::verdict::ItemVerdictCache>,
 ) -> R<(ColdProgram, ColdTimings)> {
-    build_crate_with_deps_impl(root, load, deps, None, config, fail_fast, verdict_cache, None, None)
+    build_crate_with_deps_impl(root, load, deps, None, config, fail_fast, verdict_cache, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_crate_with_deps_timed_cached_lazy(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    deps: Vec<&'static [u8]>,
+    config: ColdConfig,
+    fail_fast: bool,
+    verdict_cache: Option<&mut crate::verdict::ItemVerdictCache>,
+    lazy: Option<&LazyConfig>,
+) -> R<(ColdProgram, ColdTimings)> {
+    build_crate_with_deps_impl(root, load, deps, None, config, fail_fast, verdict_cache, None, None, lazy)
 }
 
 fn acquire_phase_cap<'a>(
@@ -1213,6 +1278,10 @@ pub struct PreparedCrate {
     impls_index: Option<ImplsBySelfIndex>,
     crate_name: String,
     fail_fast: bool,
+    lazy_mode: bool,
+    whole_workspace_lazy: bool,
+    lazy_reached_consts: Option<FastSet<u32>>,
+    deferred_sigs: Option<DeferredFnSigs>,
     pub timings: ColdTimings,
     early_stop: bool,
 }
@@ -1236,6 +1305,32 @@ pub fn build_crate_with_shared_deps_timed(
         None,
         worker_cap,
         pool_lock,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_crate_with_shared_deps_timed_lazy(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    base: &SharedBaseDeps,
+    extra: &[std::sync::Arc<SharedDepRecord>],
+    config: ColdConfig,
+    worker_cap: Option<&(dyn Fn(usize) -> usize + Sync)>,
+    pool_lock: Option<&std::sync::Mutex<()>>,
+    lazy: Option<&LazyConfig>,
+) -> R<(ColdProgram, ColdTimings)> {
+    build_crate_with_deps_impl(
+        root,
+        load,
+        Vec::new(),
+        Some((base, extra)),
+        config,
+        false,
+        None,
+        worker_cap,
+        pool_lock,
+        lazy,
     )
 }
 
@@ -1261,6 +1356,34 @@ pub fn prepare_and_check_crate(
         worker_cap,
         pool_lock,
         on_early_ready,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_and_check_crate_lazy(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    base: &SharedBaseDeps,
+    extra: &[std::sync::Arc<SharedDepRecord>],
+    config: ColdConfig,
+    worker_cap: Option<&(dyn Fn(usize) -> usize + Sync)>,
+    pool_lock: Option<&std::sync::Mutex<()>>,
+    on_early_ready: Option<&mut dyn FnMut(&mut World)>,
+    lazy: Option<&LazyConfig>,
+) -> R<PreparedCrate> {
+    prepare_and_check_impl(
+        root,
+        load,
+        Vec::new(),
+        Some((base, extra)),
+        config,
+        false,
+        None,
+        worker_cap,
+        pool_lock,
+        on_early_ready,
+        lazy,
     )
 }
 
@@ -1270,12 +1393,16 @@ pub fn upgrade_prepared_deps(
     final_extra: &[std::sync::Arc<SharedDepRecord>],
 ) -> R<()> {
     let base_len = base.raw_recs.len();
-    assert_eq!(prepared.world.ext.recs.len(), base_len + final_extra.len());
+    if prepared.world.ext.recs.len() != base_len + final_extra.len() {
+        return Err(Error::Missing("dependency export count changed between stages".to_string()));
+    }
     let mut changed = false;
     for (i, dep) in final_extra.iter().enumerate() {
         let slot = base_len + i;
         if !std::ptr::eq(prepared.dep_records[slot].as_ptr(), dep.bytes.as_ptr()) || prepared.dep_records[slot].len() != dep.bytes.len() {
-            assert_eq!(prepared.world.ext.recs[slot].defs(), dep.record.defs());
+            if prepared.world.ext.recs[slot].defs() != dep.record.defs() {
+                return Err(Error::Missing("dependency export defs changed between stages".to_string()));
+            }
             prepared.dep_records[slot] = dep.bytes;
             prepared.world.ext.recs[slot] = dep.record;
             changed = true;
@@ -1471,6 +1598,7 @@ fn build_crate_with_deps_impl(
     verdict_cache: Option<&mut crate::verdict::ItemVerdictCache>,
     worker_cap: Option<&(dyn Fn(usize) -> usize + Sync)>,
     pool_lock: Option<&std::sync::Mutex<()>>,
+    lazy: Option<&LazyConfig>,
 ) -> R<(ColdProgram, ColdTimings)> {
     let prepared = prepare_and_check_impl(
         root,
@@ -1483,6 +1611,7 @@ fn build_crate_with_deps_impl(
         worker_cap,
         pool_lock,
         None,
+        lazy,
     )?;
     let (prog, _, timings) = lower_and_finish_impl(prepared, worker_cap, pool_lock, false)?;
     Ok((prog, timings))
@@ -1500,6 +1629,7 @@ fn prepare_and_check_impl(
     worker_cap: Option<&(dyn Fn(usize) -> usize + Sync)>,
     pool_lock: Option<&std::sync::Mutex<()>>,
     on_early_ready: Option<&mut dyn FnMut(&mut World)>,
+    lazy: Option<&LazyConfig>,
 ) -> R<PreparedCrate> {
     let empty = BTreeMap::new();
     prepare_and_check_impl_with_aliases(
@@ -1514,6 +1644,7 @@ fn prepare_and_check_impl(
         pool_lock,
         on_early_ready,
         &empty,
+        lazy,
     )
 }
 
@@ -1581,8 +1712,23 @@ fn prepare_and_check_impl_with_aliases(
     pool_lock: Option<&std::sync::Mutex<()>>,
     on_early_ready: Option<&mut dyn FnMut(&mut World)>,
     extern_aliases: &BTreeMap<String, String>,
+    lazy: Option<&LazyConfig>,
 ) -> R<PreparedCrate> {
     let strict = ColdConfig::strict_no_fallback();
+    let default_lazy = LazyConfig {
+        enabled: true,
+        whole_workspace: false,
+        include_pub_roots: false,
+        roots: Vec::new(),
+    };
+    let active_lazy: Option<&LazyConfig> = match lazy {
+        Some(cfg) if cfg.enabled => Some(cfg),
+        Some(_) => None,
+        None if ColdConfig::lazy_bin() => Some(&default_lazy),
+        None => None,
+    };
+    let lazy_mode = active_lazy.is_some();
+    let whole_workspace_lazy = active_lazy.is_some_and(|cfg| cfg.whole_workspace);
     let crate_name_for_diag = config.crate_name.clone();
     let overflow_checks_cfg = config.overflow_checks;
     let cfg_for_bridge = config.cfg.clone();
@@ -1590,6 +1736,7 @@ fn prepare_and_check_impl_with_aliases(
     let t0 = std::time::Instant::now();
     let mut world = World::new();
     world.overflow_checks = config.overflow_checks;
+    world.skip_nrx_meta = whole_workspace_lazy;
     world.panic_symbols = std::sync::Arc::new(config.panic_symbols);
     let mut prebuilt_impls_index: Option<ImplsBySelfIndex> = None;
     let dep_records = if let Some((base, extra)) = shared_deps {
@@ -1638,7 +1785,7 @@ fn prepare_and_check_impl_with_aliases(
     let collect_err: Option<Error>;
     let mut sig_err: Option<Error> = None;
     let mut impls_index: Option<ImplsBySelfIndex> = prebuilt_impls_index;
-    let workspace_deps = parallel_ensure_dep_derives(config.workspace_deps, items.cfg.as_deref());
+    let workspace_deps = parallel_ensure_dep_derives(config.workspace_deps, overflow_checks_cfg, items.cfg.as_deref());
     if deps_preindexed {
         let root_node = root.file.ast.root();
         items.push_file(root, String::new());
@@ -1857,48 +2004,81 @@ fn prepare_and_check_impl_with_aliases(
             overflow_checks_cfg,
             cfg_for_bridge.as_deref(),
         );
-    } else {
-        for &def in &items.bodies[..local_bodies_end] {
-            let node = world.def_node[def as usize];
-            if node != crate::world::NONE
-                && let Some(&file_idx) = items.def_file.get(&def)
-            {
-                let src = items.files[file_idx as usize].src();
-                if src.has_token(node, nanorust_syntax::T::KwAsync, 8) {
-                    let async_path = world.path(def);
-                    return Ok(PreparedCrate {
-                        world,
-                        items,
-                        checked_map: Vec::new(),
-                        checked_count: 0,
-                        bodies: local_bodies_end,
-                        signature_errors: 0,
-                        refused: vec![(async_path, Error::Unsupported("async fn body", node))],
-                        verdict_hits: 0,
-                        verdict_misses: 0,
-                        local_defs_end,
-                        dep_records,
-                        impls_index,
-                        crate_name: crate_name_for_diag,
-                        fail_fast,
-                        timings,
-                        early_stop: true,
-                    });
-                }
-            }
-        }
+    }
+    if whole_workspace_lazy {
+        collect_ws_dep_body_items(&mut world, &mut items, local_bodies_end);
     }
     collect_adt_reprs(&mut world, &items);
     let t2 = std::time::Instant::now();
-    if let Err(e) = lower_signatures(&mut world, &mut items) {
+    let mut deferred_sigs: Option<DeferredFnSigs> = None;
+    if whole_workspace_lazy && items.pending.len() >= 12_000 {
+        let mut all_pending = std::mem::take(&mut items.pending);
+        all_pending.sort_unstable();
+        let (skeleton, deferred) = partition_lazy_skeleton(&mut world, &mut items, all_pending);
+        items.pending = skeleton;
+        if let Err(e) = lower_signatures(&mut world, &mut items) {
+            sig_err = Some(e);
+        }
+        if sig_err.is_none() {
+            let mut deferred = deferred;
+            let failed_skeleton: Vec<u32> = items.signature_errors.iter().map(|&(d, _)| d).collect();
+            for d in failed_skeleton {
+                if let Some(&f) = items.def_file.get(&d) {
+                    let croot = world.crate_root_of(d);
+                    let sym = world.def_name[d as usize];
+                    if matches!(world.kind(d), DefKind::Fn | DefKind::AssocFn) {
+                        deferred.known_fn_syms.insert(sym);
+                        deferred.skeleton_fns.entry((croot, sym)).or_default().push((d, f));
+                    } else if matches!(world.kind(d), DefKind::Impl) {
+                        deferred.by_def.entry(d).or_insert((f, 2));
+                    }
+                }
+            }
+            items.signature_errors.clear();
+            deferred_sigs = Some(deferred);
+        }
+    } else if (whole_workspace_lazy && items.pending.len() >= 64) || (!lazy_mode && items.pending.len() >= 256) {
+        let mut all_pending = std::mem::take(&mut items.pending);
+        all_pending.sort_unstable();
+        let mut skeleton: Vec<(u32, u32)> = Vec::with_capacity(all_pending.len());
+        let mut par_fns: Vec<(u32, u32)> = Vec::new();
+        for &(def, file) in &all_pending {
+            if is_plain_parallel_fn(&world, &items, def, file) {
+                par_fns.push((def, file));
+            } else {
+                skeleton.push((def, file));
+            }
+        }
+        items.pending = skeleton;
+        if let Err(e) = lower_signatures(&mut world, &mut items) {
+            sig_err = Some(e);
+        }
+        if sig_err.is_none() && !par_fns.is_empty() {
+            for &(def, file) in &par_fns {
+                populate_plain_fn_params(&mut world, &mut items, def, file);
+            }
+            parallel_lower_fn_sigs(&mut world, &mut items, &par_fns, worker_cap, pool_lock, impls_index.as_ref());
+            if !whole_workspace_lazy {
+                world.nrx_meta_defs_len = 0;
+                world.sync_nrx_meta();
+            }
+        }
+    } else if let Err(e) = lower_signatures(&mut world, &mut items) {
         sig_err = Some(e);
     }
     timings.signatures_ns = t2.elapsed().as_nanos() as u64;
     if let Some(e) = sig_err {
         return Err(e);
     }
-    let signature_errors = items.signature_errors.iter().filter(|(d, _)| *d < local_defs_end).count();
-    if strict && let Some((def, err)) = items.signature_errors.iter().find(|(d, _)| *d < local_defs_end) {
+    let mut signature_errors = if lazy_mode {
+        0
+    } else {
+        items.signature_errors.iter().filter(|(d, _)| *d < local_defs_end).count()
+    };
+    if !lazy_mode
+        && strict
+        && let Some((def, err)) = items.signature_errors.iter().find(|(d, _)| *d < local_defs_end)
+    {
         panic_strict(
             &crate_name_for_diag,
             "signatures",
@@ -1907,7 +2087,83 @@ fn prepare_and_check_impl_with_aliases(
             err,
         );
     }
-    if !(fail_fast && signature_errors > 0) {
+    let mut lazy_reached_defs: Option<FastSet<u32>> = None;
+    let mut lazy_reached_opaque_owners: Option<FastSet<u32>> = None;
+    let mut lazy_reached_consts: Option<FastSet<u32>> = None;
+    if let Some(lazy_cfg) = active_lazy {
+        let t3 = std::time::Instant::now();
+        let scope_defs_end = if lazy_cfg.whole_workspace {
+            world.def_kind.len() as u32
+        } else {
+            local_defs_end
+        };
+        let scope_bodies: Vec<u32> = if lazy_cfg.whole_workspace {
+            items
+                .bodies
+                .iter()
+                .copied()
+                .filter(|d| !world.ext.def_src.contains_key(d))
+                .collect()
+        } else {
+            items.bodies[..local_bodies_end].to_vec()
+        };
+        bodies = scope_bodies.len();
+        checked_map.resize_with(world.def_kind.len(), || None);
+        crate::collect::materialize_pub_reexports(&mut world, &items, local_defs_end);
+        world.sync_nrx_meta();
+        if let Some(cb) = on_early_ready {
+            cb(&mut world);
+        }
+        let reach = run_lazy_check_waves(
+            &mut world,
+            &mut items,
+            &scope_bodies,
+            local_defs_end,
+            scope_defs_end,
+            lazy_cfg,
+            &mut deferred_sigs,
+            &mut checked_map,
+            &mut checked_count,
+            &mut refused,
+            &mut verdict_hits,
+            &mut verdict_misses,
+            verdict_cache,
+            worker_cap,
+            pool_lock,
+            impls_index.as_ref(),
+            strict,
+            fail_fast,
+            &crate_name_for_diag,
+        );
+        let final_scope_defs_end = if lazy_cfg.whole_workspace {
+            world.def_kind.len() as u32
+        } else {
+            scope_defs_end
+        };
+        signature_errors = items
+            .signature_errors
+            .iter()
+            .filter(|(d, _)| *d < final_scope_defs_end && (reach.is_enqueued(*d) || reach.is_reached_adt(*d)))
+            .count();
+        if strict
+            && let Some((def, err)) = items
+                .signature_errors
+                .iter()
+                .find(|(d, _)| *d < final_scope_defs_end && (reach.is_enqueued(*d) || reach.is_reached_adt(*d)))
+        {
+            panic_strict(
+                &crate_name_for_diag,
+                "signatures",
+                &world.path(*def),
+                &format_error_span(&items, *def, err),
+                err,
+            );
+        }
+        lazy_reached_defs = Some(reach.enqueued_set());
+        lazy_reached_opaque_owners = Some(reach.reached_opaque_owners);
+        lazy_reached_consts = Some(reach.visited_consts);
+        timings.check_ns = t3.elapsed().as_nanos() as u64;
+    } else if !(fail_fast && signature_errors > 0) {
         let t3 = std::time::Instant::now();
         let local_bodies: Vec<u32> = items.bodies[..local_bodies_end].to_vec();
         bodies = local_bodies.len();
@@ -2059,8 +2315,7 @@ fn prepare_and_check_impl_with_aliases(
                 let abort = AtomicBool::new(false);
                 let mut worker_outs: Vec<CheckWorkerOut> = (0..check_workers).map(|_| CheckWorkerOut::default()).collect();
                 crate::pool::run_workers_mut(&mut worker_outs, |_, out| {
-                    gc_retired_lower_sessions_fast();
-                    let mut w_world = world_ref.clone_for_worker(impls_ref);
+                    let mut w_world = world_ref.clone_for_check(impls_ref);
                     let mut scratch = crate::pool::take_check_scratch();
                     loop {
                         if fail_fast && abort.load(Ordering::Relaxed) {
@@ -2154,6 +2409,152 @@ fn prepare_and_check_impl_with_aliases(
                     .map(|out| vec![Ty::NONE; out.delta.as_ref().map_or(0, |d| d.kind.len())])
                     .collect();
                 let mut w_cmaps: Vec<Vec<u32>> = worker_outs.iter().map(|out| vec![NONE; out.closures.len()]).collect();
+                let any_failed = worker_outs.iter().any(|out| out.jobs.iter().any(|(_, _, _, _, r)| r.is_err()));
+                let use_par_translate = !fail_fast && !any_failed && worker_outs.len() >= 2 && regular_bodies.len() >= 64;
+                if use_par_translate {
+                    for &loc in &job_loc {
+                        let Some((wi, ji)) = loc else {
+                            continue;
+                        };
+                        let (_, _, c0, c1, ref outcome) = worker_outs[wi].jobs[ji];
+                        if outcome.is_ok() && c1 > c0 {
+                            let delta = worker_outs[wi].delta.as_ref().expect("check worker delta");
+                            let memo = &mut memos[wi];
+                            let cmap = &mut w_cmaps[wi];
+                            let base_new = world.closures.len() as u32;
+                            for wc in c0..c1 {
+                                let rel = (wc - base_closures) as usize;
+                                cmap[rel] = base_new + (wc - c0);
+                            }
+                            for wc in c0..c1 {
+                                let rel = (wc - base_closures) as usize;
+                                let new_id = cmap[rel];
+                                let raw_info = &worker_outs[wi].closures[rel];
+                                let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
+                                for cap in &raw_info.captures {
+                                    translated_caps.push(crate::world::ClosureCapture {
+                                        local: cap.local,
+                                        ty: world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), cap.ty, memo),
+                                        mode: cap.mode,
+                                    });
+                                }
+                                let translated_params = raw_info
+                                    .params
+                                    .iter()
+                                    .map(|&pt| world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), pt, memo))
+                                    .collect();
+                                let translated_ret =
+                                    world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), raw_info.ret, memo);
+                                let parent_def = raw_info.parent_def;
+                                world.closures.push(crate::world::ClosureInfo {
+                                    parent_def,
+                                    node: raw_info.node,
+                                    kind: raw_info.kind,
+                                    is_move: raw_info.is_move,
+                                    captures: translated_caps,
+                                    params: translated_params,
+                                    ret: translated_ret,
+                                    body: raw_info.body,
+                                    param_nodes: raw_info.param_nodes.clone(),
+                                });
+                                world.closures_by_parent.entry(parent_def).or_default().push(new_id);
+                            }
+                        }
+                    }
+                    let mut def_maps: Vec<Vec<u32>> = Vec::with_capacity(worker_outs.len());
+                    let mut sym_maps: Vec<Vec<u32>> = Vec::with_capacity(worker_outs.len());
+                    for wi in 0..worker_outs.len() {
+                        let delta = worker_outs[wi].delta.as_ref().expect("check worker delta");
+                        let memo = &mut memos[wi];
+                        let cmap = &w_cmaps[wi];
+                        let cl = if cmap.is_empty() {
+                            None
+                        } else {
+                            Some((base_closures, cmap.as_slice()))
+                        };
+                        let mut dmap = Vec::with_capacity(delta.new_def_hashes.len());
+                        for i in 0..delta.new_def_hashes.len() {
+                            dmap.push(world.translate_def_from_delta(delta, delta.base_defs + i as u32));
+                        }
+                        let mut smap = Vec::with_capacity(delta.new_syms.len());
+                        for i in 0..delta.new_syms.len() {
+                            smap.push(world.translate_sym_from_delta(delta, delta.base_syms + i as u32));
+                        }
+                        for rel in 0..delta.kind.len() {
+                            if memo[rel].is_none() {
+                                world.translate_ty_from_delta_with_closures(delta, cl, Ty(delta.base_tys + rel as u32), memo);
+                            }
+                        }
+                        def_maps.push(dmap);
+                        sym_maps.push(smap);
+                    }
+                    let memos_ref = &memos;
+                    let cmaps_ref = &w_cmaps;
+                    let def_maps_ref = &def_maps;
+                    let sym_maps_ref = &sym_maps;
+                    let mut par_items: Vec<(_, Vec<u32>)> = worker_outs
+                        .iter_mut()
+                        .map(|out| (std::mem::take(&mut out.jobs), Vec::new()))
+                        .collect();
+                    let deltas_ref: Vec<&WorkerWorldDelta> = worker_outs
+                        .iter()
+                        .map(|out| out.delta.as_ref().expect("check worker delta"))
+                        .collect();
+                    let def_kind_ref = &world.def_kind;
+                    let def_parent_ref = &world.def_parent;
+                    let def_src_ref = &world.ext.def_src;
+                    let adt_loaded_ref = &world.ext.adt_loaded;
+                    crate::pool::run_workers_mut(&mut par_items, |wi, (jobs, unloaded_adts)| {
+                        let delta = deltas_ref[wi];
+                        let ty_map = &memos_ref[wi];
+                        let def_map = &def_maps_ref[wi];
+                        let sym_map = &sym_maps_ref[wi];
+                        let cmap = &cmaps_ref[wi];
+                        for (_, _, _, _, outcome) in jobs.iter_mut() {
+                            if let Ok(tc) = outcome {
+                                translate_typeck_readonly(
+                                    delta.base_tys,
+                                    delta.base_defs,
+                                    delta.base_syms,
+                                    base_closures,
+                                    ty_map,
+                                    def_map,
+                                    sym_map,
+                                    cmap,
+                                    tc,
+                                );
+                                if !def_src_ref.is_empty() {
+                                    for res in &tc.res {
+                                        if let Res::Def(def) = *res
+                                            && (def as usize) < def_kind_ref.len()
+                                        {
+                                            let adt = match def_kind_ref[def as usize] {
+                                                DefKind::Struct | DefKind::Enum | DefKind::Union => def,
+                                                DefKind::Variant => def_parent_ref[def as usize],
+                                                _ => NONE,
+                                            };
+                                            if adt != NONE && def_src_ref.contains_key(&adt) && !adt_loaded_ref.contains_key(&adt) {
+                                                unloaded_adts.push(adt);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let mut extra_adts: Vec<u32> = Vec::new();
+                    for (wi, (jobs, adts)) in par_items.into_iter().enumerate() {
+                        worker_outs[wi].jobs = jobs;
+                        extra_adts.extend_from_slice(&adts);
+                    }
+                    if !extra_adts.is_empty() {
+                        extra_adts.sort_unstable();
+                        extra_adts.dedup();
+                        for adt in extra_adts {
+                            world.load_adt(adt);
+                        }
+                    }
+                }
                 let mut retry_scratch = None;
                 for loc in job_loc {
                     let Some((wi, ji)) = loc else {
@@ -2166,54 +2567,60 @@ fn prepare_and_check_impl_with_aliases(
                     let cmap = &mut w_cmaps[wi];
                     match outcome {
                         Ok(mut tc) => {
-                            if c1 > c0 {
-                                let base_new = world.closures.len() as u32;
-                                for wc in c0..c1 {
-                                    let rel = (wc - base_closures) as usize;
-                                    cmap[rel] = base_new + (wc - c0);
-                                }
-                                for wc in c0..c1 {
-                                    let rel = (wc - base_closures) as usize;
-                                    let new_id = cmap[rel];
-                                    let raw_info = worker_outs[wi].closures[rel].clone();
-                                    let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
-                                    for cap in raw_info.captures {
-                                        translated_caps.push(crate::world::ClosureCapture {
-                                            local: cap.local,
-                                            ty: world.translate_ty_from_delta_with_closures(
-                                                delta,
-                                                Some((base_closures, cmap)),
-                                                cap.ty,
-                                                memo,
-                                            ),
-                                            mode: cap.mode,
-                                        });
+                            if !use_par_translate {
+                                if c1 > c0 {
+                                    let base_new = world.closures.len() as u32;
+                                    for wc in c0..c1 {
+                                        let rel = (wc - base_closures) as usize;
+                                        cmap[rel] = base_new + (wc - c0);
                                     }
-                                    let translated_params = raw_info
-                                        .params
-                                        .iter()
-                                        .map(|&pt| {
-                                            world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), pt, memo)
-                                        })
-                                        .collect();
-                                    let translated_ret =
-                                        world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), raw_info.ret, memo);
-                                    let parent_def = raw_info.parent_def;
-                                    world.closures.push(crate::world::ClosureInfo {
-                                        parent_def,
-                                        node: raw_info.node,
-                                        kind: raw_info.kind,
-                                        is_move: raw_info.is_move,
-                                        captures: translated_caps,
-                                        params: translated_params,
-                                        ret: translated_ret,
-                                        body: raw_info.body,
-                                        param_nodes: raw_info.param_nodes,
-                                    });
-                                    world.closures_by_parent.entry(parent_def).or_default().push(new_id);
+                                    for wc in c0..c1 {
+                                        let rel = (wc - base_closures) as usize;
+                                        let new_id = cmap[rel];
+                                        let raw_info = worker_outs[wi].closures[rel].clone();
+                                        let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
+                                        for cap in raw_info.captures {
+                                            translated_caps.push(crate::world::ClosureCapture {
+                                                local: cap.local,
+                                                ty: world.translate_ty_from_delta_with_closures(
+                                                    delta,
+                                                    Some((base_closures, cmap)),
+                                                    cap.ty,
+                                                    memo,
+                                                ),
+                                                mode: cap.mode,
+                                            });
+                                        }
+                                        let translated_params = raw_info
+                                            .params
+                                            .iter()
+                                            .map(|&pt| {
+                                                world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), pt, memo)
+                                            })
+                                            .collect();
+                                        let translated_ret = world.translate_ty_from_delta_with_closures(
+                                            delta,
+                                            Some((base_closures, cmap)),
+                                            raw_info.ret,
+                                            memo,
+                                        );
+                                        let parent_def = raw_info.parent_def;
+                                        world.closures.push(crate::world::ClosureInfo {
+                                            parent_def,
+                                            node: raw_info.node,
+                                            kind: raw_info.kind,
+                                            is_move: raw_info.is_move,
+                                            captures: translated_caps,
+                                            params: translated_params,
+                                            ret: translated_ret,
+                                            body: raw_info.body,
+                                            param_nodes: raw_info.param_nodes,
+                                        });
+                                        world.closures_by_parent.entry(parent_def).or_default().push(new_id);
+                                    }
                                 }
+                                translate_typeck_from_delta(&mut world, delta, base_closures, cmap, &mut tc, memo);
                             }
-                            translate_typeck_from_delta(&mut world, delta, base_closures, cmap, &mut tc, memo);
                             let idx = def as usize;
                             if idx >= checked_map.len() {
                                 checked_map.resize_with(idx + 1, || None);
@@ -2305,6 +2712,10 @@ fn prepare_and_check_impl_with_aliases(
             impls_index,
             crate_name: crate_name_for_diag,
             fail_fast,
+            lazy_mode,
+            whole_workspace_lazy,
+            lazy_reached_consts,
+            deferred_sigs,
             timings,
             early_stop: true,
         });
@@ -2313,6 +2724,16 @@ fn prepare_and_check_impl_with_aliases(
     opaque_owners.sort_unstable();
     opaque_owners.dedup();
     for owner in opaque_owners {
+        if lazy_mode {
+            let reached = lazy_reached_defs.as_ref().is_some_and(|s| s.contains(&owner))
+                || lazy_reached_opaque_owners.as_ref().is_some_and(|s| s.contains(&owner));
+            if !reached {
+                continue;
+            }
+        }
+        if !whole_workspace_lazy && owner >= local_defs_end && world.async_fns.contains(&owner) {
+            continue;
+        }
         let idx = owner as usize;
         if checked_map.get(idx).and_then(|o| o.as_ref()).is_none() && items.def_file.contains_key(&owner) {
             let scratch = crate::pool::take_check_scratch();
@@ -2341,6 +2762,8 @@ fn prepare_and_check_impl_with_aliases(
     let early_stop = fail_fast && (signature_errors > 0 || !refused.is_empty());
     if fail_fast && !early_stop {
         let defs_before = world.def_kind.len();
+        let impls_before = world.impl_self.len();
+        let files_before = items.files.len();
         bridge_external_rlib_crates(
             &mut world,
             &mut items,
@@ -2348,10 +2771,13 @@ fn prepare_and_check_impl_with_aliases(
             overflow_checks_cfg,
             cfg_for_bridge.as_deref(),
         );
-        if world.def_kind.len() > defs_before {
+        if world.def_kind.len() > defs_before || world.impl_self.len() > impls_before || items.files.len() > files_before {
             collect_adt_reprs(&mut world, &items);
             lower_signatures(&mut world, &mut items)?;
         }
+    }
+    if !early_stop {
+        populate_async_meta(&mut world, &items, &checked_map);
     }
     Ok(PreparedCrate {
         world,
@@ -2368,6 +2794,10 @@ fn prepare_and_check_impl_with_aliases(
         impls_index,
         crate_name: crate_name_for_diag,
         fail_fast,
+        lazy_mode,
+        whole_workspace_lazy,
+        lazy_reached_consts,
+        deferred_sigs,
         timings,
         early_stop,
     })
@@ -2381,7 +2811,7 @@ fn lower_and_finish_impl(
 ) -> R<LowerFinishOut> {
     let PreparedCrate {
         mut world,
-        items,
+        mut items,
         mut checked_map,
         checked_count,
         bodies,
@@ -2394,11 +2824,15 @@ fn lower_and_finish_impl(
         impls_index,
         crate_name: crate_name_for_diag,
         fail_fast,
+        lazy_mode,
+        whole_workspace_lazy,
+        lazy_reached_consts,
+        mut deferred_sigs,
         mut timings,
         early_stop,
     } = prepared;
     let strict = ColdConfig::strict_no_fallback();
-    let checked = checked_count;
+    let mut checked = checked_count;
     if early_stop {
         return Ok((
             ColdProgram {
@@ -2424,15 +2858,9 @@ fn lower_and_finish_impl(
 
     let t4 = std::time::Instant::now();
     let mut module = Module::new();
-    let file_names: Vec<String> = items.files.iter().map(|f| f.path.clone()).collect();
-    let file_line_starts = std::sync::Arc::new(
-        items
-            .files
-            .iter()
-            .map(|f| crate::lower::build_line_starts(&f.source))
-            .collect::<Vec<_>>(),
-    );
-    let mut ctx = Ctx::new(file_names);
+    let file_paths: Vec<String> = items.files.iter().map(|f| f.path.clone()).collect();
+    let file_line_starts = build_file_line_starts_par(&items.files);
+    let mut ctx = Ctx::new(file_paths.clone());
     ctx.file_line_starts = std::sync::Arc::clone(&file_line_starts);
     ctx.crate_name = crate_name_for_diag.clone();
     ctx.allow_cold_mono = true;
@@ -2446,20 +2874,27 @@ fn lower_and_finish_impl(
         {
             continue;
         }
+        let is_checked = checked_map.get(def as usize).and_then(|o| o.as_ref()).is_some();
+        if lazy_mode && (def < local_defs_end || whole_workspace_lazy) && !is_checked && !world.foreign_defs.contains(&def) {
+            continue;
+        }
         let sig_ty = world.def_ty[def as usize];
         let Ok((sig, args, ret)) = fn_abi(&mut world, sig_ty) else {
             continue;
         };
-        let path = world.path(def);
         let symbol = if let Some(ext_sym) = world.extern_symbols.get(&def) {
             ext_sym.clone()
-        } else if path == "crate::main" {
+        } else if world.path_eq(def, "crate::main") {
             "main".to_string()
         } else {
             cold_fn_symbol(&crate_name_for_diag, &world, def, &[])
         };
-        let linkage = if checked_map.get(def as usize).and_then(|o| o.as_ref()).is_some() {
-            if def < local_defs_end { Linkage::Export } else { Linkage::Local }
+        let linkage = if is_checked {
+            if def < local_defs_end || world.extern_symbols.contains_key(&def) {
+                Linkage::Export
+            } else {
+                Linkage::Local
+            }
         } else {
             Linkage::Import
         };
@@ -2479,13 +2914,19 @@ fn lower_and_finish_impl(
     }
 
     timings.declare_ns = t4.elapsed().as_nanos() as u64;
+    let mut merged_closures: FastMap<String, FuncId> = FastMap::default();
+    let mut to_verify: Vec<(FuncId, u32, u8)> = Vec::with_capacity(checked_count);
+    let mut pre_lowered: FastSet<u32> = FastSet::default();
     let t5 = std::time::Instant::now();
     let mut lowered = 0usize;
     let mut monomorphized = 0usize;
     let mut lower_scratch = crate::pool::take_lower_scratch();
-    let mut to_verify: Vec<(FuncId, u32, u8)> = Vec::with_capacity(checked_count);
 
-    let mut pre_lowered: FastSet<u32> = FastSet::default();
+    let const_eval_end = if whole_workspace_lazy {
+        world.def_kind.len() as u32
+    } else {
+        local_defs_end
+    };
     eval_missing_consts_and_statics(
         &mut world,
         &items,
@@ -2496,7 +2937,8 @@ fn lower_and_finish_impl(
         &mut pre_lowered,
         &mut to_verify,
         &mut lowered,
-        local_defs_end,
+        const_eval_end,
+        lazy_reached_consts.as_ref(),
     );
 
     let mut concrete_jobs: Vec<u32> = Vec::with_capacity(checked_count);
@@ -2505,6 +2947,9 @@ fn lower_and_finish_impl(
             continue;
         }
         let def = idx as u32;
+        if !whole_workspace_lazy && def >= local_defs_end && (world.async_fns.contains(&def) || !ctx.fns.contains_key(&def)) {
+            continue;
+        }
         if pre_lowered.contains(&def) {
             continue;
         }
@@ -2626,8 +3071,6 @@ fn lower_and_finish_impl(
     }
 
     let mut merge_state = ModuleMergeState::from_module(&module);
-    let mut merged_closures: FastMap<String, FuncId> = FastMap::default();
-    let file_paths: Vec<String> = items.files.iter().map(|file| file.path.clone()).collect();
 
     let lower_min = if concrete_jobs.len() >= 500 {
         usize::MAX
@@ -2638,30 +3081,35 @@ fn lower_and_finish_impl(
     };
     let (lower_cap, _lower_lease) = acquire_phase_cap(worker_cap, pool_lock, lower_min, false);
     let lower_workers = crate::pool::workers_for_cap(concrete_jobs.len(), crate::pool::MIN_ITEMS_PER_WORKER_LOWER, lower_cap);
-    type WaveUpdate = (Vec<ClosureSeed>, Vec<crate::world::ClosureInfo>);
+    type WaveUpdate = LowerWaveUpdate;
     type LazyCheckedMap = FastMap<u32, Option<std::sync::Arc<Typeck>>>;
+    type MainDeltaCursor = (WorkerWorldDelta, u32, u32, u32, u32, FastSet<u32>);
+    type LowerSnapBase = (u32, u32, u32, u32);
     type ParLowerState = (
         Vec<DeclTemplateEntry>,
-        WorldSnapshot,
-        u64,
+        LowerSnapBase,
+        Vec<Option<LowerWorkerSession>>,
         FastMap<u64, WorkerIdMap>,
         Vec<ClosureSeed>,
         LazyCheckedMap,
         usize,
         Vec<WaveUpdate>,
-        Option<WorkerWorldDelta>,
+        Option<MainDeltaCursor>,
         usize,
     );
     let mut par_state: Option<ParLowerState> = None;
     let mut per_def_instances: FastMap<u32, usize> = FastMap::default();
+    let _ = &dep_records;
     if lower_workers >= 2 {
-        for tc in checked_map.iter().flatten() {
-            ensure_typeck_extern_adts(&mut world, tc);
-        }
         crate::pool::put_lower_scratch(lower_scratch);
+        world.syms.freeze();
         let decl_template = build_decl_template(&ctx, &module);
-        let snapshot = WorldSnapshot::from_world(&mut world, dep_records.clone(), impls_index.clone());
-        let session_id = NEXT_LOWER_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let snap_base: LowerSnapBase = (
+            world.tys.len() as u32,
+            world.def_kind.len() as u32,
+            world.ext.dyn_hashes.len() as u32,
+            world.syms.len() as u32,
+        );
         let mut worker_maps: FastMap<u64, WorkerIdMap> = FastMap::default();
         let mut pending_closures: Vec<ClosureSeed> = Vec::new();
         let lazy_checked: FastMap<u32, Option<std::sync::Arc<Typeck>>> = FastMap::default();
@@ -2674,83 +3122,73 @@ fn lower_and_finish_impl(
                 .cmp(&ast_body_weight(&world, &items, a.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
+        let world_ref = crate::world::WorkerWorldRef::new(&world);
+        let impls_ref = impls_index.as_ref();
         let next = AtomicUsize::new(0);
-        let mut wave_deltas: Vec<Option<WorkerWaveDelta>> = (0..lower_workers).map(|_| None).collect();
-        crate::pool::run_workers_mut(&mut wave_deltas, |wi, out| {
+        let mut slots: Vec<(Option<LowerWorkerSession>, Option<WorkerWaveDelta>)> = (0..lower_workers).map(|_| (None, None)).collect();
+        crate::pool::run_workers_mut(&mut slots, |_, (sess_slot, out)| {
             let mut scratch = crate::pool::take_lower_scratch();
-            let delta = with_lower_worker_session(
-                session_id,
-                wi,
-                &snapshot,
-                &decl_template,
-                &file_paths,
-                &file_line_starts,
-                &crate_name_for_diag,
-                !fail_fast,
-                &wave_updates,
-                None,
-                |sess, _| {
-                    let mut results = Vec::new();
-                    loop {
-                        let pos = next.fetch_add(1, Ordering::Relaxed);
-                        if pos >= indexed_jobs.len() {
-                            break;
-                        }
-                        let (slot_idx, def) = indexed_jobs[pos];
-                        let Some(t) = checked_map[def as usize].as_ref() else {
-                            continue;
-                        };
-                        let Some(abi) = sess.w_ctx.fns.get(&def).cloned() else {
-                            continue;
-                        };
-                        let file = items.def_file[&def];
-                        let src = items.files[file as usize].src();
-                        let sym = sess.w_module.funcs[abi.func].name.clone();
-                        let l = Lower::instance_with_scratch(
-                            &mut sess.w_world,
-                            src,
-                            t,
-                            &mut sess.w_module,
-                            &mut sess.w_ctx,
-                            abi.clone(),
-                            Vec::new(),
-                            &mut scratch,
-                        );
-                        let outcome = l.lower_fn_with_scratch(&mut scratch);
-                        results.push(WorkerJobResult {
-                            slot_idx,
-                            def,
-                            symbol: sym,
-                            func: abi.func,
-                            outcome,
-                        });
-                    }
-                    collect_worker_wave_delta(
-                        sess.instance_id,
-                        &sess.w_world,
-                        &mut sess.w_module,
-                        &mut sess.w_ctx,
-                        results,
-                        &mut sess.prev_sigs,
-                        &mut sess.prev_funcs,
-                        &mut sess.prev_datas,
-                        &mut sess.prev_mono,
-                        &mut sess.seen_closures,
-                        &mut sess.prev_unresolved,
-                        snapshot.base_tys,
-                        snapshot.base_defs,
-                        snapshot.base_dyns,
-                    )
-                },
-            );
+            let sess = sess_slot.get_or_insert_with(|| {
+                init_lower_worker_session(
+                    &world_ref,
+                    impls_ref,
+                    &decl_template,
+                    &file_paths,
+                    &file_line_starts,
+                    &crate_name_for_diag,
+                    !fail_fast,
+                )
+            });
+            let mut results = Vec::new();
+            loop {
+                let pos = next.fetch_add(1, Ordering::Relaxed);
+                if pos >= indexed_jobs.len() {
+                    break;
+                }
+                let (slot_idx, def) = indexed_jobs[pos];
+                let Some(t) = checked_map[def as usize].as_ref() else {
+                    continue;
+                };
+                let Some(abi) = sess.w_ctx.fns.get(&def).cloned() else {
+                    continue;
+                };
+                let file = items.def_file[&def];
+                let src = items.files[file as usize].src();
+                let sym = sess.w_module.funcs[abi.func].name.clone();
+                let l = Lower::instance_with_scratch(
+                    &mut sess.w_world,
+                    src,
+                    t,
+                    &mut sess.w_module,
+                    &mut sess.w_ctx,
+                    abi.clone(),
+                    Vec::new(),
+                    &mut scratch,
+                );
+                let outcome = l.lower_fn_with_scratch(&mut scratch);
+                results.push(WorkerJobResult {
+                    slot_idx,
+                    def,
+                    symbol: sym,
+                    func: abi.func,
+                    outcome,
+                });
+            }
+            let delta = collect_worker_wave_delta(sess, results);
             crate::pool::put_lower_scratch(scratch);
             *out = Some(delta);
         });
         drop(_lower_lease);
-        let deltas: Vec<WorkerWaveDelta> = wave_deltas.into_iter().map(|d| d.expect("lower delta")).collect();
+        let mut sessions: Vec<Option<LowerWorkerSession>> = Vec::with_capacity(lower_workers);
+        let mut deltas: Vec<WorkerWaveDelta> = Vec::with_capacity(lower_workers);
+        for (s, d) in slots {
+            sessions.push(s);
+            deltas.push(d.expect("lower delta"));
+        }
         merge_wave_deltas(
             deltas,
             concrete_jobs.len(),
+            snap_base,
             &mut worker_maps,
             &mut world,
             &items,
@@ -2769,8 +3207,8 @@ fn lower_and_finish_impl(
         );
         par_state = Some((
             decl_template,
-            snapshot,
-            session_id,
+            snap_base,
+            sessions,
             worker_maps,
             pending_closures,
             lazy_checked,
@@ -2845,6 +3283,7 @@ fn lower_and_finish_impl(
         } else {
             FastMap::default()
         };
+    let mut mono_check_pool: Option<LazyCheckPool> = None;
     while cursor < ctx.mono_queue.len() && (!fail_fast || (refused.is_empty() && ctx.unresolved_extern_calls == 0)) {
         let mut wave_items: Vec<(u32, Vec<Ty>, std::sync::Arc<FnAbi>, String)> = Vec::new();
         while cursor < ctx.mono_queue.len() {
@@ -2879,19 +3318,52 @@ fn lower_and_finish_impl(
                 *count += 1;
                 let idx = def as usize;
                 if checked_map.get(idx).and_then(|o| o.as_ref()).is_none()
-                    && (def >= local_defs_end || world.ext.def_src.contains_key(&def))
+                    && (lazy_mode || def >= local_defs_end || world.ext.def_src.contains_key(&def))
                     && items.def_file.contains_key(&def)
                 {
+                    let in_lazy_scope =
+                        lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.ext.def_src.contains_key(&def)));
+                    if let Some(ds) = deferred_sigs.as_mut() {
+                        let (plain_batch, complex_batch) = ds.drain_for_wave(&world, &items, &[def], &[]);
+                        if !complex_batch.is_empty() {
+                            items.pending = complex_batch;
+                            let _ = lower_signatures(&mut world, &mut items);
+                        }
+                        if !plain_batch.is_empty() {
+                            parallel_lower_fn_sigs(&mut world, &mut items, &plain_batch, worker_cap, pool_lock, impls_index.as_ref());
+                        }
+                    }
                     let scratch = crate::pool::take_check_scratch();
                     let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
-                    let res = cx.check_fn_nonstrict();
+                    let res = if in_lazy_scope { cx.check_fn() } else { cx.check_fn_nonstrict() };
                     let (t, s) = cx.into_parts();
                     crate::pool::put_check_scratch(s);
-                    if res.is_ok() {
-                        if idx >= checked_map.len() {
-                            checked_map.resize_with(idx + 1, || None);
+                    match res {
+                        Ok(()) => {
+                            if idx >= checked_map.len() {
+                                checked_map.resize_with(idx + 1, || None);
+                            }
+                            if in_lazy_scope && checked_map[idx].is_none() {
+                                checked += 1;
+                            }
+                            checked_map[idx] = Some(t);
+                            if in_lazy_scope && world.async_opaque.contains_key(&def) {
+                                populate_async_meta_for_def(&mut world, &items, def, checked_map[idx].as_ref().expect("checked"));
+                            }
                         }
-                        checked_map[idx] = Some(t);
+                        Err(error) if in_lazy_scope => {
+                            if strict {
+                                panic_strict(
+                                    &crate_name_for_diag,
+                                    "check",
+                                    &world.path(def),
+                                    &format_error_span(&items, def, &error),
+                                    &error,
+                                );
+                            }
+                            refused.push((world.path(def), error));
+                        }
+                        Err(_) => {}
                     }
                 }
                 let Some(t) = checked_map.get(idx).and_then(|o| o.as_ref()) else {
@@ -2933,10 +3405,15 @@ fn lower_and_finish_impl(
             for tc in checked_map.iter().flatten() {
                 ensure_typeck_extern_adts(&mut world, tc);
             }
+            world.syms.freeze();
             merge_state = ModuleMergeState::from_module(&module);
             let decl_template = build_decl_template(&ctx, &module);
-            let snapshot = WorldSnapshot::from_world(&mut world, dep_records.clone(), impls_index.clone());
-            let session_id = NEXT_LOWER_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            let snap_base: LowerSnapBase = (
+                world.tys.len() as u32,
+                world.def_kind.len() as u32,
+                world.ext.dyn_hashes.len() as u32,
+                world.syms.len() as u32,
+            );
             let worker_maps: FastMap<u64, WorkerIdMap> = FastMap::default();
             let mut pending_closures: Vec<ClosureSeed> = Vec::new();
             let mut cl_entries: Vec<(u32, Ty, std::sync::Arc<FnAbi>)> = ctx
@@ -2962,24 +3439,39 @@ fn lower_and_finish_impl(
                     });
                 }
             }
+            let init_workers = desired_wave_workers.max(2);
+            let world_ref = crate::world::WorkerWorldRef::new(&world);
+            let impls_ref = impls_index.as_ref();
+            let mut sessions: Vec<Option<LowerWorkerSession>> = (0..init_workers).map(|_| None).collect();
+            crate::pool::run_workers_mut(&mut sessions, |_, slot| {
+                *slot = Some(init_lower_worker_session(
+                    &world_ref,
+                    impls_ref,
+                    &decl_template,
+                    &file_paths,
+                    &file_line_starts,
+                    &crate_name_for_diag,
+                    !fail_fast,
+                ));
+            });
             par_state = Some((
                 decl_template,
-                snapshot,
-                session_id,
+                snap_base,
+                sessions,
                 worker_maps,
                 pending_closures,
                 FastMap::default(),
                 world.closures.len(),
                 Vec::new(),
                 None,
-                0,
+                init_workers,
             ));
         }
 
         let (
-            decl_template,
-            snapshot,
-            session_id,
+            _decl_template,
+            snap_base,
+            sessions,
             worker_maps,
             pending_closures,
             _,
@@ -2989,7 +3481,6 @@ fn lower_and_finish_impl(
             max_touched_workers,
         ) = par_state.as_mut().expect("par state");
         let lazy_checked = &mut mono_lazy_checked;
-        let session_id = *session_id;
 
         let mut need_check: Vec<u32> = Vec::new();
         type ActiveMonoItem = (u32, Vec<Ty>, std::sync::Arc<FnAbi>, String, bool);
@@ -3003,11 +3494,36 @@ fn lower_and_finish_impl(
             let idx = def as usize;
             if checked_map.get(idx).and_then(|o| o.as_ref()).is_some() {
                 active_items.push((def, subst, abi, sym, false));
-            } else if (def >= local_defs_end || world.ext.def_src.contains_key(&def)) && items.def_file.contains_key(&def) {
+            } else if (lazy_mode || def >= local_defs_end || world.ext.def_src.contains_key(&def)) && items.def_file.contains_key(&def) {
                 if !lazy_checked.contains_key(&def) {
                     need_check.push(def);
                 }
                 active_items.push((def, subst, abi, sym, true));
+            }
+        }
+        let mut wave_fn_sigs: Vec<(u32, Ty, bool)> = Vec::new();
+        if let Some(ds) = deferred_sigs.as_mut() {
+            let active_defs: Vec<u32> = active_items.iter().map(|(d, _, _, _, _)| *d).collect();
+            let (plain_batch, complex_batch) = ds.drain_for_wave(&world, &items, &active_defs, &need_check);
+            if !complex_batch.is_empty() {
+                drop(mono_lease.take());
+                items.pending = complex_batch.clone();
+                let _ = lower_signatures(&mut world, &mut items);
+                for (sd, _) in complex_batch {
+                    wave_fn_sigs.push((sd, world.def_ty[sd as usize], world.def_has_self.contains(sd)));
+                }
+            }
+            if !plain_batch.is_empty() {
+                drop(mono_lease.take());
+                for &(sd, sf) in &plain_batch {
+                    if !items.params.contains_key(&sd) {
+                        populate_plain_fn_params(&mut world, &mut items, sd, sf);
+                    }
+                }
+                parallel_lower_fn_sigs(&mut world, &mut items, &plain_batch, worker_cap, pool_lock, impls_index.as_ref());
+                for (sd, _) in plain_batch {
+                    wave_fn_sigs.push((sd, world.def_ty[sd as usize], world.def_has_self.contains(sd)));
+                }
             }
         }
         if !need_check.is_empty() {
@@ -3015,18 +3531,47 @@ fn lower_and_finish_impl(
             need_check.sort_unstable();
             need_check.dedup();
             let (lc_cap, _lc_lease) = acquire_phase_cap(worker_cap, pool_lock, 2, false);
-            let lc_workers = crate::pool::workers_for_cap(need_check.len(), crate::pool::MIN_ITEMS_PER_WORKER_CHECK, lc_cap);
+            let min_lc = if mono_check_pool.is_some() { 8 } else { 16 };
+            let lc_workers = if need_check.len() < min_lc {
+                1
+            } else {
+                crate::pool::workers_for_cap(need_check.len(), crate::pool::MIN_ITEMS_PER_WORKER_CHECK, lc_cap)
+            };
             if lc_workers <= 1 {
                 let mut scratch = crate::pool::take_check_scratch();
                 for def in need_check {
+                    let in_lazy_scope =
+                        lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.ext.def_src.contains_key(&def)));
                     let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
-                    let res = cx.check_fn_nonstrict();
+                    let res = if in_lazy_scope { cx.check_fn() } else { cx.check_fn_nonstrict() };
                     let (t, s) = cx.into_parts();
                     scratch = s;
-                    if res.is_ok() {
-                        lazy_checked.insert(def, Some(std::sync::Arc::new(t)));
-                    } else {
-                        lazy_checked.insert(def, None);
+                    match res {
+                        Ok(()) => {
+                            if in_lazy_scope {
+                                checked += 1;
+                                if world.async_opaque.contains_key(&def) {
+                                    populate_async_meta_for_def(&mut world, &items, def, &t);
+                                }
+                            }
+                            lazy_checked.insert(def, Some(std::sync::Arc::new(t)));
+                        }
+                        Err(error) if in_lazy_scope => {
+                            if strict {
+                                panic_strict(
+                                    &crate_name_for_diag,
+                                    "check",
+                                    &world.path(def),
+                                    &format_error_span(&items, def, &error),
+                                    &error,
+                                );
+                            }
+                            refused.push((world.path(def), error));
+                            lazy_checked.insert(def, None);
+                        }
+                        Err(_) => {
+                            lazy_checked.insert(def, None);
+                        }
                     }
                 }
                 crate::pool::put_check_scratch(scratch);
@@ -3037,19 +3582,34 @@ fn lower_and_finish_impl(
                     .map(|(i, &def)| (i, ast_body_weight(&world, &items, def)))
                     .collect();
                 lc_order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                world.syms.freeze();
-                let lc_base_tys = world.tys.len() as u32;
-                let lc_base_defs = world.def_kind.len() as u32;
-                let lc_base_dyns = world.ext.dyn_hashes.len() as u32;
-                let lc_base_syms = world.syms.len() as u32;
-                let base_cl = world.closures.len() as u32;
-                let world_ref = crate::world::WorkerWorldRef::new(&world);
-                let impls_ref = impls_index.as_ref();
+                let need_new_mp = match mono_check_pool.as_ref() {
+                    None => true,
+                    Some(p) => {
+                        p.capacity < lc_workers
+                            || !wave_fn_sigs.is_empty()
+                            || world.const_values.len() != p.snap_consts_len
+                            || world.opaque_concrete.len() != p.seen_opaques.len()
+                    }
+                };
+                if need_new_mp {
+                    if let Some(old) = mono_check_pool.take() {
+                        old.retire();
+                    }
+                    let pool_size = lc_cap.max(lc_workers).min(crate::pool::max_workers());
+                    mono_check_pool = Some(LazyCheckPool::new(&mut world, pool_size, impls_index.as_ref()));
+                }
+                let mp = mono_check_pool.as_mut().expect("mono check pool");
+                let base_cl = mp.snap_closures;
+                let main_const_values = std::sync::Arc::clone(&world.const_values);
                 let lc_next = AtomicUsize::new(0);
-                let mut lc_outs: Vec<CheckWorkerOut> = (0..lc_workers).map(|_| CheckWorkerOut::default()).collect();
-                crate::pool::run_workers_mut(&mut lc_outs, |_, out| {
-                    gc_retired_lower_sessions_fast();
-                    let mut w_world = world_ref.clone_for_worker(impls_ref);
+                let active_lc = lc_workers.min(mp.capacity);
+                let mut lc_slots: Vec<(CheckWorkerOut, u32, usize)> = (0..active_lc).map(|_| (CheckWorkerOut::default(), 0, 0)).collect();
+                let mut run_slots: Vec<(CheckWorkerState, CheckWorkerOut, u32, usize)> = mp.workers[..active_lc]
+                    .iter_mut()
+                    .map(|w| (w.take().expect("pre-initialized mono check state"), CheckWorkerOut::default(), 0, 0))
+                    .collect();
+                crate::pool::run_workers_mut(&mut run_slots, |_, (st, out, cl_before, cl_after)| {
+                    *cl_before = st.world.closures.len() as u32;
                     let mut scratch = crate::pool::take_check_scratch();
                     loop {
                         let pos = lc_next.fetch_add(1, Ordering::Relaxed);
@@ -3058,31 +3618,92 @@ fn lower_and_finish_impl(
                         }
                         let job_idx = lc_order[pos].0;
                         let def = need_check[job_idx];
-                        let c0 = w_world.closures.len() as u32;
-                        let mut cx = Cx::new_with_scratch(&mut w_world, &items, def, scratch);
+                        let c0 = st.world.closures.len() as u32;
+                        let mut cx = Cx::new_with_scratch(&mut st.world, &items, def, scratch);
                         let res = cx.check_fn_nonstrict();
                         let (t, s) = cx.into_parts();
                         scratch = s;
-                        let c1 = w_world.closures.len() as u32;
+                        let c1 = st.world.closures.len() as u32;
                         out.jobs.push((job_idx, def, c0, c1, res.map(|()| t)));
                     }
                     crate::pool::put_check_scratch(scratch);
-                    out.delta = Some(w_world.extract_delta_with_syms(lc_base_tys, lc_base_defs, lc_base_dyns, lc_base_syms));
-                    out.closures = w_world.closures.split_off(base_cl as usize);
-                    let mut adts: Vec<u32> = w_world.ext.adt_loaded.iter().filter_map(|(&d, &ok)| ok.then_some(d)).collect();
-                    adts.sort_unstable();
-                    out.loaded_adts = adts;
+                    *cl_after = st.world.closures.len();
+                    let slice = st.world.extract_delta_slice(st.prev_tys, st.prev_defs, st.prev_dyns, st.prev_syms);
+                    st.prev_tys = st.world.tys.len() as u32;
+                    st.prev_defs = st.world.def_kind.len() as u32;
+                    st.prev_dyns = st.world.ext.dyn_hashes.len() as u32;
+                    st.prev_syms = st.world.syms.len() as u32;
+                    out.delta = Some(slice);
+                    out.closures = st.world.closures[*cl_before as usize..].to_vec();
+                    if st.world.ext.adt_loaded.len() > st.prev_adt_loaded_len {
+                        st.prev_adt_loaded_len = st.world.ext.adt_loaded.len();
+                        let mut adts: Vec<u32> = Vec::new();
+                        for (&d, &ok) in &st.world.ext.adt_loaded {
+                            if ok && st.reported_adts.insert(d) {
+                                adts.push(d);
+                            }
+                        }
+                        adts.sort_unstable();
+                        out.loaded_adts = adts;
+                    }
+                    if !std::sync::Arc::ptr_eq(&st.world.const_values, &main_const_values) {
+                        let mut consts: Vec<(u32, crate::world::ConstVal)> = st
+                            .world
+                            .const_values
+                            .iter()
+                            .filter(|(d, _)| !main_const_values.contains_key(d))
+                            .map(|(&d, v)| (d, v.clone()))
+                            .collect();
+                        consts.sort_by_key(|(d, _)| *d);
+                        out.const_values = consts;
+                    }
                 });
                 drop(_lc_lease);
+                for (wi, (st, out, cl_before, cl_after)) in run_slots.into_iter().enumerate() {
+                    mp.workers[wi] = Some(st);
+                    lc_slots[wi] = (out, cl_before, cl_after);
+                }
+                for (wi, (out, _, cl_after)) in lc_slots.iter_mut().enumerate() {
+                    if let Some(slice) = out.delta.take() {
+                        mp.deltas[wi].append(slice);
+                    }
+                    let dlen = mp.deltas[wi].kind.len();
+                    if mp.memos[wi].len() < dlen {
+                        mp.memos[wi].resize(dlen, Ty::NONE);
+                    }
+                    let clen = cl_after.saturating_sub(base_cl as usize);
+                    if mp.cmaps[wi].len() < clen {
+                        mp.cmaps[wi].resize(clen, NONE);
+                    }
+                }
+                let mut lc_consts: Vec<(u32, crate::world::ConstVal)> = Vec::new();
+                for (wi, (out, _, _)) in lc_slots.iter().enumerate() {
+                    let delta = &mp.deltas[wi];
+                    for (d, val) in &out.const_values {
+                        let md = world.translate_def_from_delta(delta, *d);
+                        if !world.const_values.contains_key(&md) {
+                            let mut v = val.clone();
+                            translate_const_val_from_delta(&mut world, delta, &mut v);
+                            lc_consts.push((md, v));
+                        }
+                    }
+                }
+                lc_consts.sort_by_key(|(d, _)| *d);
+                if !lc_consts.is_empty() {
+                    let cv = std::sync::Arc::make_mut(&mut world.const_values);
+                    for (md, v) in lc_consts {
+                        cv.entry(md).or_insert(v);
+                    }
+                }
                 let mut lc_loc: Vec<Option<(usize, usize)>> = vec![None; need_check.len()];
-                for (wi, out) in lc_outs.iter().enumerate() {
+                for (wi, (out, _, _)) in lc_slots.iter().enumerate() {
                     for (ji, &(job_idx, _, _, _, _)) in out.jobs.iter().enumerate() {
                         lc_loc[job_idx] = Some((wi, ji));
                     }
                 }
                 let mut adt_hashes: Vec<u128> = Vec::new();
-                for out in &lc_outs {
-                    let delta = out.delta.as_ref().expect("lazy check delta");
+                for (wi, (out, _, _)) in lc_slots.iter().enumerate() {
+                    let delta = &mp.deltas[wi];
                     for &adt in &out.loaded_adts {
                         let m_adt = world.translate_def_from_delta(delta, adt);
                         if let Some(&h) = world.def_hash.get(&m_adt) {
@@ -3101,20 +3722,15 @@ fn lower_and_finish_impl(
                         world.load_adt(m_adt);
                     }
                 }
-                let mut lc_memos: Vec<Vec<Ty>> = lc_outs
-                    .iter()
-                    .map(|out| vec![Ty::NONE; out.delta.as_ref().map_or(0, |d| d.kind.len())])
-                    .collect();
-                let mut lc_cmaps: Vec<Vec<u32>> = lc_outs.iter().map(|out| vec![NONE; out.closures.len()]).collect();
                 for loc in lc_loc {
                     let Some((wi, ji)) = loc else {
                         continue;
                     };
-                    let (_, def, c0, c1, outcome) =
-                        std::mem::replace(&mut lc_outs[wi].jobs[ji], (0, 0, 0, 0, Err(Error::Missing(String::new()))));
-                    let delta = lc_outs[wi].delta.as_ref().expect("lazy check delta");
-                    let memo = &mut lc_memos[wi];
-                    let cmap = &mut lc_cmaps[wi];
+                    let (out, cl_before, _) = &mut lc_slots[wi];
+                    let (_, def, c0, c1, outcome) = std::mem::replace(&mut out.jobs[ji], (0, 0, 0, 0, Err(Error::Missing(String::new()))));
+                    let delta = &mp.deltas[wi];
+                    let memo = &mut mp.memos[wi];
+                    let cmap = &mut mp.cmaps[wi];
                     match outcome {
                         Ok(mut tc) => {
                             if c1 > c0 {
@@ -3126,7 +3742,7 @@ fn lower_and_finish_impl(
                                 for wc in c0..c1 {
                                     let rel = (wc - base_cl) as usize;
                                     let new_id = cmap[rel];
-                                    let raw_info = lc_outs[wi].closures[rel].clone();
+                                    let raw_info = out.closures[(wc - *cl_before) as usize].clone();
                                     let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
                                     for cap in raw_info.captures {
                                         translated_caps.push(crate::world::ClosureCapture {
@@ -3158,18 +3774,50 @@ fn lower_and_finish_impl(
                                 }
                             }
                             translate_typeck_from_delta(&mut world, delta, base_cl, cmap, &mut tc, memo);
+                            let in_lazy_scope =
+                                lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.ext.def_src.contains_key(&def)));
+                            if in_lazy_scope {
+                                checked += 1;
+                                if world.async_opaque.contains_key(&def) {
+                                    populate_async_meta_for_def(&mut world, &items, def, &tc);
+                                }
+                            }
                             lazy_checked.insert(def, Some(std::sync::Arc::new(tc)));
                         }
                         Err(_) => {
+                            let in_lazy_scope =
+                                lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.ext.def_src.contains_key(&def)));
                             let scratch = crate::pool::take_check_scratch();
                             let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
-                            let retry = cx.check_fn_nonstrict();
+                            let retry = if in_lazy_scope { cx.check_fn() } else { cx.check_fn_nonstrict() };
                             let (t, s) = cx.into_parts();
                             crate::pool::put_check_scratch(s);
-                            if retry.is_ok() {
-                                lazy_checked.insert(def, Some(std::sync::Arc::new(t)));
-                            } else {
-                                lazy_checked.insert(def, None);
+                            match retry {
+                                Ok(()) => {
+                                    if in_lazy_scope {
+                                        checked += 1;
+                                        if world.async_opaque.contains_key(&def) {
+                                            populate_async_meta_for_def(&mut world, &items, def, &t);
+                                        }
+                                    }
+                                    lazy_checked.insert(def, Some(std::sync::Arc::new(t)));
+                                }
+                                Err(error) if in_lazy_scope => {
+                                    if strict {
+                                        panic_strict(
+                                            &crate_name_for_diag,
+                                            "check",
+                                            &world.path(def),
+                                            &format_error_span(&items, def, &error),
+                                            &error,
+                                        );
+                                    }
+                                    refused.push((world.path(def), error));
+                                    lazy_checked.insert(def, None);
+                                }
+                                Err(_) => {
+                                    lazy_checked.insert(def, None);
+                                }
                             }
                         }
                     }
@@ -3212,8 +3860,47 @@ fn lower_and_finish_impl(
                 .then_with(|| a.slot_idx.cmp(&b.slot_idx))
         });
         let total_specs = specs.len();
-        *latest_main_delta =
-            Some(world.extract_delta_with_syms(snapshot.base_tys, snapshot.base_defs, snapshot.base_dyns, snapshot.base_syms));
+        let cursor = latest_main_delta.get_or_insert_with(|| {
+            let initial = world.extract_delta_with_syms(snap_base.0, snap_base.1, snap_base.2, snap_base.3);
+            let synced: FastSet<u32> = world.ext.adt_loaded.iter().filter_map(|(&d, &ok)| ok.then_some(d)).collect();
+            (
+                initial,
+                world.tys.len() as u32,
+                world.def_kind.len() as u32,
+                world.ext.dyn_hashes.len() as u32,
+                world.syms.len() as u32,
+                synced,
+            )
+        });
+        let cur_tys = world.tys.len() as u32;
+        let cur_defs = world.def_kind.len() as u32;
+        let cur_dyns = world.ext.dyn_hashes.len() as u32;
+        let cur_syms = world.syms.len() as u32;
+        if cur_tys > cursor.1 || cur_defs > cursor.2 || cur_dyns > cursor.3 || cur_syms > cursor.4 {
+            let slice = world.extract_delta_slice(cursor.1, cursor.2, cursor.3, cursor.4);
+            cursor.0.append(slice);
+            cursor.1 = cur_tys;
+            cursor.2 = cur_defs;
+            cursor.3 = cur_dyns;
+            cursor.4 = cur_syms;
+        }
+        if world.ext.adt_loaded.len() > cursor.5.len() {
+            let mut new_adts: Vec<u128> = Vec::new();
+            for (&d, &ok) in &world.ext.adt_loaded {
+                if ok && cursor.5.insert(d) {
+                    if let Some(&h) = world.def_hash.get(&d) {
+                        new_adts.push(h);
+                    } else if let Some(&(rec_id, row)) = world.ext.def_src.get(&d) {
+                        new_adts.push(world.ext.recs[rec_id as usize].def_hash(row));
+                    }
+                }
+            }
+            if !new_adts.is_empty() {
+                new_adts.sort_unstable();
+                new_adts.dedup();
+                cursor.0.loaded_adts.extend_from_slice(&new_adts);
+            }
+        }
         let wave_closures = std::mem::take(pending_closures);
         let new_world_closures = if *synced_world_closures < world.closures.len() {
             let out = world.closures[*synced_world_closures..].to_vec();
@@ -3222,132 +3909,112 @@ fn lower_and_finish_impl(
         } else {
             Vec::new()
         };
-        wave_updates.push((wave_closures, new_world_closures));
-        let main_delta_ref = latest_main_delta.as_ref().expect("main delta");
+        wave_updates.push((wave_closures, new_world_closures, wave_fn_sigs));
+        let main_delta_ref = &cursor.0;
 
         let (wave_cap, _wave_lease) = if let Some(lease) = mono_lease.take() {
             (mono_cap, Some(lease))
         } else {
             acquire_phase_cap(worker_cap, pool_lock, mono_min, false)
         };
-        let wave_workers = crate::pool::workers_for_cap(total_specs, crate::pool::MIN_ITEMS_PER_WORKER_MONO, wave_cap);
-        if wave_workers > *max_touched_workers {
-            *max_touched_workers = wave_workers;
-        }
+        let raw_wave_workers = crate::pool::workers_for_cap(total_specs, crate::pool::MIN_ITEMS_PER_WORKER_MONO, wave_cap);
+        let wave_workers = raw_wave_workers.min((*max_touched_workers).max(1)).min(sessions.len()).max(1);
         let next = AtomicUsize::new(0);
-        let mut wave_deltas: Vec<Option<WorkerWaveDelta>> = (0..wave_workers).map(|_| None).collect();
-        crate::pool::run_workers_mut(&mut wave_deltas, |wi, out| {
+        let mut wave_slots: Vec<(LowerWorkerSession, Option<WorkerWaveDelta>)> = sessions[..wave_workers]
+            .iter_mut()
+            .map(|s| (s.take().expect("lower worker session"), None))
+            .collect();
+        crate::pool::run_workers_mut(&mut wave_slots, |_, (sess, out)| {
             let mut scratch = crate::pool::take_lower_scratch();
-            let delta = with_lower_worker_session(
-                session_id,
-                wi,
-                snapshot,
-                decl_template,
-                &file_paths,
-                &file_line_starts,
-                &crate_name_for_diag,
-                !fail_fast,
-                wave_updates,
-                Some(main_delta_ref),
-                |sess, ty_memo| {
-                    let mut results = Vec::new();
-                    let latest_delta = main_delta_ref;
-                    loop {
-                        let pos = next.fetch_add(1, Ordering::Relaxed);
-                        if pos >= specs.len() {
-                            break;
-                        }
-                        let spec = &specs[pos];
-                        let translated_arc: Option<std::sync::Arc<Typeck>> = if let Some(ref otc) = spec.override_tc {
-                            if let Some(existing) = sess.translated_tcs.get(&spec.def) {
-                                Some(std::sync::Arc::clone(existing))
-                            } else {
-                                let mut cloned = (**otc).clone();
-                                translate_typeck_from_delta(&mut sess.w_world, latest_delta, u32::MAX, &[], &mut cloned, ty_memo);
-                                let arc = std::sync::Arc::new(cloned);
-                                sess.translated_tcs.insert(spec.def, std::sync::Arc::clone(&arc));
-                                Some(arc)
-                            }
-                        } else {
-                            None
-                        };
-                        let t_ref: &Typeck = if let Some(ref arc) = translated_arc {
-                            arc.as_ref()
-                        } else if let Some(bt) = checked_map.get(spec.def as usize).and_then(|o| o.as_ref()) {
-                            bt
-                        } else {
-                            continue;
-                        };
-                        let w_def = sess.w_world.translate_def_from_delta(latest_delta, spec.def);
-                        let mut w_subst = Vec::with_capacity(spec.subst.len());
-                        for &ty in &spec.subst {
-                            w_subst.push(sess.w_world.translate_ty_from_delta(latest_delta, ty, ty_memo));
-                        }
-                        let func = sess.w_ctx.get_or_declare_func(
-                            &mut sess.w_module,
-                            &spec.symbol,
-                            spec.sig.clone(),
-                            Linkage::Import,
-                            Visibility::Default,
-                        );
-                        let abi = std::sync::Arc::new(FnAbi {
-                            can_unwind: spec.can_unwind,
-                            func,
-                            args: spec.args.clone(),
-                            ret: spec.ret,
-                            sig: spec.sig.clone(),
-                            arg_casts: spec.arg_casts.clone(),
-                            ret_cast: spec.ret_cast.clone(),
-                        });
-                        let args_ty = sess.w_world.tys.tuple(&w_subst);
-                        sess.w_ctx.mono_fns.entry((w_def, args_ty)).or_insert_with(|| abi.clone());
-                        let file = items.def_file[&spec.def];
-                        let src = items.files[file as usize].src();
-                        let l = Lower::instance_with_scratch(
-                            &mut sess.w_world,
-                            src,
-                            t_ref,
-                            &mut sess.w_module,
-                            &mut sess.w_ctx,
-                            abi.clone(),
-                            w_subst,
-                            &mut scratch,
-                        );
-                        let outcome = l.lower_fn_with_scratch(&mut scratch);
-                        results.push(WorkerJobResult {
-                            slot_idx: spec.slot_idx,
-                            def: spec.def,
-                            symbol: spec.symbol.clone(),
-                            func,
-                            outcome,
-                        });
+            sync_lower_worker_session(sess, wave_updates, main_delta_ref);
+            let mut ty_memo = std::mem::take(&mut sess.ty_memo);
+            let mut results = Vec::new();
+            let latest_delta = main_delta_ref;
+            loop {
+                let pos = next.fetch_add(1, Ordering::Relaxed);
+                if pos >= specs.len() {
+                    break;
+                }
+                let spec = &specs[pos];
+                let translated_arc: Option<std::sync::Arc<Typeck>> = if let Some(ref otc) = spec.override_tc {
+                    if let Some(existing) = sess.translated_tcs.get(&spec.def) {
+                        Some(std::sync::Arc::clone(existing))
+                    } else {
+                        let mut cloned = (**otc).clone();
+                        translate_typeck_from_delta(&mut sess.w_world, latest_delta, u32::MAX, &[], &mut cloned, &mut ty_memo);
+                        let arc = std::sync::Arc::new(cloned);
+                        sess.translated_tcs.insert(spec.def, std::sync::Arc::clone(&arc));
+                        Some(arc)
                     }
-                    collect_worker_wave_delta(
-                        sess.instance_id,
-                        &sess.w_world,
-                        &mut sess.w_module,
-                        &mut sess.w_ctx,
-                        results,
-                        &mut sess.prev_sigs,
-                        &mut sess.prev_funcs,
-                        &mut sess.prev_datas,
-                        &mut sess.prev_mono,
-                        &mut sess.seen_closures,
-                        &mut sess.prev_unresolved,
-                        snapshot.base_tys,
-                        snapshot.base_defs,
-                        snapshot.base_dyns,
-                    )
-                },
-            );
+                } else {
+                    None
+                };
+                let t_ref: &Typeck = if let Some(ref arc) = translated_arc {
+                    arc.as_ref()
+                } else if let Some(bt) = checked_map.get(spec.def as usize).and_then(|o| o.as_ref()) {
+                    bt
+                } else {
+                    continue;
+                };
+                let w_def = sess.w_world.translate_def_from_delta(latest_delta, spec.def);
+                let mut w_subst = Vec::with_capacity(spec.subst.len());
+                for &ty in &spec.subst {
+                    w_subst.push(sess.w_world.translate_ty_from_delta(latest_delta, ty, &mut ty_memo));
+                }
+                let func = sess.w_ctx.get_or_declare_func(
+                    &mut sess.w_module,
+                    &spec.symbol,
+                    spec.sig.clone(),
+                    Linkage::Import,
+                    Visibility::Default,
+                );
+                let abi = std::sync::Arc::new(FnAbi {
+                    can_unwind: spec.can_unwind,
+                    func,
+                    args: spec.args.clone(),
+                    ret: spec.ret,
+                    sig: spec.sig.clone(),
+                    arg_casts: spec.arg_casts.clone(),
+                    ret_cast: spec.ret_cast.clone(),
+                });
+                let args_ty = sess.w_world.tys.tuple(&w_subst);
+                sess.w_ctx.mono_fns.entry((w_def, args_ty)).or_insert_with(|| abi.clone());
+                let file = items.def_file[&spec.def];
+                let src = items.files[file as usize].src();
+                let l = Lower::instance_with_scratch(
+                    &mut sess.w_world,
+                    src,
+                    t_ref,
+                    &mut sess.w_module,
+                    &mut sess.w_ctx,
+                    abi.clone(),
+                    w_subst,
+                    &mut scratch,
+                );
+                let outcome = l.lower_fn_with_scratch(&mut scratch);
+                results.push(WorkerJobResult {
+                    slot_idx: spec.slot_idx,
+                    def: spec.def,
+                    symbol: spec.symbol.clone(),
+                    func,
+                    outcome,
+                });
+            }
+            sess.ty_memo = ty_memo;
+            let delta = collect_worker_wave_delta(sess, results);
             crate::pool::put_lower_scratch(scratch);
             *out = Some(delta);
         });
         drop(_wave_lease);
-        let deltas: Vec<WorkerWaveDelta> = wave_deltas.into_iter().map(|d| d.expect("mono delta")).collect();
+        let mut deltas: Vec<WorkerWaveDelta> = Vec::with_capacity(wave_workers);
+        for (wi, (sess, d)) in wave_slots.into_iter().enumerate() {
+            sessions[wi] = Some(sess);
+            deltas.push(d.expect("mono delta"));
+        }
         merge_wave_deltas(
             deltas,
             total_specs,
+            *snap_base,
             worker_maps,
             &mut world,
             &items,
@@ -3365,21 +4032,74 @@ fn lower_and_finish_impl(
             "mono",
         );
     }
-    if let Some((_, _, session_id, _, _, _, _, _, _, max_touched_workers)) = par_state.take() {
-        clear_lower_worker_session(session_id, 0);
-        if max_touched_workers >= 2 {
-            retire_lower_session(session_id);
-            if let Some(lock) = pool_lock {
-                if let Ok(_guard) = lock.try_lock() {
-                    crate::pool::run_workers(max_touched_workers, |wi, _| {
-                        clear_lower_worker_session(session_id, wi);
-                    });
-                }
+    if let Some(mp) = mono_check_pool.take() {
+        mp.retire();
+    }
+    if let Some(ps) = par_state.take() {
+        let (decl_tpl, _, mut sessions, worker_maps, pending_cl, lc_empty, _, wave_up, main_cur, _) = ps;
+        if sessions.len() >= 2 {
+            let chunk_size = if checked_map.len() >= 512 {
+                checked_map.len().div_ceil(sessions.len())
             } else {
-                crate::pool::run_workers(max_touched_workers, |wi, _| {
-                    clear_lower_worker_session(session_id, wi);
-                });
-            }
+                0
+            };
+            let mut cm_chunks: Vec<Vec<Option<Typeck>>> = if chunk_size > 0 {
+                let mut chunks = Vec::with_capacity(sessions.len());
+                while !checked_map.is_empty() {
+                    let take = checked_map.len().saturating_sub(chunk_size);
+                    chunks.push(checked_map.split_off(take));
+                }
+                while chunks.len() < sessions.len() {
+                    chunks.push(Vec::new());
+                }
+                chunks
+            } else {
+                (0..sessions.len()).map(|_| Vec::new()).collect()
+            };
+            let mut wm_opt = Some(worker_maps);
+            let mut mlc_opt = Some(std::mem::take(&mut mono_lazy_checked));
+            let mut mc_opt = main_cur;
+            type WorkerIdMapTable = FastMap<u64, WorkerIdMap>;
+            type DropSlot = (
+                Option<LowerWorkerSession>,
+                Vec<Option<Typeck>>,
+                Option<WorkerIdMapTable>,
+                Option<LazyCheckedMap>,
+                Option<MainDeltaCursor>,
+            );
+            let mut drop_slots: Vec<DropSlot> = sessions
+                .drain(..)
+                .zip(cm_chunks.drain(..))
+                .enumerate()
+                .map(|(i, (s, cm))| {
+                    (
+                        s,
+                        cm,
+                        if i == 0 { wm_opt.take() } else { None },
+                        if i == 1 { mlc_opt.take() } else { None },
+                        if i == 0 { mc_opt.take() } else { None },
+                    )
+                })
+                .collect();
+            crate::pool::run_workers_mut(&mut drop_slots, |_, (s, cm, wm, mlc, mc)| {
+                drop(s.take());
+                drop(std::mem::take(cm));
+                drop(wm.take());
+                drop(mlc.take());
+                drop(mc.take());
+            });
+            drop(decl_tpl);
+            drop(pending_cl);
+            drop(lc_empty);
+            drop(wave_up);
+        } else {
+            drop(sessions);
+            drop(decl_tpl);
+            drop(worker_maps);
+            drop(pending_cl);
+            drop(lc_empty);
+            drop(wave_up);
+            drop(main_cur);
         }
     }
     drop(mono_lazy_checked);
@@ -3421,9 +4141,25 @@ fn lower_and_finish_impl(
     let precompiled = std::mem::take(&mut ctx.precompiled);
     let unresolved_extern_calls = ctx.unresolved_extern_calls;
     let unresolved_extern_counts = std::mem::take(&mut ctx.unresolved_extern_counts);
-    drop(ctx);
-    drop(merge_state);
-    drop(merged_closures);
+    let mut drop_ctx = Some(ctx);
+    let mut drop_ms = Some(merge_state);
+    let mut drop_mc = Some(merged_closures);
+    if crate::pool::max_workers() >= 2 && to_verify.len() >= 256 {
+        let mut drops: [Option<Box<dyn FnOnce() + Send>>; 3] = [
+            Some(Box::new(move || drop(drop_ctx.take()))),
+            Some(Box::new(move || drop(drop_ms.take()))),
+            Some(Box::new(move || drop(drop_mc.take()))),
+        ];
+        crate::pool::run_workers_mut(&mut drops, |_, f| {
+            if let Some(cb) = f.take() {
+                cb();
+            }
+        });
+    } else {
+        drop(drop_ctx);
+        drop(drop_ms);
+        drop(drop_mc);
+    }
 
     if !skip_front_verify {
         let verify_min = if to_verify.len() >= 500 { usize::MAX } else { 1 };
@@ -3625,8 +4361,6 @@ struct MonoWaveSpec {
     override_tc: Option<std::sync::Arc<Typeck>>,
 }
 
-static NEXT_LOWER_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Default)]
 struct CheckWorkerOut {
     jobs: Vec<(usize, u32, u32, u32, R<Typeck>)>,
@@ -3643,183 +4377,153 @@ struct LowerWorkerSession {
     w_world: World,
     w_module: Module,
     w_ctx: Ctx,
+    initial_func_map: Option<Vec<FuncId>>,
     prev_sigs: usize,
     prev_funcs: usize,
     prev_datas: usize,
     prev_mono: usize,
+    prev_tys: u32,
+    prev_defs: u32,
+    prev_dyns: u32,
+    prev_syms: u32,
     seen_closures: FastMap<String, ()>,
     prev_unresolved: usize,
     synced_waves: usize,
     synced_adts: FastSet<u128>,
+    synced_adts_len: usize,
     translated_tcs: FastMap<u32, std::sync::Arc<Typeck>>,
     ty_memo: Vec<Ty>,
 }
 
-static RETIRED_SESSIONS: std::sync::OnceLock<std::sync::Mutex<FastSet<u64>>> = std::sync::OnceLock::new();
-static RETIRED_SESSIONS_GEN: AtomicU64 = AtomicU64::new(0);
+unsafe impl Send for LowerWorkerSession {}
 
-fn retired_sessions() -> &'static std::sync::Mutex<FastSet<u64>> {
-    RETIRED_SESSIONS.get_or_init(|| std::sync::Mutex::new(FastSet::default()))
-}
-
-fn retire_lower_session(session_id: u64) {
-    if let Ok(mut set) = retired_sessions().lock() {
-        set.insert(session_id);
-        RETIRED_SESSIONS_GEN.fetch_add(1, Ordering::Release);
-    }
-}
-
-thread_local! {
-    static LOWER_SESSIONS: std::cell::RefCell<FastMap<(u64, usize), LowerWorkerSession>> = std::cell::RefCell::new(FastMap::default());
-    static SEEN_RETIRED_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-pub(crate) fn gc_retired_lower_sessions_fast() {
-    let cur_gen = RETIRED_SESSIONS_GEN.load(Ordering::Acquire);
-    let seen = SEEN_RETIRED_GEN.with(std::cell::Cell::get);
-    if cur_gen == seen {
-        return;
-    }
-    LOWER_SESSIONS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.is_empty() {
-            SEEN_RETIRED_GEN.with(|c| c.set(cur_gen));
-            return;
-        }
-        if let Ok(retired) = retired_sessions().try_lock() {
-            map.retain(|(sid, _), _| !retired.contains(sid));
-            SEEN_RETIRED_GEN.with(|c| c.set(cur_gen));
-        }
-    });
-}
-
-fn clear_lower_worker_session(session_id: u64, wi: usize) {
-    LOWER_SESSIONS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        map.remove(&(session_id, wi));
-    });
-    gc_retired_lower_sessions_fast();
-}
+type LowerWaveUpdate = (Vec<ClosureSeed>, Vec<crate::world::ClosureInfo>, Vec<(u32, Ty, bool)>);
 
 #[allow(clippy::too_many_arguments)]
-fn with_lower_worker_session<R>(
-    session_id: u64,
-    wi: usize,
-    snapshot: &WorldSnapshot,
+fn init_lower_worker_session(
+    world_ref: &crate::world::WorkerWorldRef<'_>,
+    impls_ref: Option<&ImplsBySelfIndex>,
     decl_template: &[DeclTemplateEntry],
     file_paths: &[String],
     file_line_starts: &std::sync::Arc<Vec<Vec<u32>>>,
     crate_name: &str,
     allow_extern_import: bool,
-    wave_updates: &[(Vec<ClosureSeed>, Vec<crate::world::ClosureInfo>)],
-    latest_main_delta: Option<&WorkerWorldDelta>,
-    f: impl FnOnce(&mut LowerWorkerSession, &mut [Ty]) -> R,
-) -> R {
-    gc_retired_lower_sessions_fast();
-    let mut sess = LOWER_SESSIONS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        match map.remove(&(session_id, wi)) {
-            Some(existing) => existing,
-            None => {
-                let w_world = snapshot.materialize();
-                let mut w_module = Module::new();
-                let mut w_ctx = seed_worker_ctx(&mut w_module, decl_template, file_paths, file_line_starts, crate_name);
-                w_ctx.allow_extern_import = allow_extern_import;
-                LowerWorkerSession {
-                    instance_id: NEXT_WORKER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
-                    w_world,
-                    w_module,
-                    w_ctx,
-                    prev_sigs: 0,
-                    prev_funcs: 0,
-                    prev_datas: 0,
-                    prev_mono: 0,
-                    seen_closures: FastMap::default(),
-                    prev_unresolved: 0,
-                    synced_waves: 0,
-                    synced_adts: FastSet::default(),
-                    translated_tcs: FastMap::default(),
-                    ty_memo: Vec::new(),
-                }
-            }
-        }
-    });
+) -> LowerWorkerSession {
+    let w_world = world_ref.clone_for_worker(impls_ref);
+    let mut w_module = Module::new();
+    let (mut w_ctx, initial_func_map) = seed_worker_ctx(&mut w_module, decl_template, file_paths, file_line_starts, crate_name);
+    w_ctx.allow_extern_import = allow_extern_import;
+    let prev_funcs = w_module.funcs.len();
+    let prev_sigs = w_module.sigs.len();
+    let prev_tys = w_world.tys.len() as u32;
+    let prev_defs = w_world.def_kind.len() as u32;
+    let prev_dyns = w_world.ext.dyn_hashes.len() as u32;
+    let prev_syms = w_world.syms.len() as u32;
+    LowerWorkerSession {
+        instance_id: NEXT_WORKER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+        w_world,
+        w_module,
+        w_ctx,
+        initial_func_map: Some(initial_func_map),
+        prev_sigs,
+        prev_funcs,
+        prev_datas: 0,
+        prev_mono: 0,
+        prev_tys,
+        prev_defs,
+        prev_dyns,
+        prev_syms,
+        seen_closures: FastMap::default(),
+        prev_unresolved: 0,
+        synced_waves: 0,
+        synced_adts: FastSet::default(),
+        synced_adts_len: 0,
+        translated_tcs: FastMap::default(),
+        ty_memo: Vec::new(),
+    }
+}
+
+fn sync_lower_worker_session(sess: &mut LowerWorkerSession, wave_updates: &[LowerWaveUpdate], main_delta: &WorkerWorldDelta) {
     let mut ty_memo = std::mem::take(&mut sess.ty_memo);
-    if let Some(main_delta) = latest_main_delta {
-        ty_memo.clear();
+    if ty_memo.len() < main_delta.kind.len() {
         ty_memo.resize(main_delta.kind.len(), Ty::NONE);
-        if sess.synced_waves < wave_updates.len() {
-            for &h in &main_delta.loaded_adts {
+    }
+    if sess.synced_waves < wave_updates.len() {
+        if sess.synced_adts_len < main_delta.loaded_adts.len() {
+            for &h in &main_delta.loaded_adts[sess.synced_adts_len..] {
                 if sess.synced_adts.insert(h)
                     && let Some(d) = sess.w_world.def_for_hash(h)
                 {
                     sess.w_world.load_adt(d);
                 }
             }
-            for (new_closures, new_world_closures) in &wave_updates[sess.synced_waves..] {
-                for raw_info in new_world_closures {
-                    let new_id = sess.w_world.closures.len() as u32;
-                    let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
-                    for cap in &raw_info.captures {
-                        translated_caps.push(crate::world::ClosureCapture {
-                            local: cap.local,
-                            ty: sess.w_world.translate_ty_from_delta(main_delta, cap.ty, &mut ty_memo),
-                            mode: cap.mode,
-                        });
-                    }
-                    let translated_params = raw_info
-                        .params
-                        .iter()
-                        .map(|&pt| sess.w_world.translate_ty_from_delta(main_delta, pt, &mut ty_memo))
-                        .collect();
-                    let translated_ret = sess.w_world.translate_ty_from_delta(main_delta, raw_info.ret, &mut ty_memo);
-                    let parent_def = sess.w_world.translate_def_from_delta(main_delta, raw_info.parent_def);
-                    sess.w_world.closures.push(crate::world::ClosureInfo {
-                        parent_def,
-                        node: raw_info.node,
-                        kind: raw_info.kind,
-                        is_move: raw_info.is_move,
-                        captures: translated_caps,
-                        params: translated_params,
-                        ret: translated_ret,
-                        body: raw_info.body,
-                        param_nodes: raw_info.param_nodes.clone(),
-                    });
-                    sess.w_world.closures_by_parent.entry(parent_def).or_default().push(new_id);
-                }
-                for seed in new_closures {
-                    let w_key = sess.w_world.translate_ty_from_delta(main_delta, seed.key_ty, &mut ty_memo);
-                    let func = sess.w_ctx.get_or_declare_func(
-                        &mut sess.w_module,
-                        &seed.symbol,
-                        seed.sig.clone(),
-                        Linkage::Import,
-                        Visibility::Default,
-                    );
-                    sess.seen_closures.insert(seed.symbol.clone(), ());
-                    sess.w_ctx.closure_fns.insert(
-                        (seed.closure_id, w_key),
-                        std::sync::Arc::new(FnAbi {
-                            can_unwind: seed.can_unwind,
-                            func,
-                            args: seed.args.clone(),
-                            ret: seed.ret,
-                            sig: seed.sig.clone(),
-                            arg_casts: seed.arg_casts.clone(),
-                            ret_cast: seed.ret_cast.clone(),
-                        }),
-                    );
+            sess.synced_adts_len = main_delta.loaded_adts.len();
+        }
+        for (new_closures, new_world_closures, new_fn_sigs) in &wave_updates[sess.synced_waves..] {
+            for &(sdef, sty, has_self) in new_fn_sigs {
+                let w_ty = sess.w_world.translate_ty_from_delta(main_delta, sty, &mut ty_memo);
+                if (sdef as usize) < sess.w_world.def_ty.len() {
+                    sess.w_world.def_ty[sdef as usize] = w_ty;
+                    sess.w_world.def_has_self.set(sdef, has_self);
                 }
             }
-            sess.synced_waves = wave_updates.len();
+            for raw_info in new_world_closures {
+                let new_id = sess.w_world.closures.len() as u32;
+                let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
+                for cap in &raw_info.captures {
+                    translated_caps.push(crate::world::ClosureCapture {
+                        local: cap.local,
+                        ty: sess.w_world.translate_ty_from_delta(main_delta, cap.ty, &mut ty_memo),
+                        mode: cap.mode,
+                    });
+                }
+                let translated_params = raw_info
+                    .params
+                    .iter()
+                    .map(|&pt| sess.w_world.translate_ty_from_delta(main_delta, pt, &mut ty_memo))
+                    .collect();
+                let translated_ret = sess.w_world.translate_ty_from_delta(main_delta, raw_info.ret, &mut ty_memo);
+                let parent_def = sess.w_world.translate_def_from_delta(main_delta, raw_info.parent_def);
+                sess.w_world.closures.push(crate::world::ClosureInfo {
+                    parent_def,
+                    node: raw_info.node,
+                    kind: raw_info.kind,
+                    is_move: raw_info.is_move,
+                    captures: translated_caps,
+                    params: translated_params,
+                    ret: translated_ret,
+                    body: raw_info.body,
+                    param_nodes: raw_info.param_nodes.clone(),
+                });
+                sess.w_world.closures_by_parent.entry(parent_def).or_default().push(new_id);
+            }
+            for seed in new_closures {
+                let w_key = sess.w_world.translate_ty_from_delta(main_delta, seed.key_ty, &mut ty_memo);
+                let func = sess.w_ctx.get_or_declare_func(
+                    &mut sess.w_module,
+                    &seed.symbol,
+                    seed.sig.clone(),
+                    Linkage::Import,
+                    Visibility::Default,
+                );
+                sess.seen_closures.insert(seed.symbol.clone(), ());
+                sess.w_ctx.closure_fns.insert(
+                    (seed.closure_id, w_key),
+                    std::sync::Arc::new(FnAbi {
+                        can_unwind: seed.can_unwind,
+                        func,
+                        args: seed.args.clone(),
+                        ret: seed.ret,
+                        sig: seed.sig.clone(),
+                        arg_casts: seed.arg_casts.clone(),
+                        ret_cast: seed.ret_cast.clone(),
+                    }),
+                );
+            }
         }
+        sess.synced_waves = wave_updates.len();
     }
-    let res = f(&mut sess, &mut ty_memo);
     sess.ty_memo = ty_memo;
-    LOWER_SESSIONS.with(|cell| {
-        cell.borrow_mut().insert((session_id, wi), sess);
-    });
-    res
 }
 
 fn has_opaque_return(world: &World, def: u32) -> bool {
@@ -3831,7 +4535,176 @@ fn has_opaque_return(world: &World, def: u32) -> bool {
     let Some(&ret) = inputs.last() else {
         return false;
     };
-    world.tys.kind(ret) == K::Adt && world.kind(world.tys.a(ret)) == DefKind::Opaque
+    world.tys.has_alias_or_opaque(ret) && ty_contains_owned_opaque(world, ret, def)
+}
+
+fn ty_contains_owned_opaque(world: &World, ty: Ty, owner: u32) -> bool {
+    if world.tys.kind(ty) == K::Adt {
+        let d = world.tys.a(ty);
+        if world.kind(d) == DefKind::Opaque
+            && !world.async_fns.contains(&owner)
+            && (world.opaque_owner.get(&d).copied() == Some(owner) || world.def_parent[d as usize] == owner)
+        {
+            return true;
+        }
+    }
+    world.tys.args_of(ty).iter().any(|&a| ty_contains_owned_opaque(world, a, owner))
+}
+
+fn subtree_has_await(src: &Src<'_>, node: u32) -> bool {
+    use nanorust_syntax::N;
+    match src.kind(node) {
+        N::ExprAwait => true,
+        N::ExprClosure | N::ExprAsync | N::ItemFn | N::ItemStruct | N::ItemEnum | N::ItemImpl | N::ItemTrait => false,
+        _ => src.children(node).into_iter().any(|c| subtree_has_await(src, c)),
+    }
+}
+
+fn collect_async_body_nodes(
+    world: &mut World,
+    src: &Src<'_>,
+    t: &Typeck,
+    node: u32,
+    awaits: &mut Vec<crate::world::AsyncAwaitMeta>,
+    extra_slots: &mut Vec<(u32, Ty)>,
+) {
+    use nanorust_syntax::N;
+    let kind = src.kind(node);
+    if matches!(
+        kind,
+        N::ExprClosure | N::ExprAsync | N::ItemFn | N::ItemStruct | N::ItemEnum | N::ItemImpl | N::ItemTrait
+    ) {
+        return;
+    }
+    if kind == N::ExprAwait {
+        if let Some(&inner) = src.children(node).first() {
+            collect_async_body_nodes(world, src, t, inner, awaits, extra_slots);
+            let fut_ty = t.ty(inner);
+            let out_ty = t.ty(node);
+            if !fut_ty.is_none() && !out_ty.is_none() {
+                awaits.push(crate::world::AsyncAwaitMeta {
+                    expr: node,
+                    inner,
+                    fut_ty,
+                    out_ty,
+                });
+            }
+        }
+        return;
+    }
+    let children = src.children(node);
+    if kind == N::ExprFor {
+        let rest: Vec<u32> = children.iter().copied().filter(|c| src.kind(*c) != N::Label).collect();
+        if rest.len() >= 3 && subtree_has_await(src, rest[2]) {
+            let iter_ty = t.ty(rest[1]);
+            if !iter_ty.is_none()
+                && !world.tys.has_param(iter_ty)
+                && let Some((into_iter_ty, _)) = world.for_types(iter_ty)
+            {
+                extra_slots.push((node, into_iter_ty));
+            } else if !iter_ty.is_none() {
+                extra_slots.push((node, iter_ty));
+            }
+        }
+    }
+    if matches!(
+        kind,
+        N::ExprCall | N::ExprMethod | N::ExprBinary | N::ExprTuple | N::ExprArray | N::ExprStruct | N::ExprAssign
+    ) {
+        let mut suffix_has_await = false;
+        let mut need_spill = vec![false; children.len()];
+        for idx in (0..children.len()).rev() {
+            if suffix_has_await {
+                let ck = src.kind(children[idx]);
+                if ck.category() == nanorust_syntax::Category::Expr {
+                    need_spill[idx] = true;
+                }
+            }
+            if subtree_has_await(src, children[idx]) {
+                suffix_has_await = true;
+            }
+        }
+        for (idx, &ch) in children.iter().enumerate() {
+            if need_spill[idx] {
+                let cty = t.ty(ch);
+                if !cty.is_none() {
+                    extra_slots.push((ch, cty));
+                }
+            }
+        }
+    }
+    for ch in children {
+        collect_async_body_nodes(world, src, t, ch, awaits, extra_slots);
+    }
+}
+
+fn populate_async_meta(world: &mut World, items: &Items, checked_map: &[Option<Typeck>]) {
+    let async_defs: Vec<(u32, u32)> = world.async_opaque.iter().map(|(&d, &o)| (d, o)).collect();
+    for (def, opaque_def) in async_defs {
+        let Some(t) = checked_map.get(def as usize).and_then(|o| o.as_ref()) else {
+            continue;
+        };
+        let Some(&file_idx) = items.def_file.get(&def) else {
+            continue;
+        };
+        let src = items.files[file_idx as usize].src();
+        let mut awaits = Vec::new();
+        let mut extra_slots = Vec::new();
+        collect_async_body_nodes(world, &src, t, t.body, &mut awaits, &mut extra_slots);
+        let local_tys: Vec<Ty> = t.locals.iter().map(|l| l.ty).collect();
+        let local_ids: Vec<u32> = (0..t.locals.len() as u32).collect();
+        let output_ty = world.async_output.get(&def).copied().unwrap_or(t.ret);
+        let meta = crate::world::AsyncBodyMeta {
+            owner_def: def,
+            body_node: t.body,
+            param_count: t.params.len(),
+            local_tys,
+            local_ids,
+            awaits,
+            extra_slots,
+            output_ty,
+        };
+        std::sync::Arc::make_mut(&mut world.async_meta).insert(opaque_def, meta);
+    }
+    let closure_count = world.closures.len();
+    for cid in 0..closure_count {
+        let info = world.closures[cid].clone();
+        if info.kind != crate::world::ClosureKind::Async {
+            continue;
+        }
+        let parent_def = info.parent_def;
+        let Some(t) = checked_map.get(parent_def as usize).and_then(|o| o.as_ref()) else {
+            continue;
+        };
+        let Some(&file_idx) = items.def_file.get(&parent_def) else {
+            continue;
+        };
+        let src = items.files[file_idx as usize].src();
+        let mut awaits = Vec::new();
+        let mut extra_slots = Vec::new();
+        collect_async_body_nodes(world, &src, t, info.body, &mut awaits, &mut extra_slots);
+        let body_first = src.first(info.body);
+        let mut local_tys: Vec<Ty> = info.captures.iter().map(|c| c.ty).collect();
+        let mut local_ids: Vec<u32> = info.captures.iter().map(|c| c.local).collect();
+        let cap_count = local_tys.len();
+        for (idx, loc) in t.locals.iter().enumerate() {
+            if loc.node >= body_first && loc.node <= info.body && !local_ids.contains(&(idx as u32)) {
+                local_tys.push(loc.ty);
+                local_ids.push(idx as u32);
+            }
+        }
+        let meta = crate::world::AsyncBodyMeta {
+            owner_def: parent_def,
+            body_node: info.body,
+            param_count: cap_count,
+            local_tys,
+            local_ids,
+            awaits,
+            extra_slots,
+            output_ty: info.ret,
+        };
+        std::sync::Arc::make_mut(&mut world.async_block_meta).insert(cid as u32, meta);
+    }
 }
 
 fn translate_const_val_from_delta(world: &mut World, delta: &WorkerWorldDelta, val: &mut crate::world::ConstVal) {
@@ -3953,6 +4826,163 @@ fn translate_typeck_from_delta(
         }
     }
     ensure_typeck_extern_adts(world, tc);
+}
+
+fn translate_const_val_readonly(base_defs: u32, def_map: &[u32], val: &mut crate::world::ConstVal) {
+    use crate::world::ConstVal;
+    match val {
+        ConstVal::Struct(adt, fields) => {
+            if *adt != NONE && *adt >= base_defs {
+                let rel = (*adt - base_defs) as usize;
+                if rel < def_map.len() {
+                    *adt = def_map[rel];
+                }
+            }
+            for f in fields {
+                translate_const_val_readonly(base_defs, def_map, f);
+            }
+        }
+        ConstVal::Array(elems) | ConstVal::Tuple(elems) => {
+            for e in elems {
+                translate_const_val_readonly(base_defs, def_map, e);
+            }
+        }
+        ConstVal::Repeat(inner, _) | ConstVal::Ref(inner) => {
+            translate_const_val_readonly(base_defs, def_map, inner);
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_typeck_readonly(
+    base_tys: u32,
+    base_defs: u32,
+    base_syms: u32,
+    base_closures: u32,
+    ty_map: &[Ty],
+    def_map: &[u32],
+    sym_map: &[u32],
+    cmap: &[u32],
+    tc: &mut Typeck,
+) {
+    let has_tys = !ty_map.is_empty();
+    let has_defs = !def_map.is_empty();
+    let has_syms = !sym_map.is_empty();
+    let has_closures = !cmap.is_empty();
+    #[inline]
+    fn map_ty(ty: Ty, base_tys: u32, ty_map: &[Ty]) -> Ty {
+        if !ty.is_none() && !ty.is_scratch() && ty.0 >= base_tys {
+            let rel = (ty.0 - base_tys) as usize;
+            if rel < ty_map.len() {
+                return ty_map[rel];
+            }
+        }
+        ty
+    }
+    #[inline]
+    fn map_def(def: u32, base_defs: u32, def_map: &[u32]) -> u32 {
+        if def != NONE && def >= base_defs {
+            let rel = (def - base_defs) as usize;
+            if rel < def_map.len() {
+                return def_map[rel];
+            }
+        }
+        def
+    }
+    #[inline]
+    fn map_sym(sym: u32, base_syms: u32, sym_map: &[u32]) -> u32 {
+        if sym != NONE && sym >= base_syms {
+            let rel = (sym - base_syms) as usize;
+            if rel < sym_map.len() {
+                return sym_map[rel];
+            }
+        }
+        sym
+    }
+    if has_tys {
+        for ty in &mut tc.ty {
+            *ty = map_ty(*ty, base_tys, ty_map);
+        }
+        for ty in &mut tc.args {
+            *ty = map_ty(*ty, base_tys, ty_map);
+        }
+        tc.ret = map_ty(tc.ret, base_tys, ty_map);
+        for adj in &mut tc.adj {
+            if let Coerce::UnsizeDyn(ty) = &mut adj.coerce {
+                *ty = map_ty(*ty, base_tys, ty_map);
+            }
+        }
+    }
+    if has_defs || has_syms || has_closures {
+        for res in &mut tc.res {
+            match res {
+                Res::Def(def) if has_defs && *def >= base_defs => *def = map_def(*def, base_defs, def_map),
+                Res::Closure(cid) if has_closures && *cid >= base_closures => {
+                    *cid = cmap[(*cid - base_closures) as usize];
+                }
+                Res::PrimConst(_, sym) if has_syms && *sym >= base_syms => *sym = map_sym(*sym, base_syms, sym_map),
+                _ => {}
+            }
+        }
+    }
+    if has_tys || has_syms {
+        for local in &mut tc.locals {
+            if has_syms && local.name >= base_syms {
+                local.name = map_sym(local.name, base_syms, sym_map);
+            }
+            if has_tys {
+                local.ty = map_ty(local.ty, base_tys, ty_map);
+            }
+        }
+    }
+    if (has_tys || has_defs) && !tc.iter_chains.is_empty() {
+        for chain in tc.iter_chains.values_mut() {
+            if has_tys {
+                chain.base_iter_ty = map_ty(chain.base_iter_ty, base_tys, ty_map);
+                chain.base_item_ty = map_ty(chain.base_item_ty, base_tys, ty_map);
+                chain.out_item_ty = map_ty(chain.out_item_ty, base_tys, ty_map);
+            }
+            if has_defs {
+                chain.into_iter_def = map_def(chain.into_iter_def, base_defs, def_map);
+            }
+            for stage in &mut chain.stages {
+                match stage {
+                    IterStage::Map(_, ty) | IterStage::Copied(ty) if has_tys => {
+                        *ty = map_ty(*ty, base_tys, ty_map);
+                    }
+                    IterStage::FilterMap(_, ty_a, ty_b) if has_tys => {
+                        *ty_a = map_ty(*ty_a, base_tys, ty_map);
+                        *ty_b = map_ty(*ty_b, base_tys, ty_map);
+                    }
+                    IterStage::Cloned(ty, def) => {
+                        if has_tys {
+                            *ty = map_ty(*ty, base_tys, ty_map);
+                        }
+                        if has_defs {
+                            *def = map_def(*def, base_defs, def_map);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if (has_tys || has_defs) && !tc.body_consts.is_empty() {
+        for (ty, cval) in tc.body_consts.values_mut() {
+            if has_tys {
+                *ty = map_ty(*ty, base_tys, ty_map);
+            }
+            if has_defs {
+                translate_const_val_readonly(base_defs, def_map, cval);
+            }
+        }
+    }
+    if has_defs && !tc.read_defs.is_empty() {
+        for d in &mut tc.read_defs {
+            *d = map_def(*d, base_defs, def_map);
+        }
+    }
 }
 
 fn ensure_typeck_extern_adts(world: &mut World, tc: &Typeck) {
@@ -4139,28 +5169,38 @@ fn const_data_hash(align: u32, bytes: &[u8], relocs: &[nanorust_ir::Reloc]) -> u
 fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
     let func_count = module.funcs.len();
     let mut ref_pool: Vec<u32> = Vec::new();
+    let mut fn_ref_pool: Vec<u32> = Vec::new();
     let mut func_ref_ranges: Vec<(u32, u32)> = Vec::new();
+    let mut fn_ref_ranges: Vec<(u32, u32)> = Vec::new();
     let func_map: Option<Vec<FuncId>> = if func_count > 0 {
         let mut used_func = vec![false; func_count];
         let mut raw_ranges: Vec<(u32, u32)> = vec![(0, 0); func_count];
+        let mut raw_fn_ranges: Vec<(u32, u32)> = vec![(0, 0); func_count];
         let scan_workers = crate::pool::workers_for(func_count, 64);
         if scan_workers <= 1 {
-            ref_pool.reserve(func_count * 16);
+            ref_pool.reserve(func_count * 6);
+            fn_ref_pool.reserve(func_count * 10);
             for (idx, func) in module.funcs.iter().enumerate() {
                 if let Some(body) = &func.body {
                     used_func[idx] = true;
                     let start = ref_pool.len() as u32;
+                    let fstart = fn_ref_pool.len() as u32;
                     for (ii, inst) in body.insts.iter().enumerate() {
                         match inst {
                             InstData::FuncAddr { func } => {
                                 used_func[func.index()] = true;
-                                ref_pool.push(ii as u32);
+                                fn_ref_pool.push(ii as u32);
                             }
                             InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => {
-                                if let Callee::Direct(func) = callee {
-                                    used_func[func.index()] = true;
+                                match callee {
+                                    Callee::Direct(func) => {
+                                        used_func[func.index()] = true;
+                                        fn_ref_pool.push(ii as u32);
+                                    }
+                                    Callee::Indirect(_) => {
+                                        ref_pool.push(ii as u32);
+                                    }
                                 }
-                                ref_pool.push(ii as u32);
                             }
                             InstData::DataAddr { .. } | InstData::TlsAddr { .. } => {
                                 ref_pool.push(ii as u32);
@@ -4169,52 +5209,76 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
                         }
                     }
                     raw_ranges[idx] = (start, ref_pool.len() as u32);
+                    raw_fn_ranges[idx] = (fstart, fn_ref_pool.len() as u32);
                 }
             }
         } else {
             let funcs_ref = &module.funcs;
             let next = AtomicUsize::new(0);
-            type ScanPart = (Vec<u8>, Vec<u32>, Vec<(usize, u32, u32)>);
+            type ScanPart = (Vec<u8>, Vec<u32>, Vec<(usize, u32, u32)>, Vec<u32>, Vec<(usize, u32, u32)>);
             let mut parts: Vec<ScanPart> = (0..scan_workers)
-                .map(|_| (vec![0u8; func_count], Vec::with_capacity(4096), Vec::new()))
+                .map(|_| {
+                    (
+                        vec![0u8; func_count],
+                        Vec::with_capacity(2048),
+                        Vec::new(),
+                        Vec::with_capacity(4096),
+                        Vec::new(),
+                    )
+                })
                 .collect();
-            crate::pool::run_workers_mut(&mut parts, |_, (local_used, local_pool, local_ranges)| {
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= func_count {
-                        break;
-                    }
-                    if let Some(body) = &funcs_ref.raw[idx].body {
-                        local_used[idx] = 1;
-                        let start = local_pool.len() as u32;
-                        for (ii, inst) in body.insts.iter().enumerate() {
-                            match inst {
-                                InstData::FuncAddr { func } => {
-                                    local_used[func.index()] = 1;
-                                    local_pool.push(ii as u32);
-                                }
-                                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => {
-                                    if let Callee::Direct(func) = callee {
+            crate::pool::run_workers_mut(
+                &mut parts,
+                |_, (local_used, local_pool, local_ranges, local_fpool, local_franges)| {
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= func_count {
+                            break;
+                        }
+                        if let Some(body) = &funcs_ref.raw[idx].body {
+                            local_used[idx] = 1;
+                            let start = local_pool.len() as u32;
+                            let fstart = local_fpool.len() as u32;
+                            for (ii, inst) in body.insts.iter().enumerate() {
+                                match inst {
+                                    InstData::FuncAddr { func } => {
                                         local_used[func.index()] = 1;
+                                        local_fpool.push(ii as u32);
                                     }
-                                    local_pool.push(ii as u32);
+                                    InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => {
+                                        match callee {
+                                            Callee::Direct(func) => {
+                                                local_used[func.index()] = 1;
+                                                local_fpool.push(ii as u32);
+                                            }
+                                            Callee::Indirect(_) => {
+                                                local_pool.push(ii as u32);
+                                            }
+                                        }
+                                    }
+                                    InstData::DataAddr { .. } | InstData::TlsAddr { .. } => {
+                                        local_pool.push(ii as u32);
+                                    }
+                                    _ => {}
                                 }
-                                InstData::DataAddr { .. } | InstData::TlsAddr { .. } => {
-                                    local_pool.push(ii as u32);
-                                }
-                                _ => {}
+                            }
+                            let end = local_pool.len() as u32;
+                            if end > start {
+                                local_ranges.push((idx, start, end));
+                            }
+                            let fend = local_fpool.len() as u32;
+                            if fend > fstart {
+                                local_franges.push((idx, fstart, fend));
                             }
                         }
-                        let end = local_pool.len() as u32;
-                        if end > start {
-                            local_ranges.push((idx, start, end));
-                        }
                     }
-                }
-            });
-            let total_refs: usize = parts.iter().map(|(_, p, _)| p.len()).sum();
+                },
+            );
+            let total_refs: usize = parts.iter().map(|(_, p, _, _, _)| p.len()).sum();
+            let total_frefs: usize = parts.iter().map(|(_, _, _, fp, _)| fp.len()).sum();
             ref_pool.reserve(total_refs);
-            for (local_used, local_pool, local_ranges) in parts {
+            fn_ref_pool.reserve(total_frefs);
+            for (local_used, local_pool, local_ranges, local_fpool, local_franges) in parts {
                 for (i, &u) in local_used.iter().enumerate() {
                     if u != 0 {
                         used_func[i] = true;
@@ -4224,6 +5288,11 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
                 ref_pool.extend_from_slice(&local_pool);
                 for (idx, s, e) in local_ranges {
                     raw_ranges[idx] = (base + s, base + e);
+                }
+                let fbase = fn_ref_pool.len() as u32;
+                fn_ref_pool.extend_from_slice(&local_fpool);
+                for (idx, s, e) in local_franges {
+                    raw_fn_ranges[idx] = (fbase + s, fbase + e);
                 }
             }
         }
@@ -4249,13 +5318,84 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
         }
         let mut old_funcs: Vec<Option<nanorust_ir::Function>> = std::mem::take(&mut module.funcs).into_iter().map(Some).collect();
         func_ref_ranges.reserve(func_order.len());
+        fn_ref_ranges.reserve(func_order.len());
         module.funcs = func_order
             .into_iter()
             .map(|old_idx| {
                 func_ref_ranges.push(raw_ranges[old_idx]);
+                fn_ref_ranges.push(raw_fn_ranges[old_idx]);
                 old_funcs[old_idx].take().expect("canonical func")
             })
             .collect();
+        let remap_workers = crate::pool::workers_for(module.funcs.len(), 64);
+        if remap_workers >= 2 {
+            let chunk = module.funcs.len().div_ceil(remap_workers);
+            let mut chunks: Vec<(usize, &mut [nanorust_ir::Function])> = module
+                .funcs
+                .raw
+                .chunks_mut(chunk)
+                .enumerate()
+                .map(|(ci, slice)| (ci * chunk, slice))
+                .collect();
+            let fmap_ref: &[FuncId] = &fmap;
+            let fn_pool_ref: &[u32] = &fn_ref_pool;
+            let fn_ranges_ref: &[(u32, u32)] = &fn_ref_ranges;
+            crate::pool::run_workers_mut(&mut chunks, |_, (base, slice)| {
+                for (off, func) in slice.iter_mut().enumerate() {
+                    let (rs, re) = fn_ranges_ref[*base + off];
+                    if rs == re {
+                        continue;
+                    }
+                    if let Some(body) = &mut func.body {
+                        for &ii in &fn_pool_ref[rs as usize..re as usize] {
+                            match &mut body.insts.raw[ii as usize] {
+                                InstData::FuncAddr { func } => *func = fmap_ref[func.index()],
+                                InstData::Call {
+                                    callee: Callee::Direct(func),
+                                    ..
+                                }
+                                | InstData::TailCall {
+                                    callee: Callee::Direct(func),
+                                    ..
+                                }
+                                | InstData::Invoke {
+                                    callee: Callee::Direct(func),
+                                    ..
+                                } => *func = fmap_ref[func.index()],
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
+            for (fidx, func) in module.funcs.iter_mut().enumerate() {
+                let (rs, re) = fn_ref_ranges[fidx];
+                if rs == re {
+                    continue;
+                }
+                if let Some(body) = &mut func.body {
+                    for &ii in &fn_ref_pool[rs as usize..re as usize] {
+                        match &mut body.insts.raw[ii as usize] {
+                            InstData::FuncAddr { func } => *func = fmap[func.index()],
+                            InstData::Call {
+                                callee: Callee::Direct(func),
+                                ..
+                            }
+                            | InstData::TailCall {
+                                callee: Callee::Direct(func),
+                                ..
+                            }
+                            | InstData::Invoke {
+                                callee: Callee::Direct(func),
+                                ..
+                            } => *func = fmap[func.index()],
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         for data in &mut module.datas {
             if let Some(DataInit::Bytes { relocs, .. }) = &mut data.init {
                 for reloc in relocs {
@@ -4487,41 +5627,43 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
     }
 
     for (fidx, func) in module.funcs.iter_mut().enumerate() {
+        let (rs, re) = func_ref_ranges[fidx];
+        if rs == re {
+            continue;
+        }
         if let Some(body) = &mut func.body {
-            let (rs, re) = func_ref_ranges[fidx];
             for &ii in &ref_pool[rs as usize..re as usize] {
                 match &mut body.insts.raw[ii as usize] {
-                    InstData::FuncAddr { func } => {
-                        if let Some(ref fmap) = func_map {
-                            *func = fmap[func.index()];
-                        }
+                    InstData::Call {
+                        callee: Callee::Indirect(sig),
+                        ..
                     }
-                    InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
-                        Callee::Direct(func) => {
-                            if let Some(ref fmap) = func_map {
-                                *func = fmap[func.index()];
-                            }
-                        }
-                        Callee::Indirect(sig) => {
-                            let old_idx = sig.index();
-                            let new_sig = if let Some(mapped) = sig_map[old_idx] {
-                                mapped
+                    | InstData::TailCall {
+                        callee: Callee::Indirect(sig),
+                        ..
+                    }
+                    | InstData::Invoke {
+                        callee: Callee::Indirect(sig),
+                        ..
+                    } => {
+                        let old_idx = sig.index();
+                        let new_sig = if let Some(mapped) = sig_map[old_idx] {
+                            mapped
+                        } else {
+                            let id = if let Some(&existing) = sig_dedup.get(&old_sigs.raw[old_idx]) {
+                                existing
                             } else {
-                                let id = if let Some(&existing) = sig_dedup.get(&old_sigs[SigId::new(old_idx)]) {
-                                    existing
-                                } else {
-                                    let s = old_sigs[SigId::new(old_idx)].clone();
-                                    let id = SigId::new(new_sigs.len());
-                                    new_sigs.push(s.clone());
-                                    sig_dedup.insert(s, id);
-                                    id
-                                };
-                                sig_map[old_idx] = Some(id);
+                                let s = old_sigs[SigId::new(old_idx)].clone();
+                                let id = SigId::new(new_sigs.len());
+                                new_sigs.push(s.clone());
+                                sig_dedup.insert(s, id);
                                 id
                             };
-                            *sig = new_sig;
-                        }
-                    },
+                            sig_map[old_idx] = Some(id);
+                            id
+                        };
+                        *sig = new_sig;
+                    }
                     InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
                         *data = visit_data(
                             data.index(),
@@ -4587,6 +5729,7 @@ struct WorkerClosureEmission {
     key_ty: Ty,
     symbol: String,
     func: FuncId,
+    linkage: Linkage,
     sig: Signature,
     args: Vec<Pass>,
     ret: Pass,
@@ -4610,6 +5753,7 @@ struct WorkerMonoReq {
 
 struct WorkerWaveDelta {
     instance_id: u64,
+    initial_func_map: Option<Vec<FuncId>>,
     new_sigs: Vec<Signature>,
     new_funcs: Vec<(String, Signature, Visibility)>,
     new_datas: Vec<nanorust_ir::Data>,
@@ -4618,16 +5762,29 @@ struct WorkerWaveDelta {
     closures: Vec<WorkerClosureEmission>,
     local_helpers: Vec<(String, FuncId, Body)>,
     mono_reqs: Vec<WorkerMonoReq>,
-    delta: Option<WorkerWorldDelta>,
+    delta_slice: Option<WorkerWorldDelta>,
     unresolved_extern_calls: usize,
     unresolved_extern_counts: BTreeMap<String, usize>,
 }
 
-#[derive(Default)]
 struct WorkerIdMap {
     func_map: IndexVec<FuncId, FuncId>,
     data_map: IndexVec<DataId, DataId>,
     sig_map: IndexVec<SigId, SigId>,
+    world_delta: WorkerWorldDelta,
+    ty_memo: Vec<Ty>,
+}
+
+impl WorkerIdMap {
+    fn new(base_tys: u32, base_defs: u32, base_dyns: u32, base_syms: u32) -> Self {
+        Self {
+            func_map: IndexVec::new(),
+            data_map: IndexVec::new(),
+            sig_map: IndexVec::new(),
+            world_delta: WorkerWorldDelta::empty(base_tys, base_defs, base_dyns, base_syms),
+            ty_memo: Vec::new(),
+        }
+    }
 }
 
 struct ModuleMergeState {
@@ -4701,7 +5858,7 @@ fn seed_worker_ctx(
     paths: &[String],
     file_line_starts: &std::sync::Arc<Vec<Vec<u32>>>,
     crate_name: &str,
-) -> Ctx {
+) -> (Ctx, Vec<FuncId>) {
     let mut ctx = Ctx::new(paths.to_vec());
     ctx.file_line_starts = std::sync::Arc::clone(file_line_starts);
     ctx.allow_cold_mono = true;
@@ -4710,8 +5867,13 @@ fn seed_worker_ctx(
     module.funcs.reserve(decls.len());
     ctx.fns.reserve(decls.len());
     ctx.fn_by_name.reserve(decls.len());
+    let mut func_map = Vec::with_capacity(decls.len());
     for entry in decls {
+        let before = module.funcs.len();
         let func = ctx.get_or_declare_func(module, &entry.symbol, entry.abi.sig.clone(), Linkage::Import, Visibility::Default);
+        if module.funcs.len() > before {
+            func_map.push(entry.abi.func);
+        }
         let abi = if func == entry.abi.func {
             std::sync::Arc::clone(&entry.abi)
         } else {
@@ -4727,26 +5889,21 @@ fn seed_worker_ctx(
         };
         ctx.fns.insert(entry.def, abi);
     }
-    ctx
+    (ctx, func_map)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_worker_wave_delta(
-    instance_id: u64,
-    world: &World,
-    module: &mut Module,
-    ctx: &mut Ctx,
-    results: Vec<WorkerJobResult>,
-    prev_sigs: &mut usize,
-    prev_funcs: &mut usize,
-    prev_datas: &mut usize,
-    prev_mono: &mut usize,
-    seen_closures: &mut FastMap<String, ()>,
-    prev_unresolved: &mut usize,
-    base_tys: u32,
-    base_defs: u32,
-    base_dyns: u32,
-) -> WorkerWaveDelta {
+fn collect_worker_wave_delta(sess: &mut LowerWorkerSession, results: Vec<WorkerJobResult>) -> WorkerWaveDelta {
+    let instance_id = sess.instance_id;
+    let initial_func_map = sess.initial_func_map.take();
+    let world = &sess.w_world;
+    let module = &mut sess.w_module;
+    let ctx = &mut sess.w_ctx;
+    let prev_sigs = &mut sess.prev_sigs;
+    let prev_funcs = &mut sess.prev_funcs;
+    let prev_datas = &mut sess.prev_datas;
+    let prev_mono = &mut sess.prev_mono;
+    let seen_closures = &mut sess.seen_closures;
+    let prev_unresolved = &mut sess.prev_unresolved;
     let new_sigs = module.sigs.raw[*prev_sigs..].to_vec();
     *prev_sigs = module.sigs.len();
     let new_funcs: Vec<(String, Signature, Visibility)> = module.funcs.raw[*prev_funcs..]
@@ -4782,6 +5939,7 @@ fn collect_worker_wave_delta(
             if seen_closures.contains_key(&sym) {
                 continue;
             }
+            let linkage = module.funcs[abi.func].linkage;
             if let Some(body) = module.funcs[abi.func].body.take() {
                 seen_closures.insert(sym.clone(), ());
                 closures.push(WorkerClosureEmission {
@@ -4789,6 +5947,7 @@ fn collect_worker_wave_delta(
                     key_ty,
                     symbol: sym,
                     func: abi.func,
+                    linkage,
                     sig: abi.sig.clone(),
                     args: abi.args.clone(),
                     ret: abi.ret,
@@ -4826,8 +5985,17 @@ fn collect_worker_wave_delta(
         });
     }
     *prev_mono = ctx.mono_queue.len();
-    let delta = if !closures.is_empty() || !mono_reqs.is_empty() {
-        Some(world.extract_delta(base_tys, base_defs, base_dyns))
+    let cur_tys = world.tys.len() as u32;
+    let cur_defs = world.def_kind.len() as u32;
+    let cur_dyns = world.ext.dyn_hashes.len() as u32;
+    let cur_syms = world.syms.len() as u32;
+    let delta_slice = if cur_tys > sess.prev_tys || cur_defs > sess.prev_defs || cur_dyns > sess.prev_dyns || cur_syms > sess.prev_syms {
+        let s = world.extract_delta_slice(sess.prev_tys, sess.prev_defs, sess.prev_dyns, sess.prev_syms);
+        sess.prev_tys = cur_tys;
+        sess.prev_defs = cur_defs;
+        sess.prev_dyns = cur_dyns;
+        sess.prev_syms = cur_syms;
+        Some(s)
     } else {
         None
     };
@@ -4836,6 +6004,7 @@ fn collect_worker_wave_delta(
     let unresolved_extern_counts = std::mem::take(&mut ctx.unresolved_extern_counts);
     WorkerWaveDelta {
         instance_id,
+        initial_func_map,
         new_sigs,
         new_funcs,
         new_datas,
@@ -4844,7 +6013,7 @@ fn collect_worker_wave_delta(
         closures,
         local_helpers,
         mono_reqs,
-        delta,
+        delta_slice,
         unresolved_extern_calls,
         unresolved_extern_counts,
     }
@@ -4873,6 +6042,7 @@ fn remap_body_ids(
 fn merge_wave_deltas(
     mut deltas: Vec<WorkerWaveDelta>,
     total_jobs: usize,
+    snap_base: (u32, u32, u32, u32),
     worker_maps: &mut FastMap<u64, WorkerIdMap>,
     world: &mut World,
     items: &Items,
@@ -4897,7 +6067,19 @@ fn merge_wave_deltas(
         for (sym, pc) in std::mem::take(&mut wd.precompiled) {
             ctx.precompiled.entry(sym).or_insert(pc);
         }
-        let maps = worker_maps.entry(wd.instance_id).or_default();
+        let maps = worker_maps
+            .entry(wd.instance_id)
+            .or_insert_with(|| WorkerIdMap::new(snap_base.0, snap_base.1, snap_base.2, snap_base.3));
+        if let Some(init_fmap) = wd.initial_func_map.take() {
+            maps.func_map = IndexVec::from_raw(init_fmap);
+        }
+        if let Some(slice) = wd.delta_slice.take() {
+            maps.world_delta.append(slice);
+            let dlen = maps.world_delta.kind.len();
+            if maps.ty_memo.len() < dlen {
+                maps.ty_memo.resize(dlen, Ty::NONE);
+            }
+        }
         for sig in wd.new_sigs.drain(..) {
             maps.sig_map.push(module.add_sig(sig));
         }
@@ -4967,6 +6149,39 @@ fn merge_wave_deltas(
         }
     }
 
+    if deltas.len() >= 2 && total_jobs >= 8 {
+        let maps_ref: &FastMap<u64, WorkerIdMap> = worker_maps;
+        crate::pool::run_workers_mut(&mut deltas, |_, wd| {
+            let maps = &maps_ref[&wd.instance_id];
+            for job in &mut wd.results {
+                if let Ok(body) = &mut job.outcome {
+                    remap_body_ids(body, &maps.func_map, &maps.data_map, &maps.sig_map);
+                }
+            }
+            for cl in &mut wd.closures {
+                remap_body_ids(&mut cl.body, &maps.func_map, &maps.data_map, &maps.sig_map);
+            }
+            for (_, _, body) in &mut wd.local_helpers {
+                remap_body_ids(body, &maps.func_map, &maps.data_map, &maps.sig_map);
+            }
+        });
+    } else {
+        for wd in &mut deltas {
+            let maps = &worker_maps[&wd.instance_id];
+            for job in &mut wd.results {
+                if let Ok(body) = &mut job.outcome {
+                    remap_body_ids(body, &maps.func_map, &maps.data_map, &maps.sig_map);
+                }
+            }
+            for cl in &mut wd.closures {
+                remap_body_ids(&mut cl.body, &maps.func_map, &maps.data_map, &maps.sig_map);
+            }
+            for (_, _, body) in &mut wd.local_helpers {
+                remap_body_ids(body, &maps.func_map, &maps.data_map, &maps.sig_map);
+            }
+        }
+    }
+
     let mut slots: Vec<Option<(usize, usize)>> = (0..total_jobs).map(|_| None).collect();
     for (wi, wd) in deltas.iter().enumerate() {
         for (ji, job) in wd.results.iter().enumerate() {
@@ -4982,13 +6197,13 @@ fn merge_wave_deltas(
         let _ = &job.symbol;
         let main_func = maps.func_map[job.func];
         match std::mem::replace(&mut job.outcome, Err(Error::Missing(String::new()))) {
-            Ok(mut body) => {
-                remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
-                module.funcs[main_func].linkage = if def < local_defs_end && !world.ext.def_src.contains_key(&def) {
-                    Linkage::Export
-                } else {
-                    Linkage::Local
-                };
+            Ok(body) => {
+                module.funcs[main_func].linkage =
+                    if (def < local_defs_end && !world.ext.def_src.contains_key(&def)) || world.extern_symbols.contains_key(&def) {
+                        Linkage::Export
+                    } else {
+                        Linkage::Local
+                    };
                 module.funcs[main_func].body = Some(body);
                 to_verify.push((main_func, def, verify_kind));
             }
@@ -5009,26 +6224,21 @@ fn merge_wave_deltas(
         }
     }
     flat_closures.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut memos: Vec<Vec<Ty>> = deltas
-        .iter()
-        .map(|wd| vec![Ty::NONE; wd.delta.as_ref().map_or(0, |d| d.kind.len())])
-        .collect();
     for (cid, sym, wi, ci) in flat_closures {
         if merged_closures.contains_key(&sym) {
             continue;
         }
-        let maps = &worker_maps[&deltas[wi].instance_id];
+        let maps = worker_maps.get_mut(&deltas[wi].instance_id).expect("worker maps");
         let raw_key_ty = deltas[wi].closures[ci].key_ty;
-        let key_ty = if let Some(ref wdelta) = deltas[wi].delta {
-            world.translate_ty_from_delta(wdelta, raw_key_ty, &mut memos[wi])
-        } else {
-            raw_key_ty
-        };
+        let key_ty = world.translate_ty_from_delta(&maps.world_delta, raw_key_ty, &mut maps.ty_memo);
         let cl = &mut deltas[wi].closures[ci];
         let main_func = maps.func_map[cl.func];
-        let mut body = std::mem::take(&mut cl.body);
-        remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
-        module.funcs[main_func].linkage = Linkage::Local;
+        let body = std::mem::take(&mut cl.body);
+        module.funcs[main_func].linkage = if cl.linkage == Linkage::Export {
+            Linkage::Export
+        } else {
+            Linkage::Local
+        };
         module.funcs[main_func].body = Some(body);
         merged_closures.insert(sym.clone(), main_func);
         ctx.closure_fns.insert(
@@ -5069,27 +6279,23 @@ fn merge_wave_deltas(
         let (_, fid, body) = &mut deltas[wi].local_helpers[hi];
         let main_func = maps.func_map[*fid];
         if module.funcs[main_func].body.is_none() {
-            let mut body = std::mem::take(body);
-            remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
+            let body = std::mem::take(body);
             module.funcs[main_func].linkage = Linkage::Local;
             module.funcs[main_func].body = Some(body);
         }
     }
 
     let mut translated_monos: Vec<(u32, String, Vec<Ty>, WorkerMonoReq)> = Vec::new();
-    for (wi, wd) in deltas.into_iter().enumerate() {
-        let memo = &mut memos[wi];
+    for wd in deltas {
+        let maps = worker_maps.get_mut(&wd.instance_id).expect("worker maps");
+        let wdelta = &maps.world_delta;
+        let memo = &mut maps.ty_memo;
         for req in wd.mono_reqs {
             let mut subst = Vec::with_capacity(req.subst.len());
             for &ty in &req.subst {
-                if let Some(ref wdelta) = wd.delta {
-                    subst.push(world.translate_ty_from_delta(wdelta, ty, memo));
-                } else {
-                    subst.push(ty);
-                }
+                subst.push(world.translate_ty_from_delta(wdelta, ty, memo));
             }
-            let def = if let Some(ref wdelta) = wd.delta
-                && req.def >= wdelta.base_defs
+            let def = if req.def >= wdelta.base_defs
                 && let Some(&hash) = wdelta.new_def_hashes.get(&req.def)
             {
                 world.def_for_hash(hash).unwrap_or(req.def)
@@ -5140,6 +6346,7 @@ pub fn emit_nrx_record(program: &mut ColdProgram, crate_name: &str) -> Vec<u8> {
 }
 
 pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &mut Vec<u8>) {
+    program.world.skip_nrx_meta = false;
     program.world.sync_nrx_meta();
     let local_defs_end = program.world.def_kind.len() as u32;
     crate::collect::materialize_pub_reexports(&mut program.world, &program.items, local_defs_end);
@@ -5917,8 +7124,10 @@ fn bridge_external_rlib_crates(
     }
 }
 
-fn ensure_dep_derives(sf: SourceFile, cfg: Option<&[(String, Option<String>)]>) -> SourceFile {
-    if !sf.source.contains("#[derive") && !sf.source.contains("derive(") {
+fn ensure_dep_derives(sf: SourceFile, overflow_checks: bool, cfg: Option<&[(String, Option<String>)]>) -> SourceFile {
+    if (!sf.source.contains("#[derive") && !sf.source.contains("derive("))
+        || has_source_expanded(&sf.source, overflow_checks, cfg.map_or(0, |c| c.len()))
+    {
         return sf;
     }
     let Some(derived) = crate::derive::synthesize(&sf.source, &sf.file, cfg) else {
@@ -6094,11 +7303,17 @@ fn eval_missing_consts_and_statics(
     to_verify: &mut Vec<(FuncId, u32, u8)>,
     lowered: &mut usize,
     local_defs_end: u32,
+    reachable_consts: Option<&FastSet<u32>>,
 ) {
     use nanorust_syntax::N;
     let mut pending_const_fns: Vec<(u32, u32)> = Vec::new();
     for def in 0..local_defs_end {
-        if !matches!(world.kind(def), DefKind::Const | DefKind::AssocConst | DefKind::Static) {
+        if world.ext.def_src.contains_key(&def) || !matches!(world.kind(def), DefKind::Const | DefKind::AssocConst | DefKind::Static) {
+            continue;
+        }
+        if let Some(rc) = reachable_consts
+            && !rc.contains(&def)
+        {
             continue;
         }
         if world.const_values.contains_key(&def) {
@@ -6756,6 +7971,15 @@ pub(crate) fn mark_source_expanded(source: &str, overflow_checks: bool, cfg_len:
     }
 }
 
+fn has_source_expanded(source: &str, overflow_checks: bool, cfg_len: usize) -> bool {
+    let key = source_expand_key(source, overflow_checks, cfg_len);
+    if let Ok(set) = expanded_sources().lock() {
+        set.contains(&key)
+    } else {
+        false
+    }
+}
+
 pub(crate) fn take_source_expanded(source: &str, overflow_checks: bool, cfg_len: usize) -> bool {
     let key = source_expand_key(source, overflow_checks, cfg_len);
     if let Ok(mut set) = expanded_sources().lock() {
@@ -7237,4 +8461,2921 @@ fn export_ty(world: &World, builder: &mut ExportBuilder, def_map: &[u32], erased
     };
     memo.insert(ty, id);
     id
+}
+
+fn ws_link_symbol_name(src: &Src<'_>, node: u32, rust_name: &str) -> String {
+    use nanorust_syntax::{N, T};
+    for child in src.children(node) {
+        if src.kind(child) != N::Attr {
+            continue;
+        }
+        let lo = src.lo(child);
+        let hi = src.hi(child);
+        for t in lo..hi {
+            if src.tok(t) == T::Ident
+                && src.text(t) == "link_name"
+                && t + 2 < hi
+                && src.tok(t + 1) == T::Eq
+                && matches!(src.tok(t + 2), T::Str | T::RawStr)
+                && let Some(val) = nanorust_syntax::builtin::unescape(src.text(t + 2))
+            {
+                return val;
+            }
+        }
+    }
+    rust_name.to_string()
+}
+
+fn collect_ws_dep_body_items(world: &mut World, items: &mut Items, start_body_idx: usize) {
+    use nanorust_syntax::{N, T};
+    let initial: Vec<u32> = items.bodies[start_body_idx..].to_vec();
+    for enclosing_def in initial {
+        if world.ext.def_src.contains_key(&enclosing_def) {
+            continue;
+        }
+        let Some(&file) = items.def_file.get(&enclosing_def) else {
+            continue;
+        };
+        let fn_node = world.def_node[enclosing_def as usize];
+        if fn_node == NONE {
+            continue;
+        }
+        let mut module = world.def_parent[enclosing_def as usize];
+        while module != NONE && !matches!(world.kind(module), DefKind::Mod | DefKind::Crate) {
+            module = world.def_parent[module as usize];
+        }
+        if module == NONE {
+            module = 0;
+        }
+        let found: Vec<(u32, N, Option<String>)> = {
+            let src = items.files[file as usize].src();
+            let first_fn = src.ast.first_descendant(fn_node);
+            let mut scan = fn_node;
+            let mut body = None;
+            while scan > first_fn {
+                scan -= 1;
+                if src.kind(scan) == N::Block {
+                    body = Some(scan);
+                    break;
+                }
+                scan = src.ast.first_descendant(scan);
+            }
+            let Some(body) = body else {
+                continue;
+            };
+            let body_first = src.ast.first_descendant(body) as usize;
+            if !src.ast.kind[body_first..body as usize].iter().any(|&k| {
+                matches!(
+                    k,
+                    N::ItemStruct
+                        | N::ItemEnum
+                        | N::ItemUnion
+                        | N::ItemImpl
+                        | N::ItemFn
+                        | N::ItemStatic
+                        | N::ItemConst
+                        | N::ItemType
+                        | N::ItemExternBlock
+                        | N::ItemUse
+                )
+            }) {
+                continue;
+            }
+            let mut stack = Vec::with_capacity(64);
+            stack.push(body);
+            let mut out = Vec::new();
+            while let Some(cur) = stack.pop() {
+                for child in src.children(cur) {
+                    let ck = src.kind(child);
+                    match ck {
+                        N::ItemStruct
+                        | N::ItemEnum
+                        | N::ItemUnion
+                        | N::ItemImpl
+                        | N::ItemFn
+                        | N::ItemStatic
+                        | N::ItemConst
+                        | N::ItemType
+                        | N::ItemExternBlock => {
+                            if crate::collect::cfg_off(&src, items.cfg.as_deref(), child) {
+                                continue;
+                            }
+                            let kw = match ck {
+                                N::ItemStruct => Some(T::KwStruct),
+                                N::ItemEnum => Some(T::KwEnum),
+                                N::ItemFn => Some(T::KwFn),
+                                N::ItemStatic => Some(T::KwStatic),
+                                N::ItemConst => Some(T::KwConst),
+                                N::ItemType => Some(T::KwType),
+                                _ => None,
+                            };
+                            let name = if ck == N::ItemUnion {
+                                (src.lo(child)..src.hi(child))
+                                    .find(|&t| src.tok(t) == T::Ident && src.text(t) == "union")
+                                    .and_then(|t| (t + 1..src.hi(child)).find(|&u| src.tok(u).is_ident_like()))
+                                    .map(|tok| src.ident(tok).to_string())
+                            } else {
+                                kw.and_then(|k| src.keyword_ident(child, k)).map(|tok| src.ident(tok).to_string())
+                            };
+                            out.push((child, ck, name));
+                        }
+                        N::ItemUse => {
+                            if !crate::collect::cfg_off(&src, items.cfg.as_deref(), child) {
+                                out.push((child, ck, None));
+                            }
+                        }
+                        N::ItemTrait | N::ItemMod | N::ItemMacroRules | N::ItemMacro => {}
+                        _ => {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let mut scope: Vec<(u32, u32, bool)> = Vec::new();
+        let mut collected_defs: Vec<u32> = Vec::new();
+        let mut body_uses: Vec<u32> = Vec::new();
+        for (node, kind, name_opt) in found {
+            match kind {
+                N::ItemStruct | N::ItemEnum | N::ItemUnion => {
+                    let Some(name_str) = name_opt else { continue };
+                    let name = world.syms.intern(&name_str);
+                    let def_kind = match kind {
+                        N::ItemStruct => DefKind::Struct,
+                        N::ItemEnum => DefKind::Enum,
+                        _ => DefKind::Union,
+                    };
+                    let def = world.add_def(def_kind, name, module, node);
+                    items.def_file.insert(def, file);
+                    if kind == N::ItemStruct {
+                        let src = items.files[file as usize].src();
+                        let tuple_like = src.children(node).iter().any(|c| src.kind(*c) == N::TupleField);
+                        let unit = !src
+                            .children(node)
+                            .iter()
+                            .any(|c| matches!(src.kind(*c), N::TupleField | N::NamedField))
+                            && !src.has_token(node, T::OpenBrace, 64);
+                        if tuple_like || unit {
+                            world.def_ctor_fn.set(def, tuple_like);
+                            scope.push((name, def, false));
+                        }
+                    }
+                    if kind == N::ItemEnum {
+                        let variants: Vec<(u32, String, bool)> = {
+                            let src = items.files[file as usize].src();
+                            src.children(node)
+                                .into_iter()
+                                .filter(|c| src.kind(*c) == N::Variant && !crate::collect::cfg_off(&src, items.cfg.as_deref(), *c))
+                                .filter_map(|v| {
+                                    let tok = src.first_ident(v)?;
+                                    let tuple_like = src.children(v).iter().any(|c| src.kind(*c) == N::TupleField);
+                                    Some((v, src.ident(tok).to_string(), tuple_like))
+                                })
+                                .collect()
+                        };
+                        for (vnode, vname, tuple_like) in variants {
+                            let vsym = world.syms.intern(&vname);
+                            let vdef = world.add_def(DefKind::Variant, vsym, def, vnode);
+                            items.def_file.insert(vdef, file);
+                            world.def_ctor_fn.set(vdef, tuple_like);
+                            let vidx = world.def_variants[def as usize].len() as u32;
+                            world.def_variants[def as usize].push(vdef);
+                            world.def_variant_idx.insert(vdef, vidx);
+                        }
+                    }
+                    items.body_item_defs.insert(node, def);
+                    scope.push((name, def, true));
+                    collected_defs.push(def);
+                    items.pending.push((def, file));
+                }
+                N::ItemFn => {
+                    let Some(name_str) = name_opt else { continue };
+                    let name = world.syms.intern(&name_str);
+                    let def = world.add_def(DefKind::Fn, name, enclosing_def, node);
+                    items.def_file.insert(def, file);
+                    items.body_item_defs.insert(node, def);
+                    scope.push((name, def, false));
+                    collected_defs.push(def);
+                    items.pending.push((def, file));
+                    items.bodies.push(def);
+                }
+                N::ItemStatic => {
+                    let Some(name_str) = name_opt else { continue };
+                    let name = world.syms.intern(&name_str);
+                    let def = world.add_def(DefKind::Static, name, enclosing_def, node);
+                    items.def_file.insert(def, file);
+                    items.body_item_defs.insert(node, def);
+                    scope.push((name, def, false));
+                    collected_defs.push(def);
+                    items.pending.push((def, file));
+                }
+                N::ItemImpl => {
+                    let index = items.impl_counts.entry(module).or_default();
+                    let sym = world.syms.intern(&format!("{{impl#{index}}}"));
+                    *index += 1;
+                    let def = world.add_def(DefKind::Impl, sym, module, node);
+                    items.def_file.insert(def, file);
+                    collected_defs.push(def);
+                    items.pending.push((def, file));
+                    let members: Vec<(u32, N, Option<String>)> = {
+                        let src = items.files[file as usize].src();
+                        src.children(node)
+                            .into_iter()
+                            .filter(|c| matches!(src.kind(*c), N::ItemFn | N::ItemConst | N::ItemType))
+                            .filter(|c| !crate::collect::cfg_off(&src, items.cfg.as_deref(), *c))
+                            .map(|c| {
+                                let kw = match src.kind(c) {
+                                    N::ItemFn => T::KwFn,
+                                    N::ItemConst => T::KwConst,
+                                    _ => T::KwType,
+                                };
+                                (c, src.kind(c), src.keyword_ident(c, kw).map(|t| src.ident(t).to_string()))
+                            })
+                            .collect()
+                    };
+                    for (child, ck, cname) in members {
+                        let Some(cname) = cname else { continue };
+                        let msym = world.syms.intern(&cname);
+                        let mk = match ck {
+                            N::ItemFn => DefKind::AssocFn,
+                            N::ItemConst => DefKind::AssocConst,
+                            _ => DefKind::AssocTy,
+                        };
+                        let mdef = world.add_def(mk, msym, def, child);
+                        items.def_file.insert(mdef, file);
+                        std::sync::Arc::make_mut(&mut world.impl_items).insert((def, msym), mdef);
+                        collected_defs.push(mdef);
+                        items.pending.push((mdef, file));
+                        if ck == N::ItemFn {
+                            items.bodies.push(mdef);
+                        }
+                    }
+                }
+                N::ItemConst => {
+                    let Some(name_str) = name_opt else { continue };
+                    let sym = world.syms.intern(&name_str);
+                    let def = world.add_def(DefKind::Const, sym, module, node);
+                    items.def_file.insert(def, file);
+                    items.body_item_defs.insert(node, def);
+                    scope.push((sym, def, false));
+                    collected_defs.push(def);
+                    items.pending.push((def, file));
+                }
+                N::ItemType => {
+                    let Some(name_str) = name_opt else { continue };
+                    let sym = world.syms.intern(&name_str);
+                    let def = world.add_def(DefKind::TyAlias, sym, module, node);
+                    items.def_file.insert(def, file);
+                    items.body_item_defs.insert(node, def);
+                    scope.push((sym, def, true));
+                    collected_defs.push(def);
+                    items.pending.push((def, file));
+                }
+                N::ItemExternBlock => {
+                    let members: Vec<(u32, N, Option<String>, Option<String>)> = {
+                        let src = items.files[file as usize].src();
+                        src.children(node)
+                            .into_iter()
+                            .filter(|child| matches!(src.kind(*child), N::ItemFn | N::ItemStatic))
+                            .filter(|child| !crate::collect::cfg_off(&src, items.cfg.as_deref(), *child))
+                            .map(|child| {
+                                let ck = src.kind(child);
+                                let kw = if ck == N::ItemFn { T::KwFn } else { T::KwStatic };
+                                let cname = src.keyword_ident(child, kw).map(|token| src.ident(token).to_string());
+                                let link_name = cname.as_deref().map(|n| ws_link_symbol_name(&src, child, n));
+                                (child, ck, cname, link_name)
+                            })
+                            .collect()
+                    };
+                    for (child, ck, cname, link_name) in members {
+                        let Some(cname) = cname else { continue };
+                        let sym = world.syms.intern(&cname);
+                        let dk = if ck == N::ItemFn { DefKind::Fn } else { DefKind::Static };
+                        let def = world.add_def(dk, sym, module, child);
+                        items.def_file.insert(def, file);
+                        items.body_item_defs.insert(child, def);
+                        std::sync::Arc::make_mut(&mut world.foreign_defs).insert(def);
+                        std::sync::Arc::make_mut(&mut world.extern_symbols).insert(def, link_name.unwrap_or(cname));
+                        scope.push((sym, def, false));
+                        collected_defs.push(def);
+                        items.pending.push((def, file));
+                    }
+                }
+                N::ItemUse => {
+                    body_uses.push(node);
+                }
+                _ => {}
+            }
+        }
+        if !scope.is_empty() {
+            items.body_scopes.insert(enclosing_def, scope.clone());
+            for &def in &collected_defs {
+                items.body_scopes.insert(def, scope.clone());
+            }
+        }
+        if !body_uses.is_empty() {
+            for def in collected_defs {
+                items.body_uses.insert(def, body_uses.clone());
+            }
+        }
+    }
+}
+
+fn populate_async_meta_for_def(world: &mut World, items: &Items, def: u32, t: &Typeck) {
+    let Some(&opaque_def) = world.async_opaque.get(&def) else {
+        return;
+    };
+    if world.async_meta.contains_key(&opaque_def) {
+        return;
+    }
+    let Some(&file_idx) = items.def_file.get(&def) else {
+        return;
+    };
+    let src = items.files[file_idx as usize].src();
+    let mut awaits = Vec::new();
+    let mut extra_slots = Vec::new();
+    collect_async_body_nodes(world, &src, t, t.body, &mut awaits, &mut extra_slots);
+    let local_tys: Vec<Ty> = t.locals.iter().map(|l| l.ty).collect();
+    let local_ids: Vec<u32> = (0..t.locals.len() as u32).collect();
+    let output_ty = world.async_output.get(&def).copied().unwrap_or(t.ret);
+    let meta = crate::world::AsyncBodyMeta {
+        owner_def: def,
+        body_node: t.body,
+        param_count: t.params.len(),
+        local_tys,
+        local_ids,
+        awaits,
+        extra_slots,
+        output_ty,
+    };
+    std::sync::Arc::make_mut(&mut world.async_meta).insert(opaque_def, meta);
+}
+
+fn attr_is_lazy_root(src: &Src<'_>, attr: u32, include_test: bool) -> bool {
+    use nanorust_syntax::T;
+    let lo = src.lo(attr);
+    let hi = src.hi(attr);
+    let mut first_ident: Option<u32> = None;
+    for t in lo..hi {
+        if src.tok(t) == T::Ident {
+            first_ident = Some(t);
+            break;
+        }
+    }
+    let Some(t0) = first_ident else {
+        return false;
+    };
+    let name0 = src.text(t0);
+    if matches!(
+        name0,
+        "cfg"
+            | "cfg_attr"
+            | "allow"
+            | "warn"
+            | "deny"
+            | "forbid"
+            | "expect"
+            | "doc"
+            | "derive"
+            | "repr"
+            | "inline"
+            | "cold"
+            | "track_caller"
+            | "must_use"
+            | "deprecated"
+            | "automatically_derived"
+            | "link_section"
+    ) {
+        return false;
+    }
+    if name0 == "unsafe" {
+        if t0 + 2 < hi && src.tok(t0 + 1) == T::OpenParen && src.tok(t0 + 2) == T::Ident {
+            return matches!(src.text(t0 + 2), "no_mangle" | "export_name");
+        }
+        return false;
+    }
+    let mut last_path_ident = name0;
+    let mut cur = t0 + 1;
+    while cur < hi {
+        if src.tok(cur) == T::Colon && cur + 2 < hi && src.tok(cur + 1) == T::Colon && src.tok(cur + 2) == T::Ident {
+            last_path_ident = src.text(cur + 2);
+            cur += 3;
+        } else {
+            break;
+        }
+    }
+    match last_path_ident {
+        "no_mangle" | "export_name" | "used" | "lang" | "panic_handler" | "global_allocator" | "alloc_error_handler" | "start" => true,
+        "test" => include_test,
+        _ => false,
+    }
+}
+
+fn node_has_lazy_root_attr(src: &Src<'_>, node: u32, include_test: bool) -> bool {
+    use nanorust_syntax::N;
+    for child in src.children(node) {
+        if src.kind(child) == N::Attr && attr_is_lazy_root(src, child, include_test) {
+            return true;
+        }
+    }
+    false
+}
+
+fn node_is_unrestricted_pub(src: &Src<'_>, node: u32) -> bool {
+    use nanorust_syntax::{N, T};
+    let mut attr_end = src.lo(node);
+    for child in src.children(node) {
+        if src.kind(child) == N::Attr {
+            attr_end = attr_end.max(src.hi(child));
+        } else {
+            break;
+        }
+    }
+    let hi = src.hi(node);
+    for t in attr_end..hi {
+        match src.tok(t) {
+            T::KwPub => {
+                return t + 1 >= hi || src.tok(t + 1) != T::OpenParen;
+            }
+            T::KwFn | T::KwStatic | T::KwConst => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn lazy_root_matches(world: &World, def: u32, roots: &[String]) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    let path = world.path(def);
+    let stripped = path.strip_prefix("crate::").unwrap_or(&path);
+    let bare = world.name(def);
+    roots.iter().any(|r| r == &path || r == stripped || r == bare)
+}
+
+fn extract_unsize_dyn_pair(world: &World, src_ty: Ty, target_ty: Ty) -> Option<(Ty, Ty)> {
+    let tk = world.tys.kind(target_ty);
+    if tk == K::Dyn {
+        return Some((src_ty, target_ty));
+    }
+    if tk.is_ref() || tk.is_ptr() {
+        if world.tys.kind(src_ty).is_ref() || world.tys.kind(src_ty).is_ptr() {
+            return Some((world.tys.inner(src_ty), world.tys.inner(target_ty)));
+        }
+        return None;
+    }
+    if tk == K::Adt && world.tys.kind(src_ty) == K::Adt {
+        let path = world.path_small(world.tys.a(src_ty));
+        let ps = path.as_str();
+        if (ps.ends_with("::Box") || ps.ends_with("::Arc") || ps.ends_with("::Rc"))
+            && !world.tys.args_of(src_ty).is_empty()
+            && !world.tys.args_of(target_ty).is_empty()
+        {
+            return Some((world.tys.arg(src_ty, 0), world.tys.arg(target_ty, 0)));
+        }
+        if ps.ends_with("::Pin") && !world.tys.args_of(src_ty).is_empty() && !world.tys.args_of(target_ty).is_empty() {
+            let inner_a = world.tys.arg(src_ty, 0);
+            let inner_e = world.tys.arg(target_ty, 0);
+            if world.tys.kind(inner_e).is_ref() && world.tys.kind(inner_a).is_ref() {
+                return Some((world.tys.inner(inner_a), world.tys.inner(inner_e)));
+            }
+            if world.tys.kind(inner_e) == K::Adt
+                && world.tys.kind(inner_a) == K::Adt
+                && !world.tys.args_of(inner_e).is_empty()
+                && !world.tys.args_of(inner_a).is_empty()
+            {
+                return Some((world.tys.arg(inner_a, 0), world.tys.arg(inner_e, 0)));
+            }
+        }
+    }
+    None
+}
+
+struct LazyReachability {
+    body_set: Vec<bool>,
+    enqueued: Vec<bool>,
+    next_wave: Vec<u32>,
+    visited_tys: Vec<bool>,
+    visited_adts: Vec<bool>,
+    visited_consts: FastSet<u32>,
+    reached_adts: Vec<bool>,
+    reached_opaque_owners: FastSet<u32>,
+    generic_trait_methods: FastSet<(u32, u32)>,
+    generic_dyn_traits: FastSet<u32>,
+    resolved_trait_calls: FastSet<(u32, Ty)>,
+    drop_traits: Vec<u32>,
+    drop_sym: u32,
+    ty_work: Vec<Ty>,
+    adt_work: Vec<u32>,
+}
+
+impl LazyReachability {
+    fn new(world: &mut World, scope_bodies: &[u32], scope_defs_end: u32) -> Self {
+        let def_cap = (scope_defs_end as usize).max(world.def_kind.len());
+        let mut body_set = vec![false; def_cap];
+        for &d in scope_bodies {
+            let idx = d as usize;
+            if idx >= body_set.len() {
+                body_set.resize(idx + 1, false);
+            }
+            body_set[idx] = true;
+        }
+        let mut drop_traits = Vec::new();
+        if let Some(dt) = world.lang_def("drop") {
+            drop_traits.push(dt);
+        }
+        for d in 0..scope_defs_end {
+            if !world.ext.def_src.contains_key(&d)
+                && world.kind(d) == DefKind::Trait
+                && world.name(d) == "Drop"
+                && !drop_traits.contains(&d)
+            {
+                drop_traits.push(d);
+            }
+        }
+        let drop_sym = world.syms.intern("drop");
+        Self {
+            body_set,
+            enqueued: vec![false; def_cap],
+            next_wave: Vec::new(),
+            visited_tys: vec![false; world.tys.len() + 256],
+            visited_adts: vec![false; def_cap],
+            visited_consts: FastSet::default(),
+            reached_adts: vec![false; def_cap],
+            reached_opaque_owners: FastSet::default(),
+            generic_trait_methods: FastSet::default(),
+            generic_dyn_traits: FastSet::default(),
+            resolved_trait_calls: FastSet::default(),
+            drop_traits,
+            drop_sym,
+            ty_work: Vec::with_capacity(64),
+            adt_work: Vec::with_capacity(32),
+        }
+    }
+
+    #[inline]
+    fn is_enqueued(&self, def: u32) -> bool {
+        self.enqueued.get(def as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn is_reached_adt(&self, def: u32) -> bool {
+        self.reached_adts.get(def as usize).copied().unwrap_or(false)
+    }
+
+    fn enqueued_set(&self) -> FastSet<u32> {
+        let mut out = FastSet::default();
+        for (i, &b) in self.enqueued.iter().enumerate() {
+            if b {
+                out.insert(i as u32);
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn enqueue_def(&mut self, def: u32) {
+        let idx = def as usize;
+        if self.body_set.get(idx).copied().unwrap_or(false) {
+            if idx >= self.enqueued.len() {
+                self.enqueued.resize(idx + 1, false);
+            }
+            if !self.enqueued[idx] {
+                self.enqueued[idx] = true;
+                self.next_wave.push(def);
+            }
+        }
+    }
+
+    fn seed_roots(
+        &mut self,
+        world: &mut World,
+        items: &Items,
+        scope_bodies: &[u32],
+        local_defs_end: u32,
+        scope_defs_end: u32,
+        cfg: &LazyConfig,
+    ) {
+        for &def in scope_bodies {
+            let is_local = def < local_defs_end;
+            let mut is_root = false;
+            if is_local {
+                if world.path_eq(def, "crate::main")
+                    || (world.def_parent[def as usize] == 0 && world.name(def) == "main")
+                    || lazy_root_matches(world, def, &cfg.roots)
+                    || world.extern_symbols.contains_key(&def)
+                {
+                    is_root = true;
+                } else if let Some(&file_idx) = items.def_file.get(&def) {
+                    let node = world.def_node[def as usize];
+                    if node != NONE {
+                        let src = items.files[file_idx as usize].src();
+                        if node_has_lazy_root_attr(&src, node, true) {
+                            is_root = true;
+                        } else if cfg.include_pub_roots {
+                            if node_is_unrestricted_pub(&src, node) {
+                                is_root = true;
+                            } else if world.kind(def) == DefKind::AssocFn {
+                                let parent = world.def_parent[def as usize];
+                                if parent != NONE && world.impl_trait.contains_key(&parent) {
+                                    is_root = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if cfg.whole_workspace {
+                if world.extern_symbols.contains_key(&def) {
+                    is_root = true;
+                } else if let Some(&file_idx) = items.def_file.get(&def) {
+                    let node = world.def_node[def as usize];
+                    if node != NONE {
+                        let src = items.files[file_idx as usize].src();
+                        if node_has_lazy_root_attr(&src, node, false) {
+                            is_root = true;
+                        }
+                    }
+                }
+            }
+            if is_root {
+                self.enqueue_def(def);
+            }
+        }
+        for d in 0..scope_defs_end {
+            if world.ext.def_src.contains_key(&d) || world.kind(d) != DefKind::Static {
+                continue;
+            }
+            let mut static_root = world.extern_symbols.contains_key(&d);
+            if !static_root && let Some(&file_idx) = items.def_file.get(&d) {
+                let node = world.def_node[d as usize];
+                if node != NONE {
+                    let src = items.files[file_idx as usize].src();
+                    if node_has_lazy_root_attr(&src, node, false)
+                        || (cfg.include_pub_roots && d < local_defs_end && node_is_unrestricted_pub(&src, node))
+                    {
+                        static_root = true;
+                    }
+                }
+            }
+            if static_root {
+                self.visit_const_or_static(world, items, d);
+            }
+        }
+    }
+
+    fn enqueue_impl_method(&mut self, world: &World, imp: u32, m_sym: u32) {
+        if let Some(&m) = world.impl_items.get(&(imp, m_sym)) {
+            self.enqueue_def(m);
+        }
+    }
+
+    fn drain_work(&mut self, world: &World) {
+        let drop_sym = self.drop_sym;
+        while !self.ty_work.is_empty() || !self.adt_work.is_empty() {
+            while let Some(ty) = self.ty_work.pop() {
+                if ty.is_none() || ty.is_scratch() {
+                    continue;
+                }
+                let tidx = ty.0 as usize;
+                if tidx >= self.visited_tys.len() {
+                    self.visited_tys.resize(tidx + 256, false);
+                }
+                if self.visited_tys[tidx] {
+                    continue;
+                }
+                self.visited_tys[tidx] = true;
+                match world.tys.kind(ty) {
+                    K::FnDef => {
+                        let def = world.tys.a(ty);
+                        self.enqueue_def(def);
+                        self.ty_work.extend_from_slice(world.tys.args_of(ty));
+                    }
+                    K::Adt => {
+                        self.adt_work.push(world.tys.a(ty));
+                        self.ty_work.extend_from_slice(world.tys.args_of(ty));
+                    }
+                    K::Closure => {
+                        let cid = world.tys.a(ty) as usize;
+                        if cid < world.closures.len() {
+                            let cl = &world.closures[cid];
+                            self.enqueue_def(cl.parent_def);
+                            for cap in &cl.captures {
+                                self.ty_work.push(cap.ty);
+                            }
+                            self.ty_work.extend_from_slice(&cl.params);
+                            self.ty_work.push(cl.ret);
+                        }
+                        self.ty_work.extend_from_slice(world.tys.args_of(ty));
+                    }
+                    K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
+                        self.ty_work.push(world.tys.inner(ty));
+                    }
+                    K::Tuple | K::FnPtr | K::Alias => {
+                        self.ty_work.extend_from_slice(world.tys.args_of(ty));
+                    }
+                    _ => {}
+                }
+            }
+            while let Some(adt) = self.adt_work.pop() {
+                let aidx = adt as usize;
+                if aidx >= world.def_kind.len() {
+                    continue;
+                }
+                if aidx >= self.visited_adts.len() {
+                    self.visited_adts.resize(aidx + 64, false);
+                }
+                if self.visited_adts[aidx] {
+                    continue;
+                }
+                self.visited_adts[aidx] = true;
+                if world.kind(adt) == DefKind::Opaque {
+                    if let Some(&owner) = world.opaque_owner.get(&adt) {
+                        self.reached_opaque_owners.insert(owner);
+                        self.enqueue_def(owner);
+                    }
+                    let parent = world.def_parent[aidx];
+                    if parent != NONE {
+                        self.reached_opaque_owners.insert(parent);
+                        self.enqueue_def(parent);
+                    }
+                    if let Some(&concrete) = world.opaque_concrete.get(&adt) {
+                        self.ty_work.push(concrete);
+                    }
+                    continue;
+                }
+                if aidx >= self.reached_adts.len() {
+                    self.reached_adts.resize(aidx + 64, false);
+                }
+                self.reached_adts[aidx] = true;
+                for di in 0..self.drop_traits.len() {
+                    let dt = self.drop_traits[di];
+                    if let Some(imps) = world.trait_impls_by_adt.get(&(dt, adt)) {
+                        for &imp in imps {
+                            if let Some(&m) = world.impl_items.get(&(imp, drop_sym)) {
+                                self.enqueue_def(m);
+                            }
+                        }
+                    }
+                    if let Some(imps) = world.trait_impls_non_adt.get(&dt) {
+                        for &imp in imps {
+                            if let Some(&m) = world.impl_items.get(&(imp, drop_sym)) {
+                                self.enqueue_def(m);
+                            }
+                        }
+                    }
+                }
+                for f in &world.def_fields[adt as usize] {
+                    self.ty_work.push(f.ty);
+                }
+                for &v in &world.def_variants[adt as usize] {
+                    for f in &world.def_fields[v as usize] {
+                        self.ty_work.push(f.ty);
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn visit_adt(&mut self, world: &World, adt: u32) {
+        let aidx = adt as usize;
+        if aidx < world.def_kind.len() && !self.visited_adts.get(aidx).copied().unwrap_or(false) {
+            self.adt_work.push(adt);
+            self.drain_work(world);
+        }
+    }
+
+    #[inline]
+    fn visit_ty(&mut self, world: &World, ty: Ty) {
+        if !ty.is_none() && !ty.is_scratch() && !self.visited_tys.get(ty.0 as usize).copied().unwrap_or(false) {
+            self.ty_work.push(ty);
+            self.drain_work(world);
+        }
+    }
+
+    fn visit_const_val(&mut self, world: &World, val: &crate::world::ConstVal) {
+        use crate::world::ConstVal;
+        match val {
+            ConstVal::Struct(adt, fields) => {
+                self.visit_adt(world, *adt);
+                for f in fields {
+                    self.visit_const_val(world, f);
+                }
+            }
+            ConstVal::Array(elems) | ConstVal::Tuple(elems) => {
+                for e in elems {
+                    self.visit_const_val(world, e);
+                }
+            }
+            ConstVal::Repeat(inner, _) | ConstVal::Ref(inner) => {
+                self.visit_const_val(world, inner);
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_const_ast(&mut self, world: &mut World, items: &Items, module: u32, src: &Src<'_>, node: u32) {
+        use nanorust_syntax::N;
+        if src.kind(node) == N::ExprPath {
+            let segs = crate::collect::segments(src, node);
+            if segs.len() == 1 {
+                let name = crate::collect::seg_name(src, segs[0]);
+                let sym = world.syms.intern(name);
+                let mut cur = module;
+                while cur != NONE {
+                    if let Some(&target) = world.values_ns.get(&(cur, sym)) {
+                        self.enqueue_def(target);
+                        if matches!(world.kind(target), DefKind::Const | DefKind::AssocConst | DefKind::Static) {
+                            self.visit_const_or_static(world, items, target);
+                        }
+                        break;
+                    }
+                    cur = world.def_parent[cur as usize];
+                }
+            } else if segs.len() >= 2 {
+                if let Some(crate::collect::PathRes::Def(target)) = crate::collect::resolve_module_path(world, items, module, src, &segs, 0)
+                {
+                    self.enqueue_def(target);
+                    if matches!(world.kind(target), DefKind::Const | DefKind::AssocConst | DefKind::Static) {
+                        self.visit_const_or_static(world, items, target);
+                    }
+                } else if segs.len() == 2 {
+                    let ty_segs = &segs[..1];
+                    if let Some(crate::collect::PathRes::Def(adt)) =
+                        crate::collect::resolve_module_path(world, items, module, src, ty_segs, 0)
+                    {
+                        let m_name = crate::collect::seg_name(src, segs[1]);
+                        let m_sym = world.syms.intern(m_name);
+                        let imps: Vec<u32> = world.inherent.get(&adt).cloned().unwrap_or_default();
+                        for imp in imps {
+                            if let Some(&m) = world.impl_items.get(&(imp, m_sym)) {
+                                self.enqueue_def(m);
+                                if matches!(world.kind(m), DefKind::Const | DefKind::AssocConst | DefKind::Static) {
+                                    self.visit_const_or_static(world, items, m);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ch in src.children(node) {
+            self.scan_const_ast(world, items, module, src, ch);
+        }
+    }
+
+    fn visit_const_or_static(&mut self, world: &mut World, items: &Items, d: u32) {
+        if (d as usize) >= world.def_kind.len() || !self.visited_consts.insert(d) {
+            return;
+        }
+        if let Some(&init_fn) = world.tls_statics.get(&d) {
+            self.enqueue_def(init_fn);
+        }
+        let dty = world.def_ty[d as usize];
+        self.visit_ty(world, dty);
+        if let Some(cv) = world.const_values.get(&d).cloned() {
+            self.visit_const_val(world, &cv);
+        }
+        if world.ext.def_src.contains_key(&d) {
+            return;
+        }
+        let node = world.def_node[d as usize];
+        if node == NONE {
+            return;
+        }
+        let Some(&file_idx) = items.def_file.get(&d) else {
+            return;
+        };
+        let src = items.files[file_idx as usize].src();
+        let ch = src.children(node);
+        let Some(&init_expr) = ch.last() else {
+            return;
+        };
+        let mut module = world.def_parent[d as usize];
+        while module != NONE && !matches!(world.kind(module), DefKind::Mod | DefKind::Crate) {
+            module = world.def_parent[module as usize];
+        }
+        if module == NONE {
+            module = 0;
+        }
+        self.scan_const_ast(world, items, module, &src, init_expr);
+    }
+
+    fn record_generic_trait_method(&mut self, _world: &World, trait_def: u32, m_sym: u32) {
+        self.generic_trait_methods.insert((trait_def, m_sym));
+    }
+
+    fn record_generic_dyn_trait(&mut self, _world: &mut World, trait_def: u32) {
+        self.generic_dyn_traits.insert(trait_def);
+    }
+
+    fn resolve_trait_method_call(&mut self, world: &mut World, method_def: u32, args_ty: Ty) {
+        if !self.resolved_trait_calls.insert((method_def, args_ty)) {
+            return;
+        }
+        self.enqueue_def(method_def);
+        let trait_def = world.def_parent[method_def as usize];
+        if trait_def == NONE || world.kind(trait_def) != DefKind::Trait {
+            return;
+        }
+        let m_sym = world.def_name[method_def as usize];
+        if !args_ty.is_none() && !args_ty.is_scratch() {
+            let args_slice = world.tys.args_of(args_ty);
+            if !args_slice.is_empty() && !world.tys.has_param(args_slice[0]) {
+                let first = args_slice[0];
+                let args: Vec<Ty> = args_slice.to_vec();
+                if let Some((impl_fn, _)) = world.resolve_trait_call(method_def, &args) {
+                    self.enqueue_def(impl_fn);
+                }
+                if world.tys.kind(first) == K::Adt {
+                    let adt = world.tys.a(first);
+                    if let Some(imps) = world.trait_impls_by_adt.get(&(trait_def, adt)) {
+                        for &imp in imps {
+                            if let Some(&m) = world.impl_items.get(&(imp, m_sym)) {
+                                self.enqueue_def(m);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.record_generic_trait_method(world, trait_def, m_sym);
+    }
+
+    fn scan_typeck(&mut self, world: &mut World, items: &Items, tc: &Typeck) {
+        self.visit_ty(world, tc.ret);
+        for loc in &tc.locals {
+            self.visit_ty(world, loc.ty);
+        }
+        for &ty in &tc.ty {
+            self.visit_ty(world, ty);
+        }
+        for &ty in &tc.args {
+            self.visit_ty(world, ty);
+        }
+        for (idx, res) in tc.res.iter().enumerate() {
+            match *res {
+                Res::Def(d) => {
+                    if (d as usize) >= world.def_kind.len() {
+                        continue;
+                    }
+                    self.enqueue_def(d);
+                    match world.kind(d) {
+                        DefKind::AssocFn => {
+                            let parent = world.def_parent[d as usize];
+                            if parent != NONE && world.kind(parent) == DefKind::Trait {
+                                let args_ty = tc.args.get(idx).copied().unwrap_or(Ty::NONE);
+                                self.resolve_trait_method_call(world, d, args_ty);
+                            }
+                        }
+                        DefKind::Const | DefKind::AssocConst | DefKind::Static => {
+                            self.visit_const_or_static(world, items, d);
+                        }
+                        DefKind::Struct | DefKind::Enum | DefKind::Union => {
+                            self.visit_adt(world, d);
+                        }
+                        DefKind::Variant => {
+                            let parent = world.def_parent[d as usize];
+                            if parent != NONE {
+                                self.visit_adt(world, parent);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Res::Closure(cid) => {
+                    let c = cid as usize;
+                    if c < world.closures.len() {
+                        let cl = &world.closures[c];
+                        self.enqueue_def(cl.parent_def);
+                        for cap in &cl.captures {
+                            self.ty_work.push(cap.ty);
+                        }
+                        self.ty_work.extend_from_slice(&cl.params);
+                        self.ty_work.push(cl.ret);
+                        self.drain_work(world);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (idx, adj) in tc.adj.iter().enumerate() {
+            match adj.coerce {
+                Coerce::UnsizeDyn(target_ty) => {
+                    self.visit_ty(world, target_ty);
+                    let src_ty = tc.ty.get(idx).copied().unwrap_or(Ty::NONE);
+                    if !src_ty.is_none()
+                        && let Some((concrete_ty, dyn_ty)) = extract_unsize_dyn_pair(world, src_ty, target_ty)
+                        && world.tys.kind(dyn_ty) == K::Dyn
+                    {
+                        self.visit_ty(world, concrete_ty);
+                        let dyn_id = world.tys.a(dyn_ty);
+                        if let Some((trait_def, trait_args)) = world.dyn_principal_trait(dyn_id) {
+                            let methods = world.trait_vtable_methods(trait_def);
+                            if !world.tys.has_param(concrete_ty) {
+                                for m in methods {
+                                    self.enqueue_def(m);
+                                    let mut margs = Vec::with_capacity(1 + trait_args.len());
+                                    margs.push(concrete_ty);
+                                    margs.extend_from_slice(&trait_args);
+                                    if let Some((impl_fn, _)) = world.resolve_trait_call(m, &margs) {
+                                        self.enqueue_def(impl_fn);
+                                    }
+                                    if world.tys.kind(concrete_ty) == K::Adt {
+                                        let adt = world.tys.a(concrete_ty);
+                                        let m_sym = world.def_name[m as usize];
+                                        let imps: Vec<u32> = world
+                                            .trait_impls_by_adt
+                                            .get(&(trait_def, adt))
+                                            .map(|v| v.as_slice())
+                                            .unwrap_or(&[])
+                                            .to_vec();
+                                        for imp in imps {
+                                            self.enqueue_impl_method(world, imp, m_sym);
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.record_generic_dyn_trait(world, trait_def);
+                            }
+                        }
+                    }
+                }
+                Coerce::FnItemToFnPtr => {
+                    let src_ty = tc.ty.get(idx).copied().unwrap_or(Ty::NONE);
+                    if !src_ty.is_none() && world.tys.kind(src_ty) == K::FnDef {
+                        self.enqueue_def(world.tys.a(src_ty));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for chain in tc.iter_chains.values() {
+            self.visit_ty(world, chain.base_iter_ty);
+            self.visit_ty(world, chain.base_item_ty);
+            self.visit_ty(world, chain.out_item_ty);
+            if chain.into_iter_def != NONE && (chain.into_iter_def as usize) < world.def_kind.len() {
+                let args_ty = world.tys.tuple(&[chain.base_iter_ty]);
+                self.resolve_trait_method_call(world, chain.into_iter_def, args_ty);
+            }
+            for stage in &chain.stages {
+                match stage {
+                    IterStage::Map(_, ty) | IterStage::Copied(ty) => self.visit_ty(world, *ty),
+                    IterStage::FilterMap(_, a, b) => {
+                        self.visit_ty(world, *a);
+                        self.visit_ty(world, *b);
+                    }
+                    IterStage::Cloned(ty, def) => {
+                        self.visit_ty(world, *ty);
+                        if *def != NONE && (*def as usize) < world.def_kind.len() {
+                            let args_ty = world.tys.tuple(&[*ty]);
+                            self.resolve_trait_method_call(world, *def, args_ty);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &d in &tc.read_defs {
+            if (d as usize) >= world.def_kind.len() {
+                continue;
+            }
+            self.enqueue_def(d);
+            if matches!(world.kind(d), DefKind::Const | DefKind::AssocConst | DefKind::Static) {
+                self.visit_const_or_static(world, items, d);
+            }
+        }
+        for (ty, cval) in tc.body_consts.values() {
+            self.visit_ty(world, *ty);
+            self.visit_const_val(world, cval);
+        }
+    }
+}
+
+fn is_plain_parallel_fn(world: &World, items: &Items, def: u32, file: u32) -> bool {
+    use nanorust_syntax::{N, T};
+    if world.ext.def_src.contains_key(&def) || world.foreign_defs.contains(&def) {
+        return false;
+    }
+    if !matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn) {
+        return false;
+    }
+    if items.body_scopes.contains_key(&def) {
+        return false;
+    }
+    let parent = world.def_parent[def as usize];
+    if parent != NONE {
+        let pk = world.kind(parent);
+        if pk == DefKind::Trait {
+            return false;
+        }
+        if pk == DefKind::Impl {
+            let pnode = world.def_node[parent as usize];
+            if pnode == NONE {
+                return false;
+            }
+            let pfile = items.def_file.get(&parent).copied().unwrap_or(file);
+            let psrc = items.files[pfile as usize].src();
+            for t in psrc.lo(pnode)..psrc.hi(pnode) {
+                let tk = psrc.tok(t);
+                if tk == T::OpenBrace {
+                    break;
+                }
+                if tk == T::KwFor {
+                    return false;
+                }
+            }
+        }
+    }
+    let node = world.def_node[def as usize];
+    if node == NONE {
+        return false;
+    }
+    let src = items.files[file as usize].src();
+    if src.has_token(node, T::KwAsync, 8) || src.has_token(node, T::KwConst, 8) {
+        return false;
+    }
+    for child in src.children(node) {
+        match src.kind(child) {
+            N::WhereClause => return false,
+            N::Generics => {
+                let first = src.ast.first_descendant(child) as usize;
+                for &k in &src.ast.kind[first..=child as usize] {
+                    if matches!(k, N::ConstParam | N::TraitBound) {
+                        return false;
+                    }
+                }
+                for gp in src.children(child) {
+                    if src.kind(gp) == N::TypeParam && (src.lo(gp)..src.hi(gp)).any(|t| matches!(src.tok(t), T::Colon | T::Eq)) {
+                        return false;
+                    }
+                }
+            }
+            N::Param | N::RetTy | N::SelfParam => {
+                let first = src.ast.first_descendant(child) as usize;
+                if src.ast.kind[first..=child as usize].contains(&N::TyImplTrait) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn populate_plain_fn_params(world: &mut World, items: &mut Items, def: u32, file: u32) {
+    let node = world.def_node[def as usize];
+    let parent = world.def_parent[def as usize];
+    let mut params: Vec<u32> = Vec::new();
+    let mut kinds: Vec<u8> = Vec::new();
+    if world.kind(def) == DefKind::AssocFn
+        && let Some(inherited) = items.params.get(&parent)
+    {
+        params.extend(inherited);
+        if let Some(pk) = world.def_param_kinds.get(&parent) {
+            kinds.extend(pk);
+        } else {
+            kinds.resize(kinds.len() + inherited.len(), nanorust_export::schema::PARAM_TYPE);
+        }
+    }
+    let own_names = crate::collect::generic_param_names(&items.files[file as usize].src(), node);
+    for name in own_names {
+        params.push(world.syms.intern(&name));
+        kinds.push(nanorust_export::schema::PARAM_TYPE);
+    }
+    world.def_params[def as usize] = params.len() as u32;
+    if kinds.iter().any(|&k| k != nanorust_export::schema::PARAM_TYPE) {
+        let start = world.ext.param_kinds_pool.len() as u32;
+        world.ext.param_kinds_pool.extend_from_slice(&kinds);
+        world.ext.param_kinds_ranges.insert(def, (start, kinds.len() as u16));
+        std::sync::Arc::make_mut(&mut world.def_param_kinds).insert(def, kinds);
+    }
+    items.params.insert(def, params);
+}
+
+fn lower_plain_fn_sig_into(world: &mut World, items: &Items, def: u32, file: u32) -> R<(Ty, bool)> {
+    use nanorust_syntax::{N, T};
+    let node = world.def_node[def as usize];
+    let kind = world.kind(def);
+    let parent = world.def_parent[def as usize];
+    let self_ty = if kind == DefKind::AssocFn {
+        world.impl_self.get(&parent).copied().unwrap_or(Ty::NONE)
+    } else {
+        Ty::NONE
+    };
+    let cx = crate::collect::TyCx {
+        items,
+        module: crate::collect::module_of(world, def),
+        self_ty,
+        params: items.params.get(&def).cloned().unwrap_or_default(),
+        file,
+        body_scope: &[],
+        owner: def,
+    };
+    let src = items.files[file as usize].src();
+    let mut inputs = Vec::new();
+    let mut output = Tys::UNIT;
+    let mut is_variadic = false;
+    let mut has_self = false;
+    for child in src.children(node) {
+        match src.kind(child) {
+            N::SelfParam => {
+                if self_ty.is_none() {
+                    return crate::unsupported("self parameter outside an impl", child);
+                }
+                let typed = src.children(child);
+                let ty = if let Some(explicit) = typed.first() {
+                    cx.lower_ty(world, *explicit)?
+                } else if src.tok(src.lo(child)) == T::And {
+                    let mutable = (src.lo(child)..src.hi(child)).any(|token| src.tok(token) == T::KwMut);
+                    world.tys.reference(self_ty, mutable)
+                } else {
+                    self_ty
+                };
+                has_self = true;
+                inputs.push(ty);
+            }
+            N::Param => {
+                let parts = src.children(child);
+                let ty = cx.lower_ty(world, *parts.last().expect("parameter type"))?;
+                inputs.push(ty);
+            }
+            N::Variadic => {
+                is_variadic = true;
+            }
+            N::RetTy => {
+                let ret_node = src.children(child)[0];
+                output = cx.lower_ty_in_ret(world, ret_node)?;
+            }
+            _ => {}
+        }
+    }
+    inputs.push(output);
+    let flags = if is_variadic { crate::ty::FN_PTR_VARIADIC } else { 0 };
+    let fn_ty = world.tys.fn_ptr(&inputs, flags);
+    world.def_ty[def as usize] = fn_ty;
+    world.def_has_self.set(def, has_self);
+    Ok((fn_ty, has_self))
+}
+
+type SigWorkerJob = (usize, u32, R<(Ty, bool)>);
+type DrainedSigBatch = (Vec<(u32, u32)>, Vec<(u32, u32)>);
+
+#[derive(Default)]
+struct SigWorkerOut {
+    jobs: Vec<SigWorkerJob>,
+    delta: Option<WorkerWorldDelta>,
+}
+
+fn parallel_lower_fn_sigs(
+    world: &mut World,
+    items: &mut Items,
+    batch: &[(u32, u32)],
+    worker_cap: Option<&(dyn Fn(usize) -> usize + Sync)>,
+    pool_lock: Option<&std::sync::Mutex<()>>,
+    impls_index: Option<&ImplsBySelfIndex>,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let (sig_cap, _sig_lease) = if batch.len() < 256 {
+        (1, None)
+    } else {
+        acquire_phase_cap(worker_cap, pool_lock, 2, false)
+    };
+    let sig_workers = if batch.len() < 256 {
+        1
+    } else {
+        crate::pool::workers_for_cap(batch.len(), 64, sig_cap)
+    };
+    if sig_workers <= 1 {
+        for &(def, file) in batch {
+            if let Err(error) = lower_plain_fn_sig_into(world, items, def, file) {
+                items.signature_errors.push((def, error));
+                world.def_ty[def as usize] = Ty::NONE;
+            }
+        }
+        return;
+    }
+    world.syms.freeze();
+    let base_tys = world.tys.len() as u32;
+    let base_defs = world.def_kind.len() as u32;
+    let base_dyns = world.ext.dyn_hashes.len() as u32;
+    let base_syms = world.syms.len() as u32;
+    let world_ref = crate::world::WorkerWorldRef::new(world);
+    let next = AtomicUsize::new(0);
+    let items_ref: &Items = items;
+    let mut worker_outs: Vec<SigWorkerOut> = (0..sig_workers).map(|_| SigWorkerOut::default()).collect();
+    crate::pool::run_workers_mut(&mut worker_outs, |_, out| {
+        let mut w_world = world_ref.clone_for_sigs(impls_index);
+        loop {
+            let pos = next.fetch_add(1, Ordering::Relaxed);
+            if pos >= batch.len() {
+                break;
+            }
+            let (def, file) = batch[pos];
+            let res = lower_plain_fn_sig_into(&mut w_world, items_ref, def, file);
+            out.jobs.push((pos, def, res));
+        }
+        out.delta = Some(w_world.extract_delta_with_syms(base_tys, base_defs, base_dyns, base_syms));
+    });
+    drop(_sig_lease);
+    let mut job_loc: Vec<Option<(usize, usize)>> = vec![None; batch.len()];
+    for (wi, out) in worker_outs.iter().enumerate() {
+        for (ji, &(pos, _, _)) in out.jobs.iter().enumerate() {
+            job_loc[pos] = Some((wi, ji));
+        }
+    }
+    let mut memos: Vec<Vec<Ty>> = worker_outs
+        .iter()
+        .map(|out| vec![Ty::NONE; out.delta.as_ref().map_or(0, |d| d.kind.len())])
+        .collect();
+    for loc in job_loc {
+        let Some((wi, ji)) = loc else {
+            continue;
+        };
+        let (_, def, outcome) = std::mem::replace(&mut worker_outs[wi].jobs[ji], (0, 0, Err(Error::Missing(String::new()))));
+        let delta = worker_outs[wi].delta.as_ref().expect("sig worker delta");
+        let memo = &mut memos[wi];
+        match outcome {
+            Ok((fn_ty, has_self)) => {
+                let translated = world.translate_ty_from_delta(delta, fn_ty, memo);
+                world.def_ty[def as usize] = translated;
+                world.def_has_self.set(def, has_self);
+            }
+            Err(error) => {
+                items.signature_errors.push((def, error));
+                world.def_ty[def as usize] = Ty::NONE;
+            }
+        }
+    }
+}
+
+fn is_deferrable_complex_fn(world: &World, items: &Items, def: u32, file: u32) -> bool {
+    use nanorust_syntax::T;
+    if world.ext.def_src.contains_key(&def) || world.foreign_defs.contains(&def) {
+        return false;
+    }
+    if !matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn) {
+        return false;
+    }
+    if items.body_scopes.contains_key(&def) {
+        return false;
+    }
+    let parent = world.def_parent[def as usize];
+    if parent != NONE {
+        let pk = world.kind(parent);
+        if pk == DefKind::Trait {
+            return false;
+        }
+        if pk == DefKind::Impl {
+            let pnode = world.def_node[parent as usize];
+            if pnode == NONE {
+                return false;
+            }
+            let pfile = items.def_file.get(&parent).copied().unwrap_or(file);
+            let psrc = items.files[pfile as usize].src();
+            for t in psrc.lo(pnode)..psrc.hi(pnode) {
+                let tk = psrc.tok(t);
+                if tk == T::OpenBrace {
+                    break;
+                }
+                if tk == T::KwFor {
+                    return false;
+                }
+            }
+        }
+    }
+    let node = world.def_node[def as usize];
+    if node == NONE {
+        return false;
+    }
+    let src = items.files[file as usize].src();
+    !src.has_token(node, T::KwConst, 8)
+}
+
+fn ty_has_closure(world: &World, ty: Ty, depth: u8) -> bool {
+    if ty.is_none() || depth > 16 {
+        return false;
+    }
+    match world.tys.kind(ty) {
+        K::Closure => true,
+        K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => ty_has_closure(world, world.tys.inner(ty), depth + 1),
+        K::Adt | K::Tuple | K::FnPtr | K::FnDef | K::Alias => world.tys.args_of(ty).iter().any(|&a| ty_has_closure(world, a, depth + 1)),
+        _ => false,
+    }
+}
+
+fn const_val_refs_ge(val: &crate::world::ConstVal, limit: u32) -> bool {
+    use crate::world::ConstVal;
+    match val {
+        ConstVal::Struct(d, fields) => *d >= limit || fields.iter().any(|f| const_val_refs_ge(f, limit)),
+        ConstVal::Array(elems) | ConstVal::Tuple(elems) => elems.iter().any(|e| const_val_refs_ge(e, limit)),
+        ConstVal::Repeat(inner, _) | ConstVal::Ref(inner) => const_val_refs_ge(inner, limit),
+        _ => false,
+    }
+}
+
+fn impl_local_self_sym(world: &World, items: &Items, def: u32, file: u32, local_type_syms: &FastSet<u32>) -> Option<(u32, bool)> {
+    use nanorust_syntax::{Category, N, T};
+    let node = world.def_node[def as usize];
+    if node == NONE {
+        return None;
+    }
+    let src = items.files[file as usize].src();
+    let children = src.children(node);
+    let is_trait_impl = children.iter().any(|&c| src.kind(c) == N::TraitRef)
+        || (src.lo(node)..src.hi(node))
+            .take_while(|&t| src.tok(t) != T::OpenBrace)
+            .any(|t| src.tok(t) == T::KwFor);
+    if is_trait_impl {
+        for t in src.lo(node)..src.hi(node) {
+            let tk = src.tok(t);
+            if tk == T::KwFor || tk == T::OpenBrace {
+                break;
+            }
+            if tk.is_ident_like() && matches!(src.ident(t), "Deref" | "DerefMut") {
+                return None;
+            }
+        }
+    }
+    let ty_node = children.iter().copied().find(|&c| src.kind(c).category() == Category::Ty)?;
+    if src.kind(ty_node) != N::TyPath {
+        return None;
+    }
+    let path_node = src.children(ty_node).into_iter().find(|&c| src.kind(c) == N::Path)?;
+    let segs = crate::collect::segments(&src, path_node);
+    let last_seg = *segs.last()?;
+    let head = crate::collect::seg_name(&src, last_seg);
+    if K::from_prim_name(head).is_some() {
+        return None;
+    }
+    let sym = world.syms.get(head)?;
+    if !local_type_syms.contains(&sym) {
+        return None;
+    }
+    let own_params = crate::collect::generic_param_names(&src, node);
+    if own_params.iter().any(|p| p == head) {
+        return None;
+    }
+    Some((sym, is_trait_impl))
+}
+
+fn partition_lazy_skeleton(world: &mut World, items: &mut Items, all_pending: Vec<(u32, u32)>) -> (Vec<(u32, u32)>, DeferredFnSigs) {
+    let mut local_type_syms: FastSet<u32> = FastSet::default();
+    for &(def, _) in &all_pending {
+        if !world.ext.def_src.contains_key(&def)
+            && matches!(world.kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TyAlias)
+        {
+            local_type_syms.insert(world.def_name[def as usize]);
+        }
+    }
+    let mut deferred_impls: FastMap<u32, (u32, u32, bool)> = FastMap::default();
+    for &(def, file) in &all_pending {
+        if !world.ext.def_src.contains_key(&def)
+            && world.kind(def) == DefKind::Impl
+            && let Some((self_sym, is_trait_impl)) = impl_local_self_sym(world, items, def, file, &local_type_syms)
+        {
+            deferred_impls.insert(def, (file, self_sym, is_trait_impl));
+        }
+    }
+
+    let mut skeleton: Vec<(u32, u32)> = Vec::with_capacity(all_pending.len() / 8 + 64);
+    let mut impls_by_crate_self: FastMap<(u32, u32), Vec<(u32, u32)>> = FastMap::default();
+    let mut impl_children: FastMap<u32, Vec<(u32, u32)>> = FastMap::default();
+    let mut by_def: FastMap<u32, (u32, u8)> = FastMap::with_capacity_and_hasher(all_pending.len(), Default::default());
+    let mut by_crate_type: FastMap<(u32, u32), Vec<(u32, u32)>> = FastMap::default();
+    let mut by_crate_fn: CrateFnMap = FastMap::default();
+    let mut skeleton_fns: FastMap<(u32, u32), Vec<(u32, u32)>> = FastMap::default();
+
+    for (def, file) in all_pending {
+        if world.ext.def_src.contains_key(&def) || world.foreign_defs.contains(&def) || world.extern_symbols.contains_key(&def) {
+            skeleton.push((def, file));
+            continue;
+        }
+        let kind = world.kind(def);
+        let croot = world.crate_root_of(def);
+        match kind {
+            DefKind::Trait => {
+                skeleton.push((def, file));
+            }
+            DefKind::Impl => {
+                if let Some(&(_, self_sym, _)) = deferred_impls.get(&def) {
+                    by_def.insert(def, (file, 2));
+                    impls_by_crate_self.entry((croot, self_sym)).or_default().push((def, file));
+                } else {
+                    skeleton.push((def, file));
+                }
+            }
+            DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TyAlias | DefKind::Const => {
+                if matches!(kind, DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::TyAlias) {
+                    let node = world.def_node[def as usize];
+                    if node != NONE {
+                        let names = crate::collect::generic_param_names(&items.files[file as usize].src(), node);
+                        world.def_params[def as usize] = names.len() as u32;
+                    }
+                }
+                by_def.insert(def, (file, 2));
+                let sym = world.def_name[def as usize];
+                by_crate_type.entry((croot, sym)).or_default().push((def, file));
+                if kind == DefKind::Enum {
+                    for &variant in &world.def_variants[def as usize] {
+                        let vsym = world.def_name[variant as usize];
+                        if vsym != sym {
+                            by_crate_type.entry((croot, vsym)).or_default().push((def, file));
+                        }
+                    }
+                }
+            }
+            DefKind::Static => {
+                by_def.insert(def, (file, 1));
+                let sym = world.def_name[def as usize];
+                by_crate_fn.entry((croot, sym)).or_default().push((def, file, 1));
+            }
+            DefKind::AssocTy | DefKind::AssocConst => {
+                let parent = world.def_parent[def as usize];
+                if deferred_impls.contains_key(&parent) {
+                    by_def.insert(def, (file, 2));
+                    impl_children.entry(parent).or_default().push((def, file));
+                } else {
+                    skeleton.push((def, file));
+                }
+            }
+            DefKind::Fn | DefKind::AssocFn => {
+                let parent = world.def_parent[def as usize];
+                if parent != NONE && world.kind(parent) == DefKind::Trait {
+                    skeleton.push((def, file));
+                } else if let Some(&(_, _, is_trait_impl)) = deferred_impls.get(&parent) {
+                    if is_trait_impl {
+                        by_def.insert(def, (file, 2));
+                        impl_children.entry(parent).or_default().push((def, file));
+                    } else if is_plain_parallel_fn(world, items, def, file) {
+                        by_def.insert(def, (file, 0));
+                        let sym = world.def_name[def as usize];
+                        by_crate_fn.entry((croot, sym)).or_default().push((def, file, 0));
+                    } else {
+                        by_def.insert(def, (file, 1));
+                        let sym = world.def_name[def as usize];
+                        by_crate_fn.entry((croot, sym)).or_default().push((def, file, 1));
+                    }
+                } else if is_plain_parallel_fn(world, items, def, file) {
+                    populate_plain_fn_params(world, items, def, file);
+                    by_def.insert(def, (file, 0));
+                    let sym = world.def_name[def as usize];
+                    by_crate_fn.entry((croot, sym)).or_default().push((def, file, 0));
+                } else if is_deferrable_complex_fn(world, items, def, file) {
+                    by_def.insert(def, (file, 1));
+                    let sym = world.def_name[def as usize];
+                    by_crate_fn.entry((croot, sym)).or_default().push((def, file, 1));
+                } else {
+                    skeleton.push((def, file));
+                    let sym = world.def_name[def as usize];
+                    skeleton_fns.entry((croot, sym)).or_default().push((def, file));
+                }
+            }
+            _ => {
+                skeleton.push((def, file));
+            }
+        }
+    }
+    let mut alias_targets: FastMap<u32, Vec<u32>> = FastMap::default();
+    for (&(_, alias_sym), &(ufile, ref segs)) in &items.uses {
+        if let Some(&last_seg) = segs.last() {
+            let src = items.files[ufile as usize].src();
+            let target_name = crate::collect::seg_name(&src, last_seg);
+            if let Some(target_sym) = world.syms.get(target_name)
+                && target_sym != alias_sym
+            {
+                alias_targets.entry(alias_sym).or_default().push(target_sym);
+            }
+        }
+    }
+    for &(_, alias_sym, ufile, ref segs) in &items.pub_uses {
+        if let Some(&last_seg) = segs.last() {
+            let src = items.files[ufile as usize].src();
+            let target_name = crate::collect::seg_name(&src, last_seg);
+            if let Some(target_sym) = world.syms.get(target_name)
+                && target_sym != alias_sym
+            {
+                alias_targets.entry(alias_sym).or_default().push(target_sym);
+            }
+        }
+    }
+    let mut mod_uses_crates: FastMap<u32, Vec<u32>> = FastMap::default();
+    let mut crate_pub_uses: FastMap<u32, Vec<u32>> = FastMap::default();
+    for (&(mod_def, _), &(ufile, ref segs)) in &items.uses {
+        if let Some(&first_seg) = segs.first() {
+            let src = items.files[ufile as usize].src();
+            if let Some(sym) = world.syms.get(crate::collect::seg_name(&src, first_seg))
+                && let Some(&croot) = world.workspace_crates.get(&sym)
+            {
+                mod_uses_crates.entry(mod_def).or_default().push(croot);
+            }
+        }
+    }
+    for &(mod_def, _, ufile, ref segs) in &items.pub_uses {
+        if let Some(&first_seg) = segs.first() {
+            let src = items.files[ufile as usize].src();
+            if let Some(sym) = world.syms.get(crate::collect::seg_name(&src, first_seg))
+                && let Some(&croot) = world.workspace_crates.get(&sym)
+            {
+                mod_uses_crates.entry(mod_def).or_default().push(croot);
+                let src_crate = world.crate_root_of(mod_def);
+                if src_crate != croot {
+                    crate_pub_uses.entry(src_crate).or_default().push(croot);
+                }
+            }
+        }
+    }
+    for v in mod_uses_crates.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for v in crate_pub_uses.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    let mut known_type_syms: FastSet<u32> = FastSet::default();
+    for &(_, sym) in by_crate_type.keys() {
+        known_type_syms.insert(sym);
+    }
+    for &(_, sym) in impls_by_crate_self.keys() {
+        known_type_syms.insert(sym);
+    }
+    let mut known_fn_syms: FastSet<u32> = FastSet::default();
+    for &(_, sym) in by_crate_fn.keys() {
+        known_fn_syms.insert(sym);
+    }
+    for &(_, sym) in skeleton_fns.keys() {
+        known_fn_syms.insert(sym);
+    }
+    for &sym in alias_targets.keys() {
+        known_type_syms.insert(sym);
+        known_fn_syms.insert(sym);
+    }
+    let mut reached_crates: FastSet<u32> = FastSet::default();
+    reached_crates.insert(0);
+    let deferred = DeferredFnSigs {
+        by_def,
+        by_crate_type,
+        by_crate_fn,
+        skeleton_fns,
+        impls_by_crate_self,
+        impl_children,
+        alias_targets,
+        known_type_syms,
+        known_fn_syms,
+        mod_uses_crates,
+        crate_pub_uses,
+        reached_crates,
+        reached_crates_list: vec![0],
+        scanned_mods: FastSet::default(),
+        scanned_impls: FastSet::default(),
+        all_seen_type_syms: FastSet::default(),
+        all_seen_type_list: Vec::new(),
+        all_seen_fn_syms: FastSet::default(),
+        all_seen_fn_list: Vec::new(),
+    };
+    (skeleton, deferred)
+}
+
+type CrateFnMap = FastMap<(u32, u32), Vec<(u32, u32, u8)>>;
+
+struct DeferredFnSigs {
+    by_def: FastMap<u32, (u32, u8)>,
+    by_crate_type: FastMap<(u32, u32), Vec<(u32, u32)>>,
+    by_crate_fn: CrateFnMap,
+    skeleton_fns: FastMap<(u32, u32), Vec<(u32, u32)>>,
+    impls_by_crate_self: FastMap<(u32, u32), Vec<(u32, u32)>>,
+    impl_children: FastMap<u32, Vec<(u32, u32)>>,
+    alias_targets: FastMap<u32, Vec<u32>>,
+    known_type_syms: FastSet<u32>,
+    known_fn_syms: FastSet<u32>,
+    mod_uses_crates: FastMap<u32, Vec<u32>>,
+    crate_pub_uses: FastMap<u32, Vec<u32>>,
+    reached_crates: FastSet<u32>,
+    reached_crates_list: Vec<u32>,
+    scanned_mods: FastSet<u32>,
+    scanned_impls: FastSet<u32>,
+    all_seen_type_syms: FastSet<u32>,
+    all_seen_type_list: Vec<u32>,
+    all_seen_fn_syms: FastSet<u32>,
+    all_seen_fn_list: Vec<u32>,
+}
+
+impl DeferredFnSigs {
+    fn mark_crate_reached(&mut self, croot: u32, newly_reached: &mut Vec<u32>) {
+        if !self.reached_crates.insert(croot) {
+            return;
+        }
+        self.reached_crates_list.push(croot);
+        newly_reached.push(croot);
+        let mut cursor = newly_reached.len() - 1;
+        while cursor < newly_reached.len() {
+            let cr = newly_reached[cursor];
+            cursor += 1;
+            if let Some(reexports) = self.crate_pub_uses.get(&cr) {
+                for &rcr in reexports {
+                    if self.reached_crates.insert(rcr) {
+                        self.reached_crates_list.push(rcr);
+                        newly_reached.push(rcr);
+                    }
+                }
+            }
+        }
+    }
+
+    fn mark_def_reached(&mut self, world: &World, def: u32, newly_reached: &mut Vec<u32>) {
+        self.mark_crate_reached(world.crate_root_of(def), newly_reached);
+        let mut m = world.def_parent[def as usize];
+        while m != NONE {
+            if matches!(world.kind(m), DefKind::Mod | DefKind::Crate) {
+                if !self.scanned_mods.insert(m) {
+                    break;
+                }
+                if let Some(crates) = self.mod_uses_crates.get(&m) {
+                    let cs: Vec<u32> = crates.clone();
+                    for cr in cs {
+                        self.mark_crate_reached(cr, newly_reached);
+                    }
+                }
+            }
+            m = world.def_parent[m as usize];
+        }
+    }
+
+    fn drain_ty_adts(
+        &mut self,
+        world: &World,
+        ty: Ty,
+        complex: &mut Vec<(u32, u32)>,
+        type_syms: &mut Vec<u32>,
+        scan_nodes: &mut Vec<(u32, u32, bool, bool)>,
+        newly_reached: &mut Vec<u32>,
+    ) {
+        if ty.is_none() || ty.is_scratch() {
+            return;
+        }
+        let mut stack = vec![ty];
+        let mut seen: FastSet<Ty> = FastSet::default();
+        while let Some(cur) = stack.pop() {
+            if cur.is_none() || cur.is_scratch() || !seen.insert(cur) {
+                continue;
+            }
+            match world.tys.kind(cur) {
+                K::Adt => {
+                    let adt = world.tys.a(cur);
+                    if (adt as usize) < world.def_kind.len() {
+                        let cr = world.crate_root_of(adt);
+                        let sym = world.def_name[adt as usize];
+                        self.mark_def_reached(world, adt, newly_reached);
+                        if self.all_seen_type_syms.insert(sym) {
+                            self.all_seen_type_list.push(sym);
+                            type_syms.push(sym);
+                        }
+                        self.drain_type_for_crate(world, cr, sym, complex, type_syms, scan_nodes, newly_reached);
+                    }
+                    stack.extend_from_slice(world.tys.args_of(cur));
+                }
+                K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
+                    stack.push(world.tys.inner(cur));
+                }
+                K::Tuple | K::FnPtr | K::FnDef | K::Alias => {
+                    stack.extend_from_slice(world.tys.args_of(cur));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drain_impl_with_children(
+        &mut self,
+        world: &World,
+        imp: u32,
+        pfile: u32,
+        complex: &mut Vec<(u32, u32)>,
+        scan_nodes: &mut Vec<(u32, u32, bool, bool)>,
+        newly_reached: &mut Vec<u32>,
+    ) {
+        if self.by_def.remove(&imp).is_some() {
+            self.mark_def_reached(world, imp, newly_reached);
+            complex.push((imp, pfile));
+            scan_nodes.push((imp, pfile, true, true));
+            if let Some(children) = self.impl_children.remove(&imp) {
+                for (cd, cf) in children {
+                    if self.by_def.remove(&cd).is_some() {
+                        self.mark_def_reached(world, cd, newly_reached);
+                        complex.push((cd, cf));
+                        scan_nodes.push((cd, cf, matches!(world.kind(cd), DefKind::Fn | DefKind::AssocFn), true));
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_type_for_crate(
+        &mut self,
+        world: &World,
+        cr: u32,
+        sym: u32,
+        complex: &mut Vec<(u32, u32)>,
+        type_syms: &mut Vec<u32>,
+        scan_nodes: &mut Vec<(u32, u32, bool, bool)>,
+        newly_reached: &mut Vec<u32>,
+    ) {
+        if let Some(entries) = self.by_crate_type.remove(&(cr, sym)) {
+            for (d, f) in entries {
+                if self.by_def.remove(&d).is_some() {
+                    self.mark_def_reached(world, d, newly_reached);
+                    complex.push((d, f));
+                    scan_nodes.push((d, f, false, true));
+                    let dsym = world.def_name[d as usize];
+                    if self.all_seen_type_syms.insert(dsym) {
+                        self.all_seen_type_list.push(dsym);
+                        type_syms.push(dsym);
+                    }
+                }
+            }
+        }
+        if let Some(imps) = self.impls_by_crate_self.remove(&(cr, sym)) {
+            for (imp, f) in imps {
+                self.drain_impl_with_children(world, imp, f, complex, scan_nodes, newly_reached);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_fn_for_crate(
+        &mut self,
+        world: &World,
+        cr: u32,
+        sym: u32,
+        plain: &mut Vec<(u32, u32)>,
+        complex: &mut Vec<(u32, u32)>,
+        scan_nodes: &mut Vec<(u32, u32, bool, bool)>,
+        newly_reached: &mut Vec<u32>,
+    ) {
+        if let Some(entries) = self.by_crate_fn.remove(&(cr, sym)) {
+            for (d, f, tag) in entries {
+                if self.by_def.remove(&d).is_some() {
+                    self.mark_def_reached(world, d, newly_reached);
+                    let parent = world.def_parent[d as usize];
+                    if parent != NONE
+                        && world.kind(parent) == DefKind::Impl
+                        && let Some(&(pf, _)) = self.by_def.get(&parent)
+                    {
+                        self.drain_impl_with_children(world, parent, pf, complex, scan_nodes, newly_reached);
+                    }
+                    if tag == 0 {
+                        plain.push((d, f));
+                    } else {
+                        complex.push((d, f));
+                    }
+                    scan_nodes.push((d, f, true, true));
+                }
+            }
+        }
+        if let Some(entries) = self.skeleton_fns.remove(&(cr, sym)) {
+            for (d, f) in entries {
+                self.mark_def_reached(world, d, newly_reached);
+                if world.def_ty[d as usize].is_none() {
+                    complex.push((d, f));
+                }
+                scan_nodes.push((d, f, true, true));
+            }
+        }
+    }
+
+    fn drain_for_wave(&mut self, world: &World, items: &Items, wave_defs: &[u32], extra_defs: &[u32]) -> DrainedSigBatch {
+        use nanorust_syntax::T;
+        if self.by_def.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut plain: Vec<(u32, u32)> = Vec::new();
+        let mut complex: Vec<(u32, u32)> = Vec::new();
+        let mut fn_syms: Vec<u32> = Vec::new();
+        let mut type_syms: Vec<u32> = Vec::new();
+        let mut scan_nodes: Vec<(u32, u32, bool, bool)> = Vec::new();
+        let mut newly_reached: Vec<u32> = Vec::new();
+
+        for &def in wave_defs.iter().chain(extra_defs.iter()) {
+            self.mark_def_reached(world, def, &mut newly_reached);
+            let parent = world.def_parent[def as usize];
+            if parent != NONE && world.kind(parent) == DefKind::Impl {
+                if let Some(&(pfile, _)) = self.by_def.get(&parent) {
+                    self.drain_impl_with_children(world, parent, pfile, &mut complex, &mut scan_nodes, &mut newly_reached);
+                } else if self.scanned_impls.insert(parent) {
+                    self.mark_def_reached(world, parent, &mut newly_reached);
+                    if let Some(&pfile) = items.def_file.get(&parent) {
+                        scan_nodes.push((parent, pfile, true, true));
+                    }
+                    if let Some(&sty) = world.impl_self.get(&parent) {
+                        self.drain_ty_adts(world, sty, &mut complex, &mut type_syms, &mut scan_nodes, &mut newly_reached);
+                    }
+                }
+            }
+            let dty = world.def_ty[def as usize];
+            if !dty.is_none() {
+                self.drain_ty_adts(world, dty, &mut complex, &mut type_syms, &mut scan_nodes, &mut newly_reached);
+            }
+            if let Some((file, tag)) = self.by_def.remove(&def) {
+                if tag == 0 {
+                    plain.push((def, file));
+                } else {
+                    complex.push((def, file));
+                }
+            }
+            let dsym = world.def_name[def as usize];
+            if self.all_seen_type_syms.insert(dsym) {
+                self.all_seen_type_list.push(dsym);
+                type_syms.push(dsym);
+            }
+            if self.all_seen_fn_syms.insert(dsym) {
+                self.all_seen_fn_list.push(dsym);
+                fn_syms.push(dsym);
+            }
+            if let Some(&file) = items.def_file.get(&def) {
+                scan_nodes.push((def, file, false, false));
+            }
+        }
+
+        let mut scan_cursor = 0usize;
+        let mut alias_q: Vec<u32> = Vec::new();
+        while scan_cursor < scan_nodes.len() || !type_syms.is_empty() || !fn_syms.is_empty() || !newly_reached.is_empty() {
+            while scan_cursor < scan_nodes.len() {
+                let (def, file, header_only, types_only) = scan_nodes[scan_cursor];
+                scan_cursor += 1;
+                let node = world.def_node[def as usize];
+                if node == NONE {
+                    continue;
+                }
+                let is_const_or_static = matches!(world.kind(def), DefKind::Const | DefKind::Static | DefKind::AssocConst);
+                let src = items.files[file as usize].src();
+                for t in src.lo(node)..src.hi(node) {
+                    let tk = src.tok(t);
+                    if (header_only && tk == T::OpenBrace) || (types_only && is_const_or_static && tk == T::Eq) {
+                        break;
+                    }
+                    if tk.is_ident_like()
+                        && let Some(sym) = world.syms.get(src.ident(t))
+                    {
+                        if let Some(&croot) = world.workspace_crates.get(&sym) {
+                            self.mark_crate_reached(croot, &mut newly_reached);
+                        }
+                        if self.known_type_syms.contains(&sym) && self.all_seen_type_syms.insert(sym) {
+                            self.all_seen_type_list.push(sym);
+                            type_syms.push(sym);
+                            alias_q.push(sym);
+                            while let Some(cur) = alias_q.pop() {
+                                if let Some(targets) = self.alias_targets.get(&cur) {
+                                    for &tsym in targets {
+                                        if self.known_type_syms.contains(&tsym) && self.all_seen_type_syms.insert(tsym) {
+                                            self.all_seen_type_list.push(tsym);
+                                            type_syms.push(tsym);
+                                            alias_q.push(tsym);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !types_only && self.known_fn_syms.contains(&sym) && self.all_seen_fn_syms.insert(sym) {
+                            self.all_seen_fn_list.push(sym);
+                            fn_syms.push(sym);
+                            alias_q.push(sym);
+                            while let Some(cur) = alias_q.pop() {
+                                if let Some(targets) = self.alias_targets.get(&cur) {
+                                    for &tsym in targets {
+                                        if self.known_fn_syms.contains(&tsym) && self.all_seen_fn_syms.insert(tsym) {
+                                            self.all_seen_fn_list.push(tsym);
+                                            fn_syms.push(tsym);
+                                            alias_q.push(tsym);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            while let Some(cr) = newly_reached.pop() {
+                for ti in 0..self.all_seen_type_list.len() {
+                    let sym = self.all_seen_type_list[ti];
+                    self.drain_type_for_crate(world, cr, sym, &mut complex, &mut type_syms, &mut scan_nodes, &mut newly_reached);
+                }
+                for fi in 0..self.all_seen_fn_list.len() {
+                    let sym = self.all_seen_fn_list[fi];
+                    self.drain_fn_for_crate(world, cr, sym, &mut plain, &mut complex, &mut scan_nodes, &mut newly_reached);
+                }
+            }
+            while let Some(sym) = type_syms.pop() {
+                for ci in 0..self.reached_crates_list.len() {
+                    let cr = self.reached_crates_list[ci];
+                    self.drain_type_for_crate(world, cr, sym, &mut complex, &mut type_syms, &mut scan_nodes, &mut newly_reached);
+                }
+            }
+            while let Some(sym) = fn_syms.pop() {
+                for ci in 0..self.reached_crates_list.len() {
+                    let cr = self.reached_crates_list[ci];
+                    self.drain_fn_for_crate(world, cr, sym, &mut plain, &mut complex, &mut scan_nodes, &mut newly_reached);
+                }
+            }
+        }
+
+        plain.sort_unstable_by_key(|&(d, _)| d);
+        plain.dedup_by_key(|item| item.0);
+        complex.sort_unstable_by_key(|&(d, _)| d);
+        complex.dedup_by_key(|item| item.0);
+        (plain, complex)
+    }
+}
+
+struct CheckWorkerState {
+    world: World,
+    synced_sigs: usize,
+    synced_opaques: usize,
+    main_memo: Vec<Ty>,
+    prev_tys: u32,
+    prev_defs: u32,
+    prev_dyns: u32,
+    prev_syms: u32,
+    prev_adt_loaded_len: usize,
+    reported_adts: FastSet<u32>,
+}
+
+unsafe impl Send for CheckWorkerState {}
+
+struct LazyCheckPool {
+    capacity: usize,
+    workers: Vec<Option<CheckWorkerState>>,
+    deltas: Vec<WorkerWorldDelta>,
+    memos: Vec<Vec<Ty>>,
+    dmaps: Vec<Vec<u32>>,
+    smaps: Vec<Vec<u32>>,
+    ty_translated: Vec<usize>,
+    cmaps: Vec<Vec<u32>>,
+    all_wave_sigs: Vec<(u32, Ty, bool)>,
+    all_opaques: Vec<(u32, Ty)>,
+    seen_opaques: FastSet<u32>,
+    main_delta: WorkerWorldDelta,
+    main_prev_tys: u32,
+    main_prev_defs: u32,
+    main_prev_dyns: u32,
+    main_prev_syms: u32,
+    snap_defs: u32,
+    snap_closures: u32,
+    snap_consts_len: usize,
+    had_failed_closure: bool,
+}
+
+impl LazyCheckPool {
+    fn new(world: &mut World, count: usize, impls_index: Option<&ImplsBySelfIndex>) -> Self {
+        world.syms.freeze();
+        let cap = count.clamp(1, crate::pool::max_workers());
+        let snap_tys = world.tys.len() as u32;
+        let snap_defs = world.def_kind.len() as u32;
+        let snap_dyns = world.ext.dyn_hashes.len() as u32;
+        let snap_syms = world.syms.len() as u32;
+        let snap_closures = world.closures.len() as u32;
+        let seen_opaques: FastSet<u32> = world.opaque_concrete.keys().copied().collect();
+        let snap_consts_len = world.const_values.len();
+        let world_ref = crate::world::WorkerWorldRef::new(world);
+        let mut workers: Vec<Option<CheckWorkerState>> = (0..cap).map(|_| None).collect();
+        crate::pool::run_workers_mut(&mut workers, |_, slot| {
+            let cloned = world_ref.clone_for_check(impls_index);
+            let prev_adt_loaded_len = cloned.ext.adt_loaded.len();
+            let reported_adts: FastSet<u32> = cloned.ext.adt_loaded.iter().filter_map(|(&d, &ok)| ok.then_some(d)).collect();
+            *slot = Some(CheckWorkerState {
+                world: cloned,
+                synced_sigs: 0,
+                synced_opaques: 0,
+                main_memo: Vec::new(),
+                prev_tys: snap_tys,
+                prev_defs: snap_defs,
+                prev_dyns: snap_dyns,
+                prev_syms: snap_syms,
+                prev_adt_loaded_len,
+                reported_adts,
+            });
+        });
+        Self {
+            capacity: cap,
+            workers,
+            deltas: (0..cap)
+                .map(|_| WorkerWorldDelta::empty(snap_tys, snap_defs, snap_dyns, snap_syms))
+                .collect(),
+            memos: (0..cap).map(|_| Vec::new()).collect(),
+            dmaps: (0..cap).map(|_| Vec::new()).collect(),
+            smaps: (0..cap).map(|_| Vec::new()).collect(),
+            ty_translated: vec![0; cap],
+            cmaps: (0..cap).map(|_| Vec::new()).collect(),
+            all_wave_sigs: Vec::new(),
+            all_opaques: Vec::new(),
+            seen_opaques,
+            main_delta: WorkerWorldDelta::empty(snap_tys, snap_defs, snap_dyns, snap_syms),
+            main_prev_tys: snap_tys,
+            main_prev_defs: snap_defs,
+            main_prev_dyns: snap_dyns,
+            main_prev_syms: snap_syms,
+            snap_defs,
+            snap_closures,
+            snap_consts_len,
+            had_failed_closure: false,
+        }
+    }
+
+    fn retire(mut self) {
+        if self.workers.len() >= 2 {
+            crate::pool::run_workers_mut(&mut self.workers, |_, slot| {
+                drop(slot.take());
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_lazy_check_waves(
+    world: &mut World,
+    items: &mut Items,
+    scope_bodies: &[u32],
+    local_defs_end: u32,
+    scope_defs_end: u32,
+    lazy_cfg: &LazyConfig,
+    deferred_sigs: &mut Option<DeferredFnSigs>,
+    checked_map: &mut Vec<Option<Typeck>>,
+    checked_count: &mut usize,
+    refused: &mut Vec<(String, Error)>,
+    verdict_hits: &mut usize,
+    verdict_misses: &mut usize,
+    mut verdict_cache: Option<&mut crate::verdict::ItemVerdictCache>,
+    worker_cap: Option<&(dyn Fn(usize) -> usize + Sync)>,
+    pool_lock: Option<&std::sync::Mutex<()>>,
+    impls_index: Option<&ImplsBySelfIndex>,
+    strict: bool,
+    fail_fast: bool,
+    crate_name_for_diag: &str,
+) -> LazyReachability {
+    let mut reach = LazyReachability::new(world, scope_bodies, scope_defs_end);
+    reach.seed_roots(world, items, scope_bodies, local_defs_end, scope_defs_end, lazy_cfg);
+    let mut verdict_env = if verdict_cache.is_some() {
+        Some(crate::verdict::VerdictEnv::new(world, local_defs_end))
+    } else {
+        None
+    };
+    let mut stopped = false;
+    let mut check_pool: Option<LazyCheckPool> = None;
+    let mut scanned_consts: FastSet<u32> = FastSet::default();
+
+    while !stopped && !reach.next_wave.is_empty() {
+        let mut wave = std::mem::take(&mut reach.next_wave);
+        wave.sort_unstable();
+        wave.dedup();
+
+        let mut wave_new_sigs: Vec<(u32, Ty, bool)> = Vec::new();
+        let mut wave_had_complex_sigs = false;
+        if let Some(ds) = deferred_sigs.as_mut() {
+            let extra_consts: Vec<u32> = if reach.visited_consts.len() > scanned_consts.len() {
+                let mut v: Vec<u32> = reach.visited_consts.iter().copied().filter(|&c| scanned_consts.insert(c)).collect();
+                v.sort_unstable();
+                v
+            } else {
+                Vec::new()
+            };
+            let (plain_batch, complex_batch) = ds.drain_for_wave(world, items, &wave, &extra_consts);
+            if !complex_batch.is_empty() {
+                items.pending = complex_batch;
+                let _ = lower_signatures(world, items);
+                wave_had_complex_sigs = true;
+            }
+            if !plain_batch.is_empty() {
+                for &(sd, sf) in &plain_batch {
+                    if !items.params.contains_key(&sd) {
+                        populate_plain_fn_params(world, items, sd, sf);
+                    }
+                }
+                parallel_lower_fn_sigs(world, items, &plain_batch, worker_cap, pool_lock, impls_index);
+                wave_new_sigs.reserve(plain_batch.len());
+                for (sd, _) in plain_batch {
+                    wave_new_sigs.push((sd, world.def_ty[sd as usize], world.def_has_self.contains(sd)));
+                }
+            }
+        }
+        if wave_had_complex_sigs && let Some(old) = check_pool.take() {
+            old.retire();
+        }
+
+        let mut scan_defs: Vec<u32> = Vec::with_capacity(wave.len());
+        let mut opaque_wave: Vec<u32> = Vec::new();
+        let mut regular_wave: Vec<u32> = Vec::with_capacity(wave.len());
+        for &def in &wave {
+            if has_opaque_return(world, def) {
+                opaque_wave.push(def);
+            } else {
+                regular_wave.push(def);
+            }
+        }
+
+        if !opaque_wave.is_empty() {
+            let mut check_scratch = crate::pool::take_check_scratch();
+            for def in opaque_wave {
+                let mut cx = Cx::new_with_scratch(world, items, def, check_scratch);
+                let res = cx.check_fn();
+                let (t, s) = cx.into_parts();
+                check_scratch = s;
+                match res {
+                    Ok(()) => {
+                        let idx = def as usize;
+                        if idx >= checked_map.len() {
+                            checked_map.resize_with(idx + 1, || None);
+                        }
+                        if checked_map[idx].is_none() {
+                            *checked_count += 1;
+                        }
+                        checked_map[idx] = Some(t);
+                        scan_defs.push(def);
+                    }
+                    Err(error) => {
+                        if strict {
+                            panic_strict(
+                                crate_name_for_diag,
+                                "check",
+                                &world.path(def),
+                                &format_error_span(items, def, &error),
+                                &error,
+                            );
+                        }
+                        refused.push((world.path(def), error));
+                        if fail_fast {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            crate::pool::put_check_scratch(check_scratch);
+        }
+
+        if !stopped && !regular_wave.is_empty() {
+            let to_check = if let (Some(cache), Some(env)) = (verdict_cache.as_deref(), verdict_env.as_mut()) {
+                let mut misses = Vec::with_capacity(regular_wave.len());
+                for def in regular_wave {
+                    if def < local_defs_end
+                        && let Some(tc) = crate::verdict::try_replay_verdict(cache, world, items, env, def)
+                    {
+                        let idx = def as usize;
+                        if idx >= checked_map.len() {
+                            checked_map.resize_with(idx + 1, || None);
+                        }
+                        if checked_map[idx].is_none() {
+                            *checked_count += 1;
+                        }
+                        checked_map[idx] = Some(tc);
+                        scan_defs.push(def);
+                        *verdict_hits += 1;
+                    } else {
+                        misses.push(def);
+                        *verdict_misses += 1;
+                    }
+                }
+                misses
+            } else {
+                regular_wave
+            };
+
+            let checked_now = to_check.clone();
+            let check_min = if to_check.len() >= 800 {
+                usize::MAX
+            } else if to_check.len() >= 400 {
+                2
+            } else {
+                1
+            };
+            let min_par = if check_pool.is_some() { 4 } else { 8 };
+            let (check_cap, _check_lease) = if to_check.len() < min_par {
+                (1, None)
+            } else {
+                acquire_phase_cap(worker_cap, pool_lock, check_min, false)
+            };
+            let check_workers = if to_check.len() < min_par {
+                1
+            } else if check_pool.is_some() {
+                crate::pool::workers_for_cap(to_check.len(), 2, check_cap)
+            } else {
+                crate::pool::workers_for_cap(to_check.len(), crate::pool::MIN_ITEMS_PER_WORKER_CHECK, check_cap)
+            };
+            if to_check.is_empty() {
+                if let Some(pool) = check_pool.as_mut()
+                    && !wave_new_sigs.is_empty()
+                {
+                    pool.all_wave_sigs.extend_from_slice(&wave_new_sigs);
+                }
+            } else if check_workers <= 1 {
+                if let Some(pool) = check_pool.as_mut()
+                    && !wave_new_sigs.is_empty()
+                {
+                    pool.all_wave_sigs.extend_from_slice(&wave_new_sigs);
+                }
+                let mut check_scratch = crate::pool::take_check_scratch();
+                for def in to_check {
+                    let mut cx = Cx::new_with_scratch(world, items, def, check_scratch);
+                    let res = cx.check_fn();
+                    let (t, s) = cx.into_parts();
+                    check_scratch = s;
+                    match res {
+                        Ok(()) => {
+                            let idx = def as usize;
+                            if idx >= checked_map.len() {
+                                checked_map.resize_with(idx + 1, || None);
+                            }
+                            if checked_map[idx].is_none() {
+                                *checked_count += 1;
+                            }
+                            checked_map[idx] = Some(t);
+                            scan_defs.push(def);
+                        }
+                        Err(error) => {
+                            if strict {
+                                panic_strict(
+                                    crate_name_for_diag,
+                                    "check",
+                                    &world.path(def),
+                                    &format_error_span(items, def, &error),
+                                    &error,
+                                );
+                            }
+                            refused.push((world.path(def), error));
+                            if fail_fast {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                crate::pool::put_check_scratch(check_scratch);
+            } else {
+                let mut order: Vec<(usize, usize)> = to_check
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &def)| (i, ast_body_weight(world, items, def)))
+                    .collect();
+                order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+                let need_new_pool = match check_pool.as_ref() {
+                    None => true,
+                    Some(p) => {
+                        p.capacity < check_workers
+                            || (world.opaque_concrete.len() > p.seen_opaques.len()
+                                && world
+                                    .opaque_concrete
+                                    .iter()
+                                    .any(|(&d, &t)| !p.seen_opaques.contains(&d) && ty_has_closure(world, t, 0)))
+                    }
+                };
+                if need_new_pool {
+                    if let Some(old) = check_pool.take() {
+                        old.retire();
+                    }
+                    let pool_size = check_cap.max(check_workers).min(crate::pool::max_workers());
+                    check_pool = Some(LazyCheckPool::new(world, pool_size, impls_index));
+                } else if let Some(pool) = check_pool.as_mut()
+                    && !wave_new_sigs.is_empty()
+                {
+                    pool.all_wave_sigs.extend_from_slice(&wave_new_sigs);
+                }
+                let pool = check_pool.as_mut().expect("lazy check pool");
+                if !pool.all_wave_sigs.is_empty() || world.opaque_concrete.len() > pool.seen_opaques.len() {
+                    let cur_tys = world.tys.len() as u32;
+                    let cur_defs = world.def_kind.len() as u32;
+                    let cur_dyns = world.ext.dyn_hashes.len() as u32;
+                    let cur_syms = world.syms.len() as u32;
+                    if cur_tys > pool.main_prev_tys
+                        || cur_defs > pool.main_prev_defs
+                        || cur_dyns > pool.main_prev_dyns
+                        || cur_syms > pool.main_prev_syms
+                    {
+                        let slice =
+                            world.extract_delta_slice(pool.main_prev_tys, pool.main_prev_defs, pool.main_prev_dyns, pool.main_prev_syms);
+                        pool.main_delta.append(slice);
+                        pool.main_prev_tys = cur_tys;
+                        pool.main_prev_defs = cur_defs;
+                        pool.main_prev_dyns = cur_dyns;
+                        pool.main_prev_syms = cur_syms;
+                    }
+                    if world.opaque_concrete.len() > pool.seen_opaques.len() {
+                        let mut new_ops: Vec<(u32, Ty)> = world
+                            .opaque_concrete
+                            .iter()
+                            .filter(|&(&d, _)| pool.seen_opaques.insert(d))
+                            .map(|(&d, &t)| (d, t))
+                            .collect();
+                        new_ops.sort_by_key(|&(d, _)| d);
+                        pool.all_opaques.extend_from_slice(&new_ops);
+                    }
+                }
+
+                let snap_defs = pool.snap_defs;
+                let snap_closures = pool.snap_closures;
+                let all_sigs: &[(u32, Ty, bool)] = &pool.all_wave_sigs;
+                let all_opaques: &[(u32, Ty)] = &pool.all_opaques;
+                let main_delta: &WorkerWorldDelta = &pool.main_delta;
+                let mut safe_consts: Vec<(u32, crate::world::ConstVal)> = Vec::new();
+                if world.const_values.len() > pool.snap_consts_len {
+                    safe_consts = world
+                        .const_values
+                        .iter()
+                        .filter(|&(&d, v)| d < snap_defs && !const_val_refs_ge(v, snap_defs))
+                        .map(|(&d, v)| (d, v.clone()))
+                        .collect();
+                }
+                let main_const_values = std::sync::Arc::clone(&world.const_values);
+                let next = AtomicUsize::new(0);
+                let abort = AtomicBool::new(false);
+                let items_ref: &Items = items;
+                let active_count = check_workers.min(pool.capacity);
+                let mut worker_slots: Vec<(CheckWorkerOut, u32, usize)> =
+                    (0..active_count).map(|_| (CheckWorkerOut::default(), 0, 0)).collect();
+                let mut run_slots: Vec<(CheckWorkerState, CheckWorkerOut, u32, usize)> = pool.workers[..active_count]
+                    .iter_mut()
+                    .map(|w| {
+                        (
+                            w.take().expect("pre-initialized check worker state"),
+                            CheckWorkerOut::default(),
+                            0,
+                            0,
+                        )
+                    })
+                    .collect();
+                crate::pool::run_workers_mut(&mut run_slots, |_, (st, out, cl_before, cl_after)| {
+                    if st.synced_sigs < all_sigs.len() {
+                        if st.main_memo.len() < main_delta.kind.len() {
+                            st.main_memo.resize(main_delta.kind.len(), Ty::NONE);
+                        }
+                        for &(sd, sty, has_self) in &all_sigs[st.synced_sigs..] {
+                            let w_ty = st.world.translate_ty_from_delta(main_delta, sty, &mut st.main_memo);
+                            st.world.def_ty[sd as usize] = w_ty;
+                            st.world.def_has_self.set(sd, has_self);
+                        }
+                        st.synced_sigs = all_sigs.len();
+                    }
+                    if st.synced_opaques < all_opaques.len() {
+                        if st.main_memo.len() < main_delta.kind.len() {
+                            st.main_memo.resize(main_delta.kind.len(), Ty::NONE);
+                        }
+                        for &(od, oty) in &all_opaques[st.synced_opaques..] {
+                            let w_ty = st.world.translate_ty_from_delta(main_delta, oty, &mut st.main_memo);
+                            std::sync::Arc::make_mut(&mut st.world.opaque_concrete).insert(od, w_ty);
+                        }
+                        st.synced_opaques = all_opaques.len();
+                    }
+                    if !safe_consts.is_empty() {
+                        let missing = safe_consts.iter().any(|(d, _)| !st.world.const_values.contains_key(d));
+                        if missing {
+                            let cv = std::sync::Arc::make_mut(&mut st.world.const_values);
+                            for (d, v) in &safe_consts {
+                                cv.entry(*d).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
+                    *cl_before = st.world.closures.len() as u32;
+                    let mut scratch = crate::pool::take_check_scratch();
+                    loop {
+                        if fail_fast && abort.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let pos = next.fetch_add(1, Ordering::Relaxed);
+                        if pos >= order.len() {
+                            break;
+                        }
+                        let job_idx = order[pos].0;
+                        let def = to_check[job_idx];
+                        let c0 = st.world.closures.len() as u32;
+                        let mut cx = Cx::new_with_scratch(&mut st.world, items_ref, def, scratch);
+                        let res = cx.check_fn();
+                        let (t, s) = cx.into_parts();
+                        scratch = s;
+                        let c1 = st.world.closures.len() as u32;
+                        if res.is_err() && fail_fast {
+                            abort.store(true, Ordering::Relaxed);
+                        }
+                        out.jobs.push((job_idx, def, c0, c1, res.map(|()| t)));
+                    }
+                    crate::pool::put_check_scratch(scratch);
+                    *cl_after = st.world.closures.len();
+                    let slice = st.world.extract_delta_slice(st.prev_tys, st.prev_defs, st.prev_dyns, st.prev_syms);
+                    st.prev_tys = st.world.tys.len() as u32;
+                    st.prev_defs = st.world.def_kind.len() as u32;
+                    st.prev_dyns = st.world.ext.dyn_hashes.len() as u32;
+                    st.prev_syms = st.world.syms.len() as u32;
+                    out.delta = Some(slice);
+                    out.closures = st.world.closures[*cl_before as usize..].to_vec();
+                    if st.world.ext.adt_loaded.len() > st.prev_adt_loaded_len {
+                        st.prev_adt_loaded_len = st.world.ext.adt_loaded.len();
+                        let mut adts: Vec<u32> = Vec::new();
+                        for (&d, &ok) in &st.world.ext.adt_loaded {
+                            if ok && st.reported_adts.insert(d) {
+                                adts.push(d);
+                            }
+                        }
+                        adts.sort_unstable();
+                        out.loaded_adts = adts;
+                    }
+                    if !std::sync::Arc::ptr_eq(&st.world.const_values, &main_const_values) {
+                        let mut consts: Vec<(u32, crate::world::ConstVal)> = st
+                            .world
+                            .const_values
+                            .iter()
+                            .filter(|(d, _)| !main_const_values.contains_key(d))
+                            .map(|(&d, v)| (d, v.clone()))
+                            .collect();
+                        consts.sort_by_key(|(d, _)| *d);
+                        out.const_values = consts;
+                    }
+                });
+                drop(_check_lease);
+                for (wi, (st, out, cl_before, cl_after)) in run_slots.into_iter().enumerate() {
+                    pool.workers[wi] = Some(st);
+                    worker_slots[wi] = (out, cl_before, cl_after);
+                }
+                for (wi, (out, _, cl_after)) in worker_slots.iter_mut().enumerate() {
+                    if let Some(slice) = out.delta.take() {
+                        pool.deltas[wi].append(slice);
+                    }
+                    let dlen = pool.deltas[wi].kind.len();
+                    if pool.memos[wi].len() < dlen {
+                        pool.memos[wi].resize(dlen, Ty::NONE);
+                    }
+                    let clen = cl_after.saturating_sub(snap_closures as usize);
+                    if pool.cmaps[wi].len() < clen {
+                        pool.cmaps[wi].resize(clen, NONE);
+                    }
+                }
+                let mut job_loc: Vec<Option<(usize, usize)>> = vec![None; to_check.len()];
+                let mut any_failed_closure = false;
+                for (wi, (out, _, _)) in worker_slots.iter().enumerate() {
+                    for (ji, &(job_idx, _, _, _, ref res)) in out.jobs.iter().enumerate() {
+                        job_loc[job_idx] = Some((wi, ji));
+                        if res.is_err() {
+                            any_failed_closure = true;
+                        }
+                    }
+                }
+                let mut adt_hashes: Vec<u128> = Vec::new();
+                for (wi, (out, _, _)) in worker_slots.iter().enumerate() {
+                    let delta = &pool.deltas[wi];
+                    for &adt in &out.loaded_adts {
+                        let m_adt = world.translate_def_from_delta(delta, adt);
+                        if let Some(&h) = world.def_hash.get(&m_adt) {
+                            adt_hashes.push(h);
+                        } else if let Some(&(rec_id, row)) = world.ext.def_src.get(&m_adt) {
+                            adt_hashes.push(world.ext.recs[rec_id as usize].def_hash(row));
+                        } else {
+                            world.load_adt(m_adt);
+                        }
+                    }
+                }
+                adt_hashes.sort_unstable();
+                adt_hashes.dedup();
+                for h in adt_hashes {
+                    if let Some(m_adt) = world.def_for_hash(h) {
+                        world.load_adt(m_adt);
+                    }
+                }
+                let mut merged_consts: Vec<(u32, crate::world::ConstVal)> = Vec::new();
+                for (wi, (out, _, _)) in worker_slots.iter().enumerate() {
+                    let delta = &pool.deltas[wi];
+                    for (d, val) in &out.const_values {
+                        let md = world.translate_def_from_delta(delta, *d);
+                        if !world.const_values.contains_key(&md) {
+                            let mut v = val.clone();
+                            translate_const_val_from_delta(world, delta, &mut v);
+                            merged_consts.push((md, v));
+                        }
+                    }
+                }
+                let had_new_consts = !merged_consts.is_empty();
+                merged_consts.sort_by_key(|(d, _)| *d);
+                if !merged_consts.is_empty() {
+                    let cv = std::sync::Arc::make_mut(&mut world.const_values);
+                    for (md, v) in merged_consts {
+                        cv.entry(md).or_insert(v);
+                    }
+                }
+                if any_failed_closure {
+                    pool.had_failed_closure = true;
+                }
+                let use_par_translate = !fail_fast && !pool.had_failed_closure && active_count >= 2 && to_check.len() >= 16;
+                if use_par_translate {
+                    for &loc in &job_loc {
+                        let Some((wi, ji)) = loc else {
+                            continue;
+                        };
+                        let (out, cl_before, _) = &worker_slots[wi];
+                        let (_, _, c0, c1, ref outcome) = out.jobs[ji];
+                        if outcome.is_ok() && c1 > c0 {
+                            let delta = &pool.deltas[wi];
+                            let memo = &mut pool.memos[wi];
+                            let cmap = &mut pool.cmaps[wi];
+                            let base_new = world.closures.len() as u32;
+                            for wc in c0..c1 {
+                                let rel = (wc - snap_closures) as usize;
+                                cmap[rel] = base_new + (wc - c0);
+                            }
+                            for wc in c0..c1 {
+                                let rel = (wc - snap_closures) as usize;
+                                let new_id = cmap[rel];
+                                let raw_info = &out.closures[(wc - *cl_before) as usize];
+                                let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
+                                for cap in &raw_info.captures {
+                                    translated_caps.push(crate::world::ClosureCapture {
+                                        local: cap.local,
+                                        ty: world.translate_ty_from_delta_with_closures(delta, Some((snap_closures, cmap)), cap.ty, memo),
+                                        mode: cap.mode,
+                                    });
+                                }
+                                let translated_params = raw_info
+                                    .params
+                                    .iter()
+                                    .map(|&pt| world.translate_ty_from_delta_with_closures(delta, Some((snap_closures, cmap)), pt, memo))
+                                    .collect();
+                                let translated_ret =
+                                    world.translate_ty_from_delta_with_closures(delta, Some((snap_closures, cmap)), raw_info.ret, memo);
+                                let parent_def = raw_info.parent_def;
+                                world.closures.push(crate::world::ClosureInfo {
+                                    parent_def,
+                                    node: raw_info.node,
+                                    kind: raw_info.kind,
+                                    is_move: raw_info.is_move,
+                                    captures: translated_caps,
+                                    params: translated_params,
+                                    ret: translated_ret,
+                                    body: raw_info.body,
+                                    param_nodes: raw_info.param_nodes.clone(),
+                                });
+                                world.closures_by_parent.entry(parent_def).or_default().push(new_id);
+                            }
+                        }
+                    }
+                    for wi in 0..active_count {
+                        let delta = &pool.deltas[wi];
+                        let memo = &mut pool.memos[wi];
+                        let cmap = &pool.cmaps[wi];
+                        let cl = if cmap.is_empty() {
+                            None
+                        } else {
+                            Some((snap_closures, cmap.as_slice()))
+                        };
+                        let dmap = &mut pool.dmaps[wi];
+                        let dstart = dmap.len();
+                        let dend = delta.new_def_hashes.len();
+                        if dend > dstart {
+                            dmap.reserve(dend - dstart);
+                            for i in dstart..dend {
+                                dmap.push(world.translate_def_from_delta(delta, delta.base_defs + i as u32));
+                            }
+                        }
+                        let smap = &mut pool.smaps[wi];
+                        let sstart = smap.len();
+                        let send = delta.new_syms.len();
+                        if send > sstart {
+                            smap.reserve(send - sstart);
+                            for i in sstart..send {
+                                smap.push(world.translate_sym_from_delta(delta, delta.base_syms + i as u32));
+                            }
+                        }
+                        let tstart = pool.ty_translated[wi];
+                        let tend = delta.kind.len();
+                        for rel in tstart..tend {
+                            if memo[rel].is_none() {
+                                world.translate_ty_from_delta_with_closures(delta, cl, Ty(delta.base_tys + rel as u32), memo);
+                            }
+                        }
+                        pool.ty_translated[wi] = tend;
+                    }
+                    let memos_ref = &pool.memos[..active_count];
+                    let cmaps_ref = &pool.cmaps[..active_count];
+                    let deltas_ref = &pool.deltas[..active_count];
+                    let def_maps_ref = &pool.dmaps[..active_count];
+                    let sym_maps_ref = &pool.smaps[..active_count];
+                    let mut par_items: Vec<(_, Vec<u32>)> = worker_slots
+                        .iter_mut()
+                        .map(|(out, _, _)| (std::mem::take(&mut out.jobs), Vec::new()))
+                        .collect();
+                    let def_kind_ref = &world.def_kind;
+                    let def_parent_ref = &world.def_parent;
+                    let def_src_ref = &world.ext.def_src;
+                    let adt_loaded_ref = &world.ext.adt_loaded;
+                    crate::pool::run_workers_mut(&mut par_items, |wi, (jobs, unloaded_adts)| {
+                        let delta = &deltas_ref[wi];
+                        let ty_map = &memos_ref[wi];
+                        let def_map = &def_maps_ref[wi];
+                        let sym_map = &sym_maps_ref[wi];
+                        let cmap = &cmaps_ref[wi];
+                        for (_, _, _, _, outcome) in jobs.iter_mut() {
+                            if let Ok(tc) = outcome {
+                                translate_typeck_readonly(
+                                    delta.base_tys,
+                                    delta.base_defs,
+                                    delta.base_syms,
+                                    snap_closures,
+                                    ty_map,
+                                    def_map,
+                                    sym_map,
+                                    cmap,
+                                    tc,
+                                );
+                                if !def_src_ref.is_empty() {
+                                    for res in &tc.res {
+                                        if let Res::Def(def) = *res
+                                            && (def as usize) < def_kind_ref.len()
+                                        {
+                                            let adt = match def_kind_ref[def as usize] {
+                                                DefKind::Struct | DefKind::Enum | DefKind::Union => def,
+                                                DefKind::Variant => def_parent_ref[def as usize],
+                                                _ => NONE,
+                                            };
+                                            if adt != NONE && def_src_ref.contains_key(&adt) && !adt_loaded_ref.contains_key(&adt) {
+                                                unloaded_adts.push(adt);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let mut extra_adts: Vec<u32> = Vec::new();
+                    for (wi, (jobs, adts)) in par_items.into_iter().enumerate() {
+                        worker_slots[wi].0.jobs = jobs;
+                        extra_adts.extend_from_slice(&adts);
+                    }
+                    if !extra_adts.is_empty() {
+                        extra_adts.sort_unstable();
+                        extra_adts.dedup();
+                        for adt in extra_adts {
+                            world.load_adt(adt);
+                        }
+                    }
+                }
+                let mut retry_scratch = None;
+                for loc in job_loc {
+                    let Some((wi, ji)) = loc else {
+                        continue;
+                    };
+                    let (out, cl_before, _) = &mut worker_slots[wi];
+                    let (_, def, c0, c1, outcome) = std::mem::replace(&mut out.jobs[ji], (0, 0, 0, 0, Err(Error::Missing(String::new()))));
+                    let delta = &pool.deltas[wi];
+                    let memo = &mut pool.memos[wi];
+                    let cmap = &mut pool.cmaps[wi];
+                    match outcome {
+                        Ok(mut tc) => {
+                            if !use_par_translate {
+                                if c1 > c0 {
+                                    let base_new = world.closures.len() as u32;
+                                    for wc in c0..c1 {
+                                        let rel = (wc - snap_closures) as usize;
+                                        cmap[rel] = base_new + (wc - c0);
+                                    }
+                                    for wc in c0..c1 {
+                                        let rel = (wc - snap_closures) as usize;
+                                        let new_id = cmap[rel];
+                                        let raw_info = out.closures[(wc - *cl_before) as usize].clone();
+                                        let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
+                                        for cap in raw_info.captures {
+                                            translated_caps.push(crate::world::ClosureCapture {
+                                                local: cap.local,
+                                                ty: world.translate_ty_from_delta_with_closures(
+                                                    delta,
+                                                    Some((snap_closures, cmap)),
+                                                    cap.ty,
+                                                    memo,
+                                                ),
+                                                mode: cap.mode,
+                                            });
+                                        }
+                                        let translated_params = raw_info
+                                            .params
+                                            .iter()
+                                            .map(|&pt| {
+                                                world.translate_ty_from_delta_with_closures(delta, Some((snap_closures, cmap)), pt, memo)
+                                            })
+                                            .collect();
+                                        let translated_ret = world.translate_ty_from_delta_with_closures(
+                                            delta,
+                                            Some((snap_closures, cmap)),
+                                            raw_info.ret,
+                                            memo,
+                                        );
+                                        let parent_def = raw_info.parent_def;
+                                        world.closures.push(crate::world::ClosureInfo {
+                                            parent_def,
+                                            node: raw_info.node,
+                                            kind: raw_info.kind,
+                                            is_move: raw_info.is_move,
+                                            captures: translated_caps,
+                                            params: translated_params,
+                                            ret: translated_ret,
+                                            body: raw_info.body,
+                                            param_nodes: raw_info.param_nodes,
+                                        });
+                                        world.closures_by_parent.entry(parent_def).or_default().push(new_id);
+                                    }
+                                }
+                                translate_typeck_from_delta(world, delta, snap_closures, cmap, &mut tc, memo);
+                            }
+                            let idx = def as usize;
+                            if idx >= checked_map.len() {
+                                checked_map.resize_with(idx + 1, || None);
+                            }
+                            if checked_map[idx].is_none() {
+                                *checked_count += 1;
+                            }
+                            checked_map[idx] = Some(tc);
+                            scan_defs.push(def);
+                        }
+                        Err(worker_err) => {
+                            if had_new_consts {
+                                let scratch = retry_scratch.take().unwrap_or_else(crate::pool::take_check_scratch);
+                                let mut cx = Cx::new_with_scratch(world, items, def, scratch);
+                                let retry_res = cx.check_fn();
+                                let (t, s) = cx.into_parts();
+                                retry_scratch = Some(s);
+                                match retry_res {
+                                    Ok(()) => {
+                                        let idx = def as usize;
+                                        if idx >= checked_map.len() {
+                                            checked_map.resize_with(idx + 1, || None);
+                                        }
+                                        if checked_map[idx].is_none() {
+                                            *checked_count += 1;
+                                        }
+                                        checked_map[idx] = Some(t);
+                                        scan_defs.push(def);
+                                    }
+                                    Err(error) => {
+                                        if strict {
+                                            panic_strict(
+                                                crate_name_for_diag,
+                                                "check",
+                                                &world.path(def),
+                                                &format_error_span(items, def, &error),
+                                                &error,
+                                            );
+                                        }
+                                        refused.push((world.path(def), error));
+                                        if fail_fast {
+                                            stopped = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                if strict {
+                                    panic_strict(
+                                        crate_name_for_diag,
+                                        "check",
+                                        &world.path(def),
+                                        &format_error_span(items, def, &worker_err),
+                                        &worker_err,
+                                    );
+                                }
+                                refused.push((world.path(def), worker_err));
+                                if fail_fast {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = retry_scratch {
+                    crate::pool::put_check_scratch(s);
+                }
+            }
+            if let (Some(cache), Some(env)) = (verdict_cache.as_deref_mut(), verdict_env.as_mut()) {
+                for def in checked_now {
+                    if def < local_defs_end
+                        && let Some(tc) = checked_map.get(def as usize).and_then(Option::as_ref)
+                    {
+                        crate::verdict::record_verdict(cache, world, items, env, def, tc);
+                    }
+                }
+            }
+        }
+
+        if !stopped {
+            scan_defs.sort_unstable();
+            scan_defs.dedup();
+            for def in scan_defs {
+                if let Some(tc) = checked_map.get(def as usize).and_then(Option::as_ref) {
+                    reach.scan_typeck(world, items, tc);
+                }
+            }
+        }
+    }
+    if let Some(pool) = check_pool.take() {
+        pool.retire();
+    }
+    reach
 }

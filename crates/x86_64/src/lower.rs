@@ -98,8 +98,37 @@ pub fn has_avx512(features: u64) -> bool {
         false
     }
 }
+
+pub fn has_avx512_ifma(features: u64) -> bool {
+    if !has_avx512(features) {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512ifma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub fn has_adx(features: u64) -> bool {
+    const REQ: u64 = nanorust_ir::features::BMI2 | nanorust_ir::features::AVX2;
+    if (features & REQ) != REQ {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("adx")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
 pub const BLOCK_NONE: u32 = u32::MAX;
-const INST_ABSORBED: u8 = 1 << 0;
+pub(crate) const INST_ABSORBED: u8 = 1 << 0;
 const INST_FOLDED_LOAD: u8 = 1 << 1;
 const INST_SCALED_ADD: u8 = 1 << 2;
 const VAL_PLAN_OPERAND: u8 = 1 << 0;
@@ -253,7 +282,7 @@ pub fn call_clobbers(call_conv: CallConv) -> PRegSet {
     for number in abi::clobbered_gprs(call_conv) {
         set.insert(gpr_preg(Gpr::from_number(number)));
     }
-    for number in 0..XMM_COUNT {
+    for number in 0..crate::regs::ZMM_COUNT as u8 {
         set.insert(xmm_preg(number));
     }
     set
@@ -438,6 +467,7 @@ pub struct LowerScratch {
     pub(crate) switch_targets: Vec<(u32, u32)>,
     pub(crate) rmw_stores: Vec<(u32, crate::inst::AluOp, Value)>,
     pub(crate) dual_select_skip: Option<Inst>,
+    pub(crate) ifma_a_cache: Option<(Value, i32, crate::inst::EvexWidth, VReg, usize)>,
     pub(crate) coalesced_stores: Vec<(u32, i32, u8, i32)>,
     pub constants: Vec<u128>,
     pub constants256: Vec<u128>,
@@ -485,7 +515,7 @@ pub struct LowerScratch {
     pub(crate) cleanup_targets: DenseBitSet<Block>,
     catch_pads: Vec<u32>,
     incoming_call: IndexVec<Block, Option<nanorust_ir::BlockCall>>,
-    inst_flags: IndexVec<Inst, u8>,
+    pub(crate) inst_flags: IndexVec<Inst, u8>,
     pub(crate) val_flags: IndexVec<Value, u8>,
     scaled_adds: Vec<(u32, Value, Value, Option<Scale>, Scale, i32)>,
     dead_shift_uses: Vec<(u32, u32)>,
@@ -497,6 +527,8 @@ pub struct LowerScratch {
     pub(crate) cold_blocks: DenseBitSet<usize>,
     pub(crate) coalesced_copies: Vec<CoalescedCopy>,
     pub(crate) coalesced_zero_fills: Vec<CoalescedZeroFill>,
+    pub(crate) muladd_rows: Vec<MulAddRow>,
+    pub(crate) ifma_batches: Vec<IfmaBatch>,
     copy_pending: Vec<PendingCopyLoad>,
     copy_pairs: Vec<CopyPair>,
     zero_stores: Vec<(usize, Inst, i64, Value, i32, u32)>,
@@ -516,6 +548,37 @@ pub struct LowerScratch {
     hc_bfs: Vec<Block>,
     hc_def_block: IndexVec<Value, Block>,
     pub(crate) avx2: crate::lower_avx2::Avx2Plan,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MulAddStep {
+    pub(crate) b_val: Value,
+    pub(crate) b_mem: Option<(Value, i32)>,
+    pub(crate) acc_val: Option<Value>,
+    pub(crate) out_lo: Option<Value>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IfmaBatch {
+    pub(crate) emit_at: Inst,
+    pub(crate) op: crate::inst::EvexIfmaOp,
+    pub(crate) width: crate::inst::EvexWidth,
+    pub(crate) dst_addr: Value,
+    pub(crate) dst_off: i32,
+    pub(crate) acc_src: Option<(Value, i32)>,
+    pub(crate) a_addr: Value,
+    pub(crate) a_off: i32,
+    pub(crate) b_addr: Value,
+    pub(crate) b_off: i32,
+}
+
+#[derive(Clone)]
+pub(crate) struct MulAddRow {
+    pub(crate) trigger_inst: u32,
+    pub(crate) multiplier: Value,
+    pub(crate) steps: Vec<MulAddStep>,
+    pub(crate) final_carry_i128: Option<Value>,
+    pub(crate) final_carry_i64: Option<Value>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -813,6 +876,8 @@ impl<'a> Lower<'a> {
                         arg,
                     } = body.insts[splat_inst]
                     && (lower.s.inst_flags[splat_inst] & INST_ABSORBED) == 0
+                    && !lower.avx2_owns_inst(inst)
+                    && !lower.avx2_owns_inst(splat_inst)
                     && !matches!(lower.defining(arg), Some(InstData::Iconst { .. }))
                 {
                     lower.s.inst_flags[splat_inst] |= INST_ABSORBED;
@@ -828,6 +893,45 @@ impl<'a> Lower<'a> {
                 }
                 if let Some(b) = m.absorb_b {
                     lower.s.inst_flags[b] |= INST_ABSORBED;
+                }
+                continue;
+            }
+            if has_adx(lower.features)
+                && let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Iadd,
+                    args,
+                } = body.insts[inst]
+                && lower.value_type(body.inst_results(inst)[0]) == Type::I128
+            {
+                let mut absorbed_child = None;
+                for &side in &args {
+                    let rv = body.resolve(side);
+                    if lower.use_count(rv) != 1 {
+                        continue;
+                    }
+                    let ValueDef::Result(child, 0) = body.values[rv].def else {
+                        continue;
+                    };
+                    if (lower.s.inst_flags[child] & INST_ABSORBED) != 0 {
+                        continue;
+                    }
+                    if let InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Iadd,
+                        args: cargs,
+                    } = body.insts[child]
+                    {
+                        let child_has_absorbed_grandchild = cargs.iter().any(|&g| {
+                            let rg = body.resolve(g);
+                            matches!(body.values[rg].def, ValueDef::Result(gi, 0) if (lower.s.inst_flags[gi] & INST_ABSORBED) != 0)
+                        });
+                        if !child_has_absorbed_grandchild {
+                            absorbed_child = Some(child);
+                            break;
+                        }
+                    }
+                }
+                if let Some(child) = absorbed_child {
+                    lower.s.inst_flags[child] |= INST_ABSORBED;
                 }
                 continue;
             }
@@ -1241,6 +1345,91 @@ impl<'a> Lower<'a> {
                         )
                     {
                         lower.s.inst_flags[clz_inst] |= INST_ABSORBED;
+                    }
+                }
+            }
+        }
+        if lower.features & nanorust_ir::features::BMI1 != 0 {
+            for &block in &body.layout {
+                let blk_insts = &body.blocks[block].insts;
+                for (inst_pos, &inst) in blk_insts.iter().enumerate() {
+                    if (lower.s.inst_flags[inst] & INST_ABSORBED) != 0 {
+                        continue;
+                    }
+                    let InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Band,
+                        args,
+                    } = body.insts[inst]
+                    else {
+                        continue;
+                    };
+                    let res_val = body.inst_results(inst)[0];
+                    if (lower.s.val_flags[body.resolve(res_val)] & VAL_PLAN_OPERAND) != 0 {
+                        continue;
+                    }
+                    let ty = lower.value_type(res_val);
+                    if !matches!(ty, Type::I32 | Type::I64) {
+                        continue;
+                    }
+                    if lower.const_of(args[0]).is_some() || lower.const_of(args[1]).is_some() {
+                        continue;
+                    }
+                    let all_ones = ty.mask();
+                    let bnot_candidate = |val: Value| -> Option<Inst> {
+                        let rv = body.resolve(val);
+                        if lower.use_count(rv) != 1 || (lower.s.val_flags[rv] & VAL_PLAN_OPERAND) != 0 {
+                            return None;
+                        }
+                        let ValueDef::Result(b_inst, 0) = body.values[rv].def else {
+                            return None;
+                        };
+                        if (lower.s.inst_flags[b_inst] & INST_ABSORBED) != 0 || !blk_insts[..inst_pos].contains(&b_inst) {
+                            return None;
+                        }
+                        let inner = match body.insts[b_inst] {
+                            InstData::Unary {
+                                op: nanorust_ir::UnaryOp::Bnot,
+                                arg,
+                            } => Some(arg),
+                            InstData::Binary {
+                                op: nanorust_ir::BinaryOp::Bxor,
+                                args: xargs,
+                            } if lower.const_of(xargs[1]) == Some(all_ones) => Some(xargs[0]),
+                            InstData::Binary {
+                                op: nanorust_ir::BinaryOp::Bxor,
+                                args: xargs,
+                            } if lower.const_of(xargs[0]) == Some(all_ones) => Some(xargs[1]),
+                            _ => None,
+                        };
+                        inner.map(|_| b_inst)
+                    };
+                    let likely_load = |val: Value| -> bool {
+                        let rv = body.resolve(val);
+                        if lower.use_count(rv) != 1 {
+                            return false;
+                        }
+                        let ValueDef::Result(li, 0) = body.values[rv].def else {
+                            return false;
+                        };
+                        matches!(
+                            body.insts[li],
+                            InstData::Load {
+                                flags: nanorust_ir::MemFlags { volatile: false, .. },
+                                ..
+                            }
+                        ) && blk_insts[..inst_pos].contains(&li)
+                    };
+                    let chosen = if let Some(b1) = bnot_candidate(args[1])
+                        && likely_load(args[0])
+                    {
+                        Some(b1)
+                    } else if let Some(b0) = bnot_candidate(args[0]) {
+                        Some(b0)
+                    } else {
+                        bnot_candidate(args[1])
+                    };
+                    if let Some(b_inst) = chosen {
+                        lower.s.inst_flags[b_inst] |= INST_ABSORBED;
                     }
                 }
             }
@@ -2291,7 +2480,23 @@ impl<'a> Lower<'a> {
                 (args[0], args[1], None, Scale::S1)
             };
             for (left, right) in [(args[0], args[1]), (args[1], args[0])] {
-                let Some((shift, InstData::Binary { op, args: shifted }, single)) = self.def_of(right) else {
+                let (eff_right, bcast_info) = if let Some((
+                    bi,
+                    InstData::Cast {
+                        op: nanorust_ir::CastOp::Bitcast,
+                        arg,
+                        ..
+                    },
+                    bsingle,
+                )) = self.def_of(right)
+                    && matches!(self.value_type(arg), Type::I64 | Type::Ptr)
+                {
+                    (arg, Some((bi, bsingle)))
+                } else {
+                    (right, None)
+                };
+                let bcast_ok = bcast_info.is_none_or(|(_, bs)| bs);
+                let Some((shift, InstData::Binary { op, args: shifted }, single)) = self.def_of(eff_right) else {
                     continue;
                 };
                 if op == nanorust_ir::BinaryOp::Ishl
@@ -2299,10 +2504,16 @@ impl<'a> Lower<'a> {
                     && (1..=3).contains(&amount)
                     && self.const_of(shifted[0]).is_none()
                 {
-                    if chain && single {
+                    if let Some((bi, bs)) = bcast_info
+                        && chain
+                        && bs
+                    {
+                        absorb(bi);
+                    }
+                    if chain && bcast_ok && single {
                         absorb(shift);
                     }
-                    idx_chain = chain && single;
+                    idx_chain = chain && bcast_ok && single;
                     let scale = [Scale::S1, Scale::S2, Scale::S4, Scale::S8][amount as usize];
                     chosen = (left, shifted[0], None, scale);
                     break;
@@ -2322,18 +2533,31 @@ impl<'a> Lower<'a> {
                             _ => None,
                         };
                         if let Some(scale) = direct {
-                            if chain && single {
+                            if let Some((bi, bs)) = bcast_info
+                                && chain
+                                && bs
+                            {
+                                absorb(bi);
+                            }
+                            if chain && bcast_ok && single {
                                 absorb(shift);
                             }
-                            idx_chain = chain && single;
+                            idx_chain = chain && bcast_ok && single;
                             chosen = (left, idx_val, None, scale);
                             break;
                         }
                         if strict_single
-                            && self.use_count(right) == 1
-                            && matches!(self.value_type(right), Type::I64 | Type::Ptr)
+                            && bcast_ok
+                            && self.use_count(eff_right) == 1
+                            && matches!(self.value_type(eff_right), Type::I64 | Type::Ptr)
                             && let Some((ps, scale)) = mul_scale_split(c)
                         {
+                            if let Some((bi, bs)) = bcast_info
+                                && chain
+                                && bs
+                            {
+                                absorb(bi);
+                            }
                             if chain && single {
                                 absorb(shift);
                             }
@@ -2672,7 +2896,16 @@ impl<'a> Lower<'a> {
         self.s.coalesced_stores.clear();
         self.s.coalesced_copies.clear();
         self.s.coalesced_zero_fills.clear();
+        self.s.muladd_rows.clear();
+        self.s.ifma_batches.clear();
+        self.s.ifma_a_cache = None;
         if !self.fast {
+            if has_adx(self.features) && insts.len() >= 12 {
+                self.detect_muladd_rows(insts);
+            }
+            if has_avx512_ifma(self.features) && insts.len() >= 12 {
+                self.detect_ifma_batches(insts);
+            }
             let mut store_count = 0u32;
             let mut load_count = 0u32;
             let mut last_store_pos = 0usize;
@@ -2860,6 +3093,17 @@ impl<'a> Lower<'a> {
             .map(|&(_, off, size, imm)| (off, size, imm))
     }
 
+    #[inline]
+    fn avx2_owns_inst(&self, inst: Inst) -> bool {
+        self.s.avx2.active
+            && self
+                .s
+                .avx2
+                .inst_action
+                .get(inst.index())
+                .is_some_and(|&a| a != crate::lower_avx2::InstAction::Normal)
+    }
+
     fn detect_coalesced_stores(&mut self, insts: &[Inst]) {
         if insts.len() < 2 {
             return;
@@ -2867,7 +3111,7 @@ impl<'a> Lower<'a> {
         let mut i = 0usize;
         while i + 1 < insts.len() {
             let first_inst = insts[i];
-            if (self.s.inst_flags[first_inst] & INST_ABSORBED) != 0 {
+            if (self.s.inst_flags[first_inst] & INST_ABSORBED) != 0 || self.avx2_owns_inst(first_inst) {
                 i += 1;
                 continue;
             }
@@ -2909,6 +3153,9 @@ impl<'a> Lower<'a> {
             for &second_inst in &insts[i + 1..limit] {
                 if (self.s.inst_flags[second_inst] & INST_ABSORBED) != 0 {
                     continue;
+                }
+                if self.avx2_owns_inst(second_inst) {
+                    break;
                 }
                 match self.body.insts[second_inst] {
                     InstData::Store {
@@ -3003,7 +3250,7 @@ impl<'a> Lower<'a> {
             else {
                 continue;
             };
-            if store_flags.volatile {
+            if store_flags.volatile || self.avx2_owns_inst(store_inst) {
                 continue;
             }
             let val_res = self.body.resolve(val);
@@ -3013,7 +3260,7 @@ impl<'a> Lower<'a> {
             let ValueDef::Result(alu_inst, 0) = self.body.values[val_res].def else {
                 continue;
             };
-            if (self.s.inst_flags[alu_inst] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 {
+            if (self.s.inst_flags[alu_inst] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 || self.avx2_owns_inst(alu_inst) {
                 continue;
             }
             let InstData::Binary { op, args: alu_args } = self.body.insts[alu_inst] else {
@@ -3044,7 +3291,13 @@ impl<'a> Lower<'a> {
             let mut found = None;
             for &(cand_load, rhs) in &candidates[..candidate_count] {
                 let load_res = self.body.resolve(cand_load);
-                if load_res == self.body.resolve(rhs) {
+                let rhs_res = self.body.resolve(rhs);
+                if load_res == rhs_res {
+                    continue;
+                }
+                if let ValueDef::Result(rhs_inst, 0) = self.body.values[rhs_res].def
+                    && (self.s.inst_flags[rhs_inst] & INST_ABSORBED) != 0
+                {
                     continue;
                 }
                 if self.use_count(load_res) != 1 || (self.s.val_flags[load_res] & VAL_PLAN_OPERAND) != 0 {
@@ -3053,7 +3306,7 @@ impl<'a> Lower<'a> {
                 let ValueDef::Result(load_inst, 0) = self.body.values[load_res].def else {
                     continue;
                 };
-                if (self.s.inst_flags[load_inst] & INST_ABSORBED) != 0 {
+                if (self.s.inst_flags[load_inst] & INST_ABSORBED) != 0 || self.avx2_owns_inst(load_inst) {
                     continue;
                 }
                 let InstData::Load {
@@ -3138,7 +3391,7 @@ impl<'a> Lower<'a> {
         let mut pos = 0usize;
         while pos + 3 < insts.len() {
             let first_inst = insts[pos];
-            if (self.s.inst_flags[first_inst] & INST_ABSORBED) != 0 {
+            if (self.s.inst_flags[first_inst] & INST_ABSORBED) != 0 || self.avx2_owns_inst(first_inst) {
                 pos += 1;
                 continue;
             }
@@ -3169,6 +3422,9 @@ impl<'a> Lower<'a> {
                 if (self.s.inst_flags[ci] & INST_ABSORBED) != 0 {
                     cursor += 1;
                     continue;
+                }
+                if self.avx2_owns_inst(ci) {
+                    break;
                 }
                 match self.body.insts[ci] {
                     InstData::Store {
@@ -3303,7 +3559,7 @@ impl<'a> Lower<'a> {
         let mut pos = 0usize;
         while pos + 3 < insts.len() {
             let first_inst = insts[pos];
-            if (self.s.inst_flags[first_inst] & INST_ABSORBED) != 0 {
+            if (self.s.inst_flags[first_inst] & INST_ABSORBED) != 0 || self.avx2_owns_inst(first_inst) {
                 pos += 1;
                 continue;
             }
@@ -3368,6 +3624,7 @@ impl<'a> Lower<'a> {
                         let (lk, lid, ltot) = self.resolve_copy_base(laddr, loff);
                         if !loads_closed
                             && lsz != 0
+                            && !self.avx2_owns_inst(cur_inst)
                             && self.use_count(lres) == 1
                             && (self.s.val_flags[lres] & VAL_PLAN_OPERAND) == 0
                             && lk == src_kind
@@ -3395,6 +3652,7 @@ impl<'a> Lower<'a> {
                         flags: sflags,
                     } => {
                         if sflags.volatile
+                            || self.avx2_owns_inst(cur_inst)
                             || self.rmw_store_of(cur_inst).is_some()
                             || self.coalesced_store_of(cur_inst).is_some()
                             || self.coalesced_zero_fill_of(cur_inst).is_some()
@@ -3586,7 +3844,10 @@ impl<'a> Lower<'a> {
         let InstData::Load { ty, flags, .. } = self.body.insts[inst] else {
             return false;
         };
-        if flags.volatile || !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64) {
+        if flags.volatile
+            || self.avx2_owns_inst(inst)
+            || !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64)
+        {
             return false;
         }
         let result = self.body.inst_results(inst)[0];

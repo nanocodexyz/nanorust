@@ -10,11 +10,7 @@ out=$1
 shift
 repos=${MEASURE_REPOS:-evm2-packed,evm2-tco,alloy-payload}
 runs=${MEASURE_RUNS:-2}
-case "$(uname -s)" in
-  Darwin) backend=target/release/librustc_codegen_nanorust.dylib ;;
-  *) backend=target/release/librustc_codegen_nanorust.so ;;
-esac
-cargo build --release -p nanorust -p nanorust-bench -p rustc_codegen_nanorust
+cargo build --release -p nanorust -p nanorust-bench
 mkdir -p "$out"
 {
   echo "head $(git rev-parse HEAD)"
@@ -25,7 +21,7 @@ mkdir -p "$out"
   echo "args $*"
 } > "$out/meta.txt"
 bench=(target/release/nanorust-bench)
-common=(--compilers llvm,nanorust --nanorust target/release/nanorust --nanorust-backend "$backend")
+common=(--compilers llvm,nanorust --nanorust target/release/nanorust)
 if [ "$repos" != all ]; then
   common+=(--repos "$repos")
 fi

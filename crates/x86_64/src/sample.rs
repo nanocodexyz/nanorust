@@ -7,7 +7,7 @@ use crate::inst::{
 use crate::regs::{CONDS, GPRS, Gpr, Precision, WIDTHS, Width, Xmm};
 
 pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
-pub const SAMPLE_INSTRUCTION_KINDS: u64 = 67;
+pub const SAMPLE_INSTRUCTION_KINDS: u64 = 68;
 
 pub struct Rng(u64);
 
@@ -777,56 +777,60 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 src: xmm(rng),
             },
         },
-        65 => match rng.below(9) {
+        65 => match rng.below(10) {
             0 => Inst::EvexLoadZmm {
-                dst: xmm(rng),
+                dst: Xmm::new(rng.below(32) as u8),
                 src: mem(rng),
                 fp: rng.chance(1, 2),
             },
             1 => Inst::EvexStoreZmm {
                 dst: mem(rng),
-                src: xmm(rng),
+                src: Xmm::new(rng.below(32) as u8),
                 fp: rng.chance(1, 2),
             },
             2 => Inst::EvexMovZmm {
-                dst: xmm(rng),
-                src: xmm(rng),
+                dst: Xmm::new(rng.below(32) as u8),
+                src: Xmm::new(rng.below(32) as u8),
             },
             3 => Inst::EvexBroadcastI32x4 {
-                dst: xmm(rng),
+                dst: Xmm::new(rng.below(32) as u8),
                 src: mem(rng),
             },
             4 => Inst::EvexExtractI64x4 {
-                dst: xmm(rng),
-                src: xmm(rng),
+                dst: Xmm::new(rng.below(32) as u8),
+                src: Xmm::new(rng.below(32) as u8),
                 imm: rng.below(2) as u8,
             },
             5 => Inst::EvexInsertI64x4 {
-                dst: xmm(rng),
-                src1: xmm(rng),
-                src2: xmm(rng),
+                dst: Xmm::new(rng.below(32) as u8),
+                src1: Xmm::new(rng.below(32) as u8),
+                src2: Xmm::new(rng.below(32) as u8),
                 imm: rng.below(2) as u8,
             },
             6 => Inst::EvexPackedRR {
                 op: rng.pick(&EVEX_PACKED_OPS),
                 width: EvexWidth::W512,
-                dst: xmm(rng),
-                src1: xmm(rng),
-                src2: xmm(rng),
+                dst: Xmm::new(rng.below(32) as u8),
+                src1: Xmm::new(rng.below(32) as u8),
+                src2: Xmm::new(rng.below(32) as u8),
             },
             7 => Inst::EvexPackedRM {
                 op: rng.pick(&EVEX_PACKED_OPS),
                 width: EvexWidth::W512,
-                dst: xmm(rng),
-                src1: xmm(rng),
+                dst: Xmm::new(rng.below(32) as u8),
+                src1: Xmm::new(rng.below(32) as u8),
                 src2: mem(rng),
+            },
+            8 => Inst::EvexBroadcastQFromGpr {
+                dst: Xmm::new(rng.below(32) as u8),
+                src: gpr(rng),
             },
             _ => Inst::EvexRotateImm {
                 right: rng.chance(1, 2),
                 qword: rng.chance(1, 2),
                 width: rng.pick(&EVEX_WIDTHS),
-                dst: xmm(rng),
-                src: xmm(rng),
+                dst: Xmm::new(rng.below(32) as u8),
+                src: Xmm::new(rng.below(32) as u8),
                 imm: rng.below(64) as u8,
             },
         },
@@ -886,22 +890,143 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 src1: xmm(rng),
                 src2: mem(rng),
             },
-            5 => Inst::EvexCmpMaskRR {
-                op: rng.pick(&EVEX_CMP_MASK_OPS),
-                width: EvexWidth::W512,
-                dst_k: 1 + rng.below(7) as u8,
-                src1: xmm(rng),
-                src2: xmm(rng),
+            5 => match rng.below(5) {
+                0 => Inst::EvexCmpMaskRR {
+                    op: rng.pick(&EVEX_CMP_MASK_OPS),
+                    width: EvexWidth::W512,
+                    dst_k: 1 + rng.below(7) as u8,
+                    src1: xmm(rng),
+                    src2: xmm(rng),
+                },
+                1 => Inst::EvexCmpMaskRM {
+                    op: rng.pick(&EVEX_CMP_MASK_OPS),
+                    width: EvexWidth::W512,
+                    dst_k: 1 + rng.below(7) as u8,
+                    src1: xmm(rng),
+                    src2: mem(rng),
+                },
+                2 => Inst::EvexCmpImmRR {
+                    unsigned: rng.chance(1, 2),
+                    width: EvexWidth::W512,
+                    dst_k: 1 + rng.below(7) as u8,
+                    src1: xmm(rng),
+                    src2: xmm(rng),
+                    imm: rng.below(8) as u8,
+                },
+                3 => Inst::EvexCmpImmRM {
+                    unsigned: rng.chance(1, 2),
+                    width: EvexWidth::W512,
+                    dst_k: 1 + rng.below(7) as u8,
+                    src1: xmm(rng),
+                    src2: mem(rng),
+                    imm: rng.below(8) as u8,
+                },
+                _ => Inst::EvexIfmaRR {
+                    op: rng.pick(&crate::inst::EVEX_IFMA_OPS),
+                    width: rng.pick(&EVEX_WIDTHS),
+                    dst: xmm(rng),
+                    src1: xmm(rng),
+                    src2: xmm(rng),
+                },
             },
-            6 => Inst::KmovQFromK {
-                dst: gpr(rng),
-                src_k: 1 + rng.below(7) as u8,
-            },
+            6 => {
+                if rng.chance(1, 2) {
+                    Inst::KmovQFromK {
+                        dst: gpr(rng),
+                        src_k: 1 + rng.below(7) as u8,
+                    }
+                } else {
+                    Inst::EvexIfmaRM {
+                        op: rng.pick(&crate::inst::EVEX_IFMA_OPS),
+                        width: rng.pick(&EVEX_WIDTHS),
+                        dst: xmm(rng),
+                        src1: xmm(rng),
+                        src2: mem(rng),
+                    }
+                }
+            }
             _ => Inst::KortestQ {
                 a_k: 1 + rng.below(7) as u8,
                 b_k: 1 + rng.below(7) as u8,
             },
         },
+        67 => {
+            let w = if rng.below(2) == 0 { Width::W64 } else { Width::W32 };
+            match rng.below(12) {
+                0 => Inst::AndnRR {
+                    width: w,
+                    dst: gpr(rng),
+                    src1: gpr(rng),
+                    src2: gpr(rng),
+                },
+                1 => Inst::AndnRM {
+                    width: w,
+                    dst: gpr(rng),
+                    src1: gpr(rng),
+                    src2: mem(rng),
+                },
+                2 => Inst::RorxRI {
+                    width: w,
+                    dst: gpr(rng),
+                    src: gpr(rng),
+                    amount: rng.below(if w == Width::W64 { 64 } else { 32 }) as u8,
+                },
+                3 => Inst::RorxMI {
+                    width: w,
+                    dst: gpr(rng),
+                    src: mem(rng),
+                    amount: rng.below(if w == Width::W64 { 64 } else { 32 }) as u8,
+                },
+                4 => Inst::MulxRR {
+                    width: w,
+                    dst_hi: gpr(rng),
+                    dst_lo: gpr(rng),
+                    src: gpr(rng),
+                },
+                5 => Inst::MulxRM {
+                    width: w,
+                    dst_hi: gpr(rng),
+                    dst_lo: gpr(rng),
+                    src: mem(rng),
+                },
+                6 => Inst::AdcxRR {
+                    width: w,
+                    dst: gpr(rng),
+                    src: gpr(rng),
+                },
+                7 => Inst::AdcxRM {
+                    width: w,
+                    dst: gpr(rng),
+                    src: mem(rng),
+                },
+                8 => Inst::AdoxRR {
+                    width: w,
+                    dst: gpr(rng),
+                    src: gpr(rng),
+                },
+                9 => Inst::AdoxRM {
+                    width: w,
+                    dst: gpr(rng),
+                    src: mem(rng),
+                },
+                10 => Inst::EvexTernlogRR {
+                    qword: rng.chance(1, 2),
+                    width: rng.pick(&EVEX_WIDTHS),
+                    dst: xmm(rng),
+                    src1: xmm(rng),
+                    src2: xmm(rng),
+                    imm: rng.below(256) as u8,
+                },
+                _ => Inst::EvexTernlogRM {
+                    qword: rng.chance(1, 2),
+                    width: rng.pick(&EVEX_WIDTHS),
+                    dst: xmm(rng),
+                    src1: xmm(rng),
+                    src2: mem(rng),
+                    imm: rng.below(256) as u8,
+                },
+            }
+        }
         _ => match rng.below(2) {
             0 => Inst::Logic {
                 op: rng.pick(&LOGIC_OPS),

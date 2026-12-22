@@ -750,8 +750,16 @@ impl Worker {
         let generator = self
             .generator
             .get_or_insert_with(|| nanorust_backend::code_generator(input.context.target));
+        let opt = if nanorust_backend::auto_tier() {
+            match nanorust_backend::classify_function_tier(&self.mini.mini, FuncId(0)) {
+                nanorust_backend::FunctionTier::Hot | nanorust_backend::FunctionTier::Warm => nanorust_backend::OptLevel::Speed,
+                nanorust_backend::FunctionTier::Fast => nanorust_backend::OptLevel::None,
+            }
+        } else {
+            input.context.opt
+        };
         generator
-            .compile_function(&self.mini.mini, FuncId(0), input.context.opt)
+            .compile_function(&self.mini.mini, FuncId(0), opt)
             .map_err(LtoError::Backend)
     }
 }
@@ -1258,7 +1266,12 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     }
 
     let mut sigs = own.sigs.clone();
-    if input.context.opt.is_optimized() && !own_func_ids.is_empty() {
+    if (input.context.opt.is_optimized() || nanorust_backend::auto_tier()) && !own_func_ids.is_empty() {
+        let profile = if nanorust_backend::auto_tier() {
+            ThinProfile::Auto
+        } else {
+            ThinProfile::from_opt(input.context.opt)
+        };
         let (thin_stats, specialized_ids) = optimize_cross_cgu_with_profile(
             CrossCguInput {
                 funcs: &mut funcs,
@@ -1273,7 +1286,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
                 upstream_active: &upstream_active,
                 threads,
             },
-            ThinProfile::from_opt(input.context.opt),
+            profile,
         );
         stats.thin_inlined = thin_stats.inlined;
         stats.thin_devirtualized = thin_stats.devirtualized;

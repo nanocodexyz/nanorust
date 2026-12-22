@@ -901,7 +901,7 @@ fn resolution_program(seed: u64) -> Vec<(String, String)> {
                     }
                     "unit" => format!("{{ let _u = {path}; 1u32 }}"),
                     "named" => {
-                        if !locals.is_empty() && locals.contains(&"a".to_string()) && rng.chance(500) {
+                        if !locals.is_empty() && locals.iter().any(|i| i == "a") && rng.chance(500) {
                             format!("{path} {{ a }}.a")
                         } else {
                             format!("{path} {{ a: {} }}.a", operand(&mut rng, &locals))

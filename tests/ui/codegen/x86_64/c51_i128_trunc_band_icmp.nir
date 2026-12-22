@@ -1,0 +1,35 @@
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; Verify that truncating a 128-bit bitwise AND with a small immediate and
+; comparing against zero lowers cleanly without panicking on 128-bit width.
+
+; CHECK-LABEL: <i128_trunc_band_brif>:
+; CHECK: test
+; CHECK: retq
+func f0 "i128_trunc_band_brif" export default c (i128, i64, i64) -> (i64) {
+block0(v0: i128, v1: i64, v2: i64):
+    v3 = iconst.i128 1
+    v4 = band.i128 v0, v3
+    v5 = trunc.i8 v4
+    v6 = iconst.i8 0
+    v7 = icmp eq v5, v6
+    brif v7, block1, block2
+block1:
+    return v1
+block2:
+    return v2
+}
+
+; CHECK-LABEL: <i128_trunc_band_icmp_val>:
+; CHECK: test
+; CHECK: retq
+func f1 "i128_trunc_band_icmp_val" export default c (i128) -> (i8) {
+block0(v0: i128):
+    v1 = iconst.i128 7
+    v2 = band.i128 v0, v1
+    v3 = trunc.i8 v2
+    v4 = iconst.i8 0
+    v5 = icmp ne v3, v4
+    return v5
+}

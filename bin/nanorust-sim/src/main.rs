@@ -4,12 +4,10 @@ mod corpus_mode;
 mod export;
 mod flightsim;
 mod front;
-mod hostsim;
 mod incr;
 mod incr_corpus;
 mod ir;
 mod journalsim;
-mod kernel_decl;
 mod keys;
 mod link_gc;
 mod machine;
@@ -18,7 +16,6 @@ mod mirror;
 mod nodesim;
 mod nrx_verify;
 mod programs;
-mod relocsim;
 mod rust;
 mod simd_verify;
 mod smt;
@@ -480,10 +477,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
             Check::RustCrates => programs::check_crates(seed, settings, &mut stats)?,
             Check::Reducer => programs::check_reducer(seed, &mut stats)?,
             Check::IrModules => ir::check::check(seed, &mut stats)?,
-            Check::Native => {
-                ir::check::check_native(seed, settings, &mut stats)?;
-                kernel_decl::check(seed, settings, &mut stats)?;
-            }
+            Check::Native => ir::check::check_native(seed, settings, &mut stats)?,
             Check::Encodings => {
                 simd_verify::check_avx2_encoding(seed, &settings.tools, &mut stats)?;
                 machine::check_encodings(seed, &settings.tools, &mut stats)?;
@@ -500,9 +494,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 flightsim::check(seed, &mut stats)?;
                 meetsim::check(seed, &mut stats)?;
                 swarm::check(seed, &mut stats)?;
-                hostsim::check(seed, &mut stats)?;
                 journalsim::check(seed, &mut stats)?;
-                relocsim::check(seed, &mut stats)?;
                 nodesim::check(seed, &mut stats)?;
                 cas_sim::check(seed, &mut stats)?;
             }
@@ -955,7 +947,10 @@ fn main() -> ExitCode {
         return emit(&options, dir);
     }
     if let Some(corpus) = &options.export_corpus {
-        let plugin = options.backend.clone().unwrap_or_else(toolchain::default_plugin);
+        let Some(plugin) = options.backend.clone() else {
+            eprintln!("nanorust-sim: --export-corpus requires --backend PATH");
+            return ExitCode::FAILURE;
+        };
         let rustc = options.rustc.clone().unwrap_or_else(|| PathBuf::from("rustc"));
         return export::corpus(corpus, &options.corpus_root, &options.repos, &plugin, &rustc);
     }

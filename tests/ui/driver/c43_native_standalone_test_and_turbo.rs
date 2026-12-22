@@ -162,10 +162,10 @@ ws3 = root / "ws_std_test"
 )
 std_env = os.environ.copy()
 std_env["NANORUST_HOME"] = find_sysroot_home()
-r_std = run([nanorust, "test", "--native"], ws3, std_env)
+r_std = run([nanorust, "test"], ws3, std_env)
 assert "test tests::test_tri_10 ... ok" in r_std.stdout, r_std.stdout
 assert "1 passed; 0 failed; 1 ignored" in r_std.stdout, r_std.stdout
-r_std_list = run([nanorust, "test", "--native", "--", "--list"], ws3, std_env)
+r_std_list = run([nanorust, "test", "--", "--list"], ws3, std_env)
 assert "tests::test_tri_10: test" in r_std_list.stdout, r_std_list.stdout
 print("STD_TEST_OK")
 # PY_END

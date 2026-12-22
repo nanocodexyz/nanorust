@@ -2,6 +2,7 @@ use std::fmt;
 
 pub const GPR_COUNT: usize = 16;
 pub const XMM_COUNT: usize = 16;
+pub const ZMM_COUNT: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Gpr {
@@ -92,7 +93,7 @@ pub struct Xmm(u8);
 
 impl Xmm {
     pub fn new(number: u8) -> Xmm {
-        assert!((number as usize) < XMM_COUNT);
+        assert!((number as usize) < ZMM_COUNT);
         Xmm(number)
     }
 
