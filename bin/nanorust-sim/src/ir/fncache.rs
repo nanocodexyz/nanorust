@@ -6,8 +6,8 @@ use nanorust_fncache::{
     generate_functions_threads,
 };
 use nanorust_ir::{
-    BinaryOp, Data, DataId, DataInit, FuncId, Function, FunctionBuilder, InlineHint, InstData, Linkage, MemFlags, Module, Reloc, Signature,
-    SymbolRef, Type, Visibility, internalize_and_prune, print_module, verify_module,
+    BinaryOp, Data, DataId, DataInit, FuncId, Function, FunctionBuilder, InlineHint, Inst, InstData, Linkage, MemFlags, Module, Reloc,
+    Signature, SymbolRef, Type, Visibility, internalize_and_prune, print_module, verify_module,
 };
 use nanorust_link::{Files, MemoryOutput};
 use nanorust_sim_core::{Check, Prng};
@@ -115,25 +115,23 @@ fn mutate(module: &Module, prng: &mut Prng) -> Option<(Module, Mutation)> {
                 *visibility = Visibility::Default;
             };
             if index < mutated.funcs.len() {
-                let function = &mut mutated.funcs[index];
+                let function = &mut mutated.funcs.raw[index];
                 function.body.as_ref()?;
                 flip(&mut function.linkage, &mut function.visibility);
             } else {
-                let data = &mut mutated.datas[index - mutated.funcs.len()];
+                let data = &mut mutated.datas.raw[index - mutated.funcs.len()];
                 data.init.as_ref()?;
                 flip(&mut data.linkage, &mut data.visibility);
             }
         }
         Mutation::EditConstant => {
-            let candidates: Vec<(usize, usize)> = mutated
+            let candidates: Vec<(FuncId, Inst)> = mutated
                 .funcs
-                .iter()
-                .enumerate()
+                .iter_enumerated()
                 .filter_map(|(index, function)| function.body.as_ref().map(|body| (index, body)))
                 .flat_map(|(index, body)| {
                     body.insts
-                        .iter()
-                        .enumerate()
+                        .iter_enumerated()
                         .filter(|(_, inst)| matches!(inst, InstData::Iconst { .. }))
                         .map(move |(inst, _)| (index, inst))
                 })
@@ -242,7 +240,7 @@ fn check_threads(seed: u64, module: &Module, context: &KeyContext) -> Result<(),
                 module,
             )
         })?;
-        if compiled != plain || (round == "warm" && cache.hits + cache.unencodable != cache.functions) {
+        if compiled.raw != plain || (round == "warm" && cache.hits + cache.unencodable != cache.functions) {
             return Err(violation(
                 "FncacheThreads",
                 seed,
@@ -250,7 +248,7 @@ fn check_threads(seed: u64, module: &Module, context: &KeyContext) -> Result<(),
                     "{round} {:?} {:?}: {cache:?}, equal {}",
                     context.target,
                     context.opt,
-                    compiled == plain
+                    compiled.raw == plain
                 ),
                 module,
             ));
@@ -796,7 +794,7 @@ fn check_parallel_worker_swarm_stress(seed: u64, stats: &mut Stats) -> Result<()
             let mut s1 = CacheStats::default();
             let fns_1 = generate_functions_threads(&prepared, &context, &store_1, 1, &mut s1)
                 .map_err(|e| violation("SwarmFncache1", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
-            let fobj_1 = nanorust_backend::write_object_owned_with(&prepared, target, fns_1, &empty)
+            let fobj_1 = nanorust_backend::write_object_owned_with(&prepared, target, fns_1.raw, &empty)
                 .map_err(|e| violation("SwarmFncacheObj1", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
 
             let store_par = MemoryStore::default();
@@ -805,12 +803,12 @@ fn check_parallel_worker_swarm_stress(seed: u64, stats: &mut Stats) -> Result<()
                 .map_err(|e| violation("SwarmFncache4Cold", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
             if ARM_FNCACHE_PARALLEL_DUP_REMAP_DRIFT.load(Ordering::Relaxed)
                 && opt == OptLevel::None
-                && let Some(Some(dup_fn)) = fns_4_cold.last_mut()
+                && let Some(Some(dup_fn)) = fns_4_cold.raw.last_mut()
                 && !dup_fn.code.is_empty()
             {
                 dup_fn.code[0] ^= 0xff;
             }
-            let fobj_4_cold = nanorust_backend::write_object_owned_with(&prepared, target, fns_4_cold, &empty)
+            let fobj_4_cold = nanorust_backend::write_object_owned_with(&prepared, target, fns_4_cold.raw, &empty)
                 .map_err(|e| violation("SwarmFncacheObj4Cold", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
             if fobj_1 != fobj_4_cold {
                 return Err(violation(
@@ -835,7 +833,7 @@ fn check_parallel_worker_swarm_stress(seed: u64, stats: &mut Stats) -> Result<()
                     &prepared,
                 ));
             }
-            let fobj_8_warm = nanorust_backend::write_object_owned_with(&prepared, target, fns_8_warm, &empty)
+            let fobj_8_warm = nanorust_backend::write_object_owned_with(&prepared, target, fns_8_warm.raw, &empty)
                 .map_err(|e| violation("SwarmFncacheObj8Warm", seed, format!("{target:?} {opt:?}: {e}"), &prepared))?;
             if fobj_1 != fobj_8_warm {
                 return Err(violation(

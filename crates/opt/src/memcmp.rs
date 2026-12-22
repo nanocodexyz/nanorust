@@ -4,6 +4,7 @@ use nanorust_ir::{
     BinaryOp, Block, BlockCall, Body, Callee, CastOp, DataInit, Inst, InstData, IntCC, Linkage, MemFlags, Module, Type, UnaryOp, Value,
     ValueDef,
 };
+use nanorust_sim_core::{Canary, armed};
 
 pub const MEMCMP_INLINE_BYTES_MAX: u64 = 64;
 pub const MEMCMP_ORDER_INLINE_BYTES_MAX: u64 = 8;
@@ -39,7 +40,7 @@ fn is_memcmp_call(module: &Module, body: &Body, inst: Inst) -> Option<(Value, Va
     let InstData::Call {
         callee: Callee::Direct(fid),
         args,
-    } = body.insts[inst.index()]
+    } = body.insts[inst]
     else {
         return None;
     };
@@ -68,14 +69,14 @@ fn is_memcmp_call(module: &Module, body: &Body, inst: Inst) -> Option<(Value, Va
 fn collect_zero_cmps(body: &Body, val: Value) -> Option<Vec<Inst>> {
     let mut cmps = Vec::new();
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             let mut uses = 0u32;
             body.for_each_arg(inst, |arg| {
                 if arg == val {
                     uses += 1;
                 }
             });
-            if body.insts[inst.index()].is_terminator() {
+            if body.insts[inst].is_terminator() {
                 crate::cfg::for_each_successor(body, inst, |call| {
                     for &arg in body.block_call_args(call) {
                         if arg == val {
@@ -90,14 +91,14 @@ fn collect_zero_cmps(body: &Body, val: Value) -> Option<Vec<Inst>> {
             if uses != 1 {
                 return None;
             }
-            match body.insts[inst.index()] {
+            match body.insts[inst] {
                 InstData::Icmp {
                     cond: IntCC::Eq | IntCC::Ne,
                     args: [x, y],
                 } if (x == val && is_zero_const(body, y)) || (y == val && is_zero_const(body, x)) => {
                     cmps.push(inst);
                 }
-                InstData::Brif { cond, .. } if cond == val => {
+                InstData::Brif { cond, .. } if cond == val && !armed(Canary::MemcmpSkipsBranchUse) => {
                     cmps.push(inst);
                 }
                 InstData::Select { args: [c, _, _] } if c == val => {
@@ -225,7 +226,7 @@ fn expand_site(body: &mut Body, site: &MemcmpSite) {
     let cmps = site.cmps.as_deref().unwrap_or(&[]);
     let needs_bool = cmps
         .iter()
-        .any(|&i| matches!(body.insts[i.index()], InstData::Brif { .. } | InstData::Select { .. }));
+        .any(|&i| matches!(body.insts[i], InstData::Brif { .. } | InstData::Select { .. }));
     let ne_val = if needs_bool {
         let (ne_i, ne_v) = make_inst_unplaced(
             body,
@@ -240,23 +241,23 @@ fn expand_site(body: &mut Body, site: &MemcmpSite) {
     } else {
         None
     };
-    let block_insts = &mut body.blocks[site.block.index()].insts;
+    let block_insts = &mut body.blocks[site.block].insts;
     let pos = block_insts.iter().position(|&i| i == site.inst).expect("memcmp call in block");
     block_insts.splice(pos..=pos, inserted);
     for &cmp_inst in cmps {
-        match body.insts[cmp_inst.index()] {
+        match body.insts[cmp_inst] {
             InstData::Icmp { cond, .. } => {
-                body.insts[cmp_inst.index()] = InstData::Icmp { cond, args: [acc, zero] };
+                body.insts[cmp_inst] = InstData::Icmp { cond, args: [acc, zero] };
             }
             InstData::Brif { then_dest, else_dest, .. } => {
-                body.insts[cmp_inst.index()] = InstData::Brif {
+                body.insts[cmp_inst] = InstData::Brif {
                     cond: ne_val.expect("ne_val for brif"),
                     then_dest,
                     else_dest,
                 };
             }
             InstData::Select { args: [_, t, e] } => {
-                body.insts[cmp_inst.index()] = InstData::Select {
+                body.insts[cmp_inst] = InstData::Select {
                     args: [ne_val.expect("ne_val for select"), t, e],
                 };
             }
@@ -472,9 +473,9 @@ fn expand_order_site(body: &mut Body, site: &MemcmpSite) {
         }
         _ => unreachable!(),
     };
-    body.insts[site.inst.index()] = final_data;
+    body.insts[site.inst] = final_data;
     if !inserted.is_empty() {
-        let block_insts = &mut body.blocks[site.block.index()].insts;
+        let block_insts = &mut body.blocks[site.block].insts;
         let pos = block_insts.iter().position(|&i| i == site.inst).expect("memcmp call in block");
         block_insts.splice(pos..pos, inserted);
     }
@@ -483,23 +484,23 @@ fn expand_order_site(body: &mut Body, site: &MemcmpSite) {
 fn expand_order_wide_site(body: &mut Body, site: &MemcmpSite) {
     let chunks = chunk_plan(site.len);
     assert!(chunks.len() >= 2 && chunks.len() <= 4);
-    let pos = body.blocks[site.block.index()]
+    let pos = body.blocks[site.block]
         .insts
         .iter()
         .position(|&i| i == site.inst)
         .expect("memcmp call in block");
     let dst = body.inst_results(site.inst)[0];
-    let cold = body.blocks[site.block.index()].cold;
+    let cold = body.blocks[site.block].cold;
     let cont = body.make_block();
-    body.blocks[cont.index()].cold = cold;
-    let tail = body.blocks[site.block.index()].insts.split_off(pos + 1);
-    body.blocks[site.block.index()].insts.pop();
-    body.values[dst.index()].def = ValueDef::Param(cont, 0);
-    body.blocks[cont.index()].params.push(dst);
-    body.blocks[cont.index()].insts = tail;
+    body.blocks[cont].cold = cold;
+    let tail = body.blocks[site.block].insts.split_off(pos + 1);
+    body.blocks[site.block].insts.pop();
+    body.values[dst].def = ValueDef::Param(cont, 0);
+    body.blocks[cont].params.push(dst);
+    body.blocks[cont].insts = tail;
 
     let diff = body.make_block();
-    body.blocks[diff.index()].cold = cold;
+    body.blocks[diff].cold = cold;
     let dx = body.append_block_param(diff, Type::I64);
     let dy = body.append_block_param(diff, Type::I64);
     {
@@ -571,14 +572,14 @@ fn expand_order_wide_site(body: &mut Body, site: &MemcmpSite) {
         );
         let dest = body.make_block_call(cont, &[res]);
         new_inst(body, &mut out, InstData::Jump { dest }, &[]);
-        body.blocks[diff.index()].insts = out;
+        body.blocks[diff].insts = out;
     }
 
     let mut step_blocks = Vec::with_capacity(chunks.len());
     step_blocks.push(site.block);
     for _ in 1..chunks.len() {
         let b = body.make_block();
-        body.blocks[b.index()].cold = cold;
+        body.blocks[b].cold = cold;
         step_blocks.push(b);
     }
 
@@ -703,7 +704,7 @@ fn expand_order_wide_site(body: &mut Body, site: &MemcmpSite) {
             let dest = body.make_block_call(cont, &[res]);
             new_inst(body, &mut out, InstData::Jump { dest }, &[]);
         }
-        body.blocks[step_blocks[i].index()].insts.extend(out);
+        body.blocks[step_blocks[i]].insts.extend(out);
     }
 
     let lpos = body.layout.iter().position(|&b| b == site.block).expect("site block in layout");
@@ -719,8 +720,8 @@ pub fn run(module: &Module, body: &mut Body, profile: crate::OptProfile) -> bool
     let mut sites = Vec::new();
     let mut wide_sites = Vec::new();
     for &block in &body.layout {
-        let block_cold = body.blocks[block.index()].cold;
-        for &inst in &body.blocks[block.index()].insts {
+        let block_cold = body.blocks[block].cold;
+        for &inst in &body.blocks[block].insts {
             let Some((dst, a, b, len)) = is_memcmp_call(module, body, inst) else {
                 continue;
             };
@@ -800,7 +801,7 @@ struct ByteLoop {
 
 fn value_in_loop(body: &Body, inst_block: &[u32], header: Block, latch: Block, v: Value) -> bool {
     let v = body.resolve(v);
-    match body.values[v.index()].def {
+    match body.values[v].def {
         ValueDef::Param(b, _) => b == header || b == latch,
         ValueDef::Result(inst, _) => {
             let bi = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
@@ -862,7 +863,7 @@ fn peel_ptr_with_offset(body: &Body, addr: Value, extra: i64) -> Option<(Value, 
 }
 
 fn inst_covers_range(body: &Body, inst: Inst, target_root: Value, total_off: i64, len: u64) -> bool {
-    match body.insts[inst.index()] {
+    match body.insts[inst] {
         InstData::Load { ty, addr, offset, flags } if !flags.volatile => {
             if let Some((r, off)) = peel_ptr_with_offset(body, addr, i64::from(offset))
                 && r == target_root
@@ -932,7 +933,7 @@ fn proven_deref(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]
                     return false;
                 };
                 if start >= 0 {
-                    let sz = u64::from(body.slots[slot.index()].size);
+                    let sz = u64::from(body.slots[slot].size);
                     return (start as u64).checked_add(len).is_some_and(|end| end <= sz);
                 }
                 return false;
@@ -959,7 +960,7 @@ fn proven_deref(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]
             _ => {}
         }
     }
-    if let ValueDef::Param(entry, idx) = body.values[root.index()].def
+    if let ValueDef::Param(entry, idx) = body.values[root].def
         && entry == body.entry()
         && let Some(Some(bytes)) = noalias.get(idx as usize)
         && *bytes > 0
@@ -974,9 +975,9 @@ fn proven_deref(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>]
             break;
         }
         steps += 1;
-        let insts = &body.blocks[dom.index()].insts;
+        let insts = &body.blocks[dom].insts;
         for &inst in insts.iter().rev() {
-            match body.insts[inst.index()] {
+            match body.insts[inst] {
                 InstData::Call { .. } | InstData::Invoke { .. } | InstData::TailCall { .. } => return false,
                 _ => {
                     if inst_covers_range(body, inst, root, total_off, len) {
@@ -1046,14 +1047,14 @@ fn incoming_args_from(body: &Body, pred: Block, target: Block) -> Option<Vec<Val
             found = Some(body.block_call_args(call).to_vec());
         }
     };
-    match body.insts[term.index()] {
+    match body.insts[term] {
         InstData::Jump { dest } => visit(dest),
         InstData::Brif { then_dest, else_dest, .. } => {
             visit(then_dest);
             visit(else_dest);
         }
         InstData::Switch { table, .. } => {
-            let sw = &body.jump_tables[table.index()];
+            let sw = &body.jump_tables[table];
             visit(sw.default);
             for &(_, dest) in &sw.cases {
                 visit(dest);
@@ -1073,14 +1074,14 @@ fn clear_block_call_args_to(body: &mut Body, pred: Block, target: Block) {
         return;
     };
     let mut calls: Vec<BlockCall> = Vec::new();
-    match body.insts[term.index()] {
+    match body.insts[term] {
         InstData::Jump { dest } => calls.push(dest),
         InstData::Brif { then_dest, else_dest, .. } => {
             calls.push(then_dest);
             calls.push(else_dest);
         }
         InstData::Switch { table, .. } => {
-            let sw = &body.jump_tables[table.index()];
+            let sw = &body.jump_tables[table];
             calls.push(sw.default);
             for &(_, dest) in &sw.cases {
                 calls.push(dest);
@@ -1104,7 +1105,7 @@ fn check_no_outside_uses(body: &Body, inst_block: &[u32], header: Block, latch: 
         if b == header || b == latch {
             continue;
         }
-        for &inst in &body.blocks[b.index()].insts {
+        for &inst in &body.blocks[b].insts {
             let mut escaped = false;
             body.for_each_arg(inst, |v| {
                 if value_in_loop(body, inst_block, header, latch, v) {
@@ -1134,7 +1135,7 @@ fn is_step_one(body: &Body, inst: Inst, iv: Value) -> bool {
     let InstData::Binary {
         op: BinaryOp::Iadd,
         args: [a, b],
-    } = body.insts[inst.index()]
+    } = body.insts[inst]
     else {
         return false;
     };
@@ -1230,7 +1231,7 @@ fn find_byte_loop(
     header: Block,
     max_bytes: u64,
 ) -> Option<ByteLoop> {
-    if body.blocks[header.index()].catch || cfg.edges_in[header.index()] != 2 {
+    if body.blocks[header].catch || cfg.edges_in[header] != 2 {
         return None;
     }
     let preds = cfg.preds(header);
@@ -1242,10 +1243,10 @@ fn find_byte_loop(
     if cfg.dominates(header, pre) {
         return None;
     }
-    if body.blocks[latch.index()].catch || cfg.preds(latch) != [header] || !body.blocks[latch.index()].params.is_empty() {
+    if body.blocks[latch].catch || cfg.preds(latch) != [header] || !body.blocks[latch].params.is_empty() {
         return None;
     }
-    let hparams = &body.blocks[header.index()].params;
+    let hparams = &body.blocks[header].params;
     if hparams.is_empty() || hparams.len() > 2 {
         return None;
     }
@@ -1253,18 +1254,18 @@ fn find_byte_loop(
     if pre_args.len() != hparams.len() {
         return None;
     }
-    let h_insts = &body.blocks[header.index()].insts;
+    let h_insts = &body.blocks[header].insts;
     let (&h_term, h_rest) = h_insts.split_last()?;
     let InstData::Brif {
         cond: h_cond,
         then_dest: h_then,
         else_dest: h_else,
-    } = body.insts[h_term.index()]
+    } = body.insts[h_term]
     else {
         return None;
     };
     for &inst in h_rest {
-        match body.insts[inst.index()] {
+        match body.insts[inst] {
             InstData::Iconst { .. } | InstData::Icmp { .. } | InstData::Binary { .. } | InstData::Cast { .. } => {}
             _ => return None,
         }
@@ -1289,13 +1290,13 @@ fn find_byte_loop(
     };
     let enter_cc = if enter_true { raw_h_cc } else { crate::fold::invert_cond(raw_h_cc) };
 
-    let l_insts = &body.blocks[latch.index()].insts;
+    let l_insts = &body.blocks[latch].insts;
     let (&l_term, l_rest) = l_insts.split_last()?;
     let InstData::Brif {
         cond: l_cond,
         then_dest: l_then,
         else_dest: l_else,
-    } = body.insts[l_term.index()]
+    } = body.insts[l_term]
     else {
         return None;
     };
@@ -1317,7 +1318,7 @@ fn find_byte_loop(
 
     let mut loads: Vec<(Value, Value, i32)> = Vec::new();
     for &inst in l_rest {
-        match body.insts[inst.index()] {
+        match body.insts[inst] {
             InstData::Load {
                 ty: Type::I8,
                 addr,
@@ -1339,7 +1340,7 @@ fn find_byte_loop(
 
     for i in 0..hparams.len() {
         let next = body.resolve(latch_args[i]);
-        let ValueDef::Result(next_inst, 0) = body.values[next.index()].def else {
+        let ValueDef::Result(next_inst, 0) = body.values[next].def else {
             return None;
         };
         if !is_step_one(body, next_inst, hparams[i]) {
@@ -1810,8 +1811,8 @@ fn apply_byte_loop(module: &Module, body: &mut Body, lp: &ByteLoop) {
     );
 
     clear_block_call_args_to(body, lp.pre, lp.header);
-    body.blocks[lp.header.index()].params.clear();
-    body.blocks[lp.header.index()].insts = out;
+    body.blocks[lp.header].params.clear();
+    body.blocks[lp.header].insts = out;
 }
 
 thread_local! {
@@ -1832,7 +1833,7 @@ pub fn run_byte_loops(module: &Module, body: &mut Body, noalias: &[Option<u32>],
         inst_block.clear();
         inst_block.resize(body.insts.len(), u32::MAX);
         for &block in &cfg.rpo {
-            for &inst in &body.blocks[block.index()].insts {
+            for &inst in &body.blocks[block].insts {
                 inst_block[inst.index()] = block.0;
             }
         }

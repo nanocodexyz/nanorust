@@ -1,6 +1,6 @@
 use nanorust_ir::{
-    BinaryOp, Body, Callee, Data, DataId, DataInit, FuncId, Function, InlineHint, InstData, Linkage, Module, SigId, Signature, Type,
-    VerifyError, verify_module,
+    BinaryOp, Body, Callee, Data, DataId, DataInit, FuncId, Function, IndexVec, InlineHint, InstData, Linkage, Module, SigId, Signature,
+    Type, VerifyError, verify_module,
 };
 use std::cell::RefCell;
 
@@ -106,8 +106,8 @@ pub fn is_cold_or_glue_symbol(name: &str) -> bool {
 
 #[inline]
 fn next_succ(body: &Body, bi: usize, edge_idx: u32) -> Option<usize> {
-    let &term = body.blocks[bi].insts.last()?;
-    match body.insts[term.index()] {
+    let &term = body.blocks.raw[bi].insts.last()?;
+    match body.insts[term] {
         InstData::Jump { dest } => (edge_idx == 0).then(|| body.block_call(dest).block.index()),
         InstData::Brif { then_dest, else_dest, .. } => match edge_idx {
             0 => Some(body.block_call(then_dest).block.index()),
@@ -120,7 +120,7 @@ fn next_succ(body: &Body, bi: usize, edge_idx: u32) -> Option<usize> {
             _ => None,
         },
         InstData::Switch { table, .. } => {
-            let jt = &body.jump_tables[table.index()];
+            let jt = &body.jump_tables[table];
             if edge_idx == 0 {
                 Some(body.block_call(jt.default).block.index())
             } else {
@@ -162,9 +162,11 @@ fn body_has_kernel_op(body: &Body) -> bool {
             InstData::Vector { .. }
             | InstData::VectorShift { .. }
             | InstData::Shuffle { .. }
+            | InstData::VectorReduce { .. }
+            | InstData::Kernel { .. }
             | InstData::X86 { .. }
             | InstData::Arm { .. } => return true,
-            InstData::Binary { op, args } if is_kernel_binary_op(op) || body.values[args[0].index()].ty == Type::I128 => {
+            InstData::Binary { op, args } if is_kernel_binary_op(op) || body.values[args[0]].ty == Type::I128 => {
                 return true;
             }
             _ => {}
@@ -179,7 +181,7 @@ fn is_inline_helper_callee(module: &Module, id: FuncId) -> bool {
     if idx >= module.funcs.len() {
         return false;
     }
-    let callee = &module.funcs[idx];
+    let callee = &module.funcs.raw[idx];
     let Some(cbody) = &callee.body else {
         return false;
     };
@@ -197,7 +199,7 @@ fn is_cold_callee(module: &Module, id: FuncId) -> bool {
     if idx >= module.funcs.len() {
         return false;
     }
-    let callee = &module.funcs[idx];
+    let callee = &module.funcs.raw[idx];
     callee.cold || is_cold_or_glue_symbol(&callee.name)
 }
 
@@ -236,8 +238,7 @@ thread_local! {
 }
 
 fn body_is_hot_straight_line_kernel(body: &Body) -> bool {
-    let insts = body.insts.as_slice();
-    let n = insts.len();
+    let n = body.insts.len();
     if n == 0 {
         return false;
     }
@@ -245,17 +246,19 @@ fn body_is_hot_straight_line_kernel(body: &Body) -> bool {
     let mut calls = 0u32;
     let mut has_tailcall = false;
     let mut has_big_switch = false;
-    for data in insts {
+    for data in &body.insts {
         match *data {
             InstData::Vector { .. }
             | InstData::VectorShift { .. }
             | InstData::Shuffle { .. }
+            | InstData::VectorReduce { .. }
+            | InstData::Kernel { .. }
             | InstData::X86 { .. }
             | InstData::Arm { .. } => {
                 return true;
             }
             InstData::Binary { op, args } => {
-                if is_kernel_binary_op(op) || body.values[args[0].index()].ty == Type::I128 {
+                if is_kernel_binary_op(op) || body.values[args[0]].ty == Type::I128 {
                     kernel_ops += 1;
                 }
             }
@@ -265,7 +268,7 @@ fn body_is_hot_straight_line_kernel(body: &Body) -> bool {
             InstData::TailCall { .. } => {
                 has_tailcall = true;
             }
-            InstData::Switch { table, .. } if body.jump_tables[table.index()].cases.len() >= 8 => {
+            InstData::Switch { table, .. } if body.jump_tables[table].cases.len() >= 8 => {
                 has_big_switch = true;
             }
             _ => {}
@@ -282,7 +285,13 @@ fn classify_body_with_loops(module: &Module, body: &Body) -> FunctionTier {
     for data in &body.insts {
         if matches!(
             *data,
-            InstData::Vector { .. } | InstData::VectorShift { .. } | InstData::Shuffle { .. } | InstData::X86 { .. } | InstData::Arm { .. }
+            InstData::Vector { .. }
+                | InstData::VectorShift { .. }
+                | InstData::VectorReduce { .. }
+                | InstData::Kernel { .. }
+                | InstData::Shuffle { .. }
+                | InstData::X86 { .. }
+                | InstData::Arm { .. }
         ) {
             return FunctionTier::Hot;
         }
@@ -403,16 +412,16 @@ fn classify_body_with_loops(module: &Module, body: &Body) -> FunctionTier {
         let mut loop_tailcall = false;
 
         for &bi_u32 in &sc.loop_blocks {
-            let blk = &body.blocks[bi_u32 as usize];
+            let blk = &body.blocks.raw[bi_u32 as usize];
             if blk.cold || blk.catch {
                 continue;
             }
             loop_insts += blk.insts.len() as u32;
             for &inst in &blk.insts {
-                match body.insts[inst.index()] {
+                match body.insts[inst] {
                     InstData::Binary { op, args } => {
                         loop_compute += 1;
-                        if is_kernel_binary_op(op) || body.values[args[0].index()].ty == Type::I128 {
+                        if is_kernel_binary_op(op) || body.values[args[0]].ty == Type::I128 {
                             loop_kernel_ops += 1;
                         }
                     }
@@ -430,7 +439,7 @@ fn classify_body_with_loops(module: &Module, body: &Body) -> FunctionTier {
                     | InstData::Memmove { .. } => {
                         loop_mem += 1;
                     }
-                    InstData::Switch { table, .. } if body.jump_tables[table.index()].cases.len() >= 8 => {
+                    InstData::Switch { table, .. } if body.jump_tables[table].cases.len() >= 8 => {
                         loop_dispatch = true;
                     }
                     InstData::TailCall { .. } => {
@@ -527,7 +536,7 @@ pub fn classify_module_tiers(module: &Module) -> Vec<FunctionTier> {
     let mut tiers = vec![FunctionTier::Fast; count];
     let mut initial_hot: Vec<usize> = Vec::new();
     for index in 0..count {
-        if module.funcs[index].body.is_none() {
+        if module.funcs.raw[index].body.is_none() {
             continue;
         }
         let tier = classify_function_tier(module, FuncId::new(index));
@@ -537,7 +546,7 @@ pub fn classify_module_tiers(module: &Module) -> Vec<FunctionTier> {
         }
     }
     for caller_idx in initial_hot {
-        let Some(body) = &module.funcs[caller_idx].body else {
+        let Some(body) = &module.funcs.raw[caller_idx].body else {
             continue;
         };
         for inst in &body.insts {
@@ -559,7 +568,7 @@ pub fn classify_module_tiers(module: &Module) -> Vec<FunctionTier> {
             if target >= count || tiers[target] == FunctionTier::Hot {
                 continue;
             }
-            let callee = &module.funcs[target];
+            let callee = &module.funcs.raw[target];
             let Some(cbody) = &callee.body else {
                 continue;
             };
@@ -659,7 +668,7 @@ thread_local! {
 }
 
 pub(crate) fn optimize_warm_function_isolated(module: &Module, orig_idx: usize) -> Body {
-    let mut body = module.funcs[orig_idx].body.as_ref().expect("warm body").clone();
+    let mut body = module.funcs.raw[orig_idx].body.as_ref().expect("warm body").clone();
     WARM_NOALIAS.with(|cell| {
         let mut noalias = cell.borrow_mut();
         nanorust_opt::noalias_params_into(module, FuncId::new(orig_idx), &mut noalias);
@@ -720,7 +729,7 @@ pub(crate) fn optimize_hot_function_isolated(
         while scan_pos < sc.helpers.len() && sc.helpers.len() <= MAX_INLINE_HELPERS {
             let cur_idx = sc.helpers[scan_pos];
             scan_pos += 1;
-            let Some(body) = &module.funcs[cur_idx].body else {
+            let Some(body) = &module.funcs.raw[cur_idx].body else {
                 continue;
             };
             for inst in &body.insts {
@@ -742,7 +751,7 @@ pub(crate) fn optimize_hot_function_isolated(
                 if target >= n_funcs || sc.helper_stamp[target] == serial {
                     continue;
                 }
-                let callee = &module.funcs[target];
+                let callee = &module.funcs.raw[target];
                 let Some(cbody) = &callee.body else {
                     continue;
                 };
@@ -774,7 +783,7 @@ pub(crate) fn optimize_hot_function_isolated(
             sc.func_stamp[fi] = serial;
             sc.func_to_mini[fi] = mini_id;
             sc.mini_to_orig_func.push(fi as u32);
-            let mut cloned = module.funcs[fi].clone();
+            let mut cloned = module.funcs.raw[fi].clone();
             cloned.linkage = Linkage::Export;
             mini_funcs.push(cloned);
         }
@@ -793,7 +802,7 @@ pub(crate) fn optimize_hot_function_isolated(
                             sc.func_stamp[fi] = serial;
                             sc.func_to_mini[fi] = id;
                             sc.mini_to_orig_func.push(fi as u32);
-                            let f = &module.funcs[fi];
+                            let f = &module.funcs.raw[fi];
                             mini_funcs.push(Function {
                                 name: f.name.clone(),
                                 linkage: Linkage::Import,
@@ -818,7 +827,7 @@ pub(crate) fn optimize_hot_function_isolated(
                                 sc.func_stamp[fi] = serial;
                                 sc.func_to_mini[fi] = id;
                                 sc.mini_to_orig_func.push(fi as u32);
-                                let f = &module.funcs[fi];
+                                let f = &module.funcs.raw[fi];
                                 mini_funcs.push(Function {
                                     name: f.name.clone(),
                                     linkage: Linkage::Import,
@@ -842,7 +851,7 @@ pub(crate) fn optimize_hot_function_isolated(
                                 sc.sig_stamp[si] = serial;
                                 sc.sig_to_mini[si] = id;
                                 sc.mini_to_orig_sig.push(si as u32);
-                                mini_sigs.push(module.sigs[si].clone());
+                                mini_sigs.push(module.sigs.raw[si].clone());
                                 id
                             };
                             *sig = SigId::new(mapped as usize);
@@ -857,7 +866,7 @@ pub(crate) fn optimize_hot_function_isolated(
                             sc.data_stamp[di] = serial;
                             sc.data_to_mini[di] = id;
                             sc.mini_to_orig_data.push(di as u32);
-                            mini_datas.push(clone_const_data_for_mini(&module.datas[di]));
+                            mini_datas.push(clone_const_data_for_mini(&module.datas.raw[di]));
                             id
                         };
                         *data = DataId::new(mapped as usize);
@@ -869,16 +878,16 @@ pub(crate) fn optimize_hot_function_isolated(
         }
 
         let mut mini = Module {
-            sigs: mini_sigs,
-            funcs: mini_funcs,
-            datas: mini_datas,
+            sigs: IndexVec::from_raw(mini_sigs),
+            funcs: IndexVec::from_raw(mini_funcs),
+            datas: IndexVec::from_raw(mini_datas),
         };
         nanorust_opt::optimize_with_profile(&mut mini, nanorust_opt::OptProfile::Speed);
         if verify {
             verify_module(&mini)?;
         }
 
-        let mut opt_body = mini.funcs[0].body.take().expect("root hot body");
+        let mut opt_body = mini.funcs[FuncId::new(0)].body.take().expect("root hot body");
         for inst in &mut opt_body.insts {
             match inst {
                 InstData::FuncAddr { func } => {
@@ -903,7 +912,7 @@ pub(crate) fn optimize_hot_function_isolated(
 }
 
 pub(crate) fn build_hot_codegen_module(module: &Module, mut hot_bodies: Vec<Option<Body>>) -> Module {
-    let mut funcs = Vec::with_capacity(module.funcs.len());
+    let mut funcs = IndexVec::with_capacity(module.funcs.len());
     for (idx, func) in module.funcs.iter().enumerate() {
         let body = hot_bodies.get_mut(idx).and_then(Option::take);
         funcs.push(Function {
@@ -917,7 +926,7 @@ pub(crate) fn build_hot_codegen_module(module: &Module, mut hot_bodies: Vec<Opti
             target_features: func.target_features,
         });
     }
-    let mut datas = Vec::with_capacity(module.datas.len());
+    let mut datas = IndexVec::with_capacity(module.datas.len());
     for data in &module.datas {
         let init = data.init.as_ref().map(|_| DataInit::Zeros(0));
         datas.push(Data {

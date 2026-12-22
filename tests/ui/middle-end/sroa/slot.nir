@@ -1,0 +1,26 @@
+; RUN: %nanorust-ir opt --pass sroa "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: block0(v0: i64):
+; CHECK-NOT: {{load|store}}
+; CHECK: [[X:v[0-9]+]] = bxor.i64 v0, v2
+; CHECK: [[Y:v[0-9]+]] = iadd.i64 [[X]], v6
+; CHECK-NEXT: [[Z:v[0-9]+]] = bxor.i64 v0, [[Y]]
+; CHECK-NEXT: return [[Z]]
+func f0 "f" export default c (i64) -> (i64) {
+    ss0 = slot 16 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = iconst.i64 3
+    v3 = bxor.i64 v0, v2
+    store v0, [v1 + 0] align 8
+    store v3, [v1 + 8] align 8
+    v4 = load.i64 [v1 + 0] align 8
+    v5 = load.i64 [v1 + 8] align 8
+    v6 = iconst.i64 5
+    v7 = iadd.i64 v5, v6
+    store v7, [v1 + 8] align 8
+    v8 = load.i64 [v1 + 8] align 8
+    v9 = bxor.i64 v4, v8
+    return v9
+}

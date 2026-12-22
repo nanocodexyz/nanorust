@@ -1,0 +1,112 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f2 "dead"
+; CHECK-NEXT: block0(v0: i64):
+; CHECK-NEXT: return v0
+; CHECK-LABEL: func f3 "fold_mul"
+; CHECK-NEXT: block0(v0: i64):
+; CHECK-NEXT: return v0
+; CHECK-LABEL: func f4 "hoist"
+; CHECK-NOT: call
+; CHECK: [[PRODUCT:v[0-9]+]] = imul.i64 v1, v2
+; CHECK-NEXT: jump block[[LOOP:[0-9]+]]
+; CHECK: block[[LOOP]]([[I:v[0-9]+]]: i64, [[SUM:v[0-9]+]]: i64):
+; CHECK: iadd.i64 [[PRODUCT]], [[SUM]]
+; CHECK-LABEL: func f6 "redundant"
+; CHECK-NEXT: block0(v0: i64, v1: i64):
+; CHECK-NEXT: [[ZERO:v[0-9]+]] = iconst.i64 0
+; CHECK-NEXT: return [[ZERO]]
+data d0 "__nanorust_alloc.1d2f1f15f1632bb85c2a1dfff1e42175" local default align 8 const bytes "000000000000000004000000000000000900000085000000" relocs [0: d1 + 0]
+data d1 "__nanorust_alloc.2e9ad66ee881b4b126fd54c2aa392a79" local default align 1 const bytes "742e727300"
+func f0 "_RNvMs7_NtCsjccnkZYuDsx_4core3numy12wrapping_add" local default c (i64, i64) -> (i64) inline_always {
+block0(v0: i64, v1: i64):
+    jump block1
+block1:
+    v4 = iadd.i64 v0, v1
+    return v4
+}
+func f1 "_RNvMs7_NtCsjccnkZYuDsx_4core3numy12wrapping_mul" local default c (i64, i64) -> (i64) inline_always {
+block0(v0: i64, v1: i64):
+    jump block1
+block1:
+    v4 = imul.i64 v0, v1
+    return v4
+}
+func f2 "dead" export default c (i64) -> (i64) {
+block0(v0: i64):
+    jump block1
+block1:
+    v2 = iconst.i64 7
+    v3 = call f1(v0, v2)
+    jump block2
+block2:
+    return v0
+}
+func f3 "fold_mul" export default c (i64) -> (i64) {
+block0(v0: i64):
+    jump block1
+block1:
+    v2 = iconst.i64 1
+    v3 = call f1(v0, v2)
+    jump block2
+block2:
+    v5 = iconst.i64 0
+    v6 = call f0(v3, v5)
+    jump block3
+block3:
+    return v6
+}
+func f4 "hoist" export default c (i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64):
+    jump block1
+block1:
+    v3 = iconst.i64 0
+    v4 = iconst.i64 0
+    jump block2(v4, v0, v3, v1, v2)
+block2(v5: i64, v6: i64, v24: i64, v26: i64, v28: i64):
+    v7 = icmp ult v5, v6
+    brif v7, block3, block7
+block3:
+    v11 = call f1(v26, v28)
+    jump block4
+block4:
+    v14 = call f0(v24, v11)
+    jump block5
+block5:
+    v17 = iconst.i64 1
+    v18, v19 = uadd_overflow.i64 v5, v17
+    brif v19, block8, block6
+block6:
+    jump block2(v18, v6, v14, v26, v28)
+block7:
+    return v24
+block8 cold:
+    v20 = data_addr d0 + 0
+    call f7(v20)
+    trap
+}
+func f5 "local" export default c (i64) -> (i64) {
+block0(v0: i64):
+    jump block1
+block1:
+    v2 = iconst.i64 1
+    v3 = call f0(v0, v2)
+    jump block2
+block2:
+    return v3
+}
+func f6 "redundant" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1
+block1:
+    v4 = call f0(v0, v1)
+    jump block2
+block2:
+    v7 = call f0(v0, v1)
+    jump block3
+block3:
+    v10 = bxor.i64 v4, v7
+    return v10
+}
+func f7 "_RNvNtNtCsjccnkZYuDsx_4core9panicking11panic_const24panic_const_add_overflow" import default c (ptr) -> ()

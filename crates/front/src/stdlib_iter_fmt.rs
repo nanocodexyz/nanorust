@@ -12410,7 +12410,7 @@ impl<'a> Lower<'a> {
             tb.switch_to_block(ret_bb);
             let ok = tb.iconst(ret_ty_ir, 0);
             tb.ret(&[ok]);
-            self.module.funcs[write_str_id.index()].body = Some(tb.finish());
+            self.module.funcs[write_str_id].body = Some(tb.finish());
         }
         let write_char_sig = Signature::new(&[Type::Ptr, Type::I32], &[ret_ty_ir]);
         let write_char_id = self.ctx.get_or_declare_func(
@@ -12528,7 +12528,7 @@ impl<'a> Lower<'a> {
             tb.store(MemFlags::aligned(8), new_len, str_addr, len_off as i32);
             let ok = tb.iconst(ret_ty_ir, 0);
             tb.ret(&[ok]);
-            self.module.funcs[write_char_id.index()].body = Some(tb.finish());
+            self.module.funcs[write_char_id].body = Some(tb.finish());
         }
         let write_fmt_sig = Signature::new(&[Type::Ptr, args_p0, args_p1], &[ret_ty_ir]);
         let write_fmt_id = self.ctx.get_or_declare_func(
@@ -12574,7 +12574,7 @@ impl<'a> Lower<'a> {
             let vt = tb.data_addr(data_id, 0);
             let res = tb.call(write_abi.func, &[ps[0], vt, ps[1], ps[2]], &[ret_ty_ir]).to_vec();
             tb.ret(&res);
-            self.module.funcs[write_fmt_id.index()].body = Some(tb.finish());
+            self.module.funcs[write_fmt_id].body = Some(tb.finish());
         }
         self.ctx.vtables.insert(key, data_id);
         Ok(Some(data_id))
@@ -12722,7 +12722,7 @@ impl<'a> Lower<'a> {
             let slen = tb.use_var(len_var);
             let res = tb.call(write_str_id, &[w_addr, dst, slen], &[ret_ty_ir]).to_vec();
             tb.ret(&res);
-            self.module.funcs[write_char_id.index()].body = Some(tb.finish());
+            self.module.funcs[write_char_id].body = Some(tb.finish());
         }
         let write_fmt_sig = Signature::new(&[Type::Ptr, args_p0, args_p1], &[ret_ty_ir]);
         let write_fmt_id = self.ctx.get_or_declare_func(
@@ -12768,7 +12768,7 @@ impl<'a> Lower<'a> {
             let vt = tb.data_addr(data_id, 0);
             let res = tb.call(write_abi.func, &[ps[0], vt, ps[1], ps[2]], &[ret_ty_ir]).to_vec();
             tb.ret(&res);
-            self.module.funcs[write_fmt_id.index()].body = Some(tb.finish());
+            self.module.funcs[write_fmt_id].body = Some(tb.finish());
         }
         self.ctx.vtables.insert(key, data_id);
         Ok(Some(data_id))
@@ -12794,7 +12794,7 @@ impl<'a> Lower<'a> {
             let len = tb.load(Type::I64, MemFlags::aligned(8), ps[0], 8);
             let res = tb.call(str_abi.func, &[data, len, ps[1]], &ret_ir).to_vec();
             tb.ret(&res);
-            self.module.funcs[thunk_id.index()].body = Some(tb.finish());
+            self.module.funcs[thunk_id].body = Some(tb.finish());
         }
         Ok(Some(self.b.func_addr(thunk_id)))
     }
@@ -12822,7 +12822,7 @@ impl<'a> Lower<'a> {
             let len = tb.load(Type::I64, MemFlags::aligned(8), ps[0], len_off as i32);
             let res = tb.call(str_abi.func, &[data, len, ps[1]], &ret_ir).to_vec();
             tb.ret(&res);
-            self.module.funcs[thunk_id.index()].body = Some(tb.finish());
+            self.module.funcs[thunk_id].body = Some(tb.finish());
         }
         Ok(Some(self.b.func_addr(thunk_id)))
     }
@@ -12862,7 +12862,7 @@ impl<'a> Lower<'a> {
                     let res = self.b.call(str_abi.func, &[data, len, ps[1]], &ret_ir).to_vec();
                     self.b.ret(&res);
                     let finished = std::mem::replace(&mut self.b, saved_b).finish();
-                    self.module.funcs[thunk_id.index()].body = Some(finished);
+                    self.module.funcs[thunk_id].body = Some(finished);
                 }
                 Ok(None) => {
                     self.b = saved_b;

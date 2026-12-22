@@ -1,0 +1,32 @@
+; RUN: %nanorust-ir opt --pass thread "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "next_pc"
+; CHECK: brif v0, block1, [[FAIL:block[0-9]+]]
+; CHECK-NOT: block2(
+; CHECK: block1:
+; CHECK-NEXT: store v0, [v1 + 8]
+; CHECK: [[GAS:v[0-9]+]] = load.i64 [v1 + 8]
+; CHECK-NEXT: return {{v[0-9]+}}, [[GAS]]
+; CHECK: [[FAIL]]:
+; CHECK-NEXT: [[OLD:v[0-9]+]] = load.i64 [v1 + 8]
+; CHECK-NEXT: return v0, [[OLD]]
+func f0 "next_pc" export default c (i64, ptr) -> (i64, i64) {
+block0(v0: i64, v1: ptr):
+    v2 = iconst.i8 0
+    v3 = iconst.i8 44
+    brif v0, block1, block2(v3)
+block1:
+    store v0, [v1 + 8] align 8
+    jump block2(v2)
+block2(v4: i8):
+    v5 = iconst.i64 1
+    v6 = iadd.i64 v0, v5
+    v7 = select.i64 v4, v0, v6
+    v8 = load.i64 [v1 + 8] align 8
+    brif v4, block3(v8), block4
+block3(v9: i64):
+    return v0, v9
+block4:
+    return v7, v8
+}

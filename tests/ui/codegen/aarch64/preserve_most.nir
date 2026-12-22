@@ -1,0 +1,50 @@
+; RUN: %nanorust-ir codegen aarch64-unknown-linux-gnu "%s" "%t.elf.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.elf.o" | %FileCheck "%s"
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.macho.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.macho.o" | %FileCheck "%s"
+; RUN: %llvm-objdump --unwind-info "%t.macho.o" | %FileCheck --check-prefix=UNWIND "%s"
+
+func f0 "ext" import default c (i64) -> (i64)
+
+; CHECK-LABEL: pm_calls_c>:
+; CHECK: stp x10, x9, [sp, #0x{{[0-9a-f]+}}]
+; CHECK-NEXT: stp x12, x11, [sp, #0x{{[0-9a-f]+}}]
+; CHECK-NEXT: stp x14, x13, [sp, #0x{{[0-9a-f]+}}]
+; CHECK-NEXT: stp x15, x14, [sp, #0x{{[0-9a-f]+}}]
+; CHECK: bl
+; CHECK: ldp x15, x14, [sp, #0x{{[0-9a-f]+}}]
+; CHECK-NEXT: ldp x14, x13, [sp, #0x{{[0-9a-f]+}}]
+; CHECK-NEXT: ldp x12, x11, [sp, #0x{{[0-9a-f]+}}]
+; CHECK-NEXT: ldp x10, x9, [sp, #0x{{[0-9a-f]+}}]
+; CHECK: ret
+
+; UNWIND: start: {{.*}} _pm_calls_c
+; UNWIND-NEXT: length:
+; UNWIND-NEXT: compact encoding: 0x03000000
+
+func f1 "pm_calls_c" export default preserve_most (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f0(v0)
+    v3 = iadd.i64 v2, v1
+    return v3
+}
+
+; CHECK-LABEL: pm_leaf>:
+; CHECK-NEXT: add x0, x0, x1
+; CHECK-NEXT: ret
+
+func f2 "pm_leaf" export default preserve_most (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iadd.i64 v0, v1
+    return v2
+}
+
+; CHECK-LABEL: pm_tail>:
+; CHECK-NOT: bl
+; CHECK: b {{.*}}
+
+func f3 "pm_tail" export default preserve_most (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = call f2(v1, v0)
+    return v2
+}

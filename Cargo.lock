@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "nanorust-export",
  "nanorust-front",
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-sim-core",
  "nanorust-syntax",
@@ -17,9 +18,19 @@ dependencies = [
 name = "nanorust-aarch64"
 version = "0.1.0"
 dependencies = [
+ "nanorust-abi",
  "nanorust-codegen",
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-object",
+ "nanorust-sim-core",
+]
+
+[[package]]
+name = "nanorust-abi"
+version = "0.1.0"
+dependencies = [
+ "nanorust-ir",
  "nanorust-sim-core",
 ]
 
@@ -35,6 +46,7 @@ name = "nanorust-backend"
 version = "0.1.0"
 dependencies = [
  "nanorust-aarch64",
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-object",
  "nanorust-opt",
@@ -59,6 +71,7 @@ dependencies = [
 name = "nanorust-codegen"
 version = "0.1.0"
 dependencies = [
+ "nanorust-index",
  "nanorust-sim-core",
 ]
 
@@ -82,6 +95,7 @@ name = "nanorust-fncache"
 version = "0.1.0"
 dependencies = [
  "nanorust-backend",
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-object",
  "nanorust-opt",
@@ -95,6 +109,7 @@ dependencies = [
  "nanorust-asm",
  "nanorust-backend",
  "nanorust-export",
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-sim-core",
  "nanorust-syntax",
@@ -113,9 +128,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-index"
+version = "0.1.0"
+
+[[package]]
 name = "nanorust-interp"
 version = "0.1.0"
 dependencies = [
+ "nanorust-index",
  "nanorust-ir",
 ]
 
@@ -123,6 +143,8 @@ dependencies = [
 name = "nanorust-ir"
 version = "0.1.0"
 dependencies = [
+ "nanorust-index",
+ "nanorust-kernels",
  "nanorust-sim-core",
 ]
 
@@ -132,6 +154,7 @@ version = "0.1.0"
 dependencies = [
  "nanorust-backend",
  "nanorust-ir",
+ "nanorust-kernel-bodies",
  "nanorust-opt",
 ]
 
@@ -141,8 +164,10 @@ version = "0.1.0"
 dependencies = [
  "nanorust-backend",
  "nanorust-fncache",
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-opt",
+ "nanorust-sys",
  "nanorust-template",
  "nanorust-x86-64",
 ]
@@ -160,17 +185,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-kernel-bodies"
+version = "0.1.0"
+dependencies = [
+ "nanorust-ir",
+ "nanorust-sim-core",
+]
+
+[[package]]
+name = "nanorust-kernels"
+version = "0.1.0"
+
+[[package]]
 name = "nanorust-ld"
 version = "0.1.0"
 dependencies = [
  "nanorust-link",
  "nanorust-sim-core",
+ "nanorust-sys",
 ]
 
 [[package]]
 name = "nanorust-link"
 version = "0.1.0"
 dependencies = [
+ "nanorust-index",
  "nanorust-sim-core",
 ]
 
@@ -180,6 +219,7 @@ version = "0.1.0"
 dependencies = [
  "nanorust-backend",
  "nanorust-fncache",
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-object",
  "nanorust-opt",
@@ -190,6 +230,7 @@ dependencies = [
 name = "nanorust-object"
 version = "0.1.0"
 dependencies = [
+ "nanorust-index",
  "nanorust-sim-core",
 ]
 
@@ -197,6 +238,7 @@ dependencies = [
 name = "nanorust-opt"
 version = "0.1.0"
 dependencies = [
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-sim-core",
 ]
@@ -221,8 +263,10 @@ dependencies = [
  "nanorust-export",
  "nanorust-fncache",
  "nanorust-front",
+ "nanorust-index",
  "nanorust-interp",
  "nanorust-ir",
+ "nanorust-kernel-bodies",
  "nanorust-link",
  "nanorust-lto",
  "nanorust-object",
@@ -241,6 +285,7 @@ version = "0.1.0"
 name = "nanorust-syntax"
 version = "0.1.0"
 dependencies = [
+ "nanorust-index",
  "nanorust-sim-core",
 ]
 
@@ -253,10 +298,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanorust-sys"
+version = "0.1.0"
+
+[[package]]
 name = "nanorust-template"
 version = "0.1.0"
 dependencies = [
  "nanorust-aarch64",
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-object",
  "nanorust-sim-core",
@@ -267,7 +317,9 @@ dependencies = [
 name = "nanorust-x86-64"
 version = "0.1.0"
 dependencies = [
+ "nanorust-abi",
  "nanorust-codegen",
+ "nanorust-index",
  "nanorust-ir",
  "nanorust-object",
  "nanorust-sim-core",

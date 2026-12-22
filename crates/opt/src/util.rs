@@ -1,4 +1,5 @@
-use nanorust_ir::{Block, BlockCall, Body, Inst, InstData, Type, Value, ValueDef};
+use nanorust_index::DenseBitSet;
+use nanorust_ir::{Block, BlockCall, Body, Inst, InstData, IntCC, Type, Value, ValueDef};
 
 pub const REPL_CHAIN_MAX: usize = 1 << 20;
 
@@ -67,18 +68,26 @@ impl Repl {
         self.changed = true;
     }
 
+    pub fn unset(&mut self, from: Value) {
+        if let Some(stamp) = self.stamp.get_mut(from.index())
+            && *stamp == self.epoch
+        {
+            *stamp = 0;
+        }
+    }
+
     pub fn rewrite_inst(&self, body: &mut Body, inst: Inst) {
         if !self.changed {
             return;
         }
-        let mut data = body.insts[inst.index()];
+        let mut data = body.insts[inst];
         Body::map_direct_args(&mut data, |value| self.get(value));
-        body.insts[inst.index()] = data;
+        body.insts[inst] = data;
         match data {
             InstData::Call { args, .. } | InstData::TailCall { args, .. } | InstData::Return { args } => {
                 self.rewrite_list(body, args.range())
             }
-            InstData::Invoke { args, .. } | InstData::X86 { args, .. } | InstData::Arm { args, .. } => {
+            InstData::Invoke { args, .. } | InstData::X86 { args, .. } | InstData::Arm { args, .. } | InstData::Kernel { args, .. } => {
                 self.rewrite_list(body, args.range())
             }
             _ => {}
@@ -94,12 +103,12 @@ impl Repl {
                 self.rewrite_call(body, cleanup);
             }
             InstData::Switch { table, .. } => {
-                let count = body.jump_tables[table.index()].cases.len();
+                let count = body.jump_tables[table].cases.len();
                 for index in 0..count {
-                    let call = body.jump_tables[table.index()].cases[index].1;
+                    let call = body.jump_tables[table].cases[index].1;
                     self.rewrite_call(body, call);
                 }
-                let default = body.jump_tables[table.index()].default;
+                let default = body.jump_tables[table].default;
                 self.rewrite_call(body, default);
             }
             _ => {}
@@ -107,7 +116,7 @@ impl Repl {
     }
 
     fn rewrite_call(&self, body: &mut Body, call: BlockCall) {
-        let range = body.block_calls[call.index()].args.range();
+        let range = body.block_calls[call].args.range();
         self.rewrite_list(body, range);
     }
 
@@ -123,8 +132,8 @@ impl Repl {
         }
         for block_index in 0..body.layout.len() {
             let block = body.layout[block_index];
-            for index in 0..body.blocks[block.index()].insts.len() {
-                let inst = body.blocks[block.index()].insts[index];
+            for index in 0..body.blocks[block].insts.len() {
+                let inst = body.blocks[block].insts[index];
                 self.rewrite_inst(body, inst);
             }
         }
@@ -132,14 +141,14 @@ impl Repl {
 }
 
 pub fn def_inst(body: &Body, value: Value) -> Option<Inst> {
-    match body.values[value.index()].def {
+    match body.values[value].def {
         ValueDef::Result(inst, _) => Some(inst),
         _ => None,
     }
 }
 
 pub fn def_data(body: &Body, value: Value) -> Option<InstData> {
-    def_inst(body, value).map(|inst| body.insts[inst.index()])
+    def_inst(body, value).map(|inst| body.insts[inst])
 }
 
 pub fn iconst_of(body: &Body, value: Value) -> Option<u128> {
@@ -172,6 +181,7 @@ pub fn is_pure(data: &InstData) -> bool {
             | InstData::InsertLane { .. }
             | InstData::Shuffle { .. }
             | InstData::Movemask { .. }
+            | InstData::VectorReduce { .. }
     )
 }
 
@@ -218,22 +228,22 @@ pub fn zero(body: &mut Body, out: &mut Vec<Inst>, ty: Type) -> Value {
 
 pub fn set_call(body: &mut Body, call: BlockCall, block: Block, args: &[Value]) {
     let list = body.make_list(args);
-    body.block_calls[call.index()] = nanorust_ir::BlockCallData { block, args: list };
+    body.block_calls[call] = nanorust_ir::BlockCallData { block, args: list };
 }
 
-pub fn remove_params(body: &mut Body, block: Block, keep: &[bool]) {
-    let params = std::mem::take(&mut body.blocks[block.index()].params);
-    assert!(params.len() == keep.len(), "one flag per parameter");
+pub fn remove_params(body: &mut Body, block: Block, keep: &DenseBitSet<usize>) {
+    let params = std::mem::take(&mut body.blocks[block].params);
+    assert!(params.len() == keep.domain_size(), "one flag per parameter");
     let mut kept = Vec::with_capacity(params.len());
-    for (param, keep) in params.into_iter().zip(keep) {
-        if *keep {
-            body.values[param.index()].def = ValueDef::Param(block, kept.len() as u32);
+    for (index, param) in params.into_iter().enumerate() {
+        if keep.contains(index) {
+            body.values[param].def = ValueDef::Param(block, kept.len() as u32);
             kept.push(param);
         } else {
-            body.values[param.index()].def = ValueDef::Unused;
+            body.values[param].def = ValueDef::Unused;
         }
     }
-    body.blocks[block.index()].params = kept;
+    body.blocks[block].params = kept;
 }
 
 #[derive(Clone, Copy)]
@@ -266,7 +276,7 @@ impl Incoming {
         for block in &body.layout {
             let Some(term) = body.terminator(*block) else { continue };
             crate::cfg::for_each_successor(body, term, |call| {
-                self.start[body.block_calls[call.index()].block.index() + 1] += 1;
+                self.start[body.block_calls[call].block.index() + 1] += 1;
             });
         }
         for block in 0..count {
@@ -286,13 +296,13 @@ impl Incoming {
         );
         for block in &body.layout {
             let Some(term) = body.terminator(*block) else { continue };
-            let cleanup_call = match body.insts[term.index()] {
+            let cleanup_call = match body.insts[term] {
                 InstData::Invoke { cleanup, .. } => Some(cleanup),
                 _ => None,
             };
             let invoke = cleanup_call.is_some();
             crate::cfg::for_each_successor(body, term, |call| {
-                let target = body.block_calls[call.index()].block.index();
+                let target = body.block_calls[call].block.index();
                 let pos = self.fill[target] as usize;
                 self.edges[pos] = Edge {
                     from: *block,
@@ -306,10 +316,11 @@ impl Incoming {
     }
 }
 
-impl std::ops::Index<usize> for Incoming {
+impl std::ops::Index<Block> for Incoming {
     type Output = [Edge];
 
-    fn index(&self, block: usize) -> &[Edge] {
+    fn index(&self, block: Block) -> &[Edge] {
+        let block = block.index();
         &self.edges[self.start[block] as usize..self.start[block + 1] as usize]
     }
 }
@@ -330,7 +341,7 @@ impl std::ops::Index<usize> for PooledIncoming {
     type Output = [Edge];
 
     fn index(&self, block: usize) -> &[Edge] {
-        &self.incoming.as_ref().expect("pooled incoming")[block]
+        &self.incoming.as_ref().expect("pooled incoming")[Block::new(block)]
     }
 }
 
@@ -445,9 +456,9 @@ pub fn remove_unreachable(body: &mut Body) -> bool {
         }
         for &block in &body.layout {
             if sc.seen[block.index()] != epoch {
-                let data = &mut body.blocks[block.index()];
+                let data = &mut body.blocks[block];
                 for value in data.params.drain(..) {
-                    body.values[value.index()].def = ValueDef::Unused;
+                    body.values[value].def = ValueDef::Unused;
                 }
                 data.insts.clear();
             }
@@ -459,7 +470,7 @@ pub fn remove_unreachable(body: &mut Body) -> bool {
 }
 
 pub fn placed_insts(body: &Body) -> usize {
-    body.layout.iter().map(|block| body.blocks[block.index()].insts.len()).sum()
+    body.layout.iter().map(|block| body.blocks[*block].insts.len()).sum()
 }
 
 pub const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
@@ -515,3 +526,18 @@ impl std::hash::Hasher for FxHasher {
 }
 
 pub type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+
+pub fn invert_cc(cc: IntCC) -> IntCC {
+    match cc {
+        IntCC::Eq => IntCC::Ne,
+        IntCC::Ne => IntCC::Eq,
+        IntCC::Slt => IntCC::Sge,
+        IntCC::Sle => IntCC::Sgt,
+        IntCC::Sgt => IntCC::Sle,
+        IntCC::Sge => IntCC::Slt,
+        IntCC::Ult => IntCC::Uge,
+        IntCC::Ule => IntCC::Ugt,
+        IntCC::Ugt => IntCC::Ule,
+        IntCC::Uge => IntCC::Ult,
+    }
+}

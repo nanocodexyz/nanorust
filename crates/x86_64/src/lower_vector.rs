@@ -4,7 +4,8 @@ use crate::minst::{Amode, Extend, MInst, xmm_reg};
 use crate::packed::{MovmskOp, PackedImmOp, PackedOp, PackedShiftOp};
 use crate::regs::{Cond, Width};
 use nanorust_codegen::{Reg, RegClass, VReg};
-use nanorust_ir::{Inst, Lanes, Type, Value, VectorOp, VectorShiftOp, X86Op, features};
+use nanorust_ir::{Inst, Lanes, Type, Value, VectorOp, VectorReduceOp, VectorShiftOp, X86Op, features};
+use nanorust_sim_core::{Canary, armed};
 
 fn virt(reg: VReg) -> Reg {
     Reg::Virtual(reg)
@@ -344,6 +345,11 @@ impl Lower<'_> {
         let vector = self.get_one(args[0])?;
         let bits = lanes.lane_bits();
         let dst = self.result(inst, 0).one();
+        if lanes == Lanes::I8x16 {
+            let result = self.byte_shift(op, vector, args[1])?;
+            self.copy(RegClass::Float, dst, result);
+            return Ok(());
+        }
         let (immediate, register) = match (op, lanes) {
             (VectorShiftOp::Shl, Lanes::I16x8) => (PackedShiftOp::Psllw, PackedOp::Psllw),
             (VectorShiftOp::Shl, Lanes::I32x4) => (PackedShiftOp::Pslld, PackedOp::Pslld),
@@ -370,10 +376,22 @@ impl Lower<'_> {
             }
             return Ok(());
         }
+        let count = self.shift_count(args[1])?;
+        self.copy(RegClass::Float, dst, vector);
+        self.push(MInst::Packed {
+            op: register,
+            dst: virt(dst),
+            src: virt(count),
+        });
+        Ok(())
+    }
+
+    fn shift_count(&mut self, amount: Value) -> Lowered<VReg> {
+        let amount_ty = self.value_type(amount);
         let raw = if amount_ty == Type::I128 {
-            self.get_two(args[1])?.0
+            self.get_two(amount)?.0
         } else {
-            self.get_one(args[1])?
+            self.get_one(amount)?
         };
         let wide = if amount_ty == Type::I128 {
             raw
@@ -387,7 +405,7 @@ impl Lower<'_> {
             src: virt(wide),
         });
         if amount_ty == Type::I128 {
-            let (_, high) = self.get_two(args[1])?;
+            let (_, high) = self.get_two(amount)?;
             let saturated = self.int();
             self.mov_imm(saturated, -1);
             self.push(MInst::Test {
@@ -409,13 +427,81 @@ impl Lower<'_> {
                 src: virt(low),
             });
         }
-        self.copy(RegClass::Float, dst, vector);
-        self.push(MInst::Packed {
-            op: register,
-            dst: virt(dst),
-            src: virt(count),
-        });
-        Ok(())
+        Ok(count)
+    }
+
+    fn shift_imm(&mut self, op: PackedShiftOp, a: VReg, imm: u8) -> VReg {
+        let dst = self.float();
+        self.copy(RegClass::Float, dst, a);
+        self.push(MInst::PackedShiftImm { op, dst: virt(dst), imm });
+        dst
+    }
+
+    fn byte_shift(&mut self, op: VectorShiftOp, vector: VReg, amount: Value) -> Lowered<VReg> {
+        let amount_ty = self.value_type(amount);
+        if let Some(raw) = self.const_of(amount) {
+            let raw = raw & amount_ty.mask();
+            if raw >= 8 && op != VectorShiftOp::ShrS {
+                return Ok(self.vector_const(0));
+            }
+            let k = raw.min(7) as u8;
+            if k == 0 {
+                return Ok(vector);
+            }
+            return Ok(match op {
+                VectorShiftOp::Shl => {
+                    let shifted = self.shift_imm(PackedShiftOp::Psllw, vector, k);
+                    if armed(Canary::X86ByteShiftSkipsMask) {
+                        return Ok(shifted);
+                    }
+                    let mask = self.vector_const(Self::lane_pattern(Lanes::I8x16, (0xff << k) & 0xff));
+                    self.packed(PackedOp::Pand, shifted, mask)
+                }
+                VectorShiftOp::ShrU => {
+                    let shifted = self.shift_imm(PackedShiftOp::Psrlw, vector, k);
+                    let mask = self.vector_const(Self::lane_pattern(Lanes::I8x16, 0xff >> k));
+                    self.packed(PackedOp::Pand, shifted, mask)
+                }
+                VectorShiftOp::ShrS => {
+                    let shifted = self.shift_imm(PackedShiftOp::Psrlw, vector, k);
+                    let mask = self.vector_const(Self::lane_pattern(Lanes::I8x16, 0xff >> k));
+                    let low = self.packed(PackedOp::Pand, shifted, mask);
+                    let sign = self.vector_const(Self::lane_pattern(Lanes::I8x16, 0x80 >> k));
+                    let flipped = self.packed(PackedOp::Pxor, low, sign);
+                    self.packed(PackedOp::Psubb, flipped, sign)
+                }
+            });
+        }
+        let count = self.shift_count(amount)?;
+        Ok(match op {
+            VectorShiftOp::Shl | VectorShiftOp::ShrU => {
+                let zero = self.vector_const(0);
+                let low = self.packed(PackedOp::Punpcklbw, vector, zero);
+                let high = self.packed(PackedOp::Punpckhbw, vector, zero);
+                let shift = if op == VectorShiftOp::Shl {
+                    PackedOp::Psllw
+                } else {
+                    PackedOp::Psrlw
+                };
+                let mut low = self.packed(shift, low, count);
+                let mut high = self.packed(shift, high, count);
+                if op == VectorShiftOp::Shl {
+                    let mask = self.vector_const(Self::lane_pattern(Lanes::I16x8, 0x00ff));
+                    low = self.packed(PackedOp::Pand, low, mask);
+                    high = self.packed(PackedOp::Pand, high, mask);
+                }
+                self.packed(PackedOp::Packuswb, low, high)
+            }
+            VectorShiftOp::ShrS => {
+                let low = self.packed(PackedOp::Punpcklbw, vector, vector);
+                let high = self.packed(PackedOp::Punpckhbw, vector, vector);
+                let low = self.shift_imm(PackedShiftOp::Psraw, low, 8);
+                let high = self.shift_imm(PackedShiftOp::Psraw, high, 8);
+                let low = self.packed(PackedOp::Psraw, low, count);
+                let high = self.packed(PackedOp::Psraw, high, count);
+                self.packed(PackedOp::Packsswb, low, high)
+            }
+        })
     }
 
     pub fn lower_splat(&mut self, inst: Inst, lanes: Lanes, arg: Value) -> Lowered<()> {
@@ -639,12 +725,12 @@ impl Lower<'_> {
         let dst = self.result(inst, 0).one();
         if lanes == Lanes::I64x2 && lane == 1 {
             let vec_val = self.body.resolve(args[0]);
-            if let nanorust_ir::ValueDef::Result(splat_inst, 0) = self.body.values[vec_val.index()].def
+            if let nanorust_ir::ValueDef::Result(splat_inst, 0) = self.body.values[vec_val].def
                 && self.is_absorbed(splat_inst)
                 && let nanorust_ir::InstData::Splat {
                     lanes: Lanes::I64x2,
                     arg: lo_val,
-                } = self.body.insts[splat_inst.index()]
+                } = self.body.insts[splat_inst]
             {
                 let lo = self.get_one(lo_val)?;
                 let hi = self.get_one(args[1])?;
@@ -899,6 +985,40 @@ impl Lower<'_> {
                 Ok(())
             }
         }
+    }
+
+    pub fn lower_vector_reduce(&mut self, inst: Inst, op: VectorReduceOp, lanes: Lanes, arg: Value) -> Lowered<()> {
+        let vector = self.get_one(arg)?;
+        let dst = self.result(inst, 0).one();
+        let mut acc = vector;
+        if op == VectorReduceOp::Add && lanes == Lanes::I8x16 {
+            let zero = self.vector_const(0);
+            let sums = self.packed(PackedOp::Psadbw, acc, zero);
+            let high = self.pshufd(sums, 0x4e);
+            acc = self.vector_op(VectorOp::Add, Lanes::I64x2, sums, high)?;
+        } else {
+            let lane_bytes = lanes.lane_bits() / 8;
+            let mut bytes = 8;
+            while bytes >= lane_bytes {
+                if bytes == lane_bytes && armed(Canary::X86ReduceSkipsStep) {
+                    break;
+                }
+                let high = match bytes {
+                    8 => self.pshufd(acc, 0x4e),
+                    4 => self.pshufd(acc, 0xb1),
+                    _ => self.shift_imm(PackedShiftOp::Psrldq, acc, bytes as u8),
+                };
+                acc = self.vector_op(op.lane_op(), lanes, acc, high)?;
+                bytes /= 2;
+            }
+        }
+        let width = if lanes == Lanes::I64x2 { Width::W64 } else { Width::W32 };
+        self.push(MInst::MovFromXmm {
+            width,
+            dst: virt(dst),
+            src: virt(acc),
+        });
+        Ok(())
     }
 
     pub fn lower_movemask(&mut self, inst: Inst, lanes: Lanes, arg: Value) -> Lowered<()> {

@@ -175,7 +175,7 @@ impl Final<'_> {
     fn decl(&self, target: SymbolRef, addr_taken: bool) -> Decl<'_> {
         match target {
             SymbolRef::Func(func) => {
-                let function = &self.shell.funcs[func.index()];
+                let function = &self.shell.funcs[func];
                 Decl::Func {
                     sig: &self.sigs[func.index()],
                     linkage: function.linkage,
@@ -185,7 +185,7 @@ impl Final<'_> {
                 }
             }
             SymbolRef::Data(data) => {
-                let item = &self.shell.datas[data.index()];
+                let item = &self.shell.datas[data];
                 Decl::Data {
                     linkage: item.linkage,
                     visibility: item.visibility,
@@ -373,7 +373,7 @@ impl MiniScratch {
                         SymbolRef::Func(FuncId(self.func_slot[idx]))
                     } else {
                         let next = FuncId::new(self.mini.funcs.len());
-                        let callee = &fin.shell.funcs[idx];
+                        let callee = &fin.shell.funcs[FuncId::new(idx)];
                         self.mini.funcs.push(Function {
                             body: fin.defined[idx].then(Body::default),
                             sig: fin.sigs[idx].clone(),
@@ -390,7 +390,7 @@ impl MiniScratch {
                         SymbolRef::Data(DataId(self.data_slot[idx]))
                     } else {
                         let next = DataId::new(self.mini.datas.len());
-                        let src = &fin.shell.datas[idx];
+                        let src = &fin.shell.datas[DataId::new(idx)];
                         self.mini.datas.push(Data {
                             name: src.name.clone(),
                             linkage: src.linkage,
@@ -612,7 +612,7 @@ impl Worker {
                     }
                 } else {
                     Err(LtoError::Miss {
-                        symbol: fin.shell.funcs[index].name.clone(),
+                        symbol: fin.shell.funcs[FuncId::new(index)].name.clone(),
                     })
                 }
             }
@@ -665,9 +665,9 @@ impl Worker {
         slot: usize,
         key: Key,
     ) -> Result<CompiledFunction, LtoError> {
-        input.store.missed(key, &fin.shell.funcs[index].name);
+        input.store.missed(key, &fin.shell.funcs[FuncId::new(index)].name);
         self.mini.reset(fin.shell.funcs.len(), fin.shell.datas.len(), fin.local_sigs.len());
-        let function = &fin.shell.funcs[index];
+        let function = &fin.shell.funcs[FuncId::new(index)];
         self.mini.mini.funcs.push(Function {
             body: None,
             sig: fin.sigs[index].clone(),
@@ -676,8 +676,8 @@ impl Worker {
         self.mini.seed_refs(fin, index, &self.refs);
         let mut body = fin.local_bodies[slot].clone();
         for &block in &body.layout {
-            for &inst_id in &body.blocks[block.index()].insts {
-                match &mut body.insts[inst_id.index()] {
+            for &inst_id in &body.blocks[block].insts {
+                match &mut body.insts[inst_id] {
                     InstData::FuncAddr { func } => *func = self.mini.lookup_func(*func),
                     InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = self.mini.lookup_data(*data),
                     InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
@@ -688,7 +688,7 @@ impl Worker {
                 }
             }
         }
-        self.mini.mini.funcs[0].body = Some(body);
+        self.mini.mini.funcs[FuncId(0)].body = Some(body);
         self.compile_mini(input)
     }
 
@@ -701,19 +701,22 @@ impl Worker {
         upstream: &Module,
         key: Key,
     ) -> Result<CompiledFunction, LtoError> {
-        input.store.missed(key, &fin.shell.funcs[index].name);
+        input.store.missed(key, &fin.shell.funcs[FuncId::new(index)].name);
         self.mini.reset(fin.shell.funcs.len(), fin.shell.datas.len(), upstream.sigs.len());
-        let function = &fin.shell.funcs[index];
+        let function = &fin.shell.funcs[FuncId::new(index)];
         self.mini.mini.funcs.push(Function {
             body: None,
             sig: fin.sigs[index].clone(),
             ..function.clone()
         });
         self.mini.seed_refs(fin, index, &self.refs);
-        let mut body = upstream.funcs[source].body.clone().expect("upstream source has a body");
+        let mut body = upstream.funcs[FuncId::new(source)]
+            .body
+            .clone()
+            .expect("upstream source has a body");
         for &block in &body.layout {
-            for &inst_id in &body.blocks[block.index()].insts {
-                match &mut body.insts[inst_id.index()] {
+            for &inst_id in &body.blocks[block].insts {
+                match &mut body.insts[inst_id] {
                     InstData::FuncAddr { func } => {
                         let SymbolRef::Func(target) = fin.to_final(SymbolRef::Func(*func)) else {
                             unreachable!();
@@ -733,13 +736,13 @@ impl Worker {
                             };
                             *func = self.mini.lookup_func(target);
                         }
-                        Callee::Indirect(sig) => *sig = self.mini.map_sig(&upstream.sigs, *sig),
+                        Callee::Indirect(sig) => *sig = self.mini.map_sig(&upstream.sigs.raw, *sig),
                     },
                     _ => {}
                 }
             }
         }
-        self.mini.mini.funcs[0].body = Some(body);
+        self.mini.mini.funcs[FuncId(0)].body = Some(body);
         self.compile_mini(input)
     }
 
@@ -813,8 +816,8 @@ fn prefer(existing: Linkage, incoming: Linkage) -> Option<bool> {
 
 fn body_refs(body: &Body, mut on_ref: impl FnMut(SymbolRef)) {
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match body.insts[inst] {
                 InstData::FuncAddr { func } => on_ref(SymbolRef::Func(func)),
                 InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => on_ref(SymbolRef::Data(data)),
                 InstData::Call {
@@ -859,8 +862,8 @@ fn remap_body(body: &mut Body, func_map: &[FuncId], data_map: &[DataId]) {
 
 fn remap_body_to_final(body: &mut Body, func_of_m: &[u32], data_of_m: &[u32]) {
     for &block in &body.layout {
-        for &inst_id in &body.blocks[block.index()].insts {
-            match &mut body.insts[inst_id.index()] {
+        for &inst_id in &body.blocks[block].insts {
+            match &mut body.insts[inst_id] {
                 InstData::FuncAddr { func } => {
                     let id = func_of_m[func.index()];
                     assert!(id != DEAD, "live body refers only to live functions");
@@ -1187,7 +1190,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     }
 
     for (slot, index) in own_data_slots {
-        let source = &own.datas[index];
+        let source = &own.datas[DataId::new(index)];
         let mut init = source.init.clone();
         match &mut init {
             Some(DataInit::Bytes { relocs, .. }) => {
@@ -1213,7 +1216,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     let mut own_func_ids: Vec<FuncId> = Vec::new();
     for (slot, own_index) in is_own_source.iter().enumerate() {
         if let Some(o_idx) = own_index {
-            let mut body = own.funcs[*o_idx].body.clone().expect("own source has a body");
+            let mut body = own.funcs[FuncId::new(*o_idx)].body.clone().expect("own source has a body");
             remap_body(&mut body, &own_func_map, &own_data_map);
             funcs[slot].body = Some(body);
             own_func_ids.push(FuncId::new(slot));
@@ -1273,7 +1276,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             CrossCguInput {
                 funcs: &mut funcs,
                 datas: &datas,
-                sigs: &mut sigs,
+                sigs: &mut sigs.raw,
                 own_func_ids: &own_func_ids,
                 upstream_count,
                 upstream_funcs: Some(&image.funcs),
@@ -1383,7 +1386,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             local_targets.push(index);
         }
     }
-    let mut hashed_locals = hash_module_targets(&funcs, datas.len(), &sigs, &local_targets, input.context, threads);
+    let mut hashed_locals = hash_module_targets(&funcs, datas.len(), &sigs.raw, &local_targets, input.context, threads);
 
     let mut local_hash_slot = vec![DEAD; funcs.len()];
     for (pos, &func_idx) in local_targets.iter().enumerate() {
@@ -1502,7 +1505,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
             }
         }
         if !rehash_targets.is_empty() {
-            let rehashed = hash_module_targets(&funcs, datas.len(), &sigs, &rehash_targets, input.context, threads);
+            let rehashed = hash_module_targets(&funcs, datas.len(), &sigs.raw, &rehash_targets, input.context, threads);
             for (&idx, updated) in rehash_targets.iter().zip(rehashed) {
                 hashed_locals[local_hash_slot[idx] as usize] = updated;
             }
@@ -1513,7 +1516,7 @@ pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
     finish_prepare(
         funcs,
         datas,
-        final_sigs_table,
+        final_sigs_table.raw,
         srcs,
         live_funcs,
         live_datas,
@@ -1945,7 +1948,7 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                     }
                     if input.identities {
                         ids.push(FnId {
-                            func: index,
+                            func: FuncId::new(index),
                             code: key,
                             link,
                         });

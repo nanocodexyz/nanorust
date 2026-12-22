@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use nanorust_index::GrowableBitSet;
 use nanorust_ir::{Signature, Type};
 
 use crate::archive;
@@ -12,7 +13,7 @@ use crate::eh::RegisteredEhFrames;
 use crate::mem::{ARENA_BYTES_DEFAULT, Arena, NearAllocation, page_bytes};
 use crate::runtime::{
     SharedLib, TLS_KIND_EXTERNAL_DLSYM, TLS_KIND_EXTERNAL_TPOFF, TLS_KIND_LOCAL, TlsDesc, builtin_symbol, cleanup_tls_for_engine,
-    current_thread_pointer, dlsym_default, dlsym_default_handle,
+    dlsym_default, dlsym_default_handle,
 };
 use crate::table::{IntMap, OwnedSymTable, StrMap, StrSet, read_cstr_ascii_fast};
 use crate::trampoline::{CallFrame, PLT_STUB_BYTES, cached_invoke_trampoline, write_plt_stub};
@@ -1794,7 +1795,10 @@ impl ElfModule {
             selected_bytes.push(obj_bytes);
             selected_parsed.push(obj);
         }
-        let mut pulled: Vec<Vec<bool>> = parsed_archives.iter().map(|ar| vec![false; ar.members.len()]).collect();
+        let mut pulled: Vec<GrowableBitSet<usize>> = parsed_archives
+            .iter()
+            .map(|ar| GrowableBitSet::with_capacity(ar.members.len()))
+            .collect();
         let mut w_head = 0usize;
         while w_head < worklist.len() {
             let sym_name = worklist[w_head];
@@ -1804,11 +1808,7 @@ impl ElfModule {
             }
             for (ar_idx, ar) in parsed_archives.iter_mut().enumerate() {
                 if let Some(member_idx) = ar.lookup(sym_name) {
-                    if member_idx >= pulled[ar_idx].len() {
-                        pulled[ar_idx].resize(member_idx + 1, false);
-                    }
-                    if !pulled[ar_idx][member_idx] {
-                        pulled[ar_idx][member_idx] = true;
+                    if pulled[ar_idx].insert(member_idx) {
                         let member_bytes = ar.members[member_idx].bytes;
                         if !is_relocatable_object(member_bytes) {
                             break;
@@ -2346,7 +2346,7 @@ impl ElfModule {
         };
         let plt_ptr = unsafe { rx_ptr.add(plt_off) };
         let got_ptr = unsafe { rw_ptr.add(got_off) };
-        let tp = current_thread_pointer();
+        let tp = nanorust_sys::thread_pointer();
         let mut near_tls: Vec<NearAllocation> = Vec::new();
         let tls_base: usize = if tls_size > 0 {
             if has_tpoff32 {
@@ -2875,7 +2875,7 @@ impl ElfModule {
                                         kind: TLS_KIND_EXTERNAL_DLSYM,
                                         init_len: 0,
                                         init_ptr: name_ptr,
-                                        handle,
+                                        handle: handle.cast(),
                                     }
                                 } else {
                                     let tpoff = (sym_addr as isize).wrapping_sub(tp as isize);
@@ -3681,7 +3681,7 @@ impl ElfModule {
             }
         };
         let mut ext_cache: StrMap<'_, usize> = StrMap::new();
-        let tp = current_thread_pointer();
+        let tp = nanorust_sys::thread_pointer();
         let tls_range = self.tls_range;
         let mut patch_uses_local_tpoff = false;
         let mut got_used = 0usize;

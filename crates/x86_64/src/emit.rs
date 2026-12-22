@@ -5,10 +5,10 @@ use crate::regs::{Cond, Gpr, Precision, Width, Xmm};
 use nanorust_codegen::reg::PREG_COUNT;
 use nanorust_codegen::regalloc::{EDIT_STAGE_EDGE, EDIT_STAGE_OPERAND};
 use nanorust_codegen::{Allocation, Location, MachFunction, MachInst, OperandKind, PReg, PRegSet, Reg, RegClass, is_remat_slot};
+use nanorust_index::DenseBitSet;
 use nanorust_object::unwind::{Cfi, X86_64_RBP, X86_64_RSP};
 use nanorust_sim_core::{Canary, armed};
 
-pub const CALLEE_SAVED: [Gpr; 6] = [Gpr::Rbx, Gpr::Rbp, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
 pub const SPILL_SLOT_BYTES: u32 = 16;
 pub const YMM_SPILL_SLOT_BYTES: u32 = 32;
 pub const ZMM_SPILL_SLOT_BYTES: u32 = 64;
@@ -7022,14 +7022,20 @@ fn compute_machine_loops(func: &MachFunction<MInst>, forward: &[u32], tables: &[
     true
 }
 
-fn block_order(func: &MachFunction<MInst>, tables: &[Vec<u32>], cold_blocks: &[bool], has_landing_pads: bool, s: &mut EmitScratch) {
+fn block_order(
+    func: &MachFunction<MInst>,
+    tables: &[Vec<u32>],
+    cold_blocks: &DenseBitSet<usize>,
+    has_landing_pads: bool,
+    s: &mut EmitScratch,
+) {
     let count = func.blocks.len();
     let forward = std::mem::take(&mut s.forward);
     let mut cold = std::mem::take(&mut s.cold);
     refill(&mut cold, count, false);
     let mut any_cold = false;
-    for (index, flag) in cold_blocks.iter().enumerate() {
-        if index < count && *flag {
+    for index in cold_blocks.iter() {
+        if index < count {
             cold[index] = true;
             any_cold = true;
         }
@@ -7574,7 +7580,7 @@ impl Frame {
         outgoing_align: u32,
         used: PRegSet,
         leaf: bool,
-        callee_saved: &[Gpr],
+        callee_saved: &[u8],
     ) -> Option<Frame> {
         let mut frame = Frame::default();
         let mut wide_slot = Vec::new();
@@ -7610,7 +7616,7 @@ impl Frame {
         used: PRegSet,
         leaf: bool,
         allow_red_zone: bool,
-        callee_saved: &[Gpr],
+        callee_saved: &[u8],
         float_spill_bytes: u32,
         scratch: &mut EmitScratch,
     ) -> bool {
@@ -7646,14 +7652,14 @@ impl Frame {
         used: PRegSet,
         leaf: bool,
         allow_red_zone: bool,
-        callee_saved: &[Gpr],
+        callee_saved: &[u8],
         wide_slot: &mut Vec<bool>,
         slot_order: &mut Vec<usize>,
         float_spill_bytes: u32,
     ) -> bool {
         self.float_spill_bytes = float_spill_bytes;
         self.saved.clear();
-        for &gpr in callee_saved {
+        for gpr in callee_saved.iter().map(|&number| Gpr::from_number(number)) {
             if used.contains(crate::minst::gpr_preg(gpr)) {
                 self.saved.push(gpr);
             }
@@ -7811,11 +7817,11 @@ impl Frame {
         leaf: bool,
         stencil: bool,
         fast: bool,
-        callee_saved: &[Gpr],
+        callee_saved: &[u8],
         scratch: &mut EmitScratch,
     ) -> bool {
         self.saved.clear();
-        for &gpr in callee_saved {
+        for gpr in callee_saved.iter().map(|&number| Gpr::from_number(number)) {
             if used.contains(crate::minst::gpr_preg(gpr)) {
                 self.saved.push(gpr);
             }
@@ -8065,7 +8071,11 @@ impl Frame {
                     CALLEE_CANDS
                         .iter()
                         .copied()
-                        .find(|reg| callee_saved.contains(reg) && !used.contains(crate::minst::gpr_preg(*reg)) && !self.saved.contains(reg))
+                        .find(|reg| {
+                            callee_saved.contains(&reg.number())
+                                && !used.contains(crate::minst::gpr_preg(*reg))
+                                && !self.saved.contains(reg)
+                        })
                         .map(|reg| (reg, true))
                 }
             } else {
@@ -8181,7 +8191,7 @@ impl Frame {
                                     .iter()
                                     .copied()
                                     .find(|reg| {
-                                        callee_saved.contains(reg)
+                                        callee_saved.contains(&reg.number())
                                             && !used.contains(crate::minst::gpr_preg(*reg))
                                             && !self.saved.contains(reg)
                                     })
@@ -8256,7 +8266,7 @@ impl Frame {
                                                         .iter()
                                                         .copied()
                                                         .find(|reg| {
-                                                            callee_saved.contains(reg)
+                                                            callee_saved.contains(&reg.number())
                                                                 && !used.contains(crate::minst::gpr_preg(*reg))
                                                                 && !self.saved.contains(reg)
                                                         })
@@ -12216,7 +12226,7 @@ fn blocks_phys_equal(func: &MachFunction<MInst>, allocation: &Allocation, forwar
 fn dedup_blocks(
     func: &MachFunction<MInst>,
     allocation: &Allocation,
-    cold_blocks: &[bool],
+    cold_blocks: &DenseBitSet<usize>,
     catch_pads: &[u32],
     has_landing_pads: bool,
     s: &mut EmitScratch,
@@ -12255,7 +12265,7 @@ fn dedup_blocks(
     refill(&mut merged, count, false);
     let cap = (count * 2).next_power_of_two().max(16);
     let mask = cap - 1;
-    let has_multi_cold = cold_blocks.iter().skip(1).filter(|&&c| c).take(2).count() >= 2;
+    let has_multi_cold = cold_blocks.iter().filter(|&b| b != 0).take(2).count() >= 2;
     table.clear();
     table.resize(cap, (0, BLOCK_NONE));
     let mut any_dup_term = false;
@@ -12301,7 +12311,7 @@ fn dedup_blocks(
                 if forward[b] != b as u32 {
                     continue;
                 }
-                let is_cold = b < cold_blocks.len() && cold_blocks[b];
+                let is_cold = b < cold_blocks.domain_size() && cold_blocks.contains(b);
                 if is_cold != pass_cold {
                     continue;
                 }
@@ -12353,7 +12363,9 @@ fn dedup_blocks(
                             forward[b] = eb;
                             merged[b] = true;
                             changed = true;
-                        } else if !pinned[eb as usize] && (eb as usize >= cold_blocks.len() || cold_blocks[eb as usize] == is_cold) {
+                        } else if !pinned[eb as usize]
+                            && (eb as usize >= cold_blocks.domain_size() || cold_blocks.contains(eb as usize) == is_cold)
+                        {
                             forward[eb as usize] = b as u32;
                             merged[eb as usize] = true;
                             table[slot] = (h, b as u32);

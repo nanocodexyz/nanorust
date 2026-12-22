@@ -332,9 +332,9 @@ pub fn splice_crate_with_upstream(
             let l = Lower::instance_with_scratch(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst, &mut lower_scratch);
             match l.lower_fn_with_scratch(&mut lower_scratch) {
                 Ok(body) => {
-                    module.funcs[abi.func.index()].body = Some(body);
-                    module.funcs[abi.func.index()].linkage = Linkage::Export;
-                    let name = module.funcs[abi.func.index()].name.clone();
+                    module.funcs[abi.func].body = Some(body);
+                    module.funcs[abi.func].linkage = Linkage::Export;
+                    let name = module.func(abi.func).name.clone();
                     if let Some(key) = items.def_key(&world, t.def) {
                         keys.insert(name.clone(), key);
                     }

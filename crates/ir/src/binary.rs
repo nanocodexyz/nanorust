@@ -1,11 +1,12 @@
 use crate::entity::{Block, BlockCall, DataId, FuncId, Inst, JumpTable, SigId, StackSlot, Value};
 use crate::function::{BlockCallData, BlockData, Body, JumpTableData, StackSlotData, ValueData, ValueDef};
 use crate::inst::{AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, InstData, IntCC, MemFlags, OverflowOp, RmwOp, UnaryOp, ValueList};
+use crate::kernel::Kernel;
 use crate::module::{
     AbiParam, CallConv, Data, DataInit, Function, InlineHint, Linkage, Module, ParamKind, Reloc, Signature, SymbolRef, Visibility,
 };
 use crate::types::Type;
-use crate::vector::{ArmOp, Lanes, VectorOp, VectorShiftOp, X86Op};
+use crate::vector::{ArmOp, Lanes, VectorOp, VectorReduceOp, VectorShiftOp, X86Op};
 use std::cell::RefCell;
 use std::fmt;
 
@@ -488,6 +489,17 @@ impl Writer {
                 self.callee(callee);
                 self.list(args);
             }
+            InstData::Kernel { kernel, args } => {
+                self.u8(41);
+                self.uv(kernel as u64);
+                self.list(args);
+            }
+            InstData::VectorReduce { op, lanes, arg } => {
+                self.u8(42);
+                self.uv(op as u64);
+                self.uv(lanes as u64);
+                self.u32(arg.0);
+            }
         }
     }
 
@@ -760,7 +772,7 @@ pub fn encode_module_threads_into(module: &Module, threads: usize, out: &mut Vec
                             if start >= count {
                                 break;
                             }
-                            for (offset, function) in module.funcs[start..(start + chunk).min(count)].iter().enumerate() {
+                            for (offset, function) in module.funcs.raw[start..(start + chunk).min(count)].iter().enumerate() {
                                 let Some(body) = &function.body else {
                                     continue;
                                 };
@@ -1272,6 +1284,15 @@ impl<'a> Reader<'a> {
             40 => InstData::TailCall {
                 callee: self.callee()?,
                 args: self.list()?,
+            },
+            41 => InstData::Kernel {
+                kernel: self.named(Kernel::ALL)?,
+                args: self.list()?,
+            },
+            42 => InstData::VectorReduce {
+                op: self.named(VectorReduceOp::ALL)?,
+                lanes: self.named(Lanes::ALL)?,
+                arg: self.value()?,
             },
             _ => return self.fail("bad instruction tag"),
         })

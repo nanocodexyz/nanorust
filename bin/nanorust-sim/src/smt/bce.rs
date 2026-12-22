@@ -193,7 +193,7 @@ fn build_shift_bound(ty: Type, prng: &mut Prng) -> Module {
 fn wrap_module(sig: Signature, body: Body) -> Module {
     let mut module = Module::new();
     let f = module.declare_func("f", sig, Linkage::Export, Visibility::Default);
-    module.funcs[f.index()].body = Some(body);
+    module.funcs[f].body = Some(body);
     module
 }
 
@@ -235,17 +235,17 @@ fn translate_block(
         names.insert(p.index(), a.clone());
     }
     let mut traps: Vec<String> = Vec::new();
-    let ret_types: Vec<Type> = body.blocks[body.entry().index()]
+    let ret_types: Vec<Type> = body.blocks[body.entry()]
         .insts
         .iter()
-        .find_map(|inst| match body.insts[inst.index()] {
+        .find_map(|inst| match body.insts[*inst] {
             InstData::Return { args } => Some(body.list(args).iter().map(|v| body.value_type(*v)).collect()),
             _ => None,
         })
         .unwrap_or_else(|| {
             for &blk in &body.layout {
-                for &inst in &body.blocks[blk.index()].insts {
-                    if let InstData::Return { args } = body.insts[inst.index()] {
+                for &inst in &body.blocks[blk].insts {
+                    if let InstData::Return { args } = body.insts[inst] {
                         return body.list(args).iter().map(|v| body.value_type(*v)).collect();
                     }
                 }
@@ -254,8 +254,8 @@ fn translate_block(
         });
     let mut result_pair: Option<(Vec<String>, String)> = None;
 
-    for &inst in &body.blocks[block.index()].insts {
-        let data = body.insts[inst.index()];
+    for &inst in &body.blocks[block].insts {
+        let data = body.insts[inst];
         let results = body.inst_results(inst);
         let get_name = |v: Value, map: &HashMap<usize, String>| -> Result<String, String> {
             let rv = body.resolve(v);
@@ -384,12 +384,12 @@ fn combine_traps(traps: &[String]) -> String {
 }
 
 fn plant_bce_canary(module: &mut Module) {
-    let body = module.funcs[0].body.as_mut().expect("body");
+    let body = module.funcs.raw[0].body.as_mut().expect("body");
     if armed(Canary::SmtBceDropsRequiredTrap) {
         for &blk in &body.layout {
-            for &inst in &body.blocks[blk.index()].insts {
-                if let InstData::Brif { then_dest, .. } = body.insts[inst.index()] {
-                    body.insts[inst.index()] = InstData::Jump { dest: then_dest };
+            for &inst in &body.blocks[blk].insts {
+                if let InstData::Brif { then_dest, .. } = body.insts[inst] {
+                    body.insts[inst] = InstData::Jump { dest: then_dest };
                     return;
                 }
             }
@@ -397,9 +397,9 @@ fn plant_bce_canary(module: &mut Module) {
     }
     if armed(Canary::SmtBceWidensUltToUle) {
         for &blk in &body.layout {
-            for &inst in &body.blocks[blk.index()].insts {
-                if let InstData::Icmp { cond: IntCC::Ult, args } = body.insts[inst.index()] {
-                    body.insts[inst.index()] = InstData::Icmp { cond: IntCC::Ule, args };
+            for &inst in &body.blocks[blk].insts {
+                if let InstData::Icmp { cond: IntCC::Ult, args } = body.insts[inst] {
+                    body.insts[inst] = InstData::Icmp { cond: IntCC::Ule, args };
                     return;
                 }
             }
@@ -409,27 +409,27 @@ fn plant_bce_canary(module: &mut Module) {
         let mut has_uadd = false;
         let mut target_brif = None;
         for &blk in &body.layout {
-            for &inst in &body.blocks[blk.index()].insts {
-                if matches!(body.insts[inst.index()], InstData::Overflow { op: OverflowOp::Uadd, .. }) {
+            for &inst in &body.blocks[blk].insts {
+                if matches!(body.insts[inst], InstData::Overflow { op: OverflowOp::Uadd, .. }) {
                     has_uadd = true;
                 }
                 if target_brif.is_none()
-                    && let InstData::Brif { then_dest, .. } = body.insts[inst.index()]
+                    && let InstData::Brif { then_dest, .. } = body.insts[inst]
                 {
                     target_brif = Some((inst, then_dest));
                 }
             }
         }
         if has_uadd && let Some((inst, then_dest)) = target_brif {
-            body.insts[inst.index()] = InstData::Jump { dest: then_dest };
+            body.insts[inst] = InstData::Jump { dest: then_dest };
             return;
         }
     }
     if armed(Canary::SmtBceSignedUnsignedMismatch) {
         for &blk in &body.layout {
-            for &inst in &body.blocks[blk.index()].insts {
-                if let InstData::Icmp { cond: IntCC::Sge, args } = body.insts[inst.index()] {
-                    body.insts[inst.index()] = InstData::Icmp { cond: IntCC::Uge, args };
+            for &inst in &body.blocks[blk].insts {
+                if let InstData::Icmp { cond: IntCC::Sge, args } = body.insts[inst] {
+                    body.insts[inst] = InstData::Icmp { cond: IntCC::Uge, args };
                     return;
                 }
             }
@@ -477,7 +477,7 @@ pub fn check(seed: u64, bitwuzla: Option<&Path>, stats: &mut Stats) -> Result<()
                 Some(print_module(&before)),
             ));
         }
-        let sig = &before.funcs[0].sig;
+        let sig = &before.funcs.raw[0].sig;
         let names = &pnames[..sig.params.len()];
         let vars: Vec<(&str, u32)> = names.iter().copied().zip(sig.param_types().iter().map(|t| t.bits())).collect();
         let old = cfg_terms(body_of(&before), "bs", names)

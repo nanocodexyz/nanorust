@@ -417,17 +417,17 @@ fn shift_ext(op: BinaryOp) -> u8 {
 
 #[inline(always)]
 fn try_compile_chain_single_pass(state: &mut FastLeafState, code: &mut Vec<u8>, body: &Body, sig: &Signature) -> bool {
-    let entry_block = &body.blocks[body.layout[0].0 as usize];
+    let entry_block = &body.blocks[body.layout[0]];
     let params = entry_block.params.as_slice();
     let param_count = params.len();
     if param_count > 3 || param_count != sig.params.len() {
         return false;
     }
     let insts = entry_block.insts.as_slice();
-    let inst_data = body.insts.as_slice();
-    let results_table = body.results.as_slice();
+    let inst_data = body.insts.raw.as_slice();
+    let results_table = body.results.raw.as_slice();
     let pool = body.pool.as_slice();
-    let values = body.values.as_slice();
+    let values = body.values.raw.as_slice();
     let val_count = values.len();
 
     let mut param_vals = [u32::MAX; 3];
@@ -1024,7 +1024,7 @@ pub(crate) fn try_compile_fast_leaf(state: &mut FastLeafState, code: &mut Vec<u8
     if try_compile_chain_single_pass(state, code, body, sig) {
         return true;
     }
-    let entry_block = &body.blocks[body.layout[0].0 as usize];
+    let entry_block = &body.blocks[body.layout[0]];
     let params = entry_block.params.as_slice();
     if params.len() != sig.params.len() {
         return false;
@@ -1033,13 +1033,13 @@ pub(crate) fn try_compile_fast_leaf(state: &mut FastLeafState, code: &mut Vec<u8
     let Some(&last_inst) = insts.last() else {
         return false;
     };
-    let inst_data = body.insts.as_slice();
+    let inst_data = body.insts.raw.as_slice();
     if !matches!(inst_data[last_inst.0 as usize], InstData::Return { .. }) {
         return false;
     }
-    let results_table = body.results.as_slice();
+    let results_table = body.results.raw.as_slice();
     let pool = body.pool.as_slice();
-    let values = body.values.as_slice();
+    let values = body.values.raw.as_slice();
     let val_count = values.len();
 
     if state.uses.len() < val_count {
@@ -5864,6 +5864,8 @@ fn direct_count_uses_flat(body: &Body, use_cnt: &mut [u8]) -> bool {
             | InstData::InsertLane { .. }
             | InstData::Shuffle { .. }
             | InstData::Movemask { .. }
+            | InstData::VectorReduce { .. }
+            | InstData::Kernel { .. }
             | InstData::X86 { .. }
             | InstData::Arm { .. } => {
                 return false;
@@ -5920,10 +5922,10 @@ fn direct_next_consumes_rax(
     let mut rem = 4usize;
     while k < insts.len() && rem > 0 {
         let sk_i = unsafe { insts.get_unchecked(k).index() };
-        let sk_d = unsafe { *body.insts.get_unchecked(sk_i) };
+        let sk_d = unsafe { *body.insts.raw.get_unchecked(sk_i) };
         match sk_d {
             InstData::Iconst { ty, .. } if ty != Type::I128 && direct_width(ty).is_some() => {
-                let sk_ri = unsafe { body.pool.get_unchecked(body.results.get_unchecked(sk_i).start as usize).index() };
+                let sk_ri = unsafe { body.pool.get_unchecked(body.results.raw.get_unchecked(sk_i).start as usize).index() };
                 if state.vals[sk_ri].is_pinned(serial) {
                     return false;
                 }
@@ -5931,7 +5933,7 @@ fn direct_next_consumes_rax(
                 rem -= 1;
             }
             InstData::Fconst { ty, .. } if direct_width(ty).is_some() => {
-                let sk_ri = unsafe { body.pool.get_unchecked(body.results.get_unchecked(sk_i).start as usize).index() };
+                let sk_ri = unsafe { body.pool.get_unchecked(body.results.raw.get_unchecked(sk_i).start as usize).index() };
                 if state.vals[sk_ri].is_pinned(serial) {
                     return false;
                 }
@@ -5939,7 +5941,7 @@ fn direct_next_consumes_rax(
                 rem -= 1;
             }
             InstData::StackAddr { .. } => {
-                let sk_ri = unsafe { body.pool.get_unchecked(body.results.get_unchecked(sk_i).start as usize).index() };
+                let sk_ri = unsafe { body.pool.get_unchecked(body.results.raw.get_unchecked(sk_i).start as usize).index() };
                 if state.vals[sk_ri].is_pinned(serial) {
                     return false;
                 }
@@ -5952,11 +5954,11 @@ fn direct_next_consumes_rax(
     if k >= insts.len() {
         return false;
     }
-    let next_data = unsafe { *body.insts.get_unchecked(insts.get_unchecked(k).index()) };
+    let next_data = unsafe { *body.insts.raw.get_unchecked(insts.get_unchecked(k).index()) };
     if let InstData::Return { args } = next_data {
         let list = body.list(args);
         if list.len() == 1 && list[0] == res {
-            let ty = unsafe { body.values.get_unchecked(ri).ty };
+            let ty = unsafe { body.values.raw.get_unchecked(ri).ty };
             if !matches!(ty, Type::F32 | Type::F64 | Type::I128) && direct_extend_kind(sig.returns[0].kind, ty) == Some(3) {
                 return true;
             }
@@ -5978,17 +5980,17 @@ fn direct_next_consumes_rax(
             };
         }
         if skipped
-            && let ValueDef::Result(di, 0) = unsafe { body.values.get_unchecked(vi).def }
-            && let InstData::Iconst { ty, imm } = unsafe { *body.insts.get_unchecked(di.index()) }
+            && let ValueDef::Result(di, 0) = unsafe { body.values.raw.get_unchecked(vi).def }
+            && let InstData::Iconst { ty, imm } = unsafe { *body.insts.raw.get_unchecked(di.index()) }
         {
             return ty != Type::I128 && i32::try_from(signed_bits_fast(ty, imm as u64)).is_ok();
         }
         false
     };
     match next_data {
-        InstData::Brif { cond, .. } if cond == res => direct_width(unsafe { body.values.get_unchecked(ri).ty }).is_some(),
+        InstData::Brif { cond, .. } if cond == res => direct_width(unsafe { body.values.raw.get_unchecked(ri).ty }).is_some(),
         InstData::Store { args: [v, a], offset, .. } if v == res && a != res => {
-            let vty = unsafe { body.values.get_unchecked(ri).ty };
+            let vty = unsafe { body.values.raw.get_unchecked(ri).ty };
             if vty == Type::I128 || direct_width(vty).is_none() {
                 return false;
             }
@@ -6003,8 +6005,8 @@ fn direct_next_consumes_rax(
             }
             if skipped
                 && offset.abs() <= 0x1000_0000
-                && let ValueDef::Result(di, 0) = unsafe { body.values.get_unchecked(ai).def }
-                && let InstData::StackAddr { slot, offset: so } = unsafe { *body.insts.get_unchecked(di.index()) }
+                && let ValueDef::Result(di, 0) = unsafe { body.values.raw.get_unchecked(ai).def }
+                && let InstData::StackAddr { slot, offset: so } = unsafe { *body.insts.raw.get_unchecked(di.index()) }
             {
                 return state.stack_slots[slot.index()]
                     .checked_add(so)
@@ -6019,7 +6021,7 @@ fn direct_next_consumes_rax(
                 BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul
             ) =>
         {
-            let ty = unsafe { body.values.get_unchecked(a.index()).ty };
+            let ty = unsafe { body.values.raw.get_unchecked(a.index()).ty };
             if !direct_is_int(ty) {
                 return false;
             }
@@ -6032,7 +6034,7 @@ fn direct_next_consumes_rax(
             }
         }
         InstData::Icmp { args: [a, b], .. } => {
-            let ty = unsafe { body.values.get_unchecked(a.index()).ty };
+            let ty = unsafe { body.values.raw.get_unchecked(a.index()).ty };
             if !direct_is_int(ty) {
                 return false;
             }
@@ -6049,7 +6051,7 @@ fn direct_next_consumes_rax(
             to,
             arg,
         } if arg == res => {
-            let from = unsafe { body.values.get_unchecked(ri).ty };
+            let from = unsafe { body.values.raw.get_unchecked(ri).ty };
             direct_is_int(from) && direct_is_int(to) && (op != CastOp::Bitcast || from.bytes() == to.bytes())
         }
         InstData::Call {
@@ -6061,7 +6063,7 @@ fn direct_next_consumes_rax(
             args,
             ..
         } => {
-            let ty = unsafe { body.values.get_unchecked(ri).ty };
+            let ty = unsafe { body.values.raw.get_unchecked(ri).ty };
             if !direct_is_int(ty) {
                 return false;
             }
@@ -6097,15 +6099,15 @@ fn direct_next_consumes_rax(
 #[inline(never)]
 fn direct_ensure_val_cold(body: &Body, state: &mut DirectState, alloc: &mut DirectAlloc, mut vi: usize) -> Option<usize> {
     let serial_tag = state.serial;
-    while let ValueDef::Alias(next) = body.values[vi].def {
+    while let ValueDef::Alias(next) = body.values.raw[vi].def {
         vi = next.index();
     }
     if state.vals[vi].matches(serial_tag) {
         return Some(vi);
     }
-    let ty = body.values[vi].ty;
-    if let ValueDef::Result(def_inst, 0) = body.values[vi].def {
-        match body.insts[def_inst.index()] {
+    let ty = body.values.raw[vi].ty;
+    if let ValueDef::Result(def_inst, 0) = body.values.raw[vi].def {
+        match body.insts[def_inst] {
             InstData::Iconst { ty: cty, imm } if cty != Type::I128 && direct_width(cty).is_some() => {
                 state.vals[vi].set(serial_tag, VK_CONST, 0);
                 state.val_imm[vi] = signed_bits_fast(cty, imm as u64);
@@ -6170,7 +6172,7 @@ fn direct_emit_edge(
     let ti = data.block.index();
     let serial = state.serial;
     let args = body.list(data.args);
-    let params = &body.blocks[ti].params;
+    let params = &body.blocks.raw[ti].params;
     if args.len() != params.len() {
         return false;
     }
@@ -6178,7 +6180,7 @@ fn direct_emit_edge(
         let values = body.values.as_slice();
         for (j, &arg) in args.iter().enumerate() {
             let ai = arg.index();
-            if matches!(values[ai].def, ValueDef::Alias(_)) {
+            if matches!(values.raw[ai].def, ValueDef::Alias(_)) {
                 return false;
             }
             for (i, &p) in params.iter().enumerate() {
@@ -6195,7 +6197,7 @@ fn direct_emit_edge(
                 return false;
             };
             let pi = param.index();
-            let pty = body.values[pi].ty;
+            let pty = body.values.raw[pi].ty;
             let wide = matches!(pty, Type::I128);
             if !wide && direct_width(pty).is_none() {
                 return false;
@@ -6375,8 +6377,8 @@ fn direct_emit_binary_cold(
                 return false;
             };
             buf.ensure_at(out_code, base_len, 96);
-            if let ValueDef::Result(di, 0) = values[bi_v].def
-                && let InstData::Iconst { imm, .. } = insts_data[di.index()]
+            if let ValueDef::Result(di, 0) = values.raw[bi_v].def
+                && let InstData::Iconst { imm, .. } = insts_data[di]
             {
                 buf_shift128_imm(buf, op, state.vals[ai].slot, imm as u32, dst);
             } else {
@@ -6456,8 +6458,8 @@ fn direct_emit_unary(
     let Some(ai) = direct_resolve(body, state, alloc, arg) else {
         return false;
     };
-    let ty = body.values[ai].ty;
-    let ri = body.pool[body.results[ii].start as usize].index();
+    let ty = body.values.raw[ai].ty;
+    let ri = body.pool[body.results.raw[ii].start as usize].index();
     if ty == Type::I128 {
         if !matches!(op, UnaryOp::Ineg | UnaryOp::Bnot) || state.vals[ai].kind_only() != VK_WIDE {
             return false;
@@ -6570,11 +6572,11 @@ fn direct_emit_select(
         return false;
     };
     let values = body.values.as_slice();
-    let Some(cw) = direct_width(values[ci].ty) else {
+    let Some(cw) = direct_width(values.raw[ci].ty) else {
         return false;
     };
-    let ri = body.pool[body.results[ii].start as usize].index();
-    if values[ti].ty == Type::I128 {
+    let ri = body.pool[body.results.raw[ii].start as usize].index();
+    if values.raw[ti].ty == Type::I128 {
         if state.vals[ti].kind_only() != VK_WIDE || state.vals[fi].kind_only() != VK_WIDE {
             return false;
         }
@@ -6600,7 +6602,7 @@ fn direct_emit_select(
         regs.rcx_zero = false;
         return true;
     }
-    if direct_width(values[ti].ty).is_none() {
+    if direct_width(values.raw[ti].ty).is_none() {
         return false;
     }
     let Some(dst) = direct_alloc_scalar(&mut state.vals, alloc, ri, serial) else {
@@ -6689,11 +6691,11 @@ fn direct_emit_overflow(
     let Some(bi_v) = direct_resolve(body, state, alloc, b) else {
         return false;
     };
-    let ty = body.values[ai].ty;
-    let rs = body.results[ii].start as usize;
+    let ty = body.values.raw[ai].ty;
+    let rs = body.results.raw[ii].start as usize;
     let res0 = body.pool[rs];
     let res1 = body.pool[rs + 1];
-    let fused = next_inst.is_some_and(|next| matches!(body.insts[next.index()], InstData::Brif { cond: bc, .. } if bc == res1));
+    let fused = next_inst.is_some_and(|next| matches!(body.insts[next], InstData::Brif { cond: bc, .. } if bc == res1));
     let only_flags = fused && has_uses && state.use_cnt[res1.index()] == 1 && !state.vals[res1.index()].is_pinned(serial);
     if ty == Type::I128 {
         let op_idx = match op {
@@ -6906,7 +6908,7 @@ fn direct_emit_call_or_invoke(
         let Some(ai) = direct_resolve(body, state, alloc, arg) else {
             return false;
         };
-        let ty = values[ai].ty;
+        let ty = values.raw[ai].ty;
         if is_float {
             let is_f64 = ty == Type::F64;
             let from = direct_materialize(
@@ -7074,7 +7076,7 @@ fn direct_emit_call_or_invoke(
     }
     let pad = if let Some((_, cleanup)) = invoke_dests {
         let c_call = body.block_call(cleanup);
-        if !body.list(c_call.args).is_empty() || body.blocks[c_call.block.index()].params.is_empty() {
+        if !body.list(c_call.args).is_empty() || body.blocks[c_call.block].params.is_empty() {
             return false;
         }
         let pid = pads.len() as u32;
@@ -7352,8 +7354,8 @@ fn direct_emit_switch(
     let Some(ai) = direct_resolve(body, state, alloc, arg) else {
         return false;
     };
-    let sw = &body.jump_tables[table.index()];
-    let Some(w) = direct_width(body.values[ai].ty) else {
+    let sw = &body.jump_tables[table];
+    let Some(w) = direct_width(body.values.raw[ai].ty) else {
         return false;
     };
     let slot = direct_materialize(
@@ -7527,7 +7529,7 @@ fn direct_emit_atomic_or_tls(
                 return false;
             };
             let w = direct_width(ty).unwrap();
-            let ri = body.pool[body.results[ii].start as usize].index();
+            let ri = body.pool[body.results.raw[ii].start as usize].index();
             let a_slot = direct_materialize(
                 buf,
                 state.vals[ai].kind_only(),
@@ -7572,7 +7574,7 @@ fn direct_emit_atomic_or_tls(
                 return false;
             };
             let w = direct_width(ty).unwrap();
-            let rs = body.results[ii].start as usize;
+            let rs = body.results.raw[ii].start as usize;
             let r0 = body.pool[rs].index();
             let r1 = body.pool[rs + 1].index();
             let a_slot = direct_materialize(
@@ -7626,7 +7628,7 @@ fn direct_emit_atomic_or_tls(
             true
         }
         InstData::TlsAddr { data } => {
-            let ri = body.pool[body.results[ii].start as usize].index();
+            let ri = body.pool[body.results.raw[ii].start as usize].index();
             let start = buf.len() as u32;
             buf.extend_from_slice(&[0x66, 0x48, 0x8d, 0x3d, 0, 0, 0, 0]);
             relocs.push(nanorust_x86_64::CodeReloc {
@@ -7678,7 +7680,7 @@ pub(crate) fn try_compile_direct_single_pass(
     if body.layout[0] != entry {
         return false;
     }
-    let entry_params = &body.blocks[entry.index()].params;
+    let entry_params = &body.blocks[entry].params;
     if entry_params.len() != sig.params.len() {
         return false;
     }
@@ -7884,7 +7886,7 @@ pub(crate) fn try_compile_direct_single_pass(
     let mut sret_slot = 0i32;
     for (pi_idx, (&param, abi)) in entry_params.iter().zip(&sig.params).enumerate() {
         let pi = param.index();
-        if matches!(values[pi].def, ValueDef::Alias(_)) {
+        if matches!(values.raw[pi].def, ValueDef::Alias(_)) {
             bail!(3);
         }
         let is_sret_param = has_sret && pi_idx == 0;
@@ -7937,13 +7939,13 @@ pub(crate) fn try_compile_direct_single_pass(
             state.block_seen[bi] = serial;
             state.block_off[bi] = buf.len() as u32;
             if position > 0 {
-                for &param in &body.blocks[bi].params {
+                for &param in &body.blocks.raw[bi].params {
                     let pi = param.index();
-                    if matches!(values[pi].def, ValueDef::Alias(_)) {
+                    if matches!(values.raw[pi].def, ValueDef::Alias(_)) {
                         bail!(4);
                     }
                     if !state.vals[pi].matches(serial) {
-                        let pty = values[pi].ty;
+                        let pty = values.raw[pi].ty;
                         if pty == Type::I128 {
                             let Some(disp) = alloc.alloc_wide() else {
                                 bail!(2);
@@ -7962,7 +7964,7 @@ pub(crate) fn try_compile_direct_single_pass(
             }
         }
         let next_blk = layout.get(position + 1).copied();
-        let insts = body.blocks[bi].insts.as_slice();
+        let insts = body.blocks.raw[bi].insts.as_slice();
         rax = 0;
         let mut flags: u8 = 0xff;
         let mut rcx_zero = false;
@@ -7970,11 +7972,11 @@ pub(crate) fn try_compile_direct_single_pass(
         buf.ensure_at(out_code, base_len, insts.len().saturating_mul(52).saturating_add(160));
         for (idx, &inst) in insts.iter().enumerate() {
             let ii = inst.index();
-            let inst_data = unsafe { *insts_data.get_unchecked(ii) };
+            let inst_data = unsafe { *insts_data.raw.get_unchecked(ii) };
             'emit: {
                 match inst_data {
                     InstData::Iconst { ty, imm } => {
-                        let ri = unsafe { pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize).index() };
+                        let ri = unsafe { pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize).index() };
                         if ty == Type::I128 {
                             let lo = imm as i64;
                             let hi = (imm >> 64) as i64;
@@ -8011,7 +8013,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         }
                     }
                     InstData::Fconst { ty, bits } => {
-                        let ri = unsafe { pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize).index() };
+                        let ri = unsafe { pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize).index() };
                         if direct_width(ty).is_some() {
                             if state.vals[ri].is_pinned(serial) {
                                 let dst = state.vals[ri].slot;
@@ -8029,7 +8031,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         }
                     }
                     InstData::StackAddr { slot, offset } => {
-                        let ri = unsafe { pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize).index() };
+                        let ri = unsafe { pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize).index() };
                         let Some(disp) = state.stack_slots[slot.index()].checked_add(offset) else {
                             bail!(8);
                         };
@@ -8045,7 +8047,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         }
                     }
                     InstData::DataAddr { data, offset } => {
-                        let res = unsafe { *pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize) };
+                        let res = unsafe { *pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize) };
                         let ri = res.index();
                         let keep = direct_next_consumes_rax(module, body, sig, state, serial, insts, idx, res, has_uses);
                         let dst = if keep {
@@ -8054,7 +8056,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         } else {
                             alloc_scalar!(ri)
                         };
-                        let local = module.datas[data.index()].linkage == Linkage::Local;
+                        let local = module.datas[data].linkage == Linkage::Local;
                         buf_symbol_addr(
                             &mut buf,
                             relocs,
@@ -8071,7 +8073,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         rcx_zero = false;
                     }
                     InstData::FuncAddr { func: target_func } => {
-                        let res = unsafe { *pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize) };
+                        let res = unsafe { *pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize) };
                         let ri = res.index();
                         let keep = direct_next_consumes_rax(module, body, sig, state, serial, insts, idx, res, has_uses);
                         let dst = if keep {
@@ -8080,7 +8082,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         } else {
                             alloc_scalar!(ri)
                         };
-                        let local = module.funcs[target_func.index()].linkage == Linkage::Local;
+                        let local = module.funcs[target_func].linkage == Linkage::Local;
                         buf_symbol_addr(
                             &mut buf,
                             relocs,
@@ -8104,7 +8106,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         let Some(ai) = direct_resolve(body, state, &mut alloc, addr) else {
                             bail!(9);
                         };
-                        let res = unsafe { *pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize) };
+                        let res = unsafe { *pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize) };
                         let ri = res.index();
                         let dva = unsafe { *state.vals.get_unchecked(ai) };
                         if ty == Type::I128 {
@@ -8183,7 +8185,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         let Some(ai) = direct_resolve(body, state, &mut alloc, args[1]) else {
                             bail!(11);
                         };
-                        let val_ty = unsafe { values.get_unchecked(vi).ty };
+                        let val_ty = unsafe { values.raw.get_unchecked(vi).ty };
                         let dvv = unsafe { *state.vals.get_unchecked(vi) };
                         let dva = unsafe { *state.vals.get_unchecked(ai) };
                         if val_ty == Type::I128 {
@@ -8321,8 +8323,8 @@ pub(crate) fn try_compile_direct_single_pass(
                         let Some(bi_v) = direct_resolve(body, state, &mut alloc, b) else {
                             bail!(14);
                         };
-                        let ty = unsafe { values.get_unchecked(ai).ty };
-                        let ri = unsafe { pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize).index() };
+                        let ty = unsafe { values.raw.get_unchecked(ai).ty };
+                        let ri = unsafe { pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize).index() };
                         if matches!(ty, Type::I128 | Type::F32 | Type::F64) {
                             let mut regs = DirectRegs { rax, flags, rcx_zero };
                             if !direct_emit_binary_cold(
@@ -8368,7 +8370,7 @@ pub(crate) fn try_compile_direct_single_pass(
                             state.val_imm[ri] = val;
                             break 'emit;
                         }
-                        let res = unsafe { *pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize) };
+                        let res = unsafe { *pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize) };
                         let w = direct_width(ty).unwrap();
                         match op {
                             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul => {
@@ -8588,8 +8590,8 @@ pub(crate) fn try_compile_direct_single_pass(
                         let Some(ai) = direct_resolve(body, state, &mut alloc, arg) else {
                             bail!(19);
                         };
-                        let from = unsafe { values.get_unchecked(ai).ty };
-                        let ri = unsafe { pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize).index() };
+                        let from = unsafe { values.raw.get_unchecked(ai).ty };
+                        let ri = unsafe { pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize).index() };
                         let dva = unsafe { *state.vals.get_unchecked(ai) };
                         if dva.kind_only() == VK_CONST
                             && !state.vals[ri].is_pinned(serial)
@@ -8650,7 +8652,7 @@ pub(crate) fn try_compile_direct_single_pass(
                                 if op == CastOp::Bitcast && from.bytes() != to.bytes() {
                                     bail!(21);
                                 }
-                                let res = unsafe { *pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize) };
+                                let res = unsafe { *pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize) };
                                 let s = direct_materialize(
                                     &mut buf,
                                     dva.kind_only(),
@@ -8748,7 +8750,7 @@ pub(crate) fn try_compile_direct_single_pass(
                                 rcx_zero = false;
                             }
                             CastOp::Zext | CastOp::Sext if direct_is_int(from) && direct_is_int(to) => {
-                                let res = unsafe { *pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize) };
+                                let res = unsafe { *pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize) };
                                 let w = direct_width(from).unwrap();
                                 let s = direct_materialize(
                                     &mut buf,
@@ -8783,8 +8785,8 @@ pub(crate) fn try_compile_direct_single_pass(
                         let Some(bi_v) = direct_resolve(body, state, &mut alloc, b) else {
                             bail!(23);
                         };
-                        let ty = unsafe { values.get_unchecked(ai).ty };
-                        let res = unsafe { *pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize) };
+                        let ty = unsafe { values.raw.get_unchecked(ai).ty };
+                        let res = unsafe { *pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize) };
                         let ri = res.index();
                         let dva = unsafe { *state.vals.get_unchecked(ai) };
                         let dvb = unsafe { *state.vals.get_unchecked(bi_v) };
@@ -8809,7 +8811,7 @@ pub(crate) fn try_compile_direct_single_pass(
                         let w = direct_width(ty).unwrap();
                         let fused = insts
                             .get(idx + 1)
-                            .is_some_and(|&next| matches!(insts_data[next.index()], InstData::Brif { cond: bc, .. } if bc == res));
+                            .is_some_and(|&next| matches!(insts_data[next], InstData::Brif { cond: bc, .. } if bc == res));
                         let a_is_c = dva.kind_only() == VK_CONST;
                         let b_is_c = dvb.kind_only() == VK_CONST;
                         let (cond, lhs, dvl, rhs, dvr) = if a_is_c && !b_is_c {
@@ -8893,11 +8895,11 @@ pub(crate) fn try_compile_direct_single_pass(
                         let Some(bi_v) = direct_resolve(body, state, &mut alloc, b) else {
                             bail!(23);
                         };
-                        let ty = unsafe { values.get_unchecked(ai).ty };
+                        let ty = unsafe { values.raw.get_unchecked(ai).ty };
                         if !matches!(ty, Type::F32 | Type::F64) {
                             bail!(24);
                         }
-                        let ri = unsafe { pool.get_unchecked(results_tbl.get_unchecked(ii).start as usize).index() };
+                        let ri = unsafe { pool.get_unchecked(results_tbl.raw.get_unchecked(ii).start as usize).index() };
                         let dva = unsafe { *state.vals.get_unchecked(ai) };
                         let dvb = unsafe { *state.vals.get_unchecked(bi_v) };
                         let a_s = direct_materialize(
@@ -9055,7 +9057,7 @@ pub(crate) fn try_compile_direct_single_pass(
                                 }
                                 break 'emit;
                             }
-                            let Some(w) = direct_width(values[ci].ty) else {
+                            let Some(w) = direct_width(values.raw[ci].ty) else {
                                 bail!(53);
                             };
                             let cs = direct_materialize(
@@ -9213,7 +9215,7 @@ pub(crate) fn try_compile_direct_single_pass(
                                 let Some(vi) = direct_resolve(body, state, &mut alloc, *v0) else {
                                     bail!(61);
                                 };
-                                let ty = values[vi].ty;
+                                let ty = values.raw[vi].ty;
                                 let dvv = state.vals[vi];
                                 if matches!(ty, Type::F32 | Type::F64) {
                                     let s = direct_materialize(
@@ -9260,8 +9262,8 @@ pub(crate) fn try_compile_direct_single_pass(
                                 let Some(i1) = direct_resolve(body, state, &mut alloc, *v1) else {
                                     bail!(61);
                                 };
-                                let t0 = values[i0].ty;
-                                let t1 = values[i1].ty;
+                                let t0 = values.raw[i0].ty;
+                                let t1 = values.raw[i1].ty;
                                 let dv0 = state.vals[i0];
                                 let dv1 = state.vals[i1];
                                 let s0 = direct_materialize(
@@ -9361,7 +9363,7 @@ pub(crate) fn try_compile_direct_single_pass(
             if state.block_seen[ti] != serial {
                 bail!(63);
             }
-            let exc = body.blocks[ti].params[0].index();
+            let exc = body.blocks.raw[ti].params[0].index();
             if !state.vals[exc].matches(serial) || state.vals[exc].kind_only() != VK_SLOT {
                 bail!(63);
             }

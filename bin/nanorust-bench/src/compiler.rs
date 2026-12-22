@@ -258,6 +258,7 @@ pub struct Dirs<'a> {
     pub target: &'a Path,
     pub store: &'a Path,
     pub cache: &'a Path,
+    pub env: &'a [(String, String)],
 }
 
 pub fn clean(command: &mut Command, tools: &Tools, dirs: &Dirs) {
@@ -280,7 +281,7 @@ pub fn clean(command: &mut Command, tools: &Tools, dirs: &Dirs) {
             .env("RUST_TEST_THREADS", jobs.to_string())
             .env("NANORUST_MAX_THREADS", jobs.to_string());
     }
-    for (name, value) in &tools.env {
+    for (name, value) in dirs.env.iter().chain(&tools.env) {
         command.env(name, value);
     }
 }

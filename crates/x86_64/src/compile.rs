@@ -3,16 +3,18 @@ use crate::encode::{Encoder, RelocKind};
 use crate::inst::{AluOp, Label, ShiftOp};
 use crate::lower::{
     ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, XMM_COUNT, callee_saved_for, classify_params, classify_returns,
-    int_arg_regs_for, unsupported,
+    unsupported,
 };
 use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
 use crate::regs::{Cond, Width};
+use nanorust_abi::x86_64::CALLEE_SAVED_GPRS;
 use nanorust_codegen::{
-    Allocation, Allocator, LocalAllocator, MachFunction, MachInst, MachineEnv, Operand, OperandKind, PReg, PRegSet, Reg, RegClass,
+    Allocation, Allocator, LocalAllocator, MachFunction, MachInst, MachineEnv, Operand, OperandKind, PReg, PRegSet, Reg, RegClass, VReg,
 };
-use nanorust_ir::{FuncId, Module};
+use nanorust_index::{DenseBitSet, Idx};
+use nanorust_ir::{CallConv, FuncId, Module};
 use nanorust_object::unwind::{Action, CallSite, Cfi};
 
 pub const ALLOCATABLE_GPRS: [Gpr; 14] = [
@@ -86,7 +88,7 @@ pub fn frameless_env_zmm32() -> MachineEnv {
     env
 }
 
-fn inst_is_evex_float_safe(inst: &MInst, vreg_classes: &[RegClass], ops: &mut Vec<Operand>) -> bool {
+fn inst_is_evex_float_safe(inst: &MInst, vreg_classes: &nanorust_index::IndexVec<VReg, RegClass>, ops: &mut Vec<Operand>) -> bool {
     match inst {
         MInst::EvexLoadZmm { .. }
         | MInst::EvexStoreZmm { .. }
@@ -120,7 +122,7 @@ fn inst_is_evex_float_safe(inst: &MInst, vreg_classes: &[RegClass], ops: &mut Ve
             ops.clear();
             inst.collect_operands(ops);
             !ops.iter().any(|op| match op.reg {
-                Reg::Virtual(v) => vreg_classes.get(v.index()).copied() == Some(RegClass::Float),
+                Reg::Virtual(v) => vreg_classes.get(v).copied() == Some(RegClass::Float),
                 Reg::Physical(p) => p.class() == RegClass::Float,
             })
         }
@@ -171,7 +173,7 @@ pub struct StencilRewire {
 
 fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, rewire: &StencilRewire) -> Lowered<()> {
     let sig = &module.func(id).sig;
-    let params = classify_params(int_arg_regs_for(sig.call_conv), &sig.params)?;
+    let params = classify_params(sig.call_conv, &sig.params)?;
     let mut map: Vec<(PReg, PReg)> = Vec::new();
     for (loc, pin) in params.locs.iter().zip(&rewire.inputs) {
         match *loc {
@@ -1135,8 +1137,8 @@ fn propagate_ssa_copies(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch
                 let si = s.index();
                 if ps.ssa_def_cnt[di] == 1
                     && ps.ssa_def_cnt[si] == 1
-                    && func.vreg_classes[di] == class
-                    && func.vreg_classes[si] == class
+                    && func.vreg_classes.raw[di] == class
+                    && func.vreg_classes.raw[si] == class
                     && ps.ssa_used_before[di] >= rel_pos
                 {
                     let same_block =
@@ -1912,7 +1914,7 @@ fn hoist_loop_invariants(
         let mut hoisted_leas: Vec<(crate::minst::Amode, nanorust_codegen::VReg)> = Vec::new();
 
         for &b in body {
-            if func.cold[b as usize] {
+            if func.cold.contains(b as usize) {
                 continue;
             }
             let blk = func.blocks[b as usize];
@@ -1953,7 +1955,7 @@ fn hoist_loop_invariants(
 
         for &b in body {
             let dom_all = latches.iter().all(|&l| mach_dominates(&ps.rpo_pos, &ps.idom, b, l));
-            if !dom_all && func.cold[b as usize] {
+            if !dom_all && func.cold.contains(b as usize) {
                 continue;
             }
             let blk = func.blocks[b as usize];
@@ -2178,7 +2180,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
     if vreg_count == 0 || func.insts.len() < 16 {
         return;
     }
-    if !func.vreg_classes.contains(&RegClass::Float) {
+    if !func.vreg_classes.raw.contains(&RegClass::Float) {
         return;
     }
     ps.reset(vreg_count, func.insts.len());
@@ -2198,7 +2200,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
     }
     for &a in &func.edge_args {
         let vi = a.index();
-        if func.vreg_classes[vi] == RegClass::Float {
+        if func.vreg_classes[VReg::new(vi)] == RegClass::Float {
             ps.multi_blk[vi] = 1;
         }
     }
@@ -2216,7 +2218,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
                         ps.def_count[vi] = ps.def_count[vi].saturating_add(1);
                         ps.def_block[vi] = b;
                     }
-                    if func.vreg_classes[vi] == RegClass::Float && op.kind != OperandKind::Def {
+                    if func.vreg_classes[VReg::new(vi)] == RegClass::Float && op.kind != OperandKind::Def {
                         if ps.first_use_blk[vi] == BLK_NONE {
                             ps.first_use_blk[vi] = b;
                         } else if ps.first_use_blk[vi] != b {
@@ -2229,7 +2231,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
     }
     if ps.block_loop_hdr.len() == func.blocks.len() && ps.rpo_pos.len() == func.blocks.len() {
         for vi in 0..vreg_count {
-            if func.vreg_classes[vi] != RegClass::Float || ps.multi_blk[vi] != 0 {
+            if func.vreg_classes[VReg::new(vi)] != RegClass::Float || ps.multi_blk[vi] != 0 {
                 continue;
             }
             let ub = ps.first_use_blk[vi];
@@ -2261,7 +2263,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
             func.insts[start + rel].collect_operands(&mut ps.ops);
             for k in 0..ps.ops.len() {
                 if let Reg::Virtual(v) = ps.ops[k].reg
-                    && func.vreg_classes[v.index()] == RegClass::Float
+                    && func.vreg_classes[v] == RegClass::Float
                 {
                     let vi = v.index();
                     if ps.local_def_pos[vi] == BLK_NONE && ps.local_last_use[vi] == BLK_NONE {
@@ -2294,7 +2296,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
             ps.seen_use.clear();
             for k in 0..ps.ops.len() {
                 if let Reg::Virtual(v) = ps.ops[k].reg
-                    && func.vreg_classes[v.index()] == RegClass::Float
+                    && func.vreg_classes[v] == RegClass::Float
                 {
                     let vi = v.index();
                     if ps.ops[k].kind == OperandKind::Def {
@@ -2327,7 +2329,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
                     func.insts[start + rel].collect_operands(&mut ps.ops);
                     for k in 0..ps.ops.len() {
                         if let Reg::Virtual(v) = ps.ops[k].reg
-                            && func.vreg_classes[v.index()] == RegClass::Float
+                            && func.vreg_classes[v] == RegClass::Float
                         {
                             let vi = v.index();
                             if ps.ops[k].kind != OperandKind::Use {
@@ -2352,7 +2354,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
                         | MInst::EvexShiftImm { dst: Reg::Virtual(d), .. }
                         | MInst::EvexShuffleImm { dst: Reg::Virtual(d), .. }
                         | MInst::EvexAlignD { dst: Reg::Virtual(d), .. }
-                            if func.vreg_classes[d.index()] == RegClass::Float && ps.defs(d.index()) == 1 =>
+                            if func.vreg_classes[d] == RegClass::Float && ps.defs(d.index()) == 1 =>
                         {
                             d
                         }
@@ -2382,7 +2384,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
                                     ok = false;
                                     break;
                                 };
-                                if func.vreg_classes[u.index()] != RegClass::Float {
+                                if func.vreg_classes[u] != RegClass::Float {
                                     ok = false;
                                     break;
                                 }
@@ -2440,7 +2442,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
                         func.insts[start + rel].collect_operands(&mut ps.ops);
                         for k in 0..ps.ops.len() {
                             if let Reg::Virtual(v) = ps.ops[k].reg
-                                && func.vreg_classes[v.index()] == RegClass::Float
+                                && func.vreg_classes[v] == RegClass::Float
                             {
                                 let vi = v.index();
                                 if ps.ops[k].kind != OperandKind::Use {
@@ -2637,7 +2639,7 @@ fn inst_latency(inst: &MInst) -> u16 {
     }
 }
 
-fn sink_loop_exit_defs(func: &mut MachFunction<MInst>, cold_blocks: &mut Vec<bool>, ps: &mut PeepholeScratch) {
+fn sink_loop_exit_defs(func: &mut MachFunction<MInst>, cold_blocks: &mut DenseBitSet<usize>, ps: &mut PeepholeScratch) {
     let orig_blocks = func.blocks.len();
     let vreg_count = func.vreg_classes.len();
     if orig_blocks <= 2 || vreg_count == 0 || ps.block_loop_hdr.len() != orig_blocks {
@@ -2905,11 +2907,11 @@ fn sink_loop_exit_defs(func: &mut MachFunction<MInst>, cold_blocks: &mut Vec<boo
             edges_start,
             edges_end,
         });
-        if func.cold.len() < func.blocks.len() {
-            func.cold.resize(func.blocks.len(), false);
+        if func.cold.domain_size() < func.blocks.len() {
+            func.cold.resize(func.blocks.len());
         }
-        if cold_blocks.len() < func.blocks.len() {
-            cold_blocks.resize(func.blocks.len(), false);
+        if cold_blocks.domain_size() < func.blocks.len() {
+            cold_blocks.resize(func.blocks.len());
         }
         ps.block_loop_hdr.push(BLK_NONE);
     }
@@ -2991,13 +2993,13 @@ fn mark_simd_slow_paths_cold(func: &mut MachFunction<MInst>, ps: &mut PeepholeSc
     if cold_roots.is_empty() {
         return;
     }
-    if func.cold.len() < block_count {
-        func.cold.resize(block_count, false);
+    if func.cold.domain_size() < block_count {
+        func.cold.resize(block_count);
     }
     for root in cold_roots {
-        for (off, slot) in func.cold[1..block_count].iter_mut().enumerate() {
-            if mach_dominates(&ps.rpo_pos, &ps.idom, root, (off + 1) as u32) {
-                *slot = true;
+        for block in 1..block_count {
+            if mach_dominates(&ps.rpo_pos, &ps.idom, root, block as u32) {
+                func.cold.insert(block);
             }
         }
     }
@@ -3133,7 +3135,7 @@ fn sink_backedge_iv_updates(func: &mut MachFunction<MInst>, ps: &mut PeepholeScr
             let p_slice = &func.params[tb.params_start as usize..tb.params_end as usize];
             let a_slice = &func.edge_args[a0..a1];
             for (&iv, &iv_next) in p_slice.iter().zip(a_slice.iter()) {
-                if iv != iv_next && func.vreg_classes[iv.index()] == RegClass::Int {
+                if iv != iv_next && func.vreg_classes[iv] == RegClass::Int {
                     pairs.push((iv, iv_next));
                 }
             }
@@ -3377,7 +3379,7 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, float_
             orig_rem_uses.clear();
             for &vi in &local_vregs {
                 local_live_out.push(ps.multi_blk[vi as usize] != 0);
-                local_is_float.push(func.vreg_classes[vi as usize] == RegClass::Float);
+                local_is_float.push(func.vreg_classes[VReg(vi)] == RegClass::Float);
                 orig_rem_uses.push(0);
             }
             for post in r1..len {
@@ -3718,7 +3720,7 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, float_
                     let p_slice = &func.params[tb.params_start as usize..tb.params_end as usize];
                     let a_slice = &func.edge_args[a0..a1];
                     for (&iv, &iv_next) in p_slice.iter().zip(a_slice.iter()) {
-                        if iv == iv_next || func.vreg_classes[iv.index()] != RegClass::Int {
+                        if iv == iv_next || func.vreg_classes[iv] != RegClass::Int {
                             continue;
                         }
                         let iv_lid = vreg_local_id[iv.index()];
@@ -4345,7 +4347,7 @@ impl Compiler {
                     .collect();
                 ints.sort_by_key(|preg| pinned.contains(preg));
                 let floats: Vec<PReg> = (0..XMM_COUNT).map(xmm_preg).filter(|preg| scratch.contains(*preg)).collect();
-                let uses_floats = lowered.func.vreg_classes.contains(&RegClass::Float);
+                let uses_floats = lowered.func.vreg_classes.raw.contains(&RegClass::Float);
                 if uses_floats && floats.len() < STENCIL_FLOAT_REGISTERS_MIN {
                     return unsupported("a pinned float stencil needs STENCIL_FLOAT_REGISTERS_MIN allowed vector registers");
                 }
@@ -4425,7 +4427,16 @@ impl Compiler {
             self.stencil_writes = written_registers(&lowered.func, &s.allocation, env);
         }
         observe(Phase::Allocated);
-        let func_csr = callee_saved_for(module.func(func).sig.call_conv);
+        let func_sig = &module.func(func).sig;
+        let func_csr = callee_saved_for(func_sig);
+        let mut used = s.allocation.used;
+        if func_sig.call_conv == CallConv::PreserveMost {
+            for &number in func_csr {
+                if !CALLEE_SAVED_GPRS.contains(&number) {
+                    used.insert(gpr_preg(Gpr::from_number(number)));
+                }
+            }
+        }
         let leaf = !lowered
             .func
             .insts
@@ -4543,7 +4554,7 @@ impl Compiler {
             .map(|reloc| CodeReloc {
                 offset: reloc.offset,
                 kind: reloc.kind,
-                target: lowered.symbols[reloc.symbol.0 as usize],
+                target: lowered.symbols[reloc.symbol],
                 addend: reloc.addend,
             })
             .collect();

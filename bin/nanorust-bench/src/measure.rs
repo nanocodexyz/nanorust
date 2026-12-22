@@ -150,3 +150,83 @@ pub fn quiet(command: &mut Command) -> Fallible<()> {
         command.get_args().collect::<Vec<_>>()
     ))
 }
+
+pub const MACHO_MAGIC_64: u32 = 0xfeed_facf;
+pub const MACHO_HEADER_BYTES: usize = 32;
+pub const MACHO_SEGMENT_64: u32 = 0x19;
+pub const MACHO_SEGMENT_HEADER_BYTES: usize = 72;
+pub const MACHO_SECTION_BYTES: usize = 80;
+pub const MACHO_INSTRUCTION_FLAGS: u32 = 0x8000_0000 | 0x400;
+pub const ELF_MAGIC: &[u8] = b"\x7fELF";
+pub const ELF_SECTION_FLAGS_ALLOC_EXEC: u64 = 0x2 | 0x4;
+pub const ELF_SECTION_NOBITS: u32 = 8;
+
+fn read_u16(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn read_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+}
+
+fn macho_text_bytes(bytes: &[u8]) -> Option<u64> {
+    let commands = read_u32(bytes, 16)? as usize;
+    let mut at = MACHO_HEADER_BYTES;
+    let mut total = 0u64;
+    for _ in 0..commands {
+        let command = read_u32(bytes, at)?;
+        let size = read_u32(bytes, at + 4)? as usize;
+        if size == 0 {
+            return None;
+        }
+        if command == MACHO_SEGMENT_64 {
+            let sections = read_u32(bytes, at + 64)? as usize;
+            for index in 0..sections {
+                let section = at + MACHO_SEGMENT_HEADER_BYTES + index * MACHO_SECTION_BYTES;
+                if read_u32(bytes, section + 64)? & MACHO_INSTRUCTION_FLAGS != 0 {
+                    total += read_u64(bytes, section + 40)?;
+                }
+            }
+        }
+        at += size;
+    }
+    Some(total)
+}
+
+fn elf_text_bytes(bytes: &[u8]) -> Option<u64> {
+    if bytes.get(4..6)? != [2, 1] {
+        return None;
+    }
+    let table = read_u64(bytes, 0x28)? as usize;
+    let entry = read_u16(bytes, 0x3a)? as usize;
+    let count = read_u16(bytes, 0x3c)? as usize;
+    let mut total = 0u64;
+    for index in 0..count {
+        let header = table + index * entry;
+        let kind = read_u32(bytes, header + 4)?;
+        let flags = read_u64(bytes, header + 8)?;
+        if kind != ELF_SECTION_NOBITS && flags & ELF_SECTION_FLAGS_ALLOC_EXEC == ELF_SECTION_FLAGS_ALLOC_EXEC {
+            total += read_u64(bytes, header + 32)?;
+        }
+    }
+    Some(total)
+}
+
+pub fn text_bytes(path: &Path) -> Option<u64> {
+    let bytes = std::fs::read(path).ok()?;
+    if read_u32(&bytes, 0)? == MACHO_MAGIC_64 {
+        return macho_text_bytes(&bytes);
+    }
+    if bytes.starts_with(ELF_MAGIC) {
+        return elf_text_bytes(&bytes);
+    }
+    None
+}
+
+pub fn text_field(path: &Path) -> String {
+    text_bytes(path).map_or("-".to_string(), |bytes| bytes.to_string())
+}

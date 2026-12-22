@@ -1,0 +1,59 @@
+; RUN: %nanorust-ir opt --pass fold "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: "add_bytes"
+; CHECK-NOT: vreduce
+; CHECK: [[R:v[0-9]+]] = iconst.i8 -120
+; CHECK-NEXT: return [[R]]
+func f0 "add_bytes" export default c () -> (i8) {
+block0:
+    v0 = iconst.v128 21345817372864405881847059188222722561
+    v1 = vreduce_add.i8x16 v0
+    return v1
+}
+
+; CHECK-LABEL: "max_signed_halves"
+; CHECK-NOT: vreduce
+; CHECK: [[R:v[0-9]+]] = iconst.i16 32767
+; CHECK-NEXT: return [[R]]
+func f1 "max_signed_halves" export default c () -> (i16) {
+block0:
+    v0 = iconst.v128 2596148428060341892430061159383045
+    v1 = vreduce_max_s.i16x8 v0
+    return v1
+}
+
+; CHECK-LABEL: "min_unsigned_words"
+; CHECK-NOT: vreduce
+; CHECK: [[R:v[0-9]+]] = iconst.i32 3
+; CHECK-NEXT: return [[R]]
+func f2 "min_unsigned_words" export default c () -> (i32) {
+block0:
+    v0 = iconst.v128 170141183460469231805474279942002835465
+    v1 = vreduce_min_u.i32x4 v0
+    return v1
+}
+
+; CHECK-LABEL: "xor_doublewords"
+; CHECK-NOT: vreduce
+; CHECK: [[R:v[0-9]+]] = iconst.i64 -1
+; CHECK-NEXT: return [[R]]
+func f3 "xor_doublewords" export default c () -> (i64) {
+block0:
+    v0 = iconst.v128 338770000845734292516042252062085074415
+    v1 = vreduce_xor.i64x2 v0
+    return v1
+}
+
+; CHECK-LABEL: "splat_or"
+; CHECK: iconst.v128
+; CHECK-NOT: vreduce
+; CHECK: [[R:v[0-9]+]] = iconst.i32 1431655765
+; CHECK-NEXT: return [[R]]
+func f4 "splat_or" export default c () -> (i32) {
+block0:
+    v0 = iconst.i32 1431655765
+    v1 = splat.i32x4 v0
+    v2 = vreduce_or.i32x4 v1
+    return v2
+}

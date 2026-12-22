@@ -1,6 +1,6 @@
 use nanorust_link::{Files, LinkError, Outcome, OutputFile};
+use nanorust_sys::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, PROT_EXEC, PROT_READ, PROT_WRITE, RTLD_DEFAULT, dlsym, mmap, munmap};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -9,18 +9,6 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 use std::sync::RwLock;
 
-unsafe extern "C" {
-    fn mmap(address: *mut c_void, length: usize, protection: i32, flags: i32, descriptor: i32, offset: i64) -> *mut c_void;
-    fn munmap(address: *mut c_void, length: usize) -> i32;
-    fn fallocate(descriptor: i32, mode: i32, offset: i64, length: i64) -> i32;
-    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
-    fn getauxval(kind: u64) -> u64;
-}
-
-const AT_PHDR: u64 = 3;
-
-const PROT_EXEC: i32 = 4;
-const MAP_ANONYMOUS: i32 = 0x20;
 const JIT_REGION_BYTES: usize = 1 << 30;
 
 fn jit(arguments: &[String]) -> ExitCode {
@@ -56,13 +44,13 @@ fn jit(arguments: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let base = region as u64;
-    let memory = unsafe { std::slice::from_raw_parts_mut(region as *mut u8, JIT_REGION_BYTES) };
+    let memory = unsafe { std::slice::from_raw_parts_mut(region, JIT_REGION_BYTES) };
     let host: HashMap<Vec<u8>, u64> = std::env::current_exe()
         .ok()
         .and_then(|path| disk.read(&path.to_string_lossy()).map(|bytes| bytes.to_vec()))
         .and_then(|bytes| {
             let (phdr, symbols) = nanorust_link::executable_symbols(&bytes)?;
-            let bias = unsafe { getauxval(AT_PHDR) }.wrapping_sub(phdr);
+            let bias = nanorust_sys::executable_bias(phdr)?;
             Some(
                 symbols
                     .into_iter()
@@ -83,7 +71,7 @@ fn jit(arguments: &[String]) -> ExitCode {
                 return Some(address);
             }
             let text = std::ffi::CString::new(name).ok()?;
-            let address = unsafe { dlsym(std::ptr::null_mut(), text.as_ptr()) };
+            let address = unsafe { dlsym(RTLD_DEFAULT, text.as_ptr()) };
             if !address.is_null() {
                 return Some(address as u64);
             }
@@ -128,10 +116,6 @@ fn jit(arguments: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-const PROT_READ: i32 = 1;
-const PROT_WRITE: i32 = 2;
-const MAP_SHARED: i32 = 1;
-const MAP_PRIVATE: i32 = 2;
 const MAP_FAILED: usize = usize::MAX;
 const OUTPUT_MODE: u32 = 0o777;
 
@@ -243,7 +227,7 @@ impl Files for Disk {
                     if let Some(dup) = fresh
                         && dup.length > 0
                     {
-                        unsafe { munmap(dup.address as *mut c_void, dup.length) };
+                        unsafe { munmap(dup.address as *mut u8, dup.length) };
                     }
                     existing
                 }
@@ -270,7 +254,7 @@ struct MappedOutput {
 impl MappedOutput {
     fn finish(&mut self) -> Result<(), String> {
         if let Some(mapping) = self.mapping.take()
-            && unsafe { munmap(mapping.address as *mut c_void, mapping.length) } != 0
+            && unsafe { munmap(mapping.address as *mut u8, mapping.length) } != 0
         {
             return Err(format!("cannot unmap output: {}", std::io::Error::last_os_error()));
         }
@@ -350,7 +334,7 @@ impl OutputFile for MappedOutput {
             length,
             identity: [0; 3],
         });
-        Some(unsafe { std::slice::from_raw_parts_mut(address as *mut u8, length) })
+        Some(unsafe { std::slice::from_raw_parts_mut(address, length) })
     }
 
     fn buffer(&mut self, path: &str, bytes: u64) -> Result<&mut [u8], String> {
@@ -371,8 +355,7 @@ impl OutputFile for MappedOutput {
             .map_err(|error| format!("cannot create {path}: {error}"))?;
         self.created = Some(path.to_string());
         if bytes > 0 {
-            let preallocated = unsafe { fallocate(file.as_raw_fd(), 0, 0, bytes as i64) };
-            if preallocated != 0 {
+            if !nanorust_sys::preallocate(file.as_raw_fd(), bytes) {
                 file.set_len(bytes).map_err(|error| format!("cannot size {path}: {error}"))?;
             }
         } else {
@@ -402,7 +385,7 @@ impl OutputFile for MappedOutput {
             length,
             identity: [0; 3],
         });
-        Ok(unsafe { std::slice::from_raw_parts_mut(address as *mut u8, length) })
+        Ok(unsafe { std::slice::from_raw_parts_mut(address, length) })
     }
 }
 

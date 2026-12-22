@@ -1,6 +1,7 @@
 use crate::entity::{Block, BlockCall, Inst, JumpTable, StackSlot, Value};
 use crate::inst::{Callee, InstData, ValueList};
 use crate::types::Type;
+use nanorust_index::IndexVec;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ValueDef {
@@ -44,15 +45,15 @@ pub struct StackSlotData {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Body {
-    pub values: Vec<ValueData>,
-    pub insts: Vec<InstData>,
-    pub results: Vec<ValueList>,
-    pub blocks: Vec<BlockData>,
+    pub values: IndexVec<Value, ValueData>,
+    pub insts: IndexVec<Inst, InstData>,
+    pub results: IndexVec<Inst, ValueList>,
+    pub blocks: IndexVec<Block, BlockData>,
     pub layout: Vec<Block>,
     pub pool: Vec<Value>,
-    pub block_calls: Vec<BlockCallData>,
-    pub jump_tables: Vec<JumpTableData>,
-    pub slots: Vec<StackSlotData>,
+    pub block_calls: IndexVec<BlockCall, BlockCallData>,
+    pub jump_tables: IndexVec<JumpTable, JumpTableData>,
+    pub slots: IndexVec<StackSlot, StackSlotData>,
     pub shuffles: Vec<[u8; 16]>,
 }
 
@@ -65,7 +66,7 @@ impl Body {
 
     #[inline(always)]
     pub fn value_type(&self, value: Value) -> Type {
-        self.values[value.index()].ty
+        self.values[value].ty
     }
 
     #[inline(always)]
@@ -75,22 +76,22 @@ impl Body {
 
     #[inline(always)]
     pub fn inst_results(&self, inst: Inst) -> &[Value] {
-        self.list(self.results[inst.index()])
+        self.list(self.results[inst])
     }
 
     #[inline(always)]
     pub fn block_params(&self, block: Block) -> &[Value] {
-        &self.blocks[block.index()].params
+        &self.blocks[block].params
     }
 
     #[inline(always)]
     pub fn block_call(&self, call: BlockCall) -> BlockCallData {
-        self.block_calls[call.index()]
+        self.block_calls[call]
     }
 
     #[inline(always)]
     pub fn block_call_args(&self, call: BlockCall) -> &[Value] {
-        self.list(self.block_calls[call.index()].args)
+        self.list(self.block_calls[call].args)
     }
 
     #[inline]
@@ -153,9 +154,9 @@ impl Body {
 
     #[inline]
     pub fn append_block_param(&mut self, block: Block, ty: Type) -> Value {
-        let index = self.blocks[block.index()].params.len();
+        let index = self.blocks[block].params.len();
         let value = self.make_value(ty, ValueDef::Param(block, index as u32));
-        self.blocks[block.index()].params.push(value);
+        self.blocks[block].params.push(value);
         value
     }
 
@@ -207,38 +208,34 @@ impl Body {
     #[inline]
     pub fn append_inst0(&mut self, block: Block, data: InstData) -> Inst {
         let inst = self.make_inst0(data);
-        self.blocks[block.index()].insts.push(inst);
+        self.blocks[block].insts.push(inst);
         inst
     }
 
     #[inline]
     pub fn append_inst1(&mut self, block: Block, data: InstData, ty: Type) -> Value {
         let (inst, value) = self.make_inst1(data, ty);
-        self.blocks[block.index()].insts.push(inst);
+        self.blocks[block].insts.push(inst);
         value
     }
 
     #[inline]
     pub fn append_inst(&mut self, block: Block, data: InstData, result_types: &[Type]) -> Inst {
         let inst = self.make_inst(data, result_types);
-        self.blocks[block.index()].insts.push(inst);
+        self.blocks[block].insts.push(inst);
         inst
     }
 
     #[inline]
     pub fn terminator(&self, block: Block) -> Option<Inst> {
-        let last = *self.blocks[block.index()].insts.last()?;
-        if self.insts[last.index()].is_terminator() {
-            Some(last)
-        } else {
-            None
-        }
+        let last = *self.blocks[block].insts.last()?;
+        if self.insts[last].is_terminator() { Some(last) } else { None }
     }
 
     #[inline]
     pub fn resolve(&self, mut value: Value) -> Value {
         let mut steps: usize = 0;
-        while let ValueDef::Alias(target) = self.values[value.index()].def {
+        while let ValueDef::Alias(target) = self.values[value].def {
             value = target;
             steps += 1;
             assert!(steps <= self.values.len(), "alias cycle");
@@ -247,14 +244,14 @@ impl Body {
     }
 
     pub fn for_each_successor(&self, inst: Inst, mut f: impl FnMut(BlockCall)) {
-        match &self.insts[inst.index()] {
+        match &self.insts[inst] {
             InstData::Jump { dest } => f(*dest),
             InstData::Brif { then_dest, else_dest, .. } => {
                 f(*then_dest);
                 f(*else_dest);
             }
             InstData::Switch { table, .. } => {
-                let data = &self.jump_tables[table.index()];
+                let data = &self.jump_tables[*table];
                 for case in &data.cases {
                     f(case.1);
                 }
@@ -269,11 +266,11 @@ impl Body {
     }
 
     pub fn successors(&self, inst: Inst) -> Vec<BlockCall> {
-        match &self.insts[inst.index()] {
+        match &self.insts[inst] {
             InstData::Jump { dest } => vec![*dest],
             InstData::Brif { then_dest, else_dest, .. } => vec![*then_dest, *else_dest],
             InstData::Switch { table, .. } => {
-                let data = &self.jump_tables[table.index()];
+                let data = &self.jump_tables[*table];
                 let mut out: Vec<BlockCall> = data.cases.iter().map(|case| case.1).collect();
                 out.push(data.default);
                 out
@@ -286,14 +283,14 @@ impl Body {
     #[inline]
     pub fn for_each_successor_block(&self, block: Block, mut f: impl FnMut(Block)) {
         if let Some(inst) = self.terminator(block) {
-            self.for_each_successor(inst, |call| f(self.block_calls[call.index()].block));
+            self.for_each_successor(inst, |call| f(self.block_calls[call].block));
         }
     }
 
     #[inline]
     pub fn nth_successor_block(&self, block: Block, index: usize) -> Option<Block> {
         let inst = self.terminator(block)?;
-        let call = match &self.insts[inst.index()] {
+        let call = match &self.insts[inst] {
             InstData::Jump { dest } => (index == 0).then_some(*dest),
             InstData::Brif { then_dest, else_dest, .. } => match index {
                 0 => Some(*then_dest),
@@ -301,7 +298,7 @@ impl Body {
                 _ => None,
             },
             InstData::Switch { table, .. } => {
-                let data = &self.jump_tables[table.index()];
+                let data = &self.jump_tables[*table];
                 if index < data.cases.len() {
                     Some(data.cases[index].1)
                 } else if index == data.cases.len() {
@@ -317,16 +314,12 @@ impl Body {
             },
             _ => None,
         }?;
-        Some(self.block_calls[call.index()].block)
+        Some(self.block_calls[call].block)
     }
 
     pub fn successor_blocks(&self, block: Block) -> Vec<Block> {
         match self.terminator(block) {
-            Some(inst) => self
-                .successors(inst)
-                .into_iter()
-                .map(|call| self.block_calls[call.index()].block)
-                .collect(),
+            Some(inst) => self.successors(inst).into_iter().map(|call| self.block_calls[call].block).collect(),
             None => Vec::new(),
         }
     }
@@ -338,7 +331,7 @@ impl Body {
     }
 
     pub fn for_each_arg(&self, inst: Inst, mut f: impl FnMut(Value)) {
-        match &self.insts[inst.index()] {
+        match &self.insts[inst] {
             InstData::Iconst { .. }
             | InstData::Fconst { .. }
             | InstData::StackAddr { .. }
@@ -352,12 +345,15 @@ impl Body {
             | InstData::Cast { arg, .. }
             | InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
-            | InstData::Movemask { arg, .. } => f(*arg),
+            | InstData::Movemask { arg, .. }
+            | InstData::VectorReduce { arg, .. } => f(*arg),
             InstData::Vector { args, .. }
             | InstData::VectorShift { args, .. }
             | InstData::InsertLane { args, .. }
             | InstData::Shuffle { args, .. } => args.iter().for_each(|value| f(*value)),
-            InstData::X86 { args, .. } | InstData::Arm { args, .. } => self.list(*args).iter().for_each(|value| f(*value)),
+            InstData::X86 { args, .. } | InstData::Arm { args, .. } | InstData::Kernel { args, .. } => {
+                self.list(*args).iter().for_each(|value| f(*value))
+            }
             InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => f(*addr),
             InstData::Binary { args, .. }
             | InstData::Overflow { args, .. }
@@ -391,7 +387,7 @@ impl Body {
             }
             InstData::Switch { arg, table } => {
                 f(*arg);
-                let data = &self.jump_tables[table.index()];
+                let data = &self.jump_tables[*table];
                 for (_, call) in &data.cases {
                     self.block_call_args(*call).iter().for_each(|value| f(*value));
                 }
@@ -406,7 +402,8 @@ impl Body {
             | InstData::Cast { arg, .. }
             | InstData::Splat { arg, .. }
             | InstData::ExtractLane { arg, .. }
-            | InstData::Movemask { arg, .. } => *arg = f(*arg),
+            | InstData::Movemask { arg, .. }
+            | InstData::VectorReduce { arg, .. } => *arg = f(*arg),
             InstData::Vector { args, .. }
             | InstData::VectorShift { args, .. }
             | InstData::InsertLane { args, .. }
@@ -456,7 +453,7 @@ impl Body {
         resolved.clear();
         resolved.reserve(self.values.len());
         for index in 0..self.values.len() {
-            if matches!(self.values[index].def, ValueDef::Alias(_)) {
+            if matches!(self.values.raw[index].def, ValueDef::Alias(_)) {
                 resolved.push(self.resolve(Value::new(index)));
             } else {
                 resolved.push(Value::new(index));
@@ -472,7 +469,7 @@ impl Body {
 
     #[inline]
     pub fn callee_of(&self, inst: Inst) -> Option<Callee> {
-        match self.insts[inst.index()] {
+        match self.insts[inst] {
             InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => Some(callee),
             _ => None,
         }
@@ -493,29 +490,29 @@ impl Body {
         if layout_len == 2 && n == 2 {
             let other = self.layout[1];
             let mut reaches = false;
-            if let Some(&term) = self.blocks[entry.index()].insts.last() {
-                match self.insts[term.index()] {
+            if let Some(&term) = self.blocks[entry].insts.last() {
+                match self.insts[term] {
                     InstData::Jump { dest } => {
-                        reaches = self.block_calls[dest.index()].block == other;
+                        reaches = self.block_calls[dest].block == other;
                     }
                     InstData::Brif { then_dest, else_dest, .. } => {
-                        reaches = self.block_calls[then_dest.index()].block == other || self.block_calls[else_dest.index()].block == other;
+                        reaches = self.block_calls[then_dest].block == other || self.block_calls[else_dest].block == other;
                     }
                     InstData::Invoke { normal, cleanup, .. } => {
-                        reaches = self.block_calls[normal.index()].block == other || self.block_calls[cleanup.index()].block == other;
+                        reaches = self.block_calls[normal].block == other || self.block_calls[cleanup].block == other;
                     }
                     InstData::Switch { table, .. } => {
-                        let jt = &self.jump_tables[table.index()];
-                        reaches = self.block_calls[jt.default.index()].block == other
-                            || jt.cases.iter().any(|&(_, call)| self.block_calls[call.index()].block == other);
+                        let jt = &self.jump_tables[table];
+                        reaches = self.block_calls[jt.default].block == other
+                            || jt.cases.iter().any(|&(_, call)| self.block_calls[call].block == other);
                     }
                     _ => {}
                 }
             }
             if !reaches {
                 self.layout.pop();
-                self.blocks[other.index()].insts.clear();
-                self.blocks[other.index()].params.clear();
+                self.blocks[other].insts.clear();
+                self.blocks[other].params.clear();
             }
             return;
         }
@@ -526,25 +523,25 @@ impl Body {
         scratch.tramp_list.clear();
         for &b in &self.layout {
             let bi = b.index();
-            let insts = &self.blocks[bi].insts;
+            let insts = &self.blocks.raw[bi].insts;
             let Some(&term) = insts.last() else {
                 continue;
             };
-            match self.insts[term.index()] {
+            match self.insts[term] {
                 InstData::Jump { dest } => {
-                    let t = self.block_calls[dest.index()].block;
+                    let t = self.block_calls[dest].block;
                     let ti = t.index();
                     if states[ti].pred_gen != epoch {
                         states[ti].pred_gen = epoch;
                         pred_marked += 1;
                     }
                     if b != entry
-                        && !self.blocks[bi].catch
-                        && self.blocks[bi].params.is_empty()
+                        && !self.blocks.raw[bi].catch
+                        && self.blocks.raw[bi].params.is_empty()
                         && insts.len() == 1
                         && t != b
                         && t != entry
-                        && !self.blocks[ti].catch
+                        && !self.blocks.raw[ti].catch
                     {
                         states[bi].tramp_gen = epoch;
                         states[bi].tramp_dest = dest.0;
@@ -552,20 +549,20 @@ impl Body {
                     }
                 }
                 InstData::Brif { then_dest, else_dest, .. } => {
-                    let t1 = self.block_calls[then_dest.index()].block.index();
+                    let t1 = self.block_calls[then_dest].block.index();
                     if states[t1].pred_gen != epoch {
                         states[t1].pred_gen = epoch;
                         pred_marked += 1;
                     }
-                    let t2 = self.block_calls[else_dest.index()].block.index();
+                    let t2 = self.block_calls[else_dest].block.index();
                     if states[t2].pred_gen != epoch {
                         states[t2].pred_gen = epoch;
                         pred_marked += 1;
                     }
                 }
                 InstData::Invoke { normal, cleanup, .. } => {
-                    let tn = self.block_calls[normal.index()].block.index();
-                    let tc = self.block_calls[cleanup.index()].block.index();
+                    let tn = self.block_calls[normal].block.index();
+                    let tc = self.block_calls[cleanup].block.index();
                     states[tn].invoke_gen = epoch;
                     states[tc].invoke_gen = epoch;
                     if states[tn].pred_gen != epoch {
@@ -578,14 +575,14 @@ impl Body {
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let jt = &self.jump_tables[table.index()];
-                    let td = self.block_calls[jt.default.index()].block.index();
+                    let jt = &self.jump_tables[table];
+                    let td = self.block_calls[jt.default].block.index();
                     if states[td].pred_gen != epoch {
                         states[td].pred_gen = epoch;
                         pred_marked += 1;
                     }
                     for &(_, call) in &jt.cases {
-                        let tc = self.block_calls[call.index()].block.index();
+                        let tc = self.block_calls[call].block.index();
                         if states[tc].pred_gen != epoch {
                             states[tc].pred_gen = epoch;
                             pred_marked += 1;
@@ -600,7 +597,7 @@ impl Body {
             for &bi_u32 in &scratch.tramp_list {
                 let i = bi_u32 as usize;
                 let d = states[i].tramp_dest;
-                let ti = self.block_calls[d as usize].block.index();
+                let ti = self.block_calls.raw[d as usize].block.index();
                 if states[i].invoke_gen == epoch || states[ti].invoke_gen == epoch {
                     states[i].tramp_gen = 0;
                 } else {
@@ -624,7 +621,7 @@ impl Body {
                 }
                 let mut cur_call = states[i].tramp_dest;
                 for _ in 0..16 {
-                    let data = self.block_calls[cur_call as usize];
+                    let data = self.block_calls.raw[cur_call as usize];
                     if !data.args.is_empty() {
                         break;
                     }
@@ -633,7 +630,7 @@ impl Body {
                         break;
                     }
                     let next_call = next_slot.tramp_dest;
-                    if self.block_calls[next_call as usize].block.0 == bi_u32 {
+                    if self.block_calls.raw[next_call as usize].block.0 == bi_u32 {
                         break;
                     }
                     cur_call = next_call;
@@ -650,22 +647,22 @@ impl Body {
                 }
             };
             for &b in &self.layout {
-                let Some(&term) = self.blocks[b.index()].insts.last() else {
+                let Some(&term) = self.blocks[b].insts.last() else {
                     continue;
                 };
-                match self.insts[term.index()] {
-                    InstData::Jump { dest } => rewrite(&mut self.block_calls, dest),
+                match self.insts[term] {
+                    InstData::Jump { dest } => rewrite(&mut self.block_calls.raw, dest),
                     InstData::Brif { then_dest, else_dest, .. } => {
-                        rewrite(&mut self.block_calls, then_dest);
-                        rewrite(&mut self.block_calls, else_dest);
+                        rewrite(&mut self.block_calls.raw, then_dest);
+                        rewrite(&mut self.block_calls.raw, else_dest);
                     }
                     InstData::Switch { table, .. } => {
-                        let def_call = self.jump_tables[table.index()].default;
-                        rewrite(&mut self.block_calls, def_call);
-                        let cases_len = self.jump_tables[table.index()].cases.len();
+                        let def_call = self.jump_tables[table].default;
+                        rewrite(&mut self.block_calls.raw, def_call);
+                        let cases_len = self.jump_tables[table].cases.len();
                         for ci in 0..cases_len {
-                            let call = self.jump_tables[table.index()].cases[ci].1;
-                            rewrite(&mut self.block_calls, call);
+                            let call = self.jump_tables[table].cases[ci].1;
+                            rewrite(&mut self.block_calls.raw, call);
                         }
                     }
                     _ => {}
@@ -676,12 +673,12 @@ impl Body {
         states[entry.index()].visited_gen = epoch;
         scratch.stack.push(entry);
         while let Some(b) = scratch.stack.pop() {
-            let Some(&term) = self.blocks[b.index()].insts.last() else {
+            let Some(&term) = self.blocks[b].insts.last() else {
                 continue;
             };
-            match self.insts[term.index()] {
+            match self.insts[term] {
                 InstData::Jump { dest } => {
-                    let t = self.block_calls[dest.index()].block;
+                    let t = self.block_calls[dest].block;
                     let ti = t.index();
                     if states[ti].visited_gen != epoch {
                         states[ti].visited_gen = epoch;
@@ -689,13 +686,13 @@ impl Body {
                     }
                 }
                 InstData::Brif { then_dest, else_dest, .. } => {
-                    let t1 = self.block_calls[then_dest.index()].block;
+                    let t1 = self.block_calls[then_dest].block;
                     let t1i = t1.index();
                     if states[t1i].visited_gen != epoch {
                         states[t1i].visited_gen = epoch;
                         scratch.stack.push(t1);
                     }
-                    let t2 = self.block_calls[else_dest.index()].block;
+                    let t2 = self.block_calls[else_dest].block;
                     let t2i = t2.index();
                     if states[t2i].visited_gen != epoch {
                         states[t2i].visited_gen = epoch;
@@ -703,13 +700,13 @@ impl Body {
                     }
                 }
                 InstData::Invoke { normal, cleanup, .. } => {
-                    let t1 = self.block_calls[normal.index()].block;
+                    let t1 = self.block_calls[normal].block;
                     let t1i = t1.index();
                     if states[t1i].visited_gen != epoch {
                         states[t1i].visited_gen = epoch;
                         scratch.stack.push(t1);
                     }
-                    let t2 = self.block_calls[cleanup.index()].block;
+                    let t2 = self.block_calls[cleanup].block;
                     let t2i = t2.index();
                     if states[t2i].visited_gen != epoch {
                         states[t2i].visited_gen = epoch;
@@ -717,15 +714,15 @@ impl Body {
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let jt = &self.jump_tables[table.index()];
-                    let td = self.block_calls[jt.default.index()].block;
+                    let jt = &self.jump_tables[table];
+                    let td = self.block_calls[jt.default].block;
                     let tdi = td.index();
                     if states[tdi].visited_gen != epoch {
                         states[tdi].visited_gen = epoch;
                         scratch.stack.push(td);
                     }
                     for &(_, call) in &jt.cases {
-                        let tc = self.block_calls[call.index()].block;
+                        let tc = self.block_calls[call].block;
                         let tci = tc.index();
                         if states[tci].visited_gen != epoch {
                             states[tci].visited_gen = epoch;
@@ -747,8 +744,8 @@ impl Body {
             self.layout.retain(|b| states[b.index()].visited_gen == epoch);
             for i in 0..n {
                 if states[i].visited_gen != epoch {
-                    self.blocks[i].insts.clear();
-                    self.blocks[i].params.clear();
+                    self.blocks.raw[i].insts.clear();
+                    self.blocks.raw[i].params.clear();
                 }
             }
         }

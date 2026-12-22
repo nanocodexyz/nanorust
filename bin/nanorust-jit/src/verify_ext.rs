@@ -17,7 +17,7 @@ const VERIFY_INTERP_FUEL: u64 = 50_000_000;
 
 fn add_defined_func(module: &mut Module, name: &str, sig: Signature, linkage: Linkage, body: Body) -> FuncId {
     let id = module.declare_func(name, sig, linkage, Visibility::Default);
-    module.funcs[id.index()].body = Some(body);
+    module.funcs[id].body = Some(body);
     id
 }
 

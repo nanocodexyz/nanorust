@@ -13,6 +13,9 @@ Compile every Rust repository of github.com/nanocodexyz, tempoxyz/tempo, and par
 - Output is a pure function of input: the same sources and target give identical bytes on every run, thread count (`T=1 == T=N`), and machine. No HashMap iteration, addresses, clocks, or environment reach emitted bytes.
 - Every crate under `crates/` reads no clock, randomness, environment, network, or disk.
 - No code comments, doc comments, or unit tests in `crates/` or `bin/`. Use the simulator (`bin/nanorust-sim`) and lit UI tests (`tests/ui/`).
+- Use `IndexVec<I, T>` from `crates/index` for every collection indexed by an entity `I` (`Value`, `Inst`, `Block`, ...); a repeated `x.index()` signals the wrong collection. Audit an `IndexVec` for sentinel entries, and use a `FastMap<I, T>` only when measured occupancy shows sentinels dominate. A `FastMap` keyed by a dense entity is an `IndexVec`.
+- Never use `Vec<bool>`: use the bitsets in `crates/index` (`DenseBitSet`, `GrowableBitSet`, `BitMatrix`), or a `FastSet` for sparse domains. Iterate them with their iterators, never by probing `0..domain_size`.
+- Use map entry APIs instead of a lookup followed by an insert.
 
 ## Simulator
 

@@ -572,6 +572,7 @@ fn check_store(seed: u64, settings: &Settings, plugin: &Path, dir: &Path) -> Res
             .env("NANORUST_RECORDS", "1")
             .env("NANORUST_JOURNAL", "0")
             .env("NANORUST_DETACHED_RECORD", "0")
+            .env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "off")
             .env("CARGO_TARGET_DIR", target)
             .env_remove("RUSTFLAGS");
         let canary = nanorust_sim_core::armed_canary();
@@ -602,7 +603,7 @@ fn check_store(seed: u64, settings: &Settings, plugin: &Path, dir: &Path) -> Res
     let second_target = dir.join("store-second");
     let _ = std::fs::remove_dir_all(&second_target);
     let log = build(&second_target).map_err(|error| fail("ExportStoreBuild", error))?;
-    if !log.contains(" restored") {
+    if !log.contains(" restored") || log.contains(" 0 restored") {
         return Err(fail(
             "ExportStoreMissed",
             "the second build restored nothing from the store".to_string(),

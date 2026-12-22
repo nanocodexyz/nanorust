@@ -216,8 +216,12 @@ fn check_asm_a64(seed: u64, llvm_mc: &Path, stats: &mut Stats) -> Result<(), Vio
 "
         )
     );
-    let (stdout, stderr, success) = with_input(llvm_mc, &["-triple=aarch64", "-mattr=+neon,+sha3,+aes", "-show-encoding"], &input)
-        .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
+    let (stdout, stderr, success) = with_input(
+        llvm_mc,
+        &["-triple=aarch64", "-mattr=+neon,+sha3,+aes,+fullfp16", "-show-encoding"],
+        &input,
+    )
+    .map_err(|error| violation(Check::Encodings, "Harness", seed, error))?;
     if !success || stderr.contains("error") {
         return Err(violation(
             Check::Encodings,
@@ -629,11 +633,11 @@ fn check_macho_fnid_roundtrip(seed: u64, tools: &Tools, dir: &Path, module: &nan
     let compiled = nanorust_backend::generate_functions_threads(module, Target::Aarch64Darwin, nanorust_backend::OptLevel::Speed, 1)
         .map_err(|error| violation(Check::Objects, "MachoFnidCodegen", seed, format!("{error}")))?;
     let mut fnids: Vec<nanorust_fncache::FnId> = Vec::new();
-    for (index, function) in module.funcs.iter().enumerate() {
+    for (index, function) in module.funcs.iter_enumerated() {
         if function.body.is_none() {
             continue;
         }
-        let tag = seed.wrapping_add(index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let tag = seed.wrapping_add(index.index() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let code = nanorust_fncache::Key([tag, tag.rotate_left(7)]);
         let link = nanorust_fncache::Key([tag.rotate_left(13), tag.rotate_left(29)]);
         fnids.push(nanorust_fncache::FnId { func: index, code, link });

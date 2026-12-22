@@ -3,6 +3,7 @@ use crate::world::{DefKind, Field, NONE, World};
 use nanorust_export::Record;
 use nanorust_export::schema::{self, TAG_CONST, TAG_REGION, TAG_TY, untag};
 use nanorust_export::section::S;
+use nanorust_index::IndexVec;
 use nanorust_ir::{FastMap, FastSet};
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -36,7 +37,7 @@ pub struct Ext {
     pub def_src: FastMap<u32, (u16, u32)>,
     pub ty_memo: FastMap<(u16, u32), Ty>,
     pub adt_loaded: FastMap<u32, bool>,
-    pub drop_memo: Vec<u8>,
+    pub drop_memo: IndexVec<Ty, u8>,
     pub prelude: Arc<FastMap<(u32, bool), u32>>,
     pub local_rec: Option<u16>,
     pub local_shards: Arc<FastSet<u16>>,
@@ -1378,11 +1379,11 @@ impl World {
                 };
                 self.def_fields[variant as usize] = fields;
                 self.def_discr[variant as usize] = discr;
-                self.def_ctor_fn[variant as usize] = ctor_fn;
+                self.def_ctor_fn.set(variant, ctor_fn);
                 variants.push(variant);
             } else {
                 self.def_fields[def as usize] = fields;
-                self.def_ctor_fn[def as usize] = ctor_fn;
+                self.def_ctor_fn.set(def, ctor_fn);
             }
         }
         if is_enum {
@@ -2084,7 +2085,7 @@ impl World {
                     if let Some(def) = self.def_for_hash(hash)
                         && self.kind(def) == DefKind::AssocFn
                     {
-                        self.def_has_self[def as usize] = true;
+                        self.def_has_self.insert(def);
                         methods.push(def);
                     }
                 }
@@ -2094,7 +2095,7 @@ impl World {
         let trait_params = self.def_params[trait_def as usize];
         let sized_def = self.lang_def("sized");
         for item in 0..self.def_kind.len() as u32 {
-            if self.def_parent[item as usize] == trait_def && self.kind(item) == DefKind::AssocFn && self.def_has_self[item as usize] {
+            if self.def_parent[item as usize] == trait_def && self.kind(item) == DefKind::AssocFn && self.def_has_self.contains(item) {
                 if self.def_params[item as usize] > trait_params {
                     continue;
                 }
@@ -3345,7 +3346,7 @@ impl World {
                 let Some(self_ty) = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row as usize)) else {
                     continue;
                 };
-                self.def_has_self[def as usize] = has_self;
+                self.def_has_self.set(def, has_self);
                 out.push((def, self_ty));
             }
         }
@@ -3499,7 +3500,7 @@ impl World {
                 },
                 None => default.expect("default trait item"),
             };
-            self.def_has_self[method as usize] = has_self;
+            self.def_has_self.set(method, has_self);
             out.push(TraitCandidate {
                 impl_rec: (rec_id, row as u32),
                 impl_def,
@@ -3612,7 +3613,7 @@ impl World {
                     }
                     let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
                     let has_self = flags & schema::ASSOC_HAS_SELF != 0;
-                    self.def_has_self[def as usize] = has_self;
+                    self.def_has_self.set(def, has_self);
                     return Some((def, has_self));
                 }
             }
@@ -4653,7 +4654,8 @@ impl World {
                 let assoc = assoc as usize;
                 if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == self.syms.str(sym) {
                     let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
-                    self.def_has_self[def as usize] = rec.u8(S::AssocFlags, assoc) & schema::ASSOC_HAS_SELF != 0;
+                    self.def_has_self
+                        .set(def, rec.u8(S::AssocFlags, assoc) & schema::ASSOC_HAS_SELF != 0);
                     return Some(def);
                 }
             }
@@ -4673,7 +4675,7 @@ impl World {
             if !self.ext.local_trait_methods_built {
                 self.ext.local_trait_methods_built = true;
                 for (&(parent, sym), &item) in self.impl_items.iter() {
-                    if self.kind(parent) == DefKind::Trait && self.kind(item) == DefKind::AssocFn && self.def_has_self[item as usize] {
+                    if self.kind(parent) == DefKind::Trait && self.kind(item) == DefKind::AssocFn && self.def_has_self.contains(item) {
                         self.ext.local_trait_methods.entry(parent).or_default().push((sym, item));
                     }
                 }
@@ -4696,7 +4698,7 @@ impl World {
                 }
                 for (sym, hash) in pairs {
                     if let Some(def) = self.def_for_hash(hash) {
-                        self.def_has_self[def as usize] = true;
+                        self.def_has_self.insert(def);
                         out.push((sym, def));
                     }
                 }
@@ -5263,7 +5265,7 @@ impl World {
         if idx >= self.ext.drop_memo.len() {
             self.ext.drop_memo.resize(idx + 1, 0);
         }
-        self.ext.drop_memo[idx] = val;
+        self.ext.drop_memo[ty] = val;
     }
 
     pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
@@ -5291,7 +5293,7 @@ impl World {
             return Some(false);
         }
         if !ty.is_scratch()
-            && let Some(&cached) = self.ext.drop_memo.get(ty.0 as usize)
+            && let Some(&cached) = self.ext.drop_memo.get(ty)
             && cached != 0
         {
             return Some(cached == 2);

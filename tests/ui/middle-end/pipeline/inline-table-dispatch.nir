@@ -1,0 +1,60 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f3 "dispatch_add"
+; CHECK-NOT: call
+; CHECK-NOT: cold
+; CHECK: imul.i64
+; CHECK: return
+sig0 = c (i64, i64) -> (i64)
+data d0 "table" local default align 8 const bytes "00000000000000000000000000000000" relocs [0: f0 + 0, 8: f1 + 0]
+
+func f0 "op_stop" local default c (i64, i64) -> (i64) inline {
+block0(v0: i64, v1: i64):
+    return v0
+}
+
+func f1 "op_add" local default c (i64, i64) -> (i64) inline {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 3
+    v3 = imul.i64 v1, v2
+    v4 = iadd.i64 v0, v3
+    return v4
+}
+
+func f2 "dispatch_inner" local default c (i64, i64, i64) -> (i64) inline_always cold {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 2
+    v4 = icmp ult v2, v3
+    brif v4, block1, block2
+block1:
+    v5 = data_addr d0 + 0
+    v6 = iconst.i64 3
+    v7 = ishl.i64 v2, v6
+    v8 = bitcast.ptr v7
+    v9 = iadd.ptr v5, v8
+    v10 = load.i64 [v9 + 0] align 1
+    v11 = bitcast.ptr v10
+    jump block3(v11)
+block2:
+    v12 = func_addr f0
+    jump block3(v12)
+block3(v13: ptr):
+    v14 = func_addr f0
+    v15 = select.ptr v13, v13, v14
+    v16 = call sig0 v15(v0, v1)
+    return v16
+}
+
+func f3 "dispatch_add" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp eq v1, v2
+    brif v3, block2, block1
+block1:
+    v4 = iconst.i64 1
+    v5 = call f2(v0, v1, v4)
+    return v5
+block2:
+    return v0
+}

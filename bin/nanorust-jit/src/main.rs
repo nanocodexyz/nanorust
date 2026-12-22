@@ -76,11 +76,11 @@ fn verify_case(case: &GeneratedCase) -> Result<(usize, usize, BTreeMap<String, u
     let mut tmpl_ok = 0usize;
     let mut tmpl_fail = 0usize;
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
-    for (idx, func) in case.module.funcs.iter().enumerate() {
+    for (idx, func) in case.module.funcs.iter_enumerated() {
         if func.body.is_none() {
             continue;
         }
-        match nanorust_template::compile_function(&case.module, nanorust_ir::FuncId::new(idx)) {
+        match nanorust_template::compile_function(&case.module, idx) {
             Ok(_) => tmpl_ok += 1,
             Err(error) => {
                 tmpl_fail += 1;
@@ -89,7 +89,7 @@ fn verify_case(case: &GeneratedCase) -> Result<(usize, usize, BTreeMap<String, u
         }
     }
 
-    let ret_types: Vec<Type> = case.module.funcs[case.entry.index()].sig.returns.iter().map(|r| r.ty).collect();
+    let ret_types: Vec<Type> = case.module.funcs[case.entry].sig.returns.iter().map(|r| r.ty).collect();
     let mut interp =
         Interp::new(&case.module, BasicHost::default(), INTERP_FUEL).map_err(|e| format!("{}: interp init failed: {e:?}", case.name))?;
     let engine = Engine::new(case.module.clone()).map_err(|e| format!("{}: jit init failed: {e}", case.name))?;
@@ -137,7 +137,7 @@ fn verify_case(case: &GeneratedCase) -> Result<(usize, usize, BTreeMap<String, u
 
     if let Some((patch_fn, patch_body)) = &case.patch_target {
         let mut patched_module = case.module.clone();
-        patched_module.funcs[patch_fn.index()].body = Some(patch_body.clone());
+        patched_module.funcs[*patch_fn].body = Some(patch_body.clone());
         let mut interp_patched = Interp::new(&patched_module, BasicHost::default(), INTERP_FUEL)
             .map_err(|e| format!("{}: interp patched init failed: {e:?}", case.name))?;
         let engine_patched = Engine::new(case.module.clone()).map_err(|e| format!("{}: jit patched init failed: {e}", case.name))?;
@@ -230,7 +230,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if compare_interp {
         let mut interp = Interp::new(&module, BasicHost::default(), INTERP_FUEL).map_err(|e| format!("interp init failed: {e:?}"))?;
         let interp_out = interp.call(func_id, &call_args).map_err(|e| format!("interp call failed: {e:?}"))?;
-        let ret_types: Vec<Type> = module.funcs[func_id.index()].sig.returns.iter().map(|r| r.ty).collect();
+        let ret_types: Vec<Type> = module.funcs[func_id].sig.returns.iter().map(|r| r.ty).collect();
         if !results_match(&ret_types, &interp_out, &out) {
             return Err(format!("interp mismatch: interp={interp_out:x?} jit={out:x?}"));
         }

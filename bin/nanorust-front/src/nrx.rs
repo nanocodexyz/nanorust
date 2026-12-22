@@ -420,7 +420,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
             let vrow = def_map[vidx];
             let vname = b.str(world.name(vdef));
             let discr = if vidx < world.def_discr.len() { world.def_discr[vidx] } else { 0 };
-            let ctor = if vidx < world.def_ctor_fn.len() && world.def_ctor_fn[vidx] {
+            let ctor = if vidx < world.def_ctor_fn.domain_size() && world.def_ctor_fn.contains(vdef) {
                 schema::CTOR_FN
             } else {
                 schema::CTOR_NONE
@@ -469,7 +469,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         let arow = b.rows(S::AssocDef);
         let aname = b.str(world.name(def_u32));
         let mut aflags = 0u8;
-        if def < world.def_has_self.len() && world.def_has_self[def] {
+        if def < world.def_has_self.domain_size() && world.def_has_self.contains(def_u32) {
             aflags |= schema::ASSOC_HAS_SELF;
         }
         b.push_u32(S::AssocDef, def_map[def]);

@@ -1,0 +1,69 @@
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <shl4>:
+; CHECK-NEXT: psllw $0x4, %xmm0
+; CHECK-NEXT: movups
+; CHECK-NEXT: pand
+; CHECK-NEXT: retq
+func f0 "shl4" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = iconst.i32 4
+    v2 = vshl.i8x16 v0, v1
+    return v2
+}
+
+; CHECK-LABEL: <ushr3>:
+; CHECK-NEXT: psrlw $0x3, %xmm0
+; CHECK-NEXT: movups
+; CHECK-NEXT: pand
+; CHECK-NEXT: retq
+func f1 "ushr3" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = iconst.i32 3
+    v2 = vshr_u.i8x16 v0, v1
+    return v2
+}
+
+; CHECK-LABEL: <sshr2>:
+; CHECK-NEXT: psrlw $0x2, %xmm0
+; CHECK-NEXT: movups
+; CHECK-NEXT: pand
+; CHECK-NEXT: movups
+; CHECK-NEXT: pxor
+; CHECK-NEXT: psubb
+; CHECK-NEXT: retq
+func f2 "sshr2" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = iconst.i32 2
+    v2 = vshr_s.i8x16 v0, v1
+    return v2
+}
+
+; CHECK-LABEL: <shl_var>:
+; CHECK: punpcklbw
+; CHECK: punpckhbw
+; CHECK: psllw %xmm
+; CHECK: psllw %xmm
+; CHECK: pand
+; CHECK: pand
+; CHECK: packuswb
+func f3 "shl_var" export default c (v128, i32) -> (v128) {
+block0(v0: v128, v1: i32):
+    v2 = vshl.i8x16 v0, v1
+    return v2
+}
+
+; CHECK-LABEL: <sshr_var>:
+; CHECK: punpcklbw
+; CHECK: punpckhbw
+; CHECK: psraw $0x8
+; CHECK: psraw $0x8
+; CHECK: psraw %xmm
+; CHECK: psraw %xmm
+; CHECK: packsswb
+func f4 "sshr_var" export default c (v128, i32) -> (v128) {
+block0(v0: v128, v1: i32):
+    v2 = vshr_s.i8x16 v0, v1
+    return v2
+}

@@ -1,0 +1,39 @@
+; RUN: %nanorust-ir opt --pass thread "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: block1:
+; CHECK-NEXT: store v0, [v1 + 0]
+; CHECK-NOT: jump
+; CHECK: iconst.i64 10
+; CHECK-LABEL: block2:
+; CHECK-NOT: jump
+; CHECK: iconst.i64 20
+; CHECK-NOT: block{{[345]}}
+func f0 "f" export default c (i64) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = iconst.i64 0
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+block1:
+    store v0, [v1 + 0] align 8
+    v4 = iconst.i64 1
+    jump block3(v4)
+block2:
+    v5 = iconst.i64 7
+    store v5, [v1 + 0] align 8
+    jump block3(v2)
+block3(v6: i64):
+    brif v6, block4, block5
+block4:
+    v7 = load.i64 [v1 + 0] align 8
+    v8 = iconst.i64 10
+    v9 = iadd.i64 v7, v8
+    return v9
+block5:
+    v10 = load.i64 [v1 + 0] align 8
+    v11 = iconst.i64 20
+    v12 = iadd.i64 v10, v11
+    return v12
+}

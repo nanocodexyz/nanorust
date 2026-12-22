@@ -1,0 +1,13 @@
+; RUN: %nanorust-ir opt --pass cfg "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: block0(v0: i64, v1: i64):
+; CHECK-NEXT: isub.i64 v0, v1
+; CHECK-NEXT: return
+func f0 "f" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
+block1(v2: i64, v3: i64):
+    v4 = isub.i64 v2, v3
+    return v4
+}

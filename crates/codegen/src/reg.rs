@@ -1,3 +1,4 @@
+use nanorust_index::Idx;
 use std::fmt;
 
 pub const PREG_COUNT: usize = 64;
@@ -22,6 +23,18 @@ pub struct VReg(pub u32);
 
 impl VReg {
     pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Idx for VReg {
+    #[inline]
+    fn new(index: usize) -> VReg {
+        VReg(index as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
         self.0 as usize
     }
 }

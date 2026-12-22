@@ -118,8 +118,8 @@ fn is_already_impure_and_may_unwind(module: &Module, body: &Body) -> bool {
     let mut has_write = false;
     let mut may_unwind = false;
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match body.insts[inst] {
                 InstData::Store { .. }
                 | InstData::Memcpy { .. }
                 | InstData::Memmove { .. }
@@ -135,7 +135,7 @@ fn is_already_impure_and_may_unwind(module: &Module, body: &Body) -> bool {
                         may_unwind = true;
                     }
                     Callee::Direct(target) => {
-                        let f = &module.funcs[target.index()];
+                        let f = &module.funcs[target];
                         if f.body.is_none() {
                             let flags = nanorust_opt::preopt_name_flags(&f.name);
                             if (flags & (1 << 1)) == 0 {
@@ -226,7 +226,7 @@ impl CanonScratch {
         for (ord, &block) in body.layout.iter().enumerate() {
             let bidx = block.index();
             self.block_map[bidx] = hi | (ord as u64);
-            let data = &body.blocks[bidx];
+            let data = &body.blocks[Block::new(bidx)];
             for &p in &data.params {
                 self.val_map[p.index()] = hi | u64::from(next_val);
                 next_val += 1;
@@ -256,8 +256,8 @@ impl CanonScratch {
         self.data_addr_safe.clear();
         self.data_addr_safe.resize(body.values.len(), 1);
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                match body.insts[inst] {
                     InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } | InstData::Return { .. } => {}
                     InstData::Store { args, .. } => {
                         let addr = resolve_val(body, args[1], no_aliases);
@@ -312,7 +312,7 @@ impl CanonScratch {
 
 #[inline(always)]
 fn resolve_val(body: &Body, value: Value, no_aliases: bool) -> Value {
-    if no_aliases || !matches!(body.values[value.index()].def, ValueDef::Alias(_)) {
+    if no_aliases || !matches!(body.values[value].def, ValueDef::Alias(_)) {
         value
     } else {
         body.resolve(value)
@@ -340,7 +340,8 @@ fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut [u
         | InstData::AtomicLoad { addr: arg, .. }
         | InstData::Splat { arg, .. }
         | InstData::ExtractLane { arg, .. }
-        | InstData::Movemask { arg, .. } => mark(arg),
+        | InstData::Movemask { arg, .. }
+        | InstData::VectorReduce { arg, .. } => mark(arg),
         InstData::Binary { args, .. }
         | InstData::Overflow { args, .. }
         | InstData::Icmp { args, .. }
@@ -384,7 +385,7 @@ fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut [u
         }
         InstData::Switch { arg, table } => {
             mark(arg);
-            let jt = &body.jump_tables[table.index()];
+            let jt = &body.jump_tables[table];
             for &(_, dest) in &jt.cases {
                 for &v in body.list(body.block_call(dest).args) {
                     mark(v);
@@ -398,7 +399,8 @@ fn mark_unsafe_uses(body: &Body, inst: InstData, no_aliases: bool, safe: &mut [u
         | InstData::TailCall { args, .. }
         | InstData::Return { args }
         | InstData::X86 { args, .. }
-        | InstData::Arm { args, .. } => {
+        | InstData::Arm { args, .. }
+        | InstData::Kernel { args, .. } => {
             for &v in body.list(args) {
                 mark(v);
             }
@@ -496,8 +498,8 @@ impl ModuleScan {
             };
             let stamp = base_epoch + (fidx as u32) + 1;
             for &block in &body.layout {
-                for &inst in &body.blocks[block.index()].insts {
-                    match body.insts[inst.index()] {
+                for &inst in &body.blocks[block].insts {
+                    match body.insts[inst] {
                         InstData::Call {
                             callee: Callee::Direct(target),
                             ..
@@ -514,9 +516,9 @@ impl ModuleScan {
                             self.direct_calls[t] = self.direct_calls[t].saturating_add(1);
                             if t == fidx {
                                 self.self_calls[fidx] = self.self_calls[fidx].saturating_add(1);
-                            } else if module.funcs[t].body.is_some() {
+                            } else if module.funcs[FuncId::new(t)].body.is_some() {
                                 self.calls_defined[fidx] = true;
-                                if module.funcs[t].linkage == Linkage::Local {
+                                if module.funcs[FuncId::new(t)].linkage == Linkage::Local {
                                     self.refs_local_defined[fidx] = true;
                                 }
                             } else if self.seen_ext_stamp[t] != stamp {
@@ -528,8 +530,8 @@ impl ModuleScan {
                             let t = target.index();
                             self.code_addr_taken[t] = true;
                             if t != fidx {
-                                if module.funcs[t].body.is_some() {
-                                    if module.funcs[t].linkage == Linkage::Local {
+                                if module.funcs[FuncId::new(t)].body.is_some() {
+                                    if module.funcs[FuncId::new(t)].linkage == Linkage::Local {
                                         self.refs_local_defined[fidx] = true;
                                     }
                                 } else if self.seen_ext_stamp[t] != stamp {
@@ -686,7 +688,7 @@ fn classify_func_sym(module: &Module, scan: &ModuleScan, owner: usize, target: F
         }
         return SymKind::ExactFunc(target);
     }
-    if module.funcs[t].body.is_some() {
+    if module.funcs[FuncId::new(t)].body.is_some() {
         return SymKind::ExactFunc(target);
     }
     if !scan.calls_defined[owner] || scan.ext_func_refs[t] == 1 {
@@ -706,7 +708,7 @@ fn classify_data_sym(
     scratch: &mut CanonScratch,
 ) -> SymKind {
     let d = data.index();
-    let dd = &module.datas[d];
+    let dd = &module.datas[DataId::new(d)];
     let remap_ok = (dd.init.is_none() || dd.mutable || (addr_only && !scan.calls_defined[owner]))
         && (!scan.calls_defined[owner] || scan.data_refs[d] == 1);
     if remap_ok {
@@ -727,7 +729,7 @@ fn hash_sym_kind(h: &mut u64, module: &Module, kind: SymKind, sym: SymbolRef) {
         SymKind::RemapExtFunc(slot) => {
             mix(h, 0x303 | (u64::from(slot) << 16));
             if let SymbolRef::Func(f) = sym {
-                let func = &module.funcs[f.index()];
+                let func = &module.funcs[f];
                 hash_sig(h, &func.sig);
                 mix(
                     h,
@@ -746,7 +748,7 @@ fn hash_sym_kind(h: &mut u64, module: &Module, kind: SymKind, sym: SymbolRef) {
         SymKind::RemapData(slot) => {
             mix(h, 0x505 | (u64::from(slot) << 16));
             if let SymbolRef::Data(d) = sym {
-                let dd = &module.datas[d.index()];
+                let dd = &module.datas[d];
                 mix(
                     h,
                     u64::from(dd.init.is_some()) | (u64::from(dd.mutable) << 1) | (u64::from(dd.tls) << 2) | (u64::from(dd.align) << 32),
@@ -771,7 +773,7 @@ fn hash_block_call(h: &mut u64, body: &Body, call: BlockCall, scratch: &CanonScr
 }
 
 fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mut CanonScratch) -> u64 {
-    let func = &module.funcs[fidx];
+    let func = &module.funcs[FuncId::new(fidx)];
     let body = func.body.as_ref().expect("defined function");
     let no_aliases = scratch.prepare(body, module.funcs.len(), module.datas.len());
     let mut h = 0x9e37_79b9_7f4a_7c15u64;
@@ -789,21 +791,21 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mu
         mix(&mut h, u64::from(slot.size) | (u64::from(slot.align) << 32));
     }
     for &block in &body.layout {
-        let bd = &body.blocks[block.index()];
+        let bd = &body.blocks[block];
         mix(
             &mut h,
             u64::from(bd.cold) | (u64::from(bd.catch) << 1) | ((bd.params.len() as u64) << 8) | ((bd.insts.len() as u64) << 32),
         );
         for &p in &bd.params {
-            mix(&mut h, body.values[p.index()].ty as u64);
+            mix(&mut h, body.values[p].ty as u64);
         }
         for &inst in &bd.insts {
             let results = body.inst_results(inst);
             mix(&mut h, results.len() as u64);
             for &r in results {
-                mix(&mut h, body.values[r.index()].ty as u64);
+                mix(&mut h, body.values[r].ty as u64);
             }
-            match body.insts[inst.index()] {
+            match body.insts[inst] {
                 InstData::Iconst { ty, imm } => {
                     mix(&mut h, 1 | ((ty as u64) << 8));
                     mix(&mut h, imm as u64);
@@ -916,7 +918,7 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mu
                         }
                         Callee::Indirect(sig) => {
                             mix(&mut h, 0x99);
-                            hash_sig(&mut h, &module.sigs[sig.index()]);
+                            hash_sig(&mut h, &module.sigs[sig]);
                         }
                     }
                     hash_val_list(&mut h, body, args, scratch, no_aliases);
@@ -1004,7 +1006,7 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mu
                 }
                 InstData::Switch { arg, table } => {
                     mix(&mut h, 27 | (u64::from(scratch.canon_val(body, arg, no_aliases)) << 32));
-                    let jt = &body.jump_tables[table.index()];
+                    let jt = &body.jump_tables[table];
                     mix(&mut h, jt.cases.len() as u64);
                     for &(val, dest) in &jt.cases {
                         mix(&mut h, val as u64);
@@ -1033,7 +1035,7 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mu
                         }
                         Callee::Indirect(sig) => {
                             mix(&mut h, 0x99);
-                            hash_sig(&mut h, &module.sigs[sig.index()]);
+                            hash_sig(&mut h, &module.sigs[sig]);
                         }
                     }
                     hash_val_list(&mut h, body, args, scratch, no_aliases);
@@ -1101,6 +1103,16 @@ fn hash_func_canon(module: &Module, scan: &ModuleScan, fidx: usize, scratch: &mu
                     mix(&mut h, 40 | ((op as u64) << 8));
                     hash_val_list(&mut h, body, args, scratch, no_aliases);
                 }
+                InstData::Kernel { kernel, args } => {
+                    mix(&mut h, 41 | ((kernel as u64) << 8));
+                    hash_val_list(&mut h, body, args, scratch, no_aliases);
+                }
+                InstData::VectorReduce { op, lanes, arg } => {
+                    mix(
+                        &mut h,
+                        42 | ((op as u64) << 8) | ((lanes as u64) << 16) | (u64::from(scratch.canon_val(body, arg, no_aliases)) << 32),
+                    );
+                }
             }
         }
     }
@@ -1148,8 +1160,8 @@ fn bodies_canon_eq(
     s2: &mut CanonScratch,
     remap_out: &mut Vec<(SymbolRef, SymbolRef)>,
 ) -> bool {
-    let f1 = &module.funcs[rep_idx];
-    let f2 = &module.funcs[dup_idx];
+    let f1 = &module.funcs[FuncId::new(rep_idx)];
+    let f2 = &module.funcs[FuncId::new(dup_idx)];
     if f1.cold != f2.cold
         || f1.inline != f2.inline
         || f1.target_features != f2.target_features
@@ -1172,13 +1184,13 @@ fn bodies_canon_eq(
     let mut self_used = false;
 
     for (&blk1, &blk2) in b1.layout.iter().zip(b2.layout.iter()) {
-        let bd1 = &b1.blocks[blk1.index()];
-        let bd2 = &b2.blocks[blk2.index()];
+        let bd1 = &b1.blocks[blk1];
+        let bd2 = &b2.blocks[blk2];
         if bd1.cold != bd2.cold || bd1.catch != bd2.catch || bd1.params.len() != bd2.params.len() || bd1.insts.len() != bd2.insts.len() {
             return false;
         }
         for (&p1, &p2) in bd1.params.iter().zip(bd2.params.iter()) {
-            if b1.values[p1.index()].ty != b2.values[p2.index()].ty {
+            if b1.values[p1].ty != b2.values[p2].ty {
                 return false;
             }
         }
@@ -1189,11 +1201,11 @@ fn bodies_canon_eq(
                 return false;
             }
             for (&rv1, &rv2) in r1.iter().zip(r2.iter()) {
-                if b1.values[rv1.index()].ty != b2.values[rv2.index()].ty {
+                if b1.values[rv1].ty != b2.values[rv2].ty {
                     return false;
                 }
             }
-            let eq = match (b1.insts[i1.index()], b2.insts[i2.index()]) {
+            let eq = match (b1.insts[i1], b2.insts[i2]) {
                 (InstData::Iconst { ty: t1, imm: v1 }, InstData::Iconst { ty: t2, imm: v2 }) => t1 == t2 && v1 == v2,
                 (InstData::Fconst { ty: t1, bits: v1 }, InstData::Fconst { ty: t2, bits: v2 }) => t1 == t2 && v1 == v2,
                 (InstData::Unary { op: o1, arg: a1 }, InstData::Unary { op: o2, arg: a2 }) => {
@@ -1268,7 +1280,7 @@ fn bodies_canon_eq(
                     } else {
                         k1 == k2
                             && match k1 {
-                                SymKind::RemapExtFunc(_) => ext_func_compat(&module.funcs[fn1.index()], &module.funcs[fn2.index()]),
+                                SymKind::RemapExtFunc(_) => ext_func_compat(&module.funcs[fn1], &module.funcs[fn2]),
                                 _ => true,
                             }
                     }
@@ -1284,8 +1296,8 @@ fn bodies_canon_eq(
                         k1 == k2
                             && match k1 {
                                 SymKind::RemapData(_) => {
-                                    let dd1 = &module.datas[d1.index()];
-                                    let dd2 = &module.datas[d2.index()];
+                                    let dd1 = &module.datas[d1];
+                                    let dd2 = &module.datas[d2];
                                     dd1.init.is_some() == dd2.init.is_some()
                                         && dd1.mutable == dd2.mutable
                                         && dd1.tls == dd2.tls
@@ -1303,8 +1315,8 @@ fn bodies_canon_eq(
                     k1 == k2
                         && match k1 {
                             SymKind::RemapData(_) => {
-                                let dd1 = &module.datas[d1.index()];
-                                let dd2 = &module.datas[d2.index()];
+                                let dd1 = &module.datas[d1];
+                                let dd2 = &module.datas[d2];
                                 dd1.init.is_some() == dd2.init.is_some()
                                     && dd1.mutable == dd2.mutable
                                     && dd1.tls == dd2.tls
@@ -1325,12 +1337,12 @@ fn bodies_canon_eq(
                             } else {
                                 k1 == k2
                                     && match k1 {
-                                        SymKind::RemapExtFunc(_) => ext_func_compat(&module.funcs[fn1.index()], &module.funcs[fn2.index()]),
+                                        SymKind::RemapExtFunc(_) => ext_func_compat(&module.funcs[fn1], &module.funcs[fn2]),
                                         _ => true,
                                     }
                             }
                         }
-                        (Callee::Indirect(sg1), Callee::Indirect(sg2)) => module.sigs[sg1.index()] == module.sigs[sg2.index()],
+                        (Callee::Indirect(sg1), Callee::Indirect(sg2)) => module.sigs[sg1] == module.sigs[sg2],
                         _ => false,
                     };
                     callee_eq && match_val_lists(b1, a1, s1, na1, b2, a2, s2, na2)
@@ -1422,8 +1434,8 @@ fn bodies_canon_eq(
                     if s1.canon_val(b1, a1, na1) != s2.canon_val(b2, a2, na2) {
                         false
                     } else {
-                        let jt1 = &b1.jump_tables[t1.index()];
-                        let jt2 = &b2.jump_tables[t2.index()];
+                        let jt1 = &b1.jump_tables[t1];
+                        let jt2 = &b2.jump_tables[t2];
                         jt1.cases.len() == jt2.cases.len()
                             && match_block_calls(b1, jt1.default, s1, na1, b2, jt2.default, s2, na2)
                             && jt1
@@ -1459,12 +1471,12 @@ fn bodies_canon_eq(
                             } else {
                                 k1 == k2
                                     && match k1 {
-                                        SymKind::RemapExtFunc(_) => ext_func_compat(&module.funcs[fn1.index()], &module.funcs[fn2.index()]),
+                                        SymKind::RemapExtFunc(_) => ext_func_compat(&module.funcs[fn1], &module.funcs[fn2]),
                                         _ => true,
                                     }
                             }
                         }
-                        (Callee::Indirect(sg1), Callee::Indirect(sg2)) => module.sigs[sg1.index()] == module.sigs[sg2.index()],
+                        (Callee::Indirect(sg1), Callee::Indirect(sg2)) => module.sigs[sg1] == module.sigs[sg2],
                         _ => false,
                     };
                     callee_eq
@@ -1547,6 +1559,18 @@ fn bodies_canon_eq(
                     l1 == l2 && s1.canon_val(b1, a1, na1) == s2.canon_val(b2, a2, na2)
                 }
                 (
+                    InstData::VectorReduce {
+                        op: o1,
+                        lanes: l1,
+                        arg: a1,
+                    },
+                    InstData::VectorReduce {
+                        op: o2,
+                        lanes: l2,
+                        arg: a2,
+                    },
+                ) => o1 == o2 && l1 == l2 && s1.canon_val(b1, a1, na1) == s2.canon_val(b2, a2, na2),
+                (
                     InstData::X86 {
                         op: o1,
                         imm: im1,
@@ -1560,6 +1584,9 @@ fn bodies_canon_eq(
                 ) => o1 == o2 && im1 == im2 && match_val_lists(b1, a1, s1, na1, b2, a2, s2, na2),
                 (InstData::Arm { op: o1, args: a1 }, InstData::Arm { op: o2, args: a2 }) => {
                     o1 == o2 && match_val_lists(b1, a1, s1, na1, b2, a2, s2, na2)
+                }
+                (InstData::Kernel { kernel: k1, args: a1 }, InstData::Kernel { kernel: k2, args: a2 }) => {
+                    k1 == k2 && match_val_lists(b1, a1, s1, na1, b2, a2, s2, na2)
                 }
                 _ => false,
             };
@@ -1681,14 +1708,14 @@ fn dedup_before_opt_with(module: &mut Module, scratch: &mut DedupScratch) -> Pre
             });
         } else {
             remaps.truncate(remap_start as usize);
-            if module.funcs[idx].linkage != Linkage::Local {
+            if module.funcs[FuncId::new(idx)].linkage != Linkage::Local {
                 table.insert_fifo(idx as u32, h);
             }
         }
     }
 
     for entry in &skipped {
-        module.funcs[entry.dup as usize].body = None;
+        module.funcs[FuncId(entry.dup)].body = None;
     }
 
     PreOptDedupPlan { skipped, remaps }
@@ -1744,12 +1771,12 @@ pub(crate) fn restore_after_opt(module: &mut Module, plan: PreOptDedupPlan) {
         return;
     }
     for entry in &plan.skipped {
-        let Some(rep_body) = module.funcs[entry.rep as usize].body.as_ref() else {
+        let Some(rep_body) = module.funcs[FuncId(entry.rep)].body.as_ref() else {
             continue;
         };
         let mut cloned = rep_body.clone();
         let remaps = &plan.remaps[entry.remap_start as usize..entry.remap_end as usize];
         remap_body(&mut cloned, remaps);
-        module.funcs[entry.dup as usize].body = Some(cloned);
+        module.funcs[FuncId(entry.dup)].body = Some(cloned);
     }
 }

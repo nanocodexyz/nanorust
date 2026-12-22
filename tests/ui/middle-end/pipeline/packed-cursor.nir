@@ -1,0 +1,70 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "advance"
+; CHECK-NOT: brif
+; CHECK: iconst.i64 4096
+; CHECK-NEXT: iadd.i64 v0, {{v[0-9]+}}
+; CHECK-NEXT: return
+; CHECK-LABEL: func f1 "advance_wrapping"
+; CHECK: brif
+; CHECK: iconst.i64 2
+; CHECK-NEXT: return
+; CHECK-LABEL: func f2 "advance_select"
+; CHECK-NOT: select
+; CHECK: iconst.i64 4097
+; CHECK-NEXT: iadd.i64 v0, {{v[0-9]+}}
+; CHECK-NEXT: return
+func f0 "advance" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i32 11
+    v2 = ushr.i64 v0, v1
+    v3 = bitcast.ptr v2
+    v4 = iconst.ptr 2
+    v5 = iadd.ptr v3, v4
+    brif v5, block1, block2
+block1:
+    v6 = bitcast.i64 v5
+    v7 = isub.i64 v6, v2
+    v8 = ishl.i64 v7, v1
+    v9 = iadd.i64 v0, v8
+    return v9
+block2:
+    v10 = iconst.i64 2047
+    v11 = band.i64 v0, v10
+    return v11
+}
+func f1 "advance_wrapping" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = bitcast.ptr v0
+    v2 = iconst.ptr 2
+    v3 = iadd.ptr v1, v2
+    brif v3, block1, block2
+block1:
+    v4 = bitcast.i64 v3
+    v5 = isub.i64 v4, v0
+    return v5
+block2:
+    v6 = iconst.i64 7
+    return v6
+}
+func f2 "advance_select" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v11: i64):
+    v12 = iconst.i64 3
+    v13 = icmp uge v11, v12
+    brif v13, block1, block2
+block1:
+    v1 = iconst.i32 11
+    v2 = ushr.i64 v0, v1
+    v3 = bitcast.ptr v2
+    v4 = iconst.ptr 2
+    v5 = iadd.ptr v3, v4
+    v6 = iconst.i64 4097
+    v7 = iadd.i64 v0, v6
+    v8 = iconst.i64 2047
+    v9 = band.i64 v0, v8
+    v10 = select.i64 v5, v7, v9
+    return v10
+block2:
+    return v11
+}

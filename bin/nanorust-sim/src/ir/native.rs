@@ -30,16 +30,28 @@ pub fn aarch64_available() -> bool {
     })
 }
 
+pub fn host() -> Target {
+    if cfg!(target_os = "macos") {
+        Target::Aarch64Darwin
+    } else if cfg!(target_arch = "aarch64") {
+        Target::Aarch64Linux
+    } else {
+        Target::X86_64Linux
+    }
+}
+
 pub fn targets() -> Vec<Target> {
-    let mut targets = vec![Target::X86_64Linux];
-    if aarch64_available() {
+    let mut targets = vec![host()];
+    if host() != Target::Aarch64Linux && aarch64_available() {
         targets.push(Target::Aarch64Linux);
     }
     targets
 }
 
 pub fn compile_for(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<u8>, NativeError> {
-    match compile_module(module, target, opt) {
+    let mut module = module.clone();
+    nanorust_kernel_bodies::add_used(&mut module);
+    match compile_module(&module, target, opt) {
         Ok(bytes) => Ok(bytes),
         Err(BackendError::Unsupported { what, .. }) => Err(NativeError::Unsupported(what)),
         Err(error) => Err(NativeError::Failed(error.to_string())),
@@ -51,8 +63,10 @@ pub fn compile_merged(module: &Module, target: Target) -> Result<Vec<u8>, Native
         BackendError::Unsupported { what, .. } => NativeError::Unsupported(what),
         error => NativeError::Failed(error.to_string()),
     };
-    let compiled = nanorust_backend::generate_functions_threads(module, target, OptLevel::None, 1).map_err(fail)?;
-    nanorust_backend::write_object_sections(module, target, &compiled, &std::collections::BTreeMap::new(), true).map_err(fail)
+    let mut module = module.clone();
+    nanorust_kernel_bodies::add_used(&mut module);
+    let compiled = nanorust_backend::generate_functions_threads(&module, target, OptLevel::None, 1).map_err(fail)?;
+    nanorust_backend::write_object_sections(&module, target, &compiled, &std::collections::BTreeMap::new(), true).map_err(fail)
 }
 
 fn c_type(ty: Type) -> &'static str {
@@ -114,7 +128,7 @@ pub fn run_on(
     object: &[u8],
     calls: &[(String, Vec<u128>)],
 ) -> Result<(Outcome, Vec<u128>), NativeError> {
-    let emulated = target == Target::Aarch64Linux;
+    let emulated = target != host();
     std::fs::create_dir_all(dir).map_err(|error| NativeError::Failed(format!("mkdir: {error}")))?;
     std::fs::write(dir.join("module.o"), object).map_err(|error| NativeError::Failed(format!("write: {error}")))?;
     std::fs::write(dir.join("harness.c"), harness_source(module, calls)).map_err(|error| NativeError::Failed(format!("write: {error}")))?;

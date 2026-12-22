@@ -8,4 +8,5 @@ license.workspace = true
 name = "nanorust_link"
 
 [dependencies]
+nanorust-index = { path = "../index" }
 nanorust-sim-core = { path = "../sim-core" }

@@ -1,0 +1,35 @@
+; RUN: %nanorust-ir opt --pass fold "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "same_base"
+; CHECK-NOT: icmp
+; CHECK: v9 = iconst.i8 1
+; CHECK-NEXT: v10 = iconst.i8 1
+; CHECK-NEXT: v11 = iconst.i8 0
+; CHECK-NEXT: return v9, v10, v11
+
+; CHECK-LABEL: func f1 "different_base"
+; CHECK: v5 = icmp eq v3, v4
+func f0 "same_base" export default c (ptr) -> (i8, i8, i8) {
+block0(v0: ptr):
+    v1 = iconst.ptr 5
+    v2 = iadd.ptr v0, v1
+    v3 = iconst.ptr 16
+    v4 = iadd.ptr v2, v3
+    v5 = iconst.ptr 21
+    v6 = iadd.ptr v0, v5
+    v7 = bitcast.i64 v6
+    v8 = bitcast.i64 v4
+    v9 = icmp eq v7, v8
+    v10 = icmp ne v2, v6
+    v11 = icmp eq v2, v6
+    return v9, v10, v11
+}
+func f1 "different_base" export default c (ptr, ptr) -> (i8) {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.ptr 8
+    v3 = iadd.ptr v0, v2
+    v4 = iadd.ptr v1, v2
+    v5 = icmp eq v3, v4
+    return v5
+}

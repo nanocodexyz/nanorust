@@ -3504,7 +3504,7 @@ impl<'a> Lower<'a> {
 
             match built? {
                 Some(()) => {
-                    self.module.funcs[thunk_id.index()].body = Some(finished_b.finish());
+                    self.module.funcs[thunk_id].body = Some(finished_b.finish());
                 }
                 None => return Ok(None),
             }
@@ -3558,7 +3558,7 @@ impl<'a> Lower<'a> {
             let res = self.b.call_indirect(call_sig, fn_ptr, &[data_ptr, ps[1]], &[ret_ir])[0];
             self.b.ret(&[res]);
             let finished_b = std::mem::replace(&mut self.b, saved_b);
-            self.module.funcs[thunk_id.index()].body = Some(finished_b.finish());
+            self.module.funcs[thunk_id].body = Some(finished_b.finish());
         }
         Ok(Some(self.b.func_addr(thunk_id)))
     }

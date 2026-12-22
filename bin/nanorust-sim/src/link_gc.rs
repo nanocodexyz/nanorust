@@ -54,8 +54,7 @@ fn build_gc_icf_module(seed: u64) -> Module {
     let sig = Signature::new(&[Type::I64], &[Type::I64]);
     let sig_id = module.add_sig(sig.clone());
 
-    let d_x = DataId::new(module.datas.len());
-    module.datas.push(Data {
+    let d_x = module.datas.push(Data {
         name: "icf_data_x".to_string(),
         linkage: Linkage::Local,
         visibility: Visibility::Default,
@@ -68,8 +67,7 @@ fn build_gc_icf_module(seed: u64) -> Module {
             relocs: Vec::new(),
         }),
     });
-    let d_y = DataId::new(module.datas.len());
-    module.datas.push(Data {
+    let d_y = module.datas.push(Data {
         name: "icf_data_y".to_string(),
         linkage: Linkage::Local,
         visibility: Visibility::Default,
@@ -93,8 +91,7 @@ fn build_gc_icf_module(seed: u64) -> Module {
     let f_icf_reloc_b = FuncId::new(7);
     let f_live_bridge = FuncId::new(8);
 
-    let d_live_tbl_2 = DataId::new(module.datas.len());
-    module.datas.push(Data {
+    let d_live_tbl_2 = module.datas.push(Data {
         name: "gc_live_tbl_2".to_string(),
         linkage: Linkage::Local,
         visibility: Visibility::Default,
@@ -111,8 +108,7 @@ fn build_gc_icf_module(seed: u64) -> Module {
             }],
         }),
     });
-    let d_live_tbl_1 = DataId::new(module.datas.len());
-    module.datas.push(Data {
+    let d_live_tbl_1 = module.datas.push(Data {
         name: "gc_live_tbl_1".to_string(),
         linkage: Linkage::Local,
         visibility: Visibility::Default,
@@ -129,8 +125,7 @@ fn build_gc_icf_module(seed: u64) -> Module {
             }],
         }),
     });
-    let d_dead_tbl = DataId::new(module.datas.len());
-    module.datas.push(Data {
+    let d_dead_tbl = module.datas.push(Data {
         name: "gc_dead_tbl".to_string(),
         linkage: Linkage::Local,
         visibility: Visibility::Default,

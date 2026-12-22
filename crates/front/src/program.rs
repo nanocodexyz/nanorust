@@ -6,6 +6,7 @@ use crate::ty::{K, Ty, Tys};
 use crate::world::{AdtRepr, DefKind, Encoding, ImplsBySelfIndex, Layout, NONE, Pass, Prim, Repr, Scalar, WorkerWorldDelta, World};
 use crate::{Error, R};
 use nanorust_export::{Builder as ExportBuilder, S as ExportSection, schema};
+use nanorust_index::{IndexSlice, IndexVec};
 use nanorust_ir::{
     Body, Callee, DataId, DataInit, FastMap, FastSet, FuncId, InstData, Linkage, Module, SigId, Signature, SymbolRef, Visibility,
 };
@@ -709,7 +710,7 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
         match result {
             Ok(body) => {
                 let func = ctx.fns[&t.def].func;
-                module.funcs[func.index()].body = Some(body);
+                module.funcs[func].body = Some(body);
                 outcomes.push(Outcome {
                     def: t.def,
                     result: Ok(()),
@@ -717,7 +718,7 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
             }
             Err(error) => {
                 if let Some(abi) = ctx.fns.get(&t.def) {
-                    module.funcs[abi.func.index()].linkage = Linkage::Import;
+                    module.funcs[abi.func].linkage = Linkage::Import;
                 }
                 outcomes.push(Outcome {
                     def: t.def,
@@ -737,8 +738,8 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
         let file = items.def_file[&def];
         let src = items.files[file as usize].src();
         if let Ok(body) = Lower::instance(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst).and_then(|l| l.lower_fn()) {
-            module.funcs[abi.func.index()].linkage = Linkage::Export;
-            module.funcs[abi.func.index()].body = Some(body);
+            module.funcs[abi.func].linkage = Linkage::Export;
+            module.funcs[abi.func].body = Some(body);
         }
     }
     let lower_ns = clock() - start;
@@ -1538,7 +1539,7 @@ pub fn verify_and_prune_cold_program(built: &mut ColdProgram, crate_name: &str, 
     let mut verify_errors: Vec<(usize, String)> = Vec::new();
     for (idx, &(func, _, _)) in to_verify.iter().enumerate() {
         if func.index() < built.module.funcs.len()
-            && built.module.funcs[func.index()].body.is_some()
+            && built.module.funcs[func].body.is_some()
             && let Err(error) = if strict {
                 nanorust_ir::verify_function_scratch(&built.module, func, &mut scratch)
             } else {
@@ -1554,8 +1555,8 @@ pub fn verify_and_prune_cold_program(built: &mut ColdProgram, crate_name: &str, 
     }
     for (idx, msg) in verify_errors {
         let (func, id, kind) = to_verify[idx];
-        built.module.funcs[func.index()].body = None;
-        built.module.funcs[func.index()].linkage = Linkage::Import;
+        built.module.funcs[func].body = None;
+        built.module.funcs[func].linkage = Linkage::Import;
         if kind == 0 {
             built.lowered = built.lowered.saturating_sub(1);
         } else if kind == 1 {
@@ -3016,11 +3017,11 @@ fn lower_and_finish_impl(
             );
             match l.lower_fn_with_scratch(&mut lower_scratch) {
                 Ok(body) => {
-                    module.funcs[abi.func.index()].body = Some(body);
+                    module.funcs[abi.func].body = Some(body);
                     to_verify.push((abi.func, def, 0));
                 }
                 Err(error) => {
-                    module.funcs[abi.func.index()].linkage = Linkage::Import;
+                    module.funcs[abi.func].linkage = Linkage::Import;
                     refused.push((world.path(def), error));
                     return Ok((
                         ColdProgram {
@@ -3153,7 +3154,7 @@ fn lower_and_finish_impl(
                 };
                 let file = items.def_file[&def];
                 let src = items.files[file as usize].src();
-                let sym = sess.w_module.funcs[abi.func.index()].name.clone();
+                let sym = sess.w_module.funcs[abi.func].name.clone();
                 let l = Lower::instance_with_scratch(
                     &mut sess.w_world,
                     src,
@@ -3240,11 +3241,11 @@ fn lower_and_finish_impl(
             );
             match l.lower_fn_with_scratch(&mut lower_scratch) {
                 Ok(body) => {
-                    module.funcs[abi.func.index()].body = Some(body);
+                    module.funcs[abi.func].body = Some(body);
                     to_verify.push((abi.func, def, 0));
                 }
                 Err(error) => {
-                    module.funcs[abi.func.index()].linkage = Linkage::Import;
+                    module.funcs[abi.func].linkage = Linkage::Import;
                     if strict {
                         panic_strict(
                             &crate_name_for_diag,
@@ -3288,7 +3289,7 @@ fn lower_and_finish_impl(
         while cursor < ctx.mono_queue.len() {
             let (def, subst, abi) = ctx.mono_queue[cursor].clone();
             cursor += 1;
-            let sym = module.funcs[abi.func.index()].name.clone();
+            let sym = module.funcs[abi.func].name.clone();
             wave_items.push((def, subst, abi, sym));
         }
         wave_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
@@ -3373,16 +3374,16 @@ fn lower_and_finish_impl(
                 let l = Lower::instance_with_scratch(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst, &mut seq_scratch);
                 match l.lower_fn_with_scratch(&mut seq_scratch) {
                     Ok(body) => {
-                        module.funcs[abi.func.index()].linkage = if def < local_defs_end && !world.ext.def_src.contains_key(&def) {
+                        module.funcs[abi.func].linkage = if def < local_defs_end && !world.ext.def_src.contains_key(&def) {
                             Linkage::Export
                         } else {
                             Linkage::Local
                         };
-                        module.funcs[abi.func.index()].body = Some(body);
+                        module.funcs[abi.func].body = Some(body);
                         to_verify.push((abi.func, def, 1));
                     }
                     Err(error) => {
-                        module.funcs[abi.func.index()].linkage = Linkage::Import;
+                        module.funcs[abi.func].linkage = Linkage::Import;
                         if strict {
                             panic_strict(
                                 &crate_name_for_diag,
@@ -3422,8 +3423,8 @@ fn lower_and_finish_impl(
                 .collect();
             cl_entries.sort_by_key(|(id, _, abi)| (*id, abi.func.index()));
             for (cid, key_ty, abi) in cl_entries {
-                let sym = module.funcs[abi.func.index()].name.clone();
-                if module.funcs[abi.func.index()].body.is_some() {
+                let sym = module.funcs[abi.func].name.clone();
+                if module.funcs[abi.func].body.is_some() {
                     merged_closures.entry(sym.clone()).or_insert(abi.func);
                     pending_closures.push(ClosureSeed {
                         closure_id: cid,
@@ -3509,7 +3510,7 @@ fn lower_and_finish_impl(
                 items.pending = complex_batch.clone();
                 let _ = lower_signatures(&mut world, &mut items);
                 for (sd, _) in complex_batch {
-                    wave_fn_sigs.push((sd, world.def_ty[sd as usize], world.def_has_self[sd as usize]));
+                    wave_fn_sigs.push((sd, world.def_ty[sd as usize], world.def_has_self.contains(sd)));
                 }
             }
             if !plain_batch.is_empty() {
@@ -3521,7 +3522,7 @@ fn lower_and_finish_impl(
                 }
                 parallel_lower_fn_sigs(&mut world, &mut items, &plain_batch, worker_cap, pool_lock, impls_index.as_ref());
                 for (sd, _) in plain_batch {
-                    wave_fn_sigs.push((sd, world.def_ty[sd as usize], world.def_has_self[sd as usize]));
+                    wave_fn_sigs.push((sd, world.def_ty[sd as usize], world.def_has_self.contains(sd)));
                 }
             }
         }
@@ -4132,8 +4133,8 @@ fn lower_and_finish_impl(
     let mut closure_ab: Vec<(u32, FuncId)> = ctx.closure_fns.iter().map(|((id, _), abi)| (*id, abi.func)).collect();
     closure_ab.sort_by_key(|(id, fid)| (*id, fid.index()));
     for (cid, fid) in closure_ab {
-        let sym = &module.funcs[fid.index()].name;
-        if module.funcs[fid.index()].body.is_some() && !merged_closures.contains_key(sym) {
+        let sym = &module.funcs[fid].name;
+        if module.funcs[fid].body.is_some() && !merged_closures.contains_key(sym) {
             to_verify.push((fid, cid, 2));
         }
     }
@@ -4183,7 +4184,7 @@ fn lower_and_finish_impl(
             let mut order: Vec<(usize, usize)> = to_verify
                 .iter()
                 .enumerate()
-                .map(|(idx, &(func, _, _))| (idx, module.funcs[func.index()].body.as_ref().map_or(0, |b| b.insts.len())))
+                .map(|(idx, &(func, _, _))| (idx, module.funcs[func].body.as_ref().map_or(0, |b| b.insts.len())))
                 .collect();
             order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let next = AtomicUsize::new(0);
@@ -4225,8 +4226,8 @@ fn lower_and_finish_impl(
         for (idx, msg) in verify_errors {
             failed_verify[idx] = true;
             let (func, id, kind) = to_verify[idx];
-            module.funcs[func.index()].body = None;
-            module.funcs[func.index()].linkage = Linkage::Import;
+            module.funcs[func].body = None;
+            module.funcs[func].linkage = Linkage::Import;
             let label = if kind == 2 {
                 let parent = world.closures[id as usize].parent_def;
                 format!("{}::__closure_{id}", world.path(parent))
@@ -4463,7 +4464,7 @@ fn sync_lower_worker_session(sess: &mut LowerWorkerSession, wave_updates: &[Lowe
                 let w_ty = sess.w_world.translate_ty_from_delta(main_delta, sty, &mut ty_memo);
                 if (sdef as usize) < sess.w_world.def_ty.len() {
                     sess.w_world.def_ty[sdef as usize] = w_ty;
-                    sess.w_world.def_has_self[sdef as usize] = has_self;
+                    sess.w_world.def_has_self.set(sdef, has_self);
                 }
             }
             for raw_info in new_world_closures {
@@ -5234,7 +5235,7 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
                         if idx >= func_count {
                             break;
                         }
-                        if let Some(body) = &funcs_ref[idx].body {
+                        if let Some(body) = &funcs_ref.raw[idx].body {
                             local_used[idx] = 1;
                             let start = local_pool.len() as u32;
                             let fstart = local_fpool.len() as u32;
@@ -5305,7 +5306,12 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
             }
         }
         let mut func_order: Vec<usize> = (0..func_count).filter(|&i| used_func[i]).collect();
-        func_order.sort_by(|&a, &b| module.funcs[a].name.cmp(&module.funcs[b].name).then_with(|| a.cmp(&b)));
+        func_order.sort_by(|&a, &b| {
+            module.funcs[FuncId::new(a)]
+                .name
+                .cmp(&module.funcs[FuncId::new(b)].name)
+                .then_with(|| a.cmp(&b))
+        });
         let mut fmap = vec![FuncId::new(0); func_count];
         for (new_idx, &old_idx) in func_order.iter().enumerate() {
             fmap[old_idx] = FuncId::new(new_idx);
@@ -5326,6 +5332,7 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
             let chunk = module.funcs.len().div_ceil(remap_workers);
             let mut chunks: Vec<(usize, &mut [nanorust_ir::Function])> = module
                 .funcs
+                .raw
                 .chunks_mut(chunk)
                 .enumerate()
                 .map(|(ci, slice)| (ci * chunk, slice))
@@ -5341,7 +5348,7 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
                     }
                     if let Some(body) = &mut func.body {
                         for &ii in &fn_pool_ref[rs as usize..re as usize] {
-                            match &mut body.insts[ii as usize] {
+                            match &mut body.insts.raw[ii as usize] {
                                 InstData::FuncAddr { func } => *func = fmap_ref[func.index()],
                                 InstData::Call {
                                     callee: Callee::Direct(func),
@@ -5369,7 +5376,7 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
                 }
                 if let Some(body) = &mut func.body {
                     for &ii in &fn_ref_pool[rs as usize..re as usize] {
-                        match &mut body.insts[ii as usize] {
+                        match &mut body.insts.raw[ii as usize] {
                             InstData::FuncAddr { func } => *func = fmap[func.index()],
                             InstData::Call {
                                 callee: Callee::Direct(func),
@@ -5626,7 +5633,7 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
         }
         if let Some(body) = &mut func.body {
             for &ii in &ref_pool[rs as usize..re as usize] {
-                match &mut body.insts[ii as usize] {
+                match &mut body.insts.raw[ii as usize] {
                     InstData::Call {
                         callee: Callee::Indirect(sig),
                         ..
@@ -5643,10 +5650,10 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
                         let new_sig = if let Some(mapped) = sig_map[old_idx] {
                             mapped
                         } else {
-                            let id = if let Some(&existing) = sig_dedup.get(&old_sigs[old_idx]) {
+                            let id = if let Some(&existing) = sig_dedup.get(&old_sigs.raw[old_idx]) {
                                 existing
                             } else {
-                                let s = old_sigs[old_idx].clone();
+                                let s = old_sigs[SigId::new(old_idx)].clone();
                                 let id = SigId::new(new_sigs.len());
                                 new_sigs.push(s.clone());
                                 sig_dedup.insert(s, id);
@@ -5704,8 +5711,8 @@ fn canonicalize_module_with_map(module: &mut Module) -> Option<Vec<FuncId>> {
         );
     }
 
-    module.sigs = new_sigs;
-    module.datas = new_datas;
+    module.sigs = IndexVec::from_raw(new_sigs);
+    module.datas = IndexVec::from_raw(new_datas);
     func_map
 }
 
@@ -5761,9 +5768,9 @@ struct WorkerWaveDelta {
 }
 
 struct WorkerIdMap {
-    func_map: Vec<FuncId>,
-    data_map: Vec<DataId>,
-    sig_map: Vec<SigId>,
+    func_map: IndexVec<FuncId, FuncId>,
+    data_map: IndexVec<DataId, DataId>,
+    sig_map: IndexVec<SigId, SigId>,
     world_delta: WorkerWorldDelta,
     ty_memo: Vec<Ty>,
 }
@@ -5771,9 +5778,9 @@ struct WorkerIdMap {
 impl WorkerIdMap {
     fn new(base_tys: u32, base_defs: u32, base_dyns: u32, base_syms: u32) -> Self {
         Self {
-            func_map: Vec::new(),
-            data_map: Vec::new(),
-            sig_map: Vec::new(),
+            func_map: IndexVec::new(),
+            data_map: IndexVec::new(),
+            sig_map: IndexVec::new(),
             world_delta: WorkerWorldDelta::empty(base_tys, base_defs, base_dyns, base_syms),
             ty_memo: Vec::new(),
         }
@@ -5789,8 +5796,8 @@ struct ModuleMergeState {
 impl ModuleMergeState {
     fn from_module(module: &Module) -> ModuleMergeState {
         let mut func_by_name = FastMap::default();
-        for (i, f) in module.funcs.iter().enumerate() {
-            func_by_name.insert(f.name.clone(), FuncId::new(i));
+        for (i, f) in module.funcs.iter_enumerated() {
+            func_by_name.insert(f.name.clone(), i);
         }
         let mut data_by_name = FastMap::default();
         let mut const_data: FastMap<u64, Vec<DataId>> = FastMap::default();
@@ -5818,7 +5825,7 @@ impl ModuleMergeState {
     fn find_const_data(&self, module: &Module, align: u32, bytes: &[u8], hash: u64) -> Option<DataId> {
         let bucket = self.const_data.get(&hash)?;
         for &id in bucket {
-            let existing = &module.datas[id.index()];
+            let existing = &module.datas[id];
             if existing.align == align
                 && let Some(DataInit::Bytes { bytes: eb, relocs }) = &existing.init
                 && relocs.is_empty()
@@ -5837,7 +5844,7 @@ fn build_decl_template(ctx: &Ctx, module: &Module) -> Vec<DeclTemplateEntry> {
         .iter()
         .map(|(&def, abi)| DeclTemplateEntry {
             def,
-            symbol: module.funcs[abi.func.index()].name.clone(),
+            symbol: module.func(abi.func).name.clone(),
             abi: std::sync::Arc::clone(abi),
         })
         .collect();
@@ -5897,15 +5904,15 @@ fn collect_worker_wave_delta(sess: &mut LowerWorkerSession, results: Vec<WorkerJ
     let prev_mono = &mut sess.prev_mono;
     let seen_closures = &mut sess.seen_closures;
     let prev_unresolved = &mut sess.prev_unresolved;
-    let new_sigs = module.sigs[*prev_sigs..].to_vec();
+    let new_sigs = module.sigs.raw[*prev_sigs..].to_vec();
     *prev_sigs = module.sigs.len();
-    let new_funcs: Vec<(String, Signature, Visibility)> = module.funcs[*prev_funcs..]
+    let new_funcs: Vec<(String, Signature, Visibility)> = module.funcs.raw[*prev_funcs..]
         .iter()
         .map(|f| (f.name.clone(), f.sig.clone(), f.visibility))
         .collect();
     *prev_funcs = module.funcs.len();
     let mut new_datas = Vec::with_capacity(module.datas.len() - *prev_datas);
-    for d in &mut module.datas[*prev_datas..] {
+    for d in &mut module.datas.raw[*prev_datas..] {
         new_datas.push(nanorust_ir::Data {
             name: d.name.clone(),
             linkage: d.linkage,
@@ -5928,12 +5935,12 @@ fn collect_worker_wave_delta(sess: &mut LowerWorkerSession, results: Vec<WorkerJ
             .collect();
         cl_entries.sort_by_key(|(id, _, abi)| (*id, abi.func.index()));
         for (cid, key_ty, abi) in cl_entries {
-            let sym = module.funcs[abi.func.index()].name.clone();
+            let sym = module.funcs[abi.func].name.clone();
             if seen_closures.contains_key(&sym) {
                 continue;
             }
-            let linkage = module.funcs[abi.func.index()].linkage;
-            if let Some(body) = module.funcs[abi.func.index()].body.take() {
+            let linkage = module.funcs[abi.func].linkage;
+            if let Some(body) = module.funcs[abi.func].body.take() {
                 seen_closures.insert(sym.clone(), ());
                 closures.push(WorkerClosureEmission {
                     closure_id: cid,
@@ -5964,7 +5971,7 @@ fn collect_worker_wave_delta(sess: &mut LowerWorkerSession, results: Vec<WorkerJ
 
     let mut mono_reqs: Vec<WorkerMonoReq> = Vec::with_capacity(ctx.mono_queue.len() - *prev_mono);
     for (def, subst, abi) in &ctx.mono_queue[*prev_mono..] {
-        let symbol = module.funcs[abi.func.index()].name.clone();
+        let symbol = module.func(abi.func).name.clone();
         mono_reqs.push(WorkerMonoReq {
             def: *def,
             subst: subst.clone(),
@@ -6012,14 +6019,19 @@ fn collect_worker_wave_delta(sess: &mut LowerWorkerSession, results: Vec<WorkerJ
     }
 }
 
-fn remap_body_ids(body: &mut Body, func_map: &[FuncId], data_map: &[DataId], sig_map: &[SigId]) {
+fn remap_body_ids(
+    body: &mut Body,
+    func_map: &IndexSlice<FuncId, FuncId>,
+    data_map: &IndexSlice<DataId, DataId>,
+    sig_map: &IndexSlice<SigId, SigId>,
+) {
     for inst in &mut body.insts {
         match inst {
-            InstData::FuncAddr { func } => *func = func_map[func.index()],
-            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = data_map[data.index()],
+            InstData::FuncAddr { func } => *func = func_map[*func],
+            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = data_map[*data],
             InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
-                Callee::Direct(func) => *func = func_map[func.index()],
-                Callee::Indirect(sig) => *sig = sig_map[sig.index()],
+                Callee::Direct(func) => *func = func_map[*func],
+                Callee::Indirect(sig) => *sig = sig_map[*sig],
             },
             _ => {}
         }
@@ -6059,7 +6071,7 @@ fn merge_wave_deltas(
             .entry(wd.instance_id)
             .or_insert_with(|| WorkerIdMap::new(snap_base.0, snap_base.1, snap_base.2, snap_base.3));
         if let Some(init_fmap) = wd.initial_func_map.take() {
-            maps.func_map = init_fmap;
+            maps.func_map = IndexVec::from_raw(init_fmap);
         }
         if let Some(slice) = wd.delta_slice.take() {
             maps.world_delta.append(slice);
@@ -6120,17 +6132,17 @@ fn merge_wave_deltas(
             new_datas.push(did);
         }
         for did in new_datas {
-            match &mut module.datas[did.index()].init {
+            match &mut module.datas[did].init {
                 Some(DataInit::Bytes { relocs, .. }) => {
                     for reloc in relocs {
                         reloc.target = match reloc.target {
-                            SymbolRef::Func(fid) => SymbolRef::Func(maps.func_map[fid.index()]),
-                            SymbolRef::Data(d) => SymbolRef::Data(maps.data_map[d.index()]),
+                            SymbolRef::Func(fid) => SymbolRef::Func(maps.func_map[fid]),
+                            SymbolRef::Data(d) => SymbolRef::Data(maps.data_map[d]),
                         };
                     }
                 }
                 Some(DataInit::Alias(d)) => {
-                    *d = maps.data_map[d.index()];
+                    *d = maps.data_map[*d];
                 }
                 _ => {}
             }
@@ -6183,20 +6195,20 @@ fn merge_wave_deltas(
         let job = &mut deltas[wi].results[ji];
         let def = job.def;
         let _ = &job.symbol;
-        let main_func = maps.func_map[job.func.index()];
+        let main_func = maps.func_map[job.func];
         match std::mem::replace(&mut job.outcome, Err(Error::Missing(String::new()))) {
             Ok(body) => {
-                module.funcs[main_func.index()].linkage =
+                module.funcs[main_func].linkage =
                     if (def < local_defs_end && !world.ext.def_src.contains_key(&def)) || world.extern_symbols.contains_key(&def) {
                         Linkage::Export
                     } else {
                         Linkage::Local
                     };
-                module.funcs[main_func.index()].body = Some(body);
+                module.funcs[main_func].body = Some(body);
                 to_verify.push((main_func, def, verify_kind));
             }
             Err(error) => {
-                module.funcs[main_func.index()].linkage = Linkage::Import;
+                module.funcs[main_func].linkage = Linkage::Import;
                 if strict {
                     panic_strict(crate_name, phase, &world.path(def), &format_error_span(items, def, &error), &error);
                 }
@@ -6220,14 +6232,14 @@ fn merge_wave_deltas(
         let raw_key_ty = deltas[wi].closures[ci].key_ty;
         let key_ty = world.translate_ty_from_delta(&maps.world_delta, raw_key_ty, &mut maps.ty_memo);
         let cl = &mut deltas[wi].closures[ci];
-        let main_func = maps.func_map[cl.func.index()];
+        let main_func = maps.func_map[cl.func];
         let body = std::mem::take(&mut cl.body);
-        module.funcs[main_func.index()].linkage = if cl.linkage == Linkage::Export {
+        module.funcs[main_func].linkage = if cl.linkage == Linkage::Export {
             Linkage::Export
         } else {
             Linkage::Local
         };
-        module.funcs[main_func.index()].body = Some(body);
+        module.funcs[main_func].body = Some(body);
         merged_closures.insert(sym.clone(), main_func);
         ctx.closure_fns.insert(
             (cid, key_ty),
@@ -6265,11 +6277,11 @@ fn merge_wave_deltas(
     for (_, wi, hi) in flat_helpers {
         let maps = &worker_maps[&deltas[wi].instance_id];
         let (_, fid, body) = &mut deltas[wi].local_helpers[hi];
-        let main_func = maps.func_map[fid.index()];
-        if module.funcs[main_func.index()].body.is_none() {
+        let main_func = maps.func_map[*fid];
+        if module.funcs[main_func].body.is_none() {
             let body = std::mem::take(body);
-            module.funcs[main_func.index()].linkage = Linkage::Local;
-            module.funcs[main_func.index()].body = Some(body);
+            module.funcs[main_func].linkage = Linkage::Local;
+            module.funcs[main_func].body = Some(body);
         }
     }
 
@@ -6672,7 +6684,7 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             };
             let vname = builder.str(world.name(vdef));
             let discr = world.def_discr[vdef as usize];
-            let ctor = if world.def_ctor_fn[vdef as usize] {
+            let ctor = if world.def_ctor_fn.contains(vdef) {
                 schema::CTOR_FN
             } else if world.def_fields[vdef as usize].is_empty() {
                 schema::CTOR_CONST
@@ -6733,7 +6745,7 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         let arow = builder.rows(ExportSection::AssocDef);
         let name = builder.str(world.name(def_u32));
         let mut aflags = schema::ASSOC_HAS_VALUE;
-        if world.def_has_self[def] {
+        if world.def_has_self.contains(def_u32) {
             aflags |= schema::ASSOC_HAS_SELF;
             if world.kind(parent) == DefKind::Trait && kind == schema::ASSOC_FN {
                 trait_vtable_defs.entry(parent).or_default().push(def_map[def]);
@@ -6884,8 +6896,8 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         ty_to_lay_row.insert(ty, lrow);
     }
 
-    let mut symbol_to_func: FastMap<&str, usize> = FastMap::default();
-    for (fi, f) in program.module.funcs.iter().enumerate() {
+    let mut symbol_to_func: FastMap<&str, FuncId> = FastMap::default();
+    for (fi, f) in program.module.funcs.iter_enumerated() {
         if f.body.is_some() && f.linkage == Linkage::Export {
             symbol_to_func.insert(f.name.as_str(), fi);
         }
@@ -7223,7 +7235,7 @@ fn ensure_lowered_for_const_eval(
         return false;
     };
     let fid = abi.func;
-    if module.funcs[fid.index()].body.is_some() {
+    if module.func(fid).body.is_some() {
         return true;
     }
     let Some(t) = checked_map.get(def as usize).and_then(|o| o.as_ref()) else {
@@ -7235,7 +7247,7 @@ fn ensure_lowered_for_const_eval(
     let src = items.files[file_idx as usize].src();
     let built = Lower::new(world, src, t, module, ctx).and_then(|l| l.lower_fn_with_scratch(lower_scratch));
     let Ok(body) = built else {
-        module.funcs[fid.index()].linkage = Linkage::Import;
+        module.funcs[fid].linkage = Linkage::Import;
         return false;
     };
     let mut callees: Vec<FuncId> = Vec::new();
@@ -7252,12 +7264,12 @@ fn ensure_lowered_for_const_eval(
             callees.push(target);
         }
     }
-    module.funcs[fid.index()].body = Some(body);
+    module.funcs[fid].body = Some(body);
     pre_lowered.insert(def);
     to_verify.push((fid, def, 0));
     *lowered += 1;
     for target in callees {
-        if module.funcs[target.index()].body.is_none()
+        if module.func(target).body.is_none()
             && let Some(&cdef) = func_to_def.get(&target)
             && !ensure_lowered_for_const_eval(
                 cdef,
@@ -7424,12 +7436,9 @@ impl<'a> ConstEvalMem<'a> {
                 Some(())
             }
             CONST_EVAL_DATA_TAG => {
-                let data_idx = self
-                    .module
-                    .resolve_data_alias(nanorust_ir::DataId::new((payload >> 32) as usize))
-                    .index();
+                let data_id = self.module.resolve_data_alias(nanorust_ir::DataId::new((payload >> 32) as usize));
                 let off = (payload & 0xFFFF_FFFF) as usize;
-                let data = self.module.datas.get(data_idx)?;
+                let data = self.module.datas.get(data_id)?;
                 match data.init.as_ref()? {
                     nanorust_ir::DataInit::Alias(_) => None,
                     nanorust_ir::DataInit::Zeros(n) => {
@@ -7524,7 +7533,7 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
     if depth > 64 {
         return None;
     }
-    let body = mem.module.funcs.get(func.index())?.body.as_ref()?;
+    let body = mem.module.funcs.get(func)?.body.as_ref()?;
     let frame_idx = mem.frames.len();
     let mut slots: Vec<Vec<u8>> = Vec::with_capacity(body.slots.len());
     for slot in &body.slots {
@@ -7534,7 +7543,7 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
         slots.push(vec![0u8; slot.size as usize]);
     }
     mem.frames.push(slots);
-    let mut vals: Vec<u128> = vec![0; body.values.len()];
+    let mut vals = IndexVec::from_elem_n(0u128, body.values.len());
     let mut block = body.entry();
     {
         let entry_params = body.block_params(block);
@@ -7543,31 +7552,31 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
             return None;
         }
         for (&param_val, &v) in entry_params.iter().zip(call_args) {
-            vals[param_val.index()] = v;
+            vals[param_val] = v;
         }
     }
     let mut out_ret: Option<Vec<u128>> = None;
     'blocks: loop {
-        let bdata = &body.blocks[block.index()];
+        let bdata = &body.blocks[block];
         for &inst_id in &bdata.insts {
             mem.steps += 1;
             if mem.steps > 4_000_000 {
                 break 'blocks;
             }
-            let inst_data = body.insts[inst_id.index()];
+            let inst_data = body.insts[inst_id];
             let res_list = body.inst_results(inst_id);
             match inst_data {
                 InstData::Iconst { ty, imm } => {
-                    vals[res_list[0].index()] = imm & ty.mask();
+                    vals[res_list[0]] = imm & ty.mask();
                 }
                 InstData::Fconst { bits, .. } => {
-                    vals[res_list[0].index()] = bits as u128;
+                    vals[res_list[0]] = bits as u128;
                 }
                 InstData::Unary { op, arg } => {
                     let ty = body.value_type(arg);
                     let bits = eval_type_bits(ty);
                     let mask = ty.mask();
-                    let a = vals[arg.index()] & mask;
+                    let a = vals[arg] & mask;
                     let r = match op {
                         UnaryOp::Ineg => a.wrapping_neg() & mask,
                         UnaryOp::Bnot => (!a) & mask,
@@ -7590,14 +7599,14 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                         UnaryOp::Bitrev => a.reverse_bits() >> (128 - bits),
                         _ => break 'blocks,
                     };
-                    vals[res_list[0].index()] = r;
+                    vals[res_list[0]] = r;
                 }
                 InstData::Binary { op, args } => {
                     let ty = body.value_type(args[0]);
                     let bits = eval_type_bits(ty);
                     let mask = ty.mask();
-                    let a = vals[args[0].index()] & mask;
-                    let b = vals[args[1].index()] & mask;
+                    let a = vals[args[0]] & mask;
+                    let b = vals[args[1]] & mask;
                     let sh = (b as u32) & (bits - 1);
                     let r = match op {
                         BinaryOp::Iadd => a.wrapping_add(b) & mask,
@@ -7641,14 +7650,14 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                         BinaryOp::Rotr => ((a >> sh) | (a << ((bits - sh) & (bits - 1)))) & mask,
                         _ => break 'blocks,
                     };
-                    vals[res_list[0].index()] = r;
+                    vals[res_list[0]] = r;
                 }
                 InstData::Overflow { op, args } => {
                     let ty = body.value_type(args[0]);
                     let bits = eval_type_bits(ty);
                     let mask = ty.mask();
-                    let a = vals[args[0].index()] & mask;
-                    let b = vals[args[1].index()] & mask;
+                    let a = vals[args[0]] & mask;
+                    let b = vals[args[1]] & mask;
                     let (r, ov) = match op {
                         OverflowOp::Uadd => {
                             let sum = a.wrapping_add(b) & mask;
@@ -7704,17 +7713,17 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                             }
                         }
                     };
-                    vals[res_list[0].index()] = r;
+                    vals[res_list[0]] = r;
                     if res_list.len() > 1 {
-                        vals[res_list[1].index()] = u128::from(ov);
+                        vals[res_list[1]] = u128::from(ov);
                     }
                 }
                 InstData::Icmp { cond, args } => {
                     let ty = body.value_type(args[0]);
                     let bits = eval_type_bits(ty);
                     let mask = ty.mask();
-                    let a = vals[args[0].index()] & mask;
-                    let b = vals[args[1].index()] & mask;
+                    let a = vals[args[0]] & mask;
+                    let b = vals[args[1]] & mask;
                     let sa = eval_sign_extend(a, bits);
                     let sb = eval_sign_extend(b, bits);
                     let ok = match cond {
@@ -7729,38 +7738,38 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                         IntCC::Sgt => sa > sb,
                         IntCC::Sge => sa >= sb,
                     };
-                    vals[res_list[0].index()] = u128::from(ok);
+                    vals[res_list[0]] = u128::from(ok);
                 }
                 InstData::Select { args } => {
-                    let c = vals[args[0].index()] != 0;
-                    vals[res_list[0].index()] = if c { vals[args[1].index()] } else { vals[args[2].index()] };
+                    let c = vals[args[0]] != 0;
+                    vals[res_list[0]] = if c { vals[args[1]] } else { vals[args[2]] };
                 }
                 InstData::Cast { op, to, arg } => {
                     let from_ty = body.value_type(arg);
                     let from_bits = eval_type_bits(from_ty);
-                    let a = vals[arg.index()] & from_ty.mask();
+                    let a = vals[arg] & from_ty.mask();
                     let r = match op {
                         CastOp::Zext | CastOp::Trunc | CastOp::Bitcast => a & to.mask(),
                         CastOp::Sext => (eval_sign_extend(a, from_bits) as u128) & to.mask(),
                         _ => break 'blocks,
                     };
-                    vals[res_list[0].index()] = r;
+                    vals[res_list[0]] = r;
                 }
                 InstData::Load { ty, offset, addr, .. } => {
-                    let base = vals[addr.index()] as u64;
+                    let base = vals[addr] as u64;
                     let ea = base.wrapping_add(offset as i64 as u64);
                     let sz = ty.bytes() as usize;
                     let mut buf = [0u8; 16];
                     if sz == 0 || sz > 16 || mem.read_bytes(ea, &mut buf[..sz]).is_none() {
                         break 'blocks;
                     }
-                    vals[res_list[0].index()] = u128::from_le_bytes(buf) & ty.mask();
+                    vals[res_list[0]] = u128::from_le_bytes(buf) & ty.mask();
                 }
                 InstData::Store { offset, args, .. } => {
                     let vty = body.value_type(args[0]);
                     let sz = vty.bytes() as usize;
-                    let val = vals[args[0].index()];
-                    let base = vals[args[1].index()] as u64;
+                    let val = vals[args[0]];
+                    let base = vals[args[1]] as u64;
                     let ea = base.wrapping_add(offset as i64 as u64);
                     let le = val.to_le_bytes();
                     if sz == 0 || sz > 16 || mem.write_bytes(ea, &le[..sz]).is_none() {
@@ -7769,16 +7778,16 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                 }
                 InstData::StackAddr { slot, offset } => {
                     let base = CONST_EVAL_STACK_TAG | ((frame_idx as u64) << 36) | ((slot.index() as u64) << 24);
-                    vals[res_list[0].index()] = base.wrapping_add(offset as i64 as u64) as u128;
+                    vals[res_list[0]] = base.wrapping_add(offset as i64 as u64) as u128;
                 }
                 InstData::DataAddr { data, offset } => {
                     let base = CONST_EVAL_DATA_TAG | ((data.index() as u64) << 32);
-                    vals[res_list[0].index()] = base.wrapping_add(offset as i64 as u64) as u128;
+                    vals[res_list[0]] = base.wrapping_add(offset as i64 as u64) as u128;
                 }
                 InstData::Memcpy { args } | InstData::Memmove { args } => {
-                    let dst = vals[args[0].index()] as u64;
-                    let src_addr = vals[args[1].index()] as u64;
-                    let len = vals[args[2].index()] as usize;
+                    let dst = vals[args[0]] as u64;
+                    let src_addr = vals[args[1]] as u64;
+                    let len = vals[args[2]] as usize;
                     if len > (1 << 20) {
                         break 'blocks;
                     }
@@ -7788,9 +7797,9 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                     }
                 }
                 InstData::Memset { args } => {
-                    let dst = vals[args[0].index()] as u64;
-                    let byte = vals[args[1].index()] as u8;
-                    let len = vals[args[2].index()] as usize;
+                    let dst = vals[args[0]] as u64;
+                    let byte = vals[args[1]] as u8;
+                    let len = vals[args[2]] as usize;
                     if len > (1 << 20) {
                         break 'blocks;
                     }
@@ -7803,19 +7812,19 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                     let Callee::Direct(target) = callee else {
                         break 'blocks;
                     };
-                    let cargs: Vec<u128> = body.list(args).iter().map(|v| vals[v.index()]).collect();
+                    let cargs: Vec<u128> = body.list(args).iter().map(|v| vals[*v]).collect();
                     let Some(rets) = eval_ir_call(mem, target, &cargs, depth + 1) else {
                         break 'blocks;
                     };
                     for (&rv, &r) in res_list.iter().zip(&rets) {
-                        vals[rv.index()] = r;
+                        vals[rv] = r;
                     }
                 }
                 InstData::Jump { dest } => {
                     let target = body.block_call(dest).block;
-                    let next_params: Vec<u128> = body.block_call_args(dest).iter().map(|v| vals[v.index()]).collect();
+                    let next_params: Vec<u128> = body.block_call_args(dest).iter().map(|v| vals[*v]).collect();
                     for (&pv, v) in body.block_params(target).iter().zip(next_params) {
-                        vals[pv.index()] = v;
+                        vals[pv] = v;
                     }
                     block = target;
                     continue 'blocks;
@@ -7825,29 +7834,29 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
                     then_dest,
                     else_dest,
                 } => {
-                    let chosen = if vals[cond.index()] != 0 { then_dest } else { else_dest };
+                    let chosen = if vals[cond] != 0 { then_dest } else { else_dest };
                     let target = body.block_call(chosen).block;
-                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[v.index()]).collect();
+                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[*v]).collect();
                     for (&pv, v) in body.block_params(target).iter().zip(next_params) {
-                        vals[pv.index()] = v;
+                        vals[pv] = v;
                     }
                     block = target;
                     continue 'blocks;
                 }
                 InstData::Switch { arg, table } => {
-                    let jt = &body.jump_tables[table.index()];
-                    let key = vals[arg.index()];
+                    let jt = &body.jump_tables[table];
+                    let key = vals[arg];
                     let chosen = jt.cases.iter().find(|(k, _)| *k == key).map(|(_, bc)| *bc).unwrap_or(jt.default);
                     let target = body.block_call(chosen).block;
-                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[v.index()]).collect();
+                    let next_params: Vec<u128> = body.block_call_args(chosen).iter().map(|v| vals[*v]).collect();
                     for (&pv, v) in body.block_params(target).iter().zip(next_params) {
-                        vals[pv.index()] = v;
+                        vals[pv] = v;
                     }
                     block = target;
                     continue 'blocks;
                 }
                 InstData::Return { args } => {
-                    let rets: Vec<u128> = body.list(args).iter().map(|v| vals[v.index()]).collect();
+                    let rets: Vec<u128> = body.list(args).iter().map(|v| vals[*v]).collect();
                     out_ret = Some(rets);
                     break 'blocks;
                 }
@@ -7871,7 +7880,7 @@ fn eval_ir_const_fn(module: &Module, func: FuncId, ret_pass: crate::world::Pass,
         steps: 0,
         poisoned_sret: false,
     };
-    let sig = &module.funcs.get(func.index())?.sig;
+    let sig = &module.funcs.get(func)?.sig;
     match ret_pass {
         crate::world::Pass::Indirect => {
             if sig.params.len() != 1 {
@@ -8608,7 +8617,7 @@ fn collect_ws_dep_body_items(world: &mut World, items: &mut Items, start_body_id
                             .any(|c| matches!(src.kind(*c), N::TupleField | N::NamedField))
                             && !src.has_token(node, T::OpenBrace, 64);
                         if tuple_like || unit {
-                            world.def_ctor_fn[def as usize] = tuple_like;
+                            world.def_ctor_fn.set(def, tuple_like);
                             scope.push((name, def, false));
                         }
                     }
@@ -8629,7 +8638,7 @@ fn collect_ws_dep_body_items(world: &mut World, items: &mut Items, start_body_id
                             let vsym = world.syms.intern(&vname);
                             let vdef = world.add_def(DefKind::Variant, vsym, def, vnode);
                             items.def_file.insert(vdef, file);
-                            world.def_ctor_fn[vdef as usize] = tuple_like;
+                            world.def_ctor_fn.set(vdef, tuple_like);
                             let vidx = world.def_variants[def as usize].len() as u32;
                             world.def_variants[def as usize].push(vdef);
                             world.def_variant_idx.insert(vdef, vidx);
@@ -9708,7 +9717,7 @@ fn lower_plain_fn_sig_into(world: &mut World, items: &Items, def: u32, file: u32
     let flags = if is_variadic { crate::ty::FN_PTR_VARIADIC } else { 0 };
     let fn_ty = world.tys.fn_ptr(&inputs, flags);
     world.def_ty[def as usize] = fn_ty;
-    world.def_has_self[def as usize] = has_self;
+    world.def_has_self.set(def, has_self);
     Ok((fn_ty, has_self))
 }
 
@@ -9795,7 +9804,7 @@ fn parallel_lower_fn_sigs(
             Ok((fn_ty, has_self)) => {
                 let translated = world.translate_ty_from_delta(delta, fn_ty, memo);
                 world.def_ty[def as usize] = translated;
-                world.def_has_self[def as usize] = has_self;
+                world.def_has_self.set(def, has_self);
             }
             Err(error) => {
                 items.signature_errors.push((def, error));
@@ -10650,7 +10659,7 @@ fn run_lazy_check_waves(
                 parallel_lower_fn_sigs(world, items, &plain_batch, worker_cap, pool_lock, impls_index);
                 wave_new_sigs.reserve(plain_batch.len());
                 for (sd, _) in plain_batch {
-                    wave_new_sigs.push((sd, world.def_ty[sd as usize], world.def_has_self[sd as usize]));
+                    wave_new_sigs.push((sd, world.def_ty[sd as usize], world.def_has_self.contains(sd)));
                 }
             }
         }
@@ -10907,7 +10916,7 @@ fn run_lazy_check_waves(
                         for &(sd, sty, has_self) in &all_sigs[st.synced_sigs..] {
                             let w_ty = st.world.translate_ty_from_delta(main_delta, sty, &mut st.main_memo);
                             st.world.def_ty[sd as usize] = w_ty;
-                            st.world.def_has_self[sd as usize] = has_self;
+                            st.world.def_has_self.set(sd, has_self);
                         }
                         st.synced_sigs = all_sigs.len();
                     }

@@ -2,6 +2,7 @@ use crate::{
     Binding, Definition, Object, ObjectError, Out, RelocKind, Relocation, SectionKind, StringTable, Symbol, SymbolKind, Visibility,
     align_up,
 };
+use nanorust_index::DenseBitSet;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -601,21 +602,21 @@ pub(crate) fn write(object: &Object) -> Result<Vec<u8>, ObjectError> {
         file_size,
     } = layout(object)?;
 
-    let mut anchored = vec![false; merged.len()];
+    let mut anchored = DenseBitSet::new_empty(merged.len());
     for (index, section) in object.sections.iter().enumerate() {
         if section
             .relocations
             .iter()
             .any(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::Pc64))
         {
-            anchored[piece_merged[index]] = true;
+            anchored.insert(piece_merged[index]);
         }
     }
 
     let mut locals: Vec<Entry> = Vec::new();
     let mut externals: Vec<Entry> = Vec::new();
     let mut undefined: Vec<Entry> = Vec::new();
-    for (count, at) in (0..merged.len()).filter(|&at| anchored[at]).enumerate() {
+    for (count, at) in anchored.iter().enumerate() {
         let name = format!("ltmp{count}").into_bytes();
         locals.push(Entry {
             source: None,

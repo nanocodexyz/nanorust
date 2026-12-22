@@ -14,7 +14,7 @@ use nanorust_front::world::{
     DefKind as FrontDefKind, Encoding as FrontEncoding, NONE as FRONT_NONE, Pass as FrontPass, Prim as FrontPrim, Repr as FrontRepr,
     Scalar as FrontScalar, World as FrontWorld,
 };
-use nanorust_ir::{FastMap, FastSet, Linkage as IrLinkage, ParamKind as IrParamKind, Signature as IrSignature, Type as IrType};
+use nanorust_ir::{FastMap, FastSet, FuncId, Linkage as IrLinkage, ParamKind as IrParamKind, Signature as IrSignature, Type as IrType};
 use nanorust_syntax::Edition;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -606,17 +606,17 @@ fn guard_fast_tier_brif_pending(module: &mut nanorust_ir::Module) {
         };
         let n_blocks = body.blocks.len();
         for bi in 0..n_blocks {
-            let len = body.blocks[bi].insts.len();
+            let len = body.blocks.raw[bi].insts.len();
             if len < 2 {
                 continue;
             }
-            let brif_inst = body.blocks[bi].insts[len - 1];
-            let prev_inst = body.blocks[bi].insts[len - 2];
+            let brif_inst = body.blocks.raw[bi].insts[len - 1];
+            let prev_inst = body.blocks.raw[bi].insts[len - 2];
             let nanorust_ir::InstData::Brif {
                 cond,
                 then_dest,
                 else_dest,
-            } = body.insts[brif_inst.index()]
+            } = body.insts[brif_inst]
             else {
                 continue;
             };
@@ -645,12 +645,12 @@ fn guard_fast_tier_brif_pending(module: &mut nanorust_ir::Module) {
                 args: [cond, cond],
             });
             body.results.push(res_list);
-            body.insts[brif_inst.index()] = nanorust_ir::InstData::Brif {
+            body.insts[brif_inst] = nanorust_ir::InstData::Brif {
                 cond: copy_val,
                 then_dest,
                 else_dest,
             };
-            body.blocks[bi].insts.insert(len - 1, copy_inst);
+            body.blocks.raw[bi].insts.insert(len - 1, copy_inst);
         }
     }
 }
@@ -3068,18 +3068,18 @@ fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
     else {
         return;
     };
-    if !module.funcs[main_idx].sig.params.is_empty() {
+    if !module.funcs[FuncId::new(main_idx)].sig.params.is_empty() {
         return;
     }
-    let ret_tys: Vec<nanorust_ir::Type> = module.funcs[main_idx].sig.returns.iter().map(|p| p.ty).collect();
+    let ret_tys: Vec<nanorust_ir::Type> = module.funcs[FuncId::new(main_idx)].sig.returns.iter().map(|p| p.ty).collect();
     if ret_tys.len() == 1 && ret_tys[0] == nanorust_ir::Type::I32 {
         return;
     }
     if !(ret_tys.is_empty() || (ret_tys.len() == 1 && ret_tys[0] == nanorust_ir::Type::I8)) {
         return;
     }
-    module.funcs[main_idx].name = "__nanorust_user_main".to_string();
-    module.funcs[main_idx].linkage = nanorust_ir::Linkage::Local;
+    module.funcs[FuncId::new(main_idx)].name = "__nanorust_user_main".to_string();
+    module.funcs[FuncId::new(main_idx)].linkage = nanorust_ir::Linkage::Local;
     let user_main_id = nanorust_ir::FuncId::new(main_idx);
     let wrapper_sig = nanorust_ir::Signature::new(&[], &[nanorust_ir::Type::I32]);
     let mut builder = nanorust_ir::FunctionBuilder::new(&wrapper_sig);
@@ -5878,7 +5878,7 @@ fn emit_native_nrx_into(crate_name: &str, root_path: &Path, built: &mut ColdProg
             let vrow = def_map[vidx];
             let vname = b.str(world.name(vdef));
             let discr = if vidx < world.def_discr.len() { world.def_discr[vidx] } else { 0 };
-            let ctor = if vidx < world.def_ctor_fn.len() && world.def_ctor_fn[vidx] {
+            let ctor = if vidx < world.def_ctor_fn.domain_size() && world.def_ctor_fn.contains(vdef) {
                 nrx_schema::CTOR_FN
             } else {
                 nrx_schema::CTOR_NONE
@@ -5933,7 +5933,7 @@ fn emit_native_nrx_into(crate_name: &str, root_path: &Path, built: &mut ColdProg
         let arow = b.rows(NrxS::AssocDef);
         let aname = b.str(world.name(def_u32));
         let mut aflags = 0u8;
-        if def < world.def_has_self.len() && world.def_has_self[def] {
+        if def < world.def_has_self.domain_size() && world.def_has_self.contains(def_u32) {
             aflags |= nrx_schema::ASSOC_HAS_SELF;
         }
         b.push_u32(NrxS::AssocDef, def_map[def]);

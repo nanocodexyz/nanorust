@@ -1,3 +1,4 @@
+use nanorust_index::{Idx, IndexVec};
 use nanorust_ir::FastSet;
 
 pub const FN_PTR_VARIADIC: u32 = 4;
@@ -34,6 +35,18 @@ impl Ty {
     pub fn from_scratch_index(index: usize) -> Ty {
         assert!(index < SCRATCH_TYS_MAX, "scratch type index out of bounds");
         Ty((index as u32) | SCRATCH_BIT)
+    }
+}
+
+impl Idx for Ty {
+    #[inline]
+    fn new(index: usize) -> Ty {
+        Ty(index as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
     }
 }
 
@@ -397,13 +410,13 @@ impl ScratchTys {
 }
 
 pub struct Tys {
-    pub kind: Vec<K>,
-    pub a: Vec<u32>,
-    pub b: Vec<u32>,
+    pub kind: IndexVec<Ty, K>,
+    pub a: IndexVec<Ty, u32>,
+    pub b: IndexVec<Ty, u32>,
     pub args_start: Vec<u32>,
     pub args: Vec<Ty>,
-    flags: Vec<u8>,
-    hashes: Vec<u64>,
+    flags: IndexVec<Ty, u8>,
+    hashes: IndexVec<Ty, u64>,
     buckets: Vec<u32>,
     ref_cache: Vec<(Ty, Ty)>,
     pub opaque_defs: FastSet<u32>,
@@ -441,17 +454,17 @@ fn mix(hash: u64, value: u64) -> u64 {
 impl Default for Tys {
     fn default() -> Tys {
         let mut tys = Tys {
-            kind: Vec::with_capacity(1024),
-            a: Vec::with_capacity(1024),
-            b: Vec::with_capacity(1024),
+            kind: IndexVec::with_capacity(1024),
+            a: IndexVec::with_capacity(1024),
+            b: IndexVec::with_capacity(1024),
             args_start: {
                 let mut v = Vec::with_capacity(1025);
                 v.push(0);
                 v
             },
             args: Vec::with_capacity(2048),
-            flags: Vec::with_capacity(1024),
-            hashes: Vec::with_capacity(1024),
+            flags: IndexVec::with_capacity(1024),
+            hashes: IndexVec::with_capacity(1024),
             buckets: vec![u32::MAX; 4096],
             ref_cache: Vec::new(),
             opaque_defs: FastSet::default(),
@@ -524,12 +537,12 @@ impl Tys {
         let new_len = self.buckets.len() * 2;
         let mask = new_len - 1;
         let mut new_buckets = vec![u32::MAX; new_len];
-        for (id, &h) in self.hashes.iter().enumerate() {
+        for (id, &h) in self.hashes.iter_enumerated() {
             let mut slot = (h as usize) & mask;
             while new_buckets[slot] != u32::MAX {
                 slot = (slot + 1) & mask;
             }
-            new_buckets[slot] = id as u32;
+            new_buckets[slot] = id.0;
         }
         self.buckets = new_buckets;
     }
@@ -606,9 +619,9 @@ impl Tys {
                 && args.is_empty()
                 && matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice)
                 && (a & SCRATCH_BIT) == 0
-                && (self.flags[a as usize] & FLAG_INFER) == 0;
+                && (self.flags.raw[a as usize] & FLAG_INFER) == 0;
             if quick_concrete {
-                precomputed_flag = Some(self.flags[a as usize]);
+                precomputed_flag = Some(self.flags.raw[a as usize]);
             } else {
                 let flag = self.compute_flag(kind, a, b, args, extra_flags);
                 if (flag & FLAG_INFER) != 0
@@ -646,10 +659,10 @@ impl Tys {
                 break;
             }
             let index = entry as usize;
-            if self.hashes[index] == hash
-                && self.kind[index] == kind
-                && self.a[index] == a
-                && self.b[index] == b
+            if self.hashes[Ty::new(index)] == hash
+                && self.kind[Ty::new(index)] == kind
+                && self.a[Ty::new(index)] == a
+                && self.b[Ty::new(index)] == b
                 && if empty_args {
                     self.args_start[index] == self.args_start[index + 1]
                 } else {
@@ -659,7 +672,7 @@ impl Tys {
                 }
             {
                 if extra_flags != 0 {
-                    self.flags[index] |= extra_flags;
+                    self.flags[Ty::new(index)] |= extra_flags;
                 }
                 return Ty(entry);
             }
@@ -693,7 +706,7 @@ impl Tys {
         if (ty.0 & SCRATCH_BIT) != 0 {
             self.scratch.as_ref().expect("scratch overlay missing").kind[ty.scratch_index()]
         } else {
-            self.kind[ty.0 as usize]
+            self.kind[ty]
         }
     }
 
@@ -702,7 +715,7 @@ impl Tys {
         if (ty.0 & SCRATCH_BIT) != 0 {
             self.scratch.as_ref().expect("scratch overlay missing").a[ty.scratch_index()]
         } else {
-            self.a[ty.0 as usize]
+            self.a[ty]
         }
     }
 
@@ -711,7 +724,7 @@ impl Tys {
         if (ty.0 & SCRATCH_BIT) != 0 {
             self.scratch.as_ref().expect("scratch overlay missing").b[ty.scratch_index()]
         } else {
-            self.b[ty.0 as usize]
+            self.b[ty]
         }
     }
 
@@ -856,7 +869,7 @@ impl Tys {
         if (ty.0 & SCRATCH_BIT) != 0 {
             self.scratch.as_ref().expect("scratch overlay missing").flags[ty.scratch_index()]
         } else {
-            self.flags[ty.0 as usize]
+            self.flags[ty]
         }
     }
 

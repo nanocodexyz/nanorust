@@ -1,0 +1,110 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f1 "mload"
+; CHECK: [[GAS:v[0-9]+]] = iadd.i64 v2, {{v[0-9]+}}
+; CHECK: store [[GAS]], [v3 + 200]
+; CHECK: brif {{v[0-9]+}}, [[RESIZE:block[0-9]+]], [[COPY:block[0-9]+]]([[GAS]])
+; CHECK: [[COPY]]([[KEPT:v[0-9]+]]: i64):
+; CHECK-NEXT: [[STEP:v[0-9]+]] = iconst.i64 2048
+; CHECK-NOT: load.i64 [v3 + 200]
+; CHECK: [[NEXT:v[0-9]+]] = iadd.i64 v0, [[STEP]]
+; CHECK-NEXT: jump {{block[0-9]+}}([[NEXT]], [[KEPT]])
+; CHECK: [[RESIZE]] cold:
+; CHECK: call f0
+; CHECK-NEXT: [[AFTER:v[0-9]+]] = load.i64 [v3 + 200]
+; CHECK-NEXT: brif {{v[0-9]+}}, {{block[0-9]+}}([[AFTER]], {{v[0-9]+}}), [[COPY]]([[AFTER]])
+func f0 "resize" import default c (ptr noalias(32), ptr noalias(64), ptr noalias(232), i64) -> (i8)
+func f1 "mload" export default c (i64, ptr noalias(32768), i64, ptr noalias(288)) -> (i64, i64) {
+block0(v0: i64, v1: ptr, v2: i64, v3: ptr):
+    v16 = iconst.i64 3
+    v17 = iconst.i64 -3
+    v19 = iconst.i32 11
+    v20 = ushr.i64 v0, v19
+    v21 = bitcast.ptr v20
+    v22 = iconst.i64 2047
+    v23 = band.i64 v0, v22
+    v24 = iconst.i8 32
+    v25 = iadd.i64 v2, v17
+    v26 = icmp uge v2, v16
+    brif v26, block1, block9(v25, v24)
+block1:
+    v13 = iconst.ptr 200
+    v14 = iconst.i8 44
+    store v25, [v3 + 200] align 8
+    v27 = iadd.ptr v3, v13
+    brif v23, block2, block5(v14)
+block2:
+    v7 = iconst.i8 36
+    v15 = iconst.ptr 5
+    v28 = bitcast.ptr v23
+    v29 = ishl.ptr v28, v15
+    v30 = iadd.ptr v1, v29
+    v31 = load.i64 [v30 + -32] align 8
+    v32 = load.i64 [v30 + -24] align 8
+    v33 = load.i64 [v30 + -16] align 8
+    v34 = load.i64 [v30 + -8] align 8
+    v35 = bor.i64 v32, v33
+    v36 = bor.i64 v34, v35
+    brif v36, block5(v7), block3
+block3:
+    v4 = iconst.i64 -1
+    v5 = iconst.i64 1
+    v8 = iconst.i64 32
+    v9 = iconst.i64 5
+    v10 = iconst.i64 31
+    v37 = load.ptr [v3 + 168] align 8
+    v38, v39 = uadd_overflow.i64 v31, v8
+    v40 = select.i64 v39, v4, v38
+    v41 = ushr.i64 v40, v9
+    v42 = band.i64 v40, v10
+    v43 = iadd.i64 v41, v5
+    v44 = select.i64 v42, v43, v41
+    v45 = load.i64 [v3 + 248] align 8
+    v46 = icmp ugt v44, v45
+    brif v46, block10, block4
+block4:
+    v6 = iconst.i8 0
+    v47 = load.ptr [v3 + 24] align 8
+    v48 = bitcast.ptr v31
+    v49 = iadd.ptr v47, v48
+    v50 = load.i64 [v49 + 24] align 1
+    v51 = bswap.i64 v50
+    v52 = load.i64 [v49 + 16] align 1
+    v53 = bswap.i64 v52
+    v54 = load.i64 [v49 + 8] align 1
+    v55 = bswap.i64 v54
+    v56 = load.i64 [v49 + 0] align 1
+    v57 = bswap.i64 v56
+    store v51, [v30 + -32] align 8
+    store v53, [v30 + -24] align 8
+    store v55, [v30 + -16] align 8
+    store v57, [v30 + -8] align 8
+    jump block5(v6)
+block5(v58: i8):
+    v18 = iconst.ptr 1
+    v59 = iadd.ptr v21, v18
+    v60 = select.ptr v58, v21, v59
+    v61 = load.i64 [v3 + 200] align 8
+    brif v58, block9(v61, v58), block6
+block6:
+    v62 = bitcast.i64 v60
+    brif v60, block7, block8(v23, v61)
+block7:
+    v63 = isub.i64 v62, v20
+    v64 = ishl.i64 v63, v19
+    v65 = iadd.i64 v0, v64
+    jump block8(v65, v61)
+block8(v66: i64, v67: i64):
+    return v66, v67
+block9(v68: i64, v69: i8) cold:
+    store v69, [v3 + 285] align 1
+    jump block8(v23, v68)
+block10 cold:
+    v11 = iconst.ptr 16
+    v12 = iconst.ptr 800
+    v70 = iadd.ptr v37, v12
+    v71 = iadd.ptr v3, v11
+    v72 = call f0(v71, v27, v70, v44)
+    brif v72, block5(v72), block4
+}

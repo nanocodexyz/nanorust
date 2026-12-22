@@ -1,0 +1,54 @@
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.o"
+; RUN: %llvm-objdump --syms --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK: 0000000000000000 g F __TEXT,__text _first
+; CHECK: 0000000000000040 g F __TEXT,__text _mix
+
+; CHECK-LABEL: <_mix>:
+; CHECK: 94: mov x13, x2
+; CHECK-NEXT: 98: nop
+; CHECK-COUNT-9: nop
+; CHECK-NEXT: c0: mul x0, x6, x9
+; CHECK: e8: b 0xc0
+; CHECK-NEXT: ec: mov x0, x14
+func f0 "first" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 3
+    v2 = iadd.i64 v0, v1
+    return v2
+}
+
+func f1 "mix" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6 = imul.i64 v0, v1
+    v7 = bxor.i64 v6, v2
+    v8 = imul.i64 v7, v3
+    v9 = bxor.i64 v8, v4
+    v10 = imul.i64 v9, v5
+    v11 = bxor.i64 v10, v0
+    v12 = imul.i64 v11, v1
+    v13 = bxor.i64 v12, v2
+    v14 = imul.i64 v13, v3
+    v15 = bxor.i64 v14, v4
+    v16 = imul.i64 v15, v5
+    v17 = bxor.i64 v16, v0
+    v18 = imul.i64 v17, v1
+    v19 = bxor.i64 v18, v2
+    v20 = imul.i64 v19, v3
+    v21 = bxor.i64 v20, v4
+    jump block1(v21, v2)
+block1(v22: i64, v23: i64):
+    v24 = imul.i64 v22, v1
+    v25 = bxor.i64 v24, v23
+    v26 = imul.i64 v25, v3
+    v27 = bxor.i64 v26, v4
+    v28 = imul.i64 v27, v5
+    v29 = bxor.i64 v28, v23
+    v30 = iconst.i64 1
+    v31 = isub.i64 v23, v30
+    v32 = iconst.i64 0
+    v33 = icmp eq v31, v32
+    brif v33, block2, block1(v29, v31)
+block2:
+    return v29
+}

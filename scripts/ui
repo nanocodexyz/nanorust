@@ -78,6 +78,8 @@ def main():
         "nanorust-syntax-cli",
         "-p",
         "nanorust",
+        "-p",
+        "nanorust-bench",
     ]
     jobs = os.environ.get("CARGO_BUILD_JOBS")
     if jobs:
@@ -94,8 +96,10 @@ def main():
             artifacts["driver"] = exe
         if target == "nanorust-ir" and exe:
             artifacts["ir"] = exe
-    if artifacts.keys() != {"ir", "driver"}:
-        sys.exit("scripts/ui: Cargo did not report the nanorust driver and nanorust-ir executables")
+        if target == "nanorust-bench" and exe:
+            artifacts["bench"] = exe
+    if artifacts.keys() != {"ir", "driver", "bench"}:
+        sys.exit("scripts/ui: Cargo did not report the nanorust driver, nanorust-ir and nanorust-bench executables")
 
     ui_root = ROOT / "tests/ui"
     pure_tests, skipped = collect_pure_native_tests(ui_root)

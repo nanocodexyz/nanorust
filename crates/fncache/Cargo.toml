@@ -9,6 +9,7 @@ name = "nanorust_fncache"
 
 [dependencies]
 nanorust-backend = { path = "../backend" }
+nanorust-index = { path = "../index" }
 nanorust-ir = { path = "../ir" }
 nanorust-object = { path = "../object" }
 nanorust-opt = { path = "../opt" }

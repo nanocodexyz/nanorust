@@ -1,0 +1,60 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f1 "zip_next"
+; CHECK-NOT: load.i64 [{{v[0-9]+}} + 8]
+; CHECK: memcpy [[DST:v[0-9]+]], [[SRC:v[0-9]+]], [[LEN:v[0-9]+]]
+; CHECK-NOT: memcpy
+; CHECK: return
+func f0 "next" local default c (ptr sret, ptr noalias(32)) -> () inline {
+    ss0 = slot 448 align 8
+block0(v0: ptr, v1: ptr):
+    v2 = stack_addr ss0 + 0
+    v3 = load.ptr [v1 + 8] align 8
+    v4 = load.ptr [v1 + 24] align 8
+    v5 = icmp eq v3, v4
+    brif v5, block1, block2
+block1:
+    v6 = iconst.i64 2
+    store v6, [v0 + 0] align 8
+    return
+block2:
+    v7 = iconst.ptr 448
+    v8 = iadd.ptr v3, v7
+    store v8, [v1 + 8] align 8
+    memcpy v2, v3, v7
+    memcpy v0, v2, v7
+    return
+}
+func f1 "zip_next" export default c (ptr sret, ptr noalias(64)) -> () {
+    ss0 = slot 448 align 8
+    ss1 = slot 448 align 8
+    ss2 = slot 456 align 8
+block0(v0: ptr, v1: ptr):
+    v2 = stack_addr ss0 + 0
+    v3 = stack_addr ss1 + 0
+    v4 = stack_addr ss2 + 0
+    v5 = load.i64 [v1 + 0] align 8
+    v6 = iconst.ptr 16
+    v7 = iadd.ptr v1, v6
+    call f0(v2, v7)
+    v8 = load.i64 [v2 + 0] align 8
+    v9 = iconst.i64 2
+    v10 = icmp eq v8, v9
+    brif v10, block1, block2
+block1:
+    v11 = iconst.ptr 8
+    v12 = iadd.ptr v0, v11
+    store v9, [v12 + 0] align 8
+    return
+block2:
+    v13 = iconst.ptr 448
+    memcpy v3, v2, v13
+    store v5, [v4 + 0] align 8
+    v14 = iconst.ptr 8
+    v15 = iadd.ptr v4, v14
+    memcpy v15, v3, v13
+    v16 = iconst.ptr 456
+    memcpy v0, v4, v16
+    return
+}

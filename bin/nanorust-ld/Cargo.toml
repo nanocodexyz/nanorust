@@ -11,3 +11,4 @@ path = "src/main.rs"
 [dependencies]
 nanorust-link = { path = "../../crates/link" }
 nanorust-sim-core = { path = "../../crates/sim-core" }
+nanorust-sys = { path = "../../crates/sys" }

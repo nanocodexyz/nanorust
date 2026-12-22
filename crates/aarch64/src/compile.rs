@@ -1,8 +1,8 @@
-use crate::abi::Abi;
+use crate::abi::{Abi, CALLEE_SAVED_FLOAT_LOW_HALVES};
 use crate::emit::{EMIT_SCRATCH, Emitted, Frame, WIDE_SCRATCH, emit_function};
-use crate::encode::Encoder;
+use crate::encode::{Encoder, LOOP_ALIGN_BYTES};
 use crate::inst::{Inst, LogicImmOp, LogicOp, MovOp};
-use crate::lower::{CALLEE_SAVED_FLOAT_LOW_HALVES, Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
+use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
 use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, PAIR_LOOP_WRITTEN, float_preg, int_preg, pack_reg, unpack_reg};
 use crate::neon::Neon;
 use nanorust_codegen::{
@@ -20,7 +20,7 @@ pub const ALLOCATABLE_FLOATS: [u8; 32] = [
 ];
 pub const SCRATCH_INT: u8 = 17;
 pub const SCRATCH_FLOAT: u8 = 31;
-pub const FUNCTION_ALIGN_BYTES: u64 = 16;
+pub const FUNCTION_ALIGN_BYTES: u64 = 4;
 pub const PERSONALITY: &str = "rust_eh_personality";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,6 +34,7 @@ pub struct CodeReloc {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct CompiledCode {
     pub code: Vec<u8>,
+    pub align: u64,
     pub relocs: Vec<CodeReloc>,
     pub cfi: Vec<(u32, Cfi)>,
     pub call_sites: Vec<CallSite>,
@@ -166,7 +167,7 @@ impl Compiler {
             lowered.has_calls,
             false,
             lowered.vector,
-            lowered.preserve_none,
+            lowered.call_conv,
         );
         if !laid_out {
             if self.local {
@@ -185,7 +186,7 @@ impl Compiler {
                 lowered.has_calls,
                 true,
                 lowered.vector,
-                lowered.preserve_none,
+                lowered.call_conv,
             );
         }
         observe(Phase::Allocated);
@@ -239,12 +240,17 @@ impl Compiler {
             .map(|reloc| CodeReloc {
                 offset: reloc.offset,
                 kind: reloc.kind,
-                target: lowered.scratch.symbols[reloc.symbol.0 as usize],
+                target: lowered.scratch.symbols[reloc.symbol],
                 addend: reloc.addend,
             })
             .collect();
         Ok(CompiledCode {
             code: self.encoder.bytes.clone(),
+            align: if self.encoder.loop_aligned() {
+                u64::from(LOOP_ALIGN_BYTES)
+            } else {
+                FUNCTION_ALIGN_BYTES
+            },
             relocs,
             cfi: emitted.cfi.clone(),
             call_sites,
@@ -504,7 +510,7 @@ fn optimize_mach(func: &mut MachFunction<MInst>) {
                 ..
             } = func.insts[idx]
                 && d != s
-                && func.vreg_classes[d.index()] == func.vreg_classes[s.index()]
+                && func.vreg_classes[d] == func.vreg_classes[s]
             {
                 if alias[d.index()].is_none() {
                     dirty.push(d);

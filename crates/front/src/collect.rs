@@ -478,7 +478,7 @@ fn collect_body_items_nested(
                         .any(|c| matches!(src.kind(*c), N::TupleField | N::NamedField))
                         && !src.has_token(node, T::OpenBrace, 64);
                     if tuple_like || unit {
-                        world.def_ctor_fn[def as usize] = tuple_like;
+                        world.def_ctor_fn.set(def, tuple_like);
                         scope.push((name, def, false));
                     }
                 }
@@ -499,7 +499,7 @@ fn collect_body_items_nested(
                         let vsym = world.syms.intern(&vname);
                         let vdef = world.add_def(DefKind::Variant, vsym, def, vnode);
                         items.def_file.insert(vdef, file);
-                        world.def_ctor_fn[vdef as usize] = tuple_like;
+                        world.def_ctor_fn.set(vdef, tuple_like);
                         let vidx = world.def_variants[def as usize].len() as u32;
                         world.def_variants[def as usize].push(vdef);
                         world.def_variant_idx.insert(vdef, vidx);
@@ -1000,7 +1000,7 @@ fn collect_in(
                         .any(|child| matches!(src.kind(*child), N::TupleField | N::NamedField))
                         && !src.has_token(node, T::OpenBrace, 64);
                     if tuple_like || unit {
-                        world.def_ctor_fn[def as usize] = tuple_like;
+                        world.def_ctor_fn.set(def, tuple_like);
                         add_child(world, module, name, def, false);
                     }
                 }
@@ -1063,7 +1063,7 @@ fn collect_in(
                         let sym = world.syms.intern(&variant_name);
                         let variant = world.add_def(DefKind::Variant, sym, def, variant_node);
                         items.def_file.insert(variant, file);
-                        world.def_ctor_fn[variant as usize] = tuple_like;
+                        world.def_ctor_fn.set(variant, tuple_like);
                         world.def_variants[def as usize].push(variant);
                     }
                 }
@@ -1486,7 +1486,7 @@ fn reexport_kind_matches_ns(world: &World, def: u32, types: bool) -> bool {
         )
     } else {
         matches!(kind, DefKind::Fn | DefKind::Const | DefKind::Static | DefKind::Variant)
-            || (kind == DefKind::Struct && (world.def_ctor_fn[def as usize] || world.def_fields[def as usize].is_empty()))
+            || (kind == DefKind::Struct && (world.def_ctor_fn.contains(def) || world.def_fields[def as usize].is_empty()))
     }
 }
 
@@ -2886,7 +2886,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                         } else {
                             self_ty
                         };
-                        world.def_has_self[def as usize] = true;
+                        world.def_has_self.insert(def);
                         inputs.push(ty);
                     }
                     N::Param => {
@@ -4253,7 +4253,7 @@ pub fn eval_const_with_self(
             } else {
                 world.load_adt(def);
             }
-            if world.kind(def) == DefKind::Struct && !world.def_ctor_fn[def as usize] {
+            if world.kind(def) == DefKind::Struct && !world.def_ctor_fn.contains(def) {
                 return None;
             }
             let fields = world.def_fields[def as usize].len();
@@ -4385,7 +4385,7 @@ pub fn eval_const_with_self(
                 } else {
                     world.load_adt(def);
                 }
-                if !world.def_ctor_fn[def as usize] && world.def_fields[def as usize].is_empty() {
+                if !world.def_ctor_fn.contains(def) && world.def_fields[def as usize].is_empty() {
                     return Some(ConstVal::Struct(def, Vec::new()));
                 }
             }
@@ -6500,7 +6500,7 @@ fn ctfe_expr(
             if matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn) {
                 return Some(CtfeCtrl::Val(eval_const_fn(world, items, def, args, depth + 1, budget)?));
             }
-            if world.kind(def) == DefKind::Variant || (world.kind(def) == DefKind::Struct && world.def_ctor_fn[def as usize]) {
+            if world.kind(def) == DefKind::Variant || (world.kind(def) == DefKind::Struct && world.def_ctor_fn.contains(def)) {
                 return Some(CtfeCtrl::Val(ConstVal::Struct(def, args)));
             }
             None
@@ -7465,7 +7465,7 @@ pub fn bridge_ext_crate(
                 && world.def_node[ext_fn_def as usize] == NONE
             {
                 world.def_node[ext_fn_def as usize] = fn_node;
-                world.def_has_self[ext_fn_def as usize] = has_self || ext_has_self;
+                world.def_has_self.set(ext_fn_def, has_self || ext_has_self);
                 items.def_file.insert(ext_fn_def, file);
                 let fn_params = world.ext_param_syms(ext_fn_def);
                 items.params.insert(ext_fn_def, fn_params);
