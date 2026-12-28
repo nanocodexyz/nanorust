@@ -5,6 +5,17 @@ use nanorust_ir::{
 };
 use nanorust_sim_core::Prng;
 
+mod calls;
+mod loops;
+mod peepholes;
+mod shapes;
+
+use calls::{Helpers, LIBC_PER_MILLE, Libc, declare_helpers, declare_libc};
+use shapes::{
+    FLAT_HUGE_INSTS, FLAT_HUGE_PER_MILLE, FLAT_INSTS, FLAT_PER_MILLE, SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT,
+    VARIABLE_LENGTH_BYTES_MAX, VARIABLE_LENGTH_PER_MILLE, WIDE_ATOMIC_PER_MILLE, swap_if,
+};
+
 pub const FUNCTIONS_MAX: u64 = 5;
 pub const ARM_SEED_SALT: u64 = 0x6172_6d6f_7073_0001;
 pub const ARM_MODULE_PER_MILLE: u64 = 250;
@@ -119,6 +130,12 @@ struct FunctionGen<'a> {
     multiplier: u64,
     cost: u64,
     tiny: bool,
+    shape: &'a mut Prng,
+    shapes: bool,
+    libc: Option<Libc>,
+    helpers: Option<Helpers>,
+    flat: bool,
+    big_frame: bool,
 }
 
 pub fn generate(seed: u64) -> Generated {
@@ -139,6 +156,10 @@ pub fn generate(seed: u64) -> Generated {
     let scalars = features.scalars();
     let abi_scalars = features.abi_scalars();
     let mut module = Module::new();
+    let mut shape = Prng::new(seed ^ SHAPE_SEED_SALT);
+    let shapes = shape.chance(SHAPE_MODULE_PER_MILLE);
+    let libc = (shapes && shape.chance(LIBC_PER_MILLE)).then(|| declare_libc(&mut module));
+    let helpers = shapes.then(|| declare_helpers(&mut module, &mut shape));
     let count = prng.between(1, FUNCTIONS_MAX);
     let mut declared: Vec<(FuncId, Signature, u64, SigId)> = Vec::new();
     let mut datas = Vec::new();
@@ -170,6 +191,7 @@ pub fn generate(seed: u64) -> Generated {
             relocs: Vec::new(),
         }),
     });
+    datas.extend(helpers.map(|helpers| (helpers.zeros, false)));
     let mut side = Prng::new(seed ^ NOALIAS_SEED_SALT);
     let mut invoke_prng = Prng::new(seed ^ INVOKE_SEED_SALT);
     let mut exports = Vec::new();
@@ -202,6 +224,7 @@ pub fn generate(seed: u64) -> Generated {
         let entry = builder.entry_block();
         let mut pool: Vec<Value> = builder.block_params(entry).to_vec();
         let noalias = if noalias { pool.pop() } else { None };
+        let flat = shapes && !tiny && shape.chance(FLAT_PER_MILLE);
         let mut function = FunctionGen {
             features,
             scalars: scalars.clone(),
@@ -220,6 +243,12 @@ pub fn generate(seed: u64) -> Generated {
             multiplier: 1,
             cost: 0,
             tiny,
+            shape: &mut shape,
+            shapes,
+            libc,
+            helpers,
+            flat,
+            big_frame: false,
         };
         let slots = function.prng.between(0, SLOTS_MAX);
         let mut aligns = Vec::new();
@@ -235,13 +264,14 @@ pub fn generate(seed: u64) -> Generated {
             let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
             builder.memset(addr, zero, length);
         }
-        let filled = if side.chance(FILL_PER_MILLE) {
-            fill_loop(&mut builder, &mut side, &function.pool)
+        let filled = if side.chance(FILL_PER_MILLE) && !flat {
+            let variants = shapes.then_some(&mut *function.shape);
+            fill_loop(&mut builder, &mut side, &function.pool, variants)
         } else {
             Vec::new()
         };
         function.region(&mut builder, 0);
-        let invoke_vals = if !declared.is_empty() && !tiny && invoke_prng.chance(INVOKE_PER_MILLE) {
+        let invoke_vals = if !declared.is_empty() && !tiny && invoke_prng.chance(INVOKE_PER_MILLE) && !flat {
             function.emit_invoke_patterns(&mut builder, &mut invoke_prng)
         } else {
             Vec::new()
@@ -296,6 +326,7 @@ pub fn generate(seed: u64) -> Generated {
             exports.push(id);
         }
     }
+    exports.extend(helpers.map(|helpers| helpers.leaf));
     Generated { module, exports }
 }
 
@@ -708,7 +739,8 @@ impl FunctionGen<'_> {
 
     fn atomic(&mut self, builder: &mut FunctionBuilder) -> Option<Value> {
         let region = self.prng.index(self.region_count());
-        let ty = if self.features.wide && self.prng.chance(15) {
+        let wide = self.features.wide && self.prng.chance(15);
+        let ty = if wide || (self.features.wide && self.shapes && self.shape.chance(WIDE_ATOMIC_PER_MILLE)) {
             Type::I128
         } else {
             *self.prng.pick(&[Type::I8, Type::I16, Type::I32, Type::I64])
@@ -769,6 +801,20 @@ impl FunctionGen<'_> {
         builder.cast(CastOp::Bitcast, Type::V128, wide)
     }
 
+    fn canonical_lanes(&mut self, builder: &mut FunctionBuilder, lanes: Lanes, value: Value) -> Value {
+        let ordered = builder.vector(VectorOp::CmpEq, lanes, value, value);
+        let kept = builder.vector(VectorOp::And, lanes, value, ordered);
+        let unordered = builder.vector(VectorOp::CmpUnord, lanes, value, value);
+        let nan = if lanes.lane() == Type::F32 {
+            builder.fconst(Type::F32, 0x7fc0_0000)
+        } else {
+            builder.fconst(Type::F64, 0x7ff8_0000_0000_0000)
+        };
+        let nan = builder.splat(lanes, nan);
+        let patch = builder.vector(VectorOp::And, lanes, unordered, nan);
+        builder.vector(VectorOp::Or, lanes, kept, patch)
+    }
+
     fn lane_value(&mut self, builder: &mut FunctionBuilder, lanes: Lanes) -> Value {
         let value = self.value(builder, lanes.lane());
         if lanes.is_float() { self.canonical(builder, value) } else { value }
@@ -779,6 +825,7 @@ impl FunctionGen<'_> {
         let lanes = *self.prng.pick(Lanes::ALL);
         match self.prng.weighted(&[8, 3, 2, 3, 2, 2, 2, 1]) {
             0 => {
+                let arithmetic = |op: VectorOp| matches!(op, VectorOp::Add | VectorOp::Sub | VectorOp::Mul | VectorOp::Div);
                 let legal: Vec<VectorOp> = VectorOp::ALL
                     .iter()
                     .copied()
@@ -786,6 +833,7 @@ impl FunctionGen<'_> {
                     .filter(|op| !(*op == VectorOp::PackU && lanes == Lanes::I32x4))
                     .filter(|op| {
                         !lanes.is_float()
+                            || (self.shapes && arithmetic(*op))
                             || matches!(
                                 op,
                                 VectorOp::And
@@ -803,7 +851,12 @@ impl FunctionGen<'_> {
                     .collect();
                 let op = legal[self.prng.index(legal.len())];
                 let b = self.vector_value(builder);
-                builder.vector(op, lanes, a, b)
+                let made = builder.vector(op, lanes, a, b);
+                if lanes.is_float() && arithmetic(op) {
+                    self.canonical_lanes(builder, lanes, made)
+                } else {
+                    made
+                }
             }
             1 => {
                 let legal: Vec<VectorShiftOp> = VectorShiftOp::ALL.iter().copied().filter(|op| op.legal(lanes)).collect();
@@ -1072,8 +1125,18 @@ impl FunctionGen<'_> {
                 let source = self.prng.index(self.region_count());
                 let length = self.prng.between(0, u64::from(SLOT_BYTES / 2));
                 let start = self.prng.below(u64::from(SLOT_BYTES) - length);
+                let variable = self.shapes && self.shape.chance(VARIABLE_LENGTH_PER_MILLE);
+                let start = if variable {
+                    start.min(u64::from(SLOT_BYTES) - VARIABLE_LENGTH_BYTES_MAX)
+                } else {
+                    start
+                };
                 let dst = self.region_addr(builder, destination, i32::try_from(start).expect("small"));
-                let len = builder.iconst(Type::I64, u128::from(length));
+                let len = if variable {
+                    self.masked(builder, Type::I64, VARIABLE_LENGTH_BYTES_MAX)
+                } else {
+                    builder.iconst(Type::I64, u128::from(length))
+                };
                 match self.prng.below(3) {
                     0 => {
                         let byte = self.value(builder, Type::I8);
@@ -1360,9 +1423,23 @@ impl FunctionGen<'_> {
 
     fn region(&mut self, builder: &mut FunctionBuilder, depth: u32) {
         let count = self.prng.between(1, if self.tiny { 4 } else { INSTS_PER_REGION_MAX });
+        let count = if self.flat && depth == 0 {
+            if self.shape.chance(FLAT_HUGE_PER_MILLE) {
+                FLAT_HUGE_INSTS
+            } else {
+                FLAT_INSTS
+            }
+        } else {
+            count
+        };
         for _ in 0..count {
+            if self.shapes && !self.tiny && self.shape.chance(SHAPE_PER_MILLE) {
+                self.shape(builder, depth);
+            }
             let nested = if depth < REGION_DEPTH_MAX && !self.tiny { 1 } else { 0 };
-            match self.prng.weighted(&[20, 2 * nested, 2 * nested, nested]) {
+            let nested = if self.flat && depth > 0 { 0 } else { nested };
+            let loops = if self.flat { 0 } else { 2 * nested };
+            match self.prng.weighted(&[20, 2 * nested, loops, nested]) {
                 0 => self.inst(builder),
                 1 => self.diamond(builder, depth),
                 2 => self.counted_loop(builder, depth),
@@ -1757,7 +1834,12 @@ impl FunctionGen<'_> {
     }
 }
 
-fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -> Vec<Value> {
+fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value], mut variants: Option<&mut Prng>) -> Vec<Value> {
+    let mut variant = |per_mille: u64| variants.as_mut().is_some_and(|shape| shape.chance(per_mille));
+    let uniform = variant(loops::FILL_UNIFORM_PER_MILLE);
+    let displaced = variant(300);
+    let commuted = variant(300);
+    let multiplied = variant(300);
     let shift = side.below(4) as u32;
     let stride = 1u32 << shift;
     let ty = Type::int_of_bytes(stride).expect("power of two up to 8");
@@ -1779,9 +1861,10 @@ fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -
         },
         None => builder.iconst(Type::I64, u128::from(side.below(u64::from(elements)))),
     };
-    let mask = builder.iconst(Type::I64, u128::from(elements - 1));
+    let mask = builder.iconst(Type::I64, u128::from(if displaced { elements / 2 - 1 } else { elements - 1 }));
     let bound = builder.binary(BinaryOp::Band, raw, mask);
-    let value = builder.iconst(ty, u128::from(side.next_u64()) & ty.mask());
+    let bits = u128::from(side.next_u64()) & ty.mask();
+    let value = builder.iconst(ty, if uniform { (bits & 0xff) * (ty.mask() / 0xff) } else { bits });
     let header = builder.create_block();
     let index = builder.append_block_param(header, Type::I64);
     let body = builder.create_block();
@@ -1796,14 +1879,24 @@ fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -
     let wide = builder.cast(CastOp::Bitcast, Type::Ptr, index);
     let scaled = if shift == 0 {
         wide
+    } else if multiplied {
+        let size = builder.iconst(Type::Ptr, u128::from(stride));
+        builder.binary(BinaryOp::Imul, wide, size)
     } else {
         let amount = builder.iconst(Type::Ptr, u128::from(shift));
         builder.binary(BinaryOp::Ishl, wide, amount)
     };
-    let addr = builder.binary(BinaryOp::Iadd, base, scaled);
-    builder.store(MemFlags::aligned(stride), value, addr, 0);
+    let (left, right) = swap_if(commuted, base, scaled);
+    let addr = builder.binary(BinaryOp::Iadd, left, right);
+    builder.store(
+        MemFlags::aligned(stride),
+        value,
+        addr,
+        if displaced { i32::try_from(stride).expect("small") } else { 0 },
+    );
     let one = builder.iconst(Type::I64, 1);
-    let next = builder.binary(BinaryOp::Iadd, index, one);
+    let (left, right) = swap_if(commuted, index, one);
+    let next = builder.binary(BinaryOp::Iadd, left, right);
     builder.jump(header, &[next]);
     builder.seal_block(header);
     builder.switch_to_block(exit);
