@@ -326,6 +326,28 @@ fn write_cold_ty_name(world: &World, ty: Ty, out: &mut String) {
     }
 }
 
+fn generic_opaque_closure_symbol(crate_name: &str, base_oc: &str, world: &mut World, cargs: &[Ty]) -> String {
+    let mut out = String::with_capacity(base_oc.len() + crate_name.len() + cargs.len() * 16 + 8);
+    out.push_str(base_oc);
+    out.push('@');
+    out.push_str(crate_name);
+    out.push('<');
+    let mut first = true;
+    for &arg in cargs {
+        if world.tys.kind(arg) == K::Region {
+            continue;
+        }
+        let norm = world.normalize_deep(arg);
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_cold_ty_name(world, norm, &mut out);
+    }
+    out.push('>');
+    out
+}
+
 pub fn cold_fn_symbol(crate_name: &str, world: &World, def: u32, args: &[Ty]) -> String {
     use std::fmt::Write as _;
     let path = world.path_small(def);
@@ -12496,12 +12518,18 @@ impl<'a> Lower<'a> {
         } else {
             let fn_sig_ty = self.world.tys.fn_ptr(&sig_inputs, 0);
             let (sig, arg_passes, ret_pass) = fn_abi(self.world, fn_sig_ty)?;
+            let has_non_region_cargs = cargs.iter().any(|&t| self.world.tys.kind(t) != K::Region);
             let is_exported_opaque_closure = info.parent_def != NONE
                 && !self.world.ext.def_src.contains_key(&info.parent_def)
-                && cargs.iter().all(|&t| self.world.tys.kind(t) == K::Region)
+                && !has_non_region_cargs
                 && self.world.opaque_owner.values().any(|&o| o == info.parent_def);
             let (symbol, linkage) = if let Some(ext_sym) = self.world.extern_closure_symbols.get(&id).cloned() {
-                (ext_sym, Linkage::Import)
+                let sym = if has_non_region_cargs {
+                    generic_opaque_closure_symbol(&self.ctx.crate_name, &ext_sym, self.world, cargs)
+                } else {
+                    ext_sym
+                };
+                (sym, Linkage::Import)
             } else if is_exported_opaque_closure {
                 let local_ord = self.world.closures[..id as usize]
                     .iter()
@@ -12512,6 +12540,25 @@ impl<'a> Lower<'a> {
                 let sym = format!("__nr_oc_{}::{rel}::{local_ord}", self.ctx.crate_name);
                 let link = if self.t.def == info.parent_def {
                     Linkage::Export
+                } else {
+                    Linkage::Import
+                };
+                (sym, link)
+            } else if info.parent_def != NONE
+                && has_non_region_cargs
+                && let Some(&(rec_id, _)) = self.world.ext.def_src.get(&info.parent_def)
+            {
+                let krate = self.world.ext.recs[rec_id as usize].krate();
+                let local_ord = self.world.closures[..id as usize]
+                    .iter()
+                    .filter(|c| c.parent_def == info.parent_def)
+                    .count() as u32;
+                let mut rel = String::new();
+                self.world.push_nrx_canon_path(info.parent_def, &mut rel);
+                let base = format!("__nr_oc_{krate}::{rel}::{local_ord}");
+                let sym = generic_opaque_closure_symbol(&self.ctx.crate_name, &base, self.world, cargs);
+                let link = if self.t.def == info.parent_def {
+                    Linkage::Local
                 } else {
                     Linkage::Import
                 };

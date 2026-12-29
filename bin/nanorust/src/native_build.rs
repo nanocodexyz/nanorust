@@ -229,6 +229,8 @@ struct BuildScriptResult {
     metadata: BTreeMap<String, String>,
     link_libs: Vec<String>,
     link_search: Vec<PathBuf>,
+    rerun_if_changed: Vec<PathBuf>,
+    rerun_if_env_changed: Vec<String>,
     ran: bool,
 }
 
@@ -1220,8 +1222,17 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             }
         }
         run_objs.push(unit.obj_path.clone());
-        let watched = collect_fast_inputs(&manifest_file, &ws_root, &packages, &visited_list, &nodes, false);
-        write_fast_run_stamp(opts, &manifest_file, &target_dir, &watched, &run_objs, bin_name);
+        if let Some(watched) = collect_fast_inputs(
+            &manifest_file,
+            &ws_root,
+            &packages,
+            &visited_list,
+            &nodes,
+            &pkg_build_results,
+            false,
+        ) {
+            write_fast_run_stamp(opts, &manifest_file, &target_dir, &watched, &run_objs, bin_name);
+        }
         let rc = run_standalone_with_args(&run_objs, bin_name, &opts.run_args)?;
         if !opts.quiet && rc == 0 {
             let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1272,8 +1283,17 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
 
     if matches!(opts.action, NativeAction::Build | NativeAction::Check) && build_scripts_run == 0 {
         let out_paths: Vec<PathBuf> = linked_bins.iter().map(|(_, p)| p.clone()).collect();
-        let watched = collect_fast_inputs(&manifest_file, &ws_root, &packages, &visited_list, &nodes, false);
-        write_fast_build_stamp(opts, &manifest_file, &target_dir, nodes.len() as u32, &watched, &out_paths);
+        if let Some(watched) = collect_fast_inputs(
+            &manifest_file,
+            &ws_root,
+            &packages,
+            &visited_list,
+            &nodes,
+            &pkg_build_results,
+            false,
+        ) {
+            write_fast_build_stamp(opts, &manifest_file, &target_dir, nodes.len() as u32, &watched, &out_paths);
+        }
     }
 
     if !opts.quiet {
@@ -1446,6 +1466,9 @@ fn compile_unit(
         }
         key_hasher.field("env_k", k.as_bytes());
         key_hasher.field("env_v", v.as_bytes());
+    }
+    if uses_out_dir && let Some(out_dir_str) = env_vars.get("OUT_DIR") {
+        hash_dir_contents_into(&mut key_hasher, Path::new(out_dir_str), "out_dir");
     }
     for (path, text) in &source_files {
         let rel = path.strip_prefix(&node.manifest_dir).unwrap_or(path);
@@ -2085,13 +2108,16 @@ fn run_native_build_script(
     let pkg_build_dir = build_dir.join(format!("{}-{key}", pkg.name));
     let out_dir = pkg_build_dir.join("out");
     let stamp_path = pkg_build_dir.join("stdout.txt");
+    let watch_path = pkg_build_dir.join("rerun.bin");
     fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
 
     if stamp_path.is_file()
+        && watch_path.is_file()
         && out_dir.is_dir()
+        && verify_build_script_watch(&watch_path, &pkg.dir)
         && let Ok(stdout) = fs::read_to_string(&stamp_path)
     {
-        let mut parsed = parse_build_script_stdout(&stdout, &out_dir);
+        let mut parsed = parse_build_script_stdout(&stdout, &out_dir, &pkg.dir);
         parsed.ran = false;
         return Ok(parsed);
     }
@@ -2301,12 +2327,13 @@ fn run_native_build_script(
     }
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let _ = write_atomic(&stamp_path, stdout.as_bytes(), 0o644);
-    let mut parsed = parse_build_script_stdout(&stdout, &out_dir);
+    let mut parsed = parse_build_script_stdout(&stdout, &out_dir, &pkg.dir);
+    write_build_script_watch(&watch_path, &pkg.dir, &parsed.rerun_if_changed, &parsed.rerun_if_env_changed);
     parsed.ran = true;
     Ok(parsed)
 }
 
-fn parse_build_script_stdout(stdout: &str, out_dir: &Path) -> BuildScriptResult {
+fn parse_build_script_stdout(stdout: &str, out_dir: &Path, manifest_dir: &Path) -> BuildScriptResult {
     let mut res = BuildScriptResult::default();
     res.envs.insert("OUT_DIR".to_string(), out_dir.to_string_lossy().into_owned());
     for line in stdout.lines() {
@@ -2353,6 +2380,17 @@ fn parse_build_script_stdout(stdout: &str, out_dir: &Path) -> BuildScriptResult 
             let path = raw_path.trim();
             if !path.is_empty() && !(cfg!(target_os = "linux") && kind_spec == "framework") {
                 res.link_search.push(PathBuf::from(path));
+            }
+        } else if let Some(path_raw) = rest.strip_prefix("rerun-if-changed=") {
+            if !path_raw.is_empty() {
+                let p = PathBuf::from(path_raw);
+                let resolved = if p.is_absolute() { p } else { manifest_dir.join(p) };
+                res.rerun_if_changed.push(resolved);
+            }
+        } else if let Some(var_raw) = rest.strip_prefix("rerun-if-env-changed=") {
+            let var = var_raw.trim();
+            if !var.is_empty() {
+                res.rerun_if_env_changed.push(var.to_string());
             }
         } else if is_modern {
             if let Some(meta_raw) = rest.strip_prefix("metadata=")
@@ -8631,8 +8669,12 @@ fn run_native_tests(
             total_tests += selected.len();
         }
     }
-    if opts.jit && sysroot.standalone && !opts.test_list && !jit_suites_objs.is_empty() {
-        let watched = collect_fast_inputs(manifest_file, ws_root, packages, selected_roots, nodes, true);
+    if opts.jit
+        && sysroot.standalone
+        && !opts.test_list
+        && !jit_suites_objs.is_empty()
+        && let Some(watched) = collect_fast_inputs(manifest_file, ws_root, packages, selected_roots, nodes, pkg_build_results, true)
+    {
         write_fast_test_stamp(
             opts,
             manifest_file,
@@ -9065,8 +9107,9 @@ fn collect_fast_inputs(
     packages: &[ResolvedPackage],
     pkg_indices: &[usize],
     nodes: &[DagNode],
+    pkg_build_results: &HashMap<usize, BuildScriptResult>,
     include_tests_dir: bool,
-) -> Vec<(PathBuf, WatchKind)> {
+) -> Option<Vec<(PathBuf, WatchKind)>> {
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut out: Vec<(PathBuf, WatchKind)> = Vec::new();
     let mut add = |p: PathBuf, kind: WatchKind| {
@@ -9150,7 +9193,314 @@ fn collect_fast_inputs(
             }
         }
     }
-    out
+    let mut bs_indices: Vec<usize> = pkg_build_results.keys().copied().collect();
+    bs_indices.sort_unstable();
+    for pkg_idx in bs_indices {
+        let bs = &pkg_build_results[&pkg_idx];
+        if !bs.rerun_if_env_changed.is_empty() {
+            return None;
+        }
+        let pkg_dir = &packages[pkg_idx].dir;
+        for watched_path in &bs.rerun_if_changed {
+            let Ok(meta) = fs::metadata(watched_path) else {
+                return None;
+            };
+            if meta.is_dir() {
+                for (entry_path, is_dir) in collect_dir_tree_sorted(watched_path, pkg_dir) {
+                    add(entry_path, if is_dir { WatchKind::Directory } else { WatchKind::Source });
+                }
+            } else if meta.is_file() {
+                add(watched_path.clone(), WatchKind::Source);
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+const BS_WATCH_MAGIC: &[u8; 8] = b"NRBSW001";
+
+fn collect_dir_tree_sorted(root: &Path, pkg_dir: &Path) -> Vec<(PathBuf, bool)> {
+    let skip_target = pkg_dir.join("target");
+    let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        entries.push((dir.clone(), true));
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut kids: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        kids.sort();
+        for kid in kids {
+            if kid == skip_target || kid.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&kid) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(kid);
+            } else if meta.is_file() {
+                entries.push((kid, false));
+            }
+        }
+    }
+    entries.sort();
+    entries
+}
+
+fn hash_dir_contents_into(hasher: &mut Hasher, dir: &Path, label: &str) {
+    if !dir.is_dir() {
+        return;
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        let mut kids: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        kids.sort();
+        for kid in kids {
+            let Ok(meta) = fs::metadata(&kid) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(kid);
+            } else if meta.is_file() {
+                files.push(kid);
+            }
+        }
+    }
+    files.sort();
+    for file in files {
+        let rel = file.strip_prefix(dir).unwrap_or(&file);
+        hasher.field(label, rel.to_string_lossy().as_bytes());
+        if let Ok(bytes) = fs::read(&file) {
+            hasher.field(label, &bytes);
+        }
+    }
+}
+
+fn write_build_script_watch(watch_path: &Path, pkg_dir: &Path, rerun_paths: &[PathBuf], rerun_envs: &[String]) {
+    let mut buf = Vec::with_capacity(1024);
+    buf.extend_from_slice(BS_WATCH_MAGIC);
+    let uniq_envs: BTreeSet<&str> = rerun_envs.iter().map(String::as_str).collect();
+    push_u32(&mut buf, uniq_envs.len() as u32);
+    for var in uniq_envs {
+        push_bytes(&mut buf, var.as_bytes());
+        match env::var_os(var) {
+            Some(val) => {
+                buf.push(1);
+                push_bytes(&mut buf, val.as_encoded_bytes());
+            }
+            None => {
+                buf.push(0);
+            }
+        }
+    }
+    let uniq_paths: BTreeSet<&Path> = rerun_paths.iter().map(PathBuf::as_path).collect();
+    push_u32(&mut buf, uniq_paths.len() as u32);
+    for path in uniq_paths {
+        let Some(path_str) = path.to_str() else {
+            return;
+        };
+        push_bytes(&mut buf, path_str.as_bytes());
+        match fs::metadata(path) {
+            Err(_) => {
+                buf.push(0);
+            }
+            Ok(meta) if meta.is_file() => {
+                let Ok(bytes) = fs::read(path) else {
+                    return;
+                };
+                buf.push(1);
+                push_u64(&mut buf, meta.len());
+                push_i64(&mut buf, meta.mtime());
+                push_i64(&mut buf, meta.mtime_nsec());
+                buf.extend_from_slice(&nanorust::sha256::digest(&bytes).0);
+            }
+            Ok(meta) if meta.is_dir() => {
+                let tree = collect_dir_tree_sorted(path, pkg_dir);
+                buf.push(2);
+                push_u32(&mut buf, tree.len() as u32);
+                for (entry_path, is_dir) in tree {
+                    let Some(ep_str) = entry_path.to_str() else {
+                        return;
+                    };
+                    let Some((len, mt, mtn)) = stat_tuple(&entry_path) else {
+                        return;
+                    };
+                    buf.push(u8::from(is_dir));
+                    push_bytes(&mut buf, ep_str.as_bytes());
+                    push_u64(&mut buf, len);
+                    push_i64(&mut buf, mt);
+                    push_i64(&mut buf, mtn);
+                    if !is_dir {
+                        let Ok(bytes) = fs::read(&entry_path) else {
+                            return;
+                        };
+                        buf.extend_from_slice(&nanorust::sha256::digest(&bytes).0);
+                    }
+                }
+            }
+            Ok(_) => {
+                buf.push(0);
+            }
+        }
+    }
+    let _ = write_atomic(watch_path, &buf, 0o644);
+}
+
+fn verify_build_script_watch(watch_path: &Path, pkg_dir: &Path) -> bool {
+    let Ok(data) = fs::read(watch_path) else {
+        return false;
+    };
+    if !data.starts_with(BS_WATCH_MAGIC) {
+        return false;
+    }
+    let mut pos = BS_WATCH_MAGIC.len();
+    let Some(env_count) = read_u32(&data, &mut pos) else {
+        return false;
+    };
+    for _ in 0..env_count {
+        let Some(name_len) = read_u32(&data, &mut pos) else {
+            return false;
+        };
+        let Some(name_bytes) = data.get(pos..pos + name_len as usize) else {
+            return false;
+        };
+        pos += name_len as usize;
+        let Ok(var_name) = std::str::from_utf8(name_bytes) else {
+            return false;
+        };
+        let Some(&present) = data.get(pos) else {
+            return false;
+        };
+        pos += 1;
+        match (present, env::var_os(var_name)) {
+            (0, None) => {}
+            (1, Some(cur_val)) => {
+                let Some(val_len) = read_u32(&data, &mut pos) else {
+                    return false;
+                };
+                let Some(val_bytes) = data.get(pos..pos + val_len as usize) else {
+                    return false;
+                };
+                pos += val_len as usize;
+                if cur_val.as_encoded_bytes() != val_bytes {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    let Some(path_count) = read_u32(&data, &mut pos) else {
+        return false;
+    };
+    for _ in 0..path_count {
+        let Some(path) = read_path(&data, &mut pos) else {
+            return false;
+        };
+        let Some(&tag) = data.get(pos) else {
+            return false;
+        };
+        pos += 1;
+        match tag {
+            0 => {
+                if fs::metadata(path).is_ok() {
+                    return false;
+                }
+            }
+            1 => {
+                let Some(len) = read_u64(&data, &mut pos) else {
+                    return false;
+                };
+                let Some(mt) = read_i64(&data, &mut pos) else {
+                    return false;
+                };
+                let Some(mtn) = read_i64(&data, &mut pos) else {
+                    return false;
+                };
+                let end = pos + nanorust::sha256::DIGEST_BYTES;
+                let Some(digest) = data.get(pos..end) else {
+                    return false;
+                };
+                pos = end;
+                let Some((clen, cmt, cmtn)) = stat_tuple(path) else {
+                    return false;
+                };
+                if clen != len || cmt != mt || cmtn != mtn {
+                    return false;
+                }
+                let Ok(bytes) = fs::read(path) else {
+                    return false;
+                };
+                if nanorust::sha256::digest(&bytes).0 != digest {
+                    return false;
+                }
+            }
+            2 => {
+                let Ok(meta) = fs::metadata(path) else {
+                    return false;
+                };
+                if !meta.is_dir() {
+                    return false;
+                }
+                let Some(entry_count) = read_u32(&data, &mut pos) else {
+                    return false;
+                };
+                let cur_tree = collect_dir_tree_sorted(path, pkg_dir);
+                if cur_tree.len() != entry_count as usize {
+                    return false;
+                }
+                for (cur_path, cur_is_dir) in cur_tree {
+                    let Some(&is_dir_byte) = data.get(pos) else {
+                        return false;
+                    };
+                    pos += 1;
+                    let is_dir = is_dir_byte != 0;
+                    let Some(rec_path) = read_path(&data, &mut pos) else {
+                        return false;
+                    };
+                    let Some(len) = read_u64(&data, &mut pos) else {
+                        return false;
+                    };
+                    let Some(mt) = read_i64(&data, &mut pos) else {
+                        return false;
+                    };
+                    let Some(mtn) = read_i64(&data, &mut pos) else {
+                        return false;
+                    };
+                    if is_dir != cur_is_dir || rec_path != cur_path {
+                        return false;
+                    }
+                    let Some((clen, cmt, cmtn)) = stat_tuple(&cur_path) else {
+                        return false;
+                    };
+                    if cmt != mt || cmtn != mtn || (!is_dir && clen != len) {
+                        return false;
+                    }
+                    if !is_dir {
+                        let end = pos + nanorust::sha256::DIGEST_BYTES;
+                        let Some(digest) = data.get(pos..end) else {
+                            return false;
+                        };
+                        pos = end;
+                        let Ok(bytes) = fs::read(&cur_path) else {
+                            return false;
+                        };
+                        if nanorust::sha256::digest(&bytes).0 != digest {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    pos == data.len()
 }
 
 fn encode_watched(buf: &mut Vec<u8>, watched: &[(PathBuf, WatchKind)]) -> bool {

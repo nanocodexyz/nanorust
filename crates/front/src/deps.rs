@@ -1064,6 +1064,12 @@ impl World {
                 out[idx] = self.syms.intern(&name);
             }
         }
+        if !self.def_param_kinds.contains_key(&def)
+            && let Some(ks) = self.param_kinds(def)
+            && ks.iter().any(|&k| k != schema::PARAM_TYPE)
+        {
+            Arc::make_mut(&mut self.def_param_kinds).insert(def, ks);
+        }
         out
     }
 
@@ -1176,7 +1182,7 @@ impl World {
                 let (prefix, last) = path.rsplit_once("::")?;
                 let parent = self.path_def(prefix)?;
                 if self.kind(parent) == DefKind::Trait {
-                    return self.trait_assoc_def(parent, last);
+                    return self.trait_assoc_def(parent, last).or_else(|| self.trait_method(parent, last));
                 }
                 None
             })
