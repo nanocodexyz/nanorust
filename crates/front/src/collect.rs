@@ -2655,6 +2655,17 @@ impl TyCx<'_> {
                             unsupported("type path kind", node)
                         }
                     }
+                    PathRes::Def(def)
+                        if world.kind(def) == DefKind::Trait
+                            && matches!(
+                                self.items.files[self.file as usize].file.edition,
+                                Some(nanorust_syntax::Edition::E2015 | nanorust_syntax::Edition::E2018)
+                            ) =>
+                    {
+                        let trait_hash = world.def_hash.get(&def).copied().unwrap_or(def as u128);
+                        let preds = vec![(0u8, trait_hash, args, None)];
+                        Ok(world.intern_dyn(preds))
+                    }
                     _ => unsupported("type path kind", node),
                 }
             }

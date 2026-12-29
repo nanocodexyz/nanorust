@@ -29,12 +29,12 @@ SELFHOST_BINS = [
 ]
 
 BIN_EXEC_CHECKS = {
-    "nanorust-export": (["--help"], None),
+    "nanorust-export": ([], 2),
     "nanorust-jit": (["--help"], None),
     "nanorust-syntax": (["--help"], None),
     "nanorust-ir": (["--help"], None),
     "nanorust-ld": (["--help"], None),
-    "nanorust-front": (["--help"], None),
+    "nanorust-front": ([], 2),
     "nanorust": (["--help"], 0),
 }
 
@@ -212,10 +212,10 @@ def build_specs(jobs: int) -> dict[str, list[TargetSpec]]:
             ),
             TargetSpec(
                 repo="nanocode",
-                label="-p nanocode-djs-core --lib",
+                label="-p nanocode-code-mode-engine --lib",
                 kind="build",
-                build_args=["-j", str(jobs), "-p", "nanocode-djs-core", "--lib"],
-                lock_roots=["nanocode-djs-core"],
+                build_args=["-j", str(jobs), "-p", "nanocode-code-mode-engine", "--lib"],
+                lock_roots=["nanocode-code-mode-engine"],
                 bin_names=[],
             ),
             TargetSpec(

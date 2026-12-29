@@ -3277,6 +3277,9 @@ impl<'a> Lower<'a> {
         expr: u32,
     ) -> R<Option<V>> {
         let opt_def = self.world.tys.a(ret_ty);
+        if let Some(v) = self.emit_env_vars_next(iter_addr, iter_ty, ret_ty, some_v, none_v)? {
+            return Ok(Some(v));
+        }
         if self.empty_iter_item(iter_ty).is_some() {
             return self.construct(ret_ty, none_v, &[]).map(Some);
         }

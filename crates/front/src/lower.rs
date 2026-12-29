@@ -2357,6 +2357,9 @@ impl<'a> Lower<'a> {
                     if !matches!(cap.mode, CaptureMode::ByRef | CaptureMode::ByMutRef) {
                         continue;
                     }
+                    if (cap.local as usize) >= self.t.locals.len() {
+                        continue;
+                    }
                     if self.t.capture_field(self.src, cap.local).is_some() {
                         continue;
                     }
@@ -2375,8 +2378,10 @@ impl<'a> Lower<'a> {
                     let info = &mut self.world.closures[ci as usize];
                     for idx in upgrades {
                         let local = info.captures[idx].local;
-                        info.captures[idx].mode = CaptureMode::ByValue;
-                        info.captures[idx].ty = self.t.locals[local as usize].ty;
+                        if (local as usize) < self.t.locals.len() {
+                            info.captures[idx].mode = CaptureMode::ByValue;
+                            info.captures[idx].ty = self.t.locals[local as usize].ty;
+                        }
                     }
                     info.kind = ClosureKind::FnOnce;
                 }
@@ -2385,6 +2390,9 @@ impl<'a> Lower<'a> {
         if let Some(cids) = self.world.closures_by_parent.get(&def) {
             for &ci in cids {
                 for cap in &self.world.closures[ci as usize].captures {
+                    if (cap.local as usize) >= self.t.locals.len() {
+                        continue;
+                    }
                     if matches!(cap.mode, CaptureMode::ByRef | CaptureMode::ByMutRef) {
                         let root = self.t.capture_field(self.src, cap.local).map_or(cap.local, |(root, _)| root);
                         self.addr_taken.insert(root);
@@ -2898,7 +2906,24 @@ impl<'a> Lower<'a> {
                 };
                 Ok(self.b.load(ir_scalar(scalar), MemFlags::aligned(align), addr, 0))
             }
-            _ => unsupported("scalar value expected", NONE),
+            V::Pair(a, _) => {
+                let (_, _, repr) = self.lay_basic(ty)?;
+                if matches!(repr, Repr::Scalar(_)) {
+                    Ok(a)
+                } else {
+                    unsupported("scalar value expected", NONE)
+                }
+            }
+            V::Zst => {
+                let (size, _, repr) = self.lay_basic(ty)?;
+                if size == 0 {
+                    Ok(self.b.iconst(Type::I64, 0))
+                } else if let Repr::Scalar(scalar) = repr {
+                    Ok(self.b.iconst(ir_scalar(scalar), 0))
+                } else {
+                    unsupported("scalar value expected", NONE)
+                }
+            }
         }
     }
 
@@ -2917,7 +2942,24 @@ impl<'a> Lower<'a> {
                     .load(ir_scalar(b), MemFlags::aligned(b.prim.bytes().min(align)), addr, offset as i32);
                 Ok((first, second))
             }
-            _ => unsupported("pair value expected", NONE),
+            V::Scalar(val) => {
+                let (_, _, repr) = self.lay_basic(ty)?;
+                if let Repr::Pair(_, _) = repr {
+                    let spilled = self.spill(V::Scalar(val), ty)?;
+                    let v = self.read(spilled, ty)?;
+                    self.pair(v, ty)
+                } else {
+                    Ok((val, self.b.iconst(Type::I64, 0)))
+                }
+            }
+            V::Zst => {
+                let (_, _, repr) = self.lay_basic(ty)?;
+                if let Repr::Pair(a, b) = repr {
+                    Ok((self.b.iconst(ir_scalar(a), 0), self.b.iconst(ir_scalar(b), 0)))
+                } else {
+                    Ok((self.b.iconst(Type::I64, 0), self.b.iconst(Type::I64, 0)))
+                }
+            }
         }
     }
 
@@ -3290,7 +3332,14 @@ impl<'a> Lower<'a> {
                 };
                 Ok(addr)
             }
-            Place::Var(_) => unsupported("address of a register local", node),
+            Place::Var(var) => {
+                let val = self.b.use_var(var);
+                let spilled = self.spill(V::Scalar(val), ty)?;
+                let Place::Mem(addr, _) = spilled else {
+                    return unsupported("address of a register local", node);
+                };
+                Ok(addr)
+            }
         }
     }
 
@@ -12805,6 +12854,9 @@ impl<'a> Lower<'a> {
             };
             let env_lay = self.lay(closure_ty)?;
             for (idx, cap) in info.captures.iter().enumerate() {
+                if (cap.local as usize) >= self.t.locals.len() {
+                    return unsupported("closure capture local out of range", info.node);
+                }
                 let off = env_lay.offsets[idx];
                 let faddr = if off == 0 {
                     env_ptr
@@ -13284,6 +13336,9 @@ impl<'a> Lower<'a> {
         let flags_sz = self.b.iconst(Type::I64, frame.flags_len as u128);
         self.b.memset(flags_addr, zero8, flags_sz);
         for (idx, cap) in info.captures.iter().enumerate() {
+            if (cap.local as usize) >= self.t.locals.len() {
+                return unsupported("closure capture local out of range", expr);
+            }
             let (off, cap_ty) = frame.local_offs[idx];
             let faddr = self.ptr_add(slot, off);
             let outer_ty = self.sub(self.t.locals[cap.local as usize].ty);
@@ -13344,8 +13399,10 @@ impl<'a> Lower<'a> {
                 self.locals[lid as usize] = if sz == 0 { Place::Zst } else { Place::Mem(laddr, None) };
                 let is_param = if is_block {
                     pos < frame.param_count
-                } else {
+                } else if (lid as usize) < self.t.locals.len() {
                     self.t.locals[lid as usize].node < body_first
+                } else {
+                    false
                 };
                 if is_param {
                     self.local_init.insert(lid);
@@ -13357,6 +13414,9 @@ impl<'a> Lower<'a> {
             let cap_count = frame.param_count.min(frame.local_ids.len()).min(frame.local_offs.len());
             for pos in 0..cap_count {
                 let lid = frame.local_ids[pos];
+                if (lid as usize) >= self.t.locals.len() {
+                    continue;
+                }
                 let (off, cap_ty) = frame.local_offs[pos];
                 let outer_ty = self.sub(self.t.locals[lid as usize].ty);
                 if cap_ty != outer_ty && self.world.tys.kind(cap_ty).is_ref() {
@@ -13444,7 +13504,7 @@ impl<'a> Lower<'a> {
             let Some(&(_, lty)) = frame.local_offs.get(pos) else {
                 break;
             };
-            let is_by_val = !is_block || lty == self.sub(self.t.locals[lid as usize].ty);
+            let is_by_val = !is_block || ((lid as usize) < self.t.locals.len() && lty == self.sub(self.t.locals[lid as usize].ty));
             if is_by_val
                 && self.needs_drop(lty)?
                 && let Some(&addr) = self.async_cx.as_ref().unwrap().local_addrs.get(&lid)
@@ -14442,6 +14502,9 @@ impl<'a> Lower<'a> {
         let lay = self.lay(closure_ty)?;
         let addr = self.slot(lay.size.max(1), lay.align)?;
         for (idx, cap) in captures.iter().enumerate() {
+            if (cap.local as usize) >= self.t.locals.len() {
+                return unsupported("closure capture local out of range", expr);
+            }
             let off = lay.offsets[idx];
             let faddr = if off == 0 {
                 addr

@@ -18687,6 +18687,22 @@ impl<'a> Lower<'a> {
         {
             return self.emit_path_iter_new(p, l, ret_ty).map(Some);
         }
+        if matches!(ipath.as_str(), "std::env::Vars" | "std::env::VarsOs")
+            && name == "next"
+            && values.len() == 1
+            && self.world.tys.kind(recv_ty) == K::RefMut
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
+            && self.world.tys.args_of(ret_ty).len() == 1
+            && let Some(opt_def) = self.world.prelude_def("Option", true)
+            && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
+            && let Some(none_v) = self.adt_variant_by_name(opt_def, "None")
+        {
+            let self_ptr = self.scalar(values[0].0, recv_ty)?;
+            if let Some(v) = self.emit_env_vars_next(self_ptr, inner_ty, ret_ty, some_v, none_v)? {
+                return Ok(Some(v));
+            }
+        }
         if ipath == "std::path::Iter"
             && matches!(name, "next" | "next_back")
             && values.len() == 1
@@ -20406,6 +20422,68 @@ impl<'a> Lower<'a> {
     }
 
     #[inline(never)]
+    pub(super) fn emit_env_vars_next(&mut self, self_ptr: Value, iter_ty: Ty, ret_ty: Ty, some_v: u32, none_v: u32) -> R<Option<V>> {
+        if self.world.tys.kind(iter_ty) != K::Adt {
+            return Ok(None);
+        }
+        let ipath = self.world.path_small(self.world.tys.a(iter_ty));
+        if !matches!(ipath.as_str(), "std::env::Vars" | "std::env::VarsOs") {
+            return Ok(None);
+        }
+        let item_ty = self.world.tys.arg(ret_ty, 0);
+        if self.world.tys.kind(item_ty) != K::Tuple || self.lay(item_ty)?.size != 48 {
+            return Ok(None);
+        }
+        let Some(iter_trait) = self
+            .world
+            .path_def("core::iter::traits::iterator::Iterator")
+            .or_else(|| self.world.path_def("core::iter::Iterator"))
+        else {
+            return Ok(None);
+        };
+        let Some(next_method) = self.world.trait_method(iter_trait, "next") else {
+            return Ok(None);
+        };
+        let Some((impl_fn, rlist)) = self.world.resolve_trait_call(next_method, &[iter_ty]) else {
+            return Ok(None);
+        };
+        let rargs = self.world.tys.tuple(&rlist);
+        let Some(mono_id) = self.world.ext_mono(impl_fn, rargs) else {
+            return Ok(None);
+        };
+        let sym = self.world.mono[mono_id as usize].symbol.clone();
+        let next_sig = Signature {
+            params: vec![AbiParam::new(Type::Ptr), AbiParam::new(Type::Ptr)],
+            returns: vec![AbiParam::new(Type::Ptr)],
+            call_conv: CallConv::C,
+            variadic: None,
+        };
+        let next_fn = self
+            .ctx
+            .get_or_declare_func(self.module, &sym, next_sig, Linkage::Import, Visibility::Default);
+        let buf = self.slot(48, 8)?;
+        self.b.call(next_fn, &[buf, self_ptr], &[Type::Ptr]);
+        let sentinel = self.b.load(Type::I64, MemFlags::aligned(8), buf, 0);
+        let neg_one = self.b.iconst(Type::I64, u64::MAX as u128);
+        let is_none = self.b.icmp(IntCC::Eq, sentinel, neg_one);
+        let out_lay = self.lay(ret_ty)?;
+        let out_slot = self.slot(out_lay.size.max(1), out_lay.align)?;
+        let none_bb = self.b.create_block();
+        let some_bb = self.b.create_block();
+        let done_bb = self.b.create_block();
+        self.b.brif(is_none, none_bb, &[], some_bb, &[]);
+        self.b.switch_to_block(none_bb);
+        let none_val = self.construct(ret_ty, none_v, &[])?;
+        self.store(Place::Mem(out_slot, None), none_val, ret_ty)?;
+        self.b.jump(done_bb, &[]);
+        self.b.switch_to_block(some_bb);
+        let some_val = self.construct(ret_ty, some_v, &[V::Mem(buf)])?;
+        self.store(Place::Mem(out_slot, None), some_val, ret_ty)?;
+        self.b.jump(done_bb, &[]);
+        self.b.switch_to_block(done_bb);
+        self.read(Place::Mem(out_slot, None), ret_ty).map(Some)
+    }
+
     fn emit_path_iter_next(&mut self, self_ptr: Value, ret_ty: Ty, some_v: u32, none_v: u32) -> R<V> {
         let zero8 = self.b.iconst(Type::I8, 0);
         let one8 = self.b.iconst(Type::I8, 1);

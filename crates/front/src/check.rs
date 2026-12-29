@@ -2218,10 +2218,25 @@ impl<'a> Cx<'a> {
                         }
                     }
                     if self.world.tys.kind(ok_col) == K::Adt {
-                        let cname = self.world.name(self.world.tys.a(ok_col));
-                        if matches!(cname, "Vec" | "BTreeSet" | "HashSet") && !self.world.tys.args_of(ok_col).is_empty() {
+                        let col_kind = match self.world.name(self.world.tys.a(ok_col)) {
+                            "Vec" | "BTreeSet" | "HashSet" => 1u8,
+                            "HashMap" | "BTreeMap" => 2u8,
+                            _ => 0u8,
+                        };
+                        if col_kind == 1 && !self.world.tys.args_of(ok_col).is_empty() {
                             let elem = self.world.tys.arg(ok_col, 0);
                             let res_item = self.world.tys.adt(res_def, &[elem, err_ty]);
+                            let snap = self.snapshot();
+                            if self.unify(item, res_item) {
+                                return Ok(Some(63));
+                            }
+                            self.rollback(snap);
+                        }
+                        if col_kind == 2 && self.world.tys.args_of(ok_col).len() >= 2 {
+                            let k = self.world.tys.arg(ok_col, 0);
+                            let v = self.world.tys.arg(ok_col, 1);
+                            let pair = self.world.tys.tuple(&[k, v]);
+                            let res_item = self.world.tys.adt(res_def, &[pair, err_ty]);
                             let snap = self.snapshot();
                             if self.unify(item, res_item) {
                                 return Ok(Some(63));
@@ -2444,6 +2459,16 @@ impl<'a> Cx<'a> {
                 if self.world.tys.kind(body_ty) == K::Never {
                     let _ = self.unify(self.world.closures[ci].ret, Tys::NEVER);
                     ret = Tys::NEVER;
+                } else if !self.has_unresolved(body_ty) {
+                    let _ = self.unify(self.world.closures[ci].ret, body_ty);
+                    ret = self.zonk(self.world.closures[ci].ret);
+                }
+            }
+            if self.has_unresolved(ret) {
+                let body_ty = self.zonk(self.t.ty(self.world.closures[ci].body));
+                if !self.has_unresolved(body_ty) {
+                    let _ = self.unify(ret, body_ty);
+                    ret = self.zonk(self.world.closures[ci].ret);
                 }
             }
             if self.has_unresolved(ret) {
@@ -6201,14 +6226,16 @@ impl<'a> Cx<'a> {
                     && self.world.tys.args_of(ret).len() >= 2
                 {
                     let inner_err = self.resolve_vars(self.world.tys.arg(s, 1));
+                    let ret_err = self.resolve_vars(self.world.tys.arg(ret, 1));
                     if self.has_unresolved(inner_err) {
-                        let ret_err = self.world.tys.arg(ret, 1);
                         let snap = self.snapshot();
                         if self.unify(inner_err, ret_err) {
                             s = self.resolve_vars(ty);
                         } else {
                             self.rollback(snap);
                         }
+                    } else if self.has_unresolved(ret_err) {
+                        self.try_err_defaults.push((ret_err, inner_err));
                     }
                 }
                 if self.world.tys.kind(ret) == K::Adt

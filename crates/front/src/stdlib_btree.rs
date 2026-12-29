@@ -3791,6 +3791,9 @@ impl<'a> Lower<'a> {
                         | "core::net::socket_addr::SocketAddrV6"
                         | "std::path::PathBuf"
                         | "std::ffi::os_str::OsString"
+                        | "core::num::error::ParseIntError"
+                        | "core::str::error::Utf8Error"
+                        | "std::env::VarError"
                 )
                 || self.world.path_eq(adt, "core::marker::PhantomData")
                 || self.x86_integer_vector(inner_ty).is_some()

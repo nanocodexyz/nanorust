@@ -9905,6 +9905,9 @@ impl<'a> Lower<'a> {
                         "core::net::parser::AddrParseError" => Some("AddrParseError"),
                         "std::fs::Permissions" => Some("Permissions"),
                         "alloc::string::FromUtf8Error" => Some("FromUtf8Error"),
+                        "core::num::error::ParseIntError" => Some("ParseIntError { .. }"),
+                        "core::str::error::Utf8Error" => Some("Utf8Error { .. }"),
+                        "std::env::VarError" => Some("VarError"),
                         _ => None,
                     };
                     if let Some(lbl) = label
@@ -12917,8 +12920,21 @@ impl<'a> Lower<'a> {
                 }
                 return self.construct(ret_ty, none_v, &[]).map(Some);
             }
-            if def == src_method {
-                return self.construct(ret_ty, none_v, &[]).map(Some);
+            if def == src_method && self.world.tys.kind(inner) != K::Dyn {
+                if let Some((impl_fn, rlist)) = self.world.resolve_trait_call(src_method, &[inner])
+                    && impl_fn != src_method
+                {
+                    let rargs = self.world.tys.tuple(&rlist);
+                    if !self.world.ext.def_src.contains_key(&impl_fn)
+                        || (self.ctx.allow_cold_mono && self.world.def_node[impl_fn as usize] != NONE)
+                        || self.world.ext_mono(impl_fn, rargs).is_some()
+                    {
+                        let abi = self.abi_for(impl_fn, rargs, expr)?;
+                        return self.call_args(&abi, values, ret_ty).map(Some);
+                    }
+                } else {
+                    return self.construct(ret_ty, none_v, &[]).map(Some);
+                }
             }
         }
         if matches!(name.as_str(), "cast_signed" | "cast_unsigned")
@@ -12935,6 +12951,25 @@ impl<'a> Lower<'a> {
         {
             return self.try_lower_sync_or_map_call(def, values, ret_ty, expr);
         }
+        if name == "readonly"
+            && values.len() == 1
+            && rk.is_ref()
+            && ret_ty == Tys::BOOL
+            && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
+            && self
+                .world
+                .path_eq(self.world.tys.a(self.world.tys.inner(recv_ty)), "std::fs::Permissions")
+            && self.lay(self.world.tys.inner(recv_ty))?.size == 4
+        {
+            let addr = self.scalar(values[0].0, recv_ty)?;
+            let mode = self.b.load(Type::I32, MemFlags::aligned(4), addr, 0);
+            let write_mask = self.b.iconst(Type::I32, 0o222);
+            let anded = self.b.binary(BinaryOp::Band, mode, write_mask);
+            let zero = self.b.iconst(Type::I32, 0);
+            let is_ro = self.b.icmp(IntCC::Eq, anded, zero);
+            return Ok(Some(V::Scalar(is_ro)));
+        }
+
         if name == "utf8_chunks"
             && values.len() == 1
             && self.world.tys.kind(values[0].1) == K::Ref
@@ -29564,7 +29599,7 @@ impl<'a> Lower<'a> {
         if sk == K::Adt
             && matches!(
                 self.world.path_small(self.world.tys.a(self_ty)).as_str(),
-                "core::io::error::ErrorKind" | "std::io::error::ErrorKind"
+                "core::io::error::ErrorKind" | "std::io::error::ErrorKind" | "std::env::VarError"
             )
         {
             let def = self.world.tys.a(self_ty);
@@ -29603,6 +29638,9 @@ impl<'a> Lower<'a> {
                     | "std::fs::Permissions"
                     | "alloc::string::FromUtf8Error"
                     | "std::path::StripPrefixError"
+                    | "core::num::error::ParseIntError"
+                    | "core::str::error::Utf8Error"
+                    | "std::env::VarError"
             )
         {
             let write_str_abi = self.abi_for(write_str_def, write_str_args, expr)?;
@@ -29613,6 +29651,9 @@ impl<'a> Lower<'a> {
                 "std::fs::Permissions" => "Permissions",
                 "alloc::string::FromUtf8Error" => "FromUtf8Error",
                 "std::path::StripPrefixError" => "StripPrefixError(())",
+                "core::num::error::ParseIntError" => "ParseIntError { .. }",
+                "core::str::error::Utf8Error" => "Utf8Error { .. }",
+                "std::env::VarError" => "VarError",
                 _ => "AddrParseError",
             };
             return self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, label, ret_ty).map(Some);

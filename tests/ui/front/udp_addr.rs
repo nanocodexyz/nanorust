@@ -4,8 +4,9 @@
 // RUN: grep -v '^//' "%s" > "%t.dir/src/lib.rs"
 // RUN: cd "%t.dir" && env PATH=/nonexistent NANORUST_HOME="%t.dir/home" NANORUST_REMOTE=off NANORUST_LD_STRICT=1 %nanorust build -j 1
 // RUN: nm -u "%t.dir"/target/native/debug/cache/udp_addr-*.o | %FileCheck "%s"
-// CHECK-DAG: U {{.*}}UdpSocket4bind5inner
-// CHECK-DAG: U {{.*}}UdpSocket7connect5inner
+// CHECK-DAG: U {{.*}}socket
+// CHECK-DAG: U {{.*}}bind
+// CHECK-DAG: U {{.*}}connect
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};

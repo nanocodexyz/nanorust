@@ -144,17 +144,36 @@ def main():
             break
     target_paths = [] if has_explicit_paths else pure_tests
 
-    with TemporaryDirectory(prefix="nanorust-ui-") as temp:
-        params = dict(
-            artifacts,
-            rustc=rustc,
-            backend="unused-pure-native",
-            filecheck=filecheck,
-            objdump=objdump,
-            exec_root=temp,
-        )
-        options = [f"-D{name}={value}" for name, value in params.items()]
-        return subprocess.call([lit, "-sv", *options, *user_args, *target_paths])
+    # Forward RUSTUP / Cargo environment variables into lit's sanitised
+    # test environment so that RUN lines invoking cargo (e.g. cargo
+    # generate-lockfile) find the right toolchain.
+    local_cfg = ui_root / "lit.local.cfg.py"
+    forwarded_vars = ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "CARGO_HOME"]
+    cfg_lines = ["import os"]
+    for var in forwarded_vars:
+        val = os.environ.get(var)
+        if val:
+            cfg_lines.append(f'config.environment["{var}"] = {val!r}')
+    wrote_local_cfg = False
+    if len(cfg_lines) > 1 and not local_cfg.exists():
+        local_cfg.write_text("\n".join(cfg_lines) + "\n")
+        wrote_local_cfg = True
+
+    try:
+        with TemporaryDirectory(prefix="nanorust-ui-") as temp:
+            params = dict(
+                artifacts,
+                rustc=rustc,
+                backend="unused-pure-native",
+                filecheck=filecheck,
+                objdump=objdump,
+                exec_root=temp,
+            )
+            options = [f"-D{name}={value}" for name, value in params.items()]
+            return subprocess.call([lit, "-sv", *options, *user_args, *target_paths])
+    finally:
+        if wrote_local_cfg:
+            local_cfg.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
