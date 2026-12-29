@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT="$PWD"
+WORK="${COVERAGE_DIR:-$ROOT/target/coverage}"
+IR_SEEDS="${IR_SEEDS:-0..100}"
+NIR_SEEDS="${NIR_SEEDS:-0..50}"
+RUST_SEEDS="${RUST_SEEDS:-0..20}"
+SIM_JOBS="${SIM_JOBS:-4}"
+FILES=(crates/opt/src/fold.rs crates/x86_64/src/lower*.rs crates/aarch64/src/lower*.rs)
+
+SYSROOT="$(rustc --print sysroot)"
+RUSTC="$SYSROOT/bin/rustc"
+HOST="$("$RUSTC" -vV | sed -n 's/^host: //p')"
+LLVM_BIN="$SYSROOT/lib/rustlib/$HOST/bin"
+for tool in llvm-profdata llvm-cov; do
+  [ -x "$LLVM_BIN/$tool" ] || { echo "scripts/coverage: $LLVM_BIN/$tool missing; rustup component add llvm-tools" >&2; exit 1; }
+done
+case "$HOST" in *apple*) DYLIB=dylib ;; *) DYLIB=so ;; esac
+MC_FLAG=()
+LLVM_MC="${LLVM_MC:-$(command -v llvm-mc || true)}"
+if [ -n "$LLVM_MC" ]; then MC_FLAG=(--llvm-mc "$LLVM_MC"); fi
+
+TARGET="$WORK/target"
+PROFRAW="$WORK/profraw"
+PROFDATA="$WORK/sim.profdata"
+EMIT="$WORK/emit"
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+  CARGO_TARGET_DIR="$TARGET" RUSTFLAGS="-C instrument-coverage -Zcoverage-options=branch" \
+    cargo build --release --locked -p nanorust-sim -p rustc_codegen_nanorust
+fi
+SIM="$TARGET/release/nanorust-sim"
+BACKEND="$TARGET/release/librustc_codegen_nanorust.$DYLIB"
+
+merge() {
+  local inputs=("$PROFRAW"/*.profraw)
+  [ -e "${inputs[0]}" ] || return 0
+  if [ -f "$PROFDATA" ]; then inputs+=("$PROFDATA"); fi
+  "$LLVM_BIN/llvm-profdata" merge -sparse "${inputs[@]}" -o "$PROFDATA.new" || exit 1
+  mv "$PROFDATA.new" "$PROFDATA"
+  rm -f "$PROFRAW"/*.profraw
+}
+
+rm -rf "$PROFRAW" "$EMIT" "$PROFDATA"
+mkdir -p "$PROFRAW" "$EMIT"
+export LLVM_PROFILE_FILE="$PROFRAW/%p-%m.profraw"
+set +e
+"$SIM" --seeds "$IR_SEEDS" --jobs "$SIM_JOBS" --check reducer,ir,opt,encodings,objects,keys,fncache \
+  --no-reduce ${MC_FLAG[@]+"${MC_FLAG[@]}"} > "$WORK/sim-ir.log" 2>&1
+merge
+
+if [ "$HOST" = x86_64-unknown-linux-gnu ]; then
+  "$SIM" --seeds "$NIR_SEEDS" --jobs "$SIM_JOBS" --check native --no-reduce > "$WORK/sim-native.log" 2>&1
+else
+  "$SIM" --emit "$EMIT" --seeds "$NIR_SEEDS" > /dev/null
+  for nir in "$EMIT"/seed-*.nir; do
+    echo "$(basename "$nir"): $("$SIM" --nir "$nir" 2>&1 | cut -c1-200)"
+  done > "$WORK/sim-native.log"
+fi
+merge
+
+"$SIM" --seeds "$RUST_SEEDS" --jobs "$SIM_JOBS" --check rust --no-reduce \
+  --backend "$BACKEND" > "$WORK/sim-rust.log" 2>&1
+merge
+
+if [ "$HOST" != x86_64-unknown-linux-gnu ] && [ -d "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu" ]; then
+  "$SIM" --emit "$EMIT" --seeds "$RUST_SEEDS" > /dev/null
+  for ((seed = ${RUST_SEEDS%..*}; seed < ${RUST_SEEDS#*..}; seed++)); do
+    source_file="$EMIT/seed-$seed.rs"
+    overflow="$(sed -n '1s/^\/\/ overflow-checks=//p' "$source_file")"
+    for level in 0 3; do
+      out="$EMIT/x86-$seed-O$level"
+      mkdir -p "$out"
+      (cd "$out" && NANORUST_CODEGEN=1 NANORUST_LOWER_SHARD_SIZE=16 "$RUSTC" --edition 2024 --cap-lints allow \
+        -C opt-level=$level -C overflow-checks="${overflow:-off}" --target x86_64-unknown-linux-gnu \
+        -Zcodegen-backend="$BACKEND" --crate-name main --emit=obj -o main.o "$source_file" > log 2>&1)
+      echo "seed $seed O$level: exit $?"
+      rm -rf "$out"
+    done
+    merge
+  done > "$WORK/x86-rust.log"
+fi
+set -e
+rm -rf "$PROFRAW"
+
+OBJECTS=("$SIM" -object "$BACKEND")
+"$LLVM_BIN/llvm-cov" report "${OBJECTS[@]}" -instr-profile "$PROFDATA" --show-branch-summary \
+  "${FILES[@]/#/$ROOT/}" > "$WORK/report.txt"
+"$LLVM_BIN/llvm-cov" show "${OBJECTS[@]}" -instr-profile "$PROFDATA" --show-branches=count --show-line-counts \
+  --show-instantiations=false "${FILES[@]/#/$ROOT/}" > "$WORK/show.txt"
+cat "$WORK/report.txt"
+echo "line counts: $WORK/show.txt"

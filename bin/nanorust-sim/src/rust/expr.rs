@@ -97,6 +97,7 @@ pub struct Gen {
     pub tail: bool,
     pub codegen_units: u32,
     pub debuginfo: u32,
+    pub neon: Prng,
 }
 
 impl Gen {
@@ -142,6 +143,7 @@ impl Gen {
             tail,
             codegen_units,
             debuginfo,
+            neon: Prng::new(seed ^ super::neon::NEON_STREAM),
         }
     }
 

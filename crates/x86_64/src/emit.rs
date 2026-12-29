@@ -2969,8 +2969,7 @@ fn emit_insts(
                         let read_by_after = !overwritten_by_def && inst_edits.iter().any(|e| e.after && e.from == Location::Reg(reg));
                         if !clobbered
                             && !read_by_after
-                            && (edit.stage == EDIT_STAGE_OPERAND
-                                || overwritten_by_def
+                            && (overwritten_by_def
                                 || if reg.class() == RegClass::Int {
                                     live.gpr_dead_after(inst, &code.func.insts, allocation, edit_cursor, reg)
                                 } else {
@@ -3686,6 +3685,13 @@ fn emit_insts(
                     let pregs = allocation.inst_pregs(inst);
                     let src_p = pregs[0];
                     let dst_p = pregs[1];
+                    let dead_after = |live: &mut BlockLiveness, p: PReg| {
+                        if p.class() == RegClass::Int {
+                            live.gpr_dead_after(inst, &code.func.insts, allocation, edit_cursor, p)
+                        } else {
+                            reg_dead_after(&code.func.insts, allocation, inst + 1, seg_end, p, edit_cursor)
+                        }
+                    };
                     if before_count == 0
                         && after_count == 1
                         && matches!(dst, Reg::Virtual(_))
@@ -3694,6 +3700,7 @@ fn emit_insts(
                         && edit.class == class
                         && edit.from == Location::Reg(dst_p)
                         && let Location::Slot(slot) = edit.to
+                        && (dst_p == src_p || dead_after(live, dst_p))
                     {
                         if can_elide_copy_store(code, allocation, inst, seg_end, copied, edit_cursor, class, src_p, slot) {
                             mirrors.forget_slot(slot);
@@ -3713,6 +3720,7 @@ fn emit_insts(
                         && edit.class == class
                         && edit.to == Location::Reg(src_p)
                         && let Location::Slot(slot) = edit.from
+                        && (src_p == dst_p || dead_after(live, src_p))
                     {
                         emitter.edit_move(class, Location::Slot(slot), Location::Reg(dst_p), mirrors);
                         inst += 1;
@@ -3732,6 +3740,8 @@ fn emit_insts(
                         && ae.from == Location::Reg(dst_p)
                         && let Location::Slot(s1) = be.from
                         && let Location::Slot(s2) = ae.to
+                        && dead_after(live, src_p)
+                        && (dst_p == src_p || dead_after(live, dst_p))
                     {
                         if is_remat_slot(s1).is_some() {
                             emitter.edit_move(class, Location::Slot(s1), Location::Slot(s2), mirrors);
@@ -3764,6 +3774,7 @@ fn emit_insts(
                         && edit.class == RegClass::Int
                         && edit.from == Location::Reg(dst_p)
                         && let Location::Slot(slot) = edit.to
+                        && live.gpr_dead_after(inst, &code.func.insts, allocation, edit_cursor, dst_p)
                     {
                         if imm == 0
                             && let Some(z) = mirrors.zeroed.iter().find(|p| p.class() == RegClass::Int)
@@ -3813,6 +3824,7 @@ fn emit_insts(
                         && ae.to == Location::Slot(slot)
                         && pregs[0] == reg
                         && pregs[1] != reg
+                        && live.gpr_dead_after(inst, &code.func.insts, allocation, edit_cursor, reg)
                     {
                         emitter.put(Inst::AluMR {
                             op,
@@ -3853,6 +3865,7 @@ fn emit_insts(
                         && ae.from == Location::Reg(reg)
                         && ae.to == Location::Slot(slot)
                         && pregs[0] == reg
+                        && live.gpr_dead_after(inst, &code.func.insts, allocation, edit_cursor, reg)
                     {
                         let mem = emitter.spill_mem_mirrored(slot, 0, mirrors);
                         let inc_dec = match (op, imm) {

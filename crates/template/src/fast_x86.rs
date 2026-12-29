@@ -5792,7 +5792,11 @@ impl DirectAlloc {
 
     #[inline(always)]
     fn alloc_wide(&mut self) -> Option<i32> {
+        let was_below = self.cursor < 128;
         self.cursor = (self.cursor + 16).next_multiple_of(8);
+        if was_below {
+            self.fast_cursor = self.fast_cursor.max(self.cursor.min(128) as u32);
+        }
         if self.cursor > (1u64 << 29) {
             return None;
         }
