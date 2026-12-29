@@ -1652,6 +1652,39 @@ unsafe fn lex_kernel<S: TokenSink, C: Scanner>(
             }
         }
     }
+    let mut fm_pos = lx.pos;
+    while fm_pos < src.len() && matches!(src[fm_pos], b' ' | b'\t' | b'\r' | b'\n') {
+        fm_pos += 1;
+    }
+    if fm_pos + 3 <= src.len() && src[fm_pos] == b'-' && src[fm_pos + 1] == b'-' && src[fm_pos + 2] == b'-' {
+        let mut dashes = 3usize;
+        while fm_pos + dashes < src.len() && src[fm_pos + dashes] == b'-' {
+            dashes += 1;
+        }
+        let mut scan = find_byte(src, fm_pos + dashes, b'\n');
+        while scan < src.len() {
+            let line_start = scan + 1;
+            let mut p = line_start;
+            while p < src.len() && matches!(src[p], b' ' | b'\t') {
+                p += 1;
+            }
+            let mut close = 0usize;
+            while p + close < src.len() && src[p + close] == b'-' {
+                close += 1;
+            }
+            if close == dashes {
+                let mut tail = p + close;
+                while tail < src.len() && matches!(src[tail], b' ' | b'\t' | b'\r') {
+                    tail += 1;
+                }
+                if tail == src.len() || src[tail] == b'\n' {
+                    lx.pos = if tail < src.len() { tail + 1 } else { tail };
+                    break;
+                }
+            }
+            scan = find_byte(src, line_start, b'\n');
+        }
+    }
     let block_limit = src.len().saturating_sub(BLOCK_SLACK_BYTES);
     while lx.pos < src.len() {
         let mut pos = lx.pos;

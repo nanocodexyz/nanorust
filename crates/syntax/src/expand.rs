@@ -83,19 +83,47 @@ struct Stream<'a> {
     origins: &'a [(u32, u32)],
 }
 
+fn is_compound_punct(tokens: &Tokens, at: usize) -> bool {
+    let next = at + 1;
+    if next >= tokens.kind.len() || tokens.end[at] != tokens.start[next] {
+        return false;
+    }
+    let a = tokens.kind[at];
+    let b = tokens.kind[next];
+    if matches!(
+        (a, b),
+        (T::Colon, T::Colon)
+            | (T::Minus, T::Gt)
+            | (T::Eq, T::Gt)
+            | (T::Eq, T::Eq)
+            | (T::Bang, T::Eq)
+            | (T::Lt, T::Eq)
+            | (T::Gt, T::Eq)
+            | (T::And, T::And)
+            | (T::Or, T::Or)
+            | (T::Plus, T::Eq)
+            | (T::Minus, T::Eq)
+            | (T::Star, T::Eq)
+            | (T::Slash, T::Eq)
+            | (T::Percent, T::Eq)
+            | (T::Caret, T::Eq)
+            | (T::And, T::Eq)
+            | (T::Or, T::Eq)
+            | (T::Lt, T::Lt)
+            | (T::Gt, T::Gt)
+            | (T::Dot, T::Dot)
+            | (T::Lt, T::Minus)
+    ) {
+        return true;
+    }
+    a == T::Dot && b == T::Eq && at > 0 && tokens.kind[at - 1] == T::Dot && tokens.end[at - 1] == tokens.start[at]
+}
+
 impl Stream<'_> {
     fn tok(&self, at: usize) -> Tok {
         let kind = self.tokens.kind[at];
         let next = at + 1;
-        let joint = kind.is_punct()
-            && next < self.tokens.kind.len()
-            && self.tokens.kind[next].is_punct()
-            && self.tokens.kind[next] != T::Dollar
-            && !self.tokens.kind[next].is_open()
-            && !self.tokens.kind[next].is_close()
-            && !kind.is_open()
-            && !kind.is_close()
-            && self.tokens.end[at] == self.tokens.start[next];
+        let joint = is_compound_punct(self.tokens, at);
         let adjacent = next < self.tokens.kind.len()
             && self.tokens.kind[next] != T::Dollar
             && self.tokens.kind[next] != T::Eof
@@ -511,6 +539,45 @@ fn is_block_expr(tokens: &Tokens, start: usize, end: usize) -> bool {
     false
 }
 
+fn stmt_needs_semi(tokens: &Tokens, start: usize, end: usize) -> bool {
+    if start >= end || tokens.kind[end - 1] == T::Semi {
+        return false;
+    }
+    let mut head = start;
+    while head < end {
+        if tokens.kind[head].is_doc() {
+            head += 1;
+        } else if tokens.kind[head] == T::Pound && head + 1 < end && tokens.kind[head + 1] == T::OpenBracket {
+            let mut depth = 0u32;
+            head += 1;
+            while head < end {
+                if tokens.kind[head].is_open() {
+                    depth += 1;
+                } else if tokens.kind[head].is_close() {
+                    depth -= 1;
+                    if depth == 0 {
+                        head += 1;
+                        break;
+                    }
+                }
+                head += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if head >= end {
+        return false;
+    }
+    if tokens.kind[head] == T::KwSuper && head + 1 < end && tokens.kind[head + 1] == T::KwLet {
+        return true;
+    }
+    if tokens.kind[head] == T::KwLet {
+        return true;
+    }
+    tokens.kind[end - 1] != T::CloseBrace
+}
+
 fn transcribe(
     name: &str,
     transcribers: &[Transcriber],
@@ -520,7 +587,7 @@ fn transcribe(
     crate_path: &str,
     out: &mut Vec<Tok>,
 ) -> Result<(), ExpandError> {
-    for transcriber in transcribers {
+    for (pos, transcriber) in transcribers.iter().enumerate() {
         match transcriber {
             Transcriber::Token(token) => {
                 let mut token = token.clone();
@@ -547,10 +614,13 @@ fn transcribe(
             Transcriber::Var(var) => match lookup(bindings, var, indices) {
                 Some(Binding::One(start, end, fragment)) => {
                     let (start, end) = (*start as usize, *end as usize);
-                    let wrap = *fragment == Fragment::Expr
+                    let next_is_lt = matches!(transcribers.get(pos + 1), Some(Transcriber::Token(t)) if t.kind == T::Lt);
+                    let already_grouped = input.tokens.kind[start].is_open() && input.close(start) + 1 == end;
+                    let wrap = (*fragment == Fragment::Expr
                         && end - start > 1
-                        && !(input.tokens.kind[start].is_open() && input.close(start) + 1 == end)
-                        && !is_block_expr(&input.tokens, start, end);
+                        && !already_grouped
+                        && !is_block_expr(&input.tokens, start, end))
+                        || (*fragment == Fragment::Ty && next_is_lt && !already_grouped);
                     if wrap {
                         emit(out, T::OpenParen, INVISIBLE_OPEN_TEXT, false);
                     }
@@ -567,6 +637,12 @@ fn transcribe(
                     }
                     if wrap {
                         emit(out, T::CloseParen, INVISIBLE_CLOSE_TEXT, false);
+                    }
+                    if *fragment == Fragment::Stmt
+                        && stmt_needs_semi(&input.tokens, start, end)
+                        && !matches!(transcribers.get(pos + 1), Some(Transcriber::Token(t)) if t.kind == T::Semi)
+                    {
+                        emit(out, T::Semi, ";", false);
                     }
                 }
                 Some(Binding::Many(_)) => {
@@ -740,7 +816,7 @@ impl Library {
             return 0;
         }
         let mut tokens = Tokens::default();
-        lex(source, Edition::E2024, &mut tokens);
+        lex(source, edition, &mut tokens);
         if !tokens.errors.is_empty() {
             return 0;
         }
@@ -1786,6 +1862,9 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                             }
                         }
                     }
+                }
+                if invocation.expression && output.len() > 1 && output.last().is_some_and(|token| token.kind == T::Semi) {
+                    output.pop();
                 }
                 let terminal = output.first().is_some_and(|token| token.text == FORMAT_ARGS_CALL);
                 let wrap = invocation.expression

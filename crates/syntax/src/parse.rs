@@ -749,7 +749,7 @@ impl<'a> P<'a> {
         self.path(PathStyle::Mod)?;
         if self.k().is_open() {
             self.mac_args()?;
-        } else if self.at(T::Eq) {
+        } else if self.at(T::Eq) && !self.at2(T::Eq, T::Gt) && !self.at2(T::Eq, T::Eq) {
             let mark = self.mark();
             let lo = self.pos;
             self.bump();
@@ -1748,7 +1748,10 @@ impl<'a> P<'a> {
                 if self.at_path_sep() && (self.nth(2) == T::Lt || self.nth(2) == T::OpenParen) {
                     self.pos += 2;
                 }
-                if self.at(T::Lt) && !self.at2(T::Lt, T::Eq) {
+                if self.at(T::Lt)
+                    && !self.at2(T::Lt, T::Eq)
+                    && !(self.at2(T::Lt, T::Lt) && self.joint(self.pos + 1) && self.nth(2) == T::Eq)
+                {
                     self.generic_args()?;
                 } else if self.at(T::OpenParen) {
                     let inner = self.mark();

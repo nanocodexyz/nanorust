@@ -1059,9 +1059,44 @@ impl<'a> P<'a> {
     }
 
     pub fn stmt_fragment(&mut self) -> R {
+        if self.at(T::Semi) {
+            self.leaf(N::StmtEmpty);
+            return Ok(());
+        }
+        let mark = self.mark();
+        let lo = self.pos;
+        if self.at(T::Pound) || self.k().is_doc() {
+            self.outer_attrs()?;
+            if self.at(T::KwSuper) && self.nth(1) == T::KwLet {
+                self.bump();
+            }
+            if self.at(T::KwLet) {
+                self.bump();
+                self.pat_top()?;
+                if self.eat(T::Colon) {
+                    self.ty()?;
+                }
+                if self.eat(T::Eq) {
+                    self.expr()?;
+                    if self.at(T::KwElse) {
+                        self.bump();
+                        self.block()?;
+                    }
+                }
+                self.finish(N::StmtLet, mark, lo);
+                return Ok(());
+            }
+            if self.at_item_start() {
+                let kind = self.item_in_block()?;
+                self.finish(kind, mark, lo);
+                return Ok(());
+            }
+            return self.expr_res(STMT).map(|_| ());
+        }
+        if self.at(T::KwSuper) && self.nth(1) == T::KwLet {
+            self.bump();
+        }
         if self.at(T::KwLet) {
-            let mark = self.mark();
-            let lo = self.pos;
             self.bump();
             self.pat_top()?;
             if self.eat(T::Colon) {
