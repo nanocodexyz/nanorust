@@ -1,0 +1,115 @@
+; UNSUPPORTED: darwin
+; RUN: sh -c '"$(dirname "$1")/nanorust-jit" run-ir "$2" --fn c55_w2_test_sret_fast80 --arg 37 --arg 5 --compare-interp' _ %nanorust-ir "%s" | %FileCheck "%s" --check-prefix=SRET
+; RUN: sh -c '"$(dirname "$1")/nanorust-jit" run-ir "$2" --fn c55_w2_test_sret_fast80 --arg 37 --arg 0 --compare-interp' _ %nanorust-ir "%s" | %FileCheck "%s" --check-prefix=SRET0
+; RUN: sh -c '"$(dirname "$1")/nanorust-jit" run-ir "$2" --fn c55_w2_loop_param_and_wide_fast80 --arg 7 --arg 11 --arg 3 --compare-interp' _ %nanorust-ir "%s" | %FileCheck "%s" --check-prefix=LOOP
+; RUN: sh -c '"$(dirname "$1")/nanorust-jit" run-ir "$2" --fn c55_w2_non_rpo_can_free --arg 42 --arg 19 --compare-interp' _ %nanorust-ir "%s" | %FileCheck "%s" --check-prefix=NONRPO
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%s" "%t.o"
+
+; SRET: fn=c55_w2_test_sret_fast80 result={{.*}} tier=Template {{.*}}full_fallbacks=0
+; SRET0: fn=c55_w2_test_sret_fast80 result={{.*}} tier=Template {{.*}}full_fallbacks=0
+; LOOP: fn=c55_w2_loop_param_and_wide_fast80 result={{.*}} tier=Template {{.*}}full_fallbacks=0
+; NONRPO: fn=c55_w2_non_rpo_can_free result={{.*}} tier=Template {{.*}}full_fallbacks=0
+
+func f0 "c55_w2_sret_fast80" export default c (ptr sret, i64, i64) -> () {
+    ss0 = slot 16 align 8
+    ss1 = slot 24 align 8
+    ss2 = slot 24 align 8
+block0(v0: ptr, v1: i64, v2: i64):
+    v3 = stack_addr ss0 + 0
+    store v1, [v3 + 0] align 8
+    store v2, [v3 + 8] align 8
+    v4 = load.i64 [v3 + 0] align 8
+    v5 = load.i64 [v3 + 8] align 8
+    v6 = iconst.i64 8
+    v7 = iadd.i64 v5, v6
+    v8 = bxor.i64 v4, v7
+    v9 = imul.i64 v8, v6
+    v10 = stack_addr ss1 + 0
+    store v9, [v10 + 0] align 8
+    v11 = iconst.i64 0
+    v12 = icmp eq v2, v11
+    brif v12, block1, block2
+block1:
+    v13 = stack_addr ss2 + 0
+    store v1, [v13 + 0] align 8
+    store v2, [v13 + 8] align 8
+    v14 = iconst.i64 16
+    memcpy v0, v13, v14
+    return
+block2:
+    v15 = load.i64 [v10 + 0] align 8
+    store v15, [v0 + 0] align 8
+    store v2, [v0 + 8] align 8
+    return
+}
+
+func f1 "c55_w2_test_sret_fast80" export default c (i64, i64) -> (i64) {
+    ss0 = slot 16 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    call f0(v2, v0, v1)
+    v3 = load.i64 [v2 + 0] align 8
+    v4 = load.i64 [v2 + 8] align 8
+    v5 = iadd.i64 v3, v4
+    return v5
+}
+
+func f2 "c55_w2_loop_param_and_wide_fast80" export default c (i64, i64, i64) -> (i64) {
+    ss0 = slot 16 align 8
+    ss1 = slot 24 align 8
+    ss2 = slot 24 align 8
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 0
+    jump block1(v2, v3)
+block1(v4: i64, v5: i64):
+    v6 = icmp ult v4, v1
+    brif v6, block2, block3
+block2:
+    v7 = iconst.i64 8
+    v8 = iadd.i64 v4, v7
+    v9 = stack_addr ss0 + 0
+    store v4, [v9 + 0] align 8
+    store v8, [v9 + 8] align 8
+    v10 = load.i64 [v9 + 0] align 8
+    v11 = load.i64 [v9 + 8] align 8
+    v12 = iadd.i64 v0, v10
+    v13 = bxor.i64 v12, v11
+    v14 = zext.i128 v13
+    v15 = zext.i128 v5
+    v16 = iadd.i128 v14, v15
+    v17 = trunc.i64 v16
+    v18 = iconst.i64 1
+    v19 = iadd.i64 v4, v18
+    jump block1(v19, v17)
+block3:
+    v20 = iadd.i64 v5, v1
+    v21 = iadd.i64 v20, v2
+    v22 = iadd.i64 v21, v0
+    return v22
+}
+
+func f3 "c55_w2_non_rpo_can_free" export default c (i64, i64) -> (i64) {
+    ss0 = slot 32 align 8
+    ss1 = slot 32 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    jump block2
+block1:
+    v3 = load.i64 [v2 + 0] align 8
+    v4 = icmp eq v3, v1
+    v5 = select.i64 v4, v8, v9
+    v6 = bswap.i64 v5
+    v7 = iadd.i64 v6, v0
+    jump block3(v7)
+block2:
+    v8 = iadd.i64 v0, v1
+    v9 = imul.i64 v8, v1
+    v10 = stack_addr ss1 + 0
+    store v9, [v10 + 0] align 8
+    jump block1
+block3(v11: i64):
+    v12 = iadd.i64 v11, v8
+    v13 = bxor.i64 v12, v1
+    return v13
+}

@@ -6634,11 +6634,12 @@ impl DirectAlloc {
             }
             return Some(-(next as i32));
         }
-        self.cursor += 8;
-        if self.cursor > (1u64 << 29) {
+        let next = self.cursor.max(128) + 8;
+        if next > (1u64 << 29) {
             return None;
         }
-        Some(-(self.cursor as i32))
+        self.cursor = next;
+        Some(-(next as i32))
     }
 
     #[inline(always)]
@@ -6664,25 +6665,28 @@ impl DirectAlloc {
     fn free_slot(&mut self, disp: i32) {
         if (-128..=-24).contains(&disp) {
             let bit = ((-disp - 24) >> 3) as u32;
+            debug_assert_eq!(self.local_free_mask & (1u16 << bit), 0);
             self.local_free_mask |= 1u16 << bit;
         }
     }
 
     #[inline(always)]
     fn alloc_wide(&mut self) -> Option<i32> {
-        let was_below = self.cursor < 128;
-        self.cursor = (self.cursor + 16).next_multiple_of(8);
-        if was_below {
-            let cap = self.cursor.min(128) as u32;
-            if self.local_cursor < self.local_limit {
-                self.local_cursor = self.local_cursor.max(cap.min(self.local_limit));
+        let fc = self.fast_cursor;
+        if fc + 16 <= 128 {
+            let next = fc + 16;
+            self.fast_cursor = next;
+            if u64::from(next) > self.cursor {
+                self.cursor = u64::from(next);
             }
-            self.fast_cursor = self.fast_cursor.max(cap);
+            return Some(-(next as i32));
         }
-        if self.cursor > (1u64 << 29) {
+        let next = self.cursor.max(128) + 16;
+        if next > (1u64 << 29) {
             return None;
         }
-        Some(-(self.cursor as i32))
+        self.cursor = next;
+        Some(-(next as i32))
     }
 }
 
@@ -6876,6 +6880,9 @@ fn direct_release_use(state: &mut DirectState, alloc: &mut DirectAlloc, vi: usiz
             let dv = unsafe { *state.vals.get_unchecked(vi) };
             if (dv.tag & (TAG_SERIAL_MASK | KF_FREEABLE)) == (serial | KF_FREEABLE) && unsafe { *state.def_blk.get_unchecked(vi) } == cur_bi
             {
+                unsafe {
+                    state.vals.get_unchecked_mut(vi).tag &= !KF_FREEABLE;
+                }
                 alloc.free_slot(dv.slot);
                 if *rax == dv.slot {
                     *rax = 0;
@@ -7879,6 +7886,7 @@ fn direct_emit_call_or_invoke(
     next_blk: Option<nanorust_ir::Block>,
     position: usize,
     has_uses: bool,
+    can_free: bool,
     cur_bi: u32,
     max_outgoing: &mut usize,
     regs: &mut DirectRegs,
@@ -8052,7 +8060,7 @@ fn direct_emit_call_or_invoke(
     if stack_out_words > *max_outgoing {
         *max_outgoing = stack_out_words;
     }
-    if has_uses {
+    if can_free {
         for &arg in &list[skip..] {
             let ai = direct_resolve_alias_idx(&values.raw, arg);
             direct_release_use(state, alloc, ai, cur_bi, serial, &mut regs.rax);
@@ -8080,7 +8088,7 @@ fn direct_emit_call_or_invoke(
                 store1 = Some((d + 8, true));
                 res_wide = true;
             } else if matches!(rty, Type::F32 | Type::F64) {
-                let Some(d) = direct_alloc_scalar_freeable(state, alloc, ri, serial, has_uses, cur_bi) else {
+                let Some(d) = direct_alloc_scalar_freeable(state, alloc, ri, serial, can_free, cur_bi) else {
                     return false;
                 };
                 xstore0 = Some((d, rty == Type::F64));
@@ -8089,7 +8097,7 @@ fn direct_emit_call_or_invoke(
                 state.vals[ri].set(serial, VK_SLOT, 1);
                 keep_ret = true;
             } else {
-                let Some(d) = direct_alloc_scalar_freeable(state, alloc, ri, serial, has_uses, cur_bi) else {
+                let Some(d) = direct_alloc_scalar_freeable(state, alloc, ri, serial, can_free, cur_bi) else {
                     return false;
                 };
                 store0 = Some((d, matches!(rty, Type::I64 | Type::Ptr)));
@@ -8101,7 +8109,7 @@ fn direct_emit_call_or_invoke(
             for (k, &r) in [r0, r1].iter().enumerate() {
                 let ri = r.index();
                 let rty = csig.returns[k].ty;
-                let Some(d) = direct_alloc_scalar_freeable(state, alloc, ri, serial, has_uses, cur_bi) else {
+                let Some(d) = direct_alloc_scalar_freeable(state, alloc, ri, serial, can_free, cur_bi) else {
                     return false;
                 };
                 if matches!(rty, Type::F32 | Type::F64) {
@@ -8154,7 +8162,7 @@ fn direct_emit_call_or_invoke(
             let fs = fn_slot.unwrap();
             let fn_in_rax = regs.rax == fs;
             let pair = buf_call_indirect_pair_w(buf, fs, fn_in_rax, store0, store1);
-            if has_uses {
+            if can_free {
                 let fi = direct_resolve_alias_idx(&values.raw, list[0]);
                 direct_release_use(state, alloc, fi, cur_bi, serial, &mut regs.rax);
             }
@@ -8899,11 +8907,22 @@ pub(crate) fn try_compile_direct_single_pass(
     if has_uses && !direct_count_uses_flat(body, &mut state.use_cnt) {
         return false;
     }
-    let (local_cursor, local_limit, perm_fast_cursor) = if has_uses && multi_block && val_count > 14 && fast_cursor + 48 <= 128 {
-        (fast_cursor, fast_cursor + 48, fast_cursor + 48)
+    let (local_cursor, local_limit, perm_fast_cursor) = if has_uses && multi_block && val_count > 14 && fast_cursor + 24 <= 128 {
+        let avail = 128 - fast_cursor;
+        let local_bytes = if avail >= 72 {
+            48
+        } else if avail >= 48 {
+            24
+        } else {
+            16
+        };
+        (fast_cursor, fast_cursor + local_bytes, fast_cursor + local_bytes)
     } else {
         (128, 128, fast_cursor)
     };
+    debug_assert!(
+        local_cursor == local_limit || (local_cursor < local_limit && local_limit <= perm_fast_cursor && perm_fast_cursor <= 128)
+    );
     let mut alloc = DirectAlloc {
         local_free_mask: 0,
         local_cursor,
@@ -9472,7 +9491,7 @@ pub(crate) fn try_compile_direct_single_pass(
                             let mut regs = DirectRegs { rax, flags, rcx_zero };
                             if !direct_emit_binary_cold(
                                 &mut buf, out_code, base_len, relocs, calls, body, state, &mut alloc, serial, op, ty, ai, bi_v, ri,
-                                has_uses, cur_bi_u32, &mut regs,
+                                can_free, cur_bi_u32, &mut regs,
                             ) {
                                 bail!(15);
                             }
@@ -9728,7 +9747,7 @@ pub(crate) fn try_compile_direct_single_pass(
                     } => {
                         let mut regs = DirectRegs { rax, flags, rcx_zero };
                         if !direct_emit_unary(
-                            &mut buf, out_code, base_len, body, state, &mut alloc, serial, op, arg, ii, has_uses, cur_bi_u32, &mut regs,
+                            &mut buf, out_code, base_len, body, state, &mut alloc, serial, op, arg, ii, can_free, cur_bi_u32, &mut regs,
                         ) {
                             bail!(18);
                         }
@@ -10074,7 +10093,7 @@ pub(crate) fn try_compile_direct_single_pass(
                     }
                     InstData::Select { args } => {
                         let mut regs = DirectRegs { rax, flags, rcx_zero };
-                        if !direct_emit_select(&mut buf, body, state, &mut alloc, serial, args, ii, has_uses, cur_bi_u32, &mut regs) {
+                        if !direct_emit_select(&mut buf, body, state, &mut alloc, serial, args, ii, can_free, cur_bi_u32, &mut regs) {
                             bail!(25);
                         }
                         rax = regs.rax;
@@ -10124,6 +10143,7 @@ pub(crate) fn try_compile_direct_single_pass(
                             next_blk,
                             position,
                             has_uses,
+                            can_free,
                             cur_bi_u32,
                             &mut max_outgoing,
                             &mut regs,
