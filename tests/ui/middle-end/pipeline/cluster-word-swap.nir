@@ -1,0 +1,56 @@
+; RUN: %nanorust-ir opt --pass cluster "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "swap_words"
+; CHECK: v6 = load.i64 [v3 + -96] align 1
+; CHECK-NEXT: v8 = load.i64 [v3 + -88] align 1
+; CHECK-NEXT: v4 = load.i64 [v3 + -32] align 1
+; CHECK-NEXT: v5 = load.i64 [v3 + -24] align 1
+; CHECK-NEXT: store v4, [v3 + -96] align 1
+; CHECK-NEXT: store v5, [v3 + -88] align 1
+; CHECK-NEXT: store v6, [v3 + -32] align 1
+; CHECK-NEXT: store v8, [v3 + -24] align 1
+func f0 "swap_words" export default c (ptr, i64) -> () {
+block0(v0: ptr, v1: i64):
+    v2 = bitcast.ptr v1
+    v3 = iadd.ptr v0, v2
+    v4 = load.i64 [v3 + -32] align 1
+    v6 = load.i64 [v3 + -96] align 1
+    store v6, [v3 + -32] align 1
+    store v4, [v3 + -96] align 1
+    v5 = load.i64 [v3 + -24] align 1
+    v8 = load.i64 [v3 + -88] align 1
+    store v8, [v3 + -24] align 1
+    store v5, [v3 + -88] align 1
+    return
+}
+
+; CHECK-LABEL: func f1 "load_after_overlapping_store"
+; CHECK: v4 = load.i64 [v0 + 0] align 8
+; CHECK-NEXT: store v1, [v0 + 8] align 8
+; CHECK-NEXT: v5 = load.i64 [v0 + 8] align 8
+; CHECK-NEXT: store v4, [v0 + 16] align 8
+; CHECK-NEXT: store v5, [v0 + 24] align 8
+func f1 "load_after_overlapping_store" export default c (ptr, i64) -> () {
+block0(v0: ptr, v1: i64):
+    v4 = load.i64 [v0 + 0] align 8
+    store v1, [v0 + 8] align 8
+    v5 = load.i64 [v0 + 8] align 8
+    store v4, [v0 + 16] align 8
+    store v5, [v0 + 24] align 8
+    return
+}
+
+; CHECK-LABEL: func f2 "different_roots"
+; CHECK: v3 = load.i64 [v0 + 0] align 8
+; CHECK-NEXT: store v3, [v1 + 0] align 8
+; CHECK-NEXT: v4 = load.i64 [v0 + 8] align 8
+; CHECK-NEXT: store v4, [v1 + 8] align 8
+func f2 "different_roots" export default c (ptr, ptr) -> () {
+block0(v0: ptr, v1: ptr):
+    v3 = load.i64 [v0 + 0] align 8
+    store v3, [v1 + 0] align 8
+    v4 = load.i64 [v0 + 8] align 8
+    store v4, [v1 + 8] align 8
+    return
+}

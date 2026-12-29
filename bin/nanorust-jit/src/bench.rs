@@ -10,7 +10,7 @@ const BENCH_INTERP_FUEL: u64 = 10_000_000;
 
 fn add_defined_func(module: &mut Module, name: &str, sig: Signature, linkage: Linkage, body: Body) -> FuncId {
     let id = module.declare_func(name, sig, linkage, Visibility::Default);
-    module.funcs[id.index()].body = Some(body);
+    module.funcs[id].body = Some(body);
     id
 }
 
@@ -195,7 +195,7 @@ pub fn run_benchmarks(total_functions: usize, patch_iters: usize, loop_iters: u6
     );
 
     let target_fn = FuncId::new(0);
-    let target_sig = cold_module.funcs[0].sig.clone();
+    let target_sig = cold_module.funcs[target_fn].sig.clone();
     let _ = engine.call(target_fn, &[10]).map_err(|e| format!("warm call failed: {e}"))?;
     let mut patch_times_ns = Vec::with_capacity(patch_iters);
     for step in 0..patch_iters {
@@ -320,8 +320,7 @@ pub fn run_benchmarks(total_functions: usize, patch_iters: usize, loop_iters: u6
     let mut x86_bytes = 0usize;
     let t_x86 = Instant::now();
     for _ in 0..rounds {
-        for idx in 0..tpl_module.funcs.len() {
-            let fid = FuncId::new(idx);
+        for fid in tpl_module.funcs.indices() {
             let n = nanorust_template::compile_function_borrowed(&tpl_module, fid, |code, _| code.len())
                 .map_err(|e| format!("x86 template bench failed: {e:?}"))?;
             x86_bytes += n;
@@ -333,8 +332,7 @@ pub fn run_benchmarks(total_functions: usize, patch_iters: usize, loop_iters: u6
     let mut a64_bytes = 0usize;
     let t_a64 = Instant::now();
     for _ in 0..rounds {
-        for idx in 0..tpl_module.funcs.len() {
-            let fid = FuncId::new(idx);
+        for fid in tpl_module.funcs.indices() {
             let n = nanorust_template::a64::compile_function_borrowed(&tpl_module, fid, |code, _| code.len())
                 .map_err(|e| format!("a64 template bench failed: {e:?}"))?;
             a64_bytes += n;

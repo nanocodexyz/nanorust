@@ -1,0 +1,102 @@
+; RUN: %nanorust-ir opt --pass thread "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "saturated_bound"
+; CHECK: store v1
+; CHECK-NEXT: iconst.i64 -1
+; CHECK-NEXT: jump [[TRUE:block[0-9]+]]{{$}}
+; CHECK: icmp uge v0, v2
+; CHECK-NEXT: brif v5, [[TRUE]], {{block[0-9]+}}
+func f0 "saturated_bound" export default c (i64, i64, i64, ptr) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: ptr):
+    brif v1, block1, block2
+block1:
+    store v1, [v3 + 0] align 8
+    v8 = iconst.i64 -1
+    jump block3(v8)
+block2:
+    jump block3(v0)
+block3(v4: i64):
+    v5 = icmp uge v4, v2
+    brif v5, block4, block5(v4)
+block4:
+    v6 = iconst.i64 0
+    return v6
+block5(v7: i64):
+    return v7
+}
+
+; CHECK-LABEL: func f1 "above_max"
+; CHECK: store v1
+; CHECK-NEXT: iconst.i32 -1
+; CHECK-NEXT: jump [[FALSE:block[0-9]+]](v8)
+; CHECK: icmp ugt v2, v0
+; CHECK-NEXT: brif v5, {{block[0-9]+}}, [[FALSE]](v0)
+func f1 "above_max" export default c (i32, i64, i32, ptr) -> (i32) {
+block0(v0: i32, v1: i64, v2: i32, v3: ptr):
+    brif v1, block1, block2
+block1:
+    store v1, [v3 + 0] align 8
+    v8 = iconst.i32 -1
+    jump block3(v8)
+block2:
+    jump block3(v0)
+block3(v4: i32):
+    v5 = icmp ugt v2, v4
+    brif v5, block4, block5(v4)
+block4:
+    v6 = iconst.i32 0
+    return v6
+block5(v7: i32):
+    return v7
+}
+
+; CHECK-LABEL: func f2 "signed_min"
+; CHECK: store v1
+; CHECK-NEXT: iconst.i64 -9223372036854775808
+; CHECK-NEXT: jump [[FALSE:block[0-9]+]](v8)
+; CHECK: icmp sgt v0, v2
+; CHECK-NEXT: brif v5, {{block[0-9]+}}, [[FALSE]](v0)
+func f2 "signed_min" export default c (i64, i64, i64, ptr) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: ptr):
+    brif v1, block1, block2
+block1:
+    store v1, [v3 + 0] align 8
+    v8 = iconst.i64 -9223372036854775808
+    jump block3(v8)
+block2:
+    jump block3(v0)
+block3(v4: i64):
+    v5 = icmp sgt v4, v2
+    brif v5, block4, block5(v4)
+block4:
+    v6 = iconst.i64 0
+    return v6
+block5(v7: i64):
+    return v7
+}
+
+; CHECK-LABEL: func f3 "undecided"
+; CHECK: store v1
+; CHECK-NEXT: iconst.i64 -1
+; CHECK-NEXT: jump [[CMP:block[0-9]+]](v8)
+; CHECK: [[CMP]](v4: i64):
+; CHECK-NEXT: icmp ule v4, v2
+func f3 "undecided" export default c (i64, i64, i64, ptr) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: ptr):
+    brif v1, block1, block2
+block1:
+    store v1, [v3 + 0] align 8
+    v8 = iconst.i64 -1
+    jump block3(v8)
+block2:
+    jump block3(v0)
+block3(v4: i64):
+    v5 = icmp ule v4, v2
+    brif v5, block4, block5(v4)
+block4:
+    v6 = iconst.i64 0
+    return v6
+block5(v7: i64):
+    return v7
+}

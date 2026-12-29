@@ -1,0 +1,61 @@
+; RUN: %nanorust-ir opt --pass gvn "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "resize" import default c (ptr, i64) -> (i8)
+
+; CHECK-LABEL: func f1 "store_then_reload"
+; CHECK: brif {{v[0-9]+}}, block2, block1(v2)
+; CHECK: block1([[GAS:v[0-9]+]]: i64):
+; CHECK: store v2, [{{v[0-9]+}} + -8]
+; CHECK-NOT: load
+; CHECK: return v0, [[GAS]]
+; CHECK: block2 cold:
+; CHECK: call f0
+; CHECK-NEXT: [[AFTER:v[0-9]+]] = load.i64 [v3 + 200]
+; CHECK-NEXT: brif {{v[0-9]+}}, block3, block1([[AFTER]])
+func f1 "store_then_reload" export default c (i64, ptr noalias(32768), i64, ptr noalias(288)) -> (i64, i64) {
+block0(v0: i64, v1: ptr, v2: i64, v3: ptr):
+    store v2, [v3 + 200] align 8
+    v4 = iconst.i64 2047
+    v5 = band.i64 v0, v4
+    v6 = icmp ugt v5, v2
+    brif v6, block2, block1
+block1:
+    v7 = bitcast.ptr v5
+    v8 = iadd.ptr v1, v7
+    store v2, [v8 + -8] align 8
+    v9 = load.i64 [v3 + 200] align 8
+    return v0, v9
+block2 cold:
+    v11 = call f0(v3, v2)
+    brif v11, block3, block1
+block3 cold:
+    v12 = load.i64 [v3 + 200] align 8
+    return v0, v12
+}
+
+; CHECK-LABEL: func f2 "store_may_alias"
+; CHECK: block1:
+; CHECK: store v2, [{{v[0-9]+}} + -8]
+; CHECK-NEXT: [[RELOAD:v[0-9]+]] = load.i64 [v3 + 200]
+; CHECK-NEXT: return v0, [[RELOAD]]
+func f2 "store_may_alias" export default c (i64, ptr, i64, ptr) -> (i64, i64) {
+block0(v0: i64, v1: ptr, v2: i64, v3: ptr):
+    store v2, [v3 + 200] align 8
+    v4 = iconst.i64 2047
+    v5 = band.i64 v0, v4
+    v6 = icmp ugt v5, v2
+    brif v6, block2, block1
+block1:
+    v7 = bitcast.ptr v5
+    v8 = iadd.ptr v1, v7
+    store v2, [v8 + -8] align 8
+    v9 = load.i64 [v3 + 200] align 8
+    return v0, v9
+block2 cold:
+    v11 = call f0(v3, v2)
+    brif v11, block3, block1
+block3 cold:
+    v12 = load.i64 [v3 + 200] align 8
+    return v0, v12
+}

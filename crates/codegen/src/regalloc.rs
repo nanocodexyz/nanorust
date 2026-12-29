@@ -1,11 +1,12 @@
 use crate::function::{MachFunction, MachInst, Operand, OperandKind};
 use crate::moves::{Location, Move, resolve_parallel_lazy};
-use crate::reg::{PREG_COUNT, PReg, PRegSet, REG_CLASSES, Reg, RegClass};
+use crate::reg::{PREG_COUNT, PReg, PRegSet, REG_CLASSES, Reg, RegClass, VReg};
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 pub const POSITION_NONE: u32 = u32::MAX;
+const SLOT_HELD_NONE: u32 = u32::MAX;
 pub const VREG_NONE: u32 = u32::MAX;
 pub const REMAT_SLOT_BASE: u32 = 0x8000_0000;
 const INST_NONE: u32 = u32::MAX;
@@ -1047,6 +1048,9 @@ impl RegallocScratch {
         if out.edits.len() > 1 && !out.edits.is_sorted_by_key(|edit| (edit.inst, edit.after, edit.stage)) {
             self.sort_edits(&mut out.edits);
         }
+        if out.spill_slots != 0 {
+            self.elide_redundant_reloads(func, out);
+        }
 
         if !out.edits.is_empty() {
             let mut used_mask = out.used.0;
@@ -1112,7 +1116,7 @@ impl RegallocScratch {
         ensure_cap(&mut self.homes, vreg_count, 128);
         reset(&mut self.homes, vreg_count, Home::Unassigned);
         let has_edge_args = self.multi_block && !func.edge_args.is_empty();
-        let has_cold = self.multi_block && func.cold.iter().any(|&c| c);
+        let has_cold = self.multi_block && !func.cold.is_empty();
         let has_copies = !self.copy_insts.is_empty() || has_edge_args;
         if has_copies {
             if self.dyn_hint.len() < vreg_count {
@@ -1175,7 +1179,7 @@ impl RegallocScratch {
                         }
                         let d = dst.index();
                         let s = src.index();
-                        if func.vreg_classes[d] != func.vreg_classes[s] {
+                        if func.vreg_classes[VReg(d as u32)] != func.vreg_classes[VReg(s as u32)] {
                             continue;
                         }
                         if self.span[d].0 <= self.span[s].1 && self.span[s].0 <= self.span[d].1 {
@@ -1220,7 +1224,7 @@ impl RegallocScratch {
                                 if p == a
                                     || self.span[p].0 == POSITION_NONE
                                     || self.span[a].0 == POSITION_NONE
-                                    || func.vreg_classes[p] != func.vreg_classes[a]
+                                    || func.vreg_classes[VReg(p as u32)] != func.vreg_classes[VReg(a as u32)]
                                 {
                                     continue;
                                 }
@@ -1258,7 +1262,7 @@ impl RegallocScratch {
                         }
                         let d = dst.index();
                         let s = src.index();
-                        if func.vreg_classes[d] != func.vreg_classes[s] {
+                        if func.vreg_classes[VReg(d as u32)] != func.vreg_classes[VReg(s as u32)] {
                             continue;
                         }
                         if self.span[d].0 <= self.span[s].1 && self.span[s].0 <= self.span[d].1 {
@@ -1297,7 +1301,7 @@ impl RegallocScratch {
                         }
                         let d = dst.index();
                         let s = src.index();
-                        if func.vreg_classes[d] != func.vreg_classes[s] {
+                        if func.vreg_classes[VReg(d as u32)] != func.vreg_classes[VReg(s as u32)] {
                             continue;
                         }
                         if self.span[d].0 <= self.span[s].1 && self.span[s].0 <= self.span[d].1 {
@@ -1373,7 +1377,7 @@ impl RegallocScratch {
             let (from, vreg) = self.regular[index];
             let v_idx = vreg as usize;
             let to = self.span[v_idx].1;
-            let class = func.vreg_classes[v_idx];
+            let class = func.vreg_classes[VReg(v_idx as u32)];
             let ci = class.index();
             let crosses_call = if has_calls {
                 while call_cur < call_len && self.call_clobbers[call_cur].0 < from {
@@ -3377,6 +3381,65 @@ impl RegallocScratch {
         }
     }
 
+    fn elide_redundant_reloads<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
+        let edits = std::mem::take(&mut out.edits);
+        let mut kept = std::mem::take(&mut self.edit_sort_buf);
+        kept.clear();
+        kept.reserve(edits.len());
+        let keep_clobbered = nanorust_sim_core::armed(nanorust_sim_core::Canary::AllocatorReloadKeepsClobbered);
+        let mut cursor = 0usize;
+        let mut last_end = 0u32;
+        for block in &func.blocks {
+            assert!(block.insts_start >= last_end, "machine blocks are laid out in instruction order");
+            last_end = block.insts_end;
+            let mut holds = [SLOT_HELD_NONE; PREG_COUNT];
+            while cursor < edits.len() && edits[cursor].inst < block.insts_start {
+                kept.push(edits[cursor]);
+                cursor += 1;
+            }
+            for inst in block.insts_start..block.insts_end {
+                while cursor < edits.len() && edits[cursor].inst == inst && !edits[cursor].after {
+                    let edit = edits[cursor];
+                    cursor += 1;
+                    if edit.stage == EDIT_STAGE_OPERAND
+                        && let (Location::Slot(slot), Location::Reg(preg)) = (edit.from, edit.to)
+                        && holds[preg.index()] == slot
+                    {
+                        continue;
+                    }
+                    track_held_slot(&mut holds, &edit);
+                    kept.push(edit);
+                }
+                let start = out.operand_starts[inst as usize] as usize;
+                let end = out.operand_starts[inst as usize + 1] as usize;
+                for index in start..end {
+                    if self.operands[index].kind != OperandKind::Use {
+                        holds[out.operand_pregs[index].index()] = SLOT_HELD_NONE;
+                    }
+                }
+                let mut clobbers = if keep_clobbered {
+                    0
+                } else {
+                    func.insts[inst as usize].clobbers().0
+                };
+                while clobbers != 0 {
+                    holds[clobbers.trailing_zeros() as usize] = SLOT_HELD_NONE;
+                    clobbers &= clobbers - 1;
+                }
+                while cursor < edits.len() && edits[cursor].inst == inst {
+                    let edit = edits[cursor];
+                    cursor += 1;
+                    track_held_slot(&mut holds, &edit);
+                    kept.push(edit);
+                }
+            }
+        }
+        kept.extend_from_slice(&edits[cursor..]);
+        assert!(kept.len() <= edits.len(), "reload elision only removes edits");
+        out.edits = kept;
+        self.edit_sort_buf = edits;
+    }
+
     fn sort_edits(&mut self, edits: &mut Vec<Edit>) {
         let len = edits.len();
         if len <= 32 {
@@ -3716,13 +3779,7 @@ impl RegallocScratch {
             }
             return;
         }
-        let mut any_cold = false;
-        for &cold in &func.cold {
-            if cold {
-                any_cold = true;
-                break;
-            }
-        }
+        let any_cold = !func.cold.is_empty();
         if !any_cold && !self.has_backward_edge {
             self.uniform_weights = true;
             if !self.call_clobbers.is_empty() {
@@ -3741,8 +3798,8 @@ impl RegallocScratch {
             self.block_info.resize(block_count, BlockInfo::EMPTY);
         }
         if any_cold {
-            for (slot, &cold) in self.block_info[..block_count].iter_mut().zip(func.cold.iter()) {
-                slot.cold = cold;
+            for (block, slot) in self.block_info[..block_count].iter_mut().enumerate() {
+                slot.cold = func.cold.contains(block);
                 slot.loop_depth = 0;
             }
         } else {
@@ -5907,7 +5964,7 @@ impl RegallocScratch {
 
     fn allocate_regular<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation, vreg: u32, from: u32) {
         let to = self.span[vreg as usize].1;
-        let class = func.vreg_classes[vreg as usize];
+        let class = func.vreg_classes[VReg(vreg)];
         let order = &env.order[class.index()];
         let order_set = self.order_sets[class.index()];
         let first_to = if self.vreg_is_single(vreg) {
@@ -6764,7 +6821,7 @@ impl RegallocScratch {
         if !self.refs_built {
             self.ensure_refs(func);
         }
-        let class = func.vreg_classes[vreg as usize];
+        let class = func.vreg_classes[VReg(vreg)];
         let held = match self.homes[vreg as usize] {
             Home::Reg(preg) => Some(preg),
             Home::Unassigned => None,
@@ -6872,7 +6929,7 @@ impl RegallocScratch {
         let Reg::Virtual(vreg) = self.operands[operand as usize].reg else {
             unreachable!("tiny intervals belong to vregs");
         };
-        let class = func.vreg_classes[vreg.index()];
+        let class = func.vreg_classes[vreg];
         let Home::Spilled { slot } = self.homes[vreg.index()] else {
             unreachable!("tiny intervals belong to spilled vregs");
         };
@@ -7078,7 +7135,7 @@ impl RegallocScratch {
                     if !self.vreg_reload_pads.is_empty()
                         && let Home::Reg(preg) = self.homes[vreg as usize]
                     {
-                        let class = func.vreg_classes[vreg as usize];
+                        let class = func.vreg_classes[VReg(vreg)];
                         let remat = self.remat_def[vreg as usize];
                         let slot = if remat != INST_NONE {
                             REMAT_SLOT_BASE | remat
@@ -7187,7 +7244,7 @@ impl RegallocScratch {
                 let Home::Reg(preg) = self.homes[vreg as usize] else {
                     continue;
                 };
-                let class = func.vreg_classes[vreg as usize];
+                let class = func.vreg_classes[VReg(vreg)];
                 let from_pos = use_position(first_inst, self.inst_block_of(first_inst));
                 let to_pos = use_position(last_inst, self.inst_block_of(last_inst)) + 1;
                 let dedicated = if self.vreg_dedicated_slots.is_empty() {
@@ -7428,10 +7485,10 @@ impl RegallocScratch {
             for class in REG_CLASSES {
                 self.edge_pending.clear();
                 for (param, arg) in params.iter().zip(func.edge_args_of(&edge)) {
-                    if func.vreg_classes[param.index()] != class {
+                    if func.vreg_classes[*param] != class {
                         continue;
                     }
-                    assert!(func.vreg_classes[arg.index()] == class, "edge argument class matches its parameter");
+                    assert!(func.vreg_classes[*arg] == class, "edge argument class matches its parameter");
                     if self.homes[param.index()] == Home::Unassigned {
                         continue;
                     }
@@ -7958,4 +8015,26 @@ fn sorted_intervals_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
         }
     }
     false
+}
+
+fn track_held_slot(holds: &mut [u32; PREG_COUNT], edit: &Edit) {
+    match (edit.from, edit.to) {
+        (Location::Slot(slot), Location::Reg(preg)) => holds[preg.index()] = slot,
+        (Location::Reg(preg), Location::Slot(slot)) => {
+            for held in holds.iter_mut() {
+                if *held == slot {
+                    *held = SLOT_HELD_NONE;
+                }
+            }
+            holds[preg.index()] = slot;
+        }
+        (Location::Reg(from), Location::Reg(to)) => holds[to.index()] = holds[from.index()],
+        (Location::Slot(_), Location::Slot(slot)) => {
+            for held in holds.iter_mut() {
+                if *held == slot {
+                    *held = SLOT_HELD_NONE;
+                }
+            }
+        }
+    }
 }

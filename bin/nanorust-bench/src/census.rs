@@ -478,6 +478,7 @@ pub fn run(options: &Options, repos: &[Repo]) -> Fallible<()> {
             target: &target,
             store: &root,
             cache: &cache,
+            env: &repo.env,
         };
         let mut args = repo.build.clone();
         args.push("--all-targets".to_string());

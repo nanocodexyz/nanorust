@@ -4,6 +4,7 @@ use crate::syn::Src;
 use crate::ty::{K, Ty, Tys};
 use crate::world::{CaptureMode, ClosureKind, ConstVal, DefKind, Encoding, Layout, NONE, Pass, Prim, Repr, Scalar, StdInitKind, World};
 use crate::{Error, R, unsupported};
+use nanorust_index::DenseBitSet;
 use nanorust_ir::{
     AbiParam, BinaryOp, Block, CastOp, Data, DataInit, FastMap, FastSet, FloatCC, FuncId, FunctionBuilder, FunctionBuilderScratch, IntCC,
     Linkage, MemFlags, Module, OverflowOp, ParamKind, Reloc, Signature, StackSlot, SymbolRef, Type, UnaryOp, Value, Variable, Visibility,
@@ -82,7 +83,7 @@ pub struct Ctx {
 }
 
 pub(crate) struct AddrTakenCache {
-    pub(crate) addr_taken: Vec<bool>,
+    pub(crate) addr_taken: DenseBitSet<u32>,
     pub(crate) local_mutated: Vec<bool>,
     pub(crate) local_binds: Vec<u8>,
     pub(crate) partial_locals: Vec<u32>,
@@ -522,8 +523,8 @@ impl FieldPath {
 pub struct LowerScratch {
     builder: FunctionBuilderScratch,
     locals: Vec<Place>,
-    local_init: Vec<bool>,
-    addr_taken: Vec<bool>,
+    local_init: DenseBitSet<u32>,
+    addr_taken: DenseBitSet<u32>,
     local_mutated: Vec<bool>,
     local_binds: Vec<u8>,
     loops: Vec<LoopTarget>,
@@ -552,13 +553,11 @@ impl LowerScratch {
             self.locals.clear();
             self.locals.shrink_to(256);
         }
-        if self.local_init.capacity() > 2048 {
-            self.local_init.clear();
-            self.local_init.shrink_to(256);
+        if self.local_init.domain_size() > 2048 {
+            self.local_init = DenseBitSet::default();
         }
-        if self.addr_taken.capacity() > 2048 {
-            self.addr_taken.clear();
-            self.addr_taken.shrink_to(256);
+        if self.addr_taken.domain_size() > 2048 {
+            self.addr_taken = DenseBitSet::default();
         }
         if self.local_mutated.capacity() > 2048 {
             self.local_mutated.clear();
@@ -629,8 +628,8 @@ pub struct Lower<'a> {
     pub ctx: &'a mut Ctx,
     pub b: FunctionBuilder,
     locals: Vec<Place>,
-    local_init: Vec<bool>,
-    addr_taken: Vec<bool>,
+    local_init: DenseBitSet<u32>,
+    addr_taken: DenseBitSet<u32>,
     local_mutated: Vec<bool>,
     local_binds: Vec<u8>,
     loops: Vec<LoopTarget>,
@@ -931,10 +930,8 @@ impl<'a> Lower<'a> {
         let n_locals = t.locals.len();
         scratch.locals.clear();
         scratch.locals.resize(n_locals, Place::Zst);
-        scratch.local_init.clear();
-        scratch.local_init.resize(n_locals, false);
-        scratch.addr_taken.clear();
-        scratch.addr_taken.resize(n_locals, false);
+        scratch.local_init.clear_to(n_locals);
+        scratch.addr_taken.clear_to(n_locals);
         scratch.local_mutated.clear();
         scratch.local_mutated.resize(n_locals, false);
         scratch.local_binds.clear();
@@ -1654,10 +1651,10 @@ impl<'a> Lower<'a> {
                             self.b.ret(&[]);
                         }
                         let finished = std::mem::replace(&mut self.b, saved_b).finish();
-                        if self.module.funcs[id.index()].linkage == Linkage::Import {
-                            self.module.funcs[id.index()].linkage = Linkage::Local;
+                        if self.module.funcs[id].linkage == Linkage::Import {
+                            self.module.funcs[id].linkage = Linkage::Local;
                         }
-                        self.module.funcs[id.index()].body = Some(finished);
+                        self.module.funcs[id].body = Some(finished);
                     }
                     Ok(false) => {
                         self.b = saved_b;
@@ -2205,9 +2202,9 @@ impl<'a> Lower<'a> {
         let cache_generic = !self.subst.is_empty();
         if cache_generic
             && let Some(cached) = self.ctx.addr_taken_cache.get(&def)
-            && cached.addr_taken.len() == self.addr_taken.len()
+            && cached.addr_taken.domain_size() == self.addr_taken.domain_size()
         {
-            self.addr_taken.copy_from_slice(&cached.addr_taken);
+            self.addr_taken.clone_from(&cached.addr_taken);
             self.local_mutated.copy_from_slice(&cached.local_mutated);
             self.local_binds.copy_from_slice(&cached.local_binds);
             for &loc in &cached.partial_locals {
@@ -2228,7 +2225,7 @@ impl<'a> Lower<'a> {
             for &ci in cids {
                 for cap in &self.world.closures[ci as usize].captures {
                     if matches!(cap.mode, CaptureMode::ByRef | CaptureMode::ByMutRef) {
-                        self.addr_taken[cap.local as usize] = true;
+                        self.addr_taken.insert(cap.local);
                     }
                 }
             }
@@ -2370,7 +2367,7 @@ impl<'a> Lower<'a> {
                 {
                     let by_match = matches!(kind, N::ExprMatch | N::ExprLet | N::StmtLet);
                     if !by_match || self.pattern_borrows(node) {
-                        self.addr_taken[local as usize] = true;
+                        self.addr_taken.insert(local);
                     }
                 }
             }
@@ -2407,7 +2404,7 @@ impl<'a> Lower<'a> {
         if self.src.kind(operand) == N::ExprPath
             && let Res::Local(local) = self.t.res(operand)
         {
-            self.addr_taken[local as usize] = true;
+            self.addr_taken.insert(local);
         }
     }
 
@@ -2781,7 +2778,7 @@ impl<'a> Lower<'a> {
             return Ok(Place::Zst);
         }
         if let Repr::Scalar(scalar) = repr
-            && !self.addr_taken[local as usize]
+            && !self.addr_taken.contains(local)
         {
             return Ok(Place::Var(self.b.declare_var(ir_scalar(scalar))));
         }
@@ -2790,7 +2787,7 @@ impl<'a> Lower<'a> {
     }
 
     fn bind_local(&mut self, local: u32, value: V, ty: Ty, owned: bool) -> R<()> {
-        if self.local_init[local as usize] {
+        if self.local_init.contains(local) {
             let place = self.locals[local as usize];
             match place {
                 Place::Imm(_) => {
@@ -2812,7 +2809,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        self.local_init[local as usize] = true;
+        self.local_init.insert(local);
         let droppable = self.needs_drop(ty)?;
         if let Some(async_addr) = self.async_cx.as_ref().and_then(|a| a.local_addrs.get(&local).copied()) {
             let (size, _, _) = self.lay_basic(ty)?;
@@ -2845,12 +2842,12 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if droppable {
-            self.addr_taken[local as usize] = true;
+            self.addr_taken.insert(local);
         }
         let place = if let (V::Mem(addr), true) = (value, owned) {
             Place::Mem(addr, None)
         } else if !droppable
-            && !self.addr_taken[local as usize]
+            && !self.addr_taken.contains(local)
             && !self.local_mutated[local as usize]
             && self.local_binds[local as usize] == 1
         {
@@ -3013,10 +3010,10 @@ impl<'a> Lower<'a> {
         let V::Mem(addr) = value else {
             return false;
         };
-        let nanorust_ir::ValueDef::Result(inst, 0) = self.b.body.values[addr.index()].def else {
+        let nanorust_ir::ValueDef::Result(inst, 0) = self.b.body.values[addr].def else {
             return false;
         };
-        let nanorust_ir::InstData::StackAddr { slot, offset: 0 } = self.b.body.insts[inst.index()] else {
+        let nanorust_ir::InstData::StackAddr { slot, offset: 0 } = self.b.body.insts[inst] else {
             return false;
         };
         if slot.index() < slots_before {
@@ -3025,7 +3022,7 @@ impl<'a> Lower<'a> {
         let Ok((size, align, _)) = self.lay_basic(ty) else {
             return false;
         };
-        let slot_data = self.b.body.slots[slot.index()];
+        let slot_data = self.b.body.slots[slot];
         if slot_data.size as u64 != size || slot_data.align < align {
             return false;
         }
@@ -4326,11 +4323,11 @@ impl<'a> Lower<'a> {
                 Res::Def(def) => match self.world.kind(def) {
                     DefKind::Fn | DefKind::AssocFn => Ok(V::Zst),
                     DefKind::Struct | DefKind::Variant if self.world.tys.kind(ty) == K::FnDef => Ok(V::Zst),
-                    DefKind::Struct | DefKind::Variant if self.world.tys.kind(ty) == K::FnPtr && self.world.def_ctor_fn[def as usize] => {
+                    DefKind::Struct | DefKind::Variant if self.world.tys.kind(ty) == K::FnPtr && self.world.def_ctor_fn.contains(def) => {
                         let func = self.ensure_ctor_fn(def, ty, expr)?;
                         Ok(V::Scalar(self.b.func_addr(func)))
                     }
-                    DefKind::Struct | DefKind::Variant if !self.world.def_ctor_fn[def as usize] => self.construct(ty, def, &[]),
+                    DefKind::Struct | DefKind::Variant if !self.world.def_ctor_fn.contains(def) => self.construct(ty, def, &[]),
                     DefKind::Const | DefKind::AssocConst => {
                         let resolved_def = if self.world.kind(def) == DefKind::AssocConst {
                             let parent = self.world.def_parent[def as usize];
@@ -4428,7 +4425,7 @@ impl<'a> Lower<'a> {
                             let func_id = self
                                 .ctx
                                 .get_or_declare_func(self.module, &sym, sig.clone(), Linkage::Local, Visibility::Default);
-                            if self.module.funcs[func_id.index()].body.is_none() {
+                            if self.module.funcs[func_id].body.is_none() {
                                 let thunk_abi = std::sync::Arc::new(FnAbi {
                                     can_unwind: false,
                                     func: func_id,
@@ -4462,10 +4459,10 @@ impl<'a> Lower<'a> {
                                 child.emit_raw_return(res, out_ty, ret_pass, &[])?;
                                 child.b.seal_all_blocks();
                                 let finished = child.b.finish();
-                                if self.module.funcs[func_id.index()].linkage == Linkage::Import {
-                                    self.module.funcs[func_id.index()].linkage = Linkage::Local;
+                                if self.module.funcs[func_id].linkage == Linkage::Import {
+                                    self.module.funcs[func_id].linkage = Linkage::Local;
                                 }
-                                self.module.funcs[func_id.index()].body = Some(finished);
+                                self.module.funcs[func_id].body = Some(finished);
                             }
                             return Ok(V::Scalar(self.b.func_addr(func_id)));
                         }
@@ -5796,7 +5793,7 @@ impl<'a> Lower<'a> {
                         .or_else(|| crate::collect::eval_ext_std_const(self.world, resolved))
                 }
                 Res::Def(def)
-                    if matches!(self.world.kind(def), DefKind::Variant | DefKind::Struct) && !self.world.def_ctor_fn[def as usize] =>
+                    if matches!(self.world.kind(def), DefKind::Variant | DefKind::Struct) && !self.world.def_ctor_fn.contains(def) =>
                 {
                     Some(ConstVal::Struct(def, Vec::new()))
                 }
@@ -9474,10 +9471,10 @@ impl<'a> Lower<'a> {
                     }
                     let call_res = tb.call(abi.func, &fwd, &tsig.return_types()).to_vec();
                     tb.ret(&call_res);
-                    if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                        self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                    if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                        self.module.funcs[thunk_id].linkage = Linkage::Local;
                     }
-                    self.module.funcs[thunk_id.index()].body = Some(tb.finish());
+                    self.module.funcs[thunk_id].body = Some(tb.finish());
                 }
                 thunk_id
             };
@@ -9589,10 +9586,10 @@ impl<'a> Lower<'a> {
                             let e = tb.entry_block();
                             let p = tb.block_params(e)[0];
                             tb.ret(&[p]);
-                            if self.module.funcs[by_ref_id.index()].linkage == Linkage::Import {
-                                self.module.funcs[by_ref_id.index()].linkage = Linkage::Local;
+                            if self.module.funcs[by_ref_id].linkage == Linkage::Import {
+                                self.module.funcs[by_ref_id].linkage = Linkage::Local;
                             }
-                            self.module.funcs[by_ref_id.index()].body = Some(tb.finish());
+                            self.module.funcs[by_ref_id].body = Some(tb.finish());
                         }
                         relocs.push(Reloc {
                             offset: ((3 + slot) * 8) as u32,
@@ -9606,7 +9603,7 @@ impl<'a> Lower<'a> {
                         let rargs = self.world.tys.tuple(&rlist);
                         if self.world.ext_mono(impl_fn, rargs).is_some() {
                             let inner_abi = self.abi_for(impl_fn, rargs, node)?;
-                            let inner_h = Self::stable_str_hash(&self.module.funcs[inner_abi.func.index()].name);
+                            let inner_h = Self::stable_str_hash(&self.module.funcs[inner_abi.func].name);
                             let thunk_name = format!("__front_bw_{}_{:016x}_{:016x}", mname, self.stable_ty_hash(concrete_ty), inner_h);
                             let thunk_id = self.ctx.get_or_declare_func(
                                 self.module,
@@ -9627,10 +9624,10 @@ impl<'a> Lower<'a> {
                                 let ret_types: Vec<Type> = inner_abi.sig.returns.iter().map(|r| r.ty).collect();
                                 let res = tb.call(inner_abi.func, &call_args, &ret_types);
                                 tb.ret(&res);
-                                if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                                    self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                                if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                                    self.module.funcs[thunk_id].linkage = Linkage::Local;
                                 }
-                                self.module.funcs[thunk_id.index()].body = Some(tb.finish());
+                                self.module.funcs[thunk_id].body = Some(tb.finish());
                             }
                             relocs.push(Reloc {
                                 offset: ((3 + slot) * 8) as u32,
@@ -9759,10 +9756,10 @@ impl<'a> Lower<'a> {
                                 self.async_cx = saved_async;
                                 let finished = std::mem::replace(&mut self.b, saved_b).finish();
                                 if built_ok {
-                                    if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                                        self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                                    if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                                        self.module.funcs[thunk_id].linkage = Linkage::Local;
                                     }
-                                    self.module.funcs[thunk_id.index()].body = Some(finished);
+                                    self.module.funcs[thunk_id].body = Some(finished);
                                 }
                             }
                             if self.module.func(thunk_id).body.is_some() {
@@ -10063,10 +10060,10 @@ impl<'a> Lower<'a> {
                                     self.async_cx = saved_async;
                                     let finished = std::mem::replace(&mut self.b, saved_b).finish();
                                     if built_ok {
-                                        if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                                            self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                                        if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                                            self.module.funcs[thunk_id].linkage = Linkage::Local;
                                         }
-                                        self.module.funcs[thunk_id.index()].body = Some(finished);
+                                        self.module.funcs[thunk_id].body = Some(finished);
                                     }
                                 }
                                 if self.module.func(thunk_id).body.is_some() {
@@ -10182,10 +10179,10 @@ impl<'a> Lower<'a> {
                                     self.async_cx = saved_async;
                                     let finished = std::mem::replace(&mut self.b, saved_b).finish();
                                     if built_ok {
-                                        if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                                            self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                                        if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                                            self.module.funcs[thunk_id].linkage = Linkage::Local;
                                         }
-                                        self.module.funcs[thunk_id.index()].body = Some(finished);
+                                        self.module.funcs[thunk_id].body = Some(finished);
                                     }
                                 }
                                 if self.module.func(thunk_id).body.is_some() {
@@ -10274,10 +10271,10 @@ impl<'a> Lower<'a> {
                         self.b.ret(&[]);
                     }
                     let finished = std::mem::replace(&mut self.b, saved_b).finish();
-                    if self.module.funcs[drop_id.index()].linkage == Linkage::Import {
-                        self.module.funcs[drop_id.index()].linkage = Linkage::Local;
+                    if self.module.funcs[drop_id].linkage == Linkage::Import {
+                        self.module.funcs[drop_id].linkage = Linkage::Local;
                     }
-                    self.module.funcs[drop_id.index()].body = Some(finished);
+                    self.module.funcs[drop_id].body = Some(finished);
                 } else {
                     self.b = saved_b;
                     res?;
@@ -10874,7 +10871,7 @@ impl<'a> Lower<'a> {
         if self.src.kind(closure) == N::ExprPath
             && let Res::Def(def) = self.t.res(closure)
             && matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant)
-            && self.world.def_ctor_fn[def as usize]
+            && self.world.def_ctor_fn.contains(def)
             && k == K::FnPtr
         {
             let ret_ty = *self.world.tys.args_of(callee_ty).last().expect("ret");
@@ -10895,7 +10892,7 @@ impl<'a> Lower<'a> {
                 let sig = self.world.ext_def_ty(def);
                 let sig = self.world.subst_ty(sig, &fargs);
                 let ret_ty = *self.world.tys.args_of(sig).last().expect("ret");
-                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn[def as usize] {
+                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn.contains(def) {
                     let vals: Vec<V> = arg_vals.iter().map(|&(v, _)| v).collect();
                     return self.construct(ret_ty, def, &vals);
                 }
@@ -10990,14 +10987,14 @@ impl<'a> Lower<'a> {
         })();
         match built {
             Ok(body) => {
-                if self.module.funcs[func.index()].linkage == Linkage::Import {
-                    self.module.funcs[func.index()].linkage = Linkage::Local;
+                if self.module.funcs[func].linkage == Linkage::Import {
+                    self.module.funcs[func].linkage = Linkage::Local;
                 }
-                self.module.funcs[func.index()].body = Some(body);
+                self.module.funcs[func].body = Some(body);
                 Ok(func)
             }
             Err(err) => {
-                self.module.funcs[func.index()].linkage = Linkage::Import;
+                self.module.funcs[func].linkage = Linkage::Import;
                 Err(err)
             }
         }
@@ -11008,7 +11005,7 @@ impl<'a> Lower<'a> {
         let info = self.world.closures[id as usize].clone();
         let existing = self.ctx.closure_fns.get(&(id, key_ty)).cloned();
         if let Some(ref abi) = existing
-            && (self.t.def != info.parent_def || self.module.funcs[abi.func.index()].body.is_some())
+            && (self.t.def != info.parent_def || self.module.func(abi.func).body.is_some())
         {
             return Ok(abi.clone());
         }
@@ -11103,16 +11100,16 @@ impl<'a> Lower<'a> {
             && self.world.opaque_owner.values().any(|&o| o == info.parent_def);
         match built {
             Ok(body) => {
-                self.module.funcs[func.index()].linkage = if is_exported_opaque_closure {
+                self.module.funcs[func].linkage = if is_exported_opaque_closure {
                     Linkage::Export
                 } else {
                     Linkage::Local
                 };
-                self.module.funcs[func.index()].body = Some(body);
+                self.module.funcs[func].body = Some(body);
                 Ok(abi)
             }
             Err(err) => {
-                self.module.funcs[func.index()].linkage = Linkage::Import;
+                self.module.funcs[func].linkage = Linkage::Import;
                 Err(err)
             }
         }
@@ -11381,7 +11378,7 @@ impl<'a> Lower<'a> {
         let poll_func = self
             .ctx
             .get_or_declare_func(self.module, &poll_sym, poll_sig.clone(), poll_linkage, Visibility::Default);
-        if self.module.funcs[poll_func.index()].body.is_none() {
+        if self.module.funcs[poll_func].body.is_none() {
             let poll_abi = std::sync::Arc::new(FnAbi {
                 can_unwind: true,
                 func: poll_func,
@@ -11397,10 +11394,10 @@ impl<'a> Lower<'a> {
                 child.ret_ty = output_ty;
                 child.lower_async_poll_body(self.t.body, frame.clone(), poll_ty, poll_ret_pass, ready_v, pending_v, false)?
             };
-            self.module.funcs[poll_func.index()].linkage = poll_linkage;
-            self.module.funcs[poll_func.index()].body = Some(body);
+            self.module.funcs[poll_func].linkage = poll_linkage;
+            self.module.funcs[poll_func].body = Some(body);
             if nanorust_ir::verify_function(self.module, poll_func).is_err() {
-                self.module.funcs[poll_func.index()].body = None;
+                self.module.funcs[poll_func].body = None;
                 return unsupported("async value live across await", self.t.body);
             }
         }
@@ -11513,7 +11510,7 @@ impl<'a> Lower<'a> {
                     let (off, _) = frame.local_offs[pos];
                     if (lid as usize) < self.locals.len() {
                         self.locals[lid as usize] = Place::Mem(self.ptr_add(slot, off), None);
-                        self.local_init[lid as usize] = true;
+                        self.local_init.insert(lid);
                     }
                 }
                 let res = self.bind_irrefutable(pat, value, ty);
@@ -11540,7 +11537,7 @@ impl<'a> Lower<'a> {
         let poll_func = self
             .ctx
             .get_or_declare_func(self.module, &poll_sym, poll_sig.clone(), Linkage::Local, Visibility::Default);
-        if self.module.funcs[poll_func.index()].body.is_none() {
+        if self.module.funcs[poll_func].body.is_none() {
             let poll_abi = std::sync::Arc::new(FnAbi {
                 can_unwind: true,
                 func: poll_func,
@@ -11555,10 +11552,10 @@ impl<'a> Lower<'a> {
                 child.ret_ty = output_ty;
                 child.lower_async_poll_body(info.body, frame.clone(), poll_ty, poll_ret_pass, ready_v, pending_v, true)?
             };
-            self.module.funcs[poll_func.index()].linkage = Linkage::Local;
-            self.module.funcs[poll_func.index()].body = Some(body);
+            self.module.funcs[poll_func].linkage = Linkage::Local;
+            self.module.funcs[poll_func].body = Some(body);
             if nanorust_ir::verify_function(self.module, poll_func).is_err() {
-                self.module.funcs[poll_func.index()].body = None;
+                self.module.funcs[poll_func].body = None;
                 return unsupported("async value live across await", expr);
             }
         }
@@ -11633,7 +11630,7 @@ impl<'a> Lower<'a> {
                     self.t.locals[lid as usize].node < body_first
                 };
                 if is_param {
-                    self.local_init[lid as usize] = true;
+                    self.local_init.insert(lid);
                 }
             }
         }
@@ -12644,7 +12641,7 @@ impl<'a> Lower<'a> {
             }
             K::FnDef => {
                 let def = self.world.tys.a(call_ty);
-                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn[def as usize] {
+                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn.contains(def) {
                     let vals: Vec<V> = values.iter().map(|&(v, _)| v).collect();
                     return self.construct(ret_ty, def, &vals);
                 }
@@ -12782,7 +12779,7 @@ impl<'a> Lower<'a> {
             }
             K::FnDef => {
                 let def = self.world.tys.a(cty);
-                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn[def as usize] {
+                if matches!(self.world.kind(def), DefKind::Struct | DefKind::Variant) && self.world.def_ctor_fn.contains(def) {
                     let vals: Vec<V> = values.iter().map(|&(v, _)| v).collect();
                     return self.construct(ret_ty, def, &vals);
                 }
@@ -18659,10 +18656,10 @@ impl<'a> Lower<'a> {
                 let res = self.b.call_indirect(call_sig, fn_ptr, &[data_ptr, ps[1]], &[ret_ir])[0];
                 self.b.ret(&[res]);
                 let finished_b = std::mem::replace(&mut self.b, saved_b);
-                if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                    self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                    self.module.funcs[thunk_id].linkage = Linkage::Local;
                 }
-                self.module.funcs[thunk_id.index()].body = Some(finished_b.finish());
+                self.module.funcs[thunk_id].body = Some(finished_b.finish());
             } else if let Some(lbl) = static_label {
                 let Some(fmt_def) = self.world.path_def("core::fmt::Formatter") else {
                     return Ok(None);
@@ -18724,10 +18721,10 @@ impl<'a> Lower<'a> {
                 self.cached_scope_pad = saved_cached;
                 self.async_cx = saved_async;
                 if built? {
-                    if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                        self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                    if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                        self.module.funcs[thunk_id].linkage = Linkage::Local;
                     }
-                    self.module.funcs[thunk_id.index()].body = Some(finished_b.finish());
+                    self.module.funcs[thunk_id].body = Some(finished_b.finish());
                 } else {
                     return Ok(None);
                 }
@@ -18846,10 +18843,10 @@ impl<'a> Lower<'a> {
             self.async_cx = saved_async;
             self.no_temps = saved_no_temps;
             if built_ok {
-                if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                    self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                    self.module.funcs[thunk_id].linkage = Linkage::Local;
                 }
-                self.module.funcs[thunk_id.index()].body = Some(finished);
+                self.module.funcs[thunk_id].body = Some(finished);
             } else {
                 return Ok(None);
             }
@@ -18983,10 +18980,10 @@ impl<'a> Lower<'a> {
             let res = self.b.call(ws_abi.func, &[self_ptr, buf, len_p], &[ret_ir])[0];
             self.b.ret(&[res]);
             let finished = std::mem::replace(&mut self.b, saved_b).finish();
-            if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+            if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                self.module.funcs[thunk_id].linkage = Linkage::Local;
             }
-            self.module.funcs[thunk_id.index()].body = Some(finished);
+            self.module.funcs[thunk_id].body = Some(finished);
         }
         Ok(Some(thunk_id))
     }
@@ -19039,10 +19036,10 @@ impl<'a> Lower<'a> {
         let res = self.b.call(write_abi.func, &[ps[0], vt_ptr, ps[1], ps[2]], &[ret_ir])[0];
         self.b.ret(&[res]);
         let finished = std::mem::replace(&mut self.b, saved_b).finish();
-        if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-            self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+        if self.module.funcs[thunk_id].linkage == Linkage::Import {
+            self.module.funcs[thunk_id].linkage = Linkage::Local;
         }
-        self.module.funcs[thunk_id.index()].body = Some(finished);
+        self.module.funcs[thunk_id].body = Some(finished);
         Ok(())
     }
 
@@ -19182,10 +19179,10 @@ impl<'a> Lower<'a> {
             self.async_cx = saved_async;
             self.no_temps = saved_no_temps;
             if built_ok {
-                if self.module.funcs[thunk_id.index()].linkage == Linkage::Import {
-                    self.module.funcs[thunk_id.index()].linkage = Linkage::Local;
+                if self.module.funcs[thunk_id].linkage == Linkage::Import {
+                    self.module.funcs[thunk_id].linkage = Linkage::Local;
                 }
-                self.module.funcs[thunk_id.index()].body = Some(finished);
+                self.module.funcs[thunk_id].body = Some(finished);
             } else {
                 return Ok(None);
             }
@@ -20129,7 +20126,7 @@ impl<'a> Lower<'a> {
                 }
                 let elems_ty = self.world.tys.args_of(ty).to_vec();
                 let children = self.src.children(pat);
-                let mut covered = vec![false; elems_ty.len()];
+                let mut covered = DenseBitSet::new_empty(elems_ty.len());
                 let mut any_moved = false;
                 let mut any_wild = false;
                 for (position, elem) in children.iter().copied().enumerate() {
@@ -20140,7 +20137,7 @@ impl<'a> Lower<'a> {
                     if index >= elems_ty.len() {
                         return Ok(None);
                     }
-                    covered[index] = true;
+                    covered.insert(index);
                     let ety = elems_ty[index];
                     let Some((m, w)) = self.pat_moves_or_drops_all(elem, ety, allow_top_variant)? else {
                         return Ok(None);
@@ -20149,7 +20146,7 @@ impl<'a> Lower<'a> {
                     any_wild |= w;
                 }
                 for (index, &ety) in elems_ty.iter().enumerate() {
-                    if !covered[index] && self.needs_drop(ety)? {
+                    if !covered.contains(index) && self.needs_drop(ety)? {
                         any_wild = true;
                     }
                 }
@@ -20175,7 +20172,7 @@ impl<'a> Lower<'a> {
                 }
                 let args = self.world.tys.args_small(ty);
                 let fields = self.world.def_fields[def as usize].clone();
-                let mut covered = vec![false; fields.len()];
+                let mut covered = DenseBitSet::new_empty(fields.len());
                 let mut any_moved = false;
                 let mut any_wild = false;
                 let children = self.src.children(pat);
@@ -20195,7 +20192,7 @@ impl<'a> Lower<'a> {
                     if index >= fields.len() {
                         return Ok(None);
                     }
-                    covered[index] = true;
+                    covered.insert(index);
                     let fty = self.world.subst_ty(fields[index].ty, &args);
                     let Some((m, w)) = self.pat_moves_or_drops_all(sub, fty, allow_nested_variant)? else {
                         return Ok(None);
@@ -20204,7 +20201,7 @@ impl<'a> Lower<'a> {
                     any_wild |= w;
                 }
                 for (index, field) in fields.iter().enumerate() {
-                    if !covered[index] {
+                    if !covered.contains(index) {
                         let fty = self.world.subst_ty(field.ty, &args);
                         if self.needs_drop(fty)? {
                             any_wild = true;
@@ -21179,7 +21176,7 @@ impl<'a> Lower<'a> {
         }
         let inner_kind = self.world.tys.kind(inner_ty);
         let mut arm_discrs: Vec<Vec<u128>> = Vec::with_capacity(arms.len());
-        let mut arm_binds: Vec<bool> = Vec::with_capacity(arms.len());
+        let mut arm_binds = DenseBitSet::new_empty(arms.len());
         let mut default_arm: Option<usize> = None;
         let mut seen: FastSet<u128> = FastSet::default();
         let enum_tag: Option<(Scalar, u64, Type)> = if inner_kind == K::Adt {
@@ -21199,7 +21196,7 @@ impl<'a> Lower<'a> {
                 if idx + 1 == arms.len() && self.pat_is_irrefutable(pat) {
                     default_arm = Some(idx);
                     arm_discrs.push(discrs);
-                    arm_binds.push(self.src.kind(pat) != N::PatWild);
+                    arm_binds.set(idx, self.src.kind(pat) != N::PatWild);
                     continue;
                 }
                 let Some(has_bind) = self.collect_switch_enum_pat(pat, def, mask, &mut discrs, true) else {
@@ -21214,7 +21211,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 arm_discrs.push(discrs);
-                arm_binds.push(has_bind);
+                arm_binds.set(idx, has_bind);
             }
             Some((tag, offset, tag_ty))
         } else if ref_depth == 0 && (inner_kind.is_int() || inner_kind == K::Char) {
@@ -21226,7 +21223,7 @@ impl<'a> Lower<'a> {
                 if idx + 1 == arms.len() && self.pat_is_irrefutable(pat) {
                     default_arm = Some(idx);
                     arm_discrs.push(vals);
-                    arm_binds.push(self.src.kind(pat) != N::PatWild);
+                    arm_binds.set(idx, self.src.kind(pat) != N::PatWild);
                     continue;
                 }
                 if !self.collect_switch_int_pat(pat, inner_kind, mask, &mut vals) || vals.is_empty() {
@@ -21238,7 +21235,6 @@ impl<'a> Lower<'a> {
                     }
                 }
                 arm_discrs.push(vals);
-                arm_binds.push(false);
             }
             None
         } else {
@@ -21318,7 +21314,7 @@ impl<'a> Lower<'a> {
             let arm_scope = self.scopes.len();
             self.scopes.push_empty();
             let saved_temps = std::mem::take(&mut self.temps);
-            if arm_binds[i] {
+            if arm_binds.contains(i) {
                 if default_arm != Some(i) && enum_tag.is_some() {
                     self.skip_variant_test = true;
                 }
@@ -21700,14 +21696,14 @@ impl<'a> Lower<'a> {
                 let mut bound = Vec::new();
                 self.collect_pat_locals(first_alt, &mut bound);
                 for local in bound {
-                    if !self.local_init[local as usize] {
+                    if !self.local_init.contains(local) {
                         let local_ty = self.sub(self.t.locals[local as usize].ty);
                         if self.needs_drop(local_ty)? {
-                            self.addr_taken[local as usize] = true;
+                            self.addr_taken.insert(local);
                         }
                         let local_place = self.new_local_place(local, local_ty)?;
                         self.locals[local as usize] = local_place;
-                        self.local_init[local as usize] = true;
+                        self.local_init.insert(local);
                         if self.needs_drop(local_ty)?
                             && let Place::Mem(addr, _) = local_place
                         {
@@ -22006,20 +22002,20 @@ impl<'a> Lower<'a> {
                 let elems = self.src.children(pat);
                 let elem_tys = self.world.tys.args_small(ty);
                 let count = elem_tys.len();
-                let mut covered = vec![false; count];
+                let mut covered = DenseBitSet::new_empty(count);
                 for (position, elem) in elems.iter().copied().enumerate() {
                     if self.src.kind(elem) == N::PatRest {
                         continue;
                     }
                     let index = seq_index(&self.src, &elems, position, count);
-                    covered[index as usize] = true;
+                    covered.insert(index as usize);
                     let field_ty = elem_tys[index as usize];
                     let field_place = self.project_field_any(place, ty, NONE, index, elem)?;
                     self.test_pat(elem, field_place, field_ty, fail)?;
                 }
                 if !self.pat_test_only && self.drop_wild_in_pat {
                     for (index, field_ty) in elem_tys.into_iter().enumerate() {
-                        if !covered[index] && self.needs_drop(field_ty)? {
+                        if !covered.contains(index) && self.needs_drop(field_ty)? {
                             let field_place = self.project_field_any(place, ty, NONE, index as u32, pat)?;
                             if let Place::Mem(addr, _) = field_place {
                                 if self.defer_wild_drops {
@@ -22059,7 +22055,7 @@ impl<'a> Lower<'a> {
                 let (_, fields) = self.field_layout(ty, variant)?;
                 let children = self.src.children(pat);
                 let elems = children[1..].to_vec();
-                let mut covered = vec![false; fields.len()];
+                let mut covered = DenseBitSet::new_empty(fields.len());
                 for (position, child) in elems.iter().enumerate() {
                     let (index, sub) = match self.src.kind(*child) {
                         N::PatRest | N::FieldsRest => continue,
@@ -22071,13 +22067,13 @@ impl<'a> Lower<'a> {
                         }
                         _ => (seq_index(&self.src, &elems, position, fields.len()), *child),
                     };
-                    covered[index as usize] = true;
+                    covered.insert(index as usize);
                     let field_place = self.project_field_any(place, ty, variant, index, *child)?;
                     self.test_pat(sub, field_place, fields[index as usize], fail)?;
                 }
                 if !self.pat_test_only && self.drop_wild_in_pat {
                     for (index, field_ty) in fields.into_iter().enumerate() {
-                        if !covered[index] && self.needs_drop(field_ty)? {
+                        if !covered.contains(index) && self.needs_drop(field_ty)? {
                             let field_place = self.project_field_any(place, ty, variant, index as u32, pat)?;
                             if let Place::Mem(addr, _) = field_place {
                                 if self.defer_wild_drops {
@@ -22100,14 +22096,14 @@ impl<'a> Lower<'a> {
                     let mut bound = Vec::new();
                     self.collect_pat_locals(first_alt, &mut bound);
                     for local in bound {
-                        if !self.local_init[local as usize] {
+                        if !self.local_init.contains(local) {
                             let local_ty = self.sub(self.t.locals[local as usize].ty);
                             if self.needs_drop(local_ty)? {
-                                self.addr_taken[local as usize] = true;
+                                self.addr_taken.insert(local);
                             }
                             let local_place = self.new_local_place(local, local_ty)?;
                             self.locals[local as usize] = local_place;
-                            self.local_init[local as usize] = true;
+                            self.local_init.insert(local);
                             if self.needs_drop(local_ty)?
                                 && let Place::Mem(addr, _) = local_place
                             {

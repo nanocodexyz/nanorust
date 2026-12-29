@@ -16,6 +16,7 @@ config.test_exec_root = lit_config.params["exec_root"]
 for name, param in [
     ("%rustc", "rustc"),
     ("%nanorust-ir", "ir"),
+    ("%nanorust-bench", "bench"),
     ("%nanorust", "driver"),
     ("%FileCheck", "filecheck"),
     ("%llvm-objdump", "objdump"),

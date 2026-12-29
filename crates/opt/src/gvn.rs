@@ -1,7 +1,7 @@
 use crate::alias::{Loc, Memory, borrow_memory, is_readonly_call, root_of};
 use crate::cfg::Cfg;
 use crate::util::{borrow_repl, can_trap, iconst_of, is_pure, remove_unreachable, set_call};
-use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, MemFlags, Module, Type, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, MemFlags, Module, StackSlot, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 use std::hash::BuildHasher;
@@ -28,7 +28,7 @@ fn append_edge_arg(body: &mut Body, pred: Block, target: Block, arg: Value) {
 }
 
 fn value_def_block(body: &Body, inst_block: &[u32], value: Value) -> Option<Block> {
-    match body.values[value.index()].def {
+    match body.values[value].def {
         ValueDef::Param(block, _) => Some(block),
         ValueDef::Result(inst, _) => {
             let b = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
@@ -47,8 +47,8 @@ fn find_avail(list: &[Avail], loc: Loc, ty: Type) -> Option<Value> {
 
 fn block_anticipates_load(body: &Body, block: Block, ty: Type, offset: i32, addr: Value) -> Option<MemFlags> {
     let target_addr = body.resolve(addr);
-    for &inst in &body.blocks[block.index()].insts {
-        let data = body.insts[inst.index()];
+    for &inst in &body.blocks[block].insts {
+        let data = body.insts[inst];
         if let InstData::Load {
             ty: lty,
             flags: lflags,
@@ -402,8 +402,8 @@ impl GvnScratch {
             self.mod_start[b] = start;
             let mut calls = false;
             let mut unknown = false;
-            for &inst in &body.blocks[b].insts {
-                let data = body.insts[inst.index()];
+            for &inst in &body.blocks[Block::new(b)].insts {
+                let data = body.insts[inst];
                 match data {
                     InstData::Store { offset, args, .. } => {
                         let ty = body.value_type(args[0]);
@@ -510,7 +510,7 @@ impl GvnScratch {
 
     fn merge_avail_into(&mut self, module: &Module, body: &Body, cfg: &Cfg, block: Block, memory: &Memory, readonly: &[bool]) {
         self.cur_avail.clear();
-        if cfg.edges_in[block.index()] == 1 {
+        if cfg.edges_in[block] == 1 {
             if let Some(parent) = cfg.idom_of(block)
                 && let Some(list) = self.exit_avail(parent)
             {
@@ -638,17 +638,6 @@ fn bitcast_forwardable(from: Type, to: Type) -> bool {
         )
 }
 
-fn is_safe_slot_loc(body: &Body, loc: Loc) -> bool {
-    matches!(
-        loc.root,
-        crate::alias::Root::Slot(s)
-            if loc.offset >= 0
-                && (loc.offset as u64)
-                    .checked_add(u64::from(loc.size))
-                    .is_some_and(|end| end <= u64::from(body.slots[s as usize].size))
-    )
-}
-
 fn call_touches_slot(body: &Body, memory: &Memory, inst: Inst, slot: u32) -> bool {
     body.inst_args(inst).iter().any(|&arg| memory.slot_of_value(arg) == slot)
 }
@@ -675,8 +664,8 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
     let mut load_count = 0u32;
     let mut needs_memory = false;
     'mem_scan: for &block in &cfg.rpo {
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match body.insts[inst] {
                 InstData::Load { flags, .. } if !flags.volatile => {
                     load_count += 1;
                     if load_count >= 2 {
@@ -722,7 +711,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                 if !single_block {
                     st.marks.push(undo_len);
                 }
-                let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+                let mut out = std::mem::take(&mut body.blocks[block].insts);
                 st.scratch.clear();
                 st.scratch.extend_from_slice(&out);
                 out.clear();
@@ -730,8 +719,8 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                 for s_idx in 0..scratch_len {
                     let inst = st.scratch[s_idx];
                     repl.rewrite_inst(body, inst);
-                    let data = canonical(body, body.insts[inst.index()]);
-                    body.insts[inst.index()] = data;
+                    let data = canonical(body, body.insts[inst]);
+                    body.insts[inst] = data;
                     if is_pure(&data) {
                         match st.table.get_or_insert(data, inst) {
                             Ok(existing) => {
@@ -752,7 +741,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                     }
                     out.push(inst);
                 }
-                body.blocks[block.index()].insts = out;
+                body.blocks[block].insts = out;
                 if !single_block {
                     st.stack.push((block, true));
                     for &child in cfg.children(block).iter().rev() {
@@ -790,7 +779,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
             st.marks.push(undo_len);
             st.merge_avail_into(module, body, &cfg, block, &memory, readonly);
             st.cur_memsets.clear();
-            if cfg.edges_in[block.index()] == 1
+            if cfg.edges_in[block] == 1
                 && let Some(parent) = cfg.idom_of(block)
                 && let Some(ms) = st.exit_memsets(parent)
             {
@@ -803,11 +792,11 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
             }
             let join_preds: bool = {
                 let preds = cfg.preds(block);
-                cfg.edges_in[block.index()] as usize == preds.len()
+                cfg.edges_in[block] as usize == preds.len()
                     && preds.len() >= 2
                     && preds.len() <= MERGE_PREDS_MAX
-                    && !body.blocks[block.index()].catch
-                    && !body.blocks[block.index()].cold
+                    && !body.blocks[block].catch
+                    && !body.blocks[block].cold
                     && preds
                         .iter()
                         .all(|&p| !cfg.dominates(block, p) && st.exit_avail_start[p.index()] != EMPTY_RANGE)
@@ -818,7 +807,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
             let mut block_had_unknown = false;
             let mut block_had_trap = false;
             let mut phis_added = 0usize;
-            let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+            let mut out = std::mem::take(&mut body.blocks[block].insts);
             st.scratch.clear();
             st.scratch.extend_from_slice(&out);
             out.clear();
@@ -826,8 +815,8 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
             for s_idx in 0..scratch_len {
                 let inst = st.scratch[s_idx];
                 repl.rewrite_inst(body, inst);
-                let data = canonical(body, body.insts[inst.index()]);
-                body.insts[inst.index()] = data;
+                let data = canonical(body, body.insts[inst]);
+                body.insts[inst] = data;
                 if is_pure(&data) {
                     match st.table.get_or_insert(data, inst) {
                         Ok(existing) => {
@@ -915,7 +904,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                         }
                         let loc_clean = !block_had_unknown
                             && !(block_had_call && memory.call_clobbers(loc))
-                            && !st.block_writes.iter().any(|w| memory.may_alias(*w, loc));
+                            && (armed(Canary::GvnPreIgnoresJoinStores) || !st.block_writes.iter().any(|w| memory.may_alias(*w, loc)));
                         if loc_clean && phis_added < PHI_PROMOTE_MAX && join_preds {
                             let preds = cfg.preds(block);
                             let mut pred_vals = [Value(0); MERGE_PREDS_MAX];
@@ -935,7 +924,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                             } else if missing_count == 1 && !block_had_trap {
                                 let mi = missing_idx.expect("one missing pred");
                                 let mp = preds[mi];
-                                let safe_edge = match body.terminator(mp).map(|t| body.insts[t.index()]) {
+                                let safe_edge = match body.terminator(mp).map(|t| body.insts[t]) {
                                     Some(InstData::Jump { dest }) if body.block_call(dest).block == block => Some(flags),
                                     Some(InstData::Brif { then_dest, else_dest, .. }) => {
                                         let tb = body.block_call(then_dest).block;
@@ -958,7 +947,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                                         st.inst_block.clear();
                                         st.inst_block.resize(body.insts.len(), u32::MAX);
                                         for &b in &cfg.rpo {
-                                            for &i in &body.blocks[b.index()].insts {
+                                            for &i in &body.blocks[b].insts {
                                                 st.inst_block[i.index()] = b.0;
                                             }
                                         }
@@ -974,7 +963,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                             if can_promote {
                                 if let Some(mi) = missing_idx {
                                     let cold_p = preds[mi];
-                                    let jmp = body.blocks[cold_p.index()].insts.pop().expect("cold jump");
+                                    let jmp = body.blocks[cold_p].insts.pop().expect("cold jump");
                                     let load_inst = body.append_inst(
                                         cold_p,
                                         InstData::Load {
@@ -992,7 +981,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                                         }
                                         st.inst_block[load_inst.index()] = cold_p.0;
                                     }
-                                    body.blocks[cold_p.index()].insts.push(jmp);
+                                    body.blocks[cold_p].insts.push(jmp);
                                     pred_vals[mi] = loaded;
                                 }
                                 let phi = body.append_block_param(block, ty);
@@ -1024,7 +1013,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                         if let Some(entry) = cast_found {
                             let src = repl.get(entry.value);
                             if body.value_type(src) == entry.ty {
-                                body.insts[inst.index()] = InstData::Cast {
+                                body.insts[inst] = InstData::Cast {
                                     op: CastOp::Bitcast,
                                     to: ty,
                                     arg: src,
@@ -1171,9 +1160,6 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                                 store: None,
                             },
                         );
-                        if !is_safe_slot_loc(body, loc) {
-                            block_had_trap = true;
-                        }
                     }
                     InstData::Store { flags, offset, args } if !flags.volatile => {
                         let ty = body.value_type(args[0]);
@@ -1183,9 +1169,6 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                             offset: base,
                             size: ty.bytes(),
                         };
-                        if !is_safe_slot_loc(body, loc) {
-                            block_had_trap = true;
-                        }
                         if st.block_writes.len() < 128 {
                             st.block_writes.push(loc);
                         } else {
@@ -1208,7 +1191,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                                 if loc.offset >= 0
                                     && (loc.offset as u64)
                                         .checked_add(u64::from(loc.size))
-                                        .is_some_and(|end| end <= u64::from(body.slots[s as usize].size))
+                                        .is_some_and(|end| end <= u64::from(body.slots[StackSlot::new(s as usize)].size))
                         );
                         let loc_end = loc.offset.checked_add(i64::from(loc.size));
                         let mut killed: [Option<Inst>; 8] = [None; 8];
@@ -1459,7 +1442,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                 let dead = &st.dead_stores;
                 out.retain(|inst| !dead.contains(inst));
             }
-            body.blocks[block.index()].insts = out;
+            body.blocks[block].insts = out;
             let a_start = st.avail_pool.len() as u32;
             let a_len = st.cur_avail.len() as u32;
             for i in 0..st.cur_avail.len() {
@@ -1480,7 +1463,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
             st.stack.push((block, true));
             st.children.clear();
             st.children.extend_from_slice(cfg.children(block));
-            st.children.sort_unstable_by_key(|child| cfg.order[child.index()]);
+            st.children.sort_unstable_by_key(|child| cfg.order[*child]);
             for i in (0..st.children.len()).rev() {
                 let child = st.children[i];
                 st.stack.push((child, false));
@@ -1510,21 +1493,21 @@ fn hoist_constants(body: &mut Body, constants: &mut Vec<Inst>) {
         if block == entry {
             continue;
         }
-        let insts = &mut body.blocks[block.index()].insts;
+        let insts = &mut body.blocks[block].insts;
         let before = constants.len();
         for inst in insts.iter() {
-            if is_hoistable_const(&body.insts[inst.index()]) {
+            if is_hoistable_const(&body.insts[*inst]) {
                 constants.push(*inst);
             }
         }
         if constants.len() != before {
-            insts.retain(|inst| !is_hoistable_const(&body.insts[inst.index()]));
+            insts.retain(|inst| !is_hoistable_const(&body.insts[*inst]));
         }
     }
     if constants.is_empty() {
         return;
     }
-    let insts = &mut body.blocks[entry.index()].insts;
+    let insts = &mut body.blocks[entry].insts;
     let add = constants.len();
     insts.reserve(add);
     insts.extend_from_slice(constants);

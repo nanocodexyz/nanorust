@@ -3,7 +3,7 @@ mod tier;
 
 pub use tier::{AutoTierSummary, FunctionTier, classify_function_tier, classify_module_tiers, is_cold_or_glue_symbol, summarize_tiers};
 
-use nanorust_ir::{DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
+use nanorust_ir::{DataId, DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
 use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
 use std::any::Any;
@@ -997,6 +997,7 @@ impl Aarch64Generator {
             symbol: module.func(func).name.clone(),
             what: error.what,
         })?;
+        let align = if opt.is_size() { align } else { compiled.align.max(align) };
         slab.push_a64_owned(symbol, align, cold, compute_hash, compiled)
     }
 
@@ -1034,7 +1035,11 @@ impl Aarch64Generator {
         }
         Ok(CompiledFunction {
             code: compiled.code,
-            align: opt.default_function_align(Target::Aarch64Linux),
+            align: if opt.is_size() {
+                opt.default_function_align(Target::Aarch64Linux)
+            } else {
+                compiled.align.max(opt.default_function_align(Target::Aarch64Linux))
+            },
             relocs,
             cfi: compiled.cfi,
             call_sites: compiled.call_sites,
@@ -1527,7 +1532,7 @@ fn generate_slabs_auto_threads(
         let body = match (tier, hot_module) {
             (FunctionTier::Hot | FunctionTier::Warm, Some(hm)) => {
                 any_hot = true;
-                hm.funcs[index]
+                hm.funcs.raw[index]
                     .body
                     .as_ref()
                     .unwrap_or_else(|| function.body.as_ref().expect("body"))
@@ -1947,7 +1952,7 @@ pub fn generate_functions_auto_threads(
                 match generator
                     .compile_function_auto(src_mod, FuncId::new(index), fn_opt, tier == FunctionTier::Warm)
                     .and_then(|code| {
-                        check_code(&module.funcs[index].name, &code)?;
+                        check_code(&module.funcs.raw[index].name, &code)?;
                         Ok(code)
                     }) {
                     Ok(code) => slots.write(index, code),
@@ -2308,7 +2313,7 @@ fn generate_slabs_threads(module: &Module, target: Target, opt: OptLevel, thread
         if sid != u16::MAX {
             let sf = slabs[sid as usize].funcs[fidx as usize];
             if sf.code_len > 0 {
-                let cold = module.funcs[victim].cold;
+                let cold = module.funcs.raw[victim].cold;
                 if sf.owned_code != OWNED_NONE {
                     let buf = &mut slabs[sid as usize].owned_codes[sf.owned_code as usize];
                     buf[0] ^= 0xff;
@@ -2702,7 +2707,7 @@ pub fn generate_functions_threads(
                         continue;
                     }
                     match generator.compile_function(module, FuncId::new(index), opt).and_then(|code| {
-                        check_code(&module.funcs[index].name, &code)?;
+                        check_code(&module.funcs[FuncId::new(index)].name, &code)?;
                         Ok(code)
                     }) {
                         Ok(code) => slots.write(index, code),
@@ -2847,10 +2852,10 @@ fn resolve(
 ) -> SymbolId {
     match target {
         SymbolRef::Func(func) => {
-            *func_symbols[func.index()].get_or_insert_with(|| object.import(&module.funcs[func.index()].name, SymbolKind::Func))
+            *func_symbols[func.index()].get_or_insert_with(|| object.import(&module.funcs[func].name, SymbolKind::Func))
         }
         SymbolRef::Data(data) => {
-            let declared = &module.datas[data.index()];
+            let declared = &module.datas[data];
             let kind = if declared.tls { SymbolKind::Tls } else { SymbolKind::Data };
             *data_symbols[data.index()].get_or_insert_with(|| object.import(&declared.name, kind))
         }
@@ -3633,7 +3638,7 @@ impl IcfScratch {
 }
 
 fn icf_hash_data_with_base(module: &Module, index: usize, base_hash: u64, func_alias: &[u32], data_alias: &[u32]) -> u64 {
-    let data = &module.datas[index];
+    let data = &module.datas[DataId::new(index)];
     let mut h = base_hash;
     if let Some(DataInit::Bytes { relocs, .. }) = &data.init {
         h = icf_mix(h, relocs.len() as u64);
@@ -3654,8 +3659,8 @@ fn icf_hash_data_with_base(module: &Module, index: usize, base_hash: u64, func_a
 }
 
 fn icf_datas_equal(module: &Module, a_idx: usize, b_idx: usize, func_alias: &[u32], data_alias: &[u32]) -> bool {
-    let a = &module.datas[a_idx];
-    let b = &module.datas[b_idx];
+    let a = &module.datas[DataId::new(a_idx)];
+    let b = &module.datas[DataId::new(b_idx)];
     if a.align != b.align {
         return false;
     }
@@ -3733,7 +3738,7 @@ fn icf_funcs_equal(
     func_alias: &[u32],
     data_alias: &[u32],
 ) -> bool {
-    if module.funcs[a_idx].cold != module.funcs[b_idx].cold {
+    if module.funcs[FuncId::new(a_idx)].cold != module.funcs[FuncId::new(b_idx)].cold {
         return false;
     }
     let a = compiled.get(a_idx).expect("compiled function");
@@ -3884,7 +3889,7 @@ fn run_object_icf(
     }
 
     let can_elim_data = |d: usize, ext_ref: bool| -> bool {
-        let data = &module.datas[d];
+        let data = &module.datas[DataId::new(d)];
         !ext_ref
             && data.linkage == Linkage::Local
             && !data.mutable
@@ -3898,7 +3903,7 @@ fn run_object_icf(
     if n_datas >= 2 {
         icf.data_base_hash.resize(n_datas, 0);
         for &d in data_order {
-            let data = &module.datas[d];
+            let data = &module.datas.raw[d];
             if data.mutable || data.tls || data.section.is_some() {
                 continue;
             }
@@ -3917,7 +3922,7 @@ fn run_object_icf(
             if let Some(code) = compiled.get(f) {
                 icf.func_base_hash[f] = code
                     .slab_code_hash()
-                    .unwrap_or_else(|| icf_func_code_prefix_hash(code.align(), module.funcs[f].cold, code.code()));
+                    .unwrap_or_else(|| icf_func_code_prefix_hash(code.align(), module.funcs.raw[f].cold, code.code()));
             }
         }
     }
@@ -3932,7 +3937,7 @@ fn run_object_icf(
                 if icf.data_alias[d] as usize != d {
                     continue;
                 }
-                let data = &module.datas[d];
+                let data = &module.datas[DataId::new(d)];
                 if data.mutable || data.tls || data.section.is_some() {
                     continue;
                 }
@@ -3953,7 +3958,7 @@ fn run_object_icf(
                 }
                 if matched != ICF_EMPTY {
                     let rep = matched as usize;
-                    if elim && module.datas[rep].linkage != Linkage::Weak {
+                    if elim && module.datas[DataId::new(rep)].linkage != Linkage::Weak {
                         icf.data_alias[d] = rep as u32;
                         merged += 1;
                         continue;
@@ -3987,7 +3992,7 @@ fn run_object_icf(
                 if code.code().is_empty() {
                     continue;
                 }
-                let func = &module.funcs[f];
+                let func = &module.funcs[FuncId::new(f)];
                 let elim = func.linkage == Linkage::Local && !icf.func_addr_taken[f];
                 let hash = icf_hash_func_with_base(compiled, f, icf.func_base_hash[f], &icf.func_alias, &icf.data_alias);
                 icf.func_last_hash[f] = hash;
@@ -4006,12 +4011,15 @@ fn run_object_icf(
                 }
                 if matched != ICF_EMPTY {
                     let rep = matched as usize;
-                    if elim && module.funcs[rep].linkage != Linkage::Weak {
+                    if elim && module.funcs[FuncId::new(rep)].linkage != Linkage::Weak {
                         icf.func_alias[f] = rep as u32;
                         func_merged += 1;
                         continue;
                     }
-                    if module.funcs[rep].linkage == Linkage::Local && !icf.func_addr_taken[rep] && func.linkage != Linkage::Weak {
+                    if module.funcs[FuncId::new(rep)].linkage == Linkage::Local
+                        && !icf.func_addr_taken[rep]
+                        && func.linkage != Linkage::Weak
+                    {
                         icf.func_alias[rep] = f as u32;
                         func_merged += 1;
                     }
@@ -4044,7 +4052,7 @@ fn run_object_icf(
             let Some(code) = compiled.get(f) else {
                 continue;
             };
-            let func = &module.funcs[f];
+            let func = &module.funcs[FuncId::new(f)];
             let min_bytes = if code.align() <= COMPACT_FUNCTION_ALIGN_AARCH64 {
                 ICF_STUB_MIN_BYTES_SIZE
             } else if func.cold {
@@ -4072,7 +4080,7 @@ fn run_object_icf(
             }
             if matched != ICF_EMPTY {
                 let rep = matched as usize;
-                let rep_fn = &module.funcs[rep];
+                let rep_fn = &module.funcs[FuncId::new(rep)];
                 let rep_ok = rep_fn.linkage != Linkage::Weak
                     && (is_elf || rep_fn.linkage == Linkage::Local || rep_fn.visibility == Visibility::Hidden);
                 if rep_ok {
@@ -4220,7 +4228,12 @@ fn write_object_with_scratch(
             }
         }
         if icf_data_order.len() > 1 {
-            icf_data_order.sort_unstable_by(|&a, &b| module.datas[a].name.cmp(&module.datas[b].name).then_with(|| a.cmp(&b)));
+            icf_data_order.sort_unstable_by(|&a, &b| {
+                module.datas[DataId::new(a)]
+                    .name
+                    .cmp(&module.datas[DataId::new(b)].name)
+                    .then_with(|| a.cmp(&b))
+            });
         }
         data_order.extend_from_slice(icf_data_order);
     } else {
@@ -4698,7 +4711,7 @@ fn write_object_with_scratch(
     let mut merged_relro_sym: Option<SymbolId> = None;
     let mut has_data_aliases = false;
     for &index in data_order.iter() {
-        let data = &module.datas[index];
+        let data = &module.datas[DataId::new(index)];
         if enable_icf && scratch.icf.data_alias[index] as usize != index {
             continue;
         }
@@ -4761,8 +4774,8 @@ fn write_object_with_scratch(
                     matches!(
                         r.target,
                         SymbolRef::Data(d)
-                            if module.datas[d.index()].linkage == Linkage::Local
-                                && module.datas[d.index()].init.is_some()
+                            if module.datas[d].linkage == Linkage::Local
+                                && module.datas[d].init.is_some()
                     )
                 }),
                 _ => false,
@@ -4819,7 +4832,7 @@ fn write_object_with_scratch(
     }
     if has_data_aliases {
         for &index in data_order.iter() {
-            let data = &module.datas[index];
+            let data = &module.datas[DataId::new(index)];
             if !matches!(data.init, Some(DataInit::Alias(_))) {
                 continue;
             }
@@ -4832,7 +4845,7 @@ fn write_object_with_scratch(
             let Some((section, offset)) = scratch.data_sections[canon] else {
                 continue;
             };
-            let size = module.datas[canon].init.as_ref().map_or(0, DataInit::size);
+            let size = module.datas[DataId::new(canon)].init.as_ref().map_or(0, DataInit::size);
             let kind = if data.tls { SymbolKind::Tls } else { SymbolKind::Data };
             let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, size);
             object.symbol_mut(symbol).visibility = visibility(data.visibility);
@@ -4968,7 +4981,7 @@ fn write_object_with_scratch(
                         continue;
                     }
                     let (symbol, kind) = if is_elf {
-                        let sym = if module.funcs[rep].linkage == Linkage::Local {
+                        let sym = if module.funcs[FuncId::new(rep)].linkage == Linkage::Local {
                             scratch.func_symbols[rep].expect("stub target defined")
                         } else {
                             if scratch.icf.local_aliases.is_empty() {
@@ -4994,7 +5007,7 @@ fn write_object_with_scratch(
                         },
                     );
                 } else {
-                    let symbol = if is_elf && module.funcs[rep].linkage != Linkage::Local {
+                    let symbol = if is_elf && module.funcs[FuncId::new(rep)].linkage != Linkage::Local {
                         if scratch.icf.local_aliases.is_empty() {
                             scratch.icf.local_aliases.resize(module.funcs.len(), None);
                         }
@@ -5052,13 +5065,13 @@ fn write_object_with_scratch(
                                 SlabTarget::Func(fi) => {
                                     let fi = fi as usize;
                                     if scratch.func_symbols[fi].is_none() {
-                                        scratch.func_symbols[fi] = Some(object.import(&module.funcs[fi].name, SymbolKind::Func));
+                                        scratch.func_symbols[fi] = Some(object.import(&module.funcs.raw[fi].name, SymbolKind::Func));
                                     }
                                 }
                                 SlabTarget::Data(di) => {
                                     let di = di as usize;
                                     if scratch.data_symbols[di].is_none() {
-                                        let declared = &module.datas[di];
+                                        let declared = &module.datas.raw[di];
                                         let kind = if declared.tls { SymbolKind::Tls } else { SymbolKind::Data };
                                         scratch.data_symbols[di] = Some(object.import(&declared.name, kind));
                                     }
@@ -5106,7 +5119,7 @@ fn write_object_with_scratch(
                             let sym = match scratch.func_symbols[fi] {
                                 Some(s) => s,
                                 None => {
-                                    let s = object.import(&module.funcs[fi].name, SymbolKind::Func);
+                                    let s = object.import(&module.funcs.raw[fi].name, SymbolKind::Func);
                                     scratch.func_symbols[fi] = Some(s);
                                     s
                                 }
@@ -5118,7 +5131,7 @@ fn write_object_with_scratch(
                             let sym = match scratch.data_symbols[di] {
                                 Some(s) => s,
                                 None => {
-                                    let declared = &module.datas[di];
+                                    let declared = &module.datas.raw[di];
                                     let kind = if declared.tls { SymbolKind::Tls } else { SymbolKind::Data };
                                     let s = object.import(&declared.name, kind);
                                     scratch.data_symbols[di] = Some(s);
@@ -5152,7 +5165,7 @@ fn write_object_with_scratch(
                         raw_callee.index()
                     };
                     let stub_rep = if enable_icf { scratch.icf.func_stub[alias] } else { ICF_EMPTY };
-                    if stub_rep != ICF_EMPTY && module.funcs[alias].linkage != Linkage::Weak {
+                    if stub_rep != ICF_EMPTY && module.funcs[FuncId::new(alias)].linkage != Linkage::Weak {
                         let rep = stub_rep as usize;
                         if merged
                             && local_branches
@@ -5166,7 +5179,7 @@ fn write_object_with_scratch(
                             object.section_mut(section).bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                             continue;
                         }
-                        let symbol = if is_elf && module.funcs[rep].linkage != Linkage::Local {
+                        let symbol = if is_elf && module.funcs[FuncId::new(rep)].linkage != Linkage::Local {
                             if scratch.icf.local_aliases.is_empty() {
                                 scratch.icf.local_aliases.resize(module.funcs.len(), None);
                             }
@@ -5178,11 +5191,12 @@ fn write_object_with_scratch(
                         } else {
                             scratch.func_symbols[rep].expect("stub target defined")
                         };
-                        let kind = if is_elf && reloc_kind == RelocKind::X86Plt32 && module.funcs[rep].linkage != Linkage::Local {
-                            RelocKind::Pc32
-                        } else {
-                            reloc_kind
-                        };
+                        let kind =
+                            if is_elf && reloc_kind == RelocKind::X86Plt32 && module.funcs[FuncId::new(rep)].linkage != Linkage::Local {
+                                RelocKind::Pc32
+                            } else {
+                                reloc_kind
+                            };
                         object.add_relocation(
                             section,
                             Relocation {
@@ -5204,7 +5218,7 @@ fn write_object_with_scratch(
                     } else {
                         callee
                     }
-                    && module.funcs[callee.index()].linkage == Linkage::Local
+                    && module.funcs[callee].linkage == Linkage::Local
                     && let Some((callee_section, callee_base, _)) = scratch.func_sections[callee.index()]
                     && callee_section == section
                     && let Ok(value) = i32::try_from(callee_base as i64 + reloc_addend - (base + reloc_offset) as i64)
@@ -5277,7 +5291,7 @@ fn write_object_with_scratch(
                 let section = if is_elf {
                     sections.get_merged(&mut object, ".gcc_except_table", SectionKind::ReadOnly, 4)
                 } else {
-                    let name = &module.funcs[index].name;
+                    let name = &module.funcs[FuncId::new(index)].name;
                     sections.get_prefixed(
                         &mut object,
                         ".gcc_except_table",
@@ -5313,7 +5327,7 @@ fn write_object_with_scratch(
     }
 
     for &index in data_order.iter() {
-        let data = &module.datas[index];
+        let data = &module.datas[DataId::new(index)];
         let (Some(DataInit::Bytes { relocs, .. }), Some((section, base))) = (&data.init, scratch.data_sections[index]) else {
             continue;
         };
@@ -5352,7 +5366,7 @@ fn write_object_with_scratch(
                 .map(|&src| match src {
                     BorrowedSrc::None => None,
                     BorrowedSrc::Compiled(idx) => Some(compiled.get(idx as usize).expect("compiled function").code()),
-                    BorrowedSrc::Data(idx) => match &module.datas[idx as usize].init {
+                    BorrowedSrc::Data(idx) => match &module.datas.raw[idx as usize].init {
                         Some(DataInit::Bytes { bytes, .. }) => Some(bytes.as_slice()),
                         _ => None,
                     },

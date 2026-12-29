@@ -1,0 +1,36 @@
+; RUN: %nanorust-ir opt --pass fold "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "byte_to_top"
+; CHECK-NOT: bswap
+; CHECK: return v2
+func f0 "byte_to_top" export default c (i8) -> (i64) {
+block0(v0: i8):
+    v1 = iconst.i64 56
+    v2 = zext.i64 v0
+    v3 = ishl.i64 v2, v1
+    v4 = bswap.i64 v3
+    return v4
+}
+
+; CHECK-LABEL: func f1 "half_to_top"
+; CHECK: bswap.i64
+func f1 "half_to_top" export default c (i16) -> (i64) {
+block0(v0: i16):
+    v1 = iconst.i64 48
+    v2 = zext.i64 v0
+    v3 = ishl.i64 v2, v1
+    v4 = bswap.i64 v3
+    return v4
+}
+
+; CHECK-LABEL: func f2 "byte_below_top"
+; CHECK: bswap.i64
+func f2 "byte_below_top" export default c (i8) -> (i64) {
+block0(v0: i8):
+    v1 = iconst.i64 48
+    v2 = zext.i64 v0
+    v3 = ishl.i64 v2, v1
+    v4 = bswap.i64 v3
+    return v4
+}

@@ -2,7 +2,8 @@ use crate::alias::{Loc, Memory, Root, borrow_memory, root_of};
 use crate::cfg::Cfg;
 use crate::util::{Repl, borrow_repl, iconst_of, is_pure, new_value, remove_unreachable, zero};
 use nanorust_ir::{
-    BinaryOp, Block, Body, Callee, CastOp, DataId, Inst, InstData, IntCC, Lanes, MemFlags, Module, ParamKind, StackSlot, Type, Value,
+    BinaryOp, Block, Body, Callee, CastOp, DataId, IndexVec, Inst, InstData, IntCC, Lanes, MemFlags, Module, ParamKind, StackSlot, Type,
+    Value,
 };
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
@@ -10,6 +11,8 @@ use std::cell::RefCell;
 pub const FIELDS_PER_SLOT_MAX: usize = 96;
 pub const COPY_BYTES_MAX: u64 = 512;
 pub const VARS_MAX: usize = 6144;
+const COPY_SLOT_BYTES_MIN: u32 = 256;
+const COPY_SLOT_SCALAR_DIVISOR: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Field {
@@ -95,6 +98,10 @@ impl Analysis {
     }
 }
 
+fn copy_slot(size: u32, scalar_bytes: u32) -> bool {
+    size >= COPY_SLOT_BYTES_MIN && scalar_bytes <= size / COPY_SLOT_SCALAR_DIVISOR
+}
+
 fn int_of_size(size: u32) -> Option<Type> {
     Type::int_of_bytes(size)
 }
@@ -103,8 +110,8 @@ fn analyze_into(body: &Body, order: &[Block], a: &mut Analysis) {
     let slots = body.slots.len();
     a.reset(body.values.len(), slots);
     for block in order {
-        for inst in &body.blocks[block.index()].insts {
-            let data = body.insts[inst.index()];
+        for inst in &body.blocks[*block].insts {
+            let data = body.insts[*inst];
             match data {
                 InstData::StackAddr { slot, offset } => {
                     let result = body.inst_results(*inst)[0];
@@ -174,7 +181,7 @@ fn analyze_into(body: &Body, order: &[Block], a: &mut Analysis) {
                     for pointer in pointers {
                         if let Some((slot, off)) = a.addr_of(*pointer) {
                             involved = true;
-                            let size = body.slots[slot as usize].size;
+                            let size = body.slots[StackSlot::new(slot as usize)].size;
                             let fits = len.is_some_and(|len| off >= 0 && (off as u128) + len <= u128::from(size));
                             if !fits {
                                 a.escaped[slot as usize] = true;
@@ -230,7 +237,7 @@ fn analyze_into(body: &Body, order: &[Block], a: &mut Analysis) {
 
 impl Analysis {
     fn access(&mut self, body: &Body, slot: u32, offset: i64, ty: Type, volatile: bool, stored: bool) {
-        let size = body.slots[slot as usize].size;
+        let size = body.slots[StackSlot::new(slot as usize)].size;
         if volatile || offset < 0 || offset + i64::from(ty.bytes()) > i64::from(size) {
             self.escaped[slot as usize] = true;
             return;
@@ -640,8 +647,8 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
         let mut has_sel = false;
         let mut has_null_cmp = false;
         for &block in rpo {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
+            for &inst in &body.blocks[block].insts {
+                match body.insts[inst] {
                     InstData::StackAddr { slot, offset } => {
                         let res = body.inst_results(inst)[0];
                         addr[res.index()] = Some((slot.0, i64::from(offset)));
@@ -721,7 +728,8 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
                     } => {
                         let is_slot_null = |v: Value, z: Value| {
                             iconst_of(body, z) == Some(0)
-                                && addr[v.index()].is_some_and(|(s, o)| o >= 0 && (o as u64) <= u64::from(body.slots[s as usize].size))
+                                && addr[v.index()]
+                                    .is_some_and(|(s, o)| o >= 0 && (o as u64) <= u64::from(body.slots[StackSlot::new(s as usize)].size))
                         };
                         if is_slot_null(a, b) || is_slot_null(b, a) {
                             has_null_cmp = true;
@@ -742,8 +750,8 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
         slot_other_escape.resize(slot_count, false);
         if has_sel {
             for &block in rpo {
-                for &inst in &body.blocks[block.index()].insts {
-                    let data = body.insts[inst.index()];
+                for &inst in &body.blocks[block].insts {
+                    let data = body.insts[inst];
                     match data {
                         InstData::StackAddr { .. } => {}
                         InstData::Binary {
@@ -803,12 +811,14 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
                                 let ok1 = off1.is_some_and(|o| {
                                     o >= 0
                                         && i32::try_from(o).is_ok()
-                                        && o.checked_add(bytes).is_some_and(|e| e <= i64::from(body.slots[s1 as usize].size))
+                                        && o.checked_add(bytes)
+                                            .is_some_and(|e| e <= i64::from(body.slots[StackSlot::new(s1 as usize)].size))
                                 });
                                 let ok2 = off2.is_some_and(|o| {
                                     o >= 0
                                         && i32::try_from(o).is_ok()
-                                        && o.checked_add(bytes).is_some_and(|e| e <= i64::from(body.slots[s2 as usize].size))
+                                        && o.checked_add(bytes)
+                                            .is_some_and(|e| e <= i64::from(body.slots[StackSlot::new(s2 as usize)].size))
                                 });
                                 if flags.volatile || !ok1 || !ok2 || sel_loads[rs.index()] >= 8 {
                                     sel_bad[rs.index()] = true;
@@ -860,7 +870,9 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
                         } => {
                             let is_slot_null = |v: Value, z: Value| {
                                 iconst_of(body, z) == Some(0)
-                                    && addr[v.index()].is_some_and(|(s, o)| o >= 0 && (o as u64) <= u64::from(body.slots[s as usize].size))
+                                    && addr[v.index()].is_some_and(|(s, o)| {
+                                        o >= 0 && (o as u64) <= u64::from(body.slots[StackSlot::new(s as usize)].size)
+                                    })
                             };
                             if !is_slot_null(a, b) && !is_slot_null(b, a) {
                                 body.for_each_arg(inst, |v| {
@@ -910,7 +922,7 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
         let mut changed = false;
         scratch.clear();
         for &block in rpo {
-            let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+            let mut out = std::mem::take(&mut body.blocks[block].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
             out.clear();
@@ -923,7 +935,7 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
                     changed = true;
                     continue;
                 }
-                match body.insts[inst.index()] {
+                match body.insts[inst] {
                     InstData::Load {
                         ty,
                         flags,
@@ -988,14 +1000,13 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
                         cond: cc @ (IntCC::Eq | IntCC::Ne),
                         args: [a, b],
                     } => {
-                        let is_slot_null = |v: Value, z: Value| {
-                            iconst_of(body, z) == Some(0)
-                                && addr
-                                    .get(v.index())
-                                    .copied()
-                                    .flatten()
-                                    .is_some_and(|(s, o)| o >= 0 && (o as u64) <= u64::from(body.slots[s as usize].size))
-                        };
+                        let is_slot_null =
+                            |v: Value, z: Value| {
+                                iconst_of(body, z) == Some(0)
+                                    && addr.get(v.index()).copied().flatten().is_some_and(|(s, o)| {
+                                        o >= 0 && (o as u64) <= u64::from(body.slots[StackSlot::new(s as usize)].size)
+                                    })
+                            };
                         if is_slot_null(a, b) || is_slot_null(b, a) {
                             let imm = u128::from(cc == IntCC::Ne);
                             let c = crate::util::iconst(body, &mut out, Type::I8, imm);
@@ -1008,7 +1019,7 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
                 }
                 out.push(inst);
             }
-            body.blocks[block.index()].insts = out;
+            body.blocks[block].insts = out;
         }
         repl.apply(body);
         changed
@@ -1056,8 +1067,8 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
     let mut disqualified = vec![false; nc];
     for &block in &cfg.rpo {
         let bi = block.index();
-        for &inst in &body.blocks[bi].insts {
-            let data = body.insts[inst.index()];
+        for &inst in &body.blocks[Block::new(bi)].insts {
+            let data = body.insts[inst];
             let is_addr_calc = match data {
                 InstData::StackAddr { .. } => true,
                 InstData::Binary {
@@ -1091,8 +1102,9 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                 InstData::Load { ty, flags, offset, addr } => {
                     if let Some((slot, off)) = a.addr_of(addr) {
                         let total = off + i64::from(offset);
-                        let ok =
-                            !flags.volatile && total >= 0 && total + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size);
+                        let ok = !flags.volatile
+                            && total >= 0
+                            && total + i64::from(ty.bytes()) <= i64::from(body.slots[StackSlot::new(slot as usize)].size);
                         record(addr, !ok);
                     }
                 }
@@ -1101,8 +1113,9 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                     if let Some((slot, off)) = a.addr_of(args[1]) {
                         let ty = body.value_type(args[0]);
                         let total = off + i64::from(offset);
-                        let ok =
-                            !flags.volatile && total >= 0 && total + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size);
+                        let ok = !flags.volatile
+                            && total >= 0
+                            && total + i64::from(ty.bytes()) <= i64::from(body.slots[StackSlot::new(slot as usize)].size);
                         record(args[1], !ok);
                     }
                 }
@@ -1112,7 +1125,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                     let pointers: &[Value] = if is_set { &args[..1] } else { &args[..2] };
                     for &ptr in pointers {
                         if let Some((slot, off)) = a.addr_of(ptr) {
-                            let size = body.slots[slot as usize].size;
+                            let size = body.slots[StackSlot::new(slot as usize)].size;
                             let ok = len.is_some_and(|l| off >= 0 && (off as u128) + l <= u128::from(size));
                             record(ptr, !ok);
                         }
@@ -1233,16 +1246,16 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
     }
     let addr_len = a.addr_len;
     for (old_slot, esc_comps) in rewrite_plan {
-        let slot_size = body.slots[old_slot as usize].size;
-        let slot_align = body.slots[old_slot as usize].align;
+        let slot_size = body.slots[StackSlot::new(old_slot as usize)].size;
+        let slot_align = body.slots[StackSlot::new(old_slot as usize)].align;
         for comp in esc_comps {
             let new_slot = body.make_slot(slot_size, slot_align);
             for block in comp {
-                let old_insts = std::mem::take(&mut body.blocks[block.index()].insts);
+                let old_insts = std::mem::take(&mut body.blocks[block].insts);
                 let mut new_insts = Vec::with_capacity(old_insts.len() + 2);
                 let mut cache: Vec<(i32, Value)> = Vec::new();
                 for inst in old_insts {
-                    let mut data = body.insts[inst.index()];
+                    let mut data = body.insts[inst];
                     let is_addr_calc = match data {
                         InstData::StackAddr { .. } => true,
                         InstData::Binary {
@@ -1288,7 +1301,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                         }
                     };
                     Body::map_direct_args(&mut data, |v| materialize(body, v));
-                    body.insts[inst.index()] = data;
+                    body.insts[inst] = data;
                     let list_range = match data {
                         InstData::Call { args, .. }
                         | InstData::TailCall { args, .. }
@@ -1307,7 +1320,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                     }
                     new_insts.push(inst);
                 }
-                body.blocks[block.index()].insts = new_insts;
+                body.blocks[block].insts = new_insts;
             }
         }
     }
@@ -1438,10 +1451,28 @@ pub fn run(body: &mut Body) -> bool {
             pre_changed = true;
         }
         let slot_count = body.slots.len();
+        let scalar_bytes: Option<IndexVec<StackSlot, u32>> = (!sc.a.memops.is_empty()).then(|| {
+            sc.a.fields[..slot_count]
+                .iter()
+                .map(|fields| fields.iter().map(|field| field.size).sum())
+                .collect()
+        });
         for slot in 0..slot_count {
             let fields = &mut sc.a.fields[slot];
             if !normalize(fields) || fields.len() > FIELDS_PER_SLOT_MAX {
                 sc.a.escaped[slot] = true;
+            }
+        }
+        if let Some(scalar_bytes) = &scalar_bytes {
+            let a = &mut sc.a;
+            for mi in 0..a.memops.len() {
+                let MemOp::Copy { inst } = a.memops[mi] else { continue };
+                if let Some((slot, _)) = a.addr_of(body.inst_args(inst)[1])
+                    && let slot = StackSlot::new(slot as usize)
+                    && copy_slot(body.slots[slot].size, scalar_bytes[slot])
+                {
+                    a.escaped[slot.index()] = true;
+                }
             }
         }
         {
@@ -1592,8 +1623,8 @@ pub(crate) fn promote_slots_from(body: &mut Body, first_slot: usize) -> bool {
         sc.slot_var_end.resize(slot_count, 0);
         sc.var_types.clear();
         for &block in &cfg.rpo {
-            for &inst in &body.blocks[block.index()].insts {
-                let data = body.insts[inst.index()];
+            for &inst in &body.blocks[block].insts {
+                let data = body.insts[inst];
                 match data {
                     InstData::StackAddr { slot, offset } if (slot.0 as usize) >= first_slot && offset == 0 => {
                         let res = body.inst_results(inst)[0];
@@ -1686,12 +1717,12 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &
     let mut any = false;
     for li in 0..body.layout.len() {
         let block = body.layout[li];
-        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        let mut out = std::mem::take(&mut body.blocks[block].insts);
         scratch.clear();
         scratch.extend_from_slice(&out);
         out.clear();
         for inst in scratch.iter().copied() {
-            match body.insts[inst.index()] {
+            match body.insts[inst] {
                 InstData::Load {
                     ty: Type::I128,
                     flags,
@@ -1936,7 +1967,7 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &
             }
             out.push(inst);
         }
-        body.blocks[block.index()].insts = out;
+        body.blocks[block].insts = out;
     }
     if any {
         repl.apply(body);
@@ -1950,12 +1981,12 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &
     let mut any8 = false;
     for li in 0..body.layout.len() {
         let block = body.layout[li];
-        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        let mut out = std::mem::take(&mut body.blocks[block].insts);
         scratch.clear();
         scratch.extend_from_slice(&out);
         out.clear();
         for inst in scratch.iter().copied() {
-            match body.insts[inst.index()] {
+            match body.insts[inst] {
                 InstData::Load {
                     ty: ty @ (Type::I64 | Type::Ptr | Type::F64),
                     flags,
@@ -2125,7 +2156,7 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &
             }
             out.push(inst);
         }
-        body.blocks[block.index()].insts = out;
+        body.blocks[block].insts = out;
     }
     if any8 {
         repl.apply(body);
@@ -2138,7 +2169,7 @@ fn cleanup_reaches_return(body: &Body, start: Block) -> bool {
     seen[start.index()] = true;
     while let Some(b) = stack.pop() {
         if let Some(term) = body.terminator(b) {
-            if matches!(body.insts[term.index()], InstData::Return { .. } | InstData::TailCall { .. }) {
+            if matches!(body.insts[term], InstData::Return { .. } | InstData::TailCall { .. }) {
                 return true;
             }
             crate::cfg::for_each_successor(body, term, |call| {
@@ -2158,7 +2189,7 @@ fn cleanup_touches_slot(body: &Body, start: Block, slot: u32) -> bool {
     let mut stack = vec![start];
     seen[start.index()] = true;
     while let Some(b) = stack.pop() {
-        for &inst in &body.blocks[b.index()].insts {
+        for &inst in &body.blocks[b].insts {
             let mut touches = false;
             body.for_each_arg(inst, |val| {
                 if root_of(body, val, 0).0 == Root::Slot(slot) {
@@ -2184,8 +2215,8 @@ fn cleanup_touches_slot(body: &Body, start: Block, slot: u32) -> bool {
 
 fn has_direct_sret_call(module: &Module, body: &Body) -> bool {
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            let cid = match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            let cid = match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Direct(cid),
                     ..
@@ -2227,8 +2258,8 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
     let mut slot_uses: Vec<u32> = vec![0; body.slots.len()];
     let mut bad_slot: Vec<bool> = vec![false; body.slots.len()];
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            if let InstData::StackAddr { slot, offset } = body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            if let InstData::StackAddr { slot, offset } = body.insts[inst] {
                 let res = body.inst_results(inst)[0];
                 if offset == 0 {
                     slot_of[res.index()] = Some(slot.0);
@@ -2243,11 +2274,11 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
     let mut sret_escaped = false;
     let mut sret_loaded = false;
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             if let InstData::Binary {
                 op: BinaryOp::Iadd | BinaryOp::Isub,
                 args: [a, b],
-            } = body.insts[inst.index()]
+            } = body.insts[inst]
                 && ((sret_derived[a.index()] && iconst_of(body, b).is_some()) || (sret_derived[b.index()] && iconst_of(body, a).is_some()))
             {
                 for res in body.inst_results(inst) {
@@ -2257,14 +2288,14 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
         }
     }
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             body.for_each_arg(inst, |val| {
                 if let Some(slot) = slot_of.get(val.index()).copied().flatten() {
                     slot_uses[slot as usize] = slot_uses[slot as usize].saturating_add(1);
                 }
             });
             if !sret_escaped {
-                let data = body.insts[inst.index()];
+                let data = body.insts[inst];
                 match data {
                     InstData::Load { addr, .. } => {
                         if sret_derived[addr.index()] {
@@ -2334,11 +2365,11 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
     let mut changed = false;
     let mut remove_in_block: Vec<(Block, Inst)> = Vec::new();
     for block in body.layout.clone() {
-        let insts = body.blocks[block.index()].insts.clone();
+        let insts = body.blocks[block].insts.clone();
         let mut insertions: Vec<(Inst, Vec<Inst>)> = Vec::new();
         let mut to_remove: Vec<Inst> = Vec::new();
         for (pos, &inst) in insts.iter().enumerate() {
-            let (callee_id, args, invoke_dests) = match body.insts[inst.index()] {
+            let (callee_id, args, invoke_dests) = match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Direct(callee_id),
                     args,
@@ -2373,7 +2404,7 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             {
                 continue;
             }
-            let tmp_info = body.slots[tmp_slot as usize];
+            let tmp_info = body.slots[StackSlot::new(tmp_slot as usize)];
             if tmp_info.size == 0 || tmp_info.align > 8 {
                 continue;
             }
@@ -2387,13 +2418,13 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
                 let cleanup_block = body.block_call(cleanup).block;
                 if normal_block == block
                     || edges_in[normal_block.index()] != 1
-                    || !body.blocks[normal_block.index()].params.is_empty()
+                    || !body.blocks[normal_block].params.is_empty()
                     || cleanup_reaches_return(body, cleanup_block)
                 {
                     continue;
                 }
-                for &later in &body.blocks[normal_block.index()].insts {
-                    let ldata = body.insts[later.index()];
+                for &later in &body.blocks[normal_block].insts {
+                    let ldata = body.insts[later];
                     if let InstData::Memcpy { args: margs } = ldata
                         && slot_of.get(margs[1].index()).copied().flatten() == Some(tmp_slot)
                         && iconst_of(body, margs[2]) == Some(u128::from(tmp_info.size))
@@ -2417,7 +2448,7 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
                 }
             } else {
                 for &later in &insts[pos + 1..] {
-                    let ldata = body.insts[later.index()];
+                    let ldata = body.insts[later];
                     if let InstData::Memcpy { args: margs } = ldata
                         && slot_of.get(margs[1].index()).copied().flatten() == Some(tmp_slot)
                         && iconst_of(body, margs[2]) == Some(u128::from(tmp_info.size))
@@ -2478,7 +2509,7 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             let mut new_args = arg_list;
             new_args[0] = target_dst;
             let new_list = body.make_list(&new_args);
-            body.insts[inst.index()] = match invoke_dests {
+            body.insts[inst] = match invoke_dests {
                 None => InstData::Call {
                     callee: Callee::Direct(callee_id),
                     args: new_list,
@@ -2499,7 +2530,7 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
             changed = true;
         }
         if !to_remove.is_empty() || !insertions.is_empty() {
-            let old = std::mem::take(&mut body.blocks[block.index()].insts);
+            let old = std::mem::take(&mut body.blocks[block].insts);
             let mut next = Vec::with_capacity(old.len() + insertions.len() * 2);
             for i in old {
                 if to_remove.contains(&i) {
@@ -2510,11 +2541,11 @@ pub fn elide_sret_copies(module: &Module, body: &mut Body, sret_param: Option<Va
                 }
                 next.push(i);
             }
-            body.blocks[block.index()].insts = next;
+            body.blocks[block].insts = next;
         }
     }
     for (blk, rm) in remove_in_block {
-        body.blocks[blk.index()].insts.retain(|&i| i != rm);
+        body.blocks[blk].insts.retain(|&i| i != rm);
     }
     changed
 }
@@ -2779,7 +2810,21 @@ fn materialize_ptr(body: &mut Body, out: &mut Vec<Inst>, root: Root, off: i64) -
                 ))
             }
         }
-        Root::Value(v) => {
+        Root::Value(value) => {
+            let v = if body.value_type(value) == Type::Ptr {
+                value
+            } else {
+                new_value(
+                    body,
+                    out,
+                    InstData::Cast {
+                        op: CastOp::Bitcast,
+                        to: Type::Ptr,
+                        arg: value,
+                    },
+                    Type::Ptr,
+                )
+            };
             if off == 0 {
                 Some(v)
             } else {
@@ -2816,10 +2861,10 @@ fn safe_load_align(module: &Module, body: &Body, root: Root, off: i64, orig: u32
         1u32 << (off.unsigned_abs().trailing_zeros().min(30))
     };
     let raw_base = match root {
-        Root::Slot(s) => body.slots[s as usize].align.max(1),
+        Root::Slot(s) => body.slots[StackSlot::new(s as usize)].align.max(1),
         Root::Data(d) => {
             let resolved = module.resolve_data_alias(DataId::new(d as usize));
-            module.datas[resolved.index()].align.max(1)
+            module.datas[resolved].align.max(1)
         }
         Root::Value(_) => 1,
     };
@@ -2837,8 +2882,8 @@ fn promote_const_data_slots(module: &Module, body: &mut Body) -> bool {
     let mut bad: Vec<bool> = vec![false; nslots];
     let mut load_blocks: Vec<Vec<Block>> = vec![Vec::new(); nslots];
     for &blk in &body.layout {
-        for &inst in &body.blocks[blk.index()].insts {
-            let data = body.insts[inst.index()];
+        for &inst in &body.blocks[blk].insts {
+            let data = body.insts[inst];
             match data {
                 InstData::StackAddr { .. } => {}
                 InstData::Binary {
@@ -2861,7 +2906,7 @@ fn promote_const_data_slots(module: &Module, body: &mut Body) -> bool {
                         let di = ds as usize;
                         let valid_const = doff == 0
                             && init_copy[di].is_none()
-                            && iconst_of(body, len_v) == Some(u128::from(body.slots[di].size))
+                            && iconst_of(body, len_v) == Some(u128::from(body.slots.raw[di].size))
                             && match root_of(body, src, 0) {
                                 (Root::Data(did), 0) => {
                                     let d = module.data(DataId::new(did as usize));
@@ -2870,7 +2915,7 @@ fn promote_const_data_slots(module: &Module, body: &mut Body) -> bool {
                                         Some(nanorust_ir::DataInit::Zeros(z)) => *z as usize,
                                         _ => 0,
                                     };
-                                    !d.mutable && !d.tls && d.align >= body.slots[di].align && dlen >= body.slots[di].size as usize
+                                    !d.mutable && !d.tls && d.align >= body.slots.raw[di].align && dlen >= body.slots.raw[di].size as usize
                                 }
                                 _ => false,
                             };
@@ -2913,10 +2958,10 @@ fn promote_const_data_slots(module: &Module, body: &mut Body) -> bool {
         let mut dom_ok = true;
         for &lb in &load_blocks[s] {
             if lb == mblk {
-                let insts = &body.blocks[mblk.index()].insts;
+                let insts = &body.blocks[mblk].insts;
                 let mpos = insts.iter().position(|&x| x == minst).unwrap_or(usize::MAX);
                 let has_before = insts[..mpos].iter().any(|&x| {
-                    matches!(body.insts[x.index()], InstData::Load { addr, .. } if matches!(root_of(body, addr, 0).0, Root::Slot(rs) if rs as usize == s))
+                    matches!(body.insts[x], InstData::Load { addr, .. } if matches!(root_of(body, addr, 0).0, Root::Slot(rs) if rs as usize == s))
                 });
                 if has_before {
                     dom_ok = false;
@@ -2937,17 +2982,17 @@ fn promote_const_data_slots(module: &Module, body: &mut Body) -> bool {
         return false;
     }
     for &blk in &body.layout {
-        let insts = &mut body.blocks[blk.index()].insts;
+        let insts = &mut body.blocks[blk].insts;
         insts.retain(|&inst| {
             for p in promote.iter().flatten() {
                 if p.0 == inst {
                     return false;
                 }
             }
-            if let InstData::StackAddr { slot, offset } = body.insts[inst.index()]
+            if let InstData::StackAddr { slot, offset } = body.insts[inst]
                 && let Some((_, did)) = promote[slot.0 as usize]
             {
-                body.insts[inst.index()] = InstData::DataAddr { data: did, offset };
+                body.insts[inst] = InstData::DataAddr { data: did, offset };
             }
             true
         });
@@ -2962,8 +3007,8 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
     let promoted_const = promote_const_data_slots(module, body);
     let mut has_slot_memcpy = false;
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            if let InstData::Memcpy { args: [dst, _, len_val] } = body.insts[inst.index()]
+        for &inst in &body.blocks[block].insts {
+            if let InstData::Memcpy { args: [dst, _, len_val] } = body.insts[inst]
                 && iconst_of(body, len_val).is_some_and(|l| l > 0)
                 && matches!(root_of(body, dst, 0).0, Root::Slot(_))
             {
@@ -3014,7 +3059,7 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
             let preds = cfg.preds(block);
             if preds.len() == 1 {
                 let p = preds[0];
-                if cfg.order[p.index()] < cfg.order[block.index()] {
+                if cfg.order[p] < cfg.order[block] {
                     sc.single_pred[block.index()] = Some(p);
                 }
             }
@@ -3039,11 +3084,11 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
                 facts.extend_from_slice(&facts_out[p.index()]);
             }
             insts.clear();
-            insts.extend_from_slice(&body.blocks[block.index()].insts);
+            insts.extend_from_slice(&body.blocks[block].insts);
             out.clear();
             let mut block_changed = false;
             for &inst in insts.iter() {
-                let data = body.insts[inst.index()];
+                let data = body.insts[inst];
                 match data {
                     InstData::Memcpy { args: [dst, src, len_val] } => {
                         let len_opt = iconst_of(body, len_val).and_then(|l| u64::try_from(l).ok());
@@ -3082,7 +3127,7 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
                                     continue;
                                 }
                                 if let Some(new_src) = materialize_ptr(body, out, f.src_root, new_src_off) {
-                                    body.insts[inst.index()] = InstData::Memcpy {
+                                    body.insts[inst] = InstData::Memcpy {
                                         args: [dst, new_src, len_val],
                                     };
                                     eff_src_root = f.src_root;
@@ -3144,7 +3189,7 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
                                 },
                                 Type::Ptr,
                             );
-                            body.insts[inst.index()] = InstData::Memcpy {
+                            body.insts[inst] = InstData::Memcpy {
                                 args: [new_dst, new_src, mid_len],
                             };
                             out.push(inst);
@@ -3222,7 +3267,7 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
                             let new_align = safe_load_align(module, body, f.src_root, new_off, flags.align());
                             if let Some(new_addr) = materialize_ptr(body, out, f.src_root, new_off) {
                                 let new_flags = MemFlags::aligned(new_align);
-                                body.insts[inst.index()] = InstData::Load {
+                                body.insts[inst] = InstData::Load {
                                     ty,
                                     flags: new_flags,
                                     offset: 0,
@@ -3271,8 +3316,8 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
                 }
             }
             if block_changed {
-                body.blocks[block.index()].insts.clear();
-                body.blocks[block.index()].insts.extend_from_slice(out);
+                body.blocks[block].insts.clear();
+                body.blocks[block].insts.extend_from_slice(out);
             }
             facts_out[block.index()].clear();
             facts_out[block.index()].extend_from_slice(facts);
@@ -3291,12 +3336,12 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
         .params
         .first()
         .filter(|p| matches!(p.kind, ParamKind::Sret))
-        .and_then(|_| body.blocks[body.entry().index()].params.first().copied());
+        .and_then(|_| body.blocks[body.entry()].params.first().copied());
     let mut sret_write_only = caller_sret.is_some();
     if let Some(sret_val) = caller_sret {
         'scan_sret: for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                let data = body.insts[inst.index()];
+            for &inst in &body.blocks[block].insts {
+                let data = body.insts[inst];
                 match data {
                     InstData::Store { args, .. } => {
                         if root_of(body, args[0], 0).0 == Root::Value(sret_val) {
@@ -3374,8 +3419,8 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
     let mut bad_slot: Vec<bool> = vec![false; body.slots.len()];
     let mut escaped: Vec<bool> = vec![false; body.slots.len()];
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            if let InstData::StackAddr { slot, offset } = body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            if let InstData::StackAddr { slot, offset } = body.insts[inst] {
                 let res = body.inst_results(inst)[0];
                 if offset == 0 {
                     slot_of[res.index()] = Some(slot.0);
@@ -3386,7 +3431,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
         }
     }
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             body.for_each_arg(inst, |val| {
                 let resolved = body.resolve(val);
                 if let Some(cnt) = val_uses.get_mut(resolved.index()) {
@@ -3396,7 +3441,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                     slot_uses[slot as usize] = slot_uses[slot as usize].saturating_add(1);
                 }
             });
-            let data = body.insts[inst.index()];
+            let data = body.insts[inst];
             match data {
                 InstData::Load { .. } | InstData::Memset { .. } | InstData::Memcpy { .. } | InstData::Memmove { .. } => {}
                 InstData::Store { args, .. } => {
@@ -3436,10 +3481,10 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
     let mut changed = false;
     let mut global_remove: Vec<(Block, Inst)> = Vec::new();
     for block in body.layout.clone() {
-        let insts = body.blocks[block.index()].insts.clone();
+        let insts = body.blocks[block].insts.clone();
         let mut insertions: Vec<(Inst, Vec<Inst>)> = Vec::new();
         for (pos, &inst) in insts.iter().enumerate() {
-            let (callee_id, args, invoke_info) = match body.insts[inst.index()] {
+            let (callee_id, args, invoke_info) = match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Direct(callee_id),
                     args,
@@ -3474,7 +3519,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
             {
                 continue;
             }
-            let tmp_info = body.slots[tmp_slot as usize];
+            let tmp_info = body.slots[StackSlot::new(tmp_slot as usize)];
             if tmp_info.size == 0 || tmp_info.align > 8 {
                 continue;
             }
@@ -3483,7 +3528,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                 if single_pred.get(nb.index()).copied().flatten() != Some(block) {
                     continue;
                 }
-                (nb, body.blocks[nb.index()].insts.clone())
+                (nb, body.blocks[nb].insts.clone())
             } else {
                 (block, insts[pos + 1..].to_vec())
             };
@@ -3492,7 +3537,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
             let mut skipped_sret_stores: Vec<(i64, u32)> = Vec::new();
             if slot_uses[tmp_slot as usize] == 2 {
                 for &later in &scan_slice {
-                    let ldata = body.insts[later.index()];
+                    let ldata = body.insts[later];
                     if let InstData::Memcpy { args: margs } = ldata
                         && slot_of.get(margs[1].index()).copied().flatten() == Some(tmp_slot)
                         && iconst_of(body, margs[2]) == Some(u128::from(tmp_info.size))
@@ -3522,7 +3567,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                 let mut matched_loads: u32 = 0;
                 let mut valid = true;
                 for &later in &scan_slice {
-                    let ldata = body.insts[later.index()];
+                    let ldata = body.insts[later];
                     match ldata {
                         InstData::Load { ty, addr, offset, flags } => {
                             if flags.volatile || slot_of.get(addr.index()).copied().flatten() != Some(tmp_slot) {
@@ -3615,7 +3660,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                     {
                         continue;
                     }
-                    let dst_info = body.slots[dst_slot as usize];
+                    let dst_info = body.slots[StackSlot::new(dst_slot as usize)];
                     if dst_off < 0
                         || dst_info.align < tmp_info.align
                         || !(dst_off as u64).is_multiple_of(u64::from(tmp_info.align))
@@ -3645,7 +3690,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                     let mut new_args = arg_list;
                     new_args[0] = target_dst;
                     let new_list = body.make_list(&new_args);
-                    body.insts[inst.index()] = match invoke_info {
+                    body.insts[inst] = match invoke_info {
                         Some((normal, cleanup)) => InstData::Invoke {
                             callee: Callee::Direct(callee_id),
                             args: new_list,
@@ -3712,7 +3757,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                     let mut new_args = arg_list;
                     new_args[0] = target_dst;
                     let new_list = body.make_list(&new_args);
-                    body.insts[inst.index()] = match invoke_info {
+                    body.insts[inst] = match invoke_info {
                         Some((normal, cleanup)) => InstData::Invoke {
                             callee: Callee::Direct(callee_id),
                             args: new_list,
@@ -3734,7 +3779,7 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
             }
         }
         if !insertions.is_empty() {
-            let old = std::mem::take(&mut body.blocks[block.index()].insts);
+            let old = std::mem::take(&mut body.blocks[block].insts);
             let mut next = Vec::with_capacity(old.len() + insertions.len());
             for i in old {
                 if let Some((_, pre)) = insertions.iter().find(|(at, _)| *at == i) {
@@ -3742,11 +3787,11 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
                 }
                 next.push(i);
             }
-            body.blocks[block.index()].insts = next;
+            body.blocks[block].insts = next;
         }
     }
     for (rem_block, rem_inst) in global_remove {
-        body.blocks[rem_block.index()].insts.retain(|&i| i != rem_inst);
+        body.blocks[rem_block].insts.retain(|&i| i != rem_inst);
     }
     changed
 }
@@ -3769,7 +3814,7 @@ fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &m
     };
     for li in 0..body.layout.len() {
         let block = body.layout[li];
-        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        let mut out = std::mem::take(&mut body.blocks[block].insts);
         scratch.clear();
         scratch.extend_from_slice(&out);
         out.clear();
@@ -3853,7 +3898,7 @@ fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &m
                 }
             }
         }
-        body.blocks[block.index()].insts = out;
+        body.blocks[block].insts = out;
     }
 }
 
@@ -4011,8 +4056,8 @@ fn rename(
         for var in sc.touched.drain(..) {
             sc.stored[var] = false;
         }
-        for inst in &body.blocks[bi].insts {
-            match body.insts[inst.index()] {
+        for inst in &body.blocks[Block::new(bi)].insts {
+            match body.insts[*inst] {
                 InstData::Load { addr, offset, ty, .. } => {
                     if let Some((var, _)) = lookup(body, addr, offset, ty.bytes()) {
                         sc.block_has_promoted[bi] = true;
@@ -4075,7 +4120,7 @@ fn rename(
                 cur = sc.def_next[cur as usize];
             }
             while let Some(block) = sc.work.pop() {
-                for frontier in &frontiers[block.index()] {
+                for frontier in &frontiers[block] {
                     let fi = frontier.index();
                     if sc.placed[fi] == var as u32 || *frontier == entry {
                         continue;
@@ -4120,13 +4165,13 @@ fn rename(
     repl.reset(body);
     current.clear();
     {
-        let insts = std::mem::take(&mut body.blocks[entry.index()].insts);
+        let insts = std::mem::take(&mut body.blocks[entry].insts);
         let mut out = Vec::with_capacity(insts.len() + var_count);
         for ty in var_types {
             current.push(zero(body, &mut out, *ty));
         }
         out.extend(insts);
-        body.blocks[entry.index()].insts = out;
+        body.blocks[entry].insts = out;
     }
     stack.clear();
     stack.push((entry, false));
@@ -4152,14 +4197,14 @@ fn rename(
         }
         if !block_has_promoted[bi] {
             if has_repl {
-                let len = body.blocks[bi].insts.len();
+                let len = body.blocks[Block::new(bi)].insts.len();
                 for i in 0..len {
-                    let inst = body.blocks[bi].insts[i];
+                    let inst = body.blocks[Block::new(bi)].insts[i];
                     repl.rewrite_inst(body, inst);
                 }
             }
         } else {
-            let mut out = std::mem::take(&mut body.blocks[bi].insts);
+            let mut out = std::mem::take(&mut body.blocks[Block::new(bi)].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
             out.clear();
@@ -4167,7 +4212,7 @@ fn rename(
                 if has_repl {
                     repl.rewrite_inst(body, inst);
                 }
-                match body.insts[inst.index()] {
+                match body.insts[inst] {
                     InstData::StackAddr { slot, .. } if drop_stack_addr && promotable[slot.0 as usize] => {
                         continue;
                     }
@@ -4294,7 +4339,7 @@ fn rename(
                 }
                 out.push(inst);
             }
-            body.blocks[bi].insts = out;
+            body.blocks[Block::new(bi)].insts = out;
         }
         if has_any_params && let Some(term) = body.terminator(block) {
             succ_calls.clear();
@@ -4302,7 +4347,7 @@ fn rename(
             succ_calls.sort_unstable_by_key(|c| c.0);
             succ_calls.dedup();
             for &call in succ_calls.iter() {
-                let target = body.block_calls[call.index()].block;
+                let target = body.block_calls[call].block;
                 let target_params = &params_at[target.index()];
                 if target_params.is_empty() {
                     continue;
@@ -4313,7 +4358,7 @@ fn rename(
                     call_args_buf.push(current[var]);
                 }
                 let list = body.make_list(call_args_buf);
-                body.block_calls[call.index()].args = list;
+                body.block_calls[call].args = list;
             }
         }
         stack.push((block, true));
@@ -4349,7 +4394,7 @@ fn unify(body: &Body, a: &mut Analysis, field_buf: &mut Vec<Field>) {
 
 #[allow(clippy::too_many_arguments)]
 fn adopt(body: &Body, a: &mut Analysis, to: u32, at: u32, from: u32, start: u32, len: u32, incoming: &mut Vec<Field>) -> bool {
-    let fits = |slot: u32, offset: u32| u64::from(offset) + u64::from(len) <= u64::from(body.slots[slot as usize].size);
+    let fits = |slot: u32, offset: u32| u64::from(offset) + u64::from(len) <= u64::from(body.slots[StackSlot::new(slot as usize)].size);
     if a.escaped[to as usize] || !fits(to, at) || !fits(from, start) {
         return false;
     }
@@ -4453,8 +4498,8 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
     }
     let mut has_large_memcpy = false;
     'scan_mc: for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            if let InstData::Memcpy { args: [_, _, len_val] } = body.insts[inst.index()]
+        for &inst in &body.blocks[block].insts {
+            if let InstData::Memcpy { args: [_, _, len_val] } = body.insts[inst]
                 && iconst_of(body, len_val).is_some_and(|l| l >= u128::from(MIN_BYTES))
             {
                 has_large_memcpy = true;
@@ -4472,7 +4517,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
         .params
         .first()
         .filter(|p| matches!(p.kind, ParamKind::Sret))
-        .and_then(|_| body.blocks[body.entry().index()].params.first().copied())
+        .and_then(|_| body.blocks[body.entry()].params.first().copied())
         .filter(|&v| body.value_type(v) == Type::Ptr);
 
     let mut changed = false;
@@ -4498,9 +4543,9 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
 
         for blk_i in 0..body.layout.len() {
             let block = body.layout[blk_i];
-            for inst_i in 0..body.blocks[block.index()].insts.len() {
-                let inst = body.blocks[block.index()].insts[inst_i];
-                let data = body.insts[inst.index()];
+            for inst_i in 0..body.blocks[block].insts.len() {
+                let inst = body.blocks[block].insts[inst_i];
+                let data = body.insts[inst];
                 match data {
                     InstData::StackAddr { .. } | InstData::Load { .. } => {}
                     InstData::Store { args, .. } => {
@@ -4605,7 +4650,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
         };
 
         let inst_mem_uses_root = |inst: Inst, target: Root| -> bool {
-            match body.insts[inst.index()] {
+            match body.insts[inst] {
                 InstData::StackAddr { .. }
                 | InstData::Binary { op: BinaryOp::Iadd, .. }
                 | InstData::Cast {
@@ -4631,17 +4676,18 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
             src_align: u32,
             is_slot_dst: bool,
             dst_slot: u32,
+            dst_off: i32,
         }
 
         let mut candidate: Option<Candidate> = None;
 
         'scan: for &block in &body.layout {
-            let insts_len = body.blocks[block.index()].insts.len();
+            let insts_len = body.blocks[block].insts.len();
             for inst_pos in 0..insts_len {
-                let inst = body.blocks[block.index()].insts[inst_pos];
+                let inst = body.blocks[block].insts[inst_pos];
                 let InstData::Memcpy {
                     args: [dst_ptr, src_ptr, len_val],
-                } = body.insts[inst.index()]
+                } = body.insts[inst]
                 else {
                     continue;
                 };
@@ -4664,13 +4710,16 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                     continue;
                 }
 
-                let src_info = body.slots[src_slot as usize];
+                let src_info = body.slots[StackSlot::new(src_slot as usize)];
                 if src_info.size != len_u32 {
                     continue;
                 }
 
                 let (dst_root, dst_off) = root_of(body, dst_ptr, 0);
-                if dst_off != 0 {
+                let Ok(dst_off) = i32::try_from(dst_off) else {
+                    continue;
+                };
+                if dst_off < 0 || dst_off.unsigned_abs() % src_info.align.max(1) != 0 {
                     continue;
                 }
 
@@ -4679,7 +4728,9 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                         if escaped[ds as usize] {
                             continue;
                         }
-                        if body.slots[ds as usize].size < src_info.size {
+                        if u64::from(body.slots[StackSlot::new(ds as usize)].size)
+                            < u64::from(src_info.size) + u64::from(dst_off.unsigned_abs())
+                        {
                             continue;
                         }
                         (true, ds)
@@ -4691,8 +4742,8 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                 if !is_slot_dst {
                     let mut bad_offset = false;
                     for &b in &body.layout {
-                        for &ij in &body.blocks[b.index()].insts {
-                            if let InstData::StackAddr { slot: ss, offset } = body.insts[ij.index()]
+                        for &ij in &body.blocks[b].insts {
+                            if let InstData::StackAddr { slot: ss, offset } = body.insts[ij]
                                 && ss.0 == src_slot
                                 && offset < 0
                             {
@@ -4749,8 +4800,10 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
 
                 let src_target = Root::Slot(src_slot);
                 let mut src_safe = true;
+                let mut src_reach = vec![false; n_blocks];
+                let mut src_stack: Vec<usize> = Vec::new();
                 'src_check: for &b in &body.layout {
-                    let b_insts = &body.blocks[b.index()].insts;
+                    let b_insts = &body.blocks[b].insts;
                     for (p, &ij) in b_insts.iter().enumerate() {
                         if ij == inst {
                             continue;
@@ -4758,8 +4811,14 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                         if !inst_mem_uses_root(ij, src_target) {
                             continue;
                         }
+                        for &s in &succ_lists[b.index()] {
+                            if !src_reach[s] {
+                                src_reach[s] = true;
+                                src_stack.push(s);
+                            }
+                        }
                         if !is_slot_dst
-                            && let InstData::Invoke { cleanup, .. } = body.insts[ij.index()]
+                            && let InstData::Invoke { cleanup, .. } = body.insts[ij]
                             && cleanup_reaches_return(body, body.block_call(cleanup).block)
                         {
                             src_safe = false;
@@ -4779,6 +4838,15 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                 if !src_safe {
                     continue;
                 }
+                while let Some(b) = src_stack.pop() {
+                    for &s in &succ_lists[b] {
+                        if !src_reach[s] {
+                            src_reach[s] = true;
+                            src_stack.push(s);
+                        }
+                    }
+                }
+                let sibling_ok = |b: usize| !src_reach[b] || armed(Canary::OptCoalesceIgnoresSourceReach);
 
                 let dst_target = if is_slot_dst {
                     Root::Slot(dst_slot_id)
@@ -4787,7 +4855,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                 };
                 let mut dst_safe = true;
                 'dst_check: for &b in &body.layout {
-                    let b_insts = &body.blocks[b.index()].insts;
+                    let b_insts = &body.blocks[b].insts;
                     for (p, &ij) in b_insts.iter().enumerate() {
                         if ij == inst {
                             continue;
@@ -4800,7 +4868,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                                 dst_safe = false;
                                 break 'dst_check;
                             }
-                        } else if !fwd_reachable[b.index()] || bwd_reachable[b.index()] {
+                        } else if bwd_reachable[b.index()] || (!fwd_reachable[b.index()] && !sibling_ok(b.index())) {
                             dst_safe = false;
                             break 'dst_check;
                         }
@@ -4817,6 +4885,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                     src_align: src_info.align,
                     is_slot_dst,
                     dst_slot: dst_slot_id,
+                    dst_off: if armed(Canary::OptCoalesceDropsDestOffset) { 0 } else { dst_off },
                 });
                 break 'scan;
             }
@@ -4828,23 +4897,27 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
 
         if cand.is_slot_dst {
             for &blk in &body.layout {
-                for &i in &body.blocks[blk.index()].insts {
-                    if let InstData::StackAddr { slot: ref mut ss, .. } = body.insts[i.index()]
+                for &i in &body.blocks[blk].insts {
+                    if let InstData::StackAddr {
+                        slot: ref mut ss,
+                        ref mut offset,
+                    } = body.insts[i]
                         && ss.0 == cand.src_slot
                     {
                         *ss = StackSlot(cand.dst_slot);
+                        *offset += cand.dst_off;
                     }
                 }
             }
-            body.slots[cand.dst_slot as usize].align = body.slots[cand.dst_slot as usize].align.max(cand.src_align);
+            body.slots[StackSlot(cand.dst_slot)].align = body.slots[StackSlot(cand.dst_slot)].align.max(cand.src_align);
         } else if let Some(sret_val) = usable_sret {
             let mut sret_rewrites: Vec<(Block, Inst, i32)> = Vec::new();
             for &blk in &body.layout {
-                for &i in &body.blocks[blk.index()].insts {
-                    if let InstData::StackAddr { slot: ss, offset: soff } = body.insts[i.index()]
+                for &i in &body.blocks[blk].insts {
+                    if let InstData::StackAddr { slot: ss, offset: soff } = body.insts[i]
                         && ss.0 == cand.src_slot
                     {
-                        sret_rewrites.push((blk, i, soff));
+                        sret_rewrites.push((blk, i, soff + cand.dst_off));
                     }
                 }
             }
@@ -4852,7 +4925,7 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
             for (blk, inst_id, soff) in sret_rewrites {
                 let res = body.inst_results(inst_id)[0];
                 if soff == 0 {
-                    body.values[res.index()].def = nanorust_ir::ValueDef::Alias(sret_val);
+                    body.values[res].def = nanorust_ir::ValueDef::Alias(sret_val);
                     replacements.push((blk, inst_id, Vec::new()));
                 } else {
                     let mut pre: Vec<Inst> = Vec::new();
@@ -4866,12 +4939,12 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                         },
                         Type::Ptr,
                     );
-                    body.values[res.index()].def = nanorust_ir::ValueDef::Alias(new_ptr);
+                    body.values[res].def = nanorust_ir::ValueDef::Alias(new_ptr);
                     replacements.push((blk, inst_id, pre));
                 }
             }
             for (blk, old_inst, pre_insts) in replacements {
-                let old = std::mem::take(&mut body.blocks[blk.index()].insts);
+                let old = std::mem::take(&mut body.blocks[blk].insts);
                 let mut next = Vec::with_capacity(old.len() + pre_insts.len());
                 for oi in old {
                     if oi == old_inst {
@@ -4880,12 +4953,12 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                         next.push(oi);
                     }
                 }
-                body.blocks[blk.index()].insts = next;
+                body.blocks[blk].insts = next;
             }
             body.resolve_aliases_with_scratch(&mut scratch_resolved);
         }
 
-        body.blocks[cand.memcpy_block.index()].insts.retain(|&i| i != cand.memcpy_inst);
+        body.blocks[cand.memcpy_block].insts.retain(|&i| i != cand.memcpy_inst);
         changed = true;
     }
 

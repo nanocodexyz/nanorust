@@ -38,6 +38,11 @@ pub enum Canary {
     OptSroaCopy,
     OptNoAlias,
     OptFill,
+    OptClusterIgnoresOverlap,
+    OptUnrollSideExitEscapes,
+    OptUnrollRelativeOrder,
+    FoldBaseEqIgnoresOffset,
+    InlineSpecializedSiteIgnored,
     TemplateConstOffByOne,
     TemplateSlotEarlyReuse,
     TemplateKeepIgnoresUses,
@@ -73,6 +78,23 @@ pub enum Canary {
     LocalInheritsAnyBlock,
     LocalPinsClobbered,
     Aarch64AbsorbsSharedAdd,
+    Aarch64CarryBorrowNotInverted,
+    Aarch64CarryKeptAcrossClobber,
+    Aarch64KernelCarryDropped,
+    Aarch64KernelBorrowDropped,
+    Aarch64KernelMulCarryDropped,
+    Aarch64KernelLtSigned,
+    Aarch64KernelEqSkipsLimb,
+    Aarch64KernelIsZeroSkipsLimb,
+    Aarch64KernelShiftKeepsWide,
+    Aarch64KernelSarFillsZero,
+    Aarch64KernelFusedFlagInverted,
+    Aarch64SelectKeepsInvertedFlags,
+    Aarch64LoopPadKeepsFixups,
+    KernelDivSkipsAddBack,
+    KernelDivSaturatedDigitLow,
+    KernelDivPowerMaskKeepsBit,
+    KernelDivWordRemainderUnshifted,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -190,6 +212,48 @@ pub enum Canary {
     CasKeepAliveStaleReuse,
     CasKeepAlivePoolOverflow,
     StoreLz4CorruptLength,
+    Aarch64XarRotation,
+    AsmA64FcvtTypes,
+    Aarch64PreserveNoneOrder,
+    Aarch64PreserveNoneSaves,
+    LocalAllocatorUsedSkipsClobbers,
+    DarwinCompactLsdaBit,
+    Aarch64DarwinI128EvenPair,
+    X86PreserveNoneNarrowArgs,
+    PreserveMostSaves,
+    X86PreserveMostReturnSaved,
+    FoldPtrWordLoadKeepsIndirect,
+    ColdAlwaysInlineMarksCaller,
+    FoldSelectKeepsAddressCondition,
+    EarlyCfgSkipsFold,
+    InlinePrunedSiteIgnored,
+    MemcmpSkipsBranchUse,
+    FoldKeepsEdgeDecidedSelect,
+    FoldKeepsPtrDelta,
+    CondIgnoresNonzeroRange,
+    AllocatorReloadKeepsClobbered,
+    SimplifySkipsUnroll,
+    GvnPreIgnoresJoinStores,
+    FoldDropsTrappingEdge,
+    FoldConstLaneIgnoresIndex,
+    Aarch64CasLseComparesClobbered,
+    OptSinkCompareAfterUse,
+    Aarch64LseRmwSkipsAdjust,
+    Aarch64FlagAddIgnoresAddend,
+    OptThreadExtremeIgnoresOrder,
+    Aarch64NarrowShiftSkipsMask,
+    X86ByteShiftSkipsMask,
+    OptMinMaxIgnoresBias,
+    FoldReduceSkipsLane,
+    Aarch64ReduceUnsignedAsSigned,
+    X86ReduceSkipsStep,
+    Aarch64HeldConstantDropped,
+    Aarch64InlineMoveGrouped,
+    SimplifyUnrollsByteLoop,
+    Aarch64ChainDropsSharedBlock,
+    OptByteScanSkipsPeel,
+    OptCoalesceIgnoresSourceReach,
+    OptCoalesceDropsDestOffset,
     BorrowckSkipsUseAfterMove,
     BorrowckSkipsMoveBorrowCheck,
     BorrowckSkipsConflictingMut,
@@ -269,6 +333,10 @@ pub enum Canary {
     LdElfAarch64Call26Range,
     LdMachoArm64Page21Signed,
     LdMachoArm64Pageoff12Scale,
+    OptUnrollSkipsLatchPreds,
+    OptUnrollNarrowsRawTest,
+    FoldFunnelIgnoresBound,
+    FoldMaskSelectIgnoresFlag,
 }
 
 impl Check {
@@ -333,6 +401,11 @@ impl Canary {
         Canary::OptSroaCopy,
         Canary::OptNoAlias,
         Canary::OptFill,
+        Canary::OptClusterIgnoresOverlap,
+        Canary::OptUnrollSideExitEscapes,
+        Canary::OptUnrollRelativeOrder,
+        Canary::FoldBaseEqIgnoresOffset,
+        Canary::InlineSpecializedSiteIgnored,
         Canary::TemplateConstOffByOne,
         Canary::TemplateSlotEarlyReuse,
         Canary::TemplateKeepIgnoresUses,
@@ -368,6 +441,23 @@ impl Canary {
         Canary::LocalInheritsAnyBlock,
         Canary::LocalPinsClobbered,
         Canary::Aarch64AbsorbsSharedAdd,
+        Canary::Aarch64CarryBorrowNotInverted,
+        Canary::Aarch64CarryKeptAcrossClobber,
+        Canary::Aarch64KernelCarryDropped,
+        Canary::Aarch64KernelBorrowDropped,
+        Canary::Aarch64KernelMulCarryDropped,
+        Canary::Aarch64KernelLtSigned,
+        Canary::Aarch64KernelEqSkipsLimb,
+        Canary::Aarch64KernelIsZeroSkipsLimb,
+        Canary::Aarch64KernelShiftKeepsWide,
+        Canary::Aarch64KernelSarFillsZero,
+        Canary::Aarch64KernelFusedFlagInverted,
+        Canary::Aarch64SelectKeepsInvertedFlags,
+        Canary::Aarch64LoopPadKeepsFixups,
+        Canary::KernelDivSkipsAddBack,
+        Canary::KernelDivSaturatedDigitLow,
+        Canary::KernelDivPowerMaskKeepsBit,
+        Canary::KernelDivWordRemainderUnshifted,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -485,6 +575,48 @@ impl Canary {
         Canary::CasKeepAliveStaleReuse,
         Canary::CasKeepAlivePoolOverflow,
         Canary::StoreLz4CorruptLength,
+        Canary::Aarch64XarRotation,
+        Canary::AsmA64FcvtTypes,
+        Canary::Aarch64PreserveNoneOrder,
+        Canary::Aarch64PreserveNoneSaves,
+        Canary::LocalAllocatorUsedSkipsClobbers,
+        Canary::DarwinCompactLsdaBit,
+        Canary::Aarch64DarwinI128EvenPair,
+        Canary::X86PreserveNoneNarrowArgs,
+        Canary::PreserveMostSaves,
+        Canary::X86PreserveMostReturnSaved,
+        Canary::FoldPtrWordLoadKeepsIndirect,
+        Canary::ColdAlwaysInlineMarksCaller,
+        Canary::FoldSelectKeepsAddressCondition,
+        Canary::EarlyCfgSkipsFold,
+        Canary::InlinePrunedSiteIgnored,
+        Canary::MemcmpSkipsBranchUse,
+        Canary::FoldKeepsEdgeDecidedSelect,
+        Canary::FoldKeepsPtrDelta,
+        Canary::CondIgnoresNonzeroRange,
+        Canary::AllocatorReloadKeepsClobbered,
+        Canary::SimplifySkipsUnroll,
+        Canary::GvnPreIgnoresJoinStores,
+        Canary::FoldDropsTrappingEdge,
+        Canary::FoldConstLaneIgnoresIndex,
+        Canary::Aarch64CasLseComparesClobbered,
+        Canary::OptSinkCompareAfterUse,
+        Canary::Aarch64LseRmwSkipsAdjust,
+        Canary::Aarch64FlagAddIgnoresAddend,
+        Canary::OptThreadExtremeIgnoresOrder,
+        Canary::Aarch64NarrowShiftSkipsMask,
+        Canary::X86ByteShiftSkipsMask,
+        Canary::OptMinMaxIgnoresBias,
+        Canary::FoldReduceSkipsLane,
+        Canary::Aarch64ReduceUnsignedAsSigned,
+        Canary::X86ReduceSkipsStep,
+        Canary::Aarch64HeldConstantDropped,
+        Canary::Aarch64InlineMoveGrouped,
+        Canary::SimplifyUnrollsByteLoop,
+        Canary::Aarch64ChainDropsSharedBlock,
+        Canary::OptByteScanSkipsPeel,
+        Canary::OptCoalesceIgnoresSourceReach,
+        Canary::OptCoalesceDropsDestOffset,
         Canary::BorrowckSkipsUseAfterMove,
         Canary::BorrowckSkipsMoveBorrowCheck,
         Canary::BorrowckSkipsConflictingMut,
@@ -564,6 +696,10 @@ impl Canary {
         Canary::LdElfAarch64Call26Range,
         Canary::LdMachoArm64Page21Signed,
         Canary::LdMachoArm64Pageoff12Scale,
+        Canary::OptUnrollSkipsLatchPreds,
+        Canary::OptUnrollNarrowsRawTest,
+        Canary::FoldFunnelIgnoresBound,
+        Canary::FoldMaskSelectIgnoresFlag,
     ];
 
     pub fn name(self) -> &'static str {
@@ -606,6 +742,11 @@ impl Canary {
             Canary::OptSroaCopy => "opt-sroa-copy",
             Canary::OptNoAlias => "opt-noalias",
             Canary::OptFill => "opt-fill",
+            Canary::OptClusterIgnoresOverlap => "opt-cluster-ignores-overlap",
+            Canary::OptUnrollSideExitEscapes => "opt-unroll-side-exit-escapes",
+            Canary::OptUnrollRelativeOrder => "opt-unroll-relative-order",
+            Canary::FoldBaseEqIgnoresOffset => "fold-base-eq-ignores-offset",
+            Canary::InlineSpecializedSiteIgnored => "inline-specialized-site-ignored",
             Canary::TemplateConstOffByOne => "template-const-off-by-one",
             Canary::TemplateSlotEarlyReuse => "template-slot-early-reuse",
             Canary::TemplateKeepIgnoresUses => "template-keep-ignores-uses",
@@ -641,6 +782,23 @@ impl Canary {
             Canary::LocalInheritsAnyBlock => "local-inherits-any-block",
             Canary::LocalPinsClobbered => "local-pins-clobbered",
             Canary::Aarch64AbsorbsSharedAdd => "aarch64-absorbs-shared-add",
+            Canary::Aarch64CarryBorrowNotInverted => "aarch64-carry-borrow-not-inverted",
+            Canary::Aarch64CarryKeptAcrossClobber => "aarch64-carry-kept-across-clobber",
+            Canary::Aarch64KernelCarryDropped => "aarch64-kernel-carry-dropped",
+            Canary::Aarch64KernelBorrowDropped => "aarch64-kernel-borrow-dropped",
+            Canary::Aarch64KernelMulCarryDropped => "aarch64-kernel-mul-carry-dropped",
+            Canary::Aarch64KernelLtSigned => "aarch64-kernel-lt-signed",
+            Canary::Aarch64KernelEqSkipsLimb => "aarch64-kernel-eq-skips-limb",
+            Canary::Aarch64KernelIsZeroSkipsLimb => "aarch64-kernel-is-zero-skips-limb",
+            Canary::Aarch64KernelShiftKeepsWide => "aarch64-kernel-shift-keeps-wide",
+            Canary::Aarch64KernelSarFillsZero => "aarch64-kernel-sar-fills-zero",
+            Canary::Aarch64KernelFusedFlagInverted => "aarch64-kernel-fused-flag-inverted",
+            Canary::Aarch64SelectKeepsInvertedFlags => "aarch64-select-keeps-inverted-flags",
+            Canary::Aarch64LoopPadKeepsFixups => "aarch64-loop-pad-keeps-fixups",
+            Canary::KernelDivSkipsAddBack => "kernel-div-skips-add-back",
+            Canary::KernelDivSaturatedDigitLow => "kernel-div-saturated-digit-low",
+            Canary::KernelDivPowerMaskKeepsBit => "kernel-div-power-mask-keeps-bit",
+            Canary::KernelDivWordRemainderUnshifted => "kernel-div-word-remainder-unshifted",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -737,6 +895,48 @@ impl Canary {
             Canary::CasKeepAliveStaleReuse => "cas-keep-alive-stale-reuse",
             Canary::CasKeepAlivePoolOverflow => "cas-keep-alive-pool-overflow",
             Canary::StoreLz4CorruptLength => "store-lz4-corrupt-length",
+            Canary::Aarch64XarRotation => "aarch64-xar-rotation",
+            Canary::AsmA64FcvtTypes => "asm-a64-fcvt-types",
+            Canary::Aarch64PreserveNoneOrder => "aarch64-preserve-none-order",
+            Canary::Aarch64PreserveNoneSaves => "aarch64-preserve-none-saves",
+            Canary::LocalAllocatorUsedSkipsClobbers => "local-allocator-used-skips-clobbers",
+            Canary::DarwinCompactLsdaBit => "darwin-compact-lsda-bit",
+            Canary::Aarch64DarwinI128EvenPair => "aarch64-darwin-i128-even-pair",
+            Canary::X86PreserveNoneNarrowArgs => "x86-preserve-none-narrow-args",
+            Canary::PreserveMostSaves => "preserve-most-saves",
+            Canary::X86PreserveMostReturnSaved => "x86-preserve-most-return-saved",
+            Canary::FoldPtrWordLoadKeepsIndirect => "fold-ptr-word-load-keeps-indirect",
+            Canary::ColdAlwaysInlineMarksCaller => "cold-always-inline-marks-caller",
+            Canary::FoldSelectKeepsAddressCondition => "fold-select-keeps-address-condition",
+            Canary::EarlyCfgSkipsFold => "early-cfg-skips-fold",
+            Canary::InlinePrunedSiteIgnored => "inline-pruned-site-ignored",
+            Canary::MemcmpSkipsBranchUse => "memcmp-skips-branch-use",
+            Canary::FoldKeepsEdgeDecidedSelect => "fold-keeps-edge-decided-select",
+            Canary::FoldKeepsPtrDelta => "fold-keeps-ptr-delta",
+            Canary::CondIgnoresNonzeroRange => "cond-ignores-nonzero-range",
+            Canary::AllocatorReloadKeepsClobbered => "allocator-reload-keeps-clobbered",
+            Canary::SimplifySkipsUnroll => "simplify-skips-unroll",
+            Canary::GvnPreIgnoresJoinStores => "gvn-pre-ignores-join-stores",
+            Canary::FoldDropsTrappingEdge => "fold-drops-trapping-edge",
+            Canary::FoldConstLaneIgnoresIndex => "fold-const-lane-ignores-index",
+            Canary::Aarch64CasLseComparesClobbered => "aarch64-cas-lse-compares-clobbered",
+            Canary::OptSinkCompareAfterUse => "opt-sink-compare-after-use",
+            Canary::Aarch64LseRmwSkipsAdjust => "aarch64-lse-rmw-skips-adjust",
+            Canary::Aarch64FlagAddIgnoresAddend => "aarch64-flag-add-ignores-addend",
+            Canary::OptThreadExtremeIgnoresOrder => "opt-thread-extreme-ignores-order",
+            Canary::Aarch64NarrowShiftSkipsMask => "aarch64-narrow-shift-skips-mask",
+            Canary::X86ByteShiftSkipsMask => "x86-byte-shift-skips-mask",
+            Canary::OptMinMaxIgnoresBias => "opt-min-max-ignores-bias",
+            Canary::FoldReduceSkipsLane => "fold-reduce-skips-lane",
+            Canary::Aarch64ReduceUnsignedAsSigned => "aarch64-reduce-unsigned-as-signed",
+            Canary::X86ReduceSkipsStep => "x86-reduce-skips-step",
+            Canary::Aarch64HeldConstantDropped => "aarch64-held-constant-dropped",
+            Canary::Aarch64InlineMoveGrouped => "aarch64-inline-move-grouped",
+            Canary::SimplifyUnrollsByteLoop => "simplify-unrolls-byte-loop",
+            Canary::Aarch64ChainDropsSharedBlock => "aarch64-chain-drops-shared-block",
+            Canary::OptByteScanSkipsPeel => "opt-byte-scan-skips-peel",
+            Canary::OptCoalesceIgnoresSourceReach => "opt-coalesce-ignores-source-reach",
+            Canary::OptCoalesceDropsDestOffset => "opt-coalesce-drops-dest-offset",
             Canary::BorrowckSkipsUseAfterMove => "borrowck-skips-use-after-move",
             Canary::BorrowckSkipsMoveBorrowCheck => "borrowck-skips-move-borrow-check",
             Canary::BorrowckSkipsConflictingMut => "borrowck-skips-conflicting-mut",
@@ -816,6 +1016,10 @@ impl Canary {
             Canary::LdElfAarch64Call26Range => "ld-elf-aarch64-call26-range",
             Canary::LdMachoArm64Page21Signed => "ld-macho-arm64-page21-signed",
             Canary::LdMachoArm64Pageoff12Scale => "ld-macho-arm64-pageoff12-scale",
+            Canary::OptUnrollSkipsLatchPreds => "opt-unroll-skips-latch-preds",
+            Canary::OptUnrollNarrowsRawTest => "opt-unroll-narrows-raw-test",
+            Canary::FoldFunnelIgnoresBound => "fold-funnel-ignores-bound",
+            Canary::FoldMaskSelectIgnoresFlag => "fold-mask-select-ignores-flag",
         }
     }
 
@@ -908,9 +1112,39 @@ impl Canary {
             | Canary::OptSroaCopy
             | Canary::OptNoAlias
             | Canary::OptFill
+            | Canary::OptClusterIgnoresOverlap
+            | Canary::OptSinkCompareAfterUse
+            | Canary::OptThreadExtremeIgnoresOrder
+            | Canary::OptUnrollSideExitEscapes
+            | Canary::OptUnrollRelativeOrder
+            | Canary::FoldBaseEqIgnoresOffset
+            | Canary::InlineSpecializedSiteIgnored
             | Canary::OptSroaAliasBounds
             | Canary::OptCopyFactCallArg
             | Canary::OptLoopUnrollVectorThread
+            | Canary::FoldPtrWordLoadKeepsIndirect
+            | Canary::ColdAlwaysInlineMarksCaller
+            | Canary::FoldSelectKeepsAddressCondition
+            | Canary::EarlyCfgSkipsFold
+            | Canary::InlinePrunedSiteIgnored
+            | Canary::MemcmpSkipsBranchUse
+            | Canary::FoldKeepsEdgeDecidedSelect
+            | Canary::FoldKeepsPtrDelta
+            | Canary::CondIgnoresNonzeroRange
+            | Canary::SimplifySkipsUnroll
+            | Canary::GvnPreIgnoresJoinStores
+            | Canary::FoldDropsTrappingEdge
+            | Canary::FoldConstLaneIgnoresIndex
+            | Canary::OptMinMaxIgnoresBias
+            | Canary::FoldReduceSkipsLane
+            | Canary::SimplifyUnrollsByteLoop
+            | Canary::OptByteScanSkipsPeel
+            | Canary::OptCoalesceIgnoresSourceReach
+            | Canary::OptCoalesceDropsDestOffset
+            | Canary::OptUnrollSkipsLatchPreds
+            | Canary::OptUnrollNarrowsRawTest
+            | Canary::FoldFunnelIgnoresBound
+            | Canary::FoldMaskSelectIgnoresFlag
             | Canary::OptParallelOrderDrift => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
@@ -923,7 +1157,15 @@ impl Canary {
             | Canary::HostsetFollowsDevDeps
             | Canary::JsonSplitsSurrogates
             | Canary::JournalIgnoresCtime => Check::StoreKeys,
-            Canary::MergedBranchSkipsAddend => Check::Native,
+            Canary::MergedBranchSkipsAddend
+            | Canary::Aarch64CasLseComparesClobbered
+            | Canary::Aarch64LseRmwSkipsAdjust
+            | Canary::Aarch64FlagAddIgnoresAddend
+            | Canary::Aarch64NarrowShiftSkipsMask
+            | Canary::Aarch64ReduceUnsignedAsSigned
+            | Canary::Aarch64HeldConstantDropped
+            | Canary::Aarch64InlineMoveGrouped
+            | Canary::Aarch64ChainDropsSharedBlock => Check::Native,
             Canary::ObjectElfSymbolValue | Canary::Aarch64PairWindowAlias | Canary::Aarch64ColdBlockFallthrough => Check::Objects,
             Canary::VerifyParallelLastError | Canary::BinaryLosesMemflags => Check::IrModules,
             Canary::FncacheIgnoresCalleeDecl
@@ -944,6 +1186,8 @@ impl Canary {
             | Canary::Aarch64NeonQBit
             | Canary::Aarch64PairRegisters
             | Canary::Aarch64CrcPolynomial
+            | Canary::Aarch64XarRotation
+            | Canary::AsmA64FcvtTypes
             | Canary::AsmSibScale
             | Canary::AsmA64PairScale => Check::Encodings,
             Canary::AllocatorIgnoresClobbers
@@ -958,6 +1202,8 @@ impl Canary {
             | Canary::X86RbpUnderFramePointer
             | Canary::X86LoadFoldPastStore
             | Canary::X86VectorConstantHalves
+            | Canary::X86ByteShiftSkipsMask
+            | Canary::X86ReduceSkipsStep
             | Canary::X86TailDuplicateFallthrough
             | Canary::X86ZextAliasesAnyValue
             | Canary::X86FrameRealign
@@ -966,8 +1212,26 @@ impl Canary {
             | Canary::LocalInheritsAnyBlock
             | Canary::LocalPinsClobbered
             | Canary::Aarch64AbsorbsSharedAdd
+            | Canary::Aarch64CarryBorrowNotInverted
+            | Canary::Aarch64CarryKeptAcrossClobber
+            | Canary::Aarch64KernelCarryDropped
+            | Canary::Aarch64KernelBorrowDropped
+            | Canary::Aarch64KernelMulCarryDropped
+            | Canary::Aarch64KernelLtSigned
+            | Canary::Aarch64KernelEqSkipsLimb
+            | Canary::Aarch64KernelIsZeroSkipsLimb
+            | Canary::Aarch64KernelShiftKeepsWide
+            | Canary::Aarch64KernelSarFillsZero
+            | Canary::Aarch64KernelFusedFlagInverted
+            | Canary::Aarch64SelectKeepsInvertedFlags
+            | Canary::Aarch64LoopPadKeepsFixups
+            | Canary::KernelDivSkipsAddBack
+            | Canary::KernelDivSaturatedDigitLow
+            | Canary::KernelDivPowerMaskKeepsBit
+            | Canary::KernelDivWordRemainderUnshifted
             | Canary::RegallocEdgeMoveCycle
-            | Canary::RegallocRematLiveRangeSplit => Check::Native,
+            | Canary::RegallocRematLiveRangeSplit
+            | Canary::AllocatorReloadKeepsClobbered => Check::Native,
             Canary::StoreKeyIgnoresExterns
             | Canary::ManifestIgnoresEnv
             | Canary::MonoCacheSkipsUses
@@ -979,7 +1243,9 @@ impl Canary {
             | Canary::WorktreeKeepsUnits
             | Canary::RunIgnoresShape
             | Canary::IncrMultiCrateDepGraph => Check::Incremental,
-            Canary::AssertIgnoresUnwind => Check::RustPrograms,
+            Canary::AssertIgnoresUnwind | Canary::DarwinCompactLsdaBit | Canary::PreserveMostSaves | Canary::X86PreserveMostReturnSaved => {
+                Check::RustPrograms
+            }
             Canary::FlightIgnoresBusy
             | Canary::FlightWaitsUnbounded
             | Canary::FlightKeepsStaleLease
@@ -1066,6 +1332,11 @@ impl Canary {
             | Canary::LdMachoArm64Page21Signed
             | Canary::LdMachoArm64Pageoff12Scale => Check::StoreKeys,
             Canary::SimdEncodeAvx2VexLBit => Check::Encodings,
+            Canary::Aarch64PreserveNoneOrder
+            | Canary::Aarch64PreserveNoneSaves
+            | Canary::LocalAllocatorUsedSkipsClobbers
+            | Canary::Aarch64DarwinI128EvenPair
+            | Canary::X86PreserveNoneNarrowArgs => Check::RustCrates,
         }
     }
 
@@ -1074,6 +1345,53 @@ impl Canary {
             return Some(Canary::None);
         }
         Canary::PLANTED.iter().copied().find(|canary| canary.name() == name)
+    }
+
+    pub fn needs_host(self) -> Option<&'static str> {
+        match self {
+            Canary::Aarch64PreserveNoneOrder
+            | Canary::Aarch64PreserveNoneSaves
+            | Canary::Aarch64CasLseComparesClobbered
+            | Canary::Aarch64LseRmwSkipsAdjust
+            | Canary::Aarch64FlagAddIgnoresAddend
+            | Canary::Aarch64NarrowShiftSkipsMask
+            | Canary::Aarch64ReduceUnsignedAsSigned
+            | Canary::Aarch64HeldConstantDropped
+            | Canary::Aarch64InlineMoveGrouped
+            | Canary::Aarch64ChainDropsSharedBlock => (!cfg!(target_arch = "aarch64")).then_some("aarch64"),
+            Canary::DarwinCompactLsdaBit | Canary::Aarch64DarwinI128EvenPair => {
+                (!cfg!(all(target_arch = "aarch64", target_os = "macos"))).then_some("aarch64 macOS")
+            }
+            Canary::LinkRelativeAddend
+            | Canary::LinkPatchSkipsTrampolines
+            | Canary::LinkPatchKeepsChangedFunction
+            | Canary::LinkPatchKeepsStaleRelocations
+            | Canary::LinkPatchStaleBuildId
+            | Canary::LinkPatchNeutralizesNobits
+            | Canary::TemplateSlotEarlyReuse
+            | Canary::TemplateKeepIgnoresUses
+            | Canary::TemplateRedZoneRbpSlots
+            | Canary::TemplateConstOffByOne
+            | Canary::TemplateDebugBackEdgeLiveness
+            | Canary::X86ForwardWrongTarget
+            | Canary::X86MirrorKeepsDefs
+            | Canary::X86LayoutFallthrough
+            | Canary::X86FramelessIncoming
+            | Canary::X86RbpUnderFramePointer
+            | Canary::X86LoadFoldPastStore
+            | Canary::X86VectorConstantHalves
+            | Canary::X86ByteShiftSkipsMask
+            | Canary::X86ReduceSkipsStep
+            | Canary::X86TailDuplicateFallthrough
+            | Canary::X86ZextAliasesAnyValue
+            | Canary::X86FrameRealign
+            | Canary::X86MagicDivide
+            | Canary::MergedBranchSkipsAddend
+            | Canary::X86PreserveNoneNarrowArgs
+            | Canary::X86PreserveMostReturnSaved => (!cfg!(all(target_arch = "x86_64", target_os = "linux"))).then_some("x86_64 Linux"),
+            Canary::DirectSkipsDependents | Canary::WorktreeKeepsUnits => (!cfg!(target_os = "linux")).then_some("Linux"),
+            _ => None,
+        }
     }
 
     fn index(self) -> u32 {

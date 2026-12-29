@@ -1,0 +1,75 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f1 "ok_payload"
+; CHECK-NOT: slot 1488
+; CHECK: store v1, [v0 + 8] align 8
+; CHECK-NOT: memcpy
+; CHECK: return
+
+; CHECK-LABEL: func f2 "shared_fill"
+; CHECK: ss0 = slot 1024 align 8
+; CHECK: memcpy
+; CHECK: load.i64 [v0 + 144]
+func f0 "is_ok" import default c (i64) -> (i8)
+
+func f1 "ok_payload" export default c (ptr sret, i64) -> () {
+    ss0 = slot 1488 align 8
+block0(v0: ptr, v1: i64):
+    v2 = call f0(v1)
+    brif v2, block2, block1
+block1:
+    v3 = iconst.i64 1
+    store v3, [v0 + 0] align 8
+    v4 = iconst.i8 14
+    store v4, [v0 + 16] align 1
+    jump block3
+block2:
+    v5 = stack_addr ss0 + 0
+    store v1, [v5 + 0] align 8
+    v10 = iconst.i64 17
+    store v10, [v5 + 744] align 8
+    store v1, [v5 + 1480] align 8
+    v6 = iconst.ptr 8
+    v7 = iadd.ptr v0, v6
+    v8 = iconst.ptr 1488
+    memcpy v7, v5, v8
+    v9 = iconst.i64 0
+    store v9, [v0 + 0] align 8
+    jump block3
+block3:
+    return
+}
+func f2 "shared_fill" export default c (ptr sret, i64, i8) -> () {
+    ss0 = slot 1024 align 8
+block0(v0: ptr, v1: i64, v2: i8):
+    v3 = stack_addr ss0 + 0
+    v4 = trunc.i8 v1
+    v5 = iconst.i64 1024
+    memset v3, v4, v5
+    store v1, [v3 + 0] align 8
+    v13 = iconst.i64 7
+    v14 = imul.i64 v1, v13
+    store v14, [v3 + 136] align 8
+    store v14, [v3 + 512] align 8
+    store v1, [v3 + 1016] align 8
+    jump block4
+block4:
+    brif v2, block1, block2
+block1:
+    v6 = iconst.ptr 8
+    v7 = iadd.ptr v0, v6
+    v8 = iconst.ptr 1024
+    memcpy v7, v3, v8
+    v9 = iconst.i64 0
+    store v9, [v0 + 0] align 8
+    jump block3
+block2:
+    v10 = load.i64 [v0 + 144] align 8
+    v11 = iconst.i64 1
+    v12 = iadd.i64 v10, v11
+    store v12, [v0 + 0] align 8
+    jump block3
+block3:
+    return
+}

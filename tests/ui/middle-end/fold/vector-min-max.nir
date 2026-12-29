@@ -1,0 +1,105 @@
+; RUN: %nanorust-ir opt --pass fold "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: "umin_u8"
+; CHECK: [[R:v[0-9]+]] = vmin_u.i8x16 v1, v0
+; CHECK-NEXT: return [[R]]
+func f0 "umin_u8" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = iconst.i8 128
+    v3 = splat.i8x16 v2
+    v4 = vxor.i8x16 v0, v3
+    v5 = vxor.i8x16 v1, v3
+    v6 = vcmpgt_s.i8x16 v4, v5
+    v7 = iconst.i64 18446744073709551615
+    v8 = splat.i64x2 v7
+    v9 = vxor.i64x2 v6, v8
+    v10 = vand.i64x2 v9, v0
+    v11 = vandnot.i64x2 v9, v1
+    v12 = vor.i64x2 v10, v11
+    return v12
+}
+
+; CHECK-LABEL: "smax_i16"
+; CHECK: [[R:v[0-9]+]] = vmax_s.i16x8 v0, v1
+; CHECK-NEXT: return [[R]]
+func f1 "smax_i16" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = vcmpgt_s.i16x8 v0, v1
+    v3 = vand.i8x16 v0, v2
+    v4 = vandnot.i64x2 v2, v1
+    v5 = vor.i32x4 v4, v3
+    return v5
+}
+
+; CHECK-LABEL: "smin_i32"
+; CHECK: [[R:v[0-9]+]] = vmin_s.i32x4 v0, v1
+; CHECK-NEXT: return [[R]]
+func f2 "smin_i32" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = vcmpgt_s.i32x4 v1, v0
+    v3 = vand.i64x2 v2, v0
+    v4 = vandnot.i64x2 v2, v1
+    v5 = vor.i64x2 v3, v4
+    return v5
+}
+
+; CHECK-LABEL: "umax_u64"
+; CHECK: [[R:v[0-9]+]] = vmax_u.i64x2 v0, v1
+; CHECK-NEXT: return [[R]]
+func f3 "umax_u64" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = iconst.i64 9223372036854775808
+    v3 = splat.i64x2 v2
+    v4 = vxor.i64x2 v0, v3
+    v5 = vxor.i64x2 v3, v1
+    v6 = vcmpgt_s.i64x2 v4, v5
+    v7 = vand.i64x2 v6, v0
+    v8 = vandnot.i64x2 v6, v1
+    v9 = vor.i64x2 v7, v8
+    return v9
+}
+
+; CHECK-LABEL: "wrong_bias"
+; CHECK-NOT: vmin
+; CHECK-NOT: vmax
+; CHECK: vor.i64x2
+func f4 "wrong_bias" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = iconst.i8 64
+    v3 = splat.i8x16 v2
+    v4 = vxor.i8x16 v0, v3
+    v5 = vxor.i8x16 v1, v3
+    v6 = vcmpgt_s.i8x16 v4, v5
+    v7 = vand.i64x2 v6, v0
+    v8 = vandnot.i64x2 v6, v1
+    v9 = vor.i64x2 v7, v8
+    return v9
+}
+
+; CHECK-LABEL: "other_arm"
+; CHECK-NOT: vmin
+; CHECK-NOT: vmax
+; CHECK: vor.i64x2
+func f5 "other_arm" export default c (v128, v128, v128) -> (v128) {
+block0(v0: v128, v1: v128, v2: v128):
+    v3 = vcmpgt_s.i32x4 v0, v1
+    v4 = vand.i64x2 v3, v0
+    v5 = vandnot.i64x2 v3, v2
+    v6 = vor.i64x2 v4, v5
+    return v6
+}
+
+; CHECK-LABEL: "two_masks"
+; CHECK-NOT: vmin
+; CHECK-NOT: vmax
+; CHECK: vor.i64x2
+func f6 "two_masks" export default c (v128, v128) -> (v128) {
+block0(v0: v128, v1: v128):
+    v2 = vcmpgt_s.i32x4 v0, v1
+    v3 = vcmpgt_s.i16x8 v0, v1
+    v4 = vand.i64x2 v2, v0
+    v5 = vandnot.i64x2 v3, v1
+    v6 = vor.i64x2 v4, v5
+    return v6
+}

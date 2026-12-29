@@ -2,6 +2,7 @@ use crate::programs::Settings;
 use crate::{Stats, Violation};
 use nanorust_front::program::{ColdConfig, build, build_crate_with_deps, parse_file};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
+use nanorust_ir::FuncId;
 use nanorust_sim_core::{Canary, Check, Prng, armed};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -1823,9 +1824,9 @@ fn plant_front_parallel_order_drift(module: &mut nanorust_ir::Module) {
     if defined_indices.len() >= 2 {
         let a = defined_indices.remove(0);
         let b = defined_indices.remove(0);
-        let tmp_name = module.funcs[a].name.clone();
-        module.funcs[a].name = module.funcs[b].name.clone();
-        module.funcs[b].name = tmp_name;
+        let tmp_name = module.funcs[FuncId::new(a)].name.clone();
+        module.funcs[FuncId::new(a)].name = module.funcs[FuncId::new(b)].name.clone();
+        module.funcs[FuncId::new(b)].name = tmp_name;
     }
 }
 

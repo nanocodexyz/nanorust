@@ -1,0 +1,5 @@
+name = "kernels"
+defaultTargets = ["Kernels"]
+
+[[lean_lib]]
+name = "Kernels"

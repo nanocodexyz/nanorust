@@ -1,7 +1,7 @@
 use crate::cfg::Cfg;
 use crate::fold::{eval_icmp, invert_cond, swap_cond};
 use crate::util::{Repl, def_data, iconst, iconst_of, remove_unreachable};
-use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, Inst, InstData, IntCC, OverflowOp, Type, UnaryOp, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, Inst, InstData, IntCC, OverflowOp, StackSlot, Type, UnaryOp, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 
@@ -793,7 +793,7 @@ impl Facts {
             }
         }
         if let Some((slot, off)) = Self::stack_base_offset(body, cur) {
-            let sz = body.slots[slot as usize].size;
+            let sz = body.slots[StackSlot::new(slot as usize)].size;
             return sz > 0 && off >= 0 && (off as u128) <= u128::from(sz);
         }
         if let Some(InstData::Binary {
@@ -803,7 +803,7 @@ impl Facts {
         {
             for (base_cand, off_cand) in [(x, y), (y, x)] {
                 if let Some((slot, base_off)) = Self::stack_base_offset(body, base_cand) {
-                    let sz = body.slots[slot as usize].size;
+                    let sz = body.slots[StackSlot::new(slot as usize)].size;
                     if sz > 0 && base_off >= 0 {
                         let r = self.eval_range(body, off_cand, 0);
                         if r.is_valid()
@@ -1695,6 +1695,16 @@ impl Facts {
             .iter()
             .any(|fact| (fact.a == value && fact.cond == wanted) || (fact.b == value && fact.cond == reversed))
     }
+
+    fn truth(&self, body: &Body, cond: Value) -> Option<bool> {
+        self.flag(cond)
+            .or_else(|| self.is_nonzero(cond).then_some(true))
+            .or_else(|| self.exact_const(body, cond).map(|v| v != 0))
+            .or_else(|| {
+                let range = self.eval_range(body, cond, 0);
+                (!armed(Canary::CondIgnoresNonzeroRange) && range.is_valid() && range.lo > 0).then_some(true)
+            })
+    }
 }
 
 fn eval_bool_fact(body: &Body, facts: &Facts, value: Value, depth: u8) -> Option<bool> {
@@ -1782,8 +1792,8 @@ fn learn_depth(body: &Body, facts: &mut Facts, cond: Value, truth: bool, depth: 
         facts.narrow(body, cond, Range { lo: 0, hi: 0 });
     }
     if !truth
-        && let ValueDef::Result(ovf_inst, 1) = body.values[cond.index()].def
-        && let InstData::Overflow { op, args } = body.insts[ovf_inst.index()]
+        && let ValueDef::Result(ovf_inst, 1) = body.values[cond].def
+        && let InstData::Overflow { op, args } = body.insts[ovf_inst]
     {
         let res = body.inst_results(ovf_inst)[0];
         let ty = body.value_type(res);
@@ -2190,12 +2200,12 @@ fn learn_depth(body: &Body, facts: &mut Facts, cond: Value, truth: bool, depth: 
 }
 
 fn edge_fact(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, bool)> {
-    if cfg.edges_in[block.index()] != 1 {
+    if cfg.edges_in[block] != 1 {
         return None;
     }
     let pred = cfg.preds(block)[0];
     let term = body.terminator(pred)?;
-    match body.insts[term.index()] {
+    match body.insts[term] {
         InstData::Brif {
             cond,
             then_dest,
@@ -2213,15 +2223,15 @@ fn edge_fact(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, bool)> {
 }
 
 fn switch_edge_fact(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, u128)> {
-    if cfg.edges_in[block.index()] != 1 {
+    if cfg.edges_in[block] != 1 {
         return None;
     }
     let pred = cfg.preds(block)[0];
     let term = body.terminator(pred)?;
-    let InstData::Switch { arg, table } = body.insts[term.index()] else {
+    let InstData::Switch { arg, table } = body.insts[term] else {
         return None;
     };
-    let data = &body.jump_tables[table.index()];
+    let data = &body.jump_tables[table];
     if body.block_call(data.default).block == block {
         return None;
     }
@@ -2238,15 +2248,15 @@ fn switch_edge_fact(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, u128
 }
 
 fn switch_default_edge(body: &Body, cfg: &Cfg, block: Block) -> Option<(Value, nanorust_ir::JumpTable)> {
-    if cfg.edges_in[block.index()] != 1 {
+    if cfg.edges_in[block] != 1 {
         return None;
     }
     let pred = cfg.preds(block)[0];
     let term = body.terminator(pred)?;
-    let InstData::Switch { arg, table } = body.insts[term.index()] else {
+    let InstData::Switch { arg, table } = body.insts[term] else {
         return None;
     };
-    let data = &body.jump_tables[table.index()];
+    let data = &body.jump_tables[table];
     if body.block_call(data.default).block != block {
         return None;
     }
@@ -2307,7 +2317,7 @@ fn learn_inc_one_bounds(body: &Body, facts: &mut Facts, base: Value, res: Value)
 
 fn unique_edge(body: &Body, from: Block, to: Block) -> Option<nanorust_ir::BlockCall> {
     let term = body.terminator(from)?;
-    if matches!(body.insts[term.index()], InstData::Invoke { .. }) {
+    if matches!(body.insts[term], InstData::Invoke { .. }) {
         return None;
     }
     let mut found = None;
@@ -2322,8 +2332,8 @@ fn unique_edge(body: &Body, from: Block, to: Block) -> Option<nanorust_ir::Block
 }
 
 fn iv_add_step(body: &Body, iv: Value, next: Value) -> Option<u128> {
-    match body.values[next.index()].def {
-        ValueDef::Result(inst, 0) => match body.insts[inst.index()] {
+    match body.values[next].def {
+        ValueDef::Result(inst, 0) => match body.insts[inst] {
             InstData::Binary {
                 op: BinaryOp::Iadd,
                 args: [a, b],
@@ -2347,8 +2357,8 @@ fn iv_add_step(body: &Body, iv: Value, next: Value) -> Option<u128> {
 }
 
 fn is_iv_sub_one(body: &Body, iv: Value, next: Value, mask: u128) -> bool {
-    match body.values[next.index()].def {
-        ValueDef::Result(inst, 0) => match body.insts[inst.index()] {
+    match body.values[next].def {
+        ValueDef::Result(inst, 0) => match body.insts[inst] {
             InstData::Binary {
                 op: BinaryOp::Isub,
                 args: [a, b],
@@ -2371,7 +2381,7 @@ fn is_nonzero_branch(body: &Body, from: Block, to: Block, v: Value) -> bool {
         cond,
         then_dest,
         else_dest,
-    } = body.insts[term.index()]
+    } = body.insts[term]
     else {
         return false;
     };
@@ -2418,7 +2428,7 @@ fn is_nonzero_header_guard(body: &Body, cfg: &Cfg, header: Block, latch: Block, 
     let Some(term) = body.terminator(header) else {
         return false;
     };
-    let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] else {
+    let InstData::Brif { then_dest, else_dest, .. } = body.insts[term] else {
         return false;
     };
     let tb = body.block_call(then_dest).block;
@@ -2430,7 +2440,7 @@ fn branch_upper_bound(body: &Body, cfg: &Cfg, facts: &Facts, from: Block, to: Bl
     let mut src = from;
     let mut dst = to;
     let term = body.terminator(src)?;
-    if matches!(body.insts[term.index()], InstData::Jump { .. }) && cfg.edges_in[src.index()] == 1 {
+    if matches!(body.insts[term], InstData::Jump { .. }) && cfg.edges_in[src] == 1 {
         dst = src;
         src = cfg.preds(src)[0];
     }
@@ -2439,7 +2449,7 @@ fn branch_upper_bound(body: &Body, cfg: &Cfg, facts: &Facts, from: Block, to: Bl
         cond,
         then_dest,
         else_dest,
-    } = body.insts[term.index()]
+    } = body.insts[term]
     else {
         return None;
     };
@@ -2506,7 +2516,7 @@ fn edge_icmps(body: &Body, cfg: &Cfg, from: Block, to: Block) -> Vec<(Value, Val
     let Some(term) = body.terminator(src) else {
         return out;
     };
-    if matches!(body.insts[term.index()], InstData::Jump { .. }) && cfg.edges_in[src.index()] == 1 {
+    if matches!(body.insts[term], InstData::Jump { .. }) && cfg.edges_in[src] == 1 {
         dst = src;
         src = cfg.preds(src)[0];
     }
@@ -2517,7 +2527,7 @@ fn edge_icmps(body: &Body, cfg: &Cfg, from: Block, to: Block) -> Vec<(Value, Val
         cond,
         then_dest,
         else_dest,
-    } = body.insts[term.index()]
+    } = body.insts[term]
     else {
         return out;
     };
@@ -2535,10 +2545,10 @@ fn edge_icmp(body: &Body, cfg: &Cfg, from: Block, to: Block) -> Option<(Value, V
 }
 
 fn value_dominates(body: &Body, cfg: &Cfg, inst_block: &[u32], val: Value, block: Block) -> bool {
-    match body.values[val.index()].def {
+    match body.values[val].def {
         ValueDef::Param(b, _) => b != block && cfg.dominates(b, block),
         ValueDef::Result(inst, _) => {
-            if matches!(body.insts[inst.index()], InstData::Iconst { .. }) {
+            if matches!(body.insts[inst], InstData::Iconst { .. }) {
                 return true;
             }
             let b = inst_block.get(inst.index()).copied().unwrap_or(u32::MAX);
@@ -2607,7 +2617,7 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
     if block == body.entry() {
         return;
     }
-    let params = &body.blocks[block.index()].params;
+    let params = &body.blocks[block].params;
     if params.is_empty() {
         return;
     }
@@ -3038,13 +3048,13 @@ fn rewrite_select_list(body: &mut Body, facts: &Facts, repl: &Repl, range: std::
 }
 
 fn rewrite_select_call(body: &mut Body, facts: &Facts, repl: &Repl, call: BlockCall) -> bool {
-    let range = body.block_calls[call.index()].args.range();
+    let range = body.block_calls[call].args.range();
     rewrite_select_list(body, facts, repl, range)
 }
 
 fn rewrite_inst_selects(body: &mut Body, inst: Inst, facts: &Facts, repl: &Repl) -> bool {
     let mut updated = false;
-    let mut data = body.insts[inst.index()];
+    let mut data = body.insts[inst];
     Body::map_direct_args(&mut data, |value| {
         let next = resolve_known_select(body, facts, repl, value);
         if next != value {
@@ -3053,7 +3063,7 @@ fn rewrite_inst_selects(body: &mut Body, inst: Inst, facts: &Facts, repl: &Repl)
         next
     });
     if updated {
-        body.insts[inst.index()] = data;
+        body.insts[inst] = data;
     }
     match data {
         InstData::Call { args, .. } | InstData::TailCall { args, .. } | InstData::Return { args } => {
@@ -3077,12 +3087,12 @@ fn rewrite_inst_selects(body: &mut Body, inst: Inst, facts: &Facts, repl: &Repl)
             updated |= rewrite_select_call(body, facts, repl, cleanup);
         }
         InstData::Switch { table, .. } => {
-            let count = body.jump_tables[table.index()].cases.len();
+            let count = body.jump_tables[table].cases.len();
             for index in 0..count {
-                let call = body.jump_tables[table.index()].cases[index].1;
+                let call = body.jump_tables[table].cases[index].1;
                 updated |= rewrite_select_call(body, facts, repl, call);
             }
-            let default = body.jump_tables[table.index()].default;
+            let default = body.jump_tables[table].default;
             updated |= rewrite_select_call(body, facts, repl, default);
         }
         _ => {}
@@ -3130,7 +3140,7 @@ fn simplify_brif_select_args(body: &mut Body, repl: &Repl, cond: Value, dest: Bl
 }
 
 fn learn_merge_facts(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut Facts, block: Block) {
-    if block == body.entry() || cfg.edges_in[block.index()] != 2 {
+    if block == body.entry() || cfg.edges_in[block] != 2 {
         return;
     }
     let preds = cfg.preds(block);
@@ -3144,7 +3154,7 @@ fn learn_merge_facts(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut Facts, blo
     let a1 = body.block_call_args(c1);
     let cmp0 = edge_icmp(body, cfg, preds[0], block);
     let cmp1 = edge_icmp(body, cfg, preds[1], block);
-    for (idx, &param) in body.blocks[block.index()].params.iter().enumerate() {
+    for (idx, &param) in body.blocks[block].params.iter().enumerate() {
         let ty = body.value_type(param);
         if !ty.is_int() || ty == Type::Ptr {
             continue;
@@ -3258,7 +3268,7 @@ fn collect_latch_path_guards(
             cond,
             then_dest,
             else_dest,
-        } = body.insts[term.index()]
+        } = body.insts[term]
         && then_dest != else_dest
     {
         if call == then_dest {
@@ -3270,7 +3280,7 @@ fn collect_latch_path_guards(
     }
     let mut cur = from;
     for _ in 0..4 {
-        if cur == header || cfg.edges_in[cur.index()] != 1 {
+        if cur == header || cfg.edges_in[cur] != 1 {
             break;
         }
         let pred = cfg.preds(cur)[0];
@@ -3279,7 +3289,7 @@ fn collect_latch_path_guards(
                 cond,
                 then_dest,
                 else_dest,
-            } = body.insts[term.index()]
+            } = body.insts[term]
         {
             let tb = body.block_call(then_dest).block;
             let eb = body.block_call(else_dest).block;
@@ -3351,7 +3361,7 @@ fn guards_nonzero(body: &Body, repl: &Repl, cmps: &[(Value, Value, IntCC)], nz: 
 }
 
 fn learn_multi_latch_iv_ranges(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut Facts, block: Block) {
-    if body.blocks[block.index()].params.is_empty() {
+    if body.blocks[block].params.is_empty() {
         return;
     }
     let mut entries: Vec<BlockCall> = Vec::new();
@@ -3384,7 +3394,7 @@ fn learn_multi_latch_iv_ranges(body: &Body, cfg: &Cfg, repl: &Repl, facts: &mut 
             (cmps, nz)
         })
         .collect();
-    for (idx, &iv) in body.blocks[block.index()].params.iter().enumerate() {
+    for (idx, &iv) in body.blocks[block].params.iter().enumerate() {
         let ty = body.value_type(iv);
         if !ty.is_int() || ty == Type::Ptr {
             continue;
@@ -3461,11 +3471,11 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
     if block == body.entry() {
         return;
     }
-    if cfg.edges_in[block.index()] > 2 {
+    if cfg.edges_in[block] > 2 {
         learn_multi_latch_iv_ranges(body, cfg, repl, facts, block);
         return;
     }
-    if cfg.edges_in[block.index()] != 2 {
+    if cfg.edges_in[block] != 2 {
         return;
     }
     let preds = cfg.preds(block);
@@ -3482,7 +3492,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
     };
     let pre_args = body.block_call_args(pre_call);
     let latch_args = body.block_call_args(latch_call);
-    for (idx, &iv) in body.blocks[block.index()].params.iter().enumerate() {
+    for (idx, &iv) in body.blocks[block].params.iter().enumerate() {
         let ty = body.value_type(iv);
         if !ty.is_int() || ty == Type::Ptr {
             continue;
@@ -3572,7 +3582,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
                 cond: lcond,
                 then_dest,
                 else_dest,
-            } = body.insts[latch_term.index()]
+            } = body.insts[latch_term]
         {
             let tb = body.block_call(then_dest).block;
             let eb = body.block_call(else_dest).block;
@@ -3614,7 +3624,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
                         && k <= mask
                     {
                         let bound = body.resolve(rhs);
-                        let bound_dom = match body.values[bound.index()].def {
+                        let bound_dom = match body.values[bound].def {
                             ValueDef::Param(b, _) => b != block && cfg.dominates(b, block),
                             ValueDef::Result(i, _) => {
                                 let b = inst_block.get(i.index()).copied().unwrap_or(u32::MAX);
@@ -3634,7 +3644,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
                                 cond: pcond,
                                 then_dest: ptd,
                                 else_dest: ped,
-                            } = body.insts[pre_term.index()]
+                            } = body.insts[pre_term]
                         {
                             let ptb = body.block_call(ptd).block;
                             let peb = body.block_call(ped).block;
@@ -3684,7 +3694,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
             }
         }
         if let Some(term) = body.terminator(block)
-            && let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()]
+            && let InstData::Brif { then_dest, else_dest, .. } = body.insts[term]
         {
             let tb = body.block_call(then_dest).block;
             let eb = body.block_call(else_dest).block;
@@ -3720,7 +3730,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
                     }
                 }
                 if step == 1
-                    && let InstData::Brif { cond: br_cond, .. } = body.insts[term.index()]
+                    && let InstData::Brif { cond: br_cond, .. } = body.insts[term]
                     && let Some(InstData::Icmp { cond: cc, args }) = def_data(body, repl.get(br_cond))
                 {
                     let enter_cc = if entry == tb { cc } else { invert_cond(cc) };
@@ -3733,7 +3743,7 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
                     };
                     if let Some((norm_cc, raw_bound)) = pair {
                         let bound = body.resolve(raw_bound);
-                        let bound_dom = match body.values[bound.index()].def {
+                        let bound_dom = match body.values[bound].def {
                             ValueDef::Param(b, _) => b != block && cfg.dominates(b, block),
                             ValueDef::Result(i, _) => {
                                 let b = inst_block.get(i.index()).copied().unwrap_or(u32::MAX);
@@ -3936,20 +3946,20 @@ fn learn_phi_static_ranges(
     block: Block,
     incoming_calls: &mut Vec<BlockCall>,
 ) {
-    if block == body.entry() || body.blocks[block.index()].catch || body.blocks[block.index()].params.is_empty() {
+    if block == body.entry() || body.blocks[block].catch || body.blocks[block].params.is_empty() {
         return;
     }
     let preds = cfg.preds(block);
     if preds.len() < 2 || preds.len() > 16 {
         return;
     }
-    let n_params = body.blocks[block.index()].params.len();
+    let n_params = body.blocks[block].params.len();
     incoming_calls.clear();
     for &pred in preds {
         let Some(term) = body.terminator(pred) else { return };
         let mut bad = false;
         crate::cfg::for_each_successor(body, term, |call| {
-            if body.block_calls[call.index()].block == block {
+            if body.block_calls[call].block == block {
                 if body.block_call_args(call).len() != n_params {
                     bad = true;
                 } else {
@@ -3964,7 +3974,7 @@ fn learn_phi_static_ranges(
     if incoming_calls.len() < 2 {
         return;
     }
-    for (idx, &param) in body.blocks[block.index()].params.iter().enumerate() {
+    for (idx, &param) in body.blocks[block].params.iter().enumerate() {
         let ty = body.value_type(param);
         if !ty.is_int() || ty == Type::Ptr {
             continue;
@@ -4046,7 +4056,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
         st.inst_block.clear();
         st.inst_block.resize(body.insts.len(), u32::MAX);
         for &b in &body.layout {
-            for &i in &body.blocks[b.index()].insts {
+            for &i in &body.blocks[b].insts {
                 st.inst_block[i.index()] = b.0;
             }
         }
@@ -4157,7 +4167,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                 let arg = repl.get(arg);
                 let r = facts.eval_range(body, arg, 0);
                 if r.is_valid() && r.hi - r.lo < 64 {
-                    let cases = &body.jump_tables[table.index()].cases;
+                    let cases = &body.jump_tables[table].cases;
                     let mut new_lo: Option<u128> = None;
                     let mut new_hi: u128 = 0;
                     for k in r.lo..=r.hi {
@@ -4180,7 +4190,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
             learn_common_edge_facts(body, &cfg, inst_block, &repl, facts, block);
             learn_loop_iv_ranges(body, &cfg, inst_block, &repl, facts, block);
             learn_phi_static_ranges(body, &cfg, inst_block, &repl, facts, block, phi_calls);
-            let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+            let mut out = std::mem::take(&mut body.blocks[block].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
             out.clear();
@@ -4189,7 +4199,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                 if rewrite_inst_selects(body, inst, facts, &repl) {
                     changed = true;
                 }
-                match body.insts[inst.index()] {
+                match body.insts[inst] {
                     InstData::StackAddr { .. } | InstData::DataAddr { .. } | InstData::FuncAddr { .. } => {
                         facts.mark_nonzero(body.inst_results(inst)[0]);
                     }
@@ -4210,7 +4220,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                             && fits_imm32(val_ty, k)
                         {
                             args[0] = iconst(body, &mut out, val_ty, k);
-                            body.insts[inst.index()] = InstData::Store { args, offset, flags };
+                            body.insts[inst] = InstData::Store { args, offset, flags };
                             changed = true;
                         }
                     }
@@ -4219,7 +4229,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                             && let Some(k) = facts.exact_const(body, args[2])
                         {
                             args[2] = iconst(body, &mut out, body.value_type(args[2]), k);
-                            body.insts[inst.index()] = InstData::Memcpy { args };
+                            body.insts[inst] = InstData::Memcpy { args };
                             changed = true;
                         }
                     }
@@ -4228,7 +4238,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                             && let Some(k) = facts.exact_const(body, args[2])
                         {
                             args[2] = iconst(body, &mut out, body.value_type(args[2]), k);
-                            body.insts[inst.index()] = InstData::Memmove { args };
+                            body.insts[inst] = InstData::Memmove { args };
                             changed = true;
                         }
                     }
@@ -4247,7 +4257,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                             updated = true;
                         }
                         if updated {
-                            body.insts[inst.index()] = InstData::Memset { args };
+                            body.insts[inst] = InstData::Memset { args };
                             changed = true;
                         }
                     }
@@ -4578,7 +4588,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                         let (sc, inv) = simplify_truthy_cond(body, facts, &repl, args[0]);
                         if sc != args[0] || inv {
                             args = if inv { [sc, args[2], args[1]] } else { [sc, args[1], args[2]] };
-                            body.insts[inst.index()] = InstData::Select { args };
+                            body.insts[inst] = InstData::Select { args };
                             changed = true;
                         }
                         if let Some(InstData::Select { args: inner }) = def_data(body, args[1])
@@ -4592,7 +4602,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                                 continue;
                             }
                             args[1] = it;
-                            body.insts[inst.index()] = InstData::Select { args };
+                            body.insts[inst] = InstData::Select { args };
                             changed = true;
                         }
                         if let Some(InstData::Select { args: inner }) = def_data(body, args[2])
@@ -4606,13 +4616,10 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                                 continue;
                             }
                             args[2] = iff;
-                            body.insts[inst.index()] = InstData::Select { args };
+                            body.insts[inst] = InstData::Select { args };
                             changed = true;
                         }
-                        let truth = facts
-                            .flag(args[0])
-                            .or_else(|| facts.is_nonzero(args[0]).then_some(true))
-                            .or_else(|| facts.exact_const(body, args[0]).map(|v| v != 0));
+                        let truth = facts.truth(body, args[0]);
                         if let Some(truth) = truth {
                             repl.set(body.inst_results(inst)[0], if truth { args[1] } else { args[2] });
                             changed = true;
@@ -4689,27 +4696,27 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                                     }
                                     if same {
                                         let zero = iconst(body, &mut out, sc_ty, 0);
-                                        body.insts[inst.index()] = InstData::Icmp {
+                                        body.insts[inst] = InstData::Icmp {
                                             cond: IntCC::Ne,
                                             args: [sc, zero],
                                         };
                                         changed = true;
                                     } else if sc_bool && let Some(InstData::Icmp { cond: icc, args: iargs }) = def_data(body, sc) {
-                                        body.insts[inst.index()] = InstData::Icmp {
+                                        body.insts[inst] = InstData::Icmp {
                                             cond: crate::fold::invert_cond(icc),
                                             args: [repl.get(iargs[0]), repl.get(iargs[1])],
                                         };
                                         changed = true;
                                     } else if sc_bool {
                                         let one = iconst(body, &mut out, Type::I8, 1);
-                                        body.insts[inst.index()] = InstData::Binary {
+                                        body.insts[inst] = InstData::Binary {
                                             op: BinaryOp::Bxor,
                                             args: [sc, one],
                                         };
                                         changed = true;
                                     } else {
                                         let zero = iconst(body, &mut out, sc_ty, 0);
-                                        body.insts[inst.index()] = InstData::Icmp {
+                                        body.insts[inst] = InstData::Icmp {
                                             cond: IntCC::Eq,
                                             args: [sc, zero],
                                         };
@@ -4730,21 +4737,18 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                             if inv {
                                 std::mem::swap(&mut then_dest, &mut else_dest);
                             }
-                            body.insts[inst.index()] = InstData::Brif {
+                            body.insts[inst] = InstData::Brif {
                                 cond,
                                 then_dest,
                                 else_dest,
                             };
                             changed = true;
                         }
-                        let truth = facts
-                            .flag(cond)
-                            .or_else(|| facts.is_nonzero(cond).then_some(true))
-                            .or_else(|| facts.exact_const(body, cond).map(|v| v != 0));
+                        let truth = facts.truth(body, cond);
                         if let Some(truth) = truth {
                             let truth = if armed(Canary::OptCond) { !truth } else { truth };
                             let dest = if truth { then_dest } else { else_dest };
-                            body.insts[inst.index()] = InstData::Jump { dest };
+                            body.insts[inst] = InstData::Jump { dest };
                             changed = true;
                         } else {
                             if simplify_brif_select_args(body, &repl, cond, then_dest, true) {
@@ -4776,7 +4780,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                             } else if op == CastOp::Sext {
                                 let ra = facts.eval_range(body, arg, 0);
                                 if ra.is_valid() && ra.hi <= (from.mask() >> 1) {
-                                    body.insts[inst.index()] = InstData::Cast { op: CastOp::Zext, to, arg };
+                                    body.insts[inst] = InstData::Cast { op: CastOp::Zext, to, arg };
                                     changed = true;
                                 }
                             }
@@ -4789,26 +4793,26 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                             && fits_imm32(from, v)
                         {
                             let c = iconst(body, &mut out, from, v);
-                            body.insts[inst.index()] = InstData::Cast { op, to, arg: c };
+                            body.insts[inst] = InstData::Cast { op, to, arg: c };
                             changed = true;
                         }
                     }
                     InstData::Switch { arg, table } => {
                         if let Some(key) = facts.exact_const(body, arg) {
-                            let data = &body.jump_tables[table.index()];
+                            let data = &body.jump_tables[table];
                             let dest = match data.cases.binary_search_by_key(&key, |case| case.0) {
                                 Ok(index) => data.cases[index].1,
                                 Err(_) => data.default,
                             };
-                            body.insts[inst.index()] = InstData::Jump { dest };
+                            body.insts[inst] = InstData::Jump { dest };
                             changed = true;
                         } else {
                             let r = facts.eval_range(body, arg, 0);
                             if r.is_valid() {
-                                let data = &body.jump_tables[table.index()];
+                                let data = &body.jump_tables[table];
                                 let any_in_range = data.cases.iter().any(|&(k, _)| k >= r.lo && k <= r.hi);
                                 if !any_in_range {
-                                    body.insts[inst.index()] = InstData::Jump { dest: data.default };
+                                    body.insts[inst] = InstData::Jump { dest: data.default };
                                     changed = true;
                                 } else if r.hi - r.lo < 64 {
                                     let lookup = |val: u128| match data.cases.binary_search_by_key(&val, |case| case.0) {
@@ -4824,14 +4828,14 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                                         }
                                     }
                                     if all_same {
-                                        body.insts[inst.index()] = InstData::Jump { dest: first };
+                                        body.insts[inst] = InstData::Jump { dest: first };
                                         changed = true;
                                     }
                                 }
                             }
-                            if matches!(body.insts[inst.index()], InstData::Switch { .. }) {
+                            if matches!(body.insts[inst], InstData::Switch { .. }) {
                                 let (mut default_dest, mut feasible, orig_len) = {
-                                    let data = &body.jump_tables[table.index()];
+                                    let data = &body.jump_tables[table];
                                     let mut keep = Vec::with_capacity(data.cases.len());
                                     for &(k, dest) in &data.cases {
                                         let in_r = !r.is_valid() || (k >= r.lo && k <= r.hi);
@@ -4858,7 +4862,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                                 }
                                 if default_dead || feasible.len() < orig_len {
                                     if feasible.is_empty() {
-                                        body.insts[inst.index()] = InstData::Jump { dest: default_dest };
+                                        body.insts[inst] = InstData::Jump { dest: default_dest };
                                         changed = true;
                                     } else if feasible.len() == 1 {
                                         let (k, case_dest) = feasible[0];
@@ -4873,7 +4877,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                                         );
                                         let cmp_val = body.inst_results(cmp_inst)[0];
                                         out.push(cmp_inst);
-                                        body.insts[inst.index()] = InstData::Brif {
+                                        body.insts[inst] = InstData::Brif {
                                             cond: cmp_val,
                                             then_dest: case_dest,
                                             else_dest: default_dest,
@@ -4881,7 +4885,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                                         changed = true;
                                     } else {
                                         let new_table = body.make_jump_table(feasible, default_dest);
-                                        body.insts[inst.index()] = InstData::Switch { arg, table: new_table };
+                                        body.insts[inst] = InstData::Switch { arg, table: new_table };
                                         changed = true;
                                     }
                                 }
@@ -4944,7 +4948,7 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                 }
                 out.push(inst);
             }
-            body.blocks[block.index()].insts = out;
+            body.blocks[block].insts = out;
             stack.push((block, true));
             for child in cfg.children(block).iter().rev() {
                 stack.push((*child, false));

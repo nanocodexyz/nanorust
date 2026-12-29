@@ -27,6 +27,8 @@ pub struct Repo {
     pub siblings: Vec<Sibling>,
     pub needs: Vec<String>,
     pub runs: Vec<Vec<String>>,
+    pub benches: Vec<Vec<String>>,
+    pub env: Vec<(String, String)>,
 }
 
 fn is_commit(text: &str) -> bool {
@@ -79,6 +81,8 @@ fn repo(number: usize, line: &str) -> Fallible<Repo> {
         siblings: Vec::new(),
         needs: Vec::new(),
         runs: Vec::new(),
+        benches: Vec::new(),
+        env: Vec::new(),
     };
     for field in fields {
         let Some((key, value)) = field.split_once('=') else {
@@ -101,6 +105,20 @@ fn repo(number: usize, line: &str) -> Fallible<Repo> {
             "sibling" => repo.siblings.push(sibling(value)?),
             "needs" => repo.needs = args(value),
             "run" => repo.runs.push(args(value)),
+            "bench" => repo.benches.push(args(value)),
+            "env" => {
+                let Some((name, setting)) = value.split_once('=') else {
+                    return Err(format!("line {number}: env {value:?} is not NAME=VALUE"));
+                };
+                if name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+                {
+                    return Err(format!("line {number}: env name {name:?} is not an upper-case variable name"));
+                }
+                repo.env.push((name.to_string(), setting.to_string()));
+            }
             _ => return Err(format!("line {number}: unknown field {key:?}")),
         }
     }

@@ -1,0 +1,35 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%t.nir" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <_store_word>:
+; CHECK: add [[BASE:x[0-9]+]], x{{[0-9]+}}, x{{[0-9]+}}, lsl #5
+; CHECK-NEXT: stp x{{[0-9]+}}, xzr, {{\[}}[[BASE]]{{\]}}
+; CHECK-NEXT: stp xzr, xzr, {{\[}}[[BASE]], #0x10{{\]}}
+; CHECK-NOT: str
+; CHECK: ret
+func f0 "store_word" export default c (ptr, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64):
+    v3 = bitcast.ptr v1
+    v4 = iconst.ptr 5
+    v5 = ishl.ptr v3, v4
+    v6 = iadd.ptr v0, v5
+    v7 = iconst.i64 0
+    store v2, [v6 + 0] align 8
+    store v7, [v6 + 8] align 8
+    store v7, [v6 + 16] align 8
+    store v7, [v6 + 24] align 8
+    return
+}
+
+; CHECK-LABEL: <_load_indexed>:
+; CHECK: ldr x0, [x{{[0-9]+}}, x{{[0-9]+}}, lsl #3]
+func f1 "load_indexed" export default c (ptr, i64) -> (i64) {
+block0(v0: ptr, v1: i64):
+    v2 = bitcast.ptr v1
+    v3 = iconst.ptr 3
+    v4 = ishl.ptr v2, v3
+    v5 = iadd.ptr v0, v4
+    v6 = load.i64 [v5 + 0] align 8
+    return v6
+}

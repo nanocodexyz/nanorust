@@ -1,0 +1,32 @@
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.o"
+; RUN: %llvm-objdump --syms --disassemble --reloc --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK: w F __TEXT,__text .hidden ___nanorust_kernel_u256_div_rem
+; CHECK: g F __TEXT,__text _divrem
+
+; CHECK-LABEL: <_divrem>:
+; CHECK: mov x7, {{x[0-9]+}}
+; CHECK-NEXT: bl
+; CHECK-NEXT: ARM64_RELOC_BRANCH26 ___nanorust_kernel_u256_div_rem
+; CHECK-NEXT: ldr [[OUT:x[0-9]+]], [sp]
+; CHECK-NEXT: stp x0, x1, [[[OUT]]]
+; CHECK-NEXT: stp x2, x3, [[[OUT]], #0x10]
+; CHECK-NEXT: stp x4, x5, [[[OUT]], #0x20]
+; CHECK-NEXT: stp x6, x7, [[[OUT]], #0x30]
+func f0 "divrem" export default c (ptr, i64, i64, i64, i64, i64, i64, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64):
+    v9, v10, v11, v12, v13, v14, v15, v16 = kernel.u256.div_rem v1, v2, v3, v4, v5, v6, v7, v8
+    store v9, [v0 + 0] align 8
+    store v10, [v0 + 8] align 8
+    store v11, [v0 + 16] align 8
+    store v12, [v0 + 24] align 8
+    store v13, [v0 + 32] align 8
+    store v14, [v0 + 40] align 8
+    store v15, [v0 + 48] align 8
+    store v16, [v0 + 56] align 8
+    return
+}
+
+; CHECK-LABEL: <___nanorust_kernel_u256_div_rem>:
+; CHECK: udiv
+; CHECK: umulh

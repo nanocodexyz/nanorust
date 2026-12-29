@@ -1,0 +1,101 @@
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <_add192>:
+; CHECK-NEXT: adds x9, x0, x3
+; CHECK-NEXT: adcs x10, x1, x4
+; CHECK-NEXT: adc x11, x2, x5
+; CHECK-LABEL: <_sub192>:
+; CHECK-NEXT: subs x9, x0, x3
+; CHECK-NEXT: sbcs x10, x1, x4
+; CHECK-NEXT: sbc x11, x2, x5
+; CHECK-LABEL: <_add192_clobber>:
+; CHECK: adds x9, x0, x3
+; CHECK-NEXT: cset w[[ADD_CARRY:[0-9]+]], hs
+; CHECK: csel
+; CHECK-NEXT: cmp w[[ADD_CARRY]], #0x1
+; CHECK-NEXT: adcs
+; CHECK-NEXT: adc
+; CHECK-LABEL: <_sub192_clobber>:
+; CHECK: subs x9, x0, x3
+; CHECK-NEXT: cset w[[SUB_BORROW:[0-9]+]], lo
+; CHECK: csel
+; CHECK-NEXT: cmp wzr, w[[SUB_BORROW]]
+; CHECK-NEXT: sbcs
+; CHECK-NEXT: sbc
+func f0 "add192" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = uadd_overflow.i64 v0, v3
+    v8, v9 = uadd_overflow.i64 v1, v4
+    v10 = zext.i64 v7
+    v11, v12 = uadd_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = iadd.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = iadd.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+func f1 "sub192" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = usub_overflow.i64 v0, v3
+    v8, v9 = usub_overflow.i64 v1, v4
+    v10 = zext.i64 v7
+    v11, v12 = usub_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = isub.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = isub.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+func f2 "add192_clobber" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = uadd_overflow.i64 v0, v3
+    v30 = icmp ult v1, v5
+    v31 = select.i64 v30, v5, v1
+    v8, v9 = uadd_overflow.i64 v31, v4
+    v10 = zext.i64 v7
+    v11, v12 = uadd_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = iadd.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = iadd.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+func f3 "sub192_clobber" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = usub_overflow.i64 v0, v3
+    v30 = icmp ult v1, v5
+    v31 = select.i64 v30, v5, v1
+    v8, v9 = usub_overflow.i64 v31, v4
+    v10 = zext.i64 v7
+    v11, v12 = usub_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = isub.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = isub.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}

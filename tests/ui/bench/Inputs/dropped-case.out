@@ -1,0 +1,3 @@
+bench repo=evm2 profile=bench spec="all" case="evm/b" compiler=llvm ns=100.0 vs_llvm=1.000x
+bench repo=evm2 profile=bench spec="all" case="evm/b" compiler=nanorust ns=100.0 vs_llvm=1.000x
+bench_geomean repo=evm2 profile=bench spec="all" compiler=nanorust cases=1 vs_llvm=1.000x worst=1.000x target_1_10x=true

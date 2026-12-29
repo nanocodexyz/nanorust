@@ -3,11 +3,14 @@ use crate::ir::native;
 use crate::toolchain::run_command;
 use crate::{Stats, Violation};
 use nanorust_backend::OptLevel;
-use nanorust_ir::{Module, parse_module, print_module, verify_module};
+use nanorust_ir::{Kernel, Module, Type, parse_module, print_module, verify_module};
 use nanorust_object::Target;
 use nanorust_sim_core::Check;
 use std::process::Command;
 use std::time::Duration;
+
+const KERNEL_TAKEN: u64 = 0x5a;
+const KERNEL_NOT_TAKEN: u64 = 0xa5;
 
 fn native_violation(seed: u64, kind: &str, detail: String, module: &Module) -> Violation {
     Violation {
@@ -375,7 +378,7 @@ pub fn check_invoke_unwind_live_values(seed: u64, settings: &crate::programs::Se
     for (case_module, case_args, case_norm, case_catch, opt) in cases {
         std::fs::write(&harness_path, unwind_harness_c(case_args))
             .map_err(|error| native_violation(seed, "HarnessWriteFailed", error.to_string(), case_module))?;
-        let object = native::compile_for(case_module, Target::X86_64Linux, opt).map_err(|error| {
+        let object = native::compile_for(case_module, native::host(), opt).map_err(|error| {
             let detail = match error {
                 native::NativeError::Unsupported(what) | native::NativeError::Failed(what) => what,
             };
@@ -842,6 +845,687 @@ pub fn check_debug_non_rpo_liveness(seed: u64, settings: &crate::programs::Setti
         other => Err(native_violation(
             seed,
             "DebugNonRpoLivenessFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+pub const CARRY_CHAIN_MODULE: &str = r#"func f0 "add192" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = uadd_overflow.i64 v0, v3
+    v8, v9 = uadd_overflow.i64 v1, v4
+    v10 = zext.i64 v7
+    v11, v12 = uadd_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = iadd.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = iadd.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+func f1 "sub192" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = usub_overflow.i64 v0, v3
+    v8, v9 = usub_overflow.i64 v1, v4
+    v10 = zext.i64 v7
+    v11, v12 = usub_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = isub.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = isub.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+func f2 "add192_clobber" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = uadd_overflow.i64 v0, v3
+    v30 = icmp ult v1, v5
+    v31 = select.i64 v30, v5, v1
+    v8, v9 = uadd_overflow.i64 v31, v4
+    v10 = zext.i64 v7
+    v11, v12 = uadd_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = iadd.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = iadd.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+func f3 "sub192_clobber" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6, v7 = usub_overflow.i64 v0, v3
+    v30 = icmp ult v1, v5
+    v31 = select.i64 v30, v5, v1
+    v8, v9 = usub_overflow.i64 v31, v4
+    v10 = zext.i64 v7
+    v11, v12 = usub_overflow.i64 v8, v10
+    v13 = bor.i8 v9, v12
+    v14 = isub.i64 v2, v5
+    v15 = zext.i64 v13
+    v16 = isub.i64 v14, v15
+    v17 = iconst.i64 3
+    v18 = imul.i64 v11, v17
+    v19 = iconst.i64 5
+    v20 = imul.i64 v16, v19
+    v21 = bxor.i64 v6, v18
+    v22 = bxor.i64 v21, v20
+    return v22
+}
+"#;
+
+pub fn check_carry_chains(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(CARRY_CHAIN_MODULE).expect("valid carry chain module");
+    verify_module(&module).expect("carry chain module verifies");
+    let r = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let q = u128::from((seed ^ 0x5bd1_e995).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    let max = u128::from(u64::MAX);
+    let inputs: [[u128; 6]; 6] = [
+        [0, 0, 0, 0, 0, 0],
+        [max, max, max, 1, 0, 0],
+        [0, 0, 0, 1, 0, 0],
+        [max, 0, 7, 1, max, 3],
+        [r, q, r ^ q, q, r, q.wrapping_add(r) & max],
+        [r | 1, 5, q, r, 9, q & 0xffff],
+    ];
+    let calls: Vec<(String, Vec<u128>)> = ["add192", "sub192", "add192_clobber", "sub192_clobber"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|args| (name.to_string(), args.to_vec())))
+        .collect();
+    let dir = settings.work.join(format!("carry-chains-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            seed,
+            "CarryChainFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+fn kernel_function_name(kernel: Kernel, result: usize) -> String {
+    format!("{}_r{result}", kernel.name().replace('.', "_"))
+}
+
+pub fn kernel_module() -> String {
+    let mut text = String::new();
+    let mut id = 0;
+    for kernel in Kernel::ALL {
+        let info = kernel.info();
+        let params: Vec<String> = info.operands.iter().map(|ty| ty.to_string()).collect();
+        let args: Vec<String> = (0..info.operands.len()).map(|index| format!("v{index}")).collect();
+        let block: Vec<String> = info
+            .operands
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| format!("v{index}: {ty}"))
+            .collect();
+        let first = info.operands.len();
+        let results: Vec<String> = (0..info.results.len()).map(|index| format!("v{}", first + index)).collect();
+        let head = |id: usize, name: &str, ty: Type| {
+            format!(
+                "func f{id} \"{name}\" export default c ({}) -> ({ty}) {{\nblock0({}):\n",
+                params.join(", "),
+                block.join(", ")
+            )
+        };
+        let call = format!("    {} = kernel.{kernel} {}\n", results.join(", "), args.join(", "));
+        for (index, ty) in info.results.iter().enumerate() {
+            text.push_str(&head(id, &kernel_function_name(*kernel, index), *ty));
+            text.push_str(&call);
+            text.push_str(&format!("    return {}\n}}\n", results[index]));
+            id += 1;
+        }
+        if info.results != [Type::I8] {
+            continue;
+        }
+        let flag = &results[0];
+        let (taken, other) = (format!("v{}", first + 1), format!("v{}", first + 2));
+        text.push_str(&head(id, &kernel_branch_name(*kernel), Type::I64));
+        text.push_str(&call);
+        text.push_str(&format!(
+            "    brif {flag}, block1, block2\nblock1:\n    {taken} = iconst.i64 {KERNEL_TAKEN}\n    return {taken}\nblock2:\n    {other} = iconst.i64 {KERNEL_NOT_TAKEN}\n    return {other}\n}}\n"
+        ));
+        id += 1;
+        let picked = format!("v{}", first + 3);
+        text.push_str(&head(id, &kernel_select_name(*kernel), Type::I64));
+        text.push_str(&format!(
+            "    {taken} = iconst.i64 {KERNEL_TAKEN}\n    {other} = iconst.i64 {KERNEL_NOT_TAKEN}\n"
+        ));
+        text.push_str(&call);
+        text.push_str(&format!(
+            "    {picked} = select.i64 {flag}, {taken}, {other}\n    return {picked}\n}}\n"
+        ));
+        id += 1;
+    }
+    text
+}
+
+fn kernel_branch_name(kernel: Kernel) -> String {
+    format!("{}_br", kernel.name().replace('.', "_"))
+}
+
+fn kernel_select_name(kernel: Kernel) -> String {
+    format!("{}_sel", kernel.name().replace('.', "_"))
+}
+
+fn kernel_function_names(kernel: Kernel) -> Vec<String> {
+    let info = kernel.info();
+    let mut names: Vec<String> = (0..info.results.len()).map(|result| kernel_function_name(kernel, result)).collect();
+    if info.results == [Type::I8] {
+        names.push(kernel_branch_name(kernel));
+        names.push(kernel_select_name(kernel));
+    }
+    names
+}
+
+fn kernel_inputs(kernel: Kernel, seed: u64) -> Vec<Vec<u128>> {
+    let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let q = (seed ^ 0x5bd1_e995).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let max = u64::MAX;
+    let sign = 1u64 << 63;
+    let word = [r, q, r ^ q, q | 1];
+    let mut top = word;
+    top[3] = top[3].wrapping_add(1);
+    let pairs: [([u64; 4], [u64; 4]); 9] = [
+        ([max, max, max, 0], [1, 0, 0, 0]),
+        ([0, 0, 0, 0], [1, 0, 0, 0]),
+        ([max, max, max, max], [max, max, max, max]),
+        ([0, 0, 0, sign], [0, 0, 0, 0]),
+        ([0, 0, 0, 0], [0, 0, 0, sign]),
+        (word, word),
+        (word, top),
+        ([max, 0, max, 0], [max, 1, 0, max]),
+        (word, [q, r, q.rotate_left(17), r ^ max]),
+    ];
+    let words: [[u64; 4]; 3] = [[0, 0, 0, 1], word, [r | 1, max, 0, q | sign]];
+    let wide = |limbs: &[u64]| limbs.iter().map(|limb| u128::from(*limb)).collect::<Vec<u128>>();
+    let info = kernel.info();
+    if kernel == Kernel::U256DivRem {
+        let mixed = r ^ q;
+        let divisions: [([u64; 4], [u64; 4]); 24] = [
+            (word, [0, 0, 0, 0]),
+            ([1, 0, 0, 0], [2, 0, 0, 0]),
+            ([max, 0, 0, 0], [7, 0, 0, 0]),
+            (word, [1, 0, 0, 0]),
+            (word, [0, 1, 0, 0]),
+            (word, [0, 1 << 32, 0, 0]),
+            ([max, max, max, max], [0, 0, 0, sign]),
+            ([r, q, 0, 0], [q | 1, 0, 0, 0]),
+            ([r, q, mixed, 0], [r | 3, 0, 0, 0]),
+            (word, [max, 0, 0, 0]),
+            (word, [r | 3, 1, 0, 0]),
+            ([r, q, mixed, 0], [r, q | 3, 0, 0]),
+            ([r, q, 0, 0], [r | 3, 1, 0, 0]),
+            (word, [r, q, 5, 0]),
+            ([r, q, mixed | 1, 0], [r, q, 1, 0]),
+            ([max, max, max, max], [max, max, max, max]),
+            ([max, max, max, max], [3, 0, 0, 1]),
+            ([max, max, max, max], [max, 0, 0, 0]),
+            (word, top),
+            ([0xb3eb_2c02_a0f7_d36a, 0, 0, 0x27f0_3eb1_53d0_9d2b], [0x800_0000, 1, 0, 1]),
+            ([0xbb46_a71b_d6b2_d7e6, 1, sign, 0x6341_22a5_ed46_1931], [sign, 0, sign, 0]),
+            ([0, 0, 0, sign - 1], [0x4_0000_0000, 0, sign - 1, 0]),
+            ([max, 0, 0, sign - 1], [0x0e31_7d74_b7d6_f52a, 0, sign - 1, 0]),
+            ([q, r, mixed, max], [mixed | sign, 0, 0, 0]),
+        ];
+        return divisions
+            .iter()
+            .map(|(a, b)| wide(&[a.as_slice(), b.as_slice()].concat()))
+            .collect();
+    }
+    if kernel.is_shift() {
+        let mut amounts = super::generate::KERNEL_SHIFT_EDGES.to_vec();
+        amounts.push(r % 512);
+        let mut inputs = Vec::new();
+        for limbs in &words[1..] {
+            for amount in &amounts {
+                let mut input = wide(limbs);
+                input.push(u128::from(*amount));
+                inputs.push(input);
+            }
+        }
+        return inputs;
+    }
+    if info.operands.len() == 8 {
+        return pairs.iter().map(|(a, b)| wide(&[a.as_slice(), b.as_slice()].concat())).collect();
+    }
+    let mut inputs: Vec<Vec<u128>> = words.iter().map(|limbs| wide(limbs)).collect();
+    inputs.push(vec![0; 4]);
+    inputs.push(wide(&[1, 0, 0, 0]));
+    inputs.push(wide(&[0, sign, 0, 0]));
+    inputs
+}
+
+pub fn check_kernels(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(&kernel_module()).expect("valid kernel module");
+    verify_module(&module).expect("kernel module verifies");
+    let mut calls = Vec::new();
+    for kernel in Kernel::ALL {
+        let inputs = kernel_inputs(*kernel, seed);
+        for name in kernel_function_names(*kernel) {
+            for input in &inputs {
+                calls.push((name.clone(), input.clone()));
+            }
+        }
+    }
+    let dir = settings.work.join(format!("kernels-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        NativeOutcome::Unsupported(_) => Ok(()),
+        other => Err(native_violation(
+            seed,
+            "KernelWorkloadFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+const WIDE_MEMOPS_BUF_BYTES: u64 = 1056;
+
+const WIDE_COPY_LENS: [u64; 12] = [17, 63, 65, 72, 96, 100, 127, 168, 200, 255, 256, 257];
+
+const WIDE_MOVE_LENS: [u64; 7] = [65, 96, 168, 200, 255, 256, 257];
+
+const WIDE_MOVE_PLACES: [(u64, u64); 4] = [(11, 3), (43, 3), (3, 11), (3, 43)];
+
+const WIDE_SET_LENS: [u64; 8] = [65, 100, 168, 256, 300, 511, 512, 513];
+
+fn wide_memops_function(text: &mut String, id: usize, name: &str, op: &str) {
+    let words = WIDE_MEMOPS_BUF_BYTES;
+    text.push_str(&format!(
+        r#"func f{id} "{name}" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = data_addr d0 + 0
+    v3 = iconst.i64 0
+    jump block1(v3)
+block1(v4: i64):
+    v5 = bitcast.ptr v4
+    v6 = iadd.ptr v2, v5
+    v7 = iconst.i64 1
+    v8 = iadd.i64 v4, v7
+    v9 = imul.i64 v8, v0
+    v10 = bxor.i64 v9, v1
+    store v10, [v6 + 0] align 8
+    v11 = iconst.i64 8
+    v12 = iadd.i64 v4, v11
+    v13 = iconst.i64 {words}
+    v14 = icmp ult v12, v13
+    brif v14, block1(v12), block2
+block2:
+{op}    v20 = iconst.i64 0
+    v21 = iconst.i64 0
+    jump block3(v20, v21)
+block3(v22: i64, v23: i64):
+    v24 = bitcast.ptr v22
+    v25 = iadd.ptr v2, v24
+    v26 = load.i64 [v25 + 0] align 8
+    v27 = iconst.i64 1099511628211
+    v28 = imul.i64 v23, v27
+    v29 = bxor.i64 v28, v26
+    v30 = iconst.i64 8
+    v31 = iadd.i64 v22, v30
+    v32 = iconst.i64 {words}
+    v33 = icmp ult v31, v32
+    brif v33, block3(v31, v29), block4
+block4:
+    return v29
+}}
+"#
+    ));
+}
+
+pub fn wide_memops_module() -> (Module, Vec<String>) {
+    let mut text = format!("data d0 \"wide_memops_buf\" local default align 16 mut zeros {WIDE_MEMOPS_BUF_BYTES}\n");
+    let mut names = Vec::new();
+    for len in WIDE_COPY_LENS {
+        let name = format!("wide_copy_{len}");
+        let op =
+            format!("    v15 = data_addr d0 + 525\n    v16 = data_addr d0 + 3\n    v17 = iconst.i64 {len}\n    memcpy v15, v16, v17\n");
+        wide_memops_function(&mut text, names.len(), &name, &op);
+        names.push(name);
+    }
+    for (dst, src) in WIDE_MOVE_PLACES {
+        for len in WIDE_MOVE_LENS {
+            let name = format!("wide_move_{dst}_{src}_{len}");
+            let op = format!(
+                "    v15 = data_addr d0 + {dst}\n    v16 = data_addr d0 + {src}\n    v17 = iconst.i64 {len}\n    memmove v15, v16, v17\n"
+            );
+            wide_memops_function(&mut text, names.len(), &name, &op);
+            names.push(name);
+        }
+    }
+    for (kind, byte) in [("zero", "iconst.i8 0"), ("const", "iconst.i8 167"), ("var", "trunc.i8 v1")] {
+        for len in WIDE_SET_LENS {
+            let name = format!("wide_set_{kind}_{len}");
+            let op = format!("    v15 = data_addr d0 + 7\n    v16 = {byte}\n    v17 = iconst.i64 {len}\n    memset v15, v16, v17\n");
+            wide_memops_function(&mut text, names.len(), &name, &op);
+            names.push(name);
+        }
+    }
+    let module = parse_module(&text).expect("valid wide memops module");
+    verify_module(&module).expect("wide memops module verifies");
+    (module, names)
+}
+
+pub fn check_wide_memops(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let (module, names) = wide_memops_module();
+    let inputs = [
+        vec![
+            u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            u128::from(seed ^ 0x0f1e_2d3c_4b5a_6978),
+        ],
+        vec![0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210],
+    ];
+    let mut calls = Vec::new();
+    for name in &names {
+        for input in &inputs {
+            calls.push((name.clone(), input.clone()));
+        }
+    }
+    let dir = settings.work.join(format!("wide-memops-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        NativeOutcome::Unsupported(_) => Ok(()),
+        other => Err(native_violation(
+            seed,
+            "WideMemopsFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+pub const BRIF_CHAIN_MODULE: &str = r#"func f0 "any_nonzero_12" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6 = imul.i64 v0, v1
+    v7 = imul.i64 v1, v2
+    v8 = imul.i64 v2, v3
+    v9 = imul.i64 v3, v4
+    v10 = imul.i64 v4, v5
+    v11 = imul.i64 v5, v0
+    v12 = iconst.i64 7
+    v13 = iconst.i64 9
+    brif v0, block12(v12), block1
+block1:
+    brif v1, block12(v12), block2
+block2:
+    brif v2, block12(v12), block3
+block3:
+    brif v3, block12(v12), block4
+block4:
+    brif v4, block12(v12), block5
+block5:
+    brif v5, block12(v12), block6
+block6:
+    brif v6, block12(v12), block7
+block7:
+    brif v7, block12(v12), block8
+block8:
+    brif v8, block12(v12), block9
+block9:
+    brif v9, block12(v12), block10
+block10:
+    brif v10, block12(v12), block11
+block11:
+    brif v11, block12(v12), block13
+block12(v14: i64):
+    return v14
+block13:
+    v15 = iadd.i64 v0, v13
+    return v15
+}
+func f1 "side_entry" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6 = imul.i64 v0, v1
+    v7 = imul.i64 v1, v2
+    v8 = imul.i64 v2, v3
+    v9 = imul.i64 v3, v4
+    v10 = imul.i64 v4, v5
+    v11 = imul.i64 v5, v0
+    v12 = iconst.i64 7
+    v13 = iconst.i64 9
+    v14 = iconst.i64 3
+    v15 = band.i64 v5, v14
+    brif v15, block1, block6
+block1:
+    brif v0, block13(v12), block2
+block2:
+    brif v1, block13(v12), block3
+block3:
+    brif v2, block13(v12), block4
+block4:
+    brif v3, block13(v12), block5
+block5:
+    brif v4, block13(v12), block6
+block6:
+    brif v6, block13(v12), block7
+block7:
+    brif v7, block13(v12), block8
+block8:
+    brif v8, block13(v12), block9
+block9:
+    brif v9, block13(v12), block10
+block10:
+    brif v10, block13(v12), block11
+block11:
+    brif v11, block13(v12), block12
+block12:
+    v16 = iadd.i64 v0, v13
+    return v16
+block13(v17: i64):
+    return v17
+}
+"#;
+
+pub fn check_brif_chains(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(BRIF_CHAIN_MODULE).expect("valid brif chain module");
+    verify_module(&module).expect("brif chain module verifies");
+    let r = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let inputs: [[u128; 6]; 6] = [
+        [0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1],
+        [0, 0, 0, 0, 0, 4],
+        [1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 3, 5, 0],
+        [0, r, 0, 0, r >> 7, (r & 0xff) << 2],
+    ];
+    let calls: Vec<(String, Vec<u128>)> = ["any_nonzero_12", "side_entry"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|args| (name.to_string(), args.to_vec())))
+        .collect();
+    let dir = settings.work.join(format!("brif-chains-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            seed,
+            "BrifChainFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+pub const UNSIGNED_REDUCE_MODULE: &str = r#"func f0 "max_u8" export default c (i64, i64) -> (i8) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_max_u.i8x16 v3
+    return v4
+}
+func f1 "min_u8" export default c (i64, i64) -> (i8) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_min_u.i8x16 v3
+    return v4
+}
+func f2 "max_u16" export default c (i64, i64) -> (i16) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_max_u.i16x8 v3
+    return v4
+}
+func f3 "min_u16" export default c (i64, i64) -> (i16) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_min_u.i16x8 v3
+    return v4
+}
+func f4 "max_u32" export default c (i64, i64) -> (i32) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_max_u.i32x4 v3
+    return v4
+}
+func f5 "min_u32" export default c (i64, i64) -> (i32) {
+    ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    store v1, [v2 + 8] align 8
+    v3 = load.v128 [v2 + 0] align 16
+    v4 = vreduce_min_u.i32x4 v3
+    return v4
+}
+"#;
+
+pub fn check_unsigned_reduces(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(UNSIGNED_REDUCE_MODULE).expect("valid unsigned reduce module");
+    verify_module(&module).expect("unsigned reduce module verifies");
+    let r = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let inputs: [[u128; 2]; 4] = [
+        [0x8000_0000_0000_0002, 0x7fff_ffff_0000_0001],
+        [0x0003_0004_0005_0f00, 0x8000_0001_7fff_0002],
+        [0x0101_7f02_80ff_0310, 0x7f7f_0180_0201_7e05],
+        [u128::from(r), u128::from(r.rotate_left(31) | 0x8080_8080_8080_8080)],
+    ];
+    let calls: Vec<(String, Vec<u128>)> = ["max_u8", "min_u8", "max_u16", "min_u16", "max_u32", "min_u32"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|args| (name.to_string(), args.to_vec())))
+        .collect();
+    let dir = settings.work.join(format!("unsigned-reduces-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            seed,
+            "UnsignedReduceFailed",
+            format!("{}: {}", other.class(), other.detail()),
+            &module,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+pub const SELECT_FLAGS_MODULE: &str = r#"func f0 "select_pair" export default c (i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v4 = icmp ult v0, v1
+    v5 = select.i64 v4, v2, v3
+    v6 = select.i64 v4, v3, v2
+    v7 = iconst.i64 8
+    v8 = ishl.i64 v6, v7
+    v9 = iadd.i64 v5, v8
+    return v9
+}
+func f1 "select_bool" export default c (i8, i64, i64) -> (i64) {
+block0(v0: i8, v1: i64, v2: i64):
+    v3 = select.i64 v0, v1, v2
+    v4 = select.i64 v0, v2, v1
+    v5 = iconst.i64 8
+    v6 = ishl.i64 v4, v5
+    v7 = iadd.i64 v3, v6
+    return v7
+}
+"#;
+
+pub fn check_select_flags(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(SELECT_FLAGS_MODULE).expect("valid select flags module");
+    verify_module(&module).expect("select flags module verifies");
+    let r = u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) & 0xff);
+    let calls: Vec<(String, Vec<u128>)> = vec![
+        ("select_pair".to_string(), vec![1, 2, 0x10, 0x20]),
+        ("select_pair".to_string(), vec![2, 1, 0x10, 0x20]),
+        ("select_pair".to_string(), vec![r, r ^ 1, 0x30, r]),
+        ("select_bool".to_string(), vec![1, 0x10, 0x20]),
+        ("select_bool".to_string(), vec![0, 0x10, 0x20]),
+        ("select_bool".to_string(), vec![r & 1, r, 0x40]),
+    ];
+    let dir = settings.work.join(format!("select-flags-{seed}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let res = match native_outcome(&module, &calls, &dir) {
+        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+            stats.native_calls += count as u64;
+            Ok(())
+        }
+        other => Err(native_violation(
+            seed,
+            "SelectFlagsFailed",
             format!("{}: {}", other.class(), other.detail()),
             &module,
         )),

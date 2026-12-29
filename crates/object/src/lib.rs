@@ -7,6 +7,7 @@ pub mod unwind;
 
 pub use strip::{StripOptions, strip_elf_object};
 
+use nanorust_index::Idx;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -83,6 +84,18 @@ pub struct GroupId(pub u32);
 
 impl SectionId {
     pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Idx for SectionId {
+    #[inline]
+    fn new(index: usize) -> SectionId {
+        SectionId(index as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
         self.0 as usize
     }
 }

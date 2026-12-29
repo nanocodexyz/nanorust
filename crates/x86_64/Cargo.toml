@@ -9,6 +9,8 @@ name = "nanorust_x86_64"
 
 [dependencies]
 nanorust-sim-core = { path = "../sim-core" }
+nanorust-abi = { path = "../abi" }
 nanorust-codegen = { path = "../codegen" }
+nanorust-index = { path = "../index" }
 nanorust-ir = { path = "../ir" }
 nanorust-object = { path = "../object" }

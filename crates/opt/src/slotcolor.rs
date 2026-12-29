@@ -1,6 +1,6 @@
 use crate::alias::{NO_OWNER, Root, escapes_with_owners_nc_into, root_of};
 use crate::cfg::{for_each_successor, for_each_successor_block};
-use nanorust_ir::{BinaryOp, Body, Callee, CastOp, InstData, Module, ParamKind, StackSlot, Type, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, InstData, Module, ParamKind, StackSlot, Type, Value, ValueDef};
 
 const SLOT_COLOR_MAX: usize = 512;
 
@@ -59,10 +59,10 @@ fn add_clique(interfere: &mut [u64], words: usize, active: &[u64]) {
 
 fn const_u64(body: &Body, val: Value) -> Option<u64> {
     let v = body.resolve(val);
-    let ValueDef::Result(inst, 0) = body.values[v.index()].def else {
+    let ValueDef::Result(inst, 0) = body.values[v].def else {
         return None;
     };
-    if let InstData::Iconst { imm, .. } = body.insts[inst.index()] {
+    if let InstData::Iconst { imm, .. } = body.insts[inst] {
         u64::try_from(imm).ok()
     } else {
         None
@@ -129,7 +129,7 @@ fn classify_write_effect(
             if rs != s {
                 return WriteEffect::None;
             }
-            let sz = body.slots[s as usize].size;
+            let sz = body.slots.raw[s as usize].size;
             let bytes = u64::from(body.value_type(val).bytes());
             if off == 0 && bytes >= u64::from(sz) {
                 WriteEffect::FullKill(c)
@@ -161,7 +161,7 @@ fn classify_write_effect(
             if rs != s {
                 return WriteEffect::None;
             }
-            let sz = body.slots[s as usize].size;
+            let sz = body.slots.raw[s as usize].size;
             if off == 0 && len >= u64::from(sz) {
                 WriteEffect::FullKill(c)
             } else {
@@ -193,7 +193,7 @@ fn classify_write_effect(
             if rs != s {
                 return WriteEffect::None;
             }
-            let sz = body.slots[s as usize].size;
+            let sz = body.slots.raw[s as usize].size;
             if off == 0 && len >= u64::from(sz) {
                 WriteEffect::FullKill(c)
             } else {
@@ -348,7 +348,7 @@ fn collect_inst_touches(body: &Body, inst: nanorust_ir::Inst, data: InstData, ow
     if data.is_terminator() {
         for_each_successor(body, inst, |call| {
             let target = body.block_call(call).block;
-            let params = &body.blocks[target.index()].params;
+            let params = &body.blocks[target].params;
             for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
                 let s = owner[arg.index()];
                 if s != NO_OWNER && owner[param.index()] != s {
@@ -395,10 +395,10 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
         sc.cands.extend(0..slot_count);
         if sc.cands.len() > SLOT_COLOR_MAX {
             sc.cands.sort_by(|&a, &b| {
-                body.slots[b]
+                body.slots[StackSlot::new(b)]
                     .size
-                    .cmp(&body.slots[a].size)
-                    .then_with(|| body.slots[b].align.cmp(&body.slots[a].align))
+                    .cmp(&body.slots[StackSlot::new(a)].size)
+                    .then_with(|| body.slots[StackSlot::new(b)].align.cmp(&body.slots[StackSlot::new(a)].align))
                     .then_with(|| a.cmp(&b))
             });
             sc.cands.truncate(SLOT_COLOR_MAX);
@@ -480,13 +480,13 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
         for &block in &cfg.rpo {
             let bi = block.index();
             let base = bi * words;
-            let insts = &body.blocks[bi].insts;
+            let insts = &body.blocks.raw[bi].insts;
             for &c in touched_bytes.iter() {
                 killed_bytes[usize::from(c)] = 0;
             }
             touched_bytes.clear();
             for &inst in insts.iter().rev() {
-                let data = body.insts[inst.index()];
+                let data = body.insts[inst];
                 if is_pure_ptr_op(body, inst, data, owner) {
                     continue;
                 }
@@ -508,7 +508,7 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
                         let ci = usize::from(c);
                         set_bit(&mut has_use[base..base + words], ci);
                         set_bit(used_any, ci);
-                        let full = full_mask_for(body.slots[cands[ci]].size);
+                        let full = full_mask_for(body.slots.raw[cands[ci]].size);
                         if killed_bytes[ci] == 0 {
                             touched_bytes.push(c);
                         }
@@ -577,7 +577,7 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
                         fwd_out[base..base + words].copy_from_slice(tmp);
                         for_each_successor_block(body, block, |succ| {
                             let si = succ.index();
-                            if cfg.order[si] != crate::cfg::NONE {
+                            if cfg.order[Block::new(si)] != crate::cfg::NONE {
                                 let sbase = si * words;
                                 if or_assign(&mut fwd_in[sbase..sbase + words], tmp) {
                                     dirty = true;
@@ -598,7 +598,7 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
                     tmp.fill(0);
                     for_each_successor_block(body, block, |succ| {
                         let si = succ.index();
-                        if cfg.order[si] != crate::cfg::NONE {
+                        if cfg.order[Block::new(si)] != crate::cfg::NONE {
                             let sbase = si * words;
                             for w in 0..words {
                                 tmp[w] |= live_in[sbase + w];
@@ -631,13 +631,13 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
         for &block in &cfg.rpo {
             let bi = block.index();
             let base = bi * words;
-            let insts = &body.blocks[bi].insts;
+            let insts = &body.blocks.raw[bi].insts;
             for &c in first_touched.iter() {
                 first_touch[usize::from(c)] = usize::MAX;
             }
             first_touched.clear();
             for (ii, &inst) in insts.iter().enumerate() {
-                let data = body.insts[inst.index()];
+                let data = body.insts[inst];
                 if is_pure_ptr_op(body, inst, data, owner) {
                     continue;
                 }
@@ -660,7 +660,7 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
             }
             touched_bytes.clear();
             for (ii, &inst) in insts.iter().enumerate().rev() {
-                let data = body.insts[inst.index()];
+                let data = body.insts[inst];
                 if is_pure_ptr_op(body, inst, data, owner) {
                     continue;
                 }
@@ -702,7 +702,7 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
                     }
                     WriteEffect::PartialBytes(c, mask) => {
                         let ci = usize::from(c);
-                        let full = full_mask_for(body.slots[cands[ci]].size);
+                        let full = full_mask_for(body.slots.raw[cands[ci]].size);
                         if killed_bytes[ci] == 0 {
                             touched_bytes.push(c);
                         }
@@ -744,10 +744,10 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
         order.sort_by(|&a, &b| {
             let sa = cands[a];
             let sb = cands[b];
-            body.slots[sb]
+            body.slots[StackSlot::new(sb)]
                 .size
-                .cmp(&body.slots[sa].size)
-                .then_with(|| body.slots[sb].align.cmp(&body.slots[sa].align))
+                .cmp(&body.slots[StackSlot::new(sa)].size)
+                .then_with(|| body.slots[StackSlot::new(sb)].align.cmp(&body.slots[StackSlot::new(sa)].align))
                 .then_with(|| sa.cmp(&sb))
         });
         groups_rep.clear();
@@ -759,8 +759,8 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
         let mut merged_any = false;
         for &ci in order.iter() {
             let slot = cands[ci];
-            let size = body.slots[slot].size;
-            let align = body.slots[slot].align;
+            let size = body.slots[StackSlot::new(slot)].size;
+            let align = body.slots[StackSlot::new(slot)].align;
             let mut chosen: Option<usize> = None;
             let mut chosen_waste = u32::MAX;
             for g in 0..groups_rep.len() {
@@ -802,15 +802,15 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
             return false;
         }
         for (g, &rep) in groups_rep.iter().enumerate() {
-            body.slots[rep].size = groups_size[g];
-            body.slots[rep].align = groups_align[g];
+            body.slots[StackSlot::new(rep)].size = groups_size[g];
+            body.slots[StackSlot::new(rep)].align = groups_align[g];
         }
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                if let InstData::StackAddr { slot, offset } = body.insts[inst.index()]
+            for &inst in &body.blocks[block].insts {
+                if let InstData::StackAddr { slot, offset } = body.insts[inst]
                     && let Some(rep) = remap[slot.index()]
                 {
-                    body.insts[inst.index()] = InstData::StackAddr {
+                    body.insts[inst] = InstData::StackAddr {
                         slot: StackSlot(rep as u32),
                         offset,
                     };

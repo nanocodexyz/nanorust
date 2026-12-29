@@ -1,6 +1,6 @@
 use crate::alias::{Loc, Memory, NO_OWNER, Root, borrow_memory, call_may_unwind, root_of};
 use crate::util::iconst_of;
-use nanorust_ir::{Body, DataId, InstData, Module};
+use nanorust_ir::{Body, DataId, InstData, Module, StackSlot};
 use std::cell::RefCell;
 
 struct DseScratch {
@@ -106,7 +106,7 @@ impl ByteMask {
 }
 
 fn slot_range(body: &Body, slot: u32, off: i64, size: usize) -> Option<ByteMask> {
-    let slot_size = body.slots.get(slot as usize)?.size as usize;
+    let slot_size = body.slots.get(StackSlot::new(slot as usize))?.size as usize;
     if slot_size > SLOT_BYTES_MAX || off < 0 {
         return None;
     }
@@ -118,7 +118,7 @@ fn slot_range(body: &Body, slot: u32, off: i64, size: usize) -> Option<ByteMask>
 }
 
 fn slot_in_bounds(body: &Body, slot: u32, off: i64, size: u64) -> bool {
-    let Some(info) = body.slots.get(slot as usize) else {
+    let Some(info) = body.slots.get(StackSlot::new(slot as usize)) else {
         return false;
     };
     if off < 0 {
@@ -135,7 +135,7 @@ fn data_in_bounds(module: &Module, data: u32, off: i64, size: u64) -> bool {
         return false;
     }
     let resolved = module.resolve_data_alias(DataId::new(data as usize));
-    let Some(init) = module.datas.get(resolved.index()).and_then(|d| d.init.as_ref()) else {
+    let Some(init) = module.datas.get(resolved).and_then(|d| d.init.as_ref()) else {
         return false;
     };
     let Ok(start) = u64::try_from(off) else {
@@ -195,7 +195,7 @@ fn is_redundant_self_store(
     loc: Loc,
 ) -> bool {
     let resolved = body.resolve(val);
-    let nanorust_ir::ValueDef::Result(load_inst, 0) = body.values[resolved.index()].def else {
+    let nanorust_ir::ValueDef::Result(load_inst, 0) = body.values[resolved].def else {
         return false;
     };
     let InstData::Load {
@@ -203,7 +203,7 @@ fn is_redundant_self_store(
         flags: lflags,
         offset: loff,
         addr: laddr,
-    } = body.insts[load_inst.index()]
+    } = body.insts[load_inst]
     else {
         return false;
     };
@@ -220,7 +220,7 @@ fn is_redundant_self_store(
         if cur == load_inst {
             return true;
         }
-        match body.insts[cur.index()] {
+        match body.insts[cur] {
             InstData::Store { flags, offset, args } => {
                 if flags.volatile {
                     return false;
@@ -259,8 +259,8 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
     for &block in &body.layout {
         let mut writes_in_block = 0u32;
         let mut has_load_in_block = false;
-        for &inst in &body.blocks[block.index()].insts {
-            match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            match body.insts[inst] {
                 InstData::Store { .. } => {
                     writes_in_block += 1;
                     if has_slots || writes_in_block >= 2 || has_load_in_block {
@@ -320,15 +320,15 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
         for s in 0..slot_count {
             if !memory.escaped[s] {
                 has_unescaped_slot = true;
-                if (body.slots[s].size as usize) <= SLOT_BYTES_MAX {
+                if (body.slots[StackSlot::new(s)].size as usize) <= SLOT_BYTES_MAX {
                     has_trackable_slot = true;
                 }
             }
         }
         if has_unescaped_slot {
             for &block in &cfg.rpo {
-                for &inst in &body.blocks[block.index()].insts {
-                    match body.insts[inst.index()] {
+                for &inst in &body.blocks[block].insts {
+                    match body.insts[inst] {
                         InstData::Load { ty, flags, offset, addr } => {
                             let (root, off) = root_of(body, addr, i64::from(offset));
                             match root {
@@ -434,7 +434,7 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
             for s in 0..slot_count {
                 if !memory.escaped[s]
                     && ever_stored[s]
-                    && (body.slots[s].size as usize) <= SLOT_BYTES_MAX
+                    && (body.slots[StackSlot::new(s)].size as usize) <= SLOT_BYTES_MAX
                     && !read_mask[s].disjoint(ByteMask::ALL)
                     && tracked_slots.len() < 64
                 {
@@ -448,7 +448,7 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
         let mut n_large = 0u8;
         if has_unescaped_slot {
             for s in 0..slot_count {
-                if !memory.escaped[s] && (body.slots[s].size as usize) > SLOT_BYTES_MAX && ever_read[s] && n_large < 64 {
+                if !memory.escaped[s] && (body.slots[StackSlot::new(s)].size as usize) > SLOT_BYTES_MAX && ever_read[s] && n_large < 64 {
                     large_idx[s] = n_large;
                     n_large += 1;
                 }
@@ -462,8 +462,8 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
             large_use.resize(n_blocks, 0);
             for &block in &cfg.rpo {
                 let mut mask = 0u64;
-                for &inst in &body.blocks[block.index()].insts {
-                    match body.insts[inst.index()] {
+                for &inst in &body.blocks[block].insts {
+                    match body.insts[inst] {
                         InstData::Load { offset, addr, .. } => {
                             let (root, _) = root_of(body, addr, i64::from(offset));
                             let s = match root {
@@ -566,9 +566,9 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
             kill.resize(grid, ByteMask::ZERO);
             for &block in &cfg.rpo {
                 let base_i = block.index() * n_tracked;
-                let insts = &body.blocks[block.index()].insts;
+                let insts = &body.blocks[block].insts;
                 if let Some(&term_inst) = insts.last()
-                    && matches!(body.insts[term_inst.index()], InstData::TailCall { .. } | InstData::Invoke { .. })
+                    && matches!(body.insts[term_inst], InstData::TailCall { .. } | InstData::Invoke { .. })
                 {
                     for arg in body.inst_args(term_inst) {
                         let s = memory.slot_of_value(arg);
@@ -584,7 +584,7 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
                     continue;
                 }
                 for &inst in insts[..insts.len() - 1].iter().rev() {
-                    match body.insts[inst.index()] {
+                    match body.insts[inst] {
                         InstData::Store { flags, offset, args } if !flags.volatile => {
                             let size = body.value_type(args[0]).bytes();
                             let (root, off) = root_of(body, args[1], i64::from(offset));
@@ -749,11 +749,11 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
         dead_locs.clear();
         keep.clear();
         for &block in &cfg.rpo {
-            let insts = &body.blocks[block.index()].insts;
+            let insts = &body.blocks[block].insts;
             if insts.len() < 2 {
                 continue;
             }
-            let term = body.insts[insts[insts.len() - 1].index()];
+            let term = body.insts[insts[insts.len() - 1]];
             let exits_func = matches!(
                 term,
                 InstData::Return { .. } | InstData::TailCall { .. } | InstData::Trap | InstData::Unreachable
@@ -765,7 +765,7 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
                         let ti = tracked_idx[s];
                         dead_slots[s] = if ti != u32::MAX {
                             live_out[base_i + ti as usize].invert()
-                        } else if exits_func && !memory.escaped[s] && (body.slots[s].size as usize) <= SLOT_BYTES_MAX {
+                        } else if exits_func && !memory.escaped[s] && (body.slots[StackSlot::new(s)].size as usize) <= SLOT_BYTES_MAX {
                             ByteMask::ALL
                         } else {
                             ByteMask::ZERO
@@ -773,7 +773,7 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
                     }
                 } else if exits_func {
                     for s in 0..slot_count {
-                        dead_slots[s] = if !memory.escaped[s] && (body.slots[s].size as usize) <= SLOT_BYTES_MAX {
+                        dead_slots[s] = if !memory.escaped[s] && (body.slots[StackSlot::new(s)].size as usize) <= SLOT_BYTES_MAX {
                             ByteMask::ALL
                         } else {
                             ByteMask::ZERO
@@ -806,7 +806,7 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
             let mut block_changed = false;
             for idx in (0..insts.len() - 1).rev() {
                 let inst = insts[idx];
-                let data = body.insts[inst.index()];
+                let data = body.insts[inst];
                 match data {
                     InstData::Store { flags, offset, args } if !flags.volatile => {
                         let size = body.value_type(args[0]).bytes();
@@ -1126,7 +1126,7 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
             }
             if block_changed {
                 let mut i = 0usize;
-                body.blocks[block.index()].insts.retain(|_| {
+                body.blocks[block].insts.retain(|_| {
                     let k = keep[i];
                     i += 1;
                     k

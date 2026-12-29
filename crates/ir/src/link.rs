@@ -3,6 +3,7 @@ use crate::function::Body;
 use crate::hash::FastMap;
 use crate::inst::{Callee, InstData};
 use crate::module::{Data, Function, Linkage, Module, SymbolRef};
+use nanorust_index::{IndexSlice, IndexVec};
 use std::fmt;
 
 pub const LINK_MODULES_MAX: usize = 1 << 16;
@@ -60,17 +61,17 @@ pub fn link_modules_owned(modules: Vec<Module>) -> Result<Module, LinkError> {
 
 pub const REMAP_CHUNK_FUNCTIONS: usize = 256;
 
-type Moved = (usize, usize, Body);
+type Moved = (FuncId, usize, Body);
 
-fn remap_body(body: &mut Body, funcs: &[FuncId], datas: &[DataId], sigs: &[SigId]) {
+fn remap_body(body: &mut Body, funcs: &IndexSlice<FuncId, FuncId>, datas: &IndexSlice<DataId, DataId>, sigs: &IndexSlice<SigId, SigId>) {
     for inst in body.insts.iter_mut() {
         match inst {
-            InstData::FuncAddr { func } => *func = funcs[func.index()],
-            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = datas[data.index()],
+            InstData::FuncAddr { func } => *func = funcs[*func],
+            InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => *data = datas[*data],
             InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => {
                 *callee = match *callee {
-                    Callee::Direct(func) => Callee::Direct(funcs[func.index()]),
-                    Callee::Indirect(sig) => Callee::Indirect(sigs[sig.index()]),
+                    Callee::Direct(func) => Callee::Direct(funcs[func]),
+                    Callee::Indirect(sig) => Callee::Indirect(sigs[sig]),
                 };
             }
             _ => {}
@@ -118,14 +119,14 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
     data_off.push(0);
     out.funcs.reserve(func_total / 2);
     out.datas.reserve(data_total / 2);
-    let mut func_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(func_total / 2);
-    let mut data_source: Vec<Option<(usize, usize)>> = Vec::with_capacity(data_total / 2);
+    let mut func_source: IndexVec<FuncId, Option<(usize, FuncId)>> = IndexVec::with_capacity(func_total / 2);
+    let mut data_source: IndexVec<DataId, Option<(usize, DataId)>> = IndexVec::with_capacity(data_total / 2);
     let mut func_order = Vec::new();
     for (module_index, module) in modules.iter_mut().enumerate() {
         let base = func_map.len();
         func_map.resize(base + module.funcs.len(), FuncId::new(0));
         func_order.clear();
-        func_order.extend(0..module.funcs.len());
+        func_order.extend(module.funcs.indices());
         if imports_by_name {
             func_order.sort_by_key(|&index| {
                 let function = &module.funcs[index];
@@ -140,8 +141,7 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
                 } else {
                     unique_local(&taken, &function.name, module_index)
                 };
-                let id = FuncId::new(out.funcs.len());
-                out.funcs.push(Function {
+                let id = out.funcs.push(Function {
                     name: name.clone(),
                     sig: std::mem::replace(&mut function.sig, crate::module::Signature::new(&[], &[])),
                     linkage: Linkage::Local,
@@ -153,23 +153,23 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
                 });
                 taken.insert(name, ());
                 func_source.push(Some((module_index, index)));
-                func_map[base + index] = id;
+                func_map[base + index.index()] = id;
                 continue;
             }
             match names.get(&function.name) {
                 Some(SymbolRef::Func(id)) => {
                     let id = *id;
-                    let existing = out.funcs[id.index()].linkage;
+                    let existing = out.funcs[id].linkage;
                     match prefer(existing, function.linkage) {
                         Some(true) => {
-                            let slot = &mut out.funcs[id.index()];
+                            let slot = &mut out.funcs[id];
                             slot.linkage = function.linkage;
                             slot.visibility = function.visibility;
                             slot.sig = std::mem::replace(&mut function.sig, crate::module::Signature::new(&[], &[]));
                             slot.target_features = function.target_features;
                             slot.inline = function.inline;
                             slot.cold = function.cold;
-                            func_source[id.index()] = Some((module_index, index));
+                            func_source[id] = Some((module_index, index));
                         }
                         Some(false) => {}
                         None => {
@@ -178,7 +178,7 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
                             });
                         }
                     }
-                    func_map[base + index] = id;
+                    func_map[base + index.index()] = id;
                 }
                 Some(SymbolRef::Data(_)) => {
                     return Err(LinkError::KindMismatch {
@@ -186,9 +186,8 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
                     });
                 }
                 None => {
-                    let id = FuncId::new(out.funcs.len());
                     let name = std::mem::take(&mut function.name);
-                    out.funcs.push(Function {
+                    let id = out.funcs.push(Function {
                         name: name.clone(),
                         sig: std::mem::replace(&mut function.sig, crate::module::Signature::new(&[], &[])),
                         linkage: function.linkage,
@@ -200,20 +199,19 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
                     });
                     names.insert(name, SymbolRef::Func(id));
                     func_source.push((function.linkage != Linkage::Import).then_some((module_index, index)));
-                    func_map[base + index] = id;
+                    func_map[base + index.index()] = id;
                 }
             }
         }
         func_off.push(func_map.len());
-        for (index, data) in module.datas.iter_mut().enumerate() {
+        for (index, data) in module.datas.iter_enumerated_mut() {
             if data.linkage == Linkage::Local {
                 let name = if !taken.contains_key(&data.name) {
                     std::mem::take(&mut data.name)
                 } else {
                     unique_local(&taken, &data.name, module_index)
                 };
-                let id = DataId::new(out.datas.len());
-                out.datas.push(Data {
+                let id = out.datas.push(Data {
                     name: name.clone(),
                     linkage: Linkage::Local,
                     visibility: data.visibility,
@@ -231,10 +229,10 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
             match names.get(&data.name) {
                 Some(SymbolRef::Data(id)) => {
                     let id = *id;
-                    let existing = out.datas[id.index()].linkage;
+                    let existing = out.datas[id].linkage;
                     match prefer(existing, data.linkage) {
                         Some(true) => {
-                            let slot = &mut out.datas[id.index()];
+                            let slot = &mut out.datas[id];
                             slot.linkage = data.linkage;
                             slot.visibility = data.visibility;
                             slot.align = data.align;
@@ -242,7 +240,7 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
                             slot.tls = data.tls;
                             slot.section = data.section.take();
                             slot.init = None;
-                            data_source[id.index()] = Some((module_index, index));
+                            data_source[id] = Some((module_index, index));
                         }
                         Some(false) => {}
                         None => {
@@ -259,9 +257,8 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
                     });
                 }
                 None => {
-                    let id = DataId::new(out.datas.len());
                     let name = std::mem::take(&mut data.name);
-                    out.datas.push(Data {
+                    let id = out.datas.push(Data {
                         name: name.clone(),
                         linkage: data.linkage,
                         visibility: data.visibility,
@@ -284,12 +281,11 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
     sig_off.push(0);
     let mut sig_ids: FastMap<crate::module::Signature, SigId> = FastMap::with_capacity_and_hasher(sig_total / 2, Default::default());
     for module in &mut modules {
-        for sig in module.sigs.drain(..) {
+        for sig in module.sigs.raw.drain(..) {
             let id = match sig_ids.get(&sig) {
                 Some(id) => *id,
                 None => {
-                    let id = SigId::new(out.sigs.len());
-                    out.sigs.push(sig.clone());
+                    let id = out.sigs.push(sig.clone());
                     sig_ids.insert(sig, id);
                     id
                 }
@@ -299,7 +295,7 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
         sig_off.push(sig_map.len());
     }
     let mut moved: Vec<Moved> = Vec::with_capacity(func_source.len());
-    for (id, source) in func_source.iter().enumerate() {
+    for (id, source) in func_source.iter_enumerated() {
         let Some((module_index, index)) = source else {
             continue;
         };
@@ -313,9 +309,9 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
             let m = *module_index;
             remap_body(
                 body,
-                &func_map[func_off[m]..func_off[m + 1]],
-                &data_map[data_off[m]..data_off[m + 1]],
-                &sig_map[sig_off[m]..sig_off[m + 1]],
+                IndexSlice::from_raw(&func_map[func_off[m]..func_off[m + 1]]),
+                IndexSlice::from_raw(&data_map[data_off[m]..data_off[m + 1]]),
+                IndexSlice::from_raw(&sig_map[sig_off[m]..sig_off[m + 1]]),
             );
         }
     };
@@ -341,7 +337,7 @@ fn link(mut modules: Vec<Module>, threads: usize, imports_by_name: bool) -> Resu
     for (id, _, body) in moved {
         out.funcs[id].body = Some(body);
     }
-    for (id, source) in data_source.iter().enumerate() {
+    for (id, source) in data_source.iter_enumerated() {
         let Some((module_index, index)) = source else {
             continue;
         };

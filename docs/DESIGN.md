@@ -12,6 +12,8 @@ crates/rustc_codegen_nanorust   MIR → nanorust IR (-Zcodegen-backend plugin, t
 crates/backend                  verify → optimize → select → allocate → encode → object, one CGU per worker
   ├─ crates/ir                  SSA IR with block parameters, flat Vec storage, u32 handles, builder, verifier, text form
   ├─ crates/interp              reference interpreter of the IR, the simulator's oracle
+  ├─ crates/kernels             reference bodies of the kernels, the crate programs call
+  ├─ crates/kernel-bodies      IR bodies of the kernels lowered to calls
   ├─ crates/opt                 passes MIR cannot do: mem2reg after inlining, GVN on addresses, LICM, bounds checks
   ├─ crates/template            O0 template lowering and fast compilation path
   ├─ crates/codegen             target-independent machine layer: TargetIsa, legalization, register allocation
@@ -51,6 +53,16 @@ Hundreds of agents building in parallel share one cache through `nanorust store 
 
 The simulator checks the frame codec (round trip, truncation, bounds, trailing bytes, unknown tags), the packing plan, routing (determinism, order independence, spread, minimal movement) and the tier's coalescing (one fetch in flight per object, nothing unchecked stored, answers equal the good bytes) under `--check keys`, with a canary for each. The node tier runs there too: up to 24 racing starters with spawn failures, slow and exiting daemons, crashes, wedges, hung lock holders, binary upgrades and slow forwards, checking one daemon per binary at a time, no client ever routed to a silent or stale daemon, a dead or stale daemon replaced, every start bounded and no exit with a forward pending.
 
+## Kernels
+
+Hot domain code (256-bit arithmetic first) goes through kernels: functions in `crates/kernels` (`nanorust-kernels`, no_std, no dependencies) that programs call directly. Each kernel is declared in the crate with a tool attribute, `#[nanorust::kernel = "u256.add"]`. The rustc plugin used to turn calls to declared kernels into one `kernel` instruction whose operands and results are limbs (`u64`) and scalars; the native front end does not do that yet, so today only IR modules contain `kernel` instructions and a program that calls the crate runs the reference body. The instruction reads and writes no memory and never unwinds. `Kernel::info` in `crates/ir` is the table: limb types, and per target the instruction count and CPU features of its expansion. Instruction selection expands it on virtual registers, so the register allocator sees through it; the interpreter runs the reference body, so the simulator checks the expansion against it. Besides kernels in generated modules, each native seed runs every kernel result on edge inputs: carries and borrows through all limbs, equal and nearly equal words, sign bits, and shift amounts around 64, 128 and 256.
+
+The aarch64 expansions cover `u256` add, sub, mul, lt, eq, is_zero, shl, shr and sar. Shifts take the amount as a `u64` and return zero (or the sign fill for sar) from 256 on, as the EVM does, with no branches: two `csel` stages move whole limbs and a final `tst` selects the wide case. lt, eq and is_zero end in a compare; when their `bool` feeds only the next instruction's `brif` or `select`, the branch or `csel` reads the flags and no `cset` is emitted.
+
+Kernels too large to expand, such as `u256::div_rem`, are lowered to a call instead: `Kernel::info` names a body function, and aarch64 calls it with the C convention, operands and results in x0-x7. `crates/kernel-bodies` builds each body in IR with the function builder, weak, hidden and never inlined, and appends it to any module whose instructions use the kernel: `nanorust-ir codegen` and the simulator do it per module. The linker keeps one copy, and LTO pruning keeps a body while a kernel instruction uses it. The interpreter still runs the Rust reference, so the simulator checks the IR body against it like an expansion. The `div_rem` body takes fast paths for a zero divisor, a smaller dividend, a power of two and 64-bit operands, divides by one limb with Möller and Granlund's 2-by-1 step, and by two to four limbs with Knuth's algorithm D built on their 3-by-2 step, unrolled per divisor size and entered past the dividend's zero limbs. The reciprocal comes from one small `udiv` and four multiply steps (Möller and Granlund, algorithm 3), and the rare second correction of each step sits in a cold block.
+
+`proofs/` is a lake project on core Lean. Each expansion has a model in Lean and a theorem that it equals the kernel's spec over `BitVec`, proved with `bv_decide`. `scripts/proofs` builds it and rejects any axiom beyond Lean's three and `bv_decide`'s own. The 256-bit mul has no proof yet: SAT on bit-blasted multipliers does not scale to that width, so it rests on the simulator, its native kernel workload and its canary.
+
 ## Simulator
 
 `bin/nanorust-sim` turns a seed into IR modules and Rust programs and runs each every way it can: interpreter, our code, and rustc with LLVM (debug and release). Any disagreement in output, exit status or panic message is a failure that replays from its seed. Canaries plant a bug next to the code they guard and prove the simulator catches it.
@@ -60,6 +72,8 @@ The simulator checks the frame codec (round trip, truncation, bounds, trailing b
 ## Bench
 
 `bin/nanorust-bench` builds the nanocodexyz repositories with LLVM and nanorust, cold and warm, and reports wall time, CPU time and binary size as interleaved medians.
+
+`runtime` mode also runs criterion benches (evm2 in both dispatch modes, alloy), and `compare` gates a change on two saved outputs: no new fallback, runtime geomean within 1% and compile CPU against LLVM within 2%. `scripts/measure OUT_DIR` runs all of it in one go.
 
 ## Single flight
 

@@ -42,7 +42,7 @@ impl Key {
     }
 
     pub fn location_field_offsets(module: &Module, data_id: DataId) -> Option<(usize, usize)> {
-        let data = module.datas.get(data_id.index())?;
+        let data = module.datas.get(data_id)?;
         if data.mutable || data.tls || data.align < 4 {
             return None;
         }
@@ -65,7 +65,7 @@ impl Key {
             return None;
         };
         let start = usize::try_from(reloc.addend).ok()?;
-        let file_data = module.datas.get(file_id.index())?;
+        let file_data = module.datas.get(file_id)?;
         if file_data.mutable || file_data.tls {
             return None;
         }
@@ -135,7 +135,7 @@ impl Key {
     }
 
     pub fn hash_data_normalized(module: &Module, data_id: DataId) -> Option<(Key, Option<(usize, usize)>)> {
-        let data = module.datas.get(data_id.index())?;
+        let data = module.datas.get(data_id)?;
         if data.mutable || data.tls {
             return None;
         }
@@ -483,7 +483,7 @@ impl RefTable {
 #[inline(always)]
 fn canon_val_raw(body: &Body, val_map: &[u64], body_stamp: u32, no_aliases: bool, value: Value) -> u32 {
     let idx = value.index();
-    let resolved_idx = if no_aliases || !matches!(body.values[idx].def, ValueDef::Alias(_)) {
+    let resolved_idx = if no_aliases || !matches!(body.values[Value::new(idx)].def, ValueDef::Alias(_)) {
         idx
     } else {
         body.resolve(value).index()
@@ -659,7 +659,7 @@ impl Keyer {
     }
 
     pub fn body_hash(&mut self, module: &Module, func: FuncId, context: &KeyContext) -> Key {
-        self.body_hash_parts(&module.funcs, module.datas.len(), &module.sigs, func, context)
+        self.body_hash_parts(&module.funcs.raw, module.datas.len(), &module.sigs.raw, func, context)
     }
 
     pub fn body_hash_parts(
@@ -679,7 +679,7 @@ impl Keyer {
         for (block_ord, &block) in body.layout.iter().enumerate() {
             let bidx = block.index();
             self.block_map[bidx] = bstamp_hi | (block_ord as u64);
-            let data = &body.blocks[bidx];
+            let data = &body.blocks[Block::new(bidx)];
             for &param in &data.params {
                 self.val_map[param.index()] = bstamp_hi | u64::from(next_val);
                 next_val += 1;
@@ -712,7 +712,7 @@ impl Keyer {
         }
 
         for &block in &body.layout {
-            let data = &body.blocks[block.index()];
+            let data = &body.blocks[block];
             sink.push_u64(
                 u64::from(data.cold) | (u64::from(data.catch) << 1) | ((data.params.len() as u64) << 8) | ((data.insts.len() as u64) << 32),
             );
@@ -721,7 +721,7 @@ impl Keyer {
                 let mut packed = 0u64;
                 let end = (pi + 8).min(data.params.len());
                 for j in pi..end {
-                    packed |= u64::from(body.values[data.params[j].index()].ty as u8) << ((j - pi) * 8);
+                    packed |= u64::from(body.values[data.params[j]].ty as u8) << ((j - pi) * 8);
                 }
                 sink.push_u64(packed);
                 pi = end;
@@ -730,16 +730,16 @@ impl Keyer {
                 let results = body.inst_results(inst);
                 let res_hdr: u64 = match results.len() {
                     0 => 0,
-                    1 => 1 | (u64::from(body.values[results[0].index()].ty as u8) << 2),
+                    1 => 1 | (u64::from(body.values[results[0]].ty as u8) << 2),
                     n => {
                         sink.push_u64(2 | ((n as u64) << 2));
                         for &res in results {
-                            sink.push_u64(u64::from(body.values[res.index()].ty as u8));
+                            sink.push_u64(u64::from(body.values[res].ty as u8));
                         }
                         3
                     }
                 };
-                match body.insts[inst.index()] {
+                match body.insts[inst] {
                     InstData::Iconst { ty, imm } => {
                         let hi = if ignore_imm { 0 } else { (imm >> 64) as u64 };
                         let lo = if ignore_imm { 0 } else { imm as u64 };
@@ -903,7 +903,7 @@ impl Keyer {
                     }
                     InstData::Switch { arg, table } => {
                         let a = canon_val_raw(body, val_map, body_stamp, no_aliases, arg);
-                        let jt = &body.jump_tables[table.index()];
+                        let jt = &body.jump_tables[table];
                         sink.push_u64(res_hdr | (27 << 8) | (u64::from(a) << 32));
                         hash_block_call_raw(body, val_map, block_map, body_stamp, no_aliases, jt.default, &mut sink);
                         sink.push_u64(jt.cases.len() as u64);
@@ -983,6 +983,14 @@ impl Keyer {
                         sink.push_u64(res_hdr | (41 << 8));
                         refs.hash_callee(sigs, callee, &mut sink);
                         hash_val_list_raw(body, val_map, body_stamp, no_aliases, args, &mut sink);
+                    }
+                    InstData::Kernel { kernel, args } => {
+                        sink.push_u64(res_hdr | (42 << 8) | ((kernel as u64) << 16));
+                        hash_val_list_raw(body, val_map, body_stamp, no_aliases, args, &mut sink);
+                    }
+                    InstData::VectorReduce { op, lanes, arg } => {
+                        let a = canon_val_raw(body, val_map, body_stamp, no_aliases, arg);
+                        sink.push_u64(res_hdr | (43 << 8) | ((op as u64) << 16) | ((lanes as u64) << 24) | (u64::from(a) << 32));
                     }
                 }
             }

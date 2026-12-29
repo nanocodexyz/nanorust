@@ -1,0 +1,111 @@
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <_copy_168>:
+; CHECK-NEXT: ldp q16, q17, [x1]
+; CHECK-NEXT: ldp q18, q19, [x1, #0x20]
+; CHECK-NEXT: stp q16, q17, [x0]
+; CHECK-NEXT: stp q18, q19, [x0, #0x20]
+; CHECK-NEXT: ldp q16, q17, [x1, #0x40]
+; CHECK-NEXT: ldp q18, q19, [x1, #0x60]
+; CHECK-NEXT: stp q16, q17, [x0, #0x40]
+; CHECK-NEXT: stp q18, q19, [x0, #0x60]
+; CHECK-NEXT: ldp q16, q17, [x1, #0x80]
+; CHECK-NEXT: ldr x9, [x1, #0xa0]
+; CHECK-NEXT: stp q16, q17, [x0, #0x80]
+; CHECK-NEXT: str x9, [x0, #0xa0]
+; CHECK-NEXT: ret
+func f0 "copy_168" export default c (ptr, ptr) -> () {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.i64 168
+    memcpy v0, v1, v2
+    return
+}
+; CHECK-LABEL: <_move_200>:
+; CHECK-NEXT: ldp q16, q17, [x1]
+; CHECK-NEXT: ldp q18, q19, [x1, #0x20]
+; CHECK-NEXT: ldp q20, q21, [x1, #0x40]
+; CHECK-NEXT: ldp q22, q23, [x1, #0x60]
+; CHECK-NEXT: ldp q24, q25, [x1, #0x80]
+; CHECK-NEXT: ldp q26, q27, [x1, #0xa0]
+; CHECK-NEXT: ldr x9, [x1, #0xc0]
+; CHECK-NEXT: stp q16, q17, [x0]
+; CHECK-NEXT: stp q18, q19, [x0, #0x20]
+; CHECK-NEXT: stp q20, q21, [x0, #0x40]
+; CHECK-NEXT: stp q22, q23, [x0, #0x60]
+; CHECK-NEXT: stp q24, q25, [x0, #0x80]
+; CHECK-NEXT: stp q26, q27, [x0, #0xa0]
+; CHECK-NEXT: str x9, [x0, #0xc0]
+; CHECK-NEXT: ret
+func f1 "move_200" export default c (ptr, ptr) -> () {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.i64 200
+    memmove v0, v1, v2
+    return
+}
+; CHECK-LABEL: <_zero_168>:
+; CHECK-NEXT: movi.2d v16, #0000000000000000
+; CHECK-NEXT: stp q16, q16, [x0]
+; CHECK-NEXT: stp q16, q16, [x0, #0x20]
+; CHECK-NEXT: stp q16, q16, [x0, #0x40]
+; CHECK-NEXT: stp q16, q16, [x0, #0x60]
+; CHECK-NEXT: stp q16, q16, [x0, #0x80]
+; CHECK-NEXT: str xzr, [x0, #0xa0]
+; CHECK-NEXT: ret
+func f2 "zero_168" export default c (ptr) -> () {
+block0(v0: ptr):
+    v1 = iconst.i8 0
+    v2 = iconst.i64 168
+    memset v0, v1, v2
+    return
+}
+; CHECK-LABEL: <_fill_100>:
+; CHECK-NEXT: dup.16b v16, w1
+; CHECK-NEXT: stp q16, q16, [x0]
+; CHECK-NEXT: stp q16, q16, [x0, #0x20]
+; CHECK-NEXT: stp q16, q16, [x0, #0x40]
+; CHECK-NEXT: mov.d x9, v16[0]
+; CHECK-NEXT: str w9, [x0, #0x60]
+; CHECK-NEXT: ret
+func f3 "fill_100" export default c (ptr, i8) -> () {
+block0(v0: ptr, v1: i8):
+    v2 = iconst.i64 100
+    memset v0, v1, v2
+    return
+}
+; CHECK-LABEL: <_fill_a7_99>:
+; CHECK-NEXT: movi.16b v16, #0xa7
+; CHECK-NEXT: stp q16, q16, [x0]
+; CHECK-NEXT: stp q16, q16, [x0, #0x20]
+; CHECK-NEXT: stp q16, q16, [x0, #0x40]
+; CHECK-NEXT: mov.d x9, v16[0]
+; CHECK-NEXT: strh w9, [x0, #0x60]
+; CHECK-NEXT: strb w9, [x0, #0x62]
+; CHECK-NEXT: ret
+func f4 "fill_a7_99" export default c (ptr) -> () {
+block0(v0: ptr):
+    v1 = iconst.i8 167
+    v2 = iconst.i64 99
+    memset v0, v1, v2
+    return
+}
+; CHECK-LABEL: <_move_256>:
+; CHECK-COUNT-8: ldp q{{[0-9]+}}, q{{[0-9]+}}, [x1
+; CHECK-NEXT: stp q16, q17, [x0]
+; CHECK-COUNT-7: stp q{{[0-9]+}}, q{{[0-9]+}}, [x0, #0x
+; CHECK-NEXT: ret
+func f5 "move_256" export default c (ptr, ptr) -> () {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.i64 256
+    memmove v0, v1, v2
+    return
+}
+; CHECK-LABEL: <_copy_257>:
+; CHECK: mov x2, #0x101
+; CHECK-NEXT: bl
+func f6 "copy_257" export default c (ptr, ptr) -> () {
+block0(v0: ptr, v1: ptr):
+    v2 = iconst.i64 257
+    memcpy v0, v1, v2
+    return
+}

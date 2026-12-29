@@ -8,3 +8,4 @@ pub mod prelude;
 pub mod reduce;
 pub mod simd;
 pub mod stmt;
+pub mod tail;

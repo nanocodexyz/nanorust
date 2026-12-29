@@ -22,7 +22,7 @@ const UNWIND_DROP_HITS: u64 = 100;
 
 fn add_func(module: &mut Module, name: &str, sig: &Signature, linkage: Linkage, body: Body) -> FuncId {
     let id = module.declare_func(name, sig.clone(), linkage, Visibility::Default);
-    module.funcs[id.index()].body = Some(body);
+    module.funcs[id].body = Some(body);
     id
 }
 
@@ -230,7 +230,7 @@ pub fn verify_ir_tests() -> Result<String, String> {
     let helper = engine.func_id("helper_square").ok_or("helper_square missing")?;
     let patch_started = Instant::now();
     engine
-        .patch_function(helper, patched.funcs[helper.index()].body.clone().ok_or("patched body")?)
+        .patch_function(helper, patched.funcs[helper].body.clone().ok_or("patched body")?)
         .map_err(|e| format!("patch: {e}"))?;
     let patched_suite = IrTestSuite::discover(&patched);
     let moved = changed(suite.tests(), patched_suite.tests());
@@ -246,7 +246,7 @@ pub fn verify_ir_tests() -> Result<String, String> {
     })?;
     expect(after_patch.len() == 3, || format!("patch rerun ran {} tests", after_patch.len()))?;
     engine
-        .patch_function(helper, ir_test_module(0).funcs[helper.index()].body.clone().ok_or("body")?)
+        .patch_function(helper, ir_test_module(0).funcs[helper].body.clone().ok_or("body")?)
         .map_err(|e| format!("patch back: {e}"))?;
     let restored = run_selected_ir(&IrTestSuite::discover(&ir_test_module(0)), &engine, &mut cache);
     let square = restored
@@ -1332,12 +1332,12 @@ QUIT
     let mut bad_mod = nanorust_ir::Module::new();
     let bad_sig = nanorust_ir::Signature::new(&[nanorust_ir::Type::I64], &[nanorust_ir::Type::I64]);
     let bad_fid = bad_mod.declare_func("bad", bad_sig, nanorust_ir::Linkage::Export, nanorust_ir::Visibility::Default);
-    let mut bad_b = nanorust_ir::FunctionBuilder::new(&bad_mod.funcs[bad_fid.index()].sig);
+    let mut bad_b = nanorust_ir::FunctionBuilder::new(&bad_mod.funcs[bad_fid].sig);
     let entry = bad_b.body.entry();
     let p0 = bad_b.body.block_params(entry)[0];
     let _slot = bad_b.create_slot(1 << 30, 16);
     bad_b.ret(&[p0]);
-    bad_mod.funcs[bad_fid.index()].body = Some(bad_b.finish());
+    bad_mod.funcs[bad_fid].body = Some(bad_b.finish());
     let bad_ir_path = dir.join("bad_strict.nirb");
     fs::write(&bad_ir_path, nanorust_ir::encode_module(&bad_mod)).map_err(|e| format!("write bad_strict.nirb: {e}"))?;
     let strict_out = Command::new(&exe)

@@ -1,0 +1,12 @@
+[package]
+name = "nanorust-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nanorust_abi"
+
+[dependencies]
+nanorust-ir = { path = "../ir" }
+nanorust-sim-core = { path = "../sim-core" }

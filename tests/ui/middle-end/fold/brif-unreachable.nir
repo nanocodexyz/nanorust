@@ -1,0 +1,59 @@
+; RUN: %nanorust-ir opt --pass fold "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+func f0 "die" import default c () -> ()
+
+; CHECK-LABEL: func f1 "dead_else"
+; CHECK-NOT: brif
+; CHECK: jump block1
+; CHECK: block1:
+func f1 "dead_else" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 10
+    v2 = icmp ult v0, v1
+    brif v2, block1, block2
+block1:
+    return v0
+block2:
+    unreachable
+}
+
+; CHECK-LABEL: func f2 "dead_then"
+; CHECK-NOT: brif
+; CHECK: jump block1(v0)
+; CHECK: block1(v3: i64):
+func f2 "dead_then" export default c (i64) -> (i64) {
+block0(v0: i64):
+    brif v0, block2, block1(v0)
+block1(v3: i64):
+    return v3
+block2:
+    unreachable
+}
+
+; CHECK-LABEL: func f3 "noreturn_call"
+; CHECK: brif v2, block1, block2
+func f3 "noreturn_call" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 10
+    v2 = icmp ult v0, v1
+    brif v2, block1, block2
+block1:
+    return v0
+block2:
+    call f0()
+    unreachable
+}
+
+; CHECK-LABEL: func f4 "trap_edge"
+; CHECK: brif v2, block1, block2
+func f4 "trap_edge" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 10
+    v2 = icmp ult v0, v1
+    brif v2, block1, block2
+block1:
+    return v0
+block2:
+    trap
+}

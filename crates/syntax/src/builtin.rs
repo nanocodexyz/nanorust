@@ -1,6 +1,7 @@
 use crate::ast::{Ast, N};
 use crate::lex::Tokens;
 use crate::token::T;
+use nanorust_index::DenseBitSet;
 use nanorust_sim_core::{Canary, armed};
 
 pub const TEMPLATE_PIECES_MAX: usize = 1 << 16;
@@ -400,7 +401,7 @@ fn space_between(kinds: &[T], at: usize) -> bool {
     true
 }
 
-pub fn print_tokens(kinds: &[T], texts: &[&str], adjacent: &[bool]) -> String {
+pub fn print_tokens(kinds: &[T], texts: &[&str], adjacent: &DenseBitSet<usize>) -> String {
     let visible: Vec<usize> = (0..kinds.len())
         .filter(|&at| !matches!(texts[at], "\u{2e28}" | "\u{2e29}"))
         .collect();
@@ -409,7 +410,7 @@ pub fn print_tokens(kinds: &[T], texts: &[&str], adjacent: &[bool]) -> String {
     for (index, &at) in visible.iter().enumerate() {
         out.push_str(texts[at]);
         let invisible_next = at + 1 < texts.len() && matches!(texts[at + 1], "\u{2e28}" | "\u{2e29}");
-        if index + 1 < visible.len() && (invisible_next || !adjacent[at]) && space_between(&kinds, index) {
+        if index + 1 < visible.len() && (invisible_next || !adjacent.contains(at)) && space_between(&kinds, index) {
             out.push(' ');
         }
     }

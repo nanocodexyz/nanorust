@@ -1286,9 +1286,9 @@ impl<'a> Lower<'a> {
             return addr;
         }
         if let Ok(off_i32) = i32::try_from(off)
-            && let nanorust_ir::ValueDef::Result(inst, 0) = self.b.body.values[addr.index()].def
+            && let nanorust_ir::ValueDef::Result(inst, 0) = self.b.body.values[addr].def
         {
-            match self.b.body.insts[inst.index()] {
+            match self.b.body.insts[inst] {
                 nanorust_ir::InstData::StackAddr { slot, offset: base_off } => {
                     if let Some(sum) = base_off.checked_add(off_i32) {
                         return self.b.stack_addr(slot, sum);
@@ -8362,7 +8362,7 @@ impl<'a> Lower<'a> {
             if self.module.func(void_fn).body.is_none() {
                 let mut fb = nanorust_ir::FunctionBuilder::new(&void_sig);
                 fb.ret(&[]);
-                self.module.funcs[void_fn.index()].body = Some(fb.finish());
+                self.module.funcs[void_fn].body = Some(fb.finish());
             }
             let vt_name = "__front_waker_noop_vtable";
             let clone_sig = Signature::new(&[Type::Ptr], &[Type::Ptr, Type::Ptr]);
@@ -8417,7 +8417,7 @@ impl<'a> Lower<'a> {
                 let null_p = fb.iconst(Type::Ptr, 0);
                 let vt_p = fb.data_addr(vt_id, 0);
                 fb.ret(&[null_p, vt_p]);
-                self.module.funcs[clone_fn.index()].body = Some(fb.finish());
+                self.module.funcs[clone_fn].body = Some(fb.finish());
             }
             let wk_name = "__front_waker_noop_static";
             let wk_id = if let Some((idx, _)) = self.module.datas.iter().enumerate().find(|(_, d)| d.name == wk_name) {
@@ -17669,7 +17669,7 @@ impl<'a> Lower<'a> {
                         }
                     }
                     for bb in [head, check_b_none, check_b_some, cmp_bb, false_bb, done] {
-                        if self.b.body.blocks[bb.index()].insts.is_empty() {
+                        if self.b.body.blocks[bb].insts.is_empty() {
                             self.b.switch_to_block(bb);
                             self.b.trap();
                         }
@@ -25876,7 +25876,7 @@ impl<'a> Lower<'a> {
             let lop = fb.iconst(Type::Ptr, lo as u128);
             let hip = fb.iconst(Type::Ptr, hi as u128);
             fb.ret(&[lop, hip]);
-            self.module.funcs[fid.index()].body = Some(fb.finish());
+            self.module.funcs[fid].body = Some(fb.finish());
         }
         fid
     }
@@ -26094,7 +26094,7 @@ impl<'a> Lower<'a> {
                     child.b.ret(&[]);
                 }
                 let finished = child.b.finish();
-                self.module.funcs[drop_id.index()].body = Some(finished);
+                self.module.funcs[drop_id].body = Some(finished);
             }
             relocs.push(nanorust_ir::Reloc {
                 offset: 0,
@@ -26243,7 +26243,7 @@ impl<'a> Lower<'a> {
                     child.b.ret(&[sv_cast]);
                 }
                 let finished = child.b.finish();
-                self.module.funcs[fid.index()].body = Some(finished);
+                self.module.funcs[fid].body = Some(finished);
                 Ok(Some(fid))
             }
             None => Ok(None),

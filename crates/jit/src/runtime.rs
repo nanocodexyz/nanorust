@@ -1,25 +1,12 @@
+use nanorust_sys::{RTLD_DEFAULT, RTLD_LOCAL, RTLD_NOW, dlclose, dlerror, dlopen, dlsym, mmap, munmap, write};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_void};
 use std::sync::{Mutex, OnceLock};
-
-const RTLD_LOCAL: i32 = 0;
-const RTLD_NOW: i32 = 2;
 
 static DSO_HANDLE: usize = 0;
 
-unsafe extern "C" {
-    fn dlsym(handle: *mut u8, symbol: *const i8) -> *mut u8;
-    fn dlopen(filename: *const i8, flags: i32) -> *mut u8;
-    fn dlclose(handle: *mut u8) -> i32;
-    fn dlerror() -> *const i8;
-    fn pthread_self() -> usize;
-    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
-    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
-    fn munmap(addr: *mut u8, len: usize) -> i32;
-}
-
-fn dlsym_with_handle(handle: *mut u8, name: &str) -> Option<usize> {
+fn dlsym_with_handle(handle: *mut c_void, name: &str) -> Option<usize> {
     let bytes = name.as_bytes();
     if bytes.contains(&0) {
         return None;
@@ -27,7 +14,7 @@ fn dlsym_with_handle(handle: *mut u8, name: &str) -> Option<usize> {
     if bytes.len() < 256 {
         let mut buf = [0u8; 256];
         buf[..bytes.len()].copy_from_slice(bytes);
-        let ptr = unsafe { dlsym(handle, buf.as_ptr() as *const i8) };
+        let ptr = unsafe { dlsym(handle, buf.as_ptr().cast()) };
         return if ptr.is_null() { None } else { Some(ptr as usize) };
     }
     let c_name = CString::new(name).ok()?;
@@ -41,7 +28,7 @@ fn shared_lib_cache() -> &'static Mutex<BTreeMap<String, usize>> {
 }
 
 pub struct SharedLib {
-    handle: *mut u8,
+    handle: *mut c_void,
     cached: bool,
 }
 
@@ -52,7 +39,7 @@ impl SharedLib {
     pub fn open(path: &str) -> Result<SharedLib, String> {
         if let Some(&cached) = shared_lib_cache().lock().expect("shared lib cache lock").get(path) {
             return Ok(SharedLib {
-                handle: cached as *mut u8,
+                handle: cached as *mut c_void,
                 cached: true,
             });
         }
@@ -74,7 +61,7 @@ impl SharedLib {
         Ok(SharedLib { handle, cached: true })
     }
 
-    pub fn handle(&self) -> *mut u8 {
+    pub fn handle(&self) -> *mut c_void {
         self.handle
     }
 
@@ -89,10 +76,6 @@ impl Drop for SharedLib {
             let _ = unsafe { dlclose(self.handle) };
         }
     }
-}
-
-pub fn current_thread_pointer() -> usize {
-    unsafe { pthread_self() }
 }
 
 #[repr(C)]
@@ -342,7 +325,7 @@ pub extern "C" fn jit_tls_get_addr(desc: *const TlsDesc) -> *mut u8 {
     let desc = unsafe { *desc };
     if desc.kind == TLS_KIND_EXTERNAL_TPOFF {
         let tpoff = desc.init_ptr as isize;
-        return current_thread_pointer().wrapping_add_signed(tpoff) as *mut u8;
+        return nanorust_sys::thread_pointer().wrapping_add_signed(tpoff) as *mut u8;
     }
     if desc.kind == TLS_KIND_EXTERNAL_DLSYM {
         return EXT_TLS_CACHE.with(|cache| {
@@ -350,7 +333,7 @@ pub extern "C" fn jit_tls_get_addr(desc: *const TlsDesc) -> *mut u8 {
             if let Some(&addr) = cache.borrow().get(&key) {
                 return addr as *mut u8;
             }
-            let ptr = unsafe { dlsym(desc.handle, desc.init_ptr as *const i8) };
+            let ptr = unsafe { dlsym(desc.handle.cast(), desc.init_ptr as *const i8) }.cast::<u8>();
             assert!(!ptr.is_null(), "external TLS symbol lookup returned null");
             cache.borrow_mut().insert(key, ptr as usize);
             ptr
@@ -460,12 +443,12 @@ fn libm_handle() -> Option<usize> {
     })
 }
 
-pub fn dlsym_default_handle(name: &str) -> Option<(usize, *mut u8)> {
-    if let Some(addr) = dlsym_with_handle(std::ptr::null_mut(), name) {
-        return Some((addr, std::ptr::null_mut()));
+pub fn dlsym_default_handle(name: &str) -> Option<(usize, *mut c_void)> {
+    if let Some(addr) = dlsym_with_handle(RTLD_DEFAULT, name) {
+        return Some((addr, RTLD_DEFAULT));
     }
     libm_handle().and_then(|handle| {
-        let ptr = handle as *mut u8;
+        let ptr = handle as *mut c_void;
         dlsym_with_handle(ptr, name).map(|addr| (addr, ptr))
     })
 }

@@ -5,7 +5,7 @@ mod solver;
 
 use crate::machine::{Tools, with_input};
 use crate::{Stats, Violation};
-use nanorust_ir::{BinaryOp, Body, CastOp, InstData, IntCC, Module, OverflowOp, UnaryOp, Value, ValueDef};
+use nanorust_ir::{BinaryOp, Body, CastOp, FuncId, InstData, IntCC, Module, OverflowOp, UnaryOp, Value, ValueDef};
 use nanorust_sim_core::Check;
 use std::fmt::Write;
 use std::path::Path;
@@ -293,12 +293,12 @@ fn icmp(cond: IntCC, lhs: &str, rhs: &str) -> String {
 }
 
 pub fn body_of(module: &Module) -> &Body {
-    module.funcs[0].body.as_ref().expect("function body")
+    module.funcs[FuncId(0)].body.as_ref().expect("function body")
 }
 
 pub fn iconst_of(body: &Body, value: Value) -> Option<u128> {
-    match body.values[body.resolve(value).index()].def {
-        ValueDef::Result(inst, 0) => match body.insts[inst.index()] {
+    match body.values[body.resolve(value)].def {
+        ValueDef::Result(inst, 0) => match body.insts[inst] {
             InstData::Iconst { imm, .. } => Some(imm),
             _ => None,
         },
@@ -322,8 +322,8 @@ pub fn terms(body: &Body, prefix: &str, params: &[&str], cuts: &[(Value, &str)])
     let mut defs = String::new();
     let mut traps: Vec<String> = Vec::new();
     let mut returns: Option<Vec<String>> = None;
-    for inst in &body.blocks[entry.index()].insts {
-        let data = body.insts[inst.index()];
+    for inst in &body.blocks[entry].insts {
+        let data = body.insts[*inst];
         let results = body.inst_results(*inst);
         let name = |value: Value| {
             names[body.resolve(value).index()]

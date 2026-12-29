@@ -1,4 +1,5 @@
 use crate::ty::{K, Ty, Tys};
+use nanorust_index::{DenseBitSet, IndexVec};
 use nanorust_ir::{FastMap, FastSet, Signature};
 
 pub const NONE: u32 = u32::MAX;
@@ -575,14 +576,14 @@ pub struct World {
     pub def_params: Vec<u32>,
     pub def_ty: Vec<Ty>,
     pub def_node: Vec<u32>,
-    pub def_has_self: Vec<bool>,
+    pub def_has_self: DenseBitSet<u32>,
     pub def_variants: Vec<Vec<u32>>,
     pub def_variant_idx: FastMap<u32, u32>,
     pub def_fields: Vec<Vec<Field>>,
     pub def_discr: Vec<u128>,
     pub def_repr: std::sync::Arc<FastMap<u32, (Prim, bool)>>,
     pub def_adt_repr: std::sync::Arc<FastMap<u32, AdtRepr>>,
-    pub def_ctor_fn: Vec<bool>,
+    pub def_ctor_fn: DenseBitSet<u32>,
     pub types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
     pub values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
     pub impl_trait: std::sync::Arc<FastMap<u32, (u32, Vec<Ty>)>>,
@@ -598,7 +599,7 @@ pub struct World {
     pub tls_statics: std::sync::Arc<FastMap<u32, u32>>,
     pub lang: std::sync::Arc<FastMap<u32, u32>>,
     pub layouts: Vec<std::sync::Arc<Layout>>,
-    pub layout_of: Vec<u32>,
+    pub layout_of: IndexVec<Ty, u32>,
     pub monos: FastMap<(u32, Ty), u32>,
     pub mono: Vec<std::sync::Arc<Mono>>,
     pub prelude: std::sync::Arc<Vec<u32>>,
@@ -655,11 +656,11 @@ impl World {
         self.def_params.push(0);
         self.def_ty.push(Ty::NONE);
         self.def_node.push(node);
-        self.def_has_self.push(false);
+        self.def_has_self.resize(self.def_has_self.domain_size() + 1);
         self.def_variants.push(Vec::new());
         self.def_fields.push(Vec::new());
         self.def_discr.push(0);
-        self.def_ctor_fn.push(false);
+        self.def_ctor_fn.resize(self.def_ctor_fn.domain_size() + 1);
         id
     }
 
@@ -854,7 +855,7 @@ impl World {
         if ty.is_scratch() {
             return None;
         }
-        let id = *self.layout_of.get(ty.0 as usize)?;
+        let id = *self.layout_of.get(ty)?;
         if id == NONE { None } else { Some(id) }
     }
 
@@ -865,7 +866,7 @@ impl World {
         if idx >= self.layout_of.len() {
             self.layout_of.resize(idx + 1, NONE);
         }
-        self.layout_of[idx] = id;
+        self.layout_of[ty] = id;
     }
 
     pub fn add_mono(&mut self, def: u32, args: Ty, mono: Mono) -> u32 {
@@ -1757,9 +1758,9 @@ impl World {
         assert!(!self.tys.has_scratch(), "cannot extract delta while scratch overlay is active");
         let pt = prev_tys as usize;
         let prev_args = self.tys.args_start[pt] as usize;
-        let kind = self.tys.kind[pt..].to_vec();
-        let a = self.tys.a[pt..].to_vec();
-        let b = self.tys.b[pt..].to_vec();
+        let kind = self.tys.kind.raw[pt..].to_vec();
+        let a = self.tys.a.raw[pt..].to_vec();
+        let b = self.tys.b.raw[pt..].to_vec();
         let args_start: Vec<u32> = self.tys.args_start[pt..].iter().map(|&s| s - prev_args as u32).collect();
         let args = self.tys.args[prev_args..].to_vec();
         let mut new_def_hashes: FastMap<u32, u128> = FastMap::default();
@@ -1798,9 +1799,9 @@ impl World {
         assert!(!self.tys.has_scratch(), "cannot extract delta while scratch overlay is active");
         let bt = base_tys as usize;
         let base_args = self.tys.args_start[bt] as usize;
-        let kind = self.tys.kind[bt..].to_vec();
-        let a = self.tys.a[bt..].to_vec();
-        let b = self.tys.b[bt..].to_vec();
+        let kind = self.tys.kind.raw[bt..].to_vec();
+        let a = self.tys.a.raw[bt..].to_vec();
+        let b = self.tys.b.raw[bt..].to_vec();
         let args_start: Vec<u32> = self.tys.args_start[bt..].iter().map(|&s| s - base_args as u32).collect();
         let args = self.tys.args[base_args..].to_vec();
         let mut new_def_hashes: FastMap<u32, u128> = FastMap::default();
@@ -2054,14 +2055,14 @@ pub struct WorldSnapshot {
     def_params: Vec<u32>,
     def_ty: Vec<Ty>,
     def_node: Vec<u32>,
-    def_has_self: Vec<bool>,
+    def_has_self: DenseBitSet<u32>,
     def_variants: Vec<Vec<u32>>,
     def_variant_idx: FastMap<u32, u32>,
     def_fields: Vec<Vec<Field>>,
     def_discr: Vec<u128>,
     def_repr: std::sync::Arc<FastMap<u32, (Prim, bool)>>,
     def_adt_repr: std::sync::Arc<FastMap<u32, AdtRepr>>,
-    def_ctor_fn: Vec<bool>,
+    def_ctor_fn: DenseBitSet<u32>,
     types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
     values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
     impl_trait: std::sync::Arc<FastMap<u32, (u32, Vec<Ty>)>>,
@@ -2077,7 +2078,7 @@ pub struct WorldSnapshot {
     tls_statics: std::sync::Arc<FastMap<u32, u32>>,
     lang: std::sync::Arc<FastMap<u32, u32>>,
     layouts: Vec<std::sync::Arc<Layout>>,
-    layout_of: Vec<u32>,
+    layout_of: IndexVec<Ty, u32>,
     monos: FastMap<(u32, Ty), u32>,
     mono: Vec<std::sync::Arc<Mono>>,
     prelude: std::sync::Arc<Vec<u32>>,
@@ -2115,7 +2116,7 @@ pub struct WorldSnapshot {
     ext_def_src: FastMap<u32, (u16, u32)>,
     ext_ty_memo: FastMap<(u16, u32), Ty>,
     ext_adt_loaded: FastMap<u32, bool>,
-    ext_drop_memo: Vec<u8>,
+    ext_drop_memo: IndexVec<Ty, u8>,
     ext_prelude: std::sync::Arc<FastMap<(u32, bool), u32>>,
     ext_local_rec: Option<u16>,
     ext_local_shards: std::sync::Arc<FastSet<u16>>,
@@ -2455,7 +2456,11 @@ impl World {
             tls_statics: std::sync::Arc::clone(&self.tls_statics),
             lang: std::sync::Arc::clone(&self.lang),
             layouts: if with_lower_caches { self.layouts.clone() } else { Vec::new() },
-            layout_of: if with_lower_caches { self.layout_of.clone() } else { Vec::new() },
+            layout_of: if with_lower_caches {
+                self.layout_of.clone()
+            } else {
+                IndexVec::new()
+            },
             monos: if with_lower_caches {
                 self.monos.clone()
             } else {
@@ -2510,7 +2515,11 @@ impl World {
         world.ext.def_src = self.ext.def_src.clone();
         world.ext.ty_memo = self.ext.ty_memo.clone();
         world.ext.adt_loaded = self.ext.adt_loaded.clone();
-        world.ext.drop_memo = if with_closures { self.ext.drop_memo.clone() } else { Vec::new() };
+        world.ext.drop_memo = if with_closures {
+            self.ext.drop_memo.clone()
+        } else {
+            IndexVec::new()
+        };
         world.ext.prelude = std::sync::Arc::clone(&self.ext.prelude);
         world.ext.local_rec = self.ext.local_rec;
         world.ext.local_shards = std::sync::Arc::clone(&self.ext.local_shards);

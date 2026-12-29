@@ -1,0 +1,30 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "scan_quote"
+; CHECK: load.i8
+; CHECK: brif {{v[0-9]+}}, block{{[0-9]+}}(v2), block[[VEC:[0-9]+]]
+; CHECK: block[[VEC]]:
+; CHECK-NOT: load.i8
+; CHECK: load.v128
+; CHECK: movemask.i8x16
+func f0 "scan_quote" export default c (ptr, i64, i64) -> (i64) {
+block0(v0: ptr, v1: i64, v2: i64):
+    jump block1(v2)
+block1(v3: i64):
+    v4 = icmp ult v3, v1
+    brif v4, block2, block3(v3)
+block2:
+    v5 = bitcast.ptr v3
+    v6 = iadd.ptr v0, v5
+    v7 = load.i8 [v6 + 0] align 1
+    v8 = iconst.i8 34
+    v9 = icmp eq v7, v8
+    brif v9, block3(v3), block4
+block4:
+    v10 = iconst.i64 1
+    v11 = iadd.i64 v3, v10
+    jump block1(v11)
+block3(v12: i64):
+    return v12
+}

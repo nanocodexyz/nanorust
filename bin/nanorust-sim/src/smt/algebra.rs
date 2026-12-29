@@ -3,8 +3,8 @@ use crate::ir::check::{Call, interpret};
 use crate::ir::generate::arguments;
 use crate::{Stats, Violation};
 use nanorust_ir::{
-    BinaryOp, Body, CastOp, FunctionBuilder, InstData, IntCC, Linkage, Module, OverflowOp, Signature, Type, UnaryOp, Value, ValueDef,
-    Visibility, print_module, verify_module,
+    BinaryOp, Body, CastOp, FuncId, FunctionBuilder, InstData, IntCC, Linkage, Module, OverflowOp, Signature, Type, UnaryOp, Value,
+    ValueDef, Visibility, print_module, verify_module,
 };
 use nanorust_opt::Pass;
 use nanorust_sim_core::{Canary, Prng, armed};
@@ -773,7 +773,7 @@ impl Proof<'_> {
     }
 
     fn concrete(&mut self, module: &Module, runs: &[Call]) -> Result<(), Violation> {
-        let sig = &module.funcs[0].sig;
+        let sig = &module.funcs[FuncId(0)].sig;
         let mut query = String::new();
         let mut differ = vec!["false".to_string()];
         for (index, run) in runs.iter().enumerate() {
@@ -809,7 +809,7 @@ impl Proof<'_> {
     }
 
     fn step(&mut self, before: &Module, after: &Module, witnessed: &mut bool) -> Result<bool, Violation> {
-        let sig = &before.funcs[0].sig;
+        let sig = &before.funcs[FuncId(0)].sig;
         assert!(sig.params.len() <= PARAMS_MAX);
         let names = &NAMES[..sig.params.len()];
         let vars: Vec<(&str, u32)> = names.iter().copied().zip(sig.param_types().iter().map(|ty| ty.bits())).collect();
@@ -860,7 +860,7 @@ impl Proof<'_> {
         if let Err(error) = verify_module(&module) {
             return Err(self.fail("Harness", format!("generated module fails verification: {error}"), &module));
         }
-        let params = module.funcs[0].sig.param_types();
+        let params = module.funcs[FuncId(0)].sig.param_types();
         let calls: Vec<(String, Vec<u128>)> = (0..CONCRETE_TUPLES_PER_BODY)
             .map(|_| ("f".to_string(), arguments(prng, &params)))
             .collect();
@@ -917,7 +917,7 @@ fn make_canary_pair(
         b.ret(&out);
         let mut m = Module::new();
         let fid = m.declare_func("f", sig.clone(), Linkage::Export, Visibility::Default);
-        m.funcs[fid.index()].body = Some(b.finish());
+        m.funcs[fid].body = Some(b.finish());
         m
     };
     (make(Box::new(build_before)), make(Box::new(build_after)))
@@ -1119,7 +1119,7 @@ fn generate(template: &Template, mut prng: Prng) -> Module {
     let sig = Signature::new(&types(body.block_params(body.entry())), &types(&roots));
     let mut module = Module::new();
     let func = module.declare_func("f", sig, Linkage::Export, Visibility::Default);
-    module.funcs[func.index()].body = Some(body);
+    module.funcs[func].body = Some(body);
     module
 }
 
@@ -1136,13 +1136,13 @@ fn label(data: InstData) -> String {
 
 fn live(body: &Body) -> Vec<bool> {
     let mut live = vec![false; body.insts.len()];
-    for inst in body.blocks[body.entry().index()].insts.iter().rev() {
-        if matches!(body.insts[inst.index()], InstData::Return { .. }) {
+    for inst in body.blocks[body.entry()].insts.iter().rev() {
+        if matches!(body.insts[*inst], InstData::Return { .. }) {
             live[inst.index()] = true;
         }
         if live[inst.index()] {
             body.for_each_arg(*inst, |value| {
-                if let ValueDef::Result(def, _) = body.values[body.resolve(value).index()].def {
+                if let ValueDef::Result(def, _) = body.values[body.resolve(value)].def {
                     live[def.index()] = true;
                 }
             });
@@ -1153,18 +1153,18 @@ fn live(body: &Body) -> Vec<bool> {
 
 fn traced(before: &Module) -> (Body, Vec<(Value, Value)>) {
     let mut probe = before.clone();
-    let body = probe.funcs[0].body.as_mut().expect("function body");
+    let body = probe.funcs[FuncId(0)].body.as_mut().expect("function body");
     let entry = body.entry();
     let terminator = body.terminator(entry).expect("return");
-    let results: Vec<Value> = body.blocks[entry.index()]
+    let results: Vec<Value> = body.blocks[entry]
         .insts
         .iter()
         .flat_map(|inst| body.inst_results(*inst).to_vec())
         .collect();
     let args = body.make_list(&results);
-    body.insts[terminator.index()] = InstData::Return { args };
+    body.insts[terminator] = InstData::Return { args };
     nanorust_opt::run_pass(&mut probe, Pass::Fold);
-    let folded = probe.funcs[0].body.take().expect("function body");
+    let folded = probe.funcs[FuncId(0)].body.take().expect("function body");
     let targets = folded.inst_args(terminator);
     assert!(targets.len() == results.len());
     (folded, results.into_iter().zip(targets).collect())
@@ -1173,12 +1173,12 @@ fn traced(before: &Module) -> (Body, Vec<(Value, Value)>) {
 fn rewrites(module: &Module, after: &Body) -> Vec<(String, String)> {
     let before = body_of(module);
     let (folded, replaced) = traced(module);
-    let kept = &after.blocks[after.entry().index()].insts;
+    let kept = &after.blocks[after.entry()].insts;
     let live = live(before);
-    let gone = |value: &Value| matches!(before.values[value.index()].def, ValueDef::Result(def, _) if !kept.contains(&def));
+    let gone = |value: &Value| matches!(before.values[*value].def, ValueDef::Result(def, _) if !kept.contains(&def));
     let mut keys = Vec::new();
-    for inst in &before.blocks[before.entry().index()].insts {
-        let data = before.insts[inst.index()];
+    for inst in &before.blocks[before.entry()].insts {
+        let data = before.insts[*inst];
         let old = before.inst_args(*inst);
         if !live[inst.index()] || old.is_empty() || matches!(data, InstData::Return { .. }) {
             continue;
@@ -1188,17 +1188,17 @@ fn rewrites(module: &Module, after: &Body) -> Vec<(String, String)> {
             let targets: Vec<String> = replaced
                 .iter()
                 .filter(|(result, _)| before.inst_results(*inst).contains(result))
-                .map(|(_, value)| match folded.values[value.index()].def {
+                .map(|(_, value)| match folded.values[*value].def {
                     _ if old.contains(value) => "operand".to_string(),
-                    ValueDef::Result(def, _) if def.index() >= before.insts.len() => format!("new {}", label(folded.insts[def.index()])),
-                    ValueDef::Result(def, _) => label(folded.insts[def.index()]),
+                    ValueDef::Result(def, _) if def.index() >= before.insts.len() => format!("new {}", label(folded.insts[def])),
+                    ValueDef::Result(def, _) => label(folded.insts[def]),
                     _ => "param".to_string(),
                 })
                 .collect();
             keys.push((format!("{} -> {}", label(data), targets.join(", ")), ty.to_string()));
             continue;
         }
-        let now = after.insts[inst.index()];
+        let now = after.insts[*inst];
         let new = after.inst_args(*inst);
         let renamed = label(now) == label(data)
             && old != new

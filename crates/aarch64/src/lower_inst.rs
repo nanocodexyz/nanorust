@@ -1,15 +1,16 @@
 use crate::encode::logical_immediate;
 use crate::inst::{
     AddOp, Barrier, BarrierOption, BitfieldOp, CselOp, Extend, FpBinOp, FpToIntOp, FpUnOp, Inst, LogicImmOp, LogicOp, MemOp, MemSize,
-    MulOp, Op1, Op2, Shift,
+    MulOp, Op1, Op2, RmwOp as LseOp, Shift,
 };
-use crate::lower::{Fused, Lower, Lowered, MemAddr, RelocTarget, Vals, fp_of, load_op, size_of, store_op, unsupported};
-use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, use_, v, x};
+use crate::lower::{Fused, Lower, Lowered, MemAddr, RelocTarget, Vals, fp_of, load_op, mov_imm_single, size_of, store_op, unsupported};
+use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, mod_, use_, v, x};
+use crate::neon::{Arr, Elem};
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_codegen::{Reg, RegClass, VReg};
 use nanorust_ir::{
-    AbiParam, AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, Inst as IrInst, InstData, IntCC, OverflowOp, RmwOp, SymbolRef, Type,
-    UnaryOp, Value,
+    AbiParam, AtomicOrdering, BinaryOp, Callee, CastOp, FloatCC, Inst as IrInst, InstData, IntCC, Kernel, KernelInfo, Lowering, OverflowOp,
+    RmwOp, SymbolRef, Type, UnaryOp, Value,
 };
 
 fn int_cond(cond: IntCC) -> Cond {
@@ -378,46 +379,73 @@ impl Lower<'_> {
     }
 
     fn cmp_rr(&mut self, size: Size, a: VReg, b: VReg) {
-        let inst = Inst::AddShifted {
-            op: AddOp::Sub,
-            flags: true,
-            size,
-            rd: Hw::ZR,
-            rn: x(0),
-            rm: x(1),
-            shift: Shift::Lsl,
-            amount: 0,
-        };
-        self.op(inst, &[use_(a), use_(b)]);
+        self.sub_flags_rr(size, None, a, b);
     }
 
     pub(crate) fn cmp_imm(&mut self, size: Size, a: VReg, imm: u64) {
+        self.sub_flags_imm(size, None, a, imm);
+    }
+
+    fn sub_flags_rr(&mut self, size: Size, rd: Option<VReg>, a: VReg, b: VReg) {
+        let inst = |rd, rn, rm| Inst::AddShifted {
+            op: AddOp::Sub,
+            flags: true,
+            size,
+            rd,
+            rn,
+            rm,
+            shift: Shift::Lsl,
+            amount: 0,
+        };
+        match rd {
+            Some(rd) => self.op(inst(x(0), x(1), x(2)), &[def(rd), use_(a), use_(b)]),
+            None => self.op(inst(Hw::ZR, x(0), x(1)), &[use_(a), use_(b)]),
+        }
+    }
+
+    fn sub_flags_imm(&mut self, size: Size, rd: Option<VReg>, a: VReg, imm: u64) {
         if imm < 4096 {
-            let inst = Inst::AddImm {
-                op: AddOp::Sub,
-                flags: true,
-                size,
-                rd: Hw::ZR,
-                rn: x(0),
-                imm12: imm as u16,
-                shift12: false,
-            };
-            self.op(inst, &[use_(a)]);
+            self.add_imm_flags(AddOp::Sub, size, rd, a, imm as u16, false);
         } else if imm & 0xfff == 0 && (imm >> 12) < 4096 {
-            let inst = Inst::AddImm {
-                op: AddOp::Sub,
-                flags: true,
-                size,
-                rd: Hw::ZR,
-                rn: x(0),
-                imm12: (imm >> 12) as u16,
-                shift12: true,
-            };
-            self.op(inst, &[use_(a)]);
+            self.add_imm_flags(AddOp::Sub, size, rd, a, (imm >> 12) as u16, true);
         } else {
             let b = self.imm_reg(imm, size);
-            self.cmp_rr(size, a, b);
+            self.sub_flags_rr(size, rd, a, b);
         }
+    }
+
+    fn add_imm_flags(&mut self, op: AddOp, size: Size, rd: Option<VReg>, a: VReg, imm12: u16, shift12: bool) {
+        let inst = |rd, rn| Inst::AddImm {
+            op,
+            flags: true,
+            size,
+            rd,
+            rn,
+            imm12,
+            shift12,
+        };
+        match rd {
+            Some(rd) => self.op(inst(x(0), x(1)), &[def(rd), use_(a)]),
+            None => self.op(inst(Hw::ZR, x(0)), &[use_(a)]),
+        }
+    }
+
+    fn compare_planned(&mut self, cmp: IrInst, cond: IntCC, left: Value, right: Value) -> Lowered<Cond> {
+        if let Some(Fused::FlagAdd { add }) = self.fused_of(cmp) {
+            self.flag_add = Some(add);
+        }
+        let test = self.compare(cond, left, right)?;
+        if let Some(add) = self.flag_add.take()
+            && let InstData::Binary { op, args } = self.body.insts[add]
+        {
+            self.lower_binary(add, op, args)?;
+        }
+        Ok(test)
+    }
+
+    fn flag_rd(&mut self) -> Option<VReg> {
+        let add = self.flag_add.take()?;
+        Some(self.result(add, 0).one())
     }
 
     fn test_nonzero(&mut self, value: Value) -> Lowered<Cond> {
@@ -557,6 +585,7 @@ impl Lower<'_> {
         } else {
             a
         };
+        let rd = if narrow { None } else { self.flag_rd() };
         if let Some(imm) = self.const_of(right) {
             let value = if signed {
                 ty.sign_extend(imm) as i64 as u64
@@ -567,33 +596,15 @@ impl Lower<'_> {
             let value = value & width_mask;
             let negated = value.wrapping_neg() & width_mask;
             if value < 4096 || (value & 0xfff == 0 && (value >> 12) < 4096) {
-                self.cmp_imm(size, a, value);
+                self.sub_flags_imm(size, rd, a, value);
                 return Ok(int_cond(cond));
             }
             if negated != 0 && negated < 4096 {
-                let inst = Inst::AddImm {
-                    op: AddOp::Add,
-                    flags: true,
-                    size,
-                    rd: Hw::ZR,
-                    rn: x(0),
-                    imm12: negated as u16,
-                    shift12: false,
-                };
-                self.op(inst, &[use_(a)]);
+                self.add_imm_flags(AddOp::Add, size, rd, a, negated as u16, false);
                 return Ok(int_cond(cond));
             }
             if negated != 0 && negated & 0xfff == 0 && (negated >> 12) < 4096 {
-                let inst = Inst::AddImm {
-                    op: AddOp::Add,
-                    flags: true,
-                    size,
-                    rd: Hw::ZR,
-                    rn: x(0),
-                    imm12: (negated >> 12) as u16,
-                    shift12: true,
-                };
-                self.op(inst, &[use_(a)]);
+                self.add_imm_flags(AddOp::Add, size, rd, a, (negated >> 12) as u16, true);
                 return Ok(int_cond(cond));
             }
         }
@@ -617,7 +628,7 @@ impl Lower<'_> {
             };
             self.op(inst, &[use_(a), use_(b)]);
         } else {
-            self.cmp_rr(size, a, b);
+            self.sub_flags_rr(size, rd, a, b);
         }
         Ok(int_cond(cond))
     }
@@ -761,7 +772,7 @@ impl Lower<'_> {
 
     fn deferred_condition(&mut self, cond: Value) -> Lowered<Option<Cond>> {
         let resolved = self.resolve(cond);
-        if let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[resolved.index()].def
+        if let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[resolved].def
             && let Some(Fused::CondCmp { is_or, cc1, a1, cc2, a2 }) = self.fused_of(def_inst)
         {
             return Ok(Some(self.emit_cond_cmp(is_or, cc1, a1, cc2, a2)?));
@@ -773,7 +784,7 @@ impl Lower<'_> {
             self.shared_flag = if rem > 1 { Some((val, test, rem - 1)) } else { None };
             return Ok(Some(test));
         }
-        if let Some(flag) = self.flag_conds[resolved.index()].take() {
+        if let Some(flag) = self.flag_conds[resolved].take() {
             return Ok(Some(flag));
         }
         if let Some((value, test, index)) = self.recent_compare
@@ -786,10 +797,13 @@ impl Lower<'_> {
             return Ok(None);
         }
         match self.defining(cond).copied() {
-            Some(InstData::Icmp { cond: cc, args }) if std::mem::take(&mut self.deferred[resolved.index()]) => {
-                Ok(Some(self.compare(cc, args[0], args[1])?))
+            Some(InstData::Icmp { cond: cc, args }) if self.deferred.remove(resolved) => {
+                let nanorust_ir::ValueDef::Result(cmp, _) = self.body.values[resolved].def else {
+                    unreachable!("a compare result is an instruction result");
+                };
+                Ok(Some(self.compare_planned(cmp, cc, args[0], args[1])?))
             }
-            Some(InstData::Fcmp { cond: cc, args }) if std::mem::take(&mut self.deferred[resolved.index()]) => {
+            Some(InstData::Fcmp { cond: cc, args }) if self.deferred.remove(resolved) => {
                 let FloatTest::One(test) = float_cond(cc) else {
                     unreachable!("two-condition float compares are never deferred");
                 };
@@ -805,14 +819,14 @@ impl Lower<'_> {
         if self.use_count(result) != 1 {
             return false;
         }
-        if let InstData::Fcmp { cond, .. } = self.body.insts[inst.index()]
+        if let InstData::Fcmp { cond, .. } = self.body.insts[inst]
             && matches!(float_cond(cond), FloatTest::Either(..))
         {
             return false;
         }
         let later = self.block_insts;
         for next in &later[self.inst_index + 1..] {
-            let consumer = match self.body.insts[next.index()] {
+            let consumer = match self.body.insts[*next] {
                 InstData::Brif { cond, .. } => Some(cond),
                 InstData::Select { args } => Some(args[0]),
                 _ => None,
@@ -820,7 +834,7 @@ impl Lower<'_> {
             if let Some(consumer) = consumer
                 && self.resolve(consumer) == result
             {
-                self.deferred[result.index()] = true;
+                self.deferred.insert(result);
                 return true;
             }
         }
@@ -835,10 +849,10 @@ impl Lower<'_> {
         }
         let mut found = 0u32;
         for &next in &self.block_insts[self.inst_index + 1..] {
-            if self.absorbed[next.index()] {
+            if self.absorbed.contains(next) {
                 continue;
             }
-            match self.body.insts[next.index()] {
+            match self.body.insts[next] {
                 InstData::Select { args } if self.resolve(args[0]) == result => {
                     let ty = self.value_type(args[1]);
                     if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64) {
@@ -866,14 +880,18 @@ impl Lower<'_> {
     }
 
     fn overflow_fuses(&self, inst: IrInst) -> bool {
-        let flag = self.resolve(self.body.inst_results(inst)[1]);
+        self.flag_feeds_next(self.body.inst_results(inst)[1])
+    }
+
+    fn flag_feeds_next(&self, flag: Value) -> bool {
+        let flag = self.resolve(flag);
         if self.use_count(flag) != 1 {
             return false;
         }
         let Some(next) = self.next_inst() else {
             return false;
         };
-        let consumer = match self.body.insts[next.index()] {
+        let consumer = match self.body.insts[next] {
             InstData::Brif { cond, .. } => cond,
             InstData::Select { args } => args[0],
             _ => return false,
@@ -882,10 +900,10 @@ impl Lower<'_> {
     }
 
     pub fn lower_inst(&mut self, inst: IrInst) -> Lowered<()> {
-        if self.absorbed[inst.index()] {
+        if self.absorbed.contains(inst) {
             return Ok(());
         }
-        let data = self.body.insts[inst.index()];
+        let data = self.body.insts[inst];
         match data {
             InstData::Iconst { ty: Type::V128, .. } => {
                 let res = self.body.inst_results(inst)[0];
@@ -896,14 +914,25 @@ impl Lower<'_> {
                     self.materialize(&data, dst)
                 }
             }
-            InstData::Iconst { .. }
-            | InstData::Fconst { .. }
-            | InstData::StackAddr { .. }
-            | InstData::FuncAddr { .. }
-            | InstData::DataAddr { .. } => Ok(()),
+            InstData::Iconst { .. } => {
+                let value = self.body.inst_results(inst)[0];
+                if self.is_held(value) {
+                    self.lower_held(value, &data)?;
+                }
+                Ok(())
+            }
+            InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::FuncAddr { .. } | InstData::DataAddr { .. } => Ok(()),
             InstData::Unary { op, arg } => self.lower_unary(inst, op, arg),
-            InstData::Binary { op, args } => self.lower_binary(inst, op, args),
+            InstData::Binary { op, args } => {
+                if let Some(fused @ Fused::AddCarry { .. }) = self.fused_of(inst) {
+                    return self.lower_add_carry(inst, fused);
+                }
+                self.lower_binary(inst, op, args)
+            }
             InstData::Overflow { op, args } => {
+                if let Some(fused @ Fused::AddCarry { .. }) = self.fused_of(inst) {
+                    return self.lower_add_carry(inst, fused);
+                }
                 if !self.overflow_fuses(inst) {
                     return self.lower_overflow(inst, op, args);
                 }
@@ -914,7 +943,7 @@ impl Lower<'_> {
                 self.capture_flag = None;
                 let cond = self.captured.take().expect("overflow lowering sets its flag with cset");
                 let value = self.resolve(self.body.inst_results(inst)[1]);
-                self.flag_conds[value.index()] = Some(cond);
+                self.flag_conds[value] = Some(cond);
                 Ok(())
             }
             InstData::Icmp { cond, args } => {
@@ -923,11 +952,11 @@ impl Lower<'_> {
                 }
                 if let Some(uses) = self.shareable_compare_uses(inst) {
                     let result = self.resolve(self.body.inst_results(inst)[0]);
-                    let test = self.compare(cond, args[0], args[1])?;
+                    let test = self.compare_planned(inst, cond, args[0], args[1])?;
                     self.shared_flag = Some((result, test, uses));
                     return Ok(());
                 }
-                let test = self.compare(cond, args[0], args[1])?;
+                let test = self.compare_planned(inst, cond, args[0], args[1])?;
                 let dst = self.result(inst, 0).one();
                 self.cset(dst, test);
                 self.note_compare(inst, test);
@@ -1108,12 +1137,12 @@ impl Lower<'_> {
                 let args = self.body.list(args);
                 self.lower_tail_call(callee, args)
             }
-            InstData::Memcpy { args } | InstData::Memmove { args }
-                if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) =>
-            {
-                self.inline_copy(args)
+            InstData::Memcpy { args } if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) => self.inline_copy(args, true),
+            InstData::Memmove { args } if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) => {
+                let grouped = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64InlineMoveGrouped);
+                self.inline_copy(args, grouped)
             }
-            InstData::Memset { args } if self.const_of(args[2]).is_some_and(|n| n <= INLINE_COPY_MAX_BYTES) => self.inline_set(args),
+            InstData::Memset { args } if self.const_of(args[2]).is_some_and(|n| n <= INLINE_SET_MAX_BYTES) => self.inline_set(args),
             InstData::Memcpy { args } => self.libcall("memcpy", &[Type::Ptr, Type::Ptr, Type::I64], &[], &args, None),
             InstData::Memmove { args } => self.libcall("memmove", &[Type::Ptr, Type::Ptr, Type::I64], &[], &args, None),
             InstData::Memset { args } => {
@@ -1212,9 +1241,53 @@ impl Lower<'_> {
             } => {
                 let ty = self.value_type(cond);
                 let resolved = self.resolve(cond);
-                if self.flag_conds[resolved.index()].is_none()
+                if let nanorust_ir::ValueDef::Result(def, 0) = self.body.values[resolved].def
+                    && let Some(Fused::BitTest { src, amount, bit }) = self.fused_of(def)
+                {
+                    let value = self.get_one(src)?;
+                    let rt = match amount {
+                        None => value,
+                        Some(amount) => {
+                            let src_ty = self.value_type(src);
+                            let bits = src_ty.bits();
+                            let raw = match self.get(amount)? {
+                                Vals::One(reg) => reg,
+                                Vals::Two(lo, _) => lo,
+                            };
+                            let shift = if bits >= 32 || self.shift_amount_in_range(amount, bits) {
+                                raw
+                            } else {
+                                let masked = self.int();
+                                self.logic_imm(LogicImmOp::And, Size::W, masked, raw, u64::from(bits - 1));
+                                masked
+                            };
+                            let shifted = self.int();
+                            self.dp2(
+                                Op2::Lsrv,
+                                if src_ty == Type::I64 { Size::X } else { Size::W },
+                                shifted,
+                                value,
+                                shift,
+                            );
+                            shifted
+                        }
+                    };
+                    let taken = self.block_target(then_dest, false)?;
+                    let not_taken = self.block_target(else_dest, false)?;
+                    self.push(MInst::TbzJump {
+                        nonzero: true,
+                        rt: Reg::Virtual(rt),
+                        bit,
+                        taken,
+                        not_taken,
+                    });
+                    self.end();
+                    return Ok(());
+                }
+                if self.flag_conds[resolved].is_none()
                     && self.use_count(cond) == 1
-                    && self.deferred[resolved.index()]
+                    && self.deferred.contains(resolved)
+                    && !self.has_fused_value(cond)
                     && let Some(InstData::Icmp { cond: cc, args }) = self.defining(cond).copied()
                 {
                     let cmp_ty = self.value_type(args[0]);
@@ -1247,7 +1320,7 @@ impl Lower<'_> {
                                         }
                                     });
                                     if let Some((src, bit)) = bit_src {
-                                        self.deferred[resolved.index()] = false;
+                                        self.deferred.remove(resolved);
                                         let rt = self.get_one(src)?;
                                         let taken = self.block_target(then_dest, false)?;
                                         let not_taken = self.block_target(else_dest, false)?;
@@ -1263,7 +1336,7 @@ impl Lower<'_> {
                                     }
                                 }
                                 if wide && !self.is_absorbed_value(other) {
-                                    self.deferred[resolved.index()] = false;
+                                    self.deferred.remove(resolved);
                                     let rt = self.get_one(other)?;
                                     let taken = self.block_target(then_dest, false)?;
                                     let not_taken = self.block_target(else_dest, false)?;
@@ -1307,7 +1380,7 @@ impl Lower<'_> {
                                 })
                             });
                             if let Some((src, bit)) = bit_eq {
-                                self.deferred[resolved.index()] = false;
+                                self.deferred.remove(resolved);
                                 let rt = self.get_one(src)?;
                                 let taken = self.block_target(then_dest, false)?;
                                 let not_taken = self.block_target(else_dest, false)?;
@@ -1326,7 +1399,7 @@ impl Lower<'_> {
                             && cmp_ty != Type::Ptr
                             && self.const_of(args[1]).is_some_and(|imm| imm & zero_mask == 0)
                         {
-                            self.deferred[resolved.index()] = false;
+                            self.deferred.remove(resolved);
                             let rt = self.get_one(args[0])?;
                             let taken = self.block_target(then_dest, false)?;
                             let not_taken = self.block_target(else_dest, false)?;
@@ -1344,7 +1417,7 @@ impl Lower<'_> {
                             && cmp_ty != Type::Ptr
                             && self.const_of(args[0]).is_some_and(|imm| imm & zero_mask == 0)
                         {
-                            self.deferred[resolved.index()] = false;
+                            self.deferred.remove(resolved);
                             let rt = self.get_one(args[1])?;
                             let taken = self.block_target(then_dest, false)?;
                             let not_taken = self.block_target(else_dest, false)?;
@@ -1372,17 +1445,17 @@ impl Lower<'_> {
                             let ec = self.body.block_call(cur_else);
                             let next = ec.block;
                             if !self.body.block_call_args(cur_else).is_empty()
-                                || !self.body.blocks[next.index()].params.is_empty()
-                                || self.body.blocks[next.index()].insts.len() != 1
+                                || !self.body.blocks[next].params.is_empty()
+                                || self.body.blocks[next].insts.len() != 1
                             {
                                 break;
                             }
-                            let next_inst = self.body.blocks[next.index()].insts[0];
+                            let next_inst = self.body.blocks[next].insts[0];
                             let InstData::Brif {
                                 cond: c2,
                                 then_dest: fail2,
                                 else_dest: next2,
-                            } = self.body.insts[next_inst.index()]
+                            } = self.body.insts[next_inst]
                             else {
                                 break;
                             };
@@ -1390,8 +1463,8 @@ impl Lower<'_> {
                             if f2.block != then_call.block
                                 || self.value_type(c2) != ty
                                 || self.is_absorbed_value(c2)
-                                || self.deferred[self.resolve(c2).index()]
-                                || self.flag_conds[self.resolve(c2).index()].is_some()
+                                || self.deferred.contains(self.resolve(c2))
+                                || self.flag_conds[self.resolve(c2)].is_some()
                             {
                                 break;
                             }
@@ -1399,54 +1472,15 @@ impl Lower<'_> {
                             if f2_args != then_args {
                                 break;
                             }
+                            if !nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64ChainDropsSharedBlock)
+                                && !self.single_entry_ahead(next)
+                            {
+                                break;
+                            }
                             let r2 = self.get_one(c2)?;
                             let dst = self.int();
                             self.logic(LogicOp::Orr, size_of(ty), dst, rt, r2);
-                            let mut preds = 0u32;
-                            for &blk in &self.body.layout {
-                                if !self.reachable[blk.index()] {
-                                    continue;
-                                }
-                                let Some(t) = self.body.terminator(blk) else { continue };
-                                match self.body.insts[t.index()] {
-                                    InstData::Jump { dest } if self.body.block_call(dest).block == next => preds += 1,
-                                    InstData::Brif {
-                                        then_dest: td,
-                                        else_dest: ed,
-                                        ..
-                                    } => {
-                                        if self.body.block_call(td).block == next {
-                                            preds += 1;
-                                        }
-                                        if self.body.block_call(ed).block == next {
-                                            preds += 1;
-                                        }
-                                    }
-                                    InstData::Switch { table, .. } => {
-                                        let data = &self.body.jump_tables[table.index()];
-                                        if self.body.block_call(data.default).block == next {
-                                            preds += 1;
-                                        }
-                                        for &(_, d) in &data.cases {
-                                            if self.body.block_call(d).block == next {
-                                                preds += 1;
-                                            }
-                                        }
-                                    }
-                                    InstData::Invoke { normal, cleanup, .. } => {
-                                        if self.body.block_call(normal).block == next {
-                                            preds += 1;
-                                        }
-                                        if self.body.block_call(cleanup).block == next {
-                                            preds += 1;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if preds == 1 {
-                                self.reachable[next.index()] = false;
-                            }
+                            self.reachable.remove(next);
                             rt = dst;
                             cur_else = next2;
                             steps += 1;
@@ -1498,6 +1532,7 @@ impl Lower<'_> {
             InstData::InsertLane { lanes, lane, args } => self.lower_insert_lane(inst, lanes, lane, args),
             InstData::Shuffle { args, mask } => self.lower_shuffle(inst, args, mask),
             InstData::Movemask { lanes, arg } => self.lower_movemask(inst, lanes, arg),
+            InstData::VectorReduce { op, lanes, arg } => self.lower_vector_reduce(inst, op, lanes, arg),
             InstData::Arm { op, args } => {
                 let body = self.body;
                 let args = body.list(args);
@@ -1507,6 +1542,11 @@ impl Lower<'_> {
                 let body = self.body;
                 let args = body.list(args);
                 self.lower_x86(inst, op, args)
+            }
+            InstData::Kernel { kernel, args } => {
+                let body = self.body;
+                let args = body.list(args);
+                self.lower_kernel(inst, kernel, args)
             }
             InstData::Invoke {
                 callee,
@@ -2224,6 +2264,9 @@ impl Lower<'_> {
                 | Fused::CombineLanes64 { .. }
                 | Fused::InsertLaneFromVec { .. }
                 | Fused::DupLane { .. }
+                | Fused::AddCarry { .. }
+                | Fused::FlagAdd { .. }
+                | Fused::BitTest { .. }
                 | Fused::WideSwap { .. }
                 | Fused::Rbit8 { .. }
                 | Fused::WidenZero { .. }
@@ -2311,8 +2354,11 @@ impl Lower<'_> {
                         );
                         return Ok(());
                     }
-                    let rhs_uses = self.use_counts[self.resolve(args[1]).index()];
-                    if magnitude < (1 << 24) && (rhs_uses == 1 || (magnitude >= 65536 && rhs_uses <= 2)) {
+                    let rhs_uses = self.use_counts[self.resolve(args[1])];
+                    if magnitude < (1 << 24)
+                        && !mov_imm_single(imm as u64 & bits_mask(ty), size)
+                        && (rhs_uses == 1 || (magnitude >= 65536 && rhs_uses <= 2))
+                    {
                         let hi = (magnitude >> 12) as u16;
                         let lo = (magnitude & 0xfff) as u16;
                         let mid = self.int();
@@ -2623,7 +2669,8 @@ impl Lower<'_> {
                         Vals::One(reg) => reg,
                         Vals::Two(lo, _) => lo,
                     };
-                    self.shift_var(op, ty, dst, a, b);
+                    let in_range = self.shift_amount_in_range(args[1], u32::from(bits));
+                    self.shift_var(op, ty, dst, a, b, in_range);
                 }
             }
             _ => unreachable!("float binary handled above"),
@@ -2677,7 +2724,7 @@ impl Lower<'_> {
         }
     }
 
-    fn shift_var(&mut self, op: BinaryOp, ty: Type, dst: VReg, a: VReg, b: VReg) {
+    fn shift_var(&mut self, op: BinaryOp, ty: Type, dst: VReg, a: VReg, b: VReg, in_range: bool) {
         let size = size_of(ty);
         let bits = ty.bits() as u8;
         if bits >= 32 {
@@ -2704,8 +2751,13 @@ impl Lower<'_> {
             }
             return;
         }
-        let amount = self.int();
-        self.logic_imm(LogicImmOp::And, Size::W, amount, b, u64::from(bits - 1));
+        let amount = if in_range {
+            b
+        } else {
+            let masked = self.int();
+            self.logic_imm(LogicImmOp::And, Size::W, masked, b, u64::from(bits - 1));
+            masked
+        };
         match op {
             BinaryOp::Ishl => self.dp2(Op2::Lslv, Size::W, dst, a, amount),
             BinaryOp::Ushr => {
@@ -3527,6 +3579,19 @@ impl Lower<'_> {
     }
 
     fn lower_select(&mut self, inst: IrInst, args: [Value; 3]) -> Lowered<()> {
+        let ty = self.value_type(args[1]);
+        if let Some((value, test)) = self.select_keeping_flags(inst, args, ty)? {
+            let test = if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64SelectKeepsInvertedFlags) {
+                test.invert()
+            } else {
+                test
+            };
+            self.recent_compare = Some((self.resolve(value), test, self.inst_index));
+        }
+        Ok(())
+    }
+
+    fn select_keeping_flags(&mut self, inst: IrInst, args: [Value; 3], ty: Type) -> Lowered<Option<(Value, Cond)>> {
         if let Some(Fused::CondSelOp {
             op,
             cond: cond_val,
@@ -3538,11 +3603,11 @@ impl Lower<'_> {
             let size = size_of(self.value_type(args[1]));
             let rn_reg = self.get_one(rn)?;
             let rm_reg = self.get_one(rm)?;
-            let cond = match self.deferred_condition(cond_val)? {
+            let test = match self.deferred_condition(cond_val)? {
                 Some(cond) => cond,
                 None => self.test_nonzero(cond_val)?,
             };
-            let cond = if invert { cond.invert() } else { cond };
+            let cond = if invert { test.invert() } else { test };
             let dst = self.result(inst, 0).one();
             self.rrr(
                 Inst::CondSel {
@@ -3557,169 +3622,179 @@ impl Lower<'_> {
                 rn_reg,
                 rm_reg,
             );
-            return Ok(());
+            return Ok(Some((cond_val, test)));
         }
         let cond = match self.deferred_condition(args[0])? {
             Some(cond) => cond,
             None => self.test_nonzero(args[0])?,
         };
-        let ty = self.value_type(args[1]);
         if ty.is_int() && ty != Type::I128 {
-            let size = size_of(ty);
-            let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
-            let ca = self.const_of(args[1]).map(|imm| imm as u64 & width_mask);
-            let cb = self.const_of(args[2]).map(|imm| imm as u64 & width_mask);
-            let dst = self.result(inst, 0).one();
-            match (ca, cb) {
-                (Some(1), Some(0)) => {
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinc,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: Hw::ZR,
-                            cond: cond.invert(),
-                        },
-                        &[def(dst)],
-                    );
-                    return Ok(());
-                }
-                (Some(0), Some(1)) => {
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinc,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst)],
-                    );
-                    return Ok(());
-                }
-                (Some(v), Some(0)) if v == width_mask => {
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinv,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: Hw::ZR,
-                            cond: cond.invert(),
-                        },
-                        &[def(dst)],
-                    );
-                    return Ok(());
-                }
-                (Some(0), Some(v)) if v == width_mask => {
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinv,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst)],
-                    );
-                    return Ok(());
-                }
-                (_, Some(0)) => {
-                    let a = self.get_one(args[1])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csel,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst), use_(a)],
-                    );
-                    return Ok(());
-                }
-                (Some(0), _) => {
-                    let b = self.get_one(args[2])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csel,
-                            size,
-                            rd: x(0),
-                            rn: Hw::ZR,
-                            rm: x(1),
-                            cond,
-                        },
-                        &[def(dst), use_(b)],
-                    );
-                    return Ok(());
-                }
-                (_, Some(1)) => {
-                    let a = self.get_one(args[1])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinc,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst), use_(a)],
-                    );
-                    return Ok(());
-                }
-                (Some(1), _) => {
-                    let b = self.get_one(args[2])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinc,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond: cond.invert(),
-                        },
-                        &[def(dst), use_(b)],
-                    );
-                    return Ok(());
-                }
-                (_, Some(v)) if v == width_mask => {
-                    let a = self.get_one(args[1])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinv,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond,
-                        },
-                        &[def(dst), use_(a)],
-                    );
-                    return Ok(());
-                }
-                (Some(v), _) if v == width_mask => {
-                    let b = self.get_one(args[2])?;
-                    self.op(
-                        Inst::CondSel {
-                            op: CselOp::Csinv,
-                            size,
-                            rd: x(0),
-                            rn: x(1),
-                            rm: Hw::ZR,
-                            cond: cond.invert(),
-                        },
-                        &[def(dst), use_(b)],
-                    );
-                    return Ok(());
-                }
-                _ => {}
-            }
+            self.lower_int_select(inst, args, ty, cond)?;
+            return Ok(Some((args[0], cond)));
         }
+        self.lower_other_select(inst, args, ty, cond)?;
+        Ok(None)
+    }
+
+    fn lower_int_select(&mut self, inst: IrInst, args: [Value; 3], ty: Type, cond: Cond) -> Lowered<()> {
+        let size = size_of(ty);
+        let width_mask = if size == Size::W { 0xffff_ffff } else { u64::MAX };
+        let ca = self.const_of(args[1]).map(|imm| imm as u64 & width_mask);
+        let cb = self.const_of(args[2]).map(|imm| imm as u64 & width_mask);
+        let dst = self.result(inst, 0).one();
+        match (ca, cb) {
+            (Some(1), Some(0)) => {
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinc,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: Hw::ZR,
+                        cond: cond.invert(),
+                    },
+                    &[def(dst)],
+                );
+                return Ok(());
+            }
+            (Some(0), Some(1)) => {
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinc,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst)],
+                );
+                return Ok(());
+            }
+            (Some(v), Some(0)) if v == width_mask => {
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinv,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: Hw::ZR,
+                        cond: cond.invert(),
+                    },
+                    &[def(dst)],
+                );
+                return Ok(());
+            }
+            (Some(0), Some(v)) if v == width_mask => {
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinv,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst)],
+                );
+                return Ok(());
+            }
+            (_, Some(0)) => {
+                let a = self.get_one(args[1])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csel,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst), use_(a)],
+                );
+                return Ok(());
+            }
+            (Some(0), _) => {
+                let b = self.get_one(args[2])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csel,
+                        size,
+                        rd: x(0),
+                        rn: Hw::ZR,
+                        rm: x(1),
+                        cond,
+                    },
+                    &[def(dst), use_(b)],
+                );
+                return Ok(());
+            }
+            (_, Some(1)) => {
+                let a = self.get_one(args[1])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinc,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst), use_(a)],
+                );
+                return Ok(());
+            }
+            (Some(1), _) => {
+                let b = self.get_one(args[2])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinc,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond: cond.invert(),
+                    },
+                    &[def(dst), use_(b)],
+                );
+                return Ok(());
+            }
+            (_, Some(v)) if v == width_mask => {
+                let a = self.get_one(args[1])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinv,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond,
+                    },
+                    &[def(dst), use_(a)],
+                );
+                return Ok(());
+            }
+            (Some(v), _) if v == width_mask => {
+                let b = self.get_one(args[2])?;
+                self.op(
+                    Inst::CondSel {
+                        op: CselOp::Csinv,
+                        size,
+                        rd: x(0),
+                        rn: x(1),
+                        rm: Hw::ZR,
+                        cond: cond.invert(),
+                    },
+                    &[def(dst), use_(b)],
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.lower_other_select(inst, args, ty, cond)
+    }
+
+    fn lower_other_select(&mut self, inst: IrInst, args: [Value; 3], ty: Type, cond: Cond) -> Lowered<()> {
         let a = self.get(args[1])?;
         let b = self.get(args[2])?;
         match (self.result(inst, 0), a, b) {
@@ -3954,6 +4029,54 @@ impl Lower<'_> {
         }
         let value = self.get_one(args[1])?;
         let old = self.result(inst, 0).one();
+        if self.lse
+            && let Some((lse_op, adjust)) = lse_rmw(kind)
+        {
+            let size = size_of(ty);
+            let operand = match adjust {
+                Some(_) if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64LseRmwSkipsAdjust) => value,
+                Some(adjust) => {
+                    let adjusted = self.int();
+                    let inst = match adjust {
+                        LseAdjust::Negate => Inst::AddShifted {
+                            op: AddOp::Sub,
+                            flags: false,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: x(1),
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        },
+                        LseAdjust::Invert => Inst::Logical {
+                            op: LogicOp::Orn,
+                            size,
+                            rd: x(0),
+                            rn: Hw::ZR,
+                            rm: x(1),
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        },
+                    };
+                    self.rr(inst, adjusted, value);
+                    adjusted
+                }
+                None => value,
+            };
+            self.op(
+                Inst::AtomicRmw {
+                    op: lse_op,
+                    size: mem_size(ty),
+                    acquire: ordering_acquires(order),
+                    release: ordering_releases(order),
+                    rs: x(0),
+                    rt: x(1),
+                    rn: x(2),
+                },
+                &[use_(operand), def(old), use_(addr)],
+            );
+            return Ok(());
+        }
         let temp = self.int();
         let status = self.int();
         for reg in [old, temp, status] {
@@ -4054,20 +4177,43 @@ impl Lower<'_> {
         let expected = self.get_one(args[1])?;
         let new = self.get_one(args[2])?;
         let old = self.result(inst, 0).one();
-        let status = self.int();
-        self.mov_imm(old, 0, Size::W);
-        self.mov_imm(status, 0, Size::W);
-        self.push(MInst::CasLoop {
-            size: mem_size(ty),
-            acquire: ordering_acquires(success) || ordering_acquires(failure),
-            release: ordering_releases(success),
-            old,
-            status,
-            addr,
-            expected,
-            new,
-        });
-        if self.body.inst_results(inst).len() > 1 {
+        let acquire = ordering_acquires(success) || ordering_acquires(failure);
+        let release = ordering_releases(success);
+        let mut compare = expected;
+        if self.lse {
+            self.copy(RegClass::Int, old, expected);
+            self.op(
+                Inst::Cas {
+                    size: mem_size(ty),
+                    acquire,
+                    release,
+                    rs: x(0),
+                    rt: x(1),
+                    rn: x(2),
+                },
+                &[mod_(old), use_(new), use_(addr)],
+            );
+            if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64CasLseComparesClobbered) {
+                compare = old;
+            }
+        } else {
+            let status = self.int();
+            self.mov_imm(old, 0, Size::W);
+            self.mov_imm(status, 0, Size::W);
+            self.push(MInst::CasLoop {
+                size: mem_size(ty),
+                acquire,
+                release,
+                old,
+                status,
+                addr,
+                expected,
+                new,
+            });
+        }
+        let results = self.body.inst_results(inst);
+        if results.len() > 1 && self.use_count(results[1]) > 0 {
+            let expected = compare;
             let flag = self.result(inst, 1).one();
             let size = size_of(ty);
             match ty {
@@ -4094,7 +4240,7 @@ impl Lower<'_> {
 
     fn lower_switch(&mut self, arg: Value, table: nanorust_ir::JumpTable) -> Lowered<()> {
         let body = self.body;
-        let data = &body.jump_tables[table.index()];
+        let data = &body.jump_tables[table];
         let ty = self.value_type(arg);
         if ty == Type::I128 {
             return self.lower_wide_switch(arg, data);
@@ -4443,34 +4589,82 @@ impl Lower<'_> {
         }
         Ok(())
     }
-}
 
-const INLINE_COPY_MAX_BYTES: u128 = 64;
-
-const CHUNKS_MAX: usize = 16;
-
-fn chunks(len: u64) -> ([(u64, u64); CHUNKS_MAX], usize) {
-    assert!(len <= INLINE_COPY_MAX_BYTES as u64);
-    let mut out = [(0, 0); CHUNKS_MAX];
-    let mut count = 0;
-    let mut at = 0;
-    for width in [8u64, 4, 2, 1] {
-        while len - at >= width {
-            out[count] = (at, width);
-            count += 1;
-            at += width;
+    fn lower_add_carry(&mut self, inst: IrInst, fused: Fused) -> Lowered<()> {
+        let Fused::AddCarry {
+            op,
+            a,
+            b,
+            carry,
+            carry_out,
+            carry_in_flags,
+            carry_out_in_flags,
+        } = fused
+        else {
+            unreachable!("lower_add_carry takes an AddCarry fusion");
+        };
+        let dst = self.result(inst, 0).one();
+        let a = self.get_one(a)?;
+        let b = self.get_one(b)?;
+        let flags = carry_out.is_some();
+        match carry {
+            None => self.add3(op, flags, Size::X, dst, a, b),
+            Some(carry) => {
+                if !carry_in_flags {
+                    let carry = self.get_one(carry)?;
+                    if op == AddOp::Add || nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64CarryBorrowNotInverted) {
+                        self.cmp_imm(Size::W, carry, 1);
+                    } else {
+                        let inst = Inst::AddShifted {
+                            op: AddOp::Sub,
+                            flags: true,
+                            size: Size::W,
+                            rd: Hw::ZR,
+                            rn: Hw::ZR,
+                            rm: x(0),
+                            shift: Shift::Lsl,
+                            amount: 0,
+                        };
+                        self.op(inst, &[use_(carry)]);
+                    }
+                }
+                self.carry3(op, flags, dst, a, b);
+            }
         }
+        if let Some(out) = carry_out
+            && !carry_out_in_flags
+        {
+            let out = self.result_vals(out).one();
+            self.cset(out, if op == AddOp::Add { Cond::Hs } else { Cond::Lo });
+        }
+        Ok(())
     }
-    (out, count)
 }
 
-fn copy_chunks(len: u64) -> ([(u64, u64); CHUNKS_MAX], usize) {
-    assert!(len <= INLINE_COPY_MAX_BYTES as u64);
+pub const INLINE_COPY_MAX_BYTES: u128 = 256;
+
+pub const INLINE_SET_MAX_BYTES: u128 = 512;
+
+const INLINE_SET_WORDS_MAX_BYTES: u64 = 64;
+
+const COPY_GROUP_CHUNKS: usize = 4;
+
+const CHUNKS_MAX: usize = 35;
+
+const WORD_WIDTHS: [u64; 4] = [8, 4, 2, 1];
+
+const VECTOR_WIDTHS: [u64; 5] = [16, 8, 4, 2, 1];
+
+fn chunks(len: u64, widths: &[u64]) -> ([(u64, u64); CHUNKS_MAX], usize) {
     let mut out = [(0, 0); CHUNKS_MAX];
     let mut count = 0;
     let mut at = 0;
-    for width in [16u64, 8, 4, 2, 1] {
+    for &width in widths {
         while len - at >= width {
+            assert!(
+                count < CHUNKS_MAX,
+                "inline memory operation of {len} bytes needs more than {CHUNKS_MAX} chunks"
+            );
             out[count] = (at, width);
             count += 1;
             at += width;
@@ -4489,29 +4683,44 @@ fn chunk_ops(width: u64) -> (MemOp, MemOp) {
     }
 }
 
+pub fn inline_memop_uses_q(data: InstData, len: u128) -> bool {
+    match data {
+        InstData::Memcpy { .. } | InstData::Memmove { .. } => (16..=INLINE_COPY_MAX_BYTES).contains(&len),
+        InstData::Memset { .. } => len > u128::from(INLINE_SET_WORDS_MAX_BYTES) && len <= INLINE_SET_MAX_BYTES,
+        _ => false,
+    }
+}
+
 impl Lower<'_> {
-    fn inline_copy(&mut self, args: [Value; 3]) -> Lowered<()> {
+    fn inline_copy(&mut self, args: [Value; 3], grouped: bool) -> Lowered<()> {
         let len = self.const_of(args[2]).expect("constant length") as u64;
-        let (all, count) = copy_chunks(len);
-        let pieces = &all[..count];
-        let mut loaded = [VReg(0); CHUNKS_MAX];
-        for (index, &(at, width)) in pieces.iter().enumerate() {
-            let address = self.mem_addr(args[1], at as i64)?;
-            let reg = if width == 16 { self.float() } else { self.int() };
-            self.mem(chunk_ops(width).0, reg, address);
-            loaded[index] = reg;
-        }
-        for (&(at, width), &reg) in pieces.iter().zip(loaded.iter()) {
-            let address = self.mem_addr(args[0], at as i64)?;
-            self.mem(chunk_ops(width).1, reg, address);
+        assert!(u128::from(len) <= INLINE_COPY_MAX_BYTES);
+        let (all, count) = chunks(len, &VECTOR_WIDTHS);
+        let group = if grouped { COPY_GROUP_CHUNKS } else { CHUNKS_MAX };
+        for pieces in all[..count].chunks(group) {
+            let mut loaded = [VReg(0); CHUNKS_MAX];
+            for (index, &(at, width)) in pieces.iter().enumerate() {
+                let address = self.mem_addr(args[1], at as i64)?;
+                let reg = if width == 16 { self.float() } else { self.int() };
+                self.mem(chunk_ops(width).0, reg, address);
+                loaded[index] = reg;
+            }
+            for (&(at, width), &reg) in pieces.iter().zip(loaded.iter()) {
+                let address = self.mem_addr(args[0], at as i64)?;
+                self.mem(chunk_ops(width).1, reg, address);
+            }
         }
         Ok(())
     }
 
     fn inline_set(&mut self, args: [Value; 3]) -> Lowered<()> {
         let len = self.const_of(args[2]).expect("constant length") as u64;
+        assert!(u128::from(len) <= INLINE_SET_MAX_BYTES);
+        if len > INLINE_SET_WORDS_MAX_BYTES {
+            return self.inline_set_vector(args, len);
+        }
         if self.const_of(args[1]).is_some_and(|byte| byte & 0xff == 0) {
-            let (all, count) = chunks(len);
+            let (all, count) = chunks(len, &WORD_WIDTHS);
             for &(at, width) in &all[..count] {
                 let address = self.mem_addr(args[0], at as i64)?;
                 self.store_zero(chunk_ops(width).1, address);
@@ -4540,12 +4749,403 @@ impl Lower<'_> {
                 pattern
             }
         };
-        let (all, count) = chunks(len);
+        let (all, count) = chunks(len, &WORD_WIDTHS);
         for &(at, width) in &all[..count] {
             let address = self.mem_addr(args[0], at as i64)?;
             self.mem(chunk_ops(width).1, pattern, address);
         }
         Ok(())
+    }
+
+    fn inline_set_vector(&mut self, args: [Value; 3], len: u64) -> Lowered<()> {
+        let constant = self.const_of(args[1]).map(|byte| byte & 0xff);
+        let pattern = self.float();
+        match constant {
+            Some(byte) => self.vector_const_into(pattern, byte * (u128::MAX / 0xff)),
+            None => {
+                let byte = self.get_one(args[1])?;
+                self.dup_gpr_into(Arr::B16, pattern, byte);
+            }
+        }
+        let mut word = None;
+        let (all, count) = chunks(len, &VECTOR_WIDTHS);
+        for &(at, width) in &all[..count] {
+            let address = self.mem_addr(args[0], at as i64)?;
+            let op = chunk_ops(width).1;
+            if width == 16 {
+                self.mem(op, pattern, address);
+            } else if constant == Some(0) {
+                self.store_zero(op, address);
+            } else {
+                let reg = match word {
+                    Some(reg) => reg,
+                    None => {
+                        let reg = self.int();
+                        self.umov(Elem::D, reg, pattern, 0);
+                        word = Some(reg);
+                        reg
+                    }
+                };
+                self.mem(op, reg, address);
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_kernel(&mut self, inst: IrInst, kernel: Kernel, args: &[Value]) -> Lowered<()> {
+        let info = kernel.info();
+        assert_eq!(args.len(), info.operands.len(), "kernel {kernel} operand count");
+        if info.aarch64 == Some(Lowering::Call) {
+            return self.kernel_call(inst, info, args);
+        }
+        let mut operands = Vec::with_capacity(args.len());
+        for arg in args {
+            operands.push(self.get_one(*arg)?);
+        }
+        let mut results = Vec::with_capacity(info.results.len());
+        for index in 0..info.results.len() {
+            results.push(self.result(inst, index).one());
+        }
+        let limbs = |values: &[VReg], at: usize| -> [VReg; KERNEL_LIMBS] {
+            values[at..at + KERNEL_LIMBS].try_into().expect("kernel operands hold whole words")
+        };
+        let a = limbs(&operands, 0);
+        match kernel {
+            Kernel::U256Add => {
+                let canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelCarryDropped);
+                self.kernel_carry_chain(AddOp::Add, limbs(&results, 0), a, limbs(&operands, KERNEL_LIMBS), canary);
+            }
+            Kernel::U256Sub => {
+                let canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelBorrowDropped);
+                self.kernel_carry_chain(AddOp::Sub, limbs(&results, 0), a, limbs(&operands, KERNEL_LIMBS), canary);
+            }
+            Kernel::U256Mul => self.kernel_mul(limbs(&results, 0), a, limbs(&operands, KERNEL_LIMBS)),
+            Kernel::U256Lt => {
+                let b = limbs(&operands, KERNEL_LIMBS);
+                self.cmp_rr(Size::X, a[0], b[0]);
+                for index in 1..KERNEL_LIMBS {
+                    self.op(
+                        Inst::AddCarry {
+                            op: AddOp::Sub,
+                            flags: true,
+                            size: Size::X,
+                            rd: Hw::ZR,
+                            rn: x(0),
+                            rm: x(1),
+                        },
+                        &[use_(a[index]), use_(b[index])],
+                    );
+                }
+                let signed = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelLtSigned);
+                self.kernel_flag(inst, results[0], if signed { Cond::Lt } else { Cond::Lo });
+            }
+            Kernel::U256Eq => {
+                let b = limbs(&operands, KERNEL_LIMBS);
+                let skip = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelEqSkipsLimb);
+                let compared = if skip { KERNEL_LIMBS - 1 } else { KERNEL_LIMBS };
+                self.cmp_rr(Size::X, a[0], b[0]);
+                for index in 1..compared {
+                    let inst = Inst::CondCmp {
+                        negate: false,
+                        size: Size::X,
+                        rn: x(0),
+                        operand: crate::inst::CcmpOperand::Reg(x(1)),
+                        nzcv: 0,
+                        cond: Cond::Eq,
+                    };
+                    self.op(inst, &[use_(a[index]), use_(b[index])]);
+                }
+                self.kernel_flag(inst, results[0], Cond::Eq);
+            }
+            Kernel::U256IsZero => {
+                let low = self.int();
+                self.logic(LogicOp::Orr, Size::X, low, a[0], a[1]);
+                let high = if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelIsZeroSkipsLimb) {
+                    a[2]
+                } else {
+                    let high = self.int();
+                    self.logic(LogicOp::Orr, Size::X, high, a[2], a[3]);
+                    high
+                };
+                let any = self.int();
+                self.logic(LogicOp::Orr, Size::X, any, low, high);
+                self.cmp_imm(Size::X, any, 0);
+                self.kernel_flag(inst, results[0], Cond::Eq);
+            }
+            Kernel::U256Shl => self.kernel_shl(limbs(&results, 0), a, operands[KERNEL_LIMBS]),
+            Kernel::U256Shr | Kernel::U256Sar => {
+                self.kernel_shift_right(kernel == Kernel::U256Sar, limbs(&results, 0), a, operands[KERNEL_LIMBS])
+            }
+            Kernel::U256DivRem => unreachable!("kernel {kernel} is lowered to a call"),
+        }
+        Ok(())
+    }
+
+    fn kernel_call(&mut self, inst: IrInst, info: KernelInfo, args: &[Value]) -> Lowered<()> {
+        let body = info.body.expect("call kernels name their body");
+        let params: Vec<AbiParam> = info.operands.iter().map(|ty| AbiParam::new(*ty)).collect();
+        let returns: Vec<AbiParam> = info.results.iter().map(|ty| AbiParam::new(*ty)).collect();
+        let target = CallTarget::Symbol(self.extern_symbol(body));
+        self.emit_call_parts(target, &params, &returns, None, args, Some(inst), crate::minst::LANDING_PAD_NONE)
+    }
+
+    fn kernel_carry_chain(&mut self, op: AddOp, out: [VReg; KERNEL_LIMBS], a: [VReg; KERNEL_LIMBS], b: [VReg; KERNEL_LIMBS], canary: bool) {
+        let last = KERNEL_LIMBS - 1;
+        self.add3(op, true, Size::X, out[0], a[0], b[0]);
+        for index in 1..last {
+            self.carry3(op, true, out[index], a[index], b[index]);
+        }
+        if canary {
+            self.add3(op, false, Size::X, out[last], a[last], b[last]);
+        } else {
+            self.carry3(op, false, out[last], a[last], b[last]);
+        }
+    }
+
+    fn kernel_mul(&mut self, out: [VReg; KERNEL_LIMBS], a: [VReg; KERNEL_LIMBS], b: [VReg; KERNEL_LIMBS]) {
+        let low03 = self.kernel_mul_op(MulOp::Madd, b[0], a[3], None);
+        let high02 = self.kernel_mul_op(MulOp::Umulh, b[0], a[2], None);
+        let low02 = self.kernel_mul_op(MulOp::Madd, b[0], a[2], None);
+        let high01 = self.kernel_mul_op(MulOp::Umulh, b[0], a[1], None);
+        let low01 = self.kernel_mul_op(MulOp::Madd, b[0], a[1], None);
+        self.op(
+            Inst::MulAdd {
+                op: MulOp::Madd,
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                rm: x(2),
+                ra: Hw::ZR,
+            },
+            &[def(out[0]), use_(b[0]), use_(a[0])],
+        );
+        let high00 = self.kernel_mul_op(MulOp::Umulh, b[0], a[0], None);
+        let sum1 = self.int();
+        self.add3(AddOp::Add, true, Size::X, sum1, low01, high00);
+        let carry1 = self.int();
+        self.kernel_cinc(carry1, high01);
+        let sum2 = self.int();
+        self.add3(AddOp::Add, true, Size::X, sum2, low02, carry1);
+        let sum3 = self.int();
+        self.carry3(AddOp::Add, false, sum3, low03, high02);
+        let high11 = self.kernel_mul_op(MulOp::Umulh, b[1], a[1], None);
+        let low11 = self.kernel_mul_op(MulOp::Madd, b[1], a[1], None);
+        let high10 = self.kernel_mul_op(MulOp::Umulh, b[1], a[0], None);
+        let low10 = self.kernel_mul_op(MulOp::Madd, b[1], a[0], None);
+        self.add3(AddOp::Add, true, Size::X, out[1], low10, sum1);
+        let carry2 = self.int();
+        self.kernel_cinc(carry2, high10);
+        let middle = self.int();
+        self.add3(AddOp::Add, true, Size::X, middle, low11, carry2);
+        let carry3 = self.int();
+        if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelMulCarryDropped) {
+            self.copy(RegClass::Int, carry3, high11);
+        } else {
+            self.kernel_cinc(carry3, high11);
+        }
+        let sum2b = self.int();
+        self.add3(AddOp::Add, true, Size::X, sum2b, middle, sum2);
+        let sum3b = self.int();
+        self.carry3(AddOp::Add, false, sum3b, sum3, carry3);
+        let sum3c = self.kernel_mul_op(MulOp::Madd, b[1], a[2], Some(sum3b));
+        let high20 = self.kernel_mul_op(MulOp::Umulh, b[2], a[0], None);
+        let low20 = self.kernel_mul_op(MulOp::Madd, b[2], a[0], None);
+        self.add3(AddOp::Add, true, Size::X, out[2], low20, sum2b);
+        let sum3d = self.int();
+        self.carry3(AddOp::Add, false, sum3d, sum3c, high20);
+        let sum3e = self.kernel_mul_op(MulOp::Madd, b[2], a[1], Some(sum3d));
+        self.op(
+            Inst::MulAdd {
+                op: MulOp::Madd,
+                size: Size::X,
+                rd: x(0),
+                rn: x(1),
+                rm: x(2),
+                ra: x(3),
+            },
+            &[def(out[3]), use_(b[3]), use_(a[0]), use_(sum3e)],
+        );
+    }
+
+    fn kernel_mul_op(&mut self, op: MulOp, a: VReg, b: VReg, addend: Option<VReg>) -> VReg {
+        let dst = self.int();
+        let inst = Inst::MulAdd {
+            op,
+            size: Size::X,
+            rd: x(0),
+            rn: x(1),
+            rm: x(2),
+            ra: if addend.is_some() { x(3) } else { Hw::ZR },
+        };
+        match addend {
+            Some(addend) => self.op(inst, &[def(dst), use_(a), use_(b), use_(addend)]),
+            None => self.op(inst, &[def(dst), use_(a), use_(b)]),
+        }
+        dst
+    }
+
+    fn kernel_cinc(&mut self, dst: VReg, src: VReg) {
+        let inst = Inst::CondSel {
+            op: CselOp::Csinc,
+            size: Size::X,
+            rd: x(0),
+            rn: x(1),
+            rm: x(1),
+            cond: Cond::Lo,
+        };
+        self.op(inst, &[def(dst), use_(src)]);
+    }
+
+    fn kernel_flag(&mut self, kernel: IrInst, dst: VReg, cond: Cond) {
+        let flag = self.body.inst_results(kernel)[0];
+        if self.flag_feeds_next(flag) {
+            let inverted = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelFusedFlagInverted);
+            let value = self.resolve(flag);
+            self.flag_conds[value] = Some(if inverted { cond.invert() } else { cond });
+            return;
+        }
+        let inst = Inst::CondSel {
+            op: CselOp::Csinc,
+            size: Size::W,
+            rd: x(0),
+            rn: Hw::ZR,
+            rm: Hw::ZR,
+            cond: cond.invert(),
+        };
+        self.op(inst, &[def(dst)]);
+    }
+
+    fn kernel_select_zero(&mut self, dst: VReg, value: VReg, cond: Cond) {
+        let inst = Inst::CondSel {
+            op: CselOp::Csel,
+            size: Size::X,
+            rd: x(0),
+            rn: Hw::ZR,
+            rm: x(1),
+            cond,
+        };
+        self.op(inst, &[def(dst), use_(value)]);
+    }
+
+    fn kernel_select_fill(&mut self, dst: VReg, fill: Option<VReg>, value: VReg, cond: Cond) {
+        match fill {
+            Some(fill) => self.csel(Size::X, dst, fill, value, cond),
+            None => self.kernel_select_zero(dst, value, cond),
+        }
+    }
+
+    fn kernel_inverse(&mut self, amount: VReg) -> VReg {
+        let inverse = self.int();
+        let inst = Inst::Logical {
+            op: LogicOp::Orn,
+            size: Size::X,
+            rd: x(0),
+            rn: Hw::ZR,
+            rm: x(1),
+            shift: Shift::Lsl,
+            amount: 0,
+        };
+        self.rr(inst, inverse, amount);
+        inverse
+    }
+
+    fn kernel_wide_test(&mut self, amount: VReg) -> Option<Cond> {
+        if nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelShiftKeepsWide) {
+            return None;
+        }
+        self.tst_imm(Size::X, amount, !(KERNEL_BITS - 1));
+        Some(Cond::Ne)
+    }
+
+    fn kernel_shl(&mut self, out: [VReg; KERNEL_LIMBS], a: [VReg; KERNEL_LIMBS], amount: VReg) {
+        let inverse = self.kernel_inverse(amount);
+        let mut words = Vec::with_capacity(KERNEL_LIMBS);
+        for index in 0..KERNEL_LIMBS {
+            let shifted = self.int();
+            self.dp2(Op2::Lslv, Size::X, shifted, a[index], amount);
+            if index == 0 {
+                words.push(shifted);
+                continue;
+            }
+            let half = self.int();
+            self.lsr_imm(Size::X, half, a[index - 1], 1);
+            let carried = self.int();
+            self.dp2(Op2::Lsrv, Size::X, carried, half, inverse);
+            let combined = self.int();
+            self.logic(LogicOp::Orr, Size::X, combined, shifted, carried);
+            words.push(combined);
+        }
+        for (bit, step) in [(64, 1), (128, 2)] {
+            self.tst_imm(Size::X, amount, bit);
+            let mut moved = Vec::with_capacity(KERNEL_LIMBS);
+            for index in 0..KERNEL_LIMBS {
+                let word = self.int();
+                if index < step {
+                    self.kernel_select_zero(word, words[index], Cond::Ne);
+                } else {
+                    self.csel(Size::X, word, words[index - step], words[index], Cond::Ne);
+                }
+                moved.push(word);
+            }
+            words = moved;
+        }
+        self.kernel_finish_shift(out, &words, None, amount);
+    }
+
+    fn kernel_shift_right(&mut self, arithmetic: bool, out: [VReg; KERNEL_LIMBS], a: [VReg; KERNEL_LIMBS], amount: VReg) {
+        let inverse = self.kernel_inverse(amount);
+        let last = KERNEL_LIMBS - 1;
+        let fill = if arithmetic && !nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64KernelSarFillsZero) {
+            let sign = self.int();
+            self.asr_imm(Size::X, sign, a[last], 63);
+            Some(sign)
+        } else {
+            None
+        };
+        let mut words = Vec::with_capacity(KERNEL_LIMBS);
+        for index in 0..KERNEL_LIMBS {
+            let shifted = self.int();
+            let op = if arithmetic && index == last { Op2::Asrv } else { Op2::Lsrv };
+            self.dp2(op, Size::X, shifted, a[index], amount);
+            if index == last {
+                words.push(shifted);
+                continue;
+            }
+            let half = self.int();
+            self.lsl_imm(Size::X, half, a[index + 1], 1);
+            let carried = self.int();
+            self.dp2(Op2::Lslv, Size::X, carried, half, inverse);
+            let combined = self.int();
+            self.logic(LogicOp::Orr, Size::X, combined, shifted, carried);
+            words.push(combined);
+        }
+        for (bit, step) in [(64, 1), (128, 2)] {
+            self.tst_imm(Size::X, amount, bit);
+            let mut moved = Vec::with_capacity(KERNEL_LIMBS);
+            for index in 0..KERNEL_LIMBS {
+                let word = self.int();
+                if index + step > last {
+                    self.kernel_select_fill(word, fill, words[index], Cond::Ne);
+                } else {
+                    self.csel(Size::X, word, words[index + step], words[index], Cond::Ne);
+                }
+                moved.push(word);
+            }
+            words = moved;
+        }
+        self.kernel_finish_shift(out, &words, fill, amount);
+    }
+
+    fn kernel_finish_shift(&mut self, out: [VReg; KERNEL_LIMBS], words: &[VReg], fill: Option<VReg>, amount: VReg) {
+        let Some(wide) = self.kernel_wide_test(amount) else {
+            for index in 0..KERNEL_LIMBS {
+                self.copy(RegClass::Int, out[index], words[index]);
+            }
+            return;
+        };
+        for index in 0..KERNEL_LIMBS {
+            self.kernel_select_fill(out[index], fill, words[index], wide);
+        }
     }
 }
 
@@ -4557,4 +5157,30 @@ fn shifted(address: MemAddr, by: i64) -> MemAddr {
             unreachable!("indexed or symbol addresses are only planned for single-register accesses")
         }
     }
+}
+
+const KERNEL_LIMBS: usize = 4;
+
+const KERNEL_BITS: u64 = 256;
+
+#[derive(Clone, Copy)]
+enum LseAdjust {
+    Negate,
+    Invert,
+}
+
+fn lse_rmw(kind: RmwKind) -> Option<(LseOp, Option<LseAdjust>)> {
+    Some(match kind {
+        RmwKind::Xchg => (LseOp::Swp, None),
+        RmwKind::Add => (LseOp::Add, None),
+        RmwKind::Sub => (LseOp::Add, Some(LseAdjust::Negate)),
+        RmwKind::And => (LseOp::Clr, Some(LseAdjust::Invert)),
+        RmwKind::Or => (LseOp::Set, None),
+        RmwKind::Xor => (LseOp::Eor, None),
+        RmwKind::Smax => (LseOp::Smax, None),
+        RmwKind::Smin => (LseOp::Smin, None),
+        RmwKind::Umax => (LseOp::Umax, None),
+        RmwKind::Umin => (LseOp::Umin, None),
+        RmwKind::Nand => return None,
+    })
 }

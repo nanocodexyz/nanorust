@@ -14,7 +14,7 @@ pub struct GeneratedCase {
 
 fn add_defined_func(module: &mut Module, name: &str, sig: Signature, linkage: Linkage, body: Body) -> FuncId {
     let id = module.declare_func(name, sig, linkage, Visibility::Default);
-    module.funcs[id.index()].body = Some(body);
+    module.funcs[id].body = Some(body);
     id
 }
 

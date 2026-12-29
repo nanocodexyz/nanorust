@@ -199,15 +199,15 @@ impl FunctionBuilder {
     }
 
     pub fn set_cold(&mut self, block: Block) {
-        self.body.blocks[block.index()].cold = true;
+        self.body.blocks[block].cold = true;
     }
 
     pub fn is_cold(&self, block: Block) -> bool {
-        self.body.blocks[block.index()].cold
+        self.body.blocks[block].cold
     }
 
     pub fn set_catch(&mut self, block: Block) {
-        self.body.blocks[block.index()].catch = true;
+        self.body.blocks[block].catch = true;
     }
 
     pub fn append_block_param(&mut self, block: Block, ty: Type) -> Value {
@@ -406,7 +406,7 @@ impl FunctionBuilder {
             InstData::Iconst { ty, imm: 0 }
         };
         let inst = self.body.make_inst(data, &[ty]);
-        self.body.blocks[block.index()].insts.insert(0, inst);
+        self.body.blocks[block].insts.insert(0, inst);
         let value = self.body.inst_results(inst)[0];
         self.write_def(block, var, value);
         value
@@ -421,23 +421,23 @@ impl FunctionBuilder {
     }
 
     fn remove_unfilled_param(&mut self, block: Block, param: Value, replacement: Value) {
-        let ValueDef::Param(owner, index) = self.body.values[param.index()].def else {
+        let ValueDef::Param(owner, index) = self.body.values[param].def else {
             panic!("removing a value that is not a block param");
         };
         assert!(owner == block, "param belongs to another block");
         let index = index as usize;
-        let params = &mut self.body.blocks[block.index()].params;
+        let params = &mut self.body.blocks[block].params;
         if index + 1 == params.len() {
             params.pop();
         } else {
             params.remove(index);
             for &value in &params[index..] {
-                if let ValueDef::Param(_, position) = &mut self.body.values[value.index()].def {
+                if let ValueDef::Param(_, position) = &mut self.body.values[value].def {
                     *position -= 1;
                 }
             }
         }
-        self.body.values[param.index()].def = ValueDef::Alias(replacement);
+        self.body.values[param].def = ValueDef::Alias(replacement);
         self.has_aliases = true;
         self.variable_params[block.index()] -= 1;
     }
@@ -493,12 +493,12 @@ impl FunctionBuilder {
 
     #[inline]
     fn push_block_call_arg(&mut self, call: BlockCall, value: Value) {
-        let data = self.body.block_calls[call.index()];
+        let data = self.body.block_calls[call];
         if data.args.is_empty() {
             let start = self.body.pool.len();
             assert!(start < u32::MAX as usize, "value pool overflow");
             self.body.pool.push(value);
-            self.body.block_calls[call.index()].args = ValueList {
+            self.body.block_calls[call].args = ValueList {
                 start: start as u32,
                 len: 1,
             };
@@ -506,7 +506,7 @@ impl FunctionBuilder {
         }
         if data.args.start as usize + data.args.len() == self.body.pool.len() {
             self.body.pool.push(value);
-            self.body.block_calls[call.index()].args.len += 1;
+            self.body.block_calls[call].args.len += 1;
             return;
         }
         let mut args = std::mem::take(&mut self.tmp_args);
@@ -514,7 +514,7 @@ impl FunctionBuilder {
         args.extend_from_slice(self.body.list(data.args));
         args.push(value);
         let list = self.body.make_list(&args);
-        self.body.block_calls[call.index()].args = list;
+        self.body.block_calls[call].args = list;
         self.tmp_args = args;
     }
 
@@ -529,7 +529,7 @@ impl FunctionBuilder {
         }
         let mut pending = std::mem::take(&mut self.incomplete[bi]);
         for &(var, param) in &pending {
-            if let ValueDef::Alias(_) = self.body.values[param.index()].def {
+            if let ValueDef::Alias(_) = self.body.values[param].def {
                 continue;
             }
             if self.sealing_all
@@ -625,12 +625,12 @@ impl FunctionBuilder {
                     self.record_pred(block, cleanup);
                 }
                 InstData::Switch { table, .. } => {
-                    let count = self.body.jump_tables[table.index()].cases.len();
+                    let count = self.body.jump_tables[table].cases.len();
                     for i in 0..count {
-                        let call = self.body.jump_tables[table.index()].cases[i].1;
+                        let call = self.body.jump_tables[table].cases[i].1;
                         self.record_pred(block, call);
                     }
-                    let default = self.body.jump_tables[table.index()].default;
+                    let default = self.body.jump_tables[table].default;
                     self.record_pred(block, default);
                 }
                 _ => {}
@@ -642,7 +642,7 @@ impl FunctionBuilder {
 
     #[inline]
     fn record_pred(&mut self, from: Block, call: BlockCall) {
-        let target = self.body.block_calls[call.index()].block;
+        let target = self.body.block_calls[call].block;
         assert!(!self.sealed[target.index()], "branch to a sealed block");
         self.preds[target.index()].push((from, call));
     }
@@ -715,16 +715,16 @@ impl FunctionBuilder {
         if self.compact {
             match op {
                 BinaryOp::Iadd => {
-                    if let ValueDef::Result(r_inst, 0) = self.body.values[rhs.index()].def
-                        && let InstData::Iconst { imm, .. } = self.body.insts[r_inst.index()]
+                    if let ValueDef::Result(r_inst, 0) = self.body.values[rhs].def
+                        && let InstData::Iconst { imm, .. } = self.body.insts[r_inst]
                     {
                         if imm == 0 {
                             return lhs;
                         }
                         if let Ok(off_i32) = i32::try_from(imm)
-                            && let ValueDef::Result(l_inst, 0) = self.body.values[lhs.index()].def
+                            && let ValueDef::Result(l_inst, 0) = self.body.values[lhs].def
                         {
-                            match self.body.insts[l_inst.index()] {
+                            match self.body.insts[l_inst] {
                                 InstData::StackAddr { slot, offset } => {
                                     if let Some(sum) = offset.checked_add(off_i32) {
                                         return self.stack_addr(slot, sum);
@@ -741,15 +741,15 @@ impl FunctionBuilder {
                     }
                 }
                 BinaryOp::Isub => {
-                    if let ValueDef::Result(r_inst, 0) = self.body.values[rhs.index()].def
-                        && let InstData::Iconst { imm: 0, .. } = self.body.insts[r_inst.index()]
+                    if let ValueDef::Result(r_inst, 0) = self.body.values[rhs].def
+                        && let InstData::Iconst { imm: 0, .. } = self.body.insts[r_inst]
                     {
                         return lhs;
                     }
                 }
                 BinaryOp::Imul => {
-                    if let ValueDef::Result(r_inst, 0) = self.body.values[rhs.index()].def
-                        && let InstData::Iconst { imm, .. } = self.body.insts[r_inst.index()]
+                    if let ValueDef::Result(r_inst, 0) = self.body.values[rhs].def
+                        && let InstData::Iconst { imm, .. } = self.body.insts[r_inst]
                     {
                         if imm == 1 {
                             return lhs;
@@ -757,8 +757,8 @@ impl FunctionBuilder {
                         if imm == 0 {
                             return rhs;
                         }
-                    } else if let ValueDef::Result(l_inst, 0) = self.body.values[lhs.index()].def
-                        && let InstData::Iconst { imm, .. } = self.body.insts[l_inst.index()]
+                    } else if let ValueDef::Result(l_inst, 0) = self.body.values[lhs].def
+                        && let InstData::Iconst { imm, .. } = self.body.insts[l_inst]
                     {
                         if imm == 1 {
                             return rhs;
@@ -853,6 +853,10 @@ impl FunctionBuilder {
         self.ins1(InstData::Movemask { lanes, arg }, Type::I32)
     }
 
+    pub fn vector_reduce(&mut self, op: crate::vector::VectorReduceOp, lanes: crate::vector::Lanes, arg: Value) -> Value {
+        self.ins1(InstData::VectorReduce { op, lanes, arg }, lanes.lane())
+    }
+
     pub fn x86(&mut self, op: crate::vector::X86Op, args: &[Value], imm: u8) -> Value {
         let args = self.body.make_list(args);
         self.ins1(InstData::X86 { op, imm, args }, op.result_type())
@@ -863,6 +867,12 @@ impl FunctionBuilder {
         self.ins1(InstData::Arm { op, args }, op.result_type())
     }
 
+    pub fn kernel(&mut self, kernel: crate::kernel::Kernel, args: &[Value]) -> Vec<Value> {
+        let args = self.body.make_list(args);
+        let inst = self.ins(InstData::Kernel { kernel, args }, kernel.info().results);
+        self.body.inst_results(inst).to_vec()
+    }
+
     #[inline]
     pub fn cast(&mut self, op: CastOp, to: Type, arg: Value) -> Value {
         if self.compact && op == CastOp::Bitcast {
@@ -870,8 +880,8 @@ impl FunctionBuilder {
                 return arg;
             }
             if to == Type::Ptr
-                && let ValueDef::Result(a_inst, 0) = self.body.values[arg.index()].def
-                && let InstData::Iconst { ty: Type::I64, imm } = self.body.insts[a_inst.index()]
+                && let ValueDef::Result(a_inst, 0) = self.body.values[arg].def
+                && let InstData::Iconst { ty: Type::I64, imm } = self.body.insts[a_inst]
             {
                 return self.iconst(Type::Ptr, imm);
             }

@@ -1,0 +1,103 @@
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <_any_nonzero_12>:
+; CHECK-COUNT-8: orr
+; CHECK-NEXT: cbnz
+; CHECK-NEXT: orr
+; CHECK-NEXT: orr
+; CHECK-NEXT: cbnz
+; CHECK-NEXT: add x0, {{x[0-9]+}}, #0x9
+; CHECK-NEXT: ret
+
+; CHECK-LABEL: <_side_entry>:
+; CHECK: and [[SEL:x[0-9]+]], x5, #0x3
+; CHECK-NEXT: cbnz [[SEL]], 0x[[HEAD:[0-9a-f]+]]
+; CHECK-NEXT: [[SIDE:[0-9a-f]+]]: orr
+; CHECK-COUNT-4: orr
+; CHECK-NEXT: cbnz
+; CHECK: ret
+; CHECK: [[HEAD]]: orr
+; CHECK-COUNT-3: orr
+; CHECK-NEXT: cbz {{x[0-9]+}}, 0x[[SIDE]]
+
+func f0 "any_nonzero_12" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6 = imul.i64 v0, v1
+    v7 = imul.i64 v1, v2
+    v8 = imul.i64 v2, v3
+    v9 = imul.i64 v3, v4
+    v10 = imul.i64 v4, v5
+    v11 = imul.i64 v5, v0
+    v12 = iconst.i64 7
+    v13 = iconst.i64 9
+    brif v0, block12(v12), block1
+block1:
+    brif v1, block12(v12), block2
+block2:
+    brif v2, block12(v12), block3
+block3:
+    brif v3, block12(v12), block4
+block4:
+    brif v4, block12(v12), block5
+block5:
+    brif v5, block12(v12), block6
+block6:
+    brif v6, block12(v12), block7
+block7:
+    brif v7, block12(v12), block8
+block8:
+    brif v8, block12(v12), block9
+block9:
+    brif v9, block12(v12), block10
+block10:
+    brif v10, block12(v12), block11
+block11:
+    brif v11, block12(v12), block13
+block12(v14: i64):
+    return v14
+block13:
+    v15 = iadd.i64 v0, v13
+    return v15
+}
+func f1 "side_entry" export default c (i64, i64, i64, i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):
+    v6 = imul.i64 v0, v1
+    v7 = imul.i64 v1, v2
+    v8 = imul.i64 v2, v3
+    v9 = imul.i64 v3, v4
+    v10 = imul.i64 v4, v5
+    v11 = imul.i64 v5, v0
+    v12 = iconst.i64 7
+    v13 = iconst.i64 9
+    v14 = iconst.i64 3
+    v15 = band.i64 v5, v14
+    brif v15, block1, block6
+block1:
+    brif v0, block13(v12), block2
+block2:
+    brif v1, block13(v12), block3
+block3:
+    brif v2, block13(v12), block4
+block4:
+    brif v3, block13(v12), block5
+block5:
+    brif v4, block13(v12), block6
+block6:
+    brif v6, block13(v12), block7
+block7:
+    brif v7, block13(v12), block8
+block8:
+    brif v8, block13(v12), block9
+block9:
+    brif v9, block13(v12), block10
+block10:
+    brif v10, block13(v12), block11
+block11:
+    brif v11, block13(v12), block12
+block12:
+    v16 = iadd.i64 v0, v13
+    return v16
+block13(v17: i64):
+    return v17
+}

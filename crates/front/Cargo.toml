@@ -9,6 +9,7 @@ name = "nanorust_front"
 
 [dependencies]
 nanorust-syntax = { path = "../syntax" }
+nanorust-index = { path = "../index" }
 nanorust-ir = { path = "../ir" }
 nanorust-sim-core = { path = "../sim-core" }
 nanorust-export = { path = "../export" }

@@ -116,7 +116,7 @@ fn declare_records(module: &mut Module, shape: &mut Prng) -> (FuncId, FuncId) {
         builder.memcpy(out, local, length);
     }
     builder.ret(&[]);
-    module.funcs[record.index()].body = Some(builder.finish());
+    module.funcs[record].body = Some(builder.finish());
 
     let forward = module.declare_func("forward", sig.clone(), Linkage::Local, Visibility::Default);
     let mut builder = FunctionBuilder::new(&sig);
@@ -132,7 +132,7 @@ fn declare_records(module: &mut Module, shape: &mut Prng) -> (FuncId, FuncId) {
     let length = builder.iconst(Type::I64, bytes);
     builder.memcpy(out, local, length);
     builder.ret(&[]);
-    module.funcs[forward.index()].body = Some(builder.finish());
+    module.funcs[forward].body = Some(builder.finish());
     (record, forward)
 }
 
@@ -169,7 +169,7 @@ fn declare_recurse(module: &mut Module, shape: &mut Prng) -> (FuncId, SigId) {
         let mixed = builder.binary(BinaryOp::Bxor, inner, seen);
         builder.ret(&[mixed]);
     }
-    module.funcs[recurse.index()].body = Some(builder.finish());
+    module.funcs[recurse].body = Some(builder.finish());
     (recurse, sig_id)
 }
 
@@ -274,7 +274,7 @@ fn declare_leaf(module: &mut Module, shape: &mut Prng) -> FuncId {
         result = builder.binary(BinaryOp::Iadd, result, wide);
     }
     builder.ret(&[result]);
-    module.funcs[leaf.index()].body = Some(builder.finish());
+    module.funcs[leaf].body = Some(builder.finish());
     leaf
 }
 

@@ -271,7 +271,7 @@ pub fn summarize(
     let mut sig_intern: HashMap<&Signature, u32, FxBuild> = HashMap::with_capacity_and_hasher(func_count.min(256), FxBuild);
 
     for (idx, (hash, start, end)) in func_spans.into_iter().enumerate() {
-        let function = &upstream.funcs[idx];
+        let function = &upstream.funcs[FuncId::new(idx)];
         let sig = if let Some(&id) = sig_intern.get(&function.sig) {
             id
         } else {
@@ -302,7 +302,7 @@ pub fn summarize(
 
     let datas = upstream.datas.clone();
     let data_kept: Vec<bool> = datas.iter().map(|data| always_kept(&data.name)).collect();
-    let names = build_name_table(&funcs, &datas);
+    let names = build_name_table(&funcs, &datas.raw);
     let (inline_sigs, inline_bodies, inline_body_bytes) = if nanorust_backend::auto_tier() {
         extract_summaries_auto(upstream, threads)
     } else if context.opt.is_optimized() {
@@ -319,7 +319,7 @@ pub fn summarize(
         funcs,
         refs,
         ref_addr_taken,
-        datas,
+        datas: datas.raw,
         precompiled: precompiled.clone(),
         func_kept,
         data_kept,

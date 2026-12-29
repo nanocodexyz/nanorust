@@ -5,7 +5,7 @@ use crate::alias::{
 use crate::cfg::{Cfg, borrow_cfg, for_each_successor, for_each_successor_block};
 use crate::util::{def_data, iconst_of, remove_unreachable};
 use nanorust_ir::{
-    BinaryOp, Block, BlockCall, Body, Callee, CastOp, Inst, InstData, IntCC, Linkage, Module, ParamKind, Type, Value, ValueDef,
+    BinaryOp, Block, BlockCall, Body, Callee, CastOp, Inst, InstData, IntCC, Linkage, Module, ParamKind, StackSlot, Type, Value, ValueDef,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -42,8 +42,8 @@ impl EscapeNocapture {
         }
         if self.func_flags.len() == module.funcs.len() {
             for &block in &body.layout {
-                for &inst in &body.blocks[block.index()].insts {
-                    let callee = match body.insts[inst.index()] {
+                for &inst in &body.blocks[block].insts {
+                    let callee = match body.insts[inst] {
                         InstData::Call {
                             callee: Callee::Direct(f), ..
                         }
@@ -77,8 +77,8 @@ fn compute_local_slot_escaped(body: &Body, escaped: &mut Vec<bool>) {
         return;
     }
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            let data = body.insts[inst.index()];
+        for &inst in &body.blocks[block].insts {
+            let data = body.insts[inst];
             match data {
                 InstData::StackAddr { .. }
                 | InstData::Load { .. }
@@ -219,7 +219,7 @@ pub fn compute_escape_nocapture(module: &Module, ext_nocapture: &[u64]) -> Escap
         p_derived.resize(body.values.len(), 0);
         l_derived.clear();
         l_derived.resize(body.values.len(), 0);
-        for (p, &val) in body.blocks[entry.index()].params.iter().enumerate() {
+        for (p, &val) in body.blocks[entry].params.iter().enumerate() {
             if p < 64 && body.value_type(val) == Type::Ptr {
                 let bit = 1u64 << p;
                 p_derived[val.index()] = bit;
@@ -241,8 +241,8 @@ pub fn compute_escape_nocapture(module: &Module, ext_nocapture: &[u64]) -> Escap
             let mut grew_inst = false;
             let mut grew_param = false;
             for &block in &body.layout {
-                for &inst in &body.blocks[block.index()].insts {
-                    let data = body.insts[inst.index()];
+                for &inst in &body.blocks[block].insts {
+                    let data = body.insts[inst];
                     match data {
                         InstData::Binary { op, args } => {
                             let res = body.inst_results(inst)[0];
@@ -366,7 +366,7 @@ pub fn compute_escape_nocapture(module: &Module, ext_nocapture: &[u64]) -> Escap
                         InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Invoke { .. } => {
                             for_each_successor(body, inst, |call| {
                                 let target = body.block_call(call).block;
-                                let params = &body.blocks[target.index()].params;
+                                let params = &body.blocks[target].params;
                                 let cargs = body.block_call_args(call);
                                 for (&arg, &param) in cargs.iter().zip(params.iter()) {
                                     if matches!(body.value_type(param), Type::Ptr | Type::I64) {
@@ -400,8 +400,8 @@ pub fn compute_escape_nocapture(module: &Module, ext_nocapture: &[u64]) -> Escap
         let mut bad_shallow = 0u64;
         let mut bad_deep = 0u64;
         for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                let data = body.insts[inst.index()];
+            for &inst in &body.blocks[block].insts {
+                let data = body.insts[inst];
                 match data {
                     InstData::Load { .. } | InstData::AtomicLoad { .. } | InstData::Icmp { .. } | InstData::Jump { .. } => {}
                     InstData::Brif { cond, .. } => {
@@ -729,10 +729,10 @@ impl UseGraph {
         self.seen_val.resize(vcount, 0);
         let mut stamp = 0u32;
         for &block in &cfg.rpo {
-            let insts = &body.blocks[block.index()].insts;
+            let insts = &body.blocks[block].insts;
             for (pos, &inst) in insts.iter().enumerate() {
                 self.inst_loc[inst.index()] = (block, pos as u32);
-                let data = body.insts[inst.index()];
+                let data = body.insts[inst];
                 if let InstData::StackAddr { slot, .. } = data
                     && let Some(&res) = body.inst_results(inst).first()
                 {
@@ -784,9 +784,9 @@ impl UseGraph {
         self.seen_val.fill(0);
         stamp = 0;
         for &block in &cfg.rpo {
-            let insts = &body.blocks[block.index()].insts;
+            let insts = &body.blocks[block].insts;
             for (pos, &inst) in insts.iter().enumerate() {
-                let data = body.insts[inst.index()];
+                let data = body.insts[inst];
                 let site = UseSite {
                     inst,
                     block,
@@ -964,7 +964,7 @@ fn validate_tracked_slot(
     slot: u32,
     byte_off: i64,
 ) -> Option<TrackedSlot> {
-    let info = body.slots.get(slot as usize)?;
+    let info = body.slots.get(StackSlot::new(slot as usize))?;
     if byte_off < 0 || u64::try_from(byte_off).ok()?.checked_add(8)? > u64::from(info.size) {
         return None;
     }
@@ -983,7 +983,7 @@ fn validate_tracked_slot(
     let mut has_zero_memset = false;
     while let Some(sv) = work.pop_front() {
         for &site in graph.uses(sv) {
-            let data = body.insts[site.inst.index()];
+            let data = body.insts[site.inst];
             match data {
                 InstData::Binary {
                     op: BinaryOp::Iadd | BinaryOp::Isub,
@@ -1165,7 +1165,7 @@ fn analyze_alloc(
     alloc_pos: u32,
     kind: AllocKind,
 ) -> Option<PromotionPlan> {
-    let args = match body.insts[alloc_inst.index()] {
+    let args = match body.insts[alloc_inst] {
         InstData::Call { args, .. } | InstData::Invoke { args, .. } => body.list(args),
         _ => return None,
     };
@@ -1230,12 +1230,12 @@ fn analyze_alloc(
         while let Some(v) = work.pop_front() {
             let k = derived[v.index()];
             for &site in graph.uses(v) {
-                let data = body.insts[site.inst.index()];
+                let data = body.insts[site.inst];
                 if data.is_terminator() {
                     let mut edge_bad = false;
                     for_each_successor(body, site.inst, |call| {
                         let target = body.block_call(call).block;
-                        let params = &body.blocks[target.index()].params;
+                        let params = &body.blocks[target].params;
                         let cargs = body.block_call_args(call);
                         for (&arg, &param) in cargs.iter().zip(params.iter()) {
                             if arg == v {
@@ -1429,7 +1429,7 @@ fn analyze_alloc(
 
         let mut degraded = false;
         for &param in &derived_params {
-            let ValueDef::Param(block, p_idx) = body.values[param.index()].def else {
+            let ValueDef::Param(block, p_idx) = body.values[param].def else {
                 return None;
             };
             let pk = derived[param.index()];
@@ -1457,7 +1457,7 @@ fn analyze_alloc(
         }
 
         for &sel_inst in &derived_selects {
-            let InstData::Select { args } = body.insts[sel_inst.index()] else {
+            let InstData::Select { args } = body.insts[sel_inst] else {
                 return None;
             };
             let res = body.inst_results(sel_inst)[0];
@@ -1527,7 +1527,7 @@ fn analyze_alloc(
     }
 
     for &icmp_inst in &same_alloc_icmps {
-        let InstData::Icmp { args, .. } = body.insts[icmp_inst.index()] else {
+        let InstData::Icmp { args, .. } = body.insts[icmp_inst] else {
             return None;
         };
         if !derived[args[0].index()].is_some() || !derived[args[1].index()].is_some() {
@@ -1536,7 +1536,7 @@ fn analyze_alloc(
     }
 
     for &icmp_inst in &sentinel_icmps {
-        let InstData::Icmp { args, .. } = body.insts[icmp_inst.index()] else {
+        let InstData::Icmp { args, .. } = body.insts[icmp_inst] else {
             return None;
         };
         let d0 = derived[args[0].index()];
@@ -1548,7 +1548,7 @@ fn analyze_alloc(
     }
 
     for &sub_inst in &ptr_diffs {
-        let InstData::Binary { args, .. } = body.insts[sub_inst.index()] else {
+        let InstData::Binary { args, .. } = body.insts[sub_inst] else {
             return None;
         };
         let res = body.inst_results(sub_inst)[0];
@@ -1558,7 +1558,7 @@ fn analyze_alloc(
     }
 
     for &dealloc_inst in &dealloc_insts {
-        let args = match body.insts[dealloc_inst.index()] {
+        let args = match body.insts[dealloc_inst] {
             InstData::Call { args, .. } | InstData::Invoke { args, .. } => body.list(args),
             _ => return None,
         };
@@ -1579,7 +1579,7 @@ fn analyze_alloc(
 
     let mut folded_brifs = BTreeSet::new();
     for br_inst in null_brifs {
-        let InstData::Brif { cond, .. } = body.insts[br_inst.index()] else {
+        let InstData::Brif { cond, .. } = body.insts[br_inst] else {
             return None;
         };
         if !derived[cond.index()].is_base_any() {
@@ -1595,7 +1595,7 @@ fn analyze_alloc(
             if !k.is_some() || Value::new(vi) == ptr {
                 continue;
             }
-            match body.values[vi].def {
+            match body.values[Value::new(vi)].def {
                 ValueDef::Param(b, _) => {
                     if b == alloc_block || !cfg.dominates(alloc_block, b) {
                         return None;
@@ -1644,11 +1644,11 @@ fn strip_alloc_shim_markers(module: &Module, body: &mut Body) -> bool {
     let mut removed_any = false;
     for b_idx in 0..body.layout.len() {
         let block = body.layout[b_idx];
-        let insts = &mut body.blocks[block.index()].insts;
+        let insts = &mut body.blocks[block].insts;
         let mut w = 0usize;
         for r in 0..insts.len() {
             let inst = insts[r];
-            match body.insts[inst.index()] {
+            match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Direct(f), ..
                 } if module.func(f).sig.returns.is_empty() && is_alloc_shim_marker(&module.func(f).name) => {
@@ -1660,7 +1660,7 @@ fn strip_alloc_shim_markers(module: &Module, body: &mut Body) -> bool {
                     normal,
                     ..
                 } if module.func(f).sig.returns.is_empty() && is_alloc_shim_marker(&module.func(f).name) => {
-                    body.insts[inst.index()] = InstData::Jump { dest: normal };
+                    body.insts[inst] = InstData::Jump { dest: normal };
                     changed = true;
                     removed_any = true;
                 }
@@ -1680,11 +1680,11 @@ fn strip_alloc_shim_markers(module: &Module, body: &mut Body) -> bool {
 fn apply_plan(body: &mut Body, plan: &PromotionPlan) {
     let slot = body.make_slot(plan.size, plan.align);
     let ptr = body.inst_results(plan.alloc_inst)[0];
-    let invoke_normal = match body.insts[plan.alloc_inst.index()] {
+    let invoke_normal = match body.insts[plan.alloc_inst] {
         InstData::Invoke { normal, .. } => Some(normal),
         _ => None,
     };
-    body.insts[plan.alloc_inst.index()] = InstData::StackAddr { slot, offset: 0 };
+    body.insts[plan.alloc_inst] = InstData::StackAddr { slot, offset: 0 };
 
     let mut extra_insts: Vec<Inst> = Vec::new();
     if plan.zeroed {
@@ -1713,30 +1713,30 @@ fn apply_plan(body: &mut Body, plan: &PromotionPlan) {
         extra_insts.push(jmp_inst);
     }
     if !extra_insts.is_empty() {
-        let block_insts = &mut body.blocks[plan.alloc_block.index()].insts;
+        let block_insts = &mut body.blocks[plan.alloc_block].insts;
         if let Some(pos) = block_insts.iter().position(|&i| i == plan.alloc_inst) {
             block_insts.splice(pos + 1..pos + 1, extra_insts);
         }
     }
 
     for (&inst, &is_ne) in &plan.null_icmps {
-        body.insts[inst.index()] = InstData::Iconst {
+        body.insts[inst] = InstData::Iconst {
             ty: Type::I8,
             imm: u128::from(is_ne),
         };
     }
 
     for &inst in &plan.null_brifs {
-        if let InstData::Brif { then_dest, .. } = body.insts[inst.index()] {
-            body.insts[inst.index()] = InstData::Jump { dest: then_dest };
+        if let InstData::Brif { then_dest, .. } = body.insts[inst] {
+            body.insts[inst] = InstData::Jump { dest: then_dest };
         }
     }
 
     let mut remove_calls: BTreeSet<Inst> = BTreeSet::new();
     for &inst in &plan.dealloc_insts {
-        match body.insts[inst.index()] {
+        match body.insts[inst] {
             InstData::Invoke { normal, .. } => {
-                body.insts[inst.index()] = InstData::Jump { dest: normal };
+                body.insts[inst] = InstData::Jump { dest: normal };
             }
             InstData::Call { .. } => {
                 remove_calls.insert(inst);
@@ -1746,15 +1746,15 @@ fn apply_plan(body: &mut Body, plan: &PromotionPlan) {
     }
     if !remove_calls.is_empty() {
         for &block in &body.layout {
-            body.blocks[block.index()].insts.retain(|i| !remove_calls.contains(i));
+            body.blocks[block].insts.retain(|i| !remove_calls.contains(i));
         }
     }
 }
 
 pub(crate) fn has_alloc_call(module: &Module, body: &Body) -> bool {
     for &block in &body.layout {
-        for &inst in &body.blocks[block.index()].insts {
-            let callee = match body.insts[inst.index()] {
+        for &inst in &body.blocks[block].insts {
+            let callee = match body.insts[inst] {
                 InstData::Call {
                     callee: Callee::Direct(f), ..
                 }
@@ -1805,8 +1805,8 @@ pub fn run_with_facts(module: &Module, body: &mut Body, nocapture: &EscapeNocapt
             let (graph, candidates) = &mut *guard;
             candidates.clear();
             for &block in &cfg.rpo {
-                for (pos, &inst) in body.blocks[block.index()].insts.iter().enumerate() {
-                    let callee = match body.insts[inst.index()] {
+                for (pos, &inst) in body.blocks[block].insts.iter().enumerate() {
+                    let callee = match body.insts[inst] {
                         InstData::Call {
                             callee: Callee::Direct(f), ..
                         }

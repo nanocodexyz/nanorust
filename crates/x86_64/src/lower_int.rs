@@ -142,13 +142,13 @@ impl Lower<'_> {
             let all_ones = ty.mask();
             let extract_bnot = |val: Value| -> Option<Value> {
                 let rv = self.body.resolve(val);
-                let nanorust_ir::ValueDef::Result(b_inst, 0) = self.body.values[rv.index()].def else {
+                let nanorust_ir::ValueDef::Result(b_inst, 0) = self.body.values[rv].def else {
                     return None;
                 };
                 if !self.is_absorbed(b_inst) {
                     return None;
                 }
-                match self.body.insts[b_inst.index()] {
+                match self.body.insts[b_inst] {
                     InstData::Unary { op: UnaryOp::Bnot, arg } => Some(arg),
                     InstData::Binary {
                         op: BinaryOp::Bxor,
@@ -289,12 +289,12 @@ impl Lower<'_> {
                     _ => None,
                 };
                 if let Some(clz_val) = clz_val
-                    && let nanorust_ir::ValueDef::Result(clz_inst, 0) = self.body.values[self.body.resolve(clz_val).index()].def
+                    && let nanorust_ir::ValueDef::Result(clz_inst, 0) = self.body.values[self.body.resolve(clz_val)].def
                     && self.is_absorbed(clz_inst)
                     && let InstData::Unary {
                         op: nanorust_ir::UnaryOp::Clz,
                         arg: clz_arg,
-                    } = self.body.insts[clz_inst.index()]
+                    } = self.body.insts[clz_inst]
                 {
                     let width = if ty == Type::I64 { Width::W64 } else { Width::W32 };
                     let src = self.get_one(clz_arg)?;
@@ -386,7 +386,7 @@ impl Lower<'_> {
     }
 
     pub fn lower_sunk_add(&mut self, inst: Inst) -> Lowered<()> {
-        let InstData::Binary { op: BinaryOp::Iadd, args } = self.body.insts[inst.index()] else {
+        let InstData::Binary { op: BinaryOp::Iadd, args } = self.body.insts[inst] else {
             unreachable!("only adds sink to the terminator");
         };
         let dst = self.result(inst, 0).one();
@@ -1393,12 +1393,12 @@ impl Lower<'_> {
             };
             if let Some(val) = nonzero {
                 let resolved = self.body.resolve(val);
-                if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
+                if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved].def
                     && self.is_absorbed(band_inst)
                     && let InstData::Binary {
                         op: BinaryOp::Band,
                         args: band_args,
-                    } = self.body.insts[band_inst.index()]
+                    } = self.body.insts[band_inst]
                 {
                     let (src_val, mask) = if let Some(c) = self.const_of(band_args[1]) {
                         (band_args[0], c)
@@ -1497,8 +1497,8 @@ impl Lower<'_> {
             return (c >> 64) == 0;
         }
         let resolved = self.body.resolve(value);
-        match self.body.values[resolved.index()].def {
-            nanorust_ir::ValueDef::Result(inst, 0) => match self.body.insts[inst.index()] {
+        match self.body.values[resolved].def {
+            nanorust_ir::ValueDef::Result(inst, 0) => match self.body.insts[inst] {
                 InstData::Cast {
                     op: nanorust_ir::CastOp::Zext,
                     ..
@@ -1568,7 +1568,7 @@ impl Lower<'_> {
         if op == BinaryOp::Iadd && crate::lower::has_adx(self.features) {
             let match_inner_add = |v: Value| -> Option<[Value; 2]> {
                 let rv = self.body.resolve(v);
-                let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[rv.index()].def else {
+                let nanorust_ir::ValueDef::Result(def_inst, 0) = self.body.values[rv].def else {
                     return None;
                 };
                 if !self.is_absorbed(def_inst) {
@@ -1577,7 +1577,7 @@ impl Lower<'_> {
                 if let InstData::Binary {
                     op: BinaryOp::Iadd,
                     args: inner,
-                } = self.body.insts[def_inst.index()]
+                } = self.body.insts[def_inst]
                 {
                     return Some(inner);
                 }
@@ -2163,12 +2163,12 @@ impl Lower<'_> {
             }
             (Vals::One(dst), Vals::One(when_true), Vals::One(when_false)) => {
                 let t_param = matches!(
-                    self.body.values[self.body.resolve(args[1]).index()].def,
-                    nanorust_ir::ValueDef::Param(b, _) if self.s.block_ids[b.index()] == self.current_block
+                    self.body.values[self.body.resolve(args[1])].def,
+                    nanorust_ir::ValueDef::Param(b, _) if self.s.block_ids[b] == self.current_block
                 );
                 let f_param = matches!(
-                    self.body.values[self.body.resolve(args[2]).index()].def,
-                    nanorust_ir::ValueDef::Param(b, _) if self.s.block_ids[b.index()] == self.current_block
+                    self.body.values[self.body.resolve(args[2])].def,
+                    nanorust_ir::ValueDef::Param(b, _) if self.s.block_ids[b] == self.current_block
                 );
                 let swap = if t_param && !f_param {
                     true
@@ -2345,7 +2345,7 @@ impl Lower<'_> {
         has_mem_write_prefix.push(0);
         for &inst in insts {
             let writes_mem = matches!(
-                self.body.insts[inst.index()],
+                self.body.insts[inst],
                 InstData::Store { .. }
                     | InstData::Call { .. }
                     | InstData::Invoke { .. }
@@ -2364,14 +2364,14 @@ impl Lower<'_> {
 
         let as_zext_u64 = |v: Value| -> Option<(Value, Inst)> {
             let rv = self.body.resolve(v);
-            let ValueDef::Result(di, 0) = self.body.values[rv.index()].def else {
+            let ValueDef::Result(di, 0) = self.body.values[rv].def else {
                 return None;
             };
             if let InstData::Cast {
                 op: CastOp::Zext,
                 to: Type::I128,
                 arg,
-            } = self.body.insts[di.index()]
+            } = self.body.insts[di]
                 && self.value_type(arg) == Type::I64
             {
                 return Some((self.body.resolve(arg), di));
@@ -2381,13 +2381,13 @@ impl Lower<'_> {
 
         let is_ushr64 = |v: Value| -> Option<(Value, Inst)> {
             let rv = self.body.resolve(v);
-            let ValueDef::Result(di, 0) = self.body.values[rv.index()].def else {
+            let ValueDef::Result(di, 0) = self.body.values[rv].def else {
                 return None;
             };
             if let InstData::Binary {
                 op: BinaryOp::Ushr,
                 args: [src, sh],
-            } = self.body.insts[di.index()]
+            } = self.body.insts[di]
                 && self.value_type(rv) == Type::I128
                 && self.const_of(sh) == Some(64)
             {
@@ -2415,7 +2415,7 @@ impl Lower<'_> {
         let mut ushr_user: Vec<Option<(Value, Inst)>> = vec![None; self.body.values.len()];
         let mut add_users: Vec<Vec<Inst>> = vec![Vec::new(); self.body.values.len()];
         for &inst in insts {
-            match self.body.insts[inst.index()] {
+            match self.body.insts[inst] {
                 InstData::Cast {
                     op: CastOp::Trunc,
                     to: Type::I64,
@@ -2455,7 +2455,7 @@ impl Lower<'_> {
             let InstData::Binary {
                 op: BinaryOp::Imul,
                 args: [ma, mb],
-            } = self.body.insts[inst.index()]
+            } = self.body.insts[inst]
             else {
                 continue;
             };
@@ -2512,7 +2512,7 @@ impl Lower<'_> {
             } else if self.use_count(mul_val) == 1 && add_users[mul_val.index()].len() == 1 {
                 let a1 = add_users[mul_val.index()][0];
                 let a1_val = self.body.inst_results(a1)[0];
-                let InstData::Binary { args: [aa, ab], .. } = self.body.insts[a1.index()] else {
+                let InstData::Binary { args: [aa, ab], .. } = self.body.insts[a1] else {
                     continue;
                 };
                 let other1 = if self.body.resolve(aa) == mul_val {
@@ -2529,7 +2529,7 @@ impl Lower<'_> {
                 } else if self.use_count(a1_val) == 1 && add_users[a1_val.index()].len() == 1 {
                     let a2 = add_users[a1_val.index()][0];
                     let a2_val = self.body.inst_results(a2)[0];
-                    let InstData::Binary { args: [ba, bb], .. } = self.body.insts[a2.index()] else {
+                    let InstData::Binary { args: [ba, bb], .. } = self.body.insts[a2] else {
                         continue;
                     };
                     let other2 = if self.body.resolve(ba) == a1_val {
@@ -2750,13 +2750,13 @@ impl Lower<'_> {
                     }
                 }
                 let mut b_mem = None;
-                if let ValueDef::Result(ld_inst, 0) = self.body.values[b_val.index()].def
+                if let ValueDef::Result(ld_inst, 0) = self.body.values[b_val].def
                     && let InstData::Load {
                         ty: Type::I64,
                         addr,
                         offset,
                         flags,
-                    } = self.body.insts[ld_inst.index()]
+                    } = self.body.insts[ld_inst]
                     && !flags.volatile
                 {
                     let lp = pos_of[ld_inst.index()];
@@ -2774,7 +2774,7 @@ impl Lower<'_> {
 
             let mut inputs_ready = true;
             let mut check_before = |v: Value| {
-                if let ValueDef::Result(di, _) = self.body.values[v.index()].def {
+                if let ValueDef::Result(di, _) = self.body.values[v].def {
                     let p = pos_of[di.index()];
                     if p != u32::MAX && p > max_pos {
                         inputs_ready = false;
@@ -2827,17 +2827,17 @@ impl Lower<'_> {
         for (row, row_insts, zext_refs) in &candidate_rows {
             for &ri in row_insts {
                 if ri.0 == row.trigger_inst {
-                    self.s.inst_flags[ri.index()] &= !INST_ABSORBED;
+                    self.s.inst_flags[ri] &= !INST_ABSORBED;
                 } else {
-                    self.s.inst_flags[ri.index()] |= INST_ABSORBED;
+                    self.s.inst_flags[ri] |= INST_ABSORBED;
                 }
             }
             for &(zv, zi) in zext_refs {
                 if pos_of[zi.index()] != u32::MAX
                     && absorbed_val_uses[zv.index()] == self.use_count(zv)
-                    && (self.s.inst_flags[zi.index()] & INST_ABSORBED) == 0
+                    && (self.s.inst_flags[zi] & INST_ABSORBED) == 0
                 {
-                    self.s.inst_flags[zi.index()] |= INST_ABSORBED;
+                    self.s.inst_flags[zi] |= INST_ABSORBED;
                     zext_insts_to_check.push((zv, zi));
                 }
             }
@@ -2851,7 +2851,7 @@ impl Lower<'_> {
 
         let mut b_zext_absorbed_uses: Vec<u32> = vec![0; self.body.values.len()];
         for &(_, zi) in &zext_insts_to_check {
-            if let InstData::Cast { arg, .. } = self.body.insts[zi.index()] {
+            if let InstData::Cast { arg, .. } = self.body.insts[zi] {
                 let ra = self.body.resolve(arg);
                 b_zext_absorbed_uses[ra.index()] += 1;
             }
@@ -2859,12 +2859,12 @@ impl Lower<'_> {
         for (row, _, _) in &candidate_rows {
             for rs in &row.steps {
                 if rs.b_mem.is_some()
-                    && let ValueDef::Result(ld_inst, 0) = self.body.values[rs.b_val.index()].def
+                    && let ValueDef::Result(ld_inst, 0) = self.body.values[rs.b_val].def
                     && pos_of[ld_inst.index()] != u32::MAX
                     && b_zext_absorbed_uses[rs.b_val.index()] == self.use_count(rs.b_val)
                     && !candidate_rows.iter().any(|(r, _, _)| r.multiplier == rs.b_val)
                 {
-                    self.s.inst_flags[ld_inst.index()] |= INST_ABSORBED;
+                    self.s.inst_flags[ld_inst] |= INST_ABSORBED;
                 }
             }
         }
@@ -3055,13 +3055,13 @@ impl Lower<'_> {
 
         let match_mask52 = |v: Value| -> Option<(Value, Inst)> {
             let rv = body.resolve(v);
-            let ValueDef::Result(i, 0) = body.values[rv.index()].def else {
+            let ValueDef::Result(i, 0) = body.values[rv].def else {
                 return None;
             };
             let InstData::Binary {
                 op: BinaryOp::Band,
                 args: [a, b],
-            } = body.insts[i.index()]
+            } = body.insts[i]
             else {
                 return None;
             };
@@ -3076,7 +3076,7 @@ impl Lower<'_> {
 
         let match_load64 = |v: Value| -> Option<(Value, i32, Inst, usize)> {
             let rv = body.resolve(v);
-            let ValueDef::Result(i, 0) = body.values[rv.index()].def else {
+            let ValueDef::Result(i, 0) = body.values[rv].def else {
                 return None;
             };
             let &pos = pos_map.get(&i.0)?;
@@ -3085,7 +3085,7 @@ impl Lower<'_> {
                 flags,
                 offset,
                 addr,
-            } = body.insts[i.index()]
+            } = body.insts[i]
             else {
                 return None;
             };
@@ -3100,13 +3100,13 @@ impl Lower<'_> {
             let mut chain: Vec<Inst> = Vec::new();
             let (op, prod_v) = if let Some((inner, bi)) = match_mask52(rv) {
                 chain.push(bi);
-                let ValueDef::Result(ti, 0) = body.values[inner.index()].def else {
+                let ValueDef::Result(ti, 0) = body.values[inner].def else {
                     return None;
                 };
                 if let InstData::Binary {
                     op: BinaryOp::Imul,
                     args: [ma, mb],
-                } = body.insts[ti.index()]
+                } = body.insts[ti]
                     && body.value_type(inner) == Type::I64
                 {
                     chain.push(ti);
@@ -3123,17 +3123,17 @@ impl Lower<'_> {
                     op: CastOp::Trunc,
                     to: Type::I64,
                     arg,
-                } = body.insts[ti.index()]
+                } = body.insts[ti]
                 else {
                     return None;
                 };
                 chain.push(ti);
                 let rarg = body.resolve(arg);
-                if let ValueDef::Result(si, 0) = body.values[rarg.index()].def
+                if let ValueDef::Result(si, 0) = body.values[rarg].def
                     && let InstData::Binary {
                         op: BinaryOp::Ushr,
                         args: [sa, sb],
-                    } = body.insts[si.index()]
+                    } = body.insts[si]
                     && self.const_of(sb) == Some(52)
                 {
                     chain.push(si);
@@ -3142,26 +3142,26 @@ impl Lower<'_> {
                     (EvexIfmaOp::Vpmadd52luq, rarg)
                 }
             } else {
-                let ValueDef::Result(ti, 0) = body.values[rv.index()].def else {
+                let ValueDef::Result(ti, 0) = body.values[rv].def else {
                     return None;
                 };
                 let InstData::Cast {
                     op: CastOp::Trunc,
                     to: Type::I64,
                     arg,
-                } = body.insts[ti.index()]
+                } = body.insts[ti]
                 else {
                     return None;
                 };
                 chain.push(ti);
                 let rarg = body.resolve(arg);
-                let ValueDef::Result(si, 0) = body.values[rarg.index()].def else {
+                let ValueDef::Result(si, 0) = body.values[rarg].def else {
                     return None;
                 };
                 let InstData::Binary {
                     op: BinaryOp::Ushr,
                     args: [sa, sb],
-                } = body.insts[si.index()]
+                } = body.insts[si]
                 else {
                     return None;
                 };
@@ -3171,27 +3171,27 @@ impl Lower<'_> {
                 chain.push(si);
                 (EvexIfmaOp::Vpmadd52huq, body.resolve(sa))
             };
-            let ValueDef::Result(mi, 0) = body.values[prod_v.index()].def else {
+            let ValueDef::Result(mi, 0) = body.values[prod_v].def else {
                 return None;
             };
             let InstData::Binary {
                 op: BinaryOp::Imul,
                 args: [za, zb],
-            } = body.insts[mi.index()]
+            } = body.insts[mi]
             else {
                 return None;
             };
             chain.push(mi);
             let peel_zext = |z: Value, ch: &mut Vec<Inst>| -> Option<Value> {
                 let rz = body.resolve(z);
-                let ValueDef::Result(zi, 0) = body.values[rz.index()].def else {
+                let ValueDef::Result(zi, 0) = body.values[rz].def else {
                     return None;
                 };
                 let InstData::Cast {
                     op: CastOp::Zext,
                     to: Type::I128,
                     arg,
-                } = body.insts[zi.index()]
+                } = body.insts[zi]
                 else {
                     return None;
                 };
@@ -3227,14 +3227,14 @@ impl Lower<'_> {
 
         let mut lanes: Vec<IfmaLane> = Vec::new();
         for (pos, &inst) in insts.iter().enumerate() {
-            if self.s.inst_flags[inst.index()] != 0 {
+            if self.s.inst_flags[inst] != 0 {
                 continue;
             }
             let InstData::Store {
                 flags,
                 offset: dst_off,
                 args: [sv, dst_addr],
-            } = body.insts[inst.index()]
+            } = body.insts[inst]
             else {
                 continue;
             };
@@ -3242,12 +3242,12 @@ impl Lower<'_> {
                 continue;
             }
             let rsv = body.resolve(sv);
-            let matched = if let ValueDef::Result(ai, 0) = body.values[rsv.index()].def
+            let matched = if let ValueDef::Result(ai, 0) = body.values[rsv].def
                 && pos_map.contains_key(&ai.0)
                 && let InstData::Binary {
                     op: BinaryOp::Iadd,
                     args: [x, y],
-                } = body.insts[ai.index()]
+                } = body.insts[ai]
             {
                 if let Some((op, a_raw, b_raw, mut ch)) = match_prod52(x) {
                     ch.push(ai);
@@ -3284,7 +3284,7 @@ impl Lower<'_> {
         }
         let sig_params = &self.sig.params;
         let is_noalias_param = |v: Value| -> Option<u32> {
-            if let ValueDef::Param(blk, idx) = body.values[body.resolve(v).index()].def
+            if let ValueDef::Param(blk, idx) = body.values[body.resolve(v)].def
                 && blk.0 == 0
                 && sig_params
                     .get(idx as usize)
@@ -3296,8 +3296,8 @@ impl Lower<'_> {
             }
         };
         let stack_slot_of = |v: Value| -> Option<u32> {
-            if let ValueDef::Result(i, 0) = body.values[body.resolve(v).index()].def
-                && let InstData::StackAddr { slot, .. } = body.insts[i.index()]
+            if let ValueDef::Result(i, 0) = body.values[body.resolve(v)].def
+                && let InstData::StackAddr { slot, .. } = body.insts[i]
             {
                 Some(slot.0)
             } else {
@@ -3315,12 +3315,12 @@ impl Lower<'_> {
             if let (Some(sa), Some(sb)) = (stack_slot_of(ra), stack_slot_of(rb)) {
                 return sa != sb;
             }
-            if (stack_slot_of(ra).is_some() && matches!(body.values[rb.index()].def, ValueDef::Param(blk, _) if blk.0 == 0))
-                || (stack_slot_of(rb).is_some() && matches!(body.values[ra.index()].def, ValueDef::Param(blk, _) if blk.0 == 0))
+            if (stack_slot_of(ra).is_some() && matches!(body.values[rb].def, ValueDef::Param(blk, _) if blk.0 == 0))
+                || (stack_slot_of(rb).is_some() && matches!(body.values[ra].def, ValueDef::Param(blk, _) if blk.0 == 0))
             {
                 return true;
             }
-            if let (ValueDef::Param(ba, pa), ValueDef::Param(bb, pb)) = (body.values[ra.index()].def, body.values[rb.index()].def)
+            if let (ValueDef::Param(ba, pa), ValueDef::Param(bb, pb)) = (body.values[ra].def, body.values[rb].def)
                 && ba.0 == 0
                 && bb.0 == 0
                 && pa != pb
@@ -3419,7 +3419,7 @@ impl Lower<'_> {
                         if group_stores.contains(&p) {
                             continue;
                         }
-                        let d = body.insts[insts[p].index()];
+                        let d = body.insts[insts[p]];
                         match d {
                             InstData::Store {
                                 flags,
@@ -3464,7 +3464,7 @@ impl Lower<'_> {
                         let ln = &lanes[i];
                         replaced_stores.insert(ln.store_inst.0);
                         if ln.store_inst != emit_at {
-                            self.s.inst_flags[ln.store_inst.index()] |= INST_ABSORBED;
+                            self.s.inst_flags[ln.store_inst] |= INST_ABSORBED;
                         }
                         for &ci in &ln.chain {
                             absorb_candidates.insert(ci.0);
@@ -3493,7 +3493,7 @@ impl Lower<'_> {
             let mut dead_uses: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
             for &ci in insts.iter().rev() {
                 if replaced_stores.contains(&ci.0) {
-                    if let InstData::Store { args: [sv, _], .. } = body.insts[ci.index()] {
+                    if let InstData::Store { args: [sv, _], .. } = body.insts[ci] {
                         *dead_uses.entry(body.resolve(sv).0).or_insert(0) += 1;
                     }
                     continue;
@@ -3509,8 +3509,8 @@ impl Lower<'_> {
                 if dead_uses.get(&res.0).copied().unwrap_or(0) != self.use_count(res) {
                     continue;
                 }
-                self.s.inst_flags[ci.index()] |= INST_ABSORBED;
-                match body.insts[ci.index()] {
+                self.s.inst_flags[ci] |= INST_ABSORBED;
+                match body.insts[ci] {
                     InstData::Binary { args: [x, y], .. } => {
                         *dead_uses.entry(body.resolve(x).0).or_insert(0) += 1;
                         *dead_uses.entry(body.resolve(y).0).or_insert(0) += 1;
@@ -3614,8 +3614,8 @@ impl Lower<'_> {
         }
         let disjoint_dst_a = a_addr_res != dst_addr_res
             && (self.s.param_noalias.iter().any(|&(p, _)| {
-                matches!(self.s.vals[dst_addr_res.index()], Some(Vals::One(dv)) if dv == p)
-                    || matches!(self.s.vals[a_addr_res.index()], Some(Vals::One(av)) if av == p)
+                matches!(self.s.vals[dst_addr_res], Some(Vals::One(dv)) if dv == p)
+                    || matches!(self.s.vals[a_addr_res], Some(Vals::One(av)) if av == p)
             }));
         if disjoint_dst_a {
             self.s.ifma_a_cache = Some((a_addr_res, batch.a_off, batch.width, a_reg, cur_idx));

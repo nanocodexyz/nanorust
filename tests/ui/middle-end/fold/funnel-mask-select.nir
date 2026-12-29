@@ -1,0 +1,79 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: func f0 "funnel"
+; CHECK-NOT: i128
+; CHECK: ishl.i64 v0,
+; CHECK: ushr.i64 v1,
+; CHECK-NOT: i128
+; CHECK: return
+func f0 "funnel" export default c (i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 63
+    v4 = band.i64 v2, v3
+    v5 = trunc.i32 v4
+    v6 = zext.i128 v0
+    v7 = iconst.i32 64
+    v8 = ishl.i128 v6, v7
+    v9 = zext.i128 v1
+    v10 = bor.i128 v8, v9
+    v11 = ishl.i128 v10, v5
+    v12 = ushr.i128 v11, v7
+    v13 = trunc.i64 v12
+    return v13
+}
+
+; CHECK-LABEL: func f1 "funnel_wide"
+; CHECK: ishl.i128
+; CHECK: return
+func f1 "funnel_wide" export default c (i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 127
+    v4 = band.i64 v2, v3
+    v5 = trunc.i32 v4
+    v6 = zext.i128 v0
+    v7 = iconst.i32 64
+    v8 = ishl.i128 v6, v7
+    v9 = zext.i128 v1
+    v10 = bor.i128 v8, v9
+    v11 = ishl.i128 v10, v5
+    v12 = ushr.i128 v11, v7
+    v13 = trunc.i64 v12
+    return v13
+}
+
+; CHECK-LABEL: func f2 "mask_select"
+; CHECK-NOT: isub
+; CHECK-NOT: bnot
+; CHECK: [[R:v[0-9]+]] = select.i64 {{v[0-9]+}}, v0, v1
+; CHECK-NEXT: return [[R]]
+func f2 "mask_select" export default c (i64, i64, i64) -> (i64) {
+block0(v0: i64, v1: i64, v2: i64):
+    v3 = iconst.i64 1
+    v4 = band.i64 v2, v3
+    v5 = iconst.i64 0
+    v6 = icmp ne v4, v5
+    v7 = zext.i64 v6
+    v8 = isub.i64 v5, v7
+    v9 = band.i64 v8, v0
+    v10 = bnot.i64 v8
+    v11 = band.i64 v10, v1
+    v12 = bor.i64 v9, v11
+    return v12
+}
+
+; CHECK-LABEL: func f3 "mask_wide"
+; CHECK: isub.i64
+; CHECK-NOT: select
+; CHECK: return
+func f3 "mask_wide" export default c (i64, i64, i8) -> (i64) {
+block0(v0: i64, v1: i64, v2: i8):
+    v3 = zext.i64 v2
+    v4 = iconst.i64 0
+    v5 = isub.i64 v4, v3
+    v6 = band.i64 v5, v0
+    v7 = bnot.i64 v5
+    v8 = band.i64 v7, v1
+    v9 = bor.i64 v6, v8
+    return v9
+}

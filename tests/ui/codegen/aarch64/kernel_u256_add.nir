@@ -1,0 +1,20 @@
+; RUN: %nanorust-ir codegen aarch64-apple-darwin "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <_add256>:
+; CHECK-NEXT: adds [[R0:x[0-9]+]], x0, x4
+; CHECK-NEXT: adcs [[R1:x[0-9]+]], x1, x5
+; CHECK-NEXT: adcs [[R2:x[0-9]+]], x2, x6
+; CHECK-NEXT: adc [[R3:x[0-9]+]], x3, x7
+; CHECK-NEXT: stp [[R0]], [[R1]], [x8]
+; CHECK-NEXT: stp [[R2]], [[R3]], [x8, #0x10]
+; CHECK-NEXT: ret
+func f0 "add256" export default c (ptr sret, i64, i64, i64, i64, i64, i64, i64, i64) -> () {
+block0(v0: ptr, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64, v8: i64):
+    v9, v10, v11, v12 = kernel.u256.add v1, v2, v3, v4, v5, v6, v7, v8
+    store v9, [v0 + 0] align 8
+    store v10, [v0 + 8] align 8
+    store v11, [v0 + 16] align 8
+    store v12, [v0 + 24] align 8
+    return
+}

@@ -2,6 +2,7 @@ use crate::fnid::{FNID_SECTION, FnId, encode_fnids, link_id};
 use crate::key::{Key, KeyContext, Keyer};
 use crate::record::{decode_view, encode, remap_compiled};
 use nanorust_backend::{BackendError, CodeGenerator, CompiledFunction, FUNCTION_ALIGN_BYTES_MAX, OptLevel, Precompiled, Target};
+use nanorust_index::IndexVec;
 use nanorust_ir::{FuncId, Module, SymbolRef, verify_decls, verify_function, verify_module};
 use nanorust_object::Format;
 use std::collections::BTreeMap;
@@ -152,7 +153,7 @@ fn check(function_name: &str, code: &CompiledFunction) -> Result<(), BackendErro
 }
 
 struct KeyedEntry {
-    func: usize,
+    func: FuncId,
     key: Key,
     refs_start: u32,
     refs_end: u32,
@@ -218,17 +219,17 @@ fn key_and_group(module: &Module, context: &KeyContext, threads: usize) -> Keyed
         entries = Vec::with_capacity(count);
         refs_pool = Vec::with_capacity(count * 4);
         with_thread_keyer(true, |keyer| {
-            for (index, function) in module.funcs.iter().enumerate() {
+            for (func, function) in module.funcs.iter_enumerated() {
                 if function.body.is_none() {
                     continue;
                 }
-                let key = keyer.key(module, FuncId::new(index), context);
+                let key = keyer.key(module, func, context);
                 let refs = keyer.refs();
                 let start = refs_pool.len() as u32;
                 refs_pool.extend_from_slice(refs);
                 let end = refs_pool.len() as u32;
                 entries.push(KeyedEntry {
-                    func: index,
+                    func,
                     key,
                     refs_start: start,
                     refs_end: end,
@@ -258,16 +259,17 @@ fn key_and_group(module: &Module, context: &KeyContext, threads: usize) -> Keyed
                     let end_idx = (start_idx + chunk_size).min(count);
                     let entry_start = local_entries.len();
                     for index in start_idx..end_idx {
-                        if module.funcs[index].body.is_none() {
+                        let func = FuncId::new(index);
+                        if module.funcs[func].body.is_none() {
                             continue;
                         }
-                        let key = keyer.key(module, FuncId::new(index), context);
+                        let key = keyer.key(module, func, context);
                         let refs = keyer.refs();
                         let r_start = local_refs.len() as u32;
                         local_refs.extend_from_slice(refs);
                         let r_end = local_refs.len() as u32;
                         local_entries.push(KeyedEntry {
-                            func: index,
+                            func,
                             key,
                             refs_start: r_start,
                             refs_end: r_end,
@@ -442,10 +444,10 @@ pub fn compile_module(
                                 let dup_refs = &batch.refs_pool[dup.refs_start as usize..dup.refs_end as usize];
                                 let dup_code = view.materialize(dup_refs).expect("validated record decodes for dup");
                                 check(&module.funcs[dup.func].name, &dup_code)?;
-                                compiled[dup.func] = Some(dup_code);
+                                compiled[dup.func.index()] = Some(dup_code);
                             }
                             stats.hits += group_len;
-                            compiled[primary.func] = Some(code);
+                            compiled[primary.func.index()] = Some(code);
                             continue;
                         }
                         Err(_) => stats.rejected += 1,
@@ -455,12 +457,12 @@ pub fn compile_module(
                 stats.misses += group_len;
                 store.missed(group.key, &module.funcs[primary.func].name);
                 if context.opt == OptLevel::None {
-                    verify_function(module, FuncId::new(primary.func)).map_err(BackendError::Verify)?;
+                    verify_function(module, primary.func).map_err(BackendError::Verify)?;
                     for &dup_idx in dups {
-                        verify_function(module, FuncId::new(batch.entries[dup_idx].func)).map_err(BackendError::Verify)?;
+                        verify_function(module, batch.entries[dup_idx].func).map_err(BackendError::Verify)?;
                     }
                 }
-                let code = gen_ref.compile_function(module, FuncId::new(primary.func), context.opt)?;
+                let code = gen_ref.compile_function(module, primary.func, context.opt)?;
                 check(&module.funcs[primary.func].name, &code)?;
                 let encoded_ok = if primary_refs.len() <= 24 {
                     encode(
@@ -484,12 +486,12 @@ pub fn compile_module(
                     let dup_code = if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
                         remapped
                     } else {
-                        gen_ref.compile_function(module, FuncId::new(dup.func), context.opt)?
+                        gen_ref.compile_function(module, dup.func, context.opt)?
                     };
                     check(&module.funcs[dup.func].name, &dup_code)?;
-                    compiled[dup.func] = Some(dup_code);
+                    compiled[dup.func.index()] = Some(dup_code);
                 }
-                compiled[primary.func] = Some(code);
+                compiled[primary.func.index()] = Some(code);
             }
             Ok(())
         })
@@ -516,7 +518,7 @@ pub fn compile_module(
 
 pub const CHUNK_FUNCTIONS: usize = 8;
 
-type Generated = (usize, Result<CompiledFunction, BackendError>);
+type Generated = (FuncId, Result<CompiledFunction, BackendError>);
 
 #[allow(clippy::too_many_arguments)]
 fn generate_group(
@@ -564,7 +566,7 @@ fn generate_group(
 
     stats.misses += group_len;
     store.missed(group.key, &module.funcs[primary.func].name);
-    let code = match gen_ref.compile_function(module, FuncId::new(primary.func), context.opt) {
+    let code = match gen_ref.compile_function(module, primary.func, context.opt) {
         Ok(code) => code,
         Err(err) => {
             done.push((primary.func, Err(err)));
@@ -597,7 +599,7 @@ fn generate_group(
         let dup_code = if let Some(remapped) = remap_compiled(&code, primary_refs, dup_refs) {
             remapped
         } else {
-            match gen_ref.compile_function(module, FuncId::new(dup.func), context.opt) {
+            match gen_ref.compile_function(module, dup.func, context.opt) {
                 Ok(c) => c,
                 Err(err) => {
                     done.push((dup.func, Err(err)));
@@ -617,7 +619,7 @@ pub fn generate_functions_threads(
     store: &(dyn RecordStore + Sync),
     threads: usize,
     stats: &mut Stats,
-) -> Result<Vec<Option<CompiledFunction>>, BackendError> {
+) -> Result<IndexVec<FuncId, Option<CompiledFunction>>, BackendError> {
     assert!(threads >= 1);
     let count = module.funcs.len();
     let batch = key_and_group(module, context, threads);
@@ -708,8 +710,8 @@ pub fn generate_functions_threads(
             parts.push(slot.into_inner().expect("codegen worker result unlock"));
         }
     }
-    let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
-    let mut first_error: Option<(usize, BackendError)> = None;
+    let mut compiled: IndexVec<FuncId, Option<CompiledFunction>> = IndexVec::from_elem_n(None, count);
+    let mut first_error: Option<(FuncId, BackendError)> = None;
     for (done, local) in parts {
         stats.add(local);
         for (index, result) in done {

@@ -13529,7 +13529,7 @@ impl<'a> Lower<'a> {
         let thunk_id = self
             .ctx
             .get_or_declare_func(self.module, &thunk_name, tsig.clone(), Linkage::Local, Visibility::Default);
-        if self.module.funcs[thunk_id.index()].body.is_none() {
+        if self.module.funcs[thunk_id].body.is_none() {
             let saved_b = std::mem::replace(&mut self.b, FunctionBuilder::new(&tsig));
             let saved_scopes = std::mem::take(&mut self.scopes);
             let saved_temps = std::mem::take(&mut self.temps);
@@ -13580,7 +13580,7 @@ impl<'a> Lower<'a> {
             self.cached_scope_pad = saved_cached;
 
             if built {
-                self.module.funcs[thunk_id.index()].body = Some(finished_b.finish());
+                self.module.funcs[thunk_id].body = Some(finished_b.finish());
             } else {
                 return Ok(None);
             }
@@ -16565,7 +16565,7 @@ impl<'a> Lower<'a> {
             let tot = self.b.use_var(total_var);
             self.b.ret(&[tot]);
             let finished = std::mem::replace(&mut self.b, saved_b);
-            self.module.funcs[helper_id.index()].body = Some(finished.finish());
+            self.module.funcs[helper_id].body = Some(finished.finish());
         }
         let zero8 = self.b.iconst(Type::I8, 0);
         let zero64 = self.b.iconst(Type::I64, 0);
@@ -16791,7 +16791,7 @@ impl<'a> Lower<'a> {
             self.b.ret(&[rrc]);
 
             let finished = std::mem::replace(&mut self.b, saved_b);
-            self.module.funcs[helper_id.index()].body = Some(finished.finish());
+            self.module.funcs[helper_id].body = Some(finished.finish());
         }
         let zero8 = self.b.iconst(Type::I8, 0);
         let zero32 = self.b.iconst(Type::I32, 0);

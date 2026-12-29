@@ -4,7 +4,8 @@ use crate::minst::{def, mod_, use_, v, x};
 use crate::neon::{AesOp, Arr, Elem, Neon, Op2, Op3, ShaOp, ShaTwoOp, ShiftOp};
 use crate::regs::{Cond, Fp, Reg as Hw, Size};
 use nanorust_codegen::{RegClass, VReg};
-use nanorust_ir::{ArmOp, Inst as IrInst, Lanes, Value, VectorOp, VectorShiftOp, X86Op};
+use nanorust_ir::{ArmOp, Inst as IrInst, Lanes, Value, VectorOp, VectorReduceOp, VectorShiftOp, X86Op};
+use nanorust_sim_core::{Canary, armed};
 
 pub fn arr_of(lanes: Lanes) -> Arr {
     Arr::full(elem_of(lanes))
@@ -170,11 +171,15 @@ impl Lower<'_> {
 
     fn dup_gpr(&mut self, arr: Arr, src: VReg) -> VReg {
         let dst = self.float();
-        self.neon(Neon::Dup { arr, rd: v(0), rn: x(1) }, &[def(dst), use_(src)]);
+        self.dup_gpr_into(arr, dst, src);
         dst
     }
 
-    pub(crate) fn umov(&mut self, elem: Elem, dst: VReg, src: VReg, index: u8) {
+    pub fn dup_gpr_into(&mut self, arr: Arr, dst: VReg, src: VReg) {
+        self.neon(Neon::Dup { arr, rd: v(0), rn: x(1) }, &[def(dst), use_(src)]);
+    }
+
+    pub fn umov(&mut self, elem: Elem, dst: VReg, src: VReg, index: u8) {
         self.neon(
             Neon::Umov {
                 elem,
@@ -244,6 +249,11 @@ impl Lower<'_> {
         }
         let lo = bits as u64;
         let hi = (bits >> 64) as u64;
+        if hi == 0 {
+            let src = self.imm_reg(lo, Size::X);
+            self.gpr_to_low(dst, src);
+            return;
+        }
         if lo == hi {
             let word = lo as u32;
             if lane_pattern(Elem::S, u64::from(word)) == bits {
@@ -755,6 +765,46 @@ impl Lower<'_> {
             Elem::D => self.v2(Op2::AddpScalar, Arr::D2, weighted),
         };
         self.umov(Elem::S, dst, summed, 0);
+        Ok(())
+    }
+
+    pub fn lower_vector_reduce(&mut self, inst: IrInst, op: VectorReduceOp, lanes: Lanes, arg: Value) -> Lowered<()> {
+        let src = self.get_one(arg)?;
+        let dst = self.result(inst, 0).one();
+        let elem = elem_of(lanes);
+        let unsigned_as_signed = armed(Canary::Aarch64ReduceUnsignedAsSigned);
+        let across = match op {
+            VectorReduceOp::Add => Some(Op2::Addv),
+            VectorReduceOp::MinS => Some(Op2::Sminv),
+            VectorReduceOp::MaxS => Some(Op2::Smaxv),
+            VectorReduceOp::MinU => Some(if unsigned_as_signed { Op2::Sminv } else { Op2::Uminv }),
+            VectorReduceOp::MaxU => Some(if unsigned_as_signed { Op2::Smaxv } else { Op2::Umaxv }),
+            VectorReduceOp::And | VectorReduceOp::Or | VectorReduceOp::Xor => None,
+        };
+        let reduced = match (across, elem) {
+            (Some(op2), Elem::B | Elem::H | Elem::S) => self.v2(op2, Arr::full(elem), src),
+            (Some(Op2::Addv), Elem::D) => self.v2(Op2::AddpScalar, Arr::D2, src),
+            _ => {
+                let mut acc = src;
+                let mut bytes = 8;
+                while bytes >= elem.bits() / 8 {
+                    let rotated = self.float();
+                    self.neon(
+                        Neon::Ext {
+                            rd: v(0),
+                            rn: v(1),
+                            rm: v(2),
+                            index: bytes as u8,
+                        },
+                        &[def(rotated), use_(acc), use_(acc)],
+                    );
+                    acc = self.vector_op(op.lane_op(), lanes, acc, rotated)?;
+                    bytes /= 2;
+                }
+                acc
+            }
+        };
+        self.umov(elem, dst, reduced, 0);
         Ok(())
     }
 

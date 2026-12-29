@@ -3,6 +3,7 @@ use crate::syn::Src;
 use crate::ty::{K, ScratchTys, Ty, Tys};
 use crate::world::{CaptureMode, ClosureCapture, ClosureInfo, ClosureKind, DefKind, NONE, World};
 use crate::{Error, R, type_error, unsupported};
+use nanorust_index::DenseBitSet;
 use nanorust_ir::FastMap;
 use nanorust_syntax::{Category, N, T};
 
@@ -2505,7 +2506,7 @@ impl<'a> Cx<'a> {
                             let sym = self.world.def_name[def as usize];
                             self.local_uses.push((sym, def, true));
                             if self.world.kind(def) == DefKind::Struct
-                                && (self.world.def_ctor_fn[def as usize] || self.world.def_fields[def as usize].is_empty())
+                                && (self.world.def_ctor_fn.contains(def) || self.world.def_fields[def as usize].is_empty())
                             {
                                 self.local_uses.push((sym, def, false));
                             }
@@ -2661,7 +2662,7 @@ impl<'a> Cx<'a> {
                                 let sym = self.world.def_name[def as usize];
                                 self.local_uses.push((sym, def, true));
                                 if self.world.kind(def) == DefKind::Struct
-                                    && (self.world.def_ctor_fn[def as usize] || self.world.def_fields[def as usize].is_empty())
+                                    && (self.world.def_ctor_fn.contains(def) || self.world.def_fields[def as usize].is_empty())
                                 {
                                     self.local_uses.push((sym, def, false));
                                 }
@@ -3353,7 +3354,7 @@ impl<'a> Cx<'a> {
         match found {
             Some(def) => match self.world.kind(def) {
                 DefKind::Const | DefKind::Static => true,
-                DefKind::Struct | DefKind::Variant => !self.world.def_ctor_fn[def as usize],
+                DefKind::Struct | DefKind::Variant => !self.world.def_ctor_fn.contains(def),
                 _ => false,
             },
             None => false,
@@ -6548,14 +6549,14 @@ impl<'a> Cx<'a> {
                     if let Ok(ty) = self.lower_body_ty(targ)
                         && !self.world.tys.has_param(ty)
                     {
-                        if let Some(&lid) = self.world.layout_of.get(ty.0 as usize)
+                        if let Some(&lid) = self.world.layout_of.get(ty)
                             && lid != NONE
                             && self.world.layouts[lid as usize].size == 0
                             && self.world.tys.kind(ty) == K::Adt
                         {
                             let adt = self.world.tys.a(ty);
                             if !self.world.def_fields[adt as usize].is_empty() || !self.world.def_variants[adt as usize].is_empty() {
-                                self.world.layout_of[ty.0 as usize] = NONE;
+                                self.world.layout_of[ty] = NONE;
                             }
                         }
                         if let Ok(lid) = crate::layout::layout(self.world, ty) {
@@ -7151,7 +7152,7 @@ impl<'a> Cx<'a> {
                                 }
                             }
                         }
-                        if self.world.def_ctor_fn[def as usize] {
+                        if self.world.def_ctor_fn.contains(def) {
                             let args = self.adt_args_of(self_ty);
                             let args_tuple = self.world.tys.tuple(&args);
                             self.set_args(expr, args_tuple);
@@ -7177,7 +7178,7 @@ impl<'a> Cx<'a> {
                     return unsupported("Self constructor", expr);
                 }
                 self.set_res(expr, Res::Def(def));
-                if self.world.def_ctor_fn[def as usize] {
+                if self.world.def_ctor_fn.contains(def) {
                     let args = self.world.tys.args_of(ty).to_vec();
                     let args_tuple = self.world.tys.tuple(&args);
                     self.set_args(expr, args_tuple);
@@ -11741,7 +11742,7 @@ impl<'a> Cx<'a> {
                 for &imp in imps {
                     if let Some(&item) = self.world.impl_items.get(&(imp, name))
                         && self.world.kind(item) == DefKind::AssocFn
-                        && self.world.def_has_self[item as usize]
+                        && self.world.def_has_self.contains(item)
                     {
                         return true;
                     }
@@ -11766,7 +11767,7 @@ impl<'a> Cx<'a> {
                     for &imp in imps {
                         if let Some(&item) = self.world.impl_items.get(&(imp, name))
                             && self.world.kind(item) == DefKind::AssocFn
-                            && self.world.def_has_self[item as usize]
+                            && self.world.def_has_self.contains(item)
                         {
                             if inherent_heap.is_empty() && inherent_len < 8 {
                                 if !inherent_buf[..inherent_len].contains(&item) {
@@ -11945,7 +11946,7 @@ impl<'a> Cx<'a> {
                             has_display = true;
                         }
                         if let Some(method) = self.world.trait_method_sym(trait_def, name)
-                            && self.world.def_has_self[method as usize]
+                            && self.world.def_has_self.contains(method)
                         {
                             filtered.push((trait_def, method, Some(prefix)));
                         }
@@ -11954,7 +11955,7 @@ impl<'a> Cx<'a> {
                         && name == to_string_sym
                         && let Some(ts_trait) = self.world.path_def("alloc::string::ToString")
                         && let Some(ts_method) = self.world.trait_method_sym(ts_trait, name)
-                        && self.world.def_has_self[ts_method as usize]
+                        && self.world.def_has_self.contains(ts_method)
                     {
                         filtered.push((ts_trait, ts_method, Some(vec![s])));
                     }
@@ -12011,7 +12012,7 @@ impl<'a> Cx<'a> {
                         }
                         for (trait_def, prefix) in all_bounds {
                             if let Some(method) = self.world.trait_method_sym(trait_def, name)
-                                && self.world.def_has_self[method as usize]
+                                && self.world.def_has_self.contains(method)
                                 && !filtered
                                     .iter()
                                     .any(|(t, m, p)| *t == trait_def && *m == method && p.as_ref() == Some(&prefix))
@@ -12040,7 +12041,7 @@ impl<'a> Cx<'a> {
                                 has_display = true;
                             }
                             if let Some(method) = self.world.trait_method_sym(td, name)
-                                && self.world.def_has_self[method as usize]
+                                && self.world.def_has_self.contains(method)
                                 && !filtered.iter().any(|&(t, m, _)| t == td && m == method)
                             {
                                 filtered.push((td, method, Some(prefix)));
@@ -12050,7 +12051,7 @@ impl<'a> Cx<'a> {
                             && name == to_string_sym
                             && let Some(ts_trait) = self.world.path_def("alloc::string::ToString")
                             && let Some(ts_method) = self.world.trait_method_sym(ts_trait, name)
-                            && self.world.def_has_self[ts_method as usize]
+                            && self.world.def_has_self.contains(ts_method)
                             && !filtered.iter().any(|&(t, _, _)| t == ts_trait)
                         {
                             filtered.push((ts_trait, ts_method, Some(vec![s])));
@@ -12075,7 +12076,7 @@ impl<'a> Cx<'a> {
                         for trait_def in local_traits {
                             if !filtered.iter().any(|&(t, _, _)| t == trait_def)
                                 && let Some(method) = self.world.trait_method_sym(trait_def, name)
-                                && self.world.def_has_self[method as usize]
+                                && self.world.def_has_self.contains(method)
                             {
                                 filtered.push((trait_def, method, None));
                             }
@@ -12105,7 +12106,7 @@ impl<'a> Cx<'a> {
                     for trait_def in all_encl {
                         if !filtered.iter().any(|&(t, _, _)| t == trait_def)
                             && let Some(method) = self.world.trait_method_sym(trait_def, name)
-                            && self.world.def_has_self[method as usize]
+                            && self.world.def_has_self.contains(method)
                         {
                             filtered.push((trait_def, method, None));
                         }
@@ -12624,7 +12625,7 @@ impl<'a> Cx<'a> {
         self.set_res(expr, Res::Def(def));
         let fields = self.world.def_fields[def as usize].clone();
         let args = self.adt_args_of(var);
-        let mut seen = vec![false; fields.len()];
+        let mut seen = DenseBitSet::new_empty(fields.len());
         let mut has_base = false;
         for init in &children[1..] {
             match self.src.kind(*init) {
@@ -12644,7 +12645,7 @@ impl<'a> Cx<'a> {
                     let Some(index) = fields.iter().position(|field| field.name == name) else {
                         return type_error("no such field in struct literal", *init);
                     };
-                    seen[index] = true;
+                    seen.insert(index);
                     let ty = self.world.tys.subst(fields[index].ty, &args);
                     self.set_res(*init, Res::Field(index as u32));
                     let parts = self.src.children(*init);
@@ -12661,7 +12662,7 @@ impl<'a> Cx<'a> {
                 _ => return unsupported("struct literal member", *init),
             }
         }
-        if !has_base && seen.iter().any(|seen| !seen) && self.world.kind(def) != DefKind::Union {
+        if !has_base && seen.count() != seen.domain_size() && self.world.kind(def) != DefKind::Union {
             return type_error("missing fields in struct literal", expr);
         }
         Ok(var)

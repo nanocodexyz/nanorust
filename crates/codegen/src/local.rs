@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use crate::function::{MachFunction, MachInst, Operand, OperandKind};
 use crate::moves::{Location, Move, resolve_parallel};
-use crate::reg::{PREG_COUNT, PReg, PRegSet, REG_CLASSES, Reg, RegClass};
+use crate::reg::{PREG_COUNT, PReg, PRegSet, REG_CLASSES, Reg, RegClass, VReg};
 use crate::regalloc::{Allocation, EDIT_STAGE_EDGE, EDIT_STAGE_OPERAND, Edit, MachineEnv};
 
 const NONE: u32 = u32::MAX;
@@ -281,7 +281,11 @@ impl LocalScratch {
         }
         std::mem::swap(&mut out.operand_starts, &mut self.starts);
         out.spill_slots = self.next_slot;
-        out.used.0 = self.used_mask | self.touched.0;
+        out.used.0 = if nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalAllocatorUsedSkipsClobbers) {
+            self.used_mask
+        } else {
+            self.used_mask | self.touched.0
+        };
     }
 
     fn allocate_no_vregs<I: MachInst>(&mut self, func: &MachFunction<I>, out: &mut Allocation) {
@@ -290,7 +294,9 @@ impl LocalScratch {
         let mut used_mask = 0u64;
         for machine in &func.insts {
             out.operand_starts.push(out.operand_pregs.len() as u32);
-            used_mask |= machine.clobbers().0;
+            if !nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalAllocatorUsedSkipsClobbers) {
+                used_mask |= machine.clobbers().0;
+            }
             self.operands.clear();
             machine.collect_operands(&mut self.operands);
             for &op in &self.operands {
@@ -362,7 +368,7 @@ impl LocalScratch {
         for &vreg_u32 in &self.global_vregs {
             let vreg = vreg_u32 as usize;
             let v = &self.vregs[vreg];
-            if v.block_of == BLOCK_MANY && v.weight >= weight_min && func.vreg_classes[vreg] == class {
+            if v.block_of == BLOCK_MANY && v.weight >= weight_min && func.vreg_classes[VReg(vreg as u32)] == class {
                 self.ranked.push((u32::MAX - v.weight, vreg_u32));
             }
         }
@@ -782,7 +788,7 @@ impl LocalScratch {
                     if operand.kind == OperandKind::Def || self.vregs[vreg.index()].home != HOME_NONE {
                         continue;
                     }
-                    let class = func.vreg_classes[vreg.index()];
+                    let class = func.vreg_classes[vreg];
                     let preg = match if has_phys { self.load_hint(func, env, inst, vreg.0) } else { None } {
                         Some(preg) => preg,
                         None => self.choose(class, env, locked, inst, out),
@@ -872,7 +878,7 @@ impl LocalScratch {
                     }
                     continue;
                 }
-                let class = func.vreg_classes[vi];
+                let class = func.vreg_classes[VReg(vi as u32)];
                 let hint = match self.copy_hint(func, env, block, inst, vreg.0, def_blocked) {
                     Some(preg) => Some(preg),
                     None if has_phys => self.use_hint(func, env, inst, vreg.0, def_blocked),
@@ -955,7 +961,7 @@ impl LocalScratch {
                     self.vregs[vi].dirty = true;
                 } else if is_global && !nanorust_sim_core::armed(nanorust_sim_core::Canary::LocalSkipsGlobalStore) {
                     let slot = self.slot_of(vreg.0);
-                    let class = func.vreg_classes[vi];
+                    let class = func.vreg_classes[VReg(vi as u32)];
                     self.push_edit(
                         out,
                         Edit {
@@ -997,7 +1003,7 @@ impl LocalScratch {
         let (Reg::Physical(target), Reg::Virtual(source)) = func.insts[inst as usize].copy_regs()? else {
             return None;
         };
-        let class = func.vreg_classes[vreg as usize];
+        let class = func.vreg_classes[VReg(vreg)];
         (source.0 == vreg && self.hintable(class, target) && !self.pending[inst as usize].contains(target)).then_some(target)
     }
 
@@ -1010,7 +1016,7 @@ impl LocalScratch {
         let (Reg::Physical(target), Reg::Virtual(source)) = func.insts[last as usize].copy_regs()? else {
             return None;
         };
-        let class = func.vreg_classes[vreg as usize];
+        let class = func.vreg_classes[VReg(vreg)];
         if source.0 != vreg || blocked.contains(target) || !self.hintable(class, target) {
             return None;
         }
@@ -1041,7 +1047,7 @@ impl LocalScratch {
         if target.0 != vreg {
             return None;
         }
-        let class = func.vreg_classes[vreg as usize];
+        let class = func.vreg_classes[VReg(vreg)];
         match source {
             Reg::Physical(preg) => {
                 let next = inst + 1;
@@ -1127,7 +1133,7 @@ impl LocalScratch {
             } else {
                 Location::Slot(self.slot_of(param.0))
             };
-            let class = func.vreg_classes[param.index()];
+            let class = func.vreg_classes[*param];
             self.moves[class.index()].push(Move { from, to });
         }
         for class in REG_CLASSES {

@@ -2,7 +2,7 @@ use super::ast::{Stmt, Ty};
 use super::expr::Gen;
 
 pub const SIMD_ITEMS: &str = r#"pub mod vx {
-    pub const OPS: u8 = 28;
+    pub const OPS: u8 = 43;
 
     fn l16(a: [u8; 16]) -> [u16; 8] {
         core::array::from_fn(|i| u16::from_le_bytes([a[2 * i], a[2 * i + 1]]))
@@ -37,6 +37,10 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
         o[..8].copy_from_slice(&v[0].to_le_bytes());
         o[8..].copy_from_slice(&v[1].to_le_bytes());
         o
+    }
+
+    fn ext5(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+        core::array::from_fn(|i| if i + 5 < 16 { a[i + 5] } else { b[i - 11] })
     }
 
     pub fn scalar(k: u8, a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
@@ -75,6 +79,21 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
             24 => f16(core::array::from_fn(|i| ((x16[i] as i16) >> 5) as u16)),
             25 => core::array::from_fn(|i| if i >= 3 { a[i - 3] } else { 0 }),
             26 => f32x(core::array::from_fn(|i| if x32[i] == y32[i] { u32::MAX } else { 0 })),
+            27 => f64x(core::array::from_fn(|i| (x64[i] ^ y64[i]).rotate_right(13))),
+            28 => f64x(core::array::from_fn(|i| x64[i] ^ y64[i].rotate_left(1))),
+            29 => core::array::from_fn(|i| a[i] ^ b[i] ^ ext5(a, b)[i]),
+            30 => core::array::from_fn(|i| a[i] ^ (b[i] & !ext5(a, b)[i])),
+            31 => core::array::from_fn(|i| a[i] << 4),
+            32 => core::array::from_fn(|i| a[i] >> 3),
+            33 => core::array::from_fn(|i| ((a[i] as i8) >> 2) as u8),
+            34 => core::array::from_fn(|i| a[i].max(b[i])),
+            35 => f16(core::array::from_fn(|i| (x16[i] as i16).min(y16[i] as i16) as u16)),
+            36 => [*a.iter().max().unwrap(); 16],
+            37 => [*a.iter().min().unwrap(); 16],
+            38 => f32x([x32.iter().fold(0u32, |s, v| s.wrapping_add(*v)); 4]),
+            39 => f16([x16.iter().map(|v| *v as i16).max().unwrap() as u16; 8]),
+            40 => [a.iter().fold(0u8, |s, v| s.wrapping_add(*v)); 16],
+            41 => f64x([x64[0].wrapping_add(x64[1]); 2]),
             _ => core::array::from_fn(|i| a[i] | b[i]),
         }
     }
@@ -86,6 +105,9 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
     #[cfg(target_arch = "x86_64")]
     pub fn op(k: u8, a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
         use core::arch::x86_64::*;
+        if (27..34).contains(&(k % OPS)) || (36..42).contains(&(k % OPS)) {
+            return scalar(k, a, b);
+        }
         unsafe {
             let x = _mm_loadu_si128(a.as_ptr().cast());
             let y = _mm_loadu_si128(b.as_ptr().cast());
@@ -117,6 +139,8 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
                 24 => _mm_srai_epi16::<5>(x),
                 25 => _mm_bslli_si128::<3>(x),
                 26 => _mm_cmpeq_epi32(x, y),
+                34 => _mm_max_epu8(x, y),
+                35 => _mm_min_epi16(x, y),
                 _ => _mm_or_si128(x, y),
             };
             let mut o = [0u8; 16];
@@ -188,6 +212,27 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
                 24 => vreinterpretq_u8_s16(vshrq_n_s16::<5>(s16x)),
                 25 => vextq_u8::<13>(vdupq_n_u8(0), x),
                 26 => vreinterpretq_u8_u32(vceqq_u32(vreinterpretq_u32_u8(x), vreinterpretq_u32_u8(y))),
+                #[cfg(target_feature = "sha3")]
+                27 => vreinterpretq_u8_u64(vxarq_u64::<13>(vreinterpretq_u64_u8(x), vreinterpretq_u64_u8(y))),
+                #[cfg(target_feature = "sha3")]
+                28 => vreinterpretq_u8_u64(vrax1q_u64(vreinterpretq_u64_u8(x), vreinterpretq_u64_u8(y))),
+                #[cfg(target_feature = "sha3")]
+                29 => veor3q_u8(x, y, vextq_u8::<5>(x, y)),
+                #[cfg(target_feature = "sha3")]
+                30 => vbcaxq_u8(x, y, vextq_u8::<5>(x, y)),
+                #[cfg(not(target_feature = "sha3"))]
+                27..=30 => return scalar(k, a, b),
+                31 => vshlq_n_u8::<4>(x),
+                32 => vshrq_n_u8::<3>(x),
+                33 => vreinterpretq_u8_s8(vshrq_n_s8::<2>(vreinterpretq_s8_u8(x))),
+                34 => vmaxq_u8(x, y),
+                35 => vreinterpretq_u8_s16(vminq_s16(s16x, s16y)),
+                36 => vdupq_n_u8(vmaxvq_u8(x)),
+                37 => vdupq_n_u8(vminvq_u8(x)),
+                38 => vreinterpretq_u8_u32(vdupq_n_u32(vaddvq_u32(vreinterpretq_u32_u8(x)))),
+                39 => vreinterpretq_u8_s16(vdupq_n_s16(vmaxvq_s16(s16x))),
+                40 => vdupq_n_u8(vaddvq_u8(x)),
+                41 => vreinterpretq_u8_u64(vdupq_n_u64(vaddvq_u64(vreinterpretq_u64_u8(x)))),
                 _ => vorrq_u8(x, y),
             };
             let mut o = [0u8; 16];
@@ -233,17 +278,41 @@ pub const SIMD_ITEMS: &str = r#"pub mod vx {
     pub fn group_match(group: &[u8], tag: u8) -> u32 {
         (0..16).fold(0, |m, i| if group[i] == tag { m | 1 << i } else { m })
     }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn group8(group: &[u8], tag: u8) -> (u64, u64) {
+        use core::arch::aarch64::*;
+        assert!(group.len() >= 8);
+        unsafe {
+            let g = vld1_u8(group.as_ptr());
+            let hits = vget_lane_u64::<0>(vreinterpret_u64_u8(vceq_u8(g, vdup_n_u8(tag))));
+            let special = vget_lane_u64::<0>(vreinterpret_u64_u8(vcltz_s8(vreinterpret_s8_u8(g))));
+            (hits & 0x8080_8080_8080_8080, special)
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    pub fn group8(group: &[u8], tag: u8) -> (u64, u64) {
+        assert!(group.len() >= 8);
+        (0..8).fold((0, 0), |(hits, special), i| {
+            let hits = if group[i] == tag { hits | 0x80 << (8 * i) } else { hits };
+            let special = if group[i] >= 0x80 { special | 0xff << (8 * i) } else { special };
+            (hits, special)
+        })
+    }
 }
 "#;
 
 pub const SIMD_CHAIN_MAX: u64 = 6;
+pub const SIMD_OPS: u64 = 43;
 pub const SIMD_FILL_MAX: u64 = 60;
 
 impl Gen {
     pub fn simd_stmt(&mut self, out: &mut Vec<Stmt>) {
-        match self.prng.below(3) {
+        match self.prng.below(4) {
             0 => self.simd_chain(out),
             1 => self.simd_probe(out),
+            2 => self.simd_probe8(out),
             _ => self.simd_scalar(out),
         }
     }
@@ -252,7 +321,7 @@ impl Gen {
         let x = self.expr(&Ty::u64(), 2);
         let y = self.expr(&Ty::u64(), 2);
         let ops: Vec<String> = (0..self.between(1, SIMD_CHAIN_MAX))
-            .map(|_| format!("{}u8", self.prng.below(28)))
+            .map(|_| format!("{}u8", self.prng.below(SIMD_OPS)))
             .collect();
         let ops = ops.join(", ");
         out.push(Stmt::line(
@@ -266,6 +335,15 @@ impl Gen {
         let fill = self.between(0, SIMD_FILL_MAX);
         out.push(Stmt::line(
             format!("{{ let seed: u64 = $0; let mut ctrl = [0xffu8; 80]; for i in 0..{fill}u64 {{ let pos = (seed.wrapping_add(i).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize; ctrl[pos] = (seed.wrapping_mul(i + 3) >> 57) as u8; if pos < 16 {{ ctrl[64 + pos] = ctrl[pos]; }} }} let tag = (seed >> 57) as u8; let mut pos = (seed % 64) as usize; let mut found: Vec<u64> = Vec::new(); for _ in 0..5 {{ let hits = vx::group_match(&ctrl[pos..], tag); let empty = vx::group_match(&ctrl[pos..], 0xff); let mut bits = hits; while bits != 0 {{ found.push(((pos + bits.trailing_zeros() as usize) % 64) as u64); bits &= bits - 1; }} if empty != 0 {{ found.push(1000 + empty.trailing_zeros() as u64); break; }} pos = (pos + 16) % 64; }} *h = mix(*h, g_fold(&found, tag as u64)); }}"),
+            vec![seed],
+        ));
+    }
+
+    fn simd_probe8(&mut self, out: &mut Vec<Stmt>) {
+        let seed = self.expr(&Ty::u64(), 2);
+        let fill = self.between(0, SIMD_FILL_MAX);
+        out.push(Stmt::line(
+            format!("{{ let seed: u64 = $0; let mut ctrl = [0xffu8; 72]; for i in 0..{fill}u64 {{ let pos = (seed.wrapping_add(i).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize; ctrl[pos] = if i % 7 == 3 {{ 0x80 }} else {{ (seed.wrapping_mul(i + 3) >> 57) as u8 }}; if pos < 8 {{ ctrl[64 + pos] = ctrl[pos]; }} }} let tag = (seed >> 57) as u8; let mut pos = (seed % 64) as usize; let mut found: Vec<u64> = Vec::new(); for _ in 0..9 {{ let (hits, special) = vx::group8(&ctrl[pos..], tag); let mut bits = hits; while bits != 0 {{ found.push(((pos + bits.trailing_zeros() as usize / 8) % 64) as u64); bits &= bits - 1; }} if special != 0 {{ found.push(1000 + special.trailing_zeros() as u64 / 8); found.push(special); break; }} pos = (pos + 8) % 64; }} *h = mix(*h, g_fold(&found, tag as u64)); }}"),
             vec![seed],
         ));
     }

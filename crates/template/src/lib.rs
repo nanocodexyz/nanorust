@@ -502,7 +502,7 @@ fn layout(body: &Body, values: u64, mut slots: Vec<(i32, u32)>) -> Result<Frame>
         .layout
         .iter()
         .map(|block| {
-            body.blocks[block.index()]
+            body.blocks[*block]
                 .params
                 .iter()
                 .map(|param| if is_wide(body.value_type(*param)) { 2u64 } else { 1u64 })
@@ -2083,7 +2083,7 @@ impl Function<'_> {
 
     fn edge(&self, e: &mut Emitter, call: BlockCall, skip: usize, fall: bool) {
         let data = self.body.block_call(call);
-        let params = &self.body.blocks[data.block.index()].params[skip..];
+        let params = &self.body.blocks[data.block].params[skip..];
         let args = self.body.list(data.args);
         let cyclic = args.iter().enumerate().any(|(j, arg)| {
             let r = self.resolve(*arg);
@@ -2265,7 +2265,7 @@ impl Function<'_> {
 
     #[inline]
     fn try_fuse_load_bin(&self, e: &mut Emitter, load_inst: Inst, bin_inst: Inst, serial: u32) -> bool {
-        let InstData::Load { ty, offset, addr, .. } = self.body.insts[load_inst.index()] else {
+        let InstData::Load { ty, offset, addr, .. } = self.body.insts[load_inst] else {
             return false;
         };
         if !matches!(ty, Type::I64 | Type::Ptr) {
@@ -2282,7 +2282,7 @@ impl Function<'_> {
         {
             return false;
         }
-        let InstData::Binary { op, args } = self.body.insts[bin_inst.index()] else {
+        let InstData::Binary { op, args } = self.body.insts[bin_inst] else {
             return false;
         };
         let Some(op_idx) = (match op {
@@ -2558,7 +2558,7 @@ impl Function<'_> {
         if !e.debug_mode && e.elided_store_stamps.get(inst.index()).copied() == Some(e.serial) {
             return Ok(());
         }
-        let data = self.body.insts[inst.index()];
+        let data = self.body.insts[inst];
         let immediate = match data {
             InstData::Binary {
                 op: BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr,
@@ -2942,7 +2942,7 @@ impl Function<'_> {
     }
 
     fn inst(&self, e: &mut Emitter, inst: Inst) -> Result<()> {
-        let data = self.body.insts[inst.index()];
+        let data = self.body.insts[inst];
         let results = self.body.inst_results(inst);
         let result = results.first().map_or(0, |value| self.slot(*value));
         match data {
@@ -4302,7 +4302,7 @@ impl Function<'_> {
                 } else {
                     e.put(Shape::LoadRax, 0, w, [slot, 0, 0, 0], 0, None);
                 }
-                let data = &self.body.jump_tables[table.index()];
+                let data = &self.body.jump_tables[table];
                 let mut pending = std::mem::take(&mut e.switch_pending);
                 pending.clear();
                 for (key, call) in &data.cases {
@@ -4568,6 +4568,9 @@ impl Function<'_> {
                 );
             }
             InstData::VectorShift { op, lanes, args } => {
+                if lanes == Lanes::I8x16 {
+                    return unsupported("i8x16 vector shift");
+                }
                 let amount_ty = self.ty(args[1]);
                 let shift_idx = vector_shift_op_index(op);
                 let l_idx = lanes_index(lanes);
@@ -4628,6 +4631,7 @@ impl Function<'_> {
             InstData::Movemask { lanes, arg } => {
                 e.put(Shape::Movemask, 0, lanes_index(lanes), [self.v(arg), 0, result, 0], 0, None);
             }
+            InstData::VectorReduce { .. } => return unsupported("vector reduce"),
             InstData::Shuffle { args, mask } => {
                 let bytes = self.body.shuffles[mask as usize];
                 let a = self.v(args[0]);
@@ -4889,7 +4893,7 @@ fn fill_metadata(e: &mut Emitter, module: &Module, func: FuncId) -> (&'static [(
                 (None, Action::Cleanup)
             } else {
                 let (offset, call) = e.pads[pad as usize];
-                let catch = body.blocks[body.block_call(call).block.index()].catch;
+                let catch = body.blocks[body.block_call(call).block].catch;
                 (Some(offset), if catch { Action::CatchAll } else { Action::Cleanup })
             };
             e.call_sites_buf.push(CallSite {
@@ -4919,11 +4923,11 @@ fn finish_compiled(e: &mut Emitter, module: &Module, func: FuncId) -> CompiledCo
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn ensure_lazy_def(body: &Body, defs: &mut [Def], stacks: &mut Vec<(Value, usize, i32)>, dvals: &mut [DebugVal], vi: usize) {
-    if let ValueDef::Result(def_inst, 0) = body.values[vi].def {
-        let def = match body.insts[def_inst.index()] {
+    if let ValueDef::Result(def_inst, 0) = body.values.raw[vi].def {
+        let def = match body.insts[def_inst] {
             InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
             InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
-            InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
+            InstData::StackAddr { slot: stack, offset } if body.slots[stack].align <= 16 => {
                 let idx = stacks.len() as i32;
                 stacks.push((Value(vi as u32), stack.index(), offset));
                 Def::Stack(idx)
@@ -5118,7 +5122,7 @@ fn debug_record_edge_fast(
     } else if reach != 0 {
         fwd_reach[ti] |= 1;
     }
-    for &param in &body.blocks[ti].params {
+    for &param in &body.blocks.raw[ti].params {
         let dv = &mut dvals[param.index()];
         dv.uses = dv.uses.saturating_add(1);
         if dv.born == u32::MAX {
@@ -5273,11 +5277,11 @@ fn debug_emit_edge(
         }
         return true;
     }
-    let params = &body.blocks[data.block.index()].params;
+    let params = &body.blocks[data.block].params;
     if args.len() == 1 {
         let param = params[0];
         let arg = args[0];
-        if is_wide(body.values[param.index()].ty) {
+        if is_wide(body.values[param].ty) {
             let from = f.slots[f.resolve(arg).index()];
             let to = f.slots[param.index()];
             if from != to {
@@ -5307,7 +5311,7 @@ fn debug_emit_edge(
     let first = if let Some(rax_slot) = e.rax {
         params.iter().zip(args).position(|(&param, &arg)| {
             let r = f.resolve(arg);
-            !is_wide(body.values[param.index()].ty)
+            !is_wide(body.values[param].ty)
                 && (dvals[r.index()].flags & DV_DEF) == 0
                 && f.slots[r.index()] == rax_slot
                 && f.slots[param.index()] != rax_slot
@@ -5322,7 +5326,7 @@ fn debug_emit_edge(
         if first == Some(idx) {
             continue;
         }
-        if is_wide(body.values[param.index()].ty) {
+        if is_wide(body.values[param].ty) {
             let from = f.slots[f.resolve(arg).index()];
             let to = f.slots[param.index()];
             if from != to {
@@ -5428,7 +5432,7 @@ fn try_emit_debug_call_buf(
     for (&arg, param) in list[skip..].iter().zip(&sig.params) {
         let rarg = if has_alias { body.resolve(arg) } else { arg };
         let rai = rarg.index();
-        let ty = body.values[arg.index()].ty;
+        let ty = body.values[arg].ty;
         if ty == Type::I128 {
             let from = f.slots[rai];
             fast_x86::buf_arg_load(buf, use_rsp, rsp_bias, reg_i, 3, from);
@@ -5811,7 +5815,7 @@ fn try_emit_inst_debug(
             Ok(true)
         }
         InstData::Switch { arg, table } => {
-            let sw = &body.jump_tables[table.index()];
+            let sw = &body.jump_tables[table];
             if !body.block_call_args(sw.default).is_empty() || sw.cases.iter().any(|&(_, call)| !body.block_call_args(call).is_empty()) {
                 return Ok(false);
             }
@@ -5892,7 +5896,7 @@ fn buf_edge_no_cycle(f: &Function<'_>, dvals: &[DebugVal], call: BlockCall, has_
     if args.len() <= 1 {
         return true;
     }
-    let params = &body.blocks[data.block.index()].params;
+    let params = &body.blocks[data.block].params;
     for (j, &arg) in args.iter().enumerate() {
         let r = if has_alias { body.resolve(arg) } else { arg };
         let ri = r.index();
@@ -5999,14 +6003,14 @@ fn buf_emit_edge_unchecked(
     let body = f.body;
     let data = body.block_call(call);
     let args = body.list(data.args);
-    let params = &body.blocks[data.block.index()].params;
+    let params = &body.blocks[data.block].params;
     if !args.is_empty() {
         buf.ensure(&mut e.code, args.len().saturating_mul(28) + 32);
         let first = if args.len() > 1 && *rax != 0 {
             let rax_slot = *rax;
             params.iter().zip(args).position(|(&param, &arg)| {
                 let r = if has_alias { body.resolve(arg) } else { arg };
-                !is_wide(body.values[param.index()].ty)
+                !is_wide(body.values[param].ty)
                     && (dvals[r.index()].flags & DV_DEF) == 0
                     && f.slots[r.index()] == rax_slot
                     && f.slots[param.index()] != rax_slot
@@ -6036,7 +6040,7 @@ fn buf_emit_edge_unchecked(
             if first == Some(idx) {
                 continue;
             }
-            if is_wide(body.values[param.index()].ty) {
+            if is_wide(body.values[param].ty) {
                 let r = if has_alias { body.resolve(arg) } else { arg };
                 let from = f.slots[r.index()];
                 let to = f.slots[param.index()];
@@ -6098,7 +6102,7 @@ fn buf_emit_libcall(
     for (reg_i, &arg) in args.iter().enumerate() {
         let rarg = if has_alias { body.resolve(arg) } else { arg };
         let rai = rarg.index();
-        let ty = body.values[arg.index()].ty;
+        let ty = body.values[arg].ty;
         let param_kind = if set && reg_i == 1 { ParamKind::Zext } else { ParamKind::Plain };
         if (dvals[rai].flags & DV_DEF) != 0 {
             match e.defs[rai] {
@@ -6230,7 +6234,7 @@ fn emit_debug_blocks_inner(
         e.block_offsets[block.index()] = buf.len() as u32;
         f.next = body.layout.get(position + 1).copied();
         let next_blk = f.next;
-        let insts = body.blocks[block.index()].insts.as_slice();
+        let insts = body.blocks[block].insts.as_slice();
         let is_entry_block = has_elided && block == entry;
 
         for (idx, &inst) in insts.iter().enumerate() {
@@ -6238,7 +6242,7 @@ fn emit_debug_blocks_inner(
             if is_entry_block && elided_stores.contains(&(ii as u32)) {
                 continue;
             }
-            let inst_data = insts_data[ii];
+            let inst_data = insts_data.raw[ii];
             if matches!(inst_data, InstData::Fconst { .. }) || matches!(inst_data, InstData::Iconst { ty, .. } if !is_wide(ty)) {
                 continue;
             }
@@ -6250,7 +6254,7 @@ fn emit_debug_blocks_inner(
                     continue;
                 }
                 InstData::Iconst { ty: Type::I128, imm } => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     if dvals[ri].uses == 0 {
                         continue;
                     }
@@ -6280,7 +6284,7 @@ fn emit_debug_blocks_inner(
                     continue;
                 }
                 InstData::Load { ty, offset, addr, .. } => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     let dst = f.slots[ri];
                     let raddr = if has_alias { body.resolve(addr) } else { addr };
                     let rai = raddr.index();
@@ -6365,7 +6369,7 @@ fn emit_debug_blocks_inner(
                     continue;
                 }
                 InstData::Store { offset, args, .. } => {
-                    let val_ty = values[args[0].index()].ty;
+                    let val_ty = values[args[0]].ty;
                     let rval = if has_alias { body.resolve(args[0]) } else { args[0] };
                     let raddr = if has_alias { body.resolve(args[1]) } else { args[1] };
                     let rvi = rval.index();
@@ -6573,7 +6577,7 @@ fn emit_debug_blocks_inner(
                     continue;
                 }
                 InstData::Binary { op, args: [a, b] } => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     let rdv = dvals[ri];
                     if (rdv.flags & DV_DEF) != 0 {
                         continue;
@@ -6586,7 +6590,7 @@ fn emit_debug_blocks_inner(
                     {
                         continue;
                     }
-                    let ty = values[a.index()].ty;
+                    let ty = values[a].ty;
                     if !matches!(ty, Type::I128 | Type::V128 | Type::F32 | Type::F64) {
                         let w = debug_width(ty);
                         let dst = f.slots[ri];
@@ -6853,17 +6857,17 @@ fn emit_debug_blocks_inner(
                     }
                 }
                 InstData::Icmp { cond, args: [a, b] } => {
-                    let res = pool[results_tbl[ii].start as usize];
+                    let res = pool[results_tbl.raw[ii].start as usize];
                     let ri = res.index();
                     let rdv = dvals[ri];
                     if rdv.uses == 0 {
                         continue;
                     }
-                    if values[a.index()].ty != Type::I128 {
-                        let w = debug_width(values[a.index()].ty);
+                    if values[a].ty != Type::I128 {
+                        let w = debug_width(values[a].ty);
                         let dst = f.slots[ri];
                         let fused = if let Some(&next) = insts.get(idx + 1)
-                            && let InstData::Brif { cond: bcond, .. } = insts_data[next.index()]
+                            && let InstData::Brif { cond: bcond, .. } = insts_data[next]
                         {
                             let rc = if has_alias { body.resolve(bcond) } else { bcond };
                             rc == res
@@ -7055,7 +7059,7 @@ fn emit_debug_blocks_inner(
                         }
                         c
                     } else {
-                        let w = debug_width(values[cond.index()].ty);
+                        let w = debug_width(values[cond].ty);
                         if (dvals[rci].flags & DV_DEF) != 0 && e.stored[rci] != e.epoch {
                             buf_materialize_cold(
                                 f,
@@ -7179,22 +7183,22 @@ fn emit_debug_blocks_inner(
                     continue;
                 }
                 InstData::Cast { op, to, arg } => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     let rdv = dvals[ri];
                     if (rdv.flags & DV_DEF) != 0 {
                         continue;
                     }
                     if rdv.uses == 0
                         && (!matches!(op, CastOp::UtoF | CastOp::StoF | CastOp::FtoUSat | CastOp::FtoSSat)
-                            || (values[arg.index()].ty != Type::I128 && to != Type::I128))
+                            || (values[arg].ty != Type::I128 && to != Type::I128))
                     {
                         continue;
                     }
                     if matches!(op, CastOp::Zext | CastOp::Sext | CastOp::Trunc | CastOp::Bitcast)
                         && !is_wide(to)
-                        && !is_wide(values[arg.index()].ty)
+                        && !is_wide(values[arg].ty)
                     {
-                        let w = debug_width(values[arg.index()].ty);
+                        let w = debug_width(values[arg].ty);
                         let dst = f.slots[ri];
                         let keep = rdv.uses == 1 && (rdv.flags & DV_SHARED) == 0;
                         let rarg = if has_alias { body.resolve(arg) } else { arg };
@@ -7245,10 +7249,10 @@ fn emit_debug_blocks_inner(
                     }
                     if matches!(op, CastOp::Zext | CastOp::Sext)
                         && to == Type::I128
-                        && !is_wide(values[arg.index()].ty)
-                        && !matches!(values[arg.index()].ty, Type::F32 | Type::F64)
+                        && !is_wide(values[arg].ty)
+                        && !matches!(values[arg].ty, Type::F32 | Type::F64)
                     {
-                        let w = debug_width(values[arg.index()].ty);
+                        let w = debug_width(values[arg].ty);
                         let dst = f.slots[ri];
                         let rarg = if has_alias { body.resolve(arg) } else { arg };
                         let rai = rarg.index();
@@ -7284,7 +7288,7 @@ fn emit_debug_blocks_inner(
                         zf_slot = 0;
                         continue;
                     }
-                    if op == CastOp::Trunc && values[arg.index()].ty == Type::I128 && !is_wide(to) && !matches!(to, Type::F32 | Type::F64) {
+                    if op == CastOp::Trunc && values[arg].ty == Type::I128 && !is_wide(to) && !matches!(to, Type::F32 | Type::F64) {
                         let dst = f.slots[ri];
                         let keep = rdv.uses == 1 && (rdv.flags & DV_SHARED) == 0;
                         let rarg = if has_alias { body.resolve(arg) } else { arg };
@@ -7301,13 +7305,13 @@ fn emit_debug_blocks_inner(
                         continue;
                     }
                 }
-                InstData::Select { args } if !is_wide(values[args[1].index()].ty) => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                InstData::Select { args } if !is_wide(values[args[1]].ty) => {
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     let rdv = dvals[ri];
                     if rdv.uses == 0 {
                         continue;
                     }
-                    let w = debug_width(values[args[0].index()].ty);
+                    let w = debug_width(values[args[0]].ty);
                     let dst = f.slots[ri];
                     let keep = rdv.uses == 1 && (rdv.flags & (DV_SHARED | DV_DEF)) == 0;
                     let r0 = if has_alias { body.resolve(args[0]) } else { args[0] };
@@ -7348,11 +7352,11 @@ fn emit_debug_blocks_inner(
                     continue;
                 }
                 InstData::Switch { arg, table } => {
-                    let sw = &body.jump_tables[table.index()];
+                    let sw = &body.jump_tables[table];
                     if body.block_call_args(sw.default).is_empty()
                         && sw.cases.iter().all(|&(_, call)| body.block_call_args(call).is_empty())
                     {
-                        let w = debug_width(values[arg.index()].ty);
+                        let w = debug_width(values[arg].ty);
                         let rarg = if has_alias { body.resolve(arg) } else { arg };
                         let rai = rarg.index();
                         if (dvals[rai].flags & DV_DEF) != 0 && e.stored[rai] != e.epoch {
@@ -7396,7 +7400,7 @@ fn emit_debug_blocks_inner(
                     }
                 }
                 InstData::DataAddr { data, offset } => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     let dv = dvals[ri];
                     if dv.uses == 0 {
                         continue;
@@ -7426,7 +7430,7 @@ fn emit_debug_blocks_inner(
                     continue;
                 }
                 InstData::FuncAddr { func } => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     let dv = dvals[ri];
                     if dv.uses == 0 {
                         continue;
@@ -7820,7 +7824,7 @@ fn emit_debug_blocks_inner(
                     rcx_zero = false;
                     continue;
                 }
-                InstData::Return { args } if args.len == 1 && values[body.list(args)[0].index()].ty == Type::I128 => {
+                InstData::Return { args } if args.len == 1 && values[body.list(args)[0]].ty == Type::I128 => {
                     let r0 = if has_alias {
                         body.resolve(body.list(args)[0])
                     } else {
@@ -7844,8 +7848,8 @@ fn emit_debug_blocks_inner(
                     let list = body.list(args);
                     let v0 = list[0];
                     let v1 = list[1];
-                    let t0 = values[v0.index()].ty;
-                    let t1 = values[v1.index()].ty;
+                    let t0 = values[v0].ty;
+                    let t1 = values[v1].ty;
                     if !is_wide(t0) && !is_wide(t1) && !matches!(t0, Type::F32 | Type::F64) && !matches!(t1, Type::F32 | Type::F64) {
                         let r0 = if has_alias { body.resolve(v0) } else { v0 };
                         let r1 = if has_alias { body.resolve(v1) } else { v1 };
@@ -7872,8 +7876,8 @@ fn emit_debug_blocks_inner(
                 InstData::Unary {
                     op: op @ (UnaryOp::Ineg | UnaryOp::Bnot),
                     arg,
-                } if values[arg.index()].ty != Type::I128 => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                } if values[arg].ty != Type::I128 => {
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     let rdv = dvals[ri];
                     if (rdv.flags & DV_DEF) != 0 || rdv.uses == 0 {
                         continue;
@@ -7909,16 +7913,16 @@ fn emit_debug_blocks_inner(
                     rcx_zero = false;
                     continue;
                 }
-                InstData::Overflow { op, args: [a, b] } if values[a.index()].ty != Type::I128 => {
-                    let w = width(values[a.index()].ty)?;
-                    let rs = results_tbl[ii].start as usize;
+                InstData::Overflow { op, args: [a, b] } if values[a].ty != Type::I128 => {
+                    let w = width(values[a].ty)?;
+                    let rs = results_tbl.raw[ii].start as usize;
                     let res0 = pool[rs];
                     let res1 = pool[rs + 1];
                     let dst = f.slots[res0.index()];
                     let flag_slot = f.slots[res1.index()];
                     let fused = insts.get(idx + 1).is_some_and(|&next| {
                         matches!(
-                            insts_data[next.index()],
+                            insts_data[next],
                             InstData::Brif { cond, .. } if (if has_alias { body.resolve(cond) } else { cond }) == res1
                         )
                     });
@@ -8036,7 +8040,7 @@ fn emit_debug_blocks_inner(
                     continue;
                 }
                 InstData::StackAddr { .. } | InstData::Unary { .. } => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     if (dvals[ri].flags & DV_DEF) != 0 {
                         continue;
                     }
@@ -8065,7 +8069,7 @@ fn emit_debug_blocks_inner(
                     [result] => {
                         let ri = result.index();
                         let dv = dvals[ri];
-                        dv.uses == 1 && (dv.flags & (DV_SHARED | DV_DEF)) == 0 && !is_wide(values[ri].ty)
+                        dv.uses == 1 && (dv.flags & (DV_SHARED | DV_DEF)) == 0 && !is_wide(values.raw[ri].ty)
                     }
                     _ => false,
                 };
@@ -8073,9 +8077,9 @@ fn emit_debug_blocks_inner(
                 if matches!(inst_data, InstData::Overflow { .. }) {
                     e.keep = None;
                     e.fuse = if let InstData::Overflow { args, .. } = inst_data
-                        && values[args[0].index()].ty != Type::I128
+                        && values[args[0]].ty != Type::I128
                         && let Some(&next) = insts.get(idx + 1)
-                        && let InstData::Brif { cond, .. } = insts_data[next.index()]
+                        && let InstData::Brif { cond, .. } = insts_data[next]
                         && (if has_alias { body.resolve(cond) } else { cond }) == results[1]
                     {
                         let flag = results[1];
@@ -8183,7 +8187,7 @@ fn debug_pass2_inner(
         let b_start = pos;
         block_start[bi] = b_start;
         let mut blk_param_words = 0u64;
-        for &param in &body.blocks[bi].params {
+        for &param in &body.blocks.raw[bi].params {
             let pi = param.index();
             let dv = &mut dvals[pi];
             dv.def_block = bi_u32;
@@ -8200,12 +8204,12 @@ fn debug_pass2_inner(
             params_max = blk_param_words;
         }
         pos += 1;
-        for &inst in &body.blocks[bi].insts {
+        for &inst in &body.blocks.raw[bi].insts {
             let ii = inst.index();
-            let inst_data = insts_data[ii];
+            let inst_data = insts_data.raw[ii];
             match inst_data {
                 InstData::Iconst { ty, imm } if !is_wide(ty) => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     if (dvals[ri].flags & DV_DEF) == 0 {
                         defs[ri] = Def::Const(signed_bits(ty, imm as u64));
                         dvals[ri].flags |= DV_DEF;
@@ -8214,7 +8218,7 @@ fn debug_pass2_inner(
                     continue;
                 }
                 InstData::Fconst { ty, bits } => {
-                    let ri = pool[results_tbl[ii].start as usize].index();
+                    let ri = pool[results_tbl.raw[ii].start as usize].index();
                     if (dvals[ri].flags & DV_DEF) == 0 {
                         defs[ri] = Def::Const(signed_bits(ty, bits));
                         dvals[ri].flags |= DV_DEF;
@@ -8222,8 +8226,8 @@ fn debug_pass2_inner(
                     dvals[ri].def_block = bi_u32;
                     continue;
                 }
-                InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
-                    let res = pool[results_tbl[ii].start as usize];
+                InstData::StackAddr { slot: stack, offset } if body.slots[stack].align <= 16 => {
+                    let res = pool[results_tbl.raw[ii].start as usize];
                     let ri = res.index();
                     if (dvals[ri].flags & DV_DEF) == 0 {
                         let idx = stacks.len() as i32;
@@ -8252,7 +8256,7 @@ fn debug_pass2_inner(
                     if da != Def::None && !(matches!(da, Def::Stack(_)) && offset.abs() <= 0x1000_0000) {
                         debug_mark_mat(ra, pos, dvals, &mut order);
                     }
-                    let res = pool[results_tbl[ii].start as usize];
+                    let res = pool[results_tbl.raw[ii].start as usize];
                     let dv = &mut dvals[res.index()];
                     dv.def_block = bi_u32;
                     if dv.born == u32::MAX {
@@ -8316,7 +8320,7 @@ fn debug_pass2_inner(
                     }
                     let da = if (dvals[rai].flags & DV_DEF) != 0 { defs[rai] } else { Def::None };
                     let db = if (dvals[rbi].flags & DV_DEF) != 0 { defs[rbi] } else { Def::None };
-                    let res = pool[results_tbl[ii].start as usize];
+                    let res = pool[results_tbl.raw[ii].start as usize];
                     let ri = res.index();
                     if (da != Def::None || db != Def::None) && dvals[ri].uses == 0 {
                         if op == BinaryOp::Iadd && (dvals[ri].flags & DV_I64_PTR) != 0 {
@@ -8339,7 +8343,7 @@ fn debug_pass2_inner(
                             }
                         }
                         if let (Def::Const(ca), Def::Const(cb)) = (da, db)
-                            && let Some(val) = fold_const_binary(op, values[ri].ty, ca, cb)
+                            && let Some(val) = fold_const_binary(op, values.raw[ri].ty, ca, cb)
                         {
                             defs[ri] = Def::Const(val);
                             dvals[ri].flags |= DV_DEF;
@@ -8465,7 +8469,7 @@ fn debug_pass2_inner(
                             debug_mark_mat(rb, pos, dvals, &mut order);
                         }
                     }
-                    let res = pool[results_tbl[ii].start as usize];
+                    let res = pool[results_tbl.raw[ii].start as usize];
                     let dv = &mut dvals[res.index()];
                     dv.def_block = bi_u32;
                     if dv.born == u32::MAX {
@@ -8524,7 +8528,7 @@ fn debug_pass2_inner(
                             debug_mark_mat(rb, pos, dvals, &mut order);
                         }
                     }
-                    let rs = results_tbl[ii].start as usize;
+                    let rs = results_tbl.raw[ii].start as usize;
                     for result in [pool[rs], pool[rs + 1]] {
                         let dv = &mut dvals[result.index()];
                         dv.def_block = bi_u32;
@@ -8538,7 +8542,7 @@ fn debug_pass2_inner(
                     continue;
                 }
                 InstData::DataAddr { .. } | InstData::FuncAddr { .. } => {
-                    let res = pool[results_tbl[ii].start as usize];
+                    let res = pool[results_tbl.raw[ii].start as usize];
                     let dv = &mut dvals[res.index()];
                     dv.def_block = bi_u32;
                     if dv.born == u32::MAX {
@@ -8595,7 +8599,7 @@ fn debug_pass2_inner(
                         &mut blk_ubd,
                         &mut blk_cross,
                     );
-                    let res = pool[results_tbl[ii].start as usize];
+                    let res = pool[results_tbl.raw[ii].start as usize];
                     let dv = &mut dvals[res.index()];
                     dv.def_block = bi_u32;
                     if dv.born == u32::MAX {
@@ -8612,12 +8616,12 @@ fn debug_pass2_inner(
                     if (dvals[rai].flags & DV_DEF) == 0 && dvals[rai].def_block == u32::MAX {
                         ensure_lazy_def(body, &mut defs, &mut stacks, dvals, rai);
                     }
-                    let res = pool[results_tbl[ii].start as usize];
+                    let res = pool[results_tbl.raw[ii].start as usize];
                     let ri = res.index();
                     if (dvals[rai].flags & DV_DEF) != 0
                         && let Def::Const(c) = defs[rai]
                         && dvals[ri].uses == 0
-                        && let Some(val) = fold_const_cast(op, values[rai].ty, to, c)
+                        && let Some(val) = fold_const_cast(op, values.raw[rai].ty, to, c)
                     {
                         defs[ri] = Def::Const(val);
                         dvals[ri].flags |= DV_DEF;
@@ -8625,7 +8629,7 @@ fn debug_pass2_inner(
                         continue;
                     }
                     if matches!(op, CastOp::UtoF | CastOp::StoF | CastOp::FtoUSat | CastOp::FtoSSat)
-                        && (values[arg.index()].ty == Type::I128 || to == Type::I128)
+                        && (values[arg].ty == Type::I128 || to == Type::I128)
                     {
                         calls = true;
                     }
@@ -8660,12 +8664,12 @@ fn debug_pass2_inner(
                     if (dvals[rai].flags & DV_DEF) == 0 && dvals[rai].def_block == u32::MAX {
                         ensure_lazy_def(body, &mut defs, &mut stacks, dvals, rai);
                     }
-                    let res = pool[results_tbl[ii].start as usize];
+                    let res = pool[results_tbl.raw[ii].start as usize];
                     let ri = res.index();
                     if (dvals[rai].flags & DV_DEF) != 0
                         && let Def::Const(c) = defs[rai]
                         && dvals[ri].uses == 0
-                        && let Some(val) = fold_const_unary(op, values[rai].ty, c)
+                        && let Some(val) = fold_const_unary(op, values.raw[rai].ty, c)
                     {
                         defs[ri] = Def::Const(val);
                         dvals[ri].flags |= DV_DEF;
@@ -9033,7 +9037,7 @@ fn debug_pass2_inner(
                         &mut blk_ubd,
                         &mut blk_cross,
                     );
-                    let sw = &body.jump_tables[table.index()];
+                    let sw = &body.jump_tables[table];
                     for &a in body.block_call_args(sw.default) {
                         let (rv, def) = debug_touch_arg_fast(
                             has_alias,
@@ -9293,8 +9297,8 @@ fn debug_pass2_inner(
             any_ubd = true;
             fwd_reach[bi] |= 8;
         }
-        if !blk_ubd && let Some(&last_inst) = body.blocks[bi].insts.last() {
-            let dead_kind: u8 = match insts_data[last_inst.index()] {
+        if !blk_ubd && let Some(&last_inst) = body.blocks.raw[bi].insts.last() {
+            let dead_kind: u8 = match insts_data[last_inst] {
                 InstData::Trap | InstData::Unreachable | InstData::Return { .. } | InstData::TailCall { .. } => 2,
                 InstData::Jump { dest } => {
                     let ti = body.block_call(dest).block.index();
@@ -9554,7 +9558,7 @@ fn refine_debug_shared_liveness(
     e.scc_work.clear();
     for &block in &body.layout {
         let bi_u32 = block.index() as u32;
-        for &inst in &body.blocks[block.index()].insts {
+        for &inst in &body.blocks[block].insts {
             body.for_each_arg(inst, |val| {
                 let rv = body.resolve(val);
                 let vi = rv.index();
@@ -9605,8 +9609,8 @@ fn refine_debug_shared_liveness(
     e.scc_min.resize(block_count + 1, 0);
     for &block in layout {
         let bi = block.index();
-        if let Some(&last_inst) = body.blocks[bi].insts.last() {
-            match insts_data[last_inst.index()] {
+        if let Some(&last_inst) = body.blocks.raw[bi].insts.last() {
+            match insts_data[last_inst] {
                 InstData::Jump { dest } => {
                     e.scc_min[body.block_call(dest).block.index() + 1] += 1;
                 }
@@ -9615,7 +9619,7 @@ fn refine_debug_shared_liveness(
                     e.scc_min[body.block_call(else_dest).block.index() + 1] += 1;
                 }
                 InstData::Switch { table, .. } => {
-                    let sw = &body.jump_tables[table.index()];
+                    let sw = &body.jump_tables[table];
                     e.scc_min[body.block_call(sw.default).block.index() + 1] += 1;
                     for &(_, call) in &sw.cases {
                         e.scc_min[body.block_call(call).block.index() + 1] += 1;
@@ -9640,8 +9644,8 @@ fn refine_debug_shared_liveness(
     for &block in layout {
         let bi = block.index();
         let bi_u32 = bi as u32;
-        if let Some(&last_inst) = body.blocks[bi].insts.last() {
-            match insts_data[last_inst.index()] {
+        if let Some(&last_inst) = body.blocks.raw[bi].insts.last() {
+            match insts_data[last_inst] {
                 InstData::Jump { dest } => {
                     let ti = body.block_call(dest).block.index();
                     let p = e.branch_prefix[ti] as usize;
@@ -9657,7 +9661,7 @@ fn refine_debug_shared_liveness(
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let sw = &body.jump_tables[table.index()];
+                    let sw = &body.jump_tables[table];
                     let ti = body.block_call(sw.default).block.index();
                     let p = e.branch_prefix[ti] as usize;
                     e.scc_max[p] = bi_u32;
@@ -9952,7 +9956,7 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
     let any_ubd = p2.any_ubd;
     let has_non_rpo = p2.has_non_rpo;
     let max_pos = pos;
-    let entry_params = &body.blocks[entry_block.index()].params;
+    let entry_params = &body.blocks[entry_block].params;
     let sret_param = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
         .then(|| entry_params[0]);
     if let Some(sret) = sret_param {
@@ -10322,8 +10326,8 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
     if use_sorted_slots {
         slot_order.extend(0..n_body_slots);
         slot_order.sort_unstable_by(|&a, &b| {
-            let sa = &body.slots[a];
-            let sb = &body.slots[b];
+            let sa = &body.slots.raw[a];
+            let sb = &body.slots.raw[b];
             let big_a = sa.align > 16 || sa.size > 64;
             let big_b = sb.align > 16 || sb.size > 64;
             big_a
@@ -10337,7 +10341,7 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
         #[allow(clippy::needless_range_loop)]
         for pos_i in 0..n_body_slots {
             let idx = if use_sorted_slots { slot_order[pos_i] } else { pos_i };
-            let s = &body.slots[idx];
+            let s = &body.slots.raw[idx];
             if s.align <= 16 && s.size > 0 && s.size <= 32 {
                 let align = u64::from(s.align.max(1));
                 let next = (frame_cursor + u64::from(s.size)).div_ceil(align) * align;
@@ -10361,7 +10365,7 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
             if stack_slots[idx] != (0, 0) {
                 continue;
             }
-            let s = &body.slots[idx];
+            let s = &body.slots.raw[idx];
             if s.align <= 16 && s.size > 0 && s.size <= 64 && e.slot_uses[idx] >= 1 {
                 let align = u64::from(s.align.max(1));
                 let next = (tail_used + u64::from(s.size)).div_ceil(align) * align;
@@ -10379,7 +10383,7 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
         if stack_slots[idx] != (0, 0) {
             continue;
         }
-        let slot = &body.slots[idx];
+        let slot = &body.slots.raw[idx];
         let align = u64::from(slot.align.max(1));
         if align > 16 {
             frame_cursor += u64::from(slot.size) + align - 1;
@@ -10399,7 +10403,7 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
     frame_cursor += 8 * params_max.max(1);
     for ti in (0..tail_len).rev() {
         let idx = tail_slots[ti];
-        let slot = &body.slots[idx];
+        let slot = &body.slots.raw[idx];
         let align = u64::from(slot.align.max(1));
         frame_cursor = (frame_cursor + u64::from(slot.size)).div_ceil(align) * align;
         stack_slots[idx] = (-(frame_cursor as i64) as i32, 0);
@@ -10422,7 +10426,7 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
     }
 
     let entry = body.entry();
-    let params = &body.blocks[entry.index()].params;
+    let params = &body.blocks[entry].params;
     let sret = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
         .then(|| params[0]);
     let mut f = Function {
@@ -10495,8 +10499,8 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
     let mut direct_stores: [(usize, usize, i32); 6] = [(0, 0, 0); 6];
     let mut elided_store_insts: [u32; 6] = [u32::MAX; 6];
     let mut direct_store_len = 0usize;
-    for &inst in &body.blocks[entry.index()].insts {
-        match body.insts[inst.index()] {
+    for &inst in &body.blocks[entry].insts {
+        match body.insts[inst] {
             InstData::Iconst { ty, .. } if !is_wide(ty) => {}
             InstData::Fconst { .. } | InstData::StackAddr { .. } => {}
             InstData::Store { flags, offset, args } if !flags.volatile => {
@@ -10551,7 +10555,7 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
                 if r < 6 && (promoted_params & (1u8 << r)) != 0 {
                     continue;
                 }
-                let pw = if matches!(body.values[param.index()].ty, Type::I8 | Type::I16 | Type::I32) {
+                let pw = if matches!(body.values[*param].ty, Type::I8 | Type::I16 | Type::I32) {
                     2
                 } else {
                     3
@@ -10619,7 +10623,7 @@ fn compile_into_emitter_debug_general(e: &mut Emitter, module: &Module, func: Fu
         let offset = e.code.len() as u32;
         e.pads[index].0 = offset;
         let target = body.block_call(call).block;
-        let exception = body.blocks[target.index()].params[0];
+        let exception = body.blocks[target].params[0];
         e.rax = None;
         e.epoch += 1;
         fast_x86::emit_debug_spill_rax(&mut e.code, use_rsp, rsp_bias, f.slots[exception.index()]);
@@ -10710,6 +10714,9 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         return Ok(());
     }
     signature_supported(&function.sig)?;
+    if function.sig.call_conv == nanorust_ir::CallConv::PreserveMost {
+        return unsupported("preserve_most definition");
+    }
     let mut has_alias = false;
     let mut has_wide = false;
     for value in &body.values {
@@ -10826,14 +10833,14 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.starts.push((e.order.len() as u32, pos + 1));
         let here = e.block_serial;
         let block_idx = block.index();
-        for param in &body.blocks[block_idx].params {
+        for param in &body.blocks.raw[block_idx].params {
             e.shared[param.index()] = serial;
             e.order.push(*param);
         }
-        let block_insts = &body.blocks[block_idx].insts;
+        let block_insts = &body.blocks.raw[block_idx].insts;
         for (inst_pos_in_block, inst) in block_insts.iter().enumerate() {
             pos += 1;
-            let inst_data = body.insts[inst.index()];
+            let inst_data = body.insts[*inst];
             if let InstData::Iconst { ty, imm } = inst_data
                 && !is_wide(ty)
             {
@@ -10866,7 +10873,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     e.block_has_pred_stamps[dst] = serial;
                     e.block_succ[block_idx] = dst as u32;
                     let args = body.block_call_args(dest);
-                    let params = &body.blocks[dst].params;
+                    let params = &body.blocks.raw[dst].params;
                     for (arg, param) in args.iter().zip(params.iter()) {
                         let r_arg = if has_alias { body.resolve(*arg) } else { *arg };
                         e.edge_arg_stamps[r_arg.index()] = serial;
@@ -10878,7 +10885,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                         let dst = body.block_call(call).block.index();
                         e.block_has_pred_stamps[dst] = serial;
                         let args = body.block_call_args(call);
-                        let params = &body.blocks[dst].params;
+                        let params = &body.blocks.raw[dst].params;
                         for (arg, param) in args.iter().zip(params.iter()) {
                             let r_arg = if has_alias { body.resolve(*arg) } else { *arg };
                             e.edge_arg_stamps[r_arg.index()] = serial;
@@ -10887,7 +10894,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     }
                 }
                 InstData::Switch { table, .. } => {
-                    let sw = &body.jump_tables[table.index()];
+                    let sw = &body.jump_tables[table];
                     e.block_has_pred_stamps[body.block_call(sw.default).block.index()] = serial;
                     for &(_, call) in &sw.cases {
                         e.block_has_pred_stamps[body.block_call(call).block.index()] = serial;
@@ -11027,7 +11034,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                                 let ty_ok = matches!(body.value_type(args[0]), Type::I64 | Type::Ptr);
                                 let fused_next = block_insts
                                     .get(inst_pos_in_block + 1)
-                                    .is_some_and(|next| matches!(body.insts[next.index()], InstData::Brif { .. }));
+                                    .is_some_and(|next| matches!(body.insts[*next], InstData::Brif { .. }));
                                 ty_ok && fused_next
                             }
                             InstData::Load { ty, addr, .. } => {
@@ -11120,8 +11127,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             if matches!(body.value_type(r_val), Type::I64 | Type::Ptr | Type::F64)
                                 && let Some(total_off) = total_off_opt
                                 && total_off >= 0
-                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
-                                && body.slots[slot_idx].align <= 16
+                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots.raw[slot_idx].size)
+                                && body.slots.raw[slot_idx].align <= 16
                             {
                                 e.store_candidates.push((*inst, r_val, slot_idx, total_off, pos, here));
                             }
@@ -11144,8 +11151,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             if matches!(ty, Type::I64 | Type::Ptr | Type::F64)
                                 && let Some(total_off) = total_off_opt
                                 && total_off >= 0
-                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots[slot_idx].size)
-                                && body.slots[slot_idx].align <= 16
+                                && (total_off as u64).saturating_add(8) <= u64::from(body.slots.raw[slot_idx].size)
+                                && body.slots.raw[slot_idx].align <= 16
                             {
                                 e.load_candidates
                                     .push((results[0], slot_idx, total_off, pos, block_idx as u32, inst_pos_in_block == 0));
@@ -11158,7 +11165,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             let def = match inst_data {
                 InstData::Iconst { ty, imm } if !is_wide(ty) => Def::Const(signed_bits(ty, imm as u64)),
                 InstData::Fconst { ty, bits } => Def::Const(signed_bits(ty, bits)),
-                InstData::StackAddr { slot: stack, offset } if body.slots[stack.index()].align <= 16 => {
+                InstData::StackAddr { slot: stack, offset } if body.slots[stack].align <= 16 => {
                     e.stacks.push((results[0], stack.index(), offset));
                     e.stack_addr_stamps[results[0].index()] = serial;
                     e.stack_addr_vals[results[0].index()] = (stack.index(), offset);
@@ -11344,8 +11351,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         let mut all_safe = true;
         for (bpos, block) in body.layout.iter().enumerate() {
             e.block_pos[block.index()] = bpos as u32;
-            for &inst in &body.blocks[block.index()].insts {
-                let safe = match body.insts[inst.index()] {
+            for &inst in &body.blocks[*block].insts {
+                let safe = match body.insts[inst] {
                     InstData::Iconst { .. }
                     | InstData::StackAddr { .. }
                     | InstData::Jump { .. }
@@ -11384,7 +11391,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         if all_safe {
             let mut has_loop = false;
             for (bpos, block) in body.layout.iter().enumerate() {
-                if let Some(&last_inst) = body.blocks[block.index()].insts.last() {
+                if let Some(&last_inst) = body.blocks[*block].insts.last() {
                     let mut mark_target = |dest: BlockCall| {
                         let target = body.block_call(dest).block;
                         let tpos = e.block_pos[target.index()] as usize;
@@ -11393,7 +11400,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             e.in_loop_stamps[tpos..=bpos].fill(serial);
                         }
                     };
-                    match body.insts[last_inst.index()] {
+                    match body.insts[last_inst] {
                         InstData::Jump { dest } => mark_target(dest),
                         InstData::Brif { then_dest, else_dest, .. } => {
                             mark_target(then_dest);
@@ -11405,7 +11412,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             }
             if has_loop {
                 let inv_limit = if function.sig.returns.len() > 1 { 3 } else { 4 };
-                for &p in &body.blocks[entry_block.index()].params {
+                for &p in &body.blocks[entry_block].params {
                     if matches!(body.value_type(p), Type::I64 | Type::Ptr) {
                         e.inv_ready_stamps[p.index()] = serial;
                     }
@@ -11414,7 +11421,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                     if e.in_loop_stamps[bpos] != serial || hoisted_count >= inv_limit {
                         continue;
                     }
-                    for &inst in &body.blocks[block.index()].insts {
+                    for &inst in &body.blocks[*block].insts {
                         if hoisted_count >= inv_limit {
                             break;
                         }
@@ -11430,7 +11437,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             let rv = if has_alias { body.resolve(v) } else { v };
                             matches!(e.def_of(rv), Def::Const(_)) || e.inv_ready_stamps[rv.index()] == serial
                         };
-                        let hoistable = match body.insts[inst.index()] {
+                        let hoistable = match body.insts[inst] {
                             InstData::Binary {
                                 op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor | BinaryOp::Imul,
                                 args: [a, b],
@@ -11724,8 +11731,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 e.no_keep_stamps[val.index()] = serial;
                 e.elided_store_stamps[store_inst.index()] = serial;
                 let mut chain_start = def_pos;
-                if let ValueDef::Result(val_inst, _) = body.values[val.index()].def
-                    && let InstData::Binary { op, args: [x, y] } = body.insts[val_inst.index()]
+                if let ValueDef::Result(val_inst, _) = body.values[val].def
+                    && let InstData::Binary { op, args: [x, y] } = body.insts[val_inst]
                 {
                     let rx = if has_alias { body.resolve(x) } else { x };
                     let ry = if has_alias { body.resolve(y) } else { y };
@@ -11742,8 +11749,8 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             && e.forwarded_stamps[cand.index()] != serial
                             && e.value_home_write_ok_stamps[cand.index()] == serial
                             && e.born[cand.index()] < def_pos
-                            && let ValueDef::Result(c_inst, _) = body.values[cand.index()].def
-                            && let InstData::Binary { op: c_op, args: [ca, cb] } = body.insts[c_inst.index()]
+                            && let ValueDef::Result(c_inst, _) = body.values[cand].def
+                            && let InstData::Binary { op: c_op, args: [ca, cb] } = body.insts[c_inst]
                         {
                             let rca = if has_alias { body.resolve(ca) } else { ca };
                             let rcb = if has_alias { body.resolve(cb) } else { cb };
@@ -11823,7 +11830,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         }
     }
     let entry = body.entry();
-    let params = &body.blocks[entry.index()].params;
+    let params = &body.blocks[entry].params;
     let sret = (function.sig.returns.is_empty() && function.sig.params.first().is_some_and(|param| param.kind == ParamKind::Sret))
         .then(|| params[0]);
     let mut f = Function {
@@ -11960,11 +11967,11 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         e.epoch += 1;
         e.block_offsets[block.index()] = e.code.len() as u32;
         f.next = body.layout.get(position + 1).copied();
-        let insts = &body.blocks[block.index()].insts;
+        let insts = &body.blocks[*block].insts;
         let mut index = 0usize;
         while index < insts.len() {
             let inst = &insts[index];
-            let inst_data = body.insts[inst.index()];
+            let inst_data = body.insts[*inst];
             if matches!(inst_data, InstData::Iconst { ty, .. } if !is_wide(ty)) || matches!(inst_data, InstData::Fconst { .. }) {
                 index += 1;
                 continue;
@@ -12003,7 +12010,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                             && e.forwarded_stamps[result.index()] != serial
                             && !is_home_disp(f.slot(*result))
                             && matches!(
-                                body.insts[inst.index()],
+                                body.insts[*inst],
                                 InstData::Binary {
                                     op: BinaryOp::Iadd
                                         | BinaryOp::Isub
@@ -12024,7 +12031,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
                 };
             e.keep = (single || cache_dirty).then(|| f.slot(results[0]));
             let mut lone = single;
-            e.fuse = match (body.insts[inst.index()], insts.get(index + 1).map(|next| body.insts[next.index()])) {
+            e.fuse = match (body.insts[*inst], insts.get(index + 1).map(|next| body.insts[*next])) {
                 (InstData::Icmp { args, .. }, Some(InstData::Brif { cond, .. })) if body.value_type(args[0]) != Type::I128 => {
                     let result = results[0];
                     (f.resolve(cond) == result).then_some(f.slot(result))
@@ -12069,7 +12076,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
         let offset = e.code.len() as u32;
         e.pads[index].0 = offset;
         let target = body.block_call(call).block;
-        let exception = body.blocks[target.index()].params[0];
+        let exception = body.blocks[target].params[0];
         e.rax = None;
         e.epoch += 1;
         e.put(Shape::RegStore, STORE_RAX, 0, [0, 0, f.slot(exception), 0], 0, None);

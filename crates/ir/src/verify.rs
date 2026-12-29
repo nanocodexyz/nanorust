@@ -112,9 +112,9 @@ impl NameTableScratch {
             }
             if slot.hash == hash {
                 let existing = if (slot.entry & (1u32 << 31)) == 0 {
-                    module.funcs[slot.entry as usize].name.as_str()
+                    module.funcs.raw[slot.entry as usize].name.as_str()
                 } else {
-                    module.datas[(slot.entry & !(1u32 << 31)) as usize].name.as_str()
+                    module.datas.raw[(slot.entry & !(1u32 << 31)) as usize].name.as_str()
                 };
                 if existing == name {
                     return false;
@@ -384,7 +384,7 @@ pub fn verify_decls(module: &Module) -> Result<(), VerifyError> {
                 if cur == DataId::new(index) {
                     return fail(location, VerifyReason::AliasInvalid { target: *target });
                 }
-                let target_data = &module.datas[cur.index()];
+                let target_data = &module.datas[cur];
                 if target_data.tls != data.tls {
                     return fail(location, VerifyReason::TlsMismatch { data: cur });
                 }
@@ -749,7 +749,7 @@ fn check_call_args_fast<'a, F: Fn(Inst, Value) -> Option<Type>>(
             if fi >= module.funcs.len() {
                 return None;
             }
-            (&unsafe { module.funcs.get_unchecked(fi) }.sig, args)
+            (&unsafe { module.funcs.raw.get_unchecked(fi) }.sig, args)
         }
         Callee::Indirect(sig_id) => {
             let si = sig_id.index();
@@ -760,7 +760,7 @@ fn check_call_args_fast<'a, F: Fn(Inst, Value) -> Option<Type>>(
             if use_val(inst, *target) != Some(Type::Ptr) {
                 return None;
             }
-            (unsafe { module.sigs.get_unchecked(si) }, rest)
+            (unsafe { module.sigs.raw.get_unchecked(si) }, rest)
         }
     };
     if sig.params.len() != args.len() {
@@ -787,38 +787,38 @@ fn verify_rare_inst<F: Fn(Inst, Value) -> Option<Type>>(inst: Inst, data: &InstD
             if *ty == Type::F32 && *bits > u64::from(u32::MAX) {
                 return false;
             }
-            expect_result1_fast(inst, *ty, results, pool, values)
+            expect_result1_fast(inst, *ty, &results.raw, pool, &values.raw)
         }
         InstData::Fcmp { args, .. } => {
             let Some(ty) = use_val(inst, args[0]) else {
                 return false;
             };
-            ty.is_float() && use_val(inst, args[1]) == Some(ty) && expect_result1_fast(inst, Type::I8, results, pool, values)
+            ty.is_float() && use_val(inst, args[1]) == Some(ty) && expect_result1_fast(inst, Type::I8, &results.raw, pool, &values.raw)
         }
         InstData::TlsAddr { data } => {
-            let Some(object) = module.datas.get(data.index()) else {
+            let Some(object) = module.datas.get(*data) else {
                 return false;
             };
-            object.tls && expect_result1_fast(inst, Type::Ptr, results, pool, values)
+            object.tls && expect_result1_fast(inst, Type::Ptr, &results.raw, pool, &values.raw)
         }
         InstData::AtomicLoad { ty, order, addr } => {
             !matches!(order, AtomicOrdering::Release | AtomicOrdering::AcqRel | AtomicOrdering::Compiler)
                 && ty.is_int()
                 && use_val(inst, *addr) == Some(Type::Ptr)
-                && expect_result1_fast(inst, *ty, results, pool, values)
+                && expect_result1_fast(inst, *ty, &results.raw, pool, &values.raw)
         }
         InstData::AtomicStore { order, args } => {
             !matches!(order, AtomicOrdering::Acquire | AtomicOrdering::AcqRel | AtomicOrdering::Compiler)
                 && use_val(inst, args[0]).is_some_and(Type::is_int)
                 && use_val(inst, args[1]) == Some(Type::Ptr)
-                && expect_no_results_fast(inst, results)
+                && expect_no_results_fast(inst, &results.raw)
         }
         InstData::AtomicRmw { ty, order, args, .. } => {
             *order != AtomicOrdering::Compiler
                 && ty.is_int()
                 && use_val(inst, args[0]) == Some(Type::Ptr)
                 && use_val(inst, args[1]) == Some(*ty)
-                && expect_result1_fast(inst, *ty, results, pool, values)
+                && expect_result1_fast(inst, *ty, &results.raw, pool, &values.raw)
         }
         InstData::AtomicCas {
             ty,
@@ -833,34 +833,34 @@ fn verify_rare_inst<F: Fn(Inst, Value) -> Option<Type>>(inst: Inst, data: &InstD
                 && use_val(inst, args[0]) == Some(Type::Ptr)
                 && use_val(inst, args[1]) == Some(*ty)
                 && use_val(inst, args[2]) == Some(*ty)
-                && expect_result2_fast(inst, *ty, Type::I8, results, pool, values)
+                && expect_result2_fast(inst, *ty, Type::I8, &results.raw, pool, &values.raw)
         }
-        InstData::Fence { order } => *order != AtomicOrdering::Relaxed && expect_no_results_fast(inst, results),
+        InstData::Fence { order } => *order != AtomicOrdering::Relaxed && expect_no_results_fast(inst, &results.raw),
         InstData::Vector { op, lanes, args } => {
             op.legal(*lanes)
                 && use_val(inst, args[0]) == Some(Type::V128)
                 && use_val(inst, args[1]) == Some(Type::V128)
-                && expect_result1_fast(inst, Type::V128, results, pool, values)
+                && expect_result1_fast(inst, Type::V128, &results.raw, pool, &values.raw)
         }
         InstData::VectorShift { op, lanes, args } => {
             op.legal(*lanes)
                 && use_val(inst, args[0]) == Some(Type::V128)
                 && use_val(inst, args[1]).is_some_and(Type::is_int)
-                && expect_result1_fast(inst, Type::V128, results, pool, values)
+                && expect_result1_fast(inst, Type::V128, &results.raw, pool, &values.raw)
         }
         InstData::Splat { lanes, arg } => {
-            use_val(inst, *arg) == Some(lanes.lane()) && expect_result1_fast(inst, Type::V128, results, pool, values)
+            use_val(inst, *arg) == Some(lanes.lane()) && expect_result1_fast(inst, Type::V128, &results.raw, pool, &values.raw)
         }
         InstData::ExtractLane { lanes, lane, arg } => {
             u32::from(*lane) < lanes.count()
                 && use_val(inst, *arg) == Some(Type::V128)
-                && expect_result1_fast(inst, lanes.lane(), results, pool, values)
+                && expect_result1_fast(inst, lanes.lane(), &results.raw, pool, &values.raw)
         }
         InstData::InsertLane { lanes, lane, args } => {
             u32::from(*lane) < lanes.count()
                 && use_val(inst, args[0]) == Some(Type::V128)
                 && use_val(inst, args[1]) == Some(lanes.lane())
-                && expect_result1_fast(inst, Type::V128, results, pool, values)
+                && expect_result1_fast(inst, Type::V128, &results.raw, pool, &values.raw)
         }
         InstData::Shuffle { args, mask } => {
             let Some(bytes) = body.shuffles.get(*mask as usize) else {
@@ -869,12 +869,17 @@ fn verify_rare_inst<F: Fn(Inst, Value) -> Option<Type>>(inst: Inst, data: &InstD
             !bytes.iter().any(|&b| b >= 32)
                 && use_val(inst, args[0]) == Some(Type::V128)
                 && use_val(inst, args[1]) == Some(Type::V128)
-                && expect_result1_fast(inst, Type::V128, results, pool, values)
+                && expect_result1_fast(inst, Type::V128, &results.raw, pool, &values.raw)
         }
         InstData::Movemask { lanes, arg } => {
             *lanes != crate::vector::Lanes::I16x8
                 && use_val(inst, *arg) == Some(Type::V128)
-                && expect_result1_fast(inst, Type::I32, results, pool, values)
+                && expect_result1_fast(inst, Type::I32, &results.raw, pool, &values.raw)
+        }
+        InstData::VectorReduce { op, lanes, arg } => {
+            op.legal(*lanes)
+                && use_val(inst, *arg) == Some(Type::V128)
+                && expect_result1_fast(inst, lanes.lane(), &results.raw, pool, &values.raw)
         }
         InstData::Arm { op, args } => {
             let Some(arg_vals) = list_slice(pool, *args) else {
@@ -889,7 +894,7 @@ fn verify_rare_inst<F: Fn(Inst, Value) -> Option<Type>>(inst: Inst, data: &InstD
                     return false;
                 }
             }
-            expect_result1_fast(inst, op.result_type(), results, pool, values)
+            expect_result1_fast(inst, op.result_type(), &results.raw, pool, &values.raw)
         }
         InstData::X86 { op, imm, args } => {
             let Some(arg_vals) = list_slice(pool, *args) else {
@@ -904,7 +909,7 @@ fn verify_rare_inst<F: Fn(Inst, Value) -> Option<Type>>(inst: Inst, data: &InstD
                     return false;
                 }
             }
-            expect_result1_fast(inst, op.result_type(), results, pool, values)
+            expect_result1_fast(inst, op.result_type(), &results.raw, pool, &values.raw)
         }
         _ => false,
     }
@@ -939,7 +944,7 @@ fn verify_non_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
             if si >= body.slots.len() {
                 return false;
             }
-            let sd = unsafe { *body.slots.get_unchecked(si) };
+            let sd = unsafe { *body.slots.raw.get_unchecked(si) };
             if sd.size > STACK_SLOT_BYTES_MAX || !sd.align.is_power_of_two() || sd.align > ALIGN_BYTES_MAX {
                 return false;
             }
@@ -949,7 +954,7 @@ fn verify_non_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
             return flags.align_log2 <= ALIGN_LOG2_MAX
                 && use_val(inst, args[0]).is_some()
                 && use_val(inst, args[1]) == Some(Type::Ptr)
-                && expect_no_results_fast(inst, results);
+                && expect_no_results_fast(inst, &results.raw);
         }
         InstData::Binary { op, args } => {
             let Some(ty) = use_val(inst, args[0]) else {
@@ -1008,13 +1013,13 @@ fn verify_non_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
             return use_val(inst, args[0]) == Some(Type::Ptr)
                 && use_val(inst, args[1]) == Some(Type::Ptr)
                 && use_val(inst, args[2]).is_some_and(Type::is_int)
-                && expect_no_results_fast(inst, results);
+                && expect_no_results_fast(inst, &results.raw);
         }
         InstData::Memset { args } => {
             return use_val(inst, args[0]) == Some(Type::Ptr)
                 && use_val(inst, args[1]) == Some(Type::I8)
                 && use_val(inst, args[2]).is_some_and(Type::is_int)
-                && expect_no_results_fast(inst, results);
+                && expect_no_results_fast(inst, &results.raw);
         }
         InstData::Select { args } => {
             if !use_val(inst, args[0]).is_some_and(Type::is_int) {
@@ -1032,7 +1037,9 @@ fn verify_non_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
             let Some(ty) = use_val(inst, args[0]) else {
                 return false;
             };
-            return ty.is_int() && use_val(inst, args[1]) == Some(ty) && expect_result2_fast(inst, ty, Type::I8, results, pool, values);
+            return ty.is_int()
+                && use_val(inst, args[1]) == Some(ty)
+                && expect_result2_fast(inst, ty, Type::I8, &results.raw, pool, &values.raw);
         }
         InstData::Call { callee, args } => {
             let Some(arg_vals) = list_slice(pool, *args) else {
@@ -1041,7 +1048,7 @@ fn verify_non_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
             let Some(returns) = check_call_args_fast(inst, *callee, arg_vals, module, use_val) else {
                 return false;
             };
-            return expect_abi_results_fast(inst, returns, results, pool, values);
+            return expect_abi_results_fast(inst, returns, &results.raw, pool, &values.raw);
         }
         InstData::FuncAddr { func } => {
             if func.index() >= module.funcs.len() {
@@ -1051,7 +1058,7 @@ fn verify_non_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
         }
         InstData::DataAddr { data, .. } => {
             let di = data.index();
-            if di >= module.datas.len() || unsafe { module.datas.get_unchecked(di) }.tls {
+            if di >= module.datas.len() || unsafe { module.datas.raw.get_unchecked(di) }.tls {
                 return false;
             }
             Type::Ptr
@@ -1066,7 +1073,7 @@ fn verify_non_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
         | InstData::Invoke { .. } => return false,
         _ => return verify_rare_inst(inst, data, body, module, use_val),
     };
-    expect_result1_fast(inst, expected_ty, results, pool, values)
+    expect_result1_fast(inst, expected_ty, &results.raw, pool, &values.raw)
 }
 
 #[inline(always)]
@@ -1085,17 +1092,17 @@ fn check_block_call_fast<F: Fn(Inst, Value) -> Option<Type>>(
     if check_target && ci >= body.block_calls.len() {
         return false;
     }
-    let data = unsafe { *body.block_calls.get_unchecked(ci) };
+    let data = unsafe { *body.block_calls.raw.get_unchecked(ci) };
     let bi = data.block.index();
     if check_target {
         if bi >= body.blocks.len() || data.block == entry {
             return false;
         }
-        if skip == 0 && unsafe { body.blocks.get_unchecked(bi) }.catch {
+        if skip == 0 && unsafe { body.blocks.raw.get_unchecked(bi) }.catch {
             return false;
         }
     }
-    let all_params = unsafe { body.blocks.get_unchecked(bi) }.params.as_slice();
+    let all_params = unsafe { body.blocks.raw.get_unchecked(bi) }.params.as_slice();
     if skip == 0 && all_params.is_empty() && data.args.is_empty() {
         return true;
     }
@@ -1104,7 +1111,7 @@ fn check_block_call_fast<F: Fn(Inst, Value) -> Option<Type>>(
     }
     let values = body.values.as_slice();
     for &param in &all_params[..skip] {
-        if unsafe { values.get_unchecked(param.index()) }.ty != Type::Ptr {
+        if unsafe { values.raw.get_unchecked(param.index()) }.ty != Type::Ptr {
             return false;
         }
     }
@@ -1116,13 +1123,13 @@ fn check_block_call_fast<F: Fn(Inst, Value) -> Option<Type>>(
         return false;
     }
     if allow_invoke_results {
-        let Some(own_results) = list_slice(body.pool.as_slice(), unsafe { *body.results.get_unchecked(inst.index()) }) else {
+        let Some(own_results) = list_slice(body.pool.as_slice(), unsafe { *body.results.raw.get_unchecked(inst.index()) }) else {
             return false;
         };
         for (&param, &arg) in params.iter().zip(args) {
-            let expected = unsafe { values.get_unchecked(param.index()) }.ty;
+            let expected = unsafe { values.raw.get_unchecked(param.index()) }.ty;
             if own_results.contains(&arg) {
-                if arg.index() >= values.len() || unsafe { values.get_unchecked(arg.index()) }.ty != expected {
+                if arg.index() >= values.len() || unsafe { values.raw.get_unchecked(arg.index()) }.ty != expected {
                     return false;
                 }
             } else if use_val(inst, arg) != Some(expected) {
@@ -1132,7 +1139,7 @@ fn check_block_call_fast<F: Fn(Inst, Value) -> Option<Type>>(
         return true;
     }
     for (&param, &arg) in params.iter().zip(args) {
-        let expected = unsafe { values.get_unchecked(param.index()) }.ty;
+        let expected = unsafe { values.raw.get_unchecked(param.index()) }.ty;
         if use_val(inst, arg) != Some(expected) {
             return false;
         }
@@ -1164,9 +1171,9 @@ fn verify_term_no_succ_fast<F: Fn(Inst, Value) -> Option<Type>>(
                     return false;
                 }
             }
-            expect_no_results_fast(inst, results)
+            expect_no_results_fast(inst, &results.raw)
         }
-        InstData::Unreachable | InstData::Trap => expect_no_results_fast(inst, results),
+        InstData::Unreachable | InstData::Trap => expect_no_results_fast(inst, &results.raw),
         InstData::TailCall { callee, args } => {
             let Some(arg_vals) = list_slice(pool, *args) else {
                 return false;
@@ -1182,7 +1189,7 @@ fn verify_term_no_succ_fast<F: Fn(Inst, Value) -> Option<Type>>(
                     return false;
                 }
             }
-            expect_no_results_fast(inst, results)
+            expect_no_results_fast(inst, &results.raw)
         }
         _ => false,
     }
@@ -1206,7 +1213,7 @@ fn verify_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
     let values = body.values.as_slice();
     match data {
         InstData::Jump { dest } => {
-            check_block_call_fast(check_target, inst, *dest, false, 0, entry, body, use_val) && expect_no_results_fast(inst, results)
+            check_block_call_fast(check_target, inst, *dest, false, 0, entry, body, use_val) && expect_no_results_fast(inst, &results.raw)
         }
         InstData::Brif {
             cond,
@@ -1216,7 +1223,7 @@ fn verify_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
             use_val(inst, *cond).is_some_and(Type::is_int)
                 && check_block_call_fast(check_target, inst, *then_dest, false, 0, entry, body, use_val)
                 && check_block_call_fast(check_target, inst, *else_dest, false, 0, entry, body, use_val)
-                && expect_no_results_fast(inst, results)
+                && expect_no_results_fast(inst, &results.raw)
         }
         InstData::Return { .. } | InstData::Unreachable | InstData::Trap | InstData::TailCall { .. } => {
             verify_term_no_succ_fast(inst, data, body, sig, module, use_val)
@@ -1228,7 +1235,7 @@ fn verify_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
             if !ty.is_int() {
                 return false;
             }
-            let Some(jt) = body.jump_tables.get(table.index()) else {
+            let Some(jt) = body.jump_tables.get(*table) else {
                 return false;
             };
             let mask = unsafe { *TYPE_MASKS.get_unchecked(ty as usize) };
@@ -1242,7 +1249,8 @@ fn verify_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
                     return false;
                 }
             }
-            check_block_call_fast(check_target, inst, jt.default, false, 0, entry, body, use_val) && expect_no_results_fast(inst, results)
+            check_block_call_fast(check_target, inst, jt.default, false, 0, entry, body, use_val)
+                && expect_no_results_fast(inst, &results.raw)
         }
         InstData::Invoke {
             callee,
@@ -1256,14 +1264,14 @@ fn verify_term_fast<F: Fn(Inst, Value) -> Option<Type>>(
             let Some(returns) = check_call_args_fast(inst, *callee, arg_vals, module, use_val) else {
                 return false;
             };
-            if !expect_abi_results_fast(inst, returns, results, pool, values) {
+            if !expect_abi_results_fast(inst, returns, &results.raw, pool, &values.raw) {
                 return false;
             }
             if check_target && (normal.index() >= body.block_calls.len() || cleanup.index() >= body.block_calls.len()) {
                 return false;
             }
-            let normal_block = unsafe { body.block_calls.get_unchecked(normal.index()) }.block;
-            let cleanup_block = unsafe { body.block_calls.get_unchecked(cleanup.index()) }.block;
+            let normal_block = unsafe { body.block_calls.raw.get_unchecked(normal.index()) }.block;
+            let cleanup_block = unsafe { body.block_calls.raw.get_unchecked(cleanup.index()) }.block;
             if normal_block == cleanup_block || (!check_target && unsafe { *pred_counts.get_unchecked(normal_block.index()) } != 1) {
                 return false;
             }
@@ -1303,8 +1311,8 @@ fn use_val_invoke_slow(
     if def_inst == cur {
         return None;
     }
-    if use_reachable && let InstData::Invoke { normal, .. } = unsafe { body.insts.get_unchecked(def_inst.index()) } {
-        let nb = unsafe { body.block_calls.get_unchecked(normal.index()) }.block;
+    if use_reachable && let InstData::Invoke { normal, .. } = unsafe { body.insts.raw.get_unchecked(def_inst.index()) } {
+        let nb = unsafe { body.block_calls.raw.get_unchecked(normal.index()) }.block;
         if nb.0 != use_block_raw {
             let (ta_in, ta_out) = unsafe { *dom_range.get_unchecked(nb.index()) };
             if ta_in > use_tin || use_tout > ta_out {
@@ -1353,7 +1361,7 @@ fn verify_single_block_fast(module: &Module, body: &Body, sig: &Signature, scrat
     if values_len >= u32::MAX as usize || pool.len() >= u32::MAX as usize || results.len() != insts_len {
         return false;
     }
-    let data = unsafe { body.blocks.get_unchecked(0) };
+    let data = unsafe { body.blocks.raw.get_unchecked(0) };
     let params = data.params.as_slice();
     if params.len() > BLOCK_PARAMS_MAX || params.len() != sig.params.len() {
         return false;
@@ -1363,7 +1371,7 @@ fn verify_single_block_fast(module: &Module, body: &Body, sig: &Signature, scrat
         if vi >= values_len {
             return false;
         }
-        let vd = unsafe { *values.get_unchecked(vi) };
+        let vd = unsafe { *values.raw.get_unchecked(vi) };
         if vd.def != ValueDef::Param(Block(0), param_index as u32) || vd.ty != abi.ty {
             return false;
         }
@@ -1377,7 +1385,7 @@ fn verify_single_block_fast(module: &Module, body: &Body, sig: &Signature, scrat
     if last_inst.index() >= insts_len {
         return false;
     }
-    let last_data = unsafe { insts.get_unchecked(last_inst.index()) };
+    let last_data = unsafe { insts.raw.get_unchecked(last_inst.index()) };
     if !matches!(
         last_data,
         InstData::Return { .. } | InstData::TailCall { .. } | InstData::Unreachable | InstData::Trap
@@ -1387,13 +1395,13 @@ fn verify_single_block_fast(module: &Module, body: &Body, sig: &Signature, scrat
     if block_insts.len() == insts_len && is_sequential_insts(block_insts, 0) {
         for idx in 0..last_idx {
             let inst = Inst(idx as u32);
-            let inst_data = unsafe { insts.get_unchecked(idx) };
+            let inst_data = unsafe { insts.raw.get_unchecked(idx) };
             let use_val = |_cur: Inst, value: Value| -> Option<Type> {
                 let vi = value.index();
                 if vi >= values_len {
                     return None;
                 }
-                let vd = unsafe { *values.get_unchecked(vi) };
+                let vd = unsafe { *values.raw.get_unchecked(vi) };
                 match vd.def {
                     ValueDef::Result(def_inst, _) => {
                         if def_inst.0 >= idx as u32 {
@@ -1419,7 +1427,7 @@ fn verify_single_block_fast(module: &Module, body: &Body, sig: &Signature, scrat
             if vi >= values_len {
                 return None;
             }
-            let vd = unsafe { *values.get_unchecked(vi) };
+            let vd = unsafe { *values.raw.get_unchecked(vi) };
             match vd.def {
                 ValueDef::Result(def_inst, _) => {
                     if def_inst.0 >= last_idx as u32 {
@@ -1448,7 +1456,7 @@ fn verify_single_block_fast(module: &Module, body: &Body, sig: &Signature, scrat
         if unsafe { pos.get_unchecked(idx).epoch } == pos_epoch {
             return false;
         }
-        let inst_data = unsafe { insts.get_unchecked(idx) };
+        let inst_data = unsafe { insts.raw.get_unchecked(idx) };
         let ok = {
             let pos_ref: &[PosSlot] = pos;
             let use_val = |_cur: Inst, value: Value| -> Option<Type> {
@@ -1456,7 +1464,7 @@ fn verify_single_block_fast(module: &Module, body: &Body, sig: &Signature, scrat
                 if vi >= values_len {
                     return None;
                 }
-                let vd = unsafe { *values.get_unchecked(vi) };
+                let vd = unsafe { *values.raw.get_unchecked(vi) };
                 match vd.def {
                     ValueDef::Result(def_inst, _) => {
                         let di = def_inst.index();
@@ -1492,7 +1500,7 @@ fn verify_single_block_fast(module: &Module, body: &Body, sig: &Signature, scrat
         if vi >= values_len {
             return None;
         }
-        let vd = unsafe { *values.get_unchecked(vi) };
+        let vd = unsafe { *values.raw.get_unchecked(vi) };
         match vd.def {
             ValueDef::Result(def_inst, _) => {
                 let di = def_inst.index();
@@ -1533,13 +1541,13 @@ fn verify_fast_inner(module: &Module, body: &Body, sig: &Signature) -> bool {
     if entry.index() >= blocks_len {
         return false;
     }
-    let entry_params = unsafe { blocks.get_unchecked(entry.index()) }.params.as_slice();
+    let entry_params = unsafe { blocks.raw.get_unchecked(entry.index()) }.params.as_slice();
     if entry_params.len() != sig.params.len() {
         return false;
     }
     for (&val, abi) in entry_params.iter().zip(&sig.params) {
         let vi = val.index();
-        if vi >= values_len || unsafe { values.get_unchecked(vi) }.ty != abi.ty {
+        if vi >= values_len || unsafe { values.raw.get_unchecked(vi) }.ty != abi.ty {
             return false;
         }
     }
@@ -1548,7 +1556,7 @@ fn verify_fast_inner(module: &Module, body: &Body, sig: &Signature) -> bool {
         if vi >= values_len {
             return None;
         }
-        let vd = unsafe { *values.get_unchecked(vi) };
+        let vd = unsafe { *values.raw.get_unchecked(vi) };
         match vd.def {
             ValueDef::Result(def_inst, _) => {
                 if def_inst == cur || def_inst.index() >= insts_len {
@@ -1570,7 +1578,7 @@ fn verify_fast_inner(module: &Module, body: &Body, sig: &Signature) -> bool {
         if bi >= blocks_len {
             return false;
         }
-        let data = unsafe { blocks.get_unchecked(bi) };
+        let data = unsafe { blocks.raw.get_unchecked(bi) };
         if data.params.len() > BLOCK_PARAMS_MAX {
             return false;
         }
@@ -1589,7 +1597,7 @@ fn verify_fast_inner(module: &Module, body: &Body, sig: &Signature) -> bool {
             if idx >= insts_len {
                 return false;
             }
-            let inst_data = unsafe { insts.get_unchecked(idx) };
+            let inst_data = unsafe { insts.raw.get_unchecked(idx) };
             if !verify_non_term_fast(inst, inst_data, body, module, &use_val) {
                 return false;
             }
@@ -1599,7 +1607,7 @@ fn verify_fast_inner(module: &Module, body: &Body, sig: &Signature) -> bool {
         if lidx >= insts_len {
             return false;
         }
-        let last_data = unsafe { insts.get_unchecked(lidx) };
+        let last_data = unsafe { insts.raw.get_unchecked(lidx) };
         if !verify_term_fast(true, last_inst, last_data, entry, body, sig, module, &[], &use_val) {
             return false;
         }
@@ -1777,7 +1785,7 @@ impl<'a, 's> Checker<'a, 's> {
             return fail(self.at_func(), VerifyReason::LayoutEmpty);
         }
         let block = Block(0);
-        let data = &body.blocks[0];
+        let data = &body.blocks.raw[0];
         if data.params.len() > BLOCK_PARAMS_MAX {
             return fail(
                 self.at_block(block),
@@ -1791,7 +1799,7 @@ impl<'a, 's> Checker<'a, 's> {
             if param.index() >= body.values.len() {
                 return fail(self.at_block(block), VerifyReason::ValueOutOfRange { value: *param });
             }
-            if body.values[param.index()].def != ValueDef::Param(block, param_index as u32) {
+            if body.values[*param].def != ValueDef::Param(block, param_index as u32) {
                 return fail(self.at_block(block), VerifyReason::ValueNotDefined { value: *param });
             }
         }
@@ -1832,7 +1840,7 @@ impl<'a, 's> Checker<'a, 's> {
         if self.scratch.pos[last_inst_idx].epoch == pos_epoch {
             return fail(self.at_block(block), VerifyReason::InstPlacedTwice { inst: last_inst });
         }
-        let last_data = &body.insts[last_inst_idx];
+        let last_data = &body.insts.raw[last_inst_idx];
         if !last_data.is_terminator() {
             return fail(self.at_block(block), VerifyReason::BlockUnterminated);
         }
@@ -1853,7 +1861,7 @@ impl<'a, 's> Checker<'a, 's> {
                     });
                     return;
                 }
-                let target = body.block_calls[call.index()].block;
+                let target = body.block_calls[call].block;
                 if target != block {
                     err = Some(VerifyError {
                         location,
@@ -1911,7 +1919,7 @@ impl<'a, 's> Checker<'a, 's> {
             if block.index() >= blocks_len {
                 return fail(self.at_func(), VerifyReason::LayoutInvalid { block });
             }
-            let data = &body.blocks[block.index()];
+            let data = &body.blocks[block];
             if data.params.len() > BLOCK_PARAMS_MAX {
                 return fail(
                     self.at_block(block),
@@ -1943,7 +1951,7 @@ impl<'a, 's> Checker<'a, 's> {
             if last_inst.index() >= insts_len {
                 return fail(self.at_block(block), VerifyReason::InstOutOfRange { inst: last_inst });
             }
-            if !body.insts[last_inst.index()].is_terminator() {
+            if !body.insts[last_inst].is_terminator() {
                 return fail(self.at_block(block), VerifyReason::BlockUnterminated);
             }
             self.use_index = last_idx as u32;
@@ -2018,7 +2026,7 @@ impl<'a, 's> Checker<'a, 's> {
         if try_seq {
             for &block in &body.layout {
                 let bi = block.index();
-                let data = unsafe { body.blocks.get_unchecked(bi) };
+                let data = unsafe { body.blocks.raw.get_unchecked(bi) };
                 if data.params.len() > BLOCK_PARAMS_MAX {
                     return fail(
                         self.at_block(block),
@@ -2033,7 +2041,7 @@ impl<'a, 's> Checker<'a, 's> {
                     if vi >= values_len {
                         return fail(self.at_block(block), VerifyReason::ValueOutOfRange { value: param });
                     }
-                    if unsafe { values.get_unchecked(vi) }.def != ValueDef::Param(block, param_index as u32) {
+                    if unsafe { values.raw.get_unchecked(vi) }.def != ValueDef::Param(block, param_index as u32) {
                         return fail(self.at_block(block), VerifyReason::ValueNotDefined { value: param });
                     }
                 }
@@ -2049,7 +2057,7 @@ impl<'a, 's> Checker<'a, 's> {
                         self.scratch.seq_block[seq_cursor..lo].fill(SEQ_DEAD);
                     }
                     let last_idx = end - 1;
-                    let last_data = unsafe { body.insts.get_unchecked(last_idx) };
+                    let last_data = unsafe { body.insts.raw.get_unchecked(last_idx) };
                     if !last_data.is_terminator() {
                         return fail(self.at_block(block), VerifyReason::BlockUnterminated);
                     }
@@ -2105,7 +2113,7 @@ impl<'a, 's> Checker<'a, 's> {
                     if vi >= values_len {
                         return fail(self.at_block(block), VerifyReason::ValueOutOfRange { value: param });
                     }
-                    if unsafe { values.get_unchecked(vi) }.def != ValueDef::Param(block, param_index as u32) {
+                    if unsafe { values.raw.get_unchecked(vi) }.def != ValueDef::Param(block, param_index as u32) {
                         return fail(self.at_block(block), VerifyReason::ValueNotDefined { value: param });
                     }
                 }
@@ -2138,7 +2146,7 @@ impl<'a, 's> Checker<'a, 's> {
                 if last_slot.epoch == pos_epoch {
                     return fail(self.at_block(block), VerifyReason::InstPlacedTwice { inst: last_inst });
                 }
-                let last_data = unsafe { body.insts.get_unchecked(last_inst_idx) };
+                let last_data = unsafe { body.insts.raw.get_unchecked(last_inst_idx) };
                 if !last_data.is_terminator() {
                     return fail(self.at_block(block), VerifyReason::BlockUnterminated);
                 }
@@ -2169,15 +2177,18 @@ impl<'a, 's> Checker<'a, 's> {
             let inst = if self.sequential {
                 Inst(self.scratch.block_range[bi].1 - 1)
             } else {
-                *unsafe { body.blocks.get_unchecked(bi) }.insts.last().expect("checked non-empty")
+                *unsafe { body.blocks.raw.get_unchecked(bi) }
+                    .insts
+                    .last()
+                    .expect("checked non-empty")
             };
-            match unsafe { body.insts.get_unchecked(inst.index()) } {
+            match unsafe { body.insts.raw.get_unchecked(inst.index()) } {
                 InstData::Jump { dest } => {
                     let ci = dest.index();
                     if ci >= bc_len {
                         return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call: *dest });
                     }
-                    let target = unsafe { body.block_calls.get_unchecked(ci) }.block;
+                    let target = unsafe { body.block_calls.raw.get_unchecked(ci) }.block;
                     let ti = target.index();
                     if ti >= blks_len || self.scratch.in_layout_gen[ti] != layout_epoch {
                         return fail(self.at_inst(inst), VerifyReason::BranchTargetInvalid { block: target });
@@ -2185,7 +2196,7 @@ impl<'a, 's> Checker<'a, 's> {
                     if target == entry {
                         return fail(self.at_inst(inst), VerifyReason::EntryIsTarget);
                     }
-                    if unsafe { body.blocks.get_unchecked(ti) }.catch {
+                    if unsafe { body.blocks.raw.get_unchecked(ti) }.catch {
                         return fail(self.at_inst(inst), VerifyReason::CatchTarget { block: target });
                     }
                     self.scratch.succs[bi] = (target.0, NONE_U32);
@@ -2197,7 +2208,7 @@ impl<'a, 's> Checker<'a, 's> {
                     if t_ci >= bc_len {
                         return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call: *then_dest });
                     }
-                    let t_blk = unsafe { body.block_calls.get_unchecked(t_ci) }.block;
+                    let t_blk = unsafe { body.block_calls.raw.get_unchecked(t_ci) }.block;
                     let t_ti = t_blk.index();
                     if t_ti >= blks_len || self.scratch.in_layout_gen[t_ti] != layout_epoch {
                         return fail(self.at_inst(inst), VerifyReason::BranchTargetInvalid { block: t_blk });
@@ -2205,14 +2216,14 @@ impl<'a, 's> Checker<'a, 's> {
                     if t_blk == entry {
                         return fail(self.at_inst(inst), VerifyReason::EntryIsTarget);
                     }
-                    if unsafe { body.blocks.get_unchecked(t_ti) }.catch {
+                    if unsafe { body.blocks.raw.get_unchecked(t_ti) }.catch {
                         return fail(self.at_inst(inst), VerifyReason::CatchTarget { block: t_blk });
                     }
                     let e_ci = else_dest.index();
                     if e_ci >= bc_len {
                         return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call: *else_dest });
                     }
-                    let e_blk = unsafe { body.block_calls.get_unchecked(e_ci) }.block;
+                    let e_blk = unsafe { body.block_calls.raw.get_unchecked(e_ci) }.block;
                     let e_ti = e_blk.index();
                     if e_ti >= blks_len || self.scratch.in_layout_gen[e_ti] != layout_epoch {
                         return fail(self.at_inst(inst), VerifyReason::BranchTargetInvalid { block: e_blk });
@@ -2220,7 +2231,7 @@ impl<'a, 's> Checker<'a, 's> {
                     if e_blk == entry {
                         return fail(self.at_inst(inst), VerifyReason::EntryIsTarget);
                     }
-                    if unsafe { body.blocks.get_unchecked(e_ti) }.catch {
+                    if unsafe { body.blocks.raw.get_unchecked(e_ti) }.catch {
                         return fail(self.at_inst(inst), VerifyReason::CatchTarget { block: e_blk });
                     }
                     self.scratch.succs[bi] = (t_blk.0, e_blk.0);
@@ -2233,7 +2244,7 @@ impl<'a, 's> Checker<'a, 's> {
                     if n_ci >= bc_len {
                         return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call: *normal });
                     }
-                    let n_blk = unsafe { body.block_calls.get_unchecked(n_ci) }.block;
+                    let n_blk = unsafe { body.block_calls.raw.get_unchecked(n_ci) }.block;
                     let n_ti = n_blk.index();
                     if n_ti >= blks_len || self.scratch.in_layout_gen[n_ti] != layout_epoch {
                         return fail(self.at_inst(inst), VerifyReason::BranchTargetInvalid { block: n_blk });
@@ -2241,14 +2252,14 @@ impl<'a, 's> Checker<'a, 's> {
                     if n_blk == entry {
                         return fail(self.at_inst(inst), VerifyReason::EntryIsTarget);
                     }
-                    if unsafe { body.blocks.get_unchecked(n_ti) }.catch {
+                    if unsafe { body.blocks.raw.get_unchecked(n_ti) }.catch {
                         return fail(self.at_inst(inst), VerifyReason::CatchTarget { block: n_blk });
                     }
                     let c_ci = cleanup.index();
                     if c_ci >= bc_len {
                         return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call: *cleanup });
                     }
-                    let c_blk = unsafe { body.block_calls.get_unchecked(c_ci) }.block;
+                    let c_blk = unsafe { body.block_calls.raw.get_unchecked(c_ci) }.block;
                     let c_ti = c_blk.index();
                     if c_ti >= blks_len || self.scratch.in_layout_gen[c_ti] != layout_epoch {
                         return fail(self.at_inst(inst), VerifyReason::BranchTargetInvalid { block: c_blk });
@@ -2263,7 +2274,7 @@ impl<'a, 's> Checker<'a, 's> {
                 }
                 InstData::Switch { table, .. } => {
                     let stamp = self.scratch.next_stamp();
-                    let Some(jt) = body.jump_tables.get(table.index()) else {
+                    let Some(jt) = body.jump_tables.get(*table) else {
                         return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call: BlockCall(table.0) });
                     };
                     self.scratch.succs[bi] = (table.0 | SWITCH_TAG, NONE_U32);
@@ -2272,7 +2283,7 @@ impl<'a, 's> Checker<'a, 's> {
                         if ci >= bc_len {
                             return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call });
                         }
-                        let target = unsafe { body.block_calls.get_unchecked(ci) }.block;
+                        let target = unsafe { body.block_calls.raw.get_unchecked(ci) }.block;
                         let ti = target.index();
                         if ti >= blks_len || self.scratch.in_layout_gen[ti] != layout_epoch {
                             return fail(self.at_inst(inst), VerifyReason::BranchTargetInvalid { block: target });
@@ -2280,7 +2291,7 @@ impl<'a, 's> Checker<'a, 's> {
                         if target == entry {
                             return fail(self.at_inst(inst), VerifyReason::EntryIsTarget);
                         }
-                        if unsafe { body.blocks.get_unchecked(ti) }.catch {
+                        if unsafe { body.blocks.raw.get_unchecked(ti) }.catch {
                             return fail(self.at_inst(inst), VerifyReason::CatchTarget { block: target });
                         }
                         if self.scratch.pred_seen_gen[ti] != stamp {
@@ -2294,7 +2305,7 @@ impl<'a, 's> Checker<'a, 's> {
                     if ci >= bc_len {
                         return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call });
                     }
-                    let target = unsafe { body.block_calls.get_unchecked(ci) }.block;
+                    let target = unsafe { body.block_calls.raw.get_unchecked(ci) }.block;
                     let ti = target.index();
                     if ti >= blks_len || self.scratch.in_layout_gen[ti] != layout_epoch {
                         return fail(self.at_inst(inst), VerifyReason::BranchTargetInvalid { block: target });
@@ -2302,7 +2313,7 @@ impl<'a, 's> Checker<'a, 's> {
                     if target == entry {
                         return fail(self.at_inst(inst), VerifyReason::EntryIsTarget);
                     }
-                    if unsafe { body.blocks.get_unchecked(ti) }.catch {
+                    if unsafe { body.blocks.raw.get_unchecked(ti) }.catch {
                         return fail(self.at_inst(inst), VerifyReason::CatchTarget { block: target });
                     }
                     if self.scratch.pred_seen_gen[ti] != stamp {
@@ -2372,16 +2383,16 @@ impl<'a, 's> Checker<'a, 's> {
                     (Some(s1), NONE_U32)
                 }
             } else {
-                let jt = unsafe { body.jump_tables.get_unchecked((s0 & !SWITCH_TAG) as usize) };
+                let jt = unsafe { body.jump_tables.raw.get_unchecked((s0 & !SWITCH_TAG) as usize) };
                 let idx = next as usize;
                 if idx < jt.cases.len() {
                     (
-                        Some(unsafe { body.block_calls.get_unchecked(jt.cases[idx].1.index()) }.block.0),
+                        Some(unsafe { body.block_calls.raw.get_unchecked(jt.cases[idx].1.index()) }.block.0),
                         next + 1,
                     )
                 } else if idx == jt.cases.len() {
                     (
-                        Some(unsafe { body.block_calls.get_unchecked(jt.default.index()) }.block.0),
+                        Some(unsafe { body.block_calls.raw.get_unchecked(jt.default.index()) }.block.0),
                         NONE_U32,
                     )
                 } else {
@@ -2554,12 +2565,12 @@ impl<'a, 's> Checker<'a, 's> {
                         None
                     }
                 } else {
-                    let jt = unsafe { body.jump_tables.get_unchecked((s0 & !SWITCH_TAG) as usize) };
+                    let jt = unsafe { body.jump_tables.raw.get_unchecked((s0 & !SWITCH_TAG) as usize) };
                     let n = next as usize;
                     if n < jt.cases.len() {
-                        Some(unsafe { body.block_calls.get_unchecked(jt.cases[n].1.index()) }.block.0)
+                        Some(unsafe { body.block_calls.raw.get_unchecked(jt.cases[n].1.index()) }.block.0)
                     } else if n == jt.cases.len() {
-                        Some(unsafe { body.block_calls.get_unchecked(jt.default.index()) }.block.0)
+                        Some(unsafe { body.block_calls.raw.get_unchecked(jt.default.index()) }.block.0)
                     } else {
                         None
                     }
@@ -2610,16 +2621,16 @@ impl<'a, 's> Checker<'a, 's> {
                     (Some(s1), NONE_U32)
                 }
             } else {
-                let jt = unsafe { body.jump_tables.get_unchecked((s0 & !SWITCH_TAG) as usize) };
+                let jt = unsafe { body.jump_tables.raw.get_unchecked((s0 & !SWITCH_TAG) as usize) };
                 let n = next as usize;
                 if n < jt.cases.len() {
                     (
-                        Some(unsafe { body.block_calls.get_unchecked(jt.cases[n].1.index()) }.block.0),
+                        Some(unsafe { body.block_calls.raw.get_unchecked(jt.cases[n].1.index()) }.block.0),
                         next + 1,
                     )
                 } else if n == jt.cases.len() {
                     (
-                        Some(unsafe { body.block_calls.get_unchecked(jt.default.index()) }.block.0),
+                        Some(unsafe { body.block_calls.raw.get_unchecked(jt.default.index()) }.block.0),
                         NONE_U32,
                     )
                 } else {
@@ -2772,8 +2783,8 @@ impl<'a, 's> Checker<'a, 's> {
     #[cold]
     #[inline(never)]
     fn check_invoke_use(&self, inst: Inst, value: Value, def_inst: Inst, ty: Type) -> Result<Type, VerifyError> {
-        if let InstData::Invoke { normal, .. } = self.body.insts[def_inst.index()] {
-            let normal_block = self.body.block_calls[normal.index()].block;
+        if let InstData::Invoke { normal, .. } = self.body.insts[def_inst] {
+            let normal_block = self.body.block_calls[normal].block;
             if def_inst == inst || (self.use_reachable && !self.dominates(normal_block, self.use_block)) {
                 return fail(self.at_inst(inst), VerifyReason::InvokeResultMisused { value });
             }
@@ -2818,7 +2829,7 @@ impl<'a, 's> Checker<'a, 's> {
                 if vi >= values_len {
                     return None;
                 }
-                let vd = unsafe { *values.get_unchecked(vi) };
+                let vd = unsafe { *values.raw.get_unchecked(vi) };
                 match vd.def {
                     ValueDef::Result(def_inst, _) => {
                         let d = def_inst.0;
@@ -2875,14 +2886,14 @@ impl<'a, 's> Checker<'a, 's> {
             };
             for cur_u32 in blk_lo..last_inst_u32 {
                 let inst = Inst(cur_u32);
-                let inst_data = unsafe { insts.get_unchecked(cur_u32 as usize) };
+                let inst_data = unsafe { insts.raw.get_unchecked(cur_u32 as usize) };
                 if !verify_non_term_fast(inst, inst_data, body, module, &use_val) {
                     failed = Some((block, (cur_u32 - blk_lo) as usize, inst));
                     break 'blocks;
                 }
             }
             let last_inst = Inst(last_inst_u32);
-            let last_data = unsafe { insts.get_unchecked(last_inst_u32 as usize) };
+            let last_data = unsafe { insts.raw.get_unchecked(last_inst_u32 as usize) };
             if !verify_term_fast(false, last_inst, last_data, entry, body, sig, module, pred_counts, &use_val) {
                 failed = Some((block, (last_inst_u32 - blk_lo) as usize, last_inst));
                 break 'blocks;
@@ -2895,7 +2906,7 @@ impl<'a, 's> Checker<'a, 's> {
             let (tin, tout) = self.scratch.dom_range[block.index()];
             self.use_tin = tin;
             self.use_tout = tout;
-            self.use_last_index = (self.body.blocks[block.index()].insts.len() - 1) as u32;
+            self.use_last_index = (self.body.blocks[block].insts.len() - 1) as u32;
             self.use_index = idx as u32;
             self.check_inst_slow(inst)?;
             return self.check_insts_slow();
@@ -2959,7 +2970,7 @@ impl<'a, 's> Checker<'a, 's> {
             let use_reachable = unsafe { *visited_gen.get_unchecked(bi) } == dfs_stamp;
             let (use_tin, use_tout) = unsafe { *dom_range.get_unchecked(bi) };
             let use_block_raw = block.0;
-            let block_insts = unsafe { body.blocks.get_unchecked(bi) }.insts.as_slice();
+            let block_insts = unsafe { body.blocks.raw.get_unchecked(bi) }.insts.as_slice();
             let last_idx = block_insts.len() - 1;
             for (idx, &inst) in block_insts[..last_idx].iter().enumerate() {
                 let use_index = idx as u32;
@@ -2968,7 +2979,7 @@ impl<'a, 's> Checker<'a, 's> {
                     if vi >= values_len {
                         return None;
                     }
-                    let vd = unsafe { *values.get_unchecked(vi) };
+                    let vd = unsafe { *values.raw.get_unchecked(vi) };
                     match vd.def {
                         ValueDef::Result(def_inst, _) => {
                             let di = def_inst.index();
@@ -2983,8 +2994,8 @@ impl<'a, 's> Checker<'a, 's> {
                                 if def_inst == cur {
                                     return None;
                                 }
-                                if use_reachable && let InstData::Invoke { normal, .. } = unsafe { insts.get_unchecked(di) } {
-                                    let nb = unsafe { body.block_calls.get_unchecked(normal.index()) }.block;
+                                if use_reachable && let InstData::Invoke { normal, .. } = unsafe { insts.raw.get_unchecked(di) } {
+                                    let nb = unsafe { body.block_calls.raw.get_unchecked(normal.index()) }.block;
                                     if nb.0 != use_block_raw {
                                         let (ta_in, ta_out) = unsafe { *dom_range.get_unchecked(nb.index()) };
                                         if ta_in > use_tin || use_tout > ta_out {
@@ -3025,7 +3036,7 @@ impl<'a, 's> Checker<'a, 's> {
                         ValueDef::Alias(_) | ValueDef::Unused => None,
                     }
                 };
-                let inst_data = unsafe { insts.get_unchecked(inst.index()) };
+                let inst_data = unsafe { insts.raw.get_unchecked(inst.index()) };
                 if !verify_non_term_fast(inst, inst_data, body, module, &use_val) {
                     failed = Some((block, idx, inst));
                     break 'blocks;
@@ -3038,7 +3049,7 @@ impl<'a, 's> Checker<'a, 's> {
                 if vi >= values_len {
                     return None;
                 }
-                let vd = unsafe { *values.get_unchecked(vi) };
+                let vd = unsafe { *values.raw.get_unchecked(vi) };
                 match vd.def {
                     ValueDef::Result(def_inst, _) => {
                         let di = def_inst.index();
@@ -3053,8 +3064,8 @@ impl<'a, 's> Checker<'a, 's> {
                             if def_inst == cur {
                                 return None;
                             }
-                            if use_reachable && let InstData::Invoke { normal, .. } = unsafe { insts.get_unchecked(di) } {
-                                let nb = unsafe { body.block_calls.get_unchecked(normal.index()) }.block;
+                            if use_reachable && let InstData::Invoke { normal, .. } = unsafe { insts.raw.get_unchecked(di) } {
+                                let nb = unsafe { body.block_calls.raw.get_unchecked(normal.index()) }.block;
                                 if nb.0 != use_block_raw {
                                     let (ta_in, ta_out) = unsafe { *dom_range.get_unchecked(nb.index()) };
                                     if ta_in > use_tin || use_tout > ta_out {
@@ -3095,7 +3106,7 @@ impl<'a, 's> Checker<'a, 's> {
                     ValueDef::Alias(_) | ValueDef::Unused => None,
                 }
             };
-            let last_data = unsafe { insts.get_unchecked(last_inst.index()) };
+            let last_data = unsafe { insts.raw.get_unchecked(last_inst.index()) };
             if !verify_term_fast(false, last_inst, last_data, entry, body, sig, module, pred_counts, &use_val) {
                 failed = Some((block, last_idx, last_inst));
                 break 'blocks;
@@ -3107,7 +3118,7 @@ impl<'a, 's> Checker<'a, 's> {
             let (tin, tout) = self.scratch.dom_range[block.index()];
             self.use_tin = tin;
             self.use_tout = tout;
-            self.use_last_index = (self.body.blocks[block.index()].insts.len() - 1) as u32;
+            self.use_last_index = (self.body.blocks[block].insts.len() - 1) as u32;
             self.use_index = idx as u32;
             self.check_inst_slow(inst)?;
             return self.check_insts_slow();
@@ -3124,7 +3135,7 @@ impl<'a, 's> Checker<'a, 's> {
             let (tin, tout) = self.scratch.dom_range[block.index()];
             self.use_tin = tin;
             self.use_tout = tout;
-            let insts = &self.body.blocks[block.index()].insts;
+            let insts = &self.body.blocks[block].insts;
             self.use_last_index = (insts.len() - 1) as u32;
             for (idx, &inst) in insts.iter().enumerate() {
                 self.use_index = idx as u32;
@@ -3142,7 +3153,7 @@ impl<'a, 's> Checker<'a, 's> {
         if idx >= body.values.len() {
             return fail(self.at_inst(inst), VerifyReason::ValueOutOfRange { value });
         }
-        let data = body.values[idx];
+        let data = body.values.raw[idx];
         match data.def {
             ValueDef::Result(def_inst, _) => {
                 if self.fast {
@@ -3229,7 +3240,7 @@ impl<'a, 's> Checker<'a, 's> {
             if value.index() >= self.body.values.len() {
                 return fail(self.at_inst(inst), VerifyReason::ValueOutOfRange { value });
             }
-            let data = self.body.values[value.index()];
+            let data = self.body.values[value];
             if data.def != ValueDef::Result(inst, index as u32) {
                 return fail(self.at_inst(inst), VerifyReason::ValueNotDefined { value });
             }
@@ -3262,7 +3273,7 @@ impl<'a, 's> Checker<'a, 's> {
             if value.index() >= self.body.values.len() {
                 return fail(self.at_inst(inst), VerifyReason::ValueOutOfRange { value });
             }
-            let data = self.body.values[value.index()];
+            let data = self.body.values[value];
             if data.def != ValueDef::Result(inst, index as u32) {
                 return fail(self.at_inst(inst), VerifyReason::ValueNotDefined { value });
             }
@@ -3285,7 +3296,7 @@ impl<'a, 's> Checker<'a, 's> {
         if self.fast && call.index() >= body.block_calls.len() {
             return fail(self.at_inst(inst), VerifyReason::BlockCallOutOfRange { call });
         }
-        let data = body.block_calls[call.index()];
+        let data = body.block_calls[call];
         if self.fast {
             if data.block.index() >= body.blocks.len() {
                 return fail(self.at_inst(inst), VerifyReason::BranchTargetInvalid { block: data.block });
@@ -3293,7 +3304,7 @@ impl<'a, 's> Checker<'a, 's> {
             if data.block == body.entry() {
                 return fail(self.at_inst(inst), VerifyReason::EntryIsTarget);
             }
-            if body.blocks[data.block.index()].catch && skip == 0 {
+            if body.blocks[data.block].catch && skip == 0 {
                 return fail(self.at_inst(inst), VerifyReason::CatchTarget { block: data.block });
             }
         }
@@ -3398,7 +3409,7 @@ impl<'a, 's> Checker<'a, 's> {
     fn check_inst_slow(&self, inst: Inst) -> Result<(), VerifyError> {
         let body = self.body;
         let location = self.at_inst(inst);
-        match body.insts[inst.index()] {
+        match body.insts[inst] {
             InstData::Iconst { ty, imm } => {
                 if !ty.is_int() && !ty.is_vector() {
                     return fail(location, VerifyReason::TypeInvalid { ty });
@@ -3488,7 +3499,7 @@ impl<'a, 's> Checker<'a, 's> {
                 self.expect_results_slow(inst, &[])
             }
             InstData::StackAddr { slot, .. } => {
-                let Some(data) = body.slots.get(slot.index()) else {
+                let Some(data) = body.slots.get(slot) else {
                     return fail(location, VerifyReason::SlotOutOfRange);
                 };
                 if data.size > STACK_SLOT_BYTES_MAX || !data.align.is_power_of_two() || data.align > ALIGN_BYTES_MAX {
@@ -3509,10 +3520,10 @@ impl<'a, 's> Checker<'a, 's> {
                 self.expect_results_slow(inst, &[Type::Ptr])
             }
             InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
-                let Some(object) = self.module.datas.get(data.index()) else {
+                let Some(object) = self.module.datas.get(data) else {
                     return fail(location, VerifyReason::DataOutOfRange { data });
                 };
-                let wants_tls = matches!(body.insts[inst.index()], InstData::TlsAddr { .. });
+                let wants_tls = matches!(body.insts[inst], InstData::TlsAddr { .. });
                 if object.tls != wants_tls {
                     return fail(location, VerifyReason::TlsMismatch { data });
                 }
@@ -3642,7 +3653,7 @@ impl<'a, 's> Checker<'a, 's> {
                     return fail(self.at_block(self.use_block), VerifyReason::TerminatorInMiddle { inst });
                 }
                 let ty = self.expect_int_slow(inst, arg)?;
-                let Some(data) = body.jump_tables.get(table.index()) else {
+                let Some(data) = body.jump_tables.get(table) else {
                     return fail(location, VerifyReason::BlockCallOutOfRange { call: BlockCall(table.0) });
                 };
                 let mut previous: Option<u128> = None;
@@ -3737,6 +3748,13 @@ impl<'a, 's> Checker<'a, 's> {
                 self.expect_type_slow(inst, arg, Type::V128)?;
                 self.expect_results_slow(inst, &[Type::I32])
             }
+            InstData::VectorReduce { op, lanes, arg } => {
+                if !op.legal(lanes) {
+                    return fail(location, VerifyReason::TypeInvalid { ty: Type::V128 });
+                }
+                self.expect_type_slow(inst, arg, Type::V128)?;
+                self.expect_results_slow(inst, &[lanes.lane()])
+            }
             InstData::Arm { op, args } => {
                 let values = body.list(args);
                 if values.len() != op.arity() {
@@ -3753,6 +3771,23 @@ impl<'a, 's> Checker<'a, 's> {
                     self.expect_type_slow(inst, *value, *ty)?;
                 }
                 self.expect_results_slow(inst, &[op.result_type()])
+            }
+            InstData::Kernel { kernel, args } => {
+                let info = kernel.info();
+                let values = body.list(args);
+                if values.len() != info.operands.len() {
+                    return fail(
+                        location,
+                        VerifyReason::ArgCount {
+                            expected: info.operands.len(),
+                            found: values.len(),
+                        },
+                    );
+                }
+                for (value, ty) in values.iter().zip(info.operands.iter()) {
+                    self.expect_type_slow(inst, *value, *ty)?;
+                }
+                self.expect_results_slow(inst, info.results)
             }
             InstData::X86 { op, imm, args } => {
                 let values = body.list(args);
@@ -3788,8 +3823,8 @@ impl<'a, 's> Checker<'a, 's> {
                 if self.fast && (normal.index() >= body.block_calls.len() || cleanup.index() >= body.block_calls.len()) {
                     return fail(location, VerifyReason::BlockCallOutOfRange { call: normal });
                 }
-                let normal_block = body.block_calls[normal.index()].block;
-                let cleanup_block = body.block_calls[cleanup.index()].block;
+                let normal_block = body.block_calls[normal].block;
+                let cleanup_block = body.block_calls[cleanup].block;
                 if normal_block == cleanup_block || (!self.fast && self.scratch.pred_counts[normal_block.index()] != 1) {
                     return fail(location, VerifyReason::InvokeNormalShared { block: normal_block });
                 }

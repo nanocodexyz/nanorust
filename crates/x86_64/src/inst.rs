@@ -1,10 +1,35 @@
 use crate::regs::{Cond, Gpr, Precision, Width, Xmm};
+use nanorust_index::Idx;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Label(pub u32);
 
+impl Idx for Label {
+    #[inline]
+    fn new(index: usize) -> Label {
+        Label(index as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Symbol(pub u32);
+
+impl Idx for Symbol {
+    #[inline]
+    fn new(index: usize) -> Symbol {
+        Symbol(index as u32)
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Scale {

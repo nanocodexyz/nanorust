@@ -112,28 +112,28 @@ fn divisors(seed: u64, bits: u32) -> Vec<u128> {
 }
 
 fn plant_div_canary(after: &mut Module, op: BinaryOp) {
-    let body = after.funcs[0].body.as_mut().expect("body");
+    let body = after.funcs.raw[0].body.as_mut().expect("body");
     if armed(Canary::SmtDivShiftOffByOne) && matches!(op, BinaryOp::Udiv | BinaryOp::Sdiv) {
         let entry = body.entry();
-        for &inst in &body.blocks[entry.index()].insts {
+        for &inst in &body.blocks[entry].insts {
             if let InstData::Binary {
                 op: BinaryOp::Ushr | BinaryOp::Sshr,
                 args,
-            } = body.insts[inst.index()]
+            } = body.insts[inst]
                 && let Some(sh) = iconst_of(body, args[1])
                 && sh > 0
             {
                 let mut target_inst = None;
-                for &i2 in &body.blocks[entry.index()].insts {
+                for &i2 in &body.blocks[entry].insts {
                     if body.inst_results(i2).contains(&body.resolve(args[1])) {
                         target_inst = Some(i2);
                         break;
                     }
                 }
                 if let Some(ti) = target_inst
-                    && let InstData::Iconst { ty, imm } = body.insts[ti.index()]
+                    && let InstData::Iconst { ty, imm } = body.insts[ti]
                 {
-                    body.insts[ti.index()] = InstData::Iconst {
+                    body.insts[ti] = InstData::Iconst {
                         ty,
                         imm: imm.wrapping_add(1),
                     };
@@ -144,9 +144,9 @@ fn plant_div_canary(after: &mut Module, op: BinaryOp) {
     }
     if armed(Canary::SmtDivRemSignFlip) && matches!(op, BinaryOp::Urem | BinaryOp::Srem) {
         let entry = body.entry();
-        for &inst in &body.blocks[entry.index()].insts {
-            if let InstData::Binary { op: BinaryOp::Isub, args } = body.insts[inst.index()] {
-                body.insts[inst.index()] = InstData::Binary { op: BinaryOp::Iadd, args };
+        for &inst in &body.blocks[entry].insts {
+            if let InstData::Binary { op: BinaryOp::Isub, args } = body.insts[inst] {
+                body.insts[inst] = InstData::Binary { op: BinaryOp::Iadd, args };
                 return;
             }
         }
@@ -188,8 +188,8 @@ pub fn check(seed: u64, bitwuzla: Option<&Path>, stats: &mut Stats) -> Result<()
 fn multiply_high(body: &Body) -> Option<(BinaryOp, Value, u128)> {
     let entry = body.entry();
     let mut found = None;
-    for inst in &body.blocks[entry.index()].insts {
-        if let InstData::Binary { op, args } = body.insts[inst.index()]
+    for inst in &body.blocks[entry].insts {
+        if let InstData::Binary { op, args } = body.insts[*inst]
             && matches!(op, BinaryOp::Umulhi | BinaryOp::Smulhi)
         {
             if found.is_some() || body.resolve(args[0]) != body.block_params(entry)[0] {

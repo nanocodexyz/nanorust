@@ -1,0 +1,49 @@
+; RUN: %nanorust-ir opt --pass fold "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+; CHECK-LABEL: "low_after_insert"
+; CHECK-NOT: _lane
+; CHECK: = iconst.v128 166020696663385964551
+; CHECK-NEXT: [[LO:v[0-9]+]] = iconst.i64 7
+; CHECK-NEXT: iadd.i64 v0, [[LO]]
+func f0 "low_after_insert" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 7
+    v2 = splat.i64x2 v1
+    v3 = iconst.i64 9
+    v4 = insert_lane.i64x2 v2, v3, 1
+    v5 = extract_lane.i64x2 v4, 0
+    v6 = iadd.i64 v0, v5
+    return v6
+}
+
+; CHECK-LABEL: "splat_lane"
+; CHECK-NOT: _lane
+; CHECK: = iconst.v128 24019931782654479773885303790343688722
+; CHECK-NEXT: = iconst.i32 303182866
+; CHECK-NEXT: [[WORD:v[0-9]+]] = iconst.i64 303182866
+; CHECK-NEXT: bxor.i64 v0, [[WORD]]
+func f1 "splat_lane" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i8 18
+    v2 = splat.i8x16 v1
+    v3 = iconst.i8 52
+    v4 = insert_lane.i8x16 v2, v3, 5
+    v5 = extract_lane.i32x4 v4, 1
+    v6 = zext.i64 v5
+    v7 = bxor.i64 v0, v6
+    return v7
+}
+
+; CHECK-LABEL: "high_half_zero"
+; CHECK: [[V:v[0-9]+]] = iconst.v128 18446744073709551615
+; CHECK: vcmpeq.i8x16 v0, [[V]]
+func f2 "high_half_zero" export default c (v128) -> (v128) {
+block0(v0: v128):
+    v1 = iconst.i64 -1
+    v2 = splat.i64x2 v1
+    v3 = iconst.i64 0
+    v4 = insert_lane.i64x2 v2, v3, 1
+    v5 = vcmpeq.i8x16 v0, v4
+    return v5
+}

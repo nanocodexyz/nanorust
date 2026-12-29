@@ -3,9 +3,9 @@ use nanorust_backend::{ObjectRelocKind, Precompiled, PrecompiledReloc, Precompil
 use nanorust_fncache::Key;
 use nanorust_ir::{
     AbiParam, ArmOp, AtomicOrdering, BinaryOp, Block, BlockCall, BlockCallData, BlockData, Body, CallConv, Callee, CastOp, Data, DataId,
-    DataInit, FloatCC, FuncId, Inst, InstData, IntCC, JumpTable, JumpTableData, Lanes, Linkage, MemFlags, OverflowOp, ParamKind, Reloc,
-    RmwOp, SigId, Signature, StackSlot, StackSlotData, SymbolRef, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VectorOp,
-    VectorShiftOp, Visibility, X86Op,
+    DataInit, FloatCC, FuncId, Inst, InstData, IntCC, JumpTable, JumpTableData, Kernel, Lanes, Linkage, MemFlags, OverflowOp, ParamKind,
+    Reloc, RmwOp, SigId, Signature, StackSlot, StackSlotData, SymbolRef, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VectorOp,
+    VectorReduceOp, VectorShiftOp, Visibility, X86Op,
 };
 
 pub struct Writer {
@@ -544,6 +544,17 @@ impl Writer {
                 self.u8(40);
                 self.callee_remapped(callee, sig_remap);
                 self.list(args);
+            }
+            InstData::Kernel { kernel, args } => {
+                self.u8(41);
+                self.uv(kernel as u64);
+                self.list(args);
+            }
+            InstData::VectorReduce { op, lanes, arg } => {
+                self.u8(42);
+                self.uv(op as u64);
+                self.uv(lanes as u64);
+                self.uv32(arg.0);
             }
         }
     }
@@ -1126,6 +1137,15 @@ impl<'a> Reader<'a> {
             40 => InstData::TailCall {
                 callee: self.callee()?,
                 args: self.list()?,
+            },
+            41 => InstData::Kernel {
+                kernel: self.named(Kernel::ALL, "kernel")?,
+                args: self.list()?,
+            },
+            42 => InstData::VectorReduce {
+                op: self.named(VectorReduceOp::ALL, "vector reduce op")?,
+                lanes: self.named(Lanes::ALL, "lanes")?,
+                arg: self.value()?,
             },
             other => return Err(format!("LTO image bad inst tag {other}")),
         })

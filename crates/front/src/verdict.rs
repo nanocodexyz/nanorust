@@ -624,7 +624,7 @@ impl VerdictEnv {
                     ih.mix_str(name);
                     ih.mix_u8(world.def_kind[item as usize] as u8);
                     ih.mix_u32(world.def_params[item as usize]);
-                    ih.mix_u8(u8::from(world.def_has_self[item as usize]));
+                    ih.mix_u8(u8::from(world.def_has_self.contains(item)));
                     hash_ty_structural(world, world.def_ty[item as usize], &mut ih, 0);
                     hash_bounds_for(world, item, &mut ih);
                     if let Some(cv) = world.const_values.get(&item) {
@@ -681,8 +681,8 @@ impl VerdictEnv {
                 return dig;
             }
             h.mix_u32(world.def_params[idx]);
-            h.mix_u8(u8::from(world.def_has_self[idx]));
-            h.mix_u8(u8::from(world.def_ctor_fn[idx]));
+            h.mix_u8(u8::from(world.def_has_self.contains(idx as u32)));
+            h.mix_u8(u8::from(world.def_ctor_fn.contains(idx as u32)));
             h.mix_u128(world.def_discr[idx]);
             hash_ty_structural(world, world.def_ty[idx], &mut h, 0);
             hash_bounds_for(world, def, &mut h);
@@ -706,7 +706,7 @@ impl VerdictEnv {
                     let vi = v as usize;
                     h.mix_str(world.name(v));
                     h.mix_u128(world.def_discr[vi]);
-                    h.mix_u8(u8::from(world.def_ctor_fn[vi]));
+                    h.mix_u8(u8::from(world.def_ctor_fn.contains(v)));
                     let vfields = &world.def_fields[vi];
                     h.mix_u32(vfields.len() as u32);
                     for vf in vfields {
@@ -800,7 +800,7 @@ pub fn compute_body_digest(world: &World, items: &Items, def: u32) -> Option<Rea
     h.mix_str(&world.path_small(def));
     h.mix_u8(world.def_kind[def as usize] as u8);
     h.mix_u32(world.def_params[def as usize]);
-    h.mix_u8(u8::from(world.def_has_self[def as usize]));
+    h.mix_u8(u8::from(world.def_has_self.contains(def)));
     h.mix_u8(u8::from(world.async_fns.contains(&def)));
     h.mix_u8(u8::from(world.overflow_checks));
     h.mix_u8(u8::from(world.unwind));
