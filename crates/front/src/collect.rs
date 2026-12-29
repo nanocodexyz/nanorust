@@ -4123,7 +4123,10 @@ pub fn eval_const_with_self(
             };
             let mut env = Vec::new();
             let mut budget = CTFE_STEPS_MAX;
-            match ctfe_expr(world, items, file, module, target, &mut env, depth + 1, &mut budget)? {
+            let prev_self = CTFE_SELF_TY.with(|c| c.replace(self_ty));
+            let result = ctfe_expr(world, items, file, module, target, &mut env, depth + 1, &mut budget);
+            CTFE_SELF_TY.with(|c| c.set(prev_self));
+            match result? {
                 CtfeCtrl::Val(v) | CtfeCtrl::Ret(v) => Some(v),
                 _ => None,
             }
@@ -6234,6 +6237,11 @@ fn ctfe_expr_with_output(
                             .iter()
                             .copied()
                             .find(|c| src.kind(*c).category() == nanorust_syntax::Category::Expr);
+                        let else_block = kids
+                            .iter()
+                            .copied()
+                            .find(|&c| src.kind(c) == N::LetElse)
+                            .and_then(|le| src.children(le).into_iter().find(|&inner| src.kind(inner) == N::Block));
                         let val = if let Some(init) = init {
                             match ctfe_expr_with_output(world, items, file, module, init, env, depth + 1, budget, &mut inferred_ty)? {
                                 CtfeCtrl::Val(v) => v,
@@ -6245,7 +6253,19 @@ fn ctfe_expr_with_output(
                         } else {
                             ConstVal::Uninit
                         };
-                        ctfe_bind_pat(&src, pat, val, explicit_ty.unwrap_or(inferred_ty), env)?;
+                        if let Some(else_block) = else_block {
+                            if !ctfe_pat_match_bind(world, items, file, module, pat, &val, env, depth + 1)? {
+                                match ctfe_expr(world, items, file, module, else_block, env, depth + 1, budget)? {
+                                    CtfeCtrl::Val(_) => return None,
+                                    other => {
+                                        env.truncate(saved);
+                                        return Some(other);
+                                    }
+                                }
+                            }
+                        } else {
+                            ctfe_bind_pat(&src, pat, val, explicit_ty.unwrap_or(inferred_ty), env)?;
+                        }
                         last = ConstVal::Tuple(Vec::new());
                     }
                     N::StmtExpr | N::StmtSemi => {
@@ -6404,11 +6424,11 @@ fn ctfe_expr_with_output(
                 }
             };
             let res = if cv {
-                ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)
+                ctfe_expr_with_output(world, items, file, module, kids[1], env, depth + 1, budget, output)
             } else {
                 env.truncate(saved);
                 if let Some(&els) = kids.get(2) {
-                    ctfe_expr(world, items, file, module, els, env, depth + 1, budget)
+                    ctfe_expr_with_output(world, items, file, module, els, env, depth + 1, budget, output)
                 } else {
                     Some(CtfeCtrl::Val(ConstVal::Tuple(Vec::new())))
                 }
@@ -7024,6 +7044,34 @@ fn ctfe_expr_with_output(
                         Some(v) => Some(CtfeCtrl::Val(ConstVal::Struct(some_def, vec![ConstVal::Int(v)]))),
                         None => Some(CtfeCtrl::Val(ConstVal::Struct(none_def, Vec::new()))),
                     }
+                }
+                "div_euclid" | "rem_euclid" if kids.len() == 2 => {
+                    let a = ctfe_as_int(world, &recv)?;
+                    let bv = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)?;
+                    let b = ctfe_as_int(world, &bv)?;
+                    let signed = int_kind.is_some_and(K::is_signed) || (int_kind.is_none() && (a as i128) < 0);
+                    let rbits = int_kind.unwrap_or(K::I64).int_bytes() * 8;
+                    let res = if signed {
+                        let sext = |v: u128| match rbits {
+                            8 => (v as i8) as i128,
+                            16 => (v as i16) as i128,
+                            32 => (v as i32) as i128,
+                            128 => v as i128,
+                            _ => (v as i64) as i128,
+                        };
+                        let (sa, sb) = (sext(a), sext(b));
+                        let r = if name == "div_euclid" {
+                            sa.checked_div_euclid(sb)?
+                        } else {
+                            sa.checked_rem_euclid(sb)?
+                        };
+                        r as u128
+                    } else if name == "div_euclid" {
+                        a.checked_div_euclid(b)?
+                    } else {
+                        a.checked_rem_euclid(b)?
+                    };
+                    Some(CtfeCtrl::Val(ConstVal::Int(res)))
                 }
                 "ilog2" if kids.len() == 1 => {
                     let a = ctfe_as_int(world, &recv)?;

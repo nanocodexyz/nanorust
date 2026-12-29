@@ -1344,6 +1344,12 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        if head_k.is_infer() && self.world.name(assoc) == "Output" && self.world.name(parent) == "SliceIndex" && zonked.len() >= 2 {
+            let tk = self.world.tys.kind(zonked[1]);
+            if tk == K::Str {
+                return Tys::STR;
+            }
+        }
         if head_k.is_infer() || head_k == K::Error {
             return ty;
         }
@@ -1438,6 +1444,26 @@ impl<'a> Cx<'a> {
 
     fn normalize_alias_fallback(&mut self, assoc: u32, parent: u32, zonked: &[Ty]) -> Option<Ty> {
         if zonked.is_empty() || parent == NONE {
+            if parent == NONE && self.world.name(assoc) == "Output" && zonked.len() >= 2 {
+                let tk = self.world.tys.kind(zonked[1]);
+                if tk == K::Str {
+                    return Some(Tys::STR);
+                } else if matches!(tk, K::Slice | K::Array) {
+                    let elem = self.world.tys.inner(zonked[1]);
+                    let ik = self.world.tys.kind(zonked[0]);
+                    if ik == K::Usize || ik == K::IntVar {
+                        return Some(elem);
+                    }
+                    if ik == K::Adt
+                        && matches!(
+                            self.world.name(self.world.tys.a(zonked[0])),
+                            "Range" | "RangeFrom" | "RangeTo" | "RangeFull" | "RangeInclusive" | "RangeToInclusive"
+                        )
+                    {
+                        return Some(self.world.tys.slice(elem));
+                    }
+                }
+            }
             return None;
         }
         let self_ty = zonked[0];
@@ -1593,6 +1619,33 @@ impl<'a> Cx<'a> {
                     {
                         return Some(self.world.tys.slice(elem));
                     }
+                }
+            }
+        }
+        if assoc_name == "Output"
+            && (parent_name == "SliceIndex"
+                || self.world.path_eq(parent, "core::slice::index::SliceIndex")
+                || self.world.path_eq(parent, "core::slice::SliceIndex"))
+            && zonked.len() >= 2
+        {
+            let idx_ty = zonked[0];
+            let target_ty = zonked[1];
+            let tk = self.world.tys.kind(target_ty);
+            let ik = self.world.tys.kind(idx_ty);
+            if tk == K::Str {
+                return Some(Tys::STR);
+            } else if matches!(tk, K::Slice | K::Array) {
+                let elem = self.world.tys.inner(target_ty);
+                if ik == K::Usize || ik == K::IntVar {
+                    return Some(elem);
+                }
+                if ik == K::Adt
+                    && matches!(
+                        self.world.name(self.world.tys.a(idx_ty)),
+                        "Range" | "RangeFrom" | "RangeTo" | "RangeFull" | "RangeInclusive" | "RangeToInclusive"
+                    )
+                {
+                    return Some(self.world.tys.slice(elem));
                 }
             }
         }
@@ -11540,6 +11593,75 @@ impl<'a> Cx<'a> {
                     }
                     self.set_res(expr, Res::FnTraitCall);
                     return Ok(output);
+                }
+            }
+            if name_text == "into"
+                && args.is_empty()
+                && turbo.is_empty()
+                && let Expect::Has(exp_ty) = expect
+                && let Some(into_trait) = self.world.path_def("core::convert::Into")
+                && let Some(into_method) = self.world.trait_method(into_trait, "into")
+                && let Some(from_trait) = self.world.path_def("core::convert::From")
+            {
+                let exp_s = self.shallow(exp_ty);
+                let recv_s = self.shallow(recv_ty);
+                let from_sym = self.world.syms.intern("from");
+                let local_from_impls: Vec<u32> = self
+                    .world
+                    .impl_self
+                    .iter()
+                    .filter(|&(_, &imp_self)| imp_self == exp_s)
+                    .filter(|&(&imp, _)| self.world.impl_trait.get(&imp).is_some_and(|(it, _)| *it == from_trait))
+                    .map(|(&imp, _)| imp)
+                    .collect();
+                for imp in local_from_impls {
+                    if let Some(&from_method) = self.world.impl_items.get(&(imp, from_sym)) {
+                        let from_sig = self.world.ext_def_ty(from_method);
+                        let from_args = self.world.tys.args_of(from_sig);
+                        if from_args.len() >= 2 {
+                            let from_input = from_args[0];
+                            let snap = self.snapshot();
+                            if self.unify(from_input, recv_s) {
+                                let generic = vec![recv_s, exp_s];
+                                let tuple = self.world.tys.tuple(&generic);
+                                self.adj_mut(receiver).derefs = derefs;
+                                self.set_res(expr, Res::Def(into_method));
+                                self.set_args(expr, tuple);
+                                return Ok(exp_s);
+                            }
+                            self.rollback(snap);
+                        }
+                    }
+                }
+                let from_hash = self.world.def_hash.get(&from_trait).copied();
+                for blanket in [false, true] {
+                    let ext_cands = self.world.trait_candidates_keyed(exp_s, "from", from_hash, blanket);
+                    for cand in ext_cands.iter() {
+                        let method = cand.method;
+                        let sig = self.world.ext_def_ty(method);
+                        if sig.is_none() {
+                            continue;
+                        }
+                        let mut generic = cand.trait_args.clone();
+                        if generic.is_empty() || generic.len() < 2 {
+                            generic = vec![recv_s, exp_s];
+                        }
+                        let msig = self.world.subst_ty(sig, &generic);
+                        let m_args = self.world.tys.args_of(msig);
+                        if m_args.len() >= 2 {
+                            let from_input = m_args[0];
+                            let snap = self.snapshot();
+                            if self.unify(from_input, recv_s) {
+                                let into_generic = vec![recv_s, exp_s];
+                                let tuple = self.world.tys.tuple(&into_generic);
+                                self.adj_mut(receiver).derefs = derefs;
+                                self.set_res(expr, Res::Def(into_method));
+                                self.set_args(expr, tuple);
+                                return Ok(exp_s);
+                            }
+                            self.rollback(snap);
+                        }
+                    }
                 }
             }
             return unsupported("method not found", expr);
