@@ -2767,6 +2767,7 @@ impl TyCx<'_> {
                             trait_def,
                             &mut ignore_bounds,
                             &mut ignore_proj,
+                            false,
                         )?;
                         if !fn_args.is_empty() {
                             pargs.push(fn_args[0]);
@@ -2826,7 +2827,17 @@ impl TyCx<'_> {
                     };
                     let mut proj_tmp = Vec::new();
                     let mut ignore_b = Vec::new();
-                    let bargs = lower_trait_bound_args(world, self, &src, last_seg, opaque_ty, trait_def, &mut ignore_b, &mut proj_tmp)?;
+                    let bargs = lower_trait_bound_args(
+                        world,
+                        self,
+                        &src,
+                        last_seg,
+                        opaque_ty,
+                        trait_def,
+                        &mut ignore_b,
+                        &mut proj_tmp,
+                        false,
+                    )?;
                     obounds.push((trait_def, bargs));
                     for (_, td, asym, eq_ty) in proj_tmp {
                         oproj.push((td, asym, eq_ty));
@@ -2843,6 +2854,12 @@ impl TyCx<'_> {
                 };
                 let index = world.def_params[self.owner as usize];
                 world.def_params[self.owner as usize] = index + 1;
+                if let Some(kinds) = std::sync::Arc::make_mut(&mut world.def_param_kinds).get_mut(&self.owner) {
+                    kinds.push(nanorust_export::schema::PARAM_TYPE);
+                    let start = world.ext.param_kinds_pool.len() as u32;
+                    world.ext.param_kinds_pool.extend_from_slice(kinds);
+                    world.ext.param_kinds_ranges.insert(self.owner, (start, kinds.len() as u16));
+                }
                 let param_ty = world.tys.param(index);
                 for child in src.children(node) {
                     if src.kind(child) != N::TraitBound || src.tok(src.lo(child)) == T::Question {
@@ -2854,7 +2871,7 @@ impl TyCx<'_> {
                     let Some((trait_def, last_seg)) = resolve_bound_trait(world, self, &src, path) else {
                         return unsupported("unresolved impl Trait bound", child);
                     };
-                    let args = lower_trait_bound_args(world, self, &src, last_seg, param_ty, trait_def, bounds, projections)?;
+                    let args = lower_trait_bound_args(world, self, &src, last_seg, param_ty, trait_def, bounds, projections, true)?;
                     bounds.push((param_ty, trait_def, args));
                 }
                 Ok(param_ty)
@@ -3321,8 +3338,17 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                                 };
                                 let mut proj_tmp = Vec::new();
                                 let mut ignore_b = Vec::new();
-                                let bargs =
-                                    lower_trait_bound_args(world, &cx, &src, last_seg, opaque_ty, trait_def, &mut ignore_b, &mut proj_tmp)?;
+                                let bargs = lower_trait_bound_args(
+                                    world,
+                                    &cx,
+                                    &src,
+                                    last_seg,
+                                    opaque_ty,
+                                    trait_def,
+                                    &mut ignore_b,
+                                    &mut proj_tmp,
+                                    false,
+                                )?;
                                 obounds.push((trait_def, bargs));
                                 for (_, td, asym, eq_ty) in proj_tmp {
                                     oproj.push((td, asym, eq_ty));
@@ -7333,12 +7359,22 @@ fn lower_trait_bound_args(
     trait_def: u32,
     extra_bounds: &mut Vec<(Ty, u32, Vec<Ty>)>,
     proj: &mut Vec<(Ty, u32, u32, Ty)>,
+    allow_apit: bool,
 ) -> R<Vec<Ty>> {
     let mut args = Vec::new();
     if let Some(generic) = seg_generic_args(src, last_seg) {
         for arg in src.children(generic) {
             if src.kind(arg).category() == nanorust_syntax::Category::Ty {
-                args.push(cx.lower_ty(world, arg)?);
+                let lowered = if allow_apit {
+                    let mut pos = TyPosition::Parameter {
+                        bounds: extra_bounds,
+                        projections: proj,
+                    };
+                    cx.lower_ty_inner(world, arg, &mut pos)?
+                } else {
+                    cx.lower_ty(world, arg)?
+                };
+                args.push(lowered);
             } else if src.kind(arg) == N::Lifetime {
                 args.push(Tys::REGION);
             } else if src.kind(arg) == N::Constraint
@@ -7351,7 +7387,15 @@ fn lower_trait_bound_args(
                     .find(|c| src.kind(*c).category() == nanorust_syntax::Category::Ty)
             {
                 let sym = world.syms.intern(src.ident(tok));
-                let eq_ty = cx.lower_ty(world, ty_node)?;
+                let eq_ty = if allow_apit {
+                    let mut pos = TyPosition::Parameter {
+                        bounds: extra_bounds,
+                        projections: proj,
+                    };
+                    cx.lower_ty_inner(world, ty_node, &mut pos)?
+                } else {
+                    cx.lower_ty(world, ty_node)?
+                };
                 proj.push((self_ty, trait_def, sym, eq_ty));
             } else if src.kind(arg) == N::Constraint
                 && !self_ty.is_none()
@@ -7366,7 +7410,7 @@ fn lower_trait_bound_args(
                             && let Some(bpath) = src.children(bchild).into_iter().find(|c| src.kind(*c) == N::Path)
                             && let Some((b_trait, b_last)) = resolve_bound_trait(world, cx, src, bpath)
                         {
-                            let b_args = lower_trait_bound_args(world, cx, src, b_last, alias_ty, b_trait, extra_bounds, proj)?;
+                            let b_args = lower_trait_bound_args(world, cx, src, b_last, alias_ty, b_trait, extra_bounds, proj, allow_apit)?;
                             extra_bounds.push((alias_ty, b_trait, b_args));
                         }
                     }
@@ -7382,7 +7426,15 @@ fn lower_trait_bound_args(
             } else if src.kind(child) == N::RetTy
                 && let Some(ret_node) = src.children(child).first().copied()
             {
-                output = cx.lower_ty(world, ret_node)?;
+                output = if allow_apit {
+                    let mut pos = TyPosition::Parameter {
+                        bounds: extra_bounds,
+                        projections: proj,
+                    };
+                    cx.lower_ty_inner(world, ret_node, &mut pos)?
+                } else {
+                    cx.lower_ty(world, ret_node)?
+                };
             }
         }
         args.push(world.tys.tuple(&inputs));
@@ -7481,7 +7533,17 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         }
         let mut local_proj = Vec::new();
         let mut local_extra_bounds = Vec::new();
-        let args = lower_trait_bound_args(world, &cx, &src, last_seg, ty, trait_def, &mut local_extra_bounds, &mut local_proj)?;
+        let args = lower_trait_bound_args(
+            world,
+            &cx,
+            &src,
+            last_seg,
+            ty,
+            trait_def,
+            &mut local_extra_bounds,
+            &mut local_proj,
+            false,
+        )?;
         let entry = std::sync::Arc::make_mut(&mut world.bounds).entry(def).or_default();
         entry.push((ty, trait_def, args.clone()));
         entry.extend(local_extra_bounds);
@@ -7835,6 +7897,7 @@ fn bridge_ext_mod(
     dep_files: &mut std::collections::BTreeMap<std::path::PathBuf, SourceFile>,
     pending_impls: &mut Vec<(u32, u32, u32)>,
     pending_consts: &mut Vec<(u32, u32, u32, u32)>,
+    pending_traits: &mut Vec<(u32, u32, u32)>,
 ) {
     let item_nodes = {
         let src = items.files[file as usize].src();
@@ -7880,6 +7943,7 @@ fn bridge_ext_mod(
                             std::sync::Arc::make_mut(&mut world.values_ns).insert((module, sym), val_def);
                         }
                         if matches!(kind, N::ItemTrait) {
+                            pending_traits.push((ext_def, file, node));
                             let trait_methods: Vec<(String, u32)> = {
                                 let src = items.files[file as usize].src();
                                 let mut out = Vec::new();
@@ -7978,7 +8042,17 @@ fn bridge_ext_mod(
             })
         };
         if has_inline {
-            bridge_ext_mod(world, items, file, node, sub_mod, dep_files, pending_impls, pending_consts);
+            bridge_ext_mod(
+                world,
+                items,
+                file,
+                node,
+                sub_mod,
+                dep_files,
+                pending_impls,
+                pending_consts,
+                pending_traits,
+            );
         } else {
             let parent_path = std::path::Path::new(&src_path);
             let loaded = parent_path.parent().and_then(|dir| {
@@ -8013,6 +8087,7 @@ fn bridge_ext_mod(
                     dep_files,
                     pending_impls,
                     pending_consts,
+                    pending_traits,
                 );
             }
         }
@@ -8038,6 +8113,7 @@ pub fn bridge_ext_crate(
     }
     let mut pending_impls: Vec<(u32, u32, u32)> = Vec::new();
     let mut pending_consts: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut pending_traits: Vec<(u32, u32, u32)> = Vec::new();
     bridge_ext_mod(
         world,
         items,
@@ -8047,7 +8123,19 @@ pub fn bridge_ext_crate(
         &mut dep_files,
         &mut pending_impls,
         &mut pending_consts,
+        &mut pending_traits,
     );
+    for (tdef, tfile, tnode) in pending_traits {
+        if world.def_node[tdef as usize] == NONE {
+            world.def_node[tdef as usize] = tnode;
+            items.def_file.insert(tdef, tfile);
+            let tparams = world.ext_param_syms(tdef);
+            items.params.insert(tdef, tparams);
+            let _ = collect_bounds(world, items, tdef, tfile);
+            world.def_node[tdef as usize] = NONE;
+            items.def_file.remove(&tdef);
+        }
+    }
     for &(def, file, module, node) in &pending_consts {
         if world.kind(def) == DefKind::Static {
             let init_name = {

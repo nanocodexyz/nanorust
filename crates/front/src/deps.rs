@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub type DynPred = (u8, u128, Vec<Ty>, Option<Ty>);
-type TraitCandKey = (u128, u32, Option<u128>, bool);
+type TraitCandKey = (u128, u32, Option<u128>, bool, u8);
 type ExtMethodEntry = (u32, Ty);
 
 type ImplRowEntry = (u16, u32, bool);
@@ -2625,19 +2625,39 @@ impl World {
             return None;
         }
         let &(rec_id, row) = self.ext.def_src.get(&def)?;
-        let Some(payload) = self.nrx_meta_payload(rec_id, row, b'c') else {
-            self.ext.ext_const_miss.insert(def);
-            return None;
-        };
-        let mut cur = NrxDec::new(payload.as_bytes());
-        let val = self.decode_nrx_const_val(rec_id, &mut cur, 0);
-        if let Some(v) = val {
-            Arc::make_mut(&mut self.const_values).insert(def, v.clone());
-            Some(v)
-        } else {
-            self.ext.ext_const_miss.insert(def);
-            None
+        if let Some(payload) = self.nrx_meta_payload(rec_id, row, b'c') {
+            let mut cur = NrxDec::new(payload.as_bytes());
+            if let Some(v) = self.decode_nrx_const_val(rec_id, &mut cur, 0) {
+                Arc::make_mut(&mut self.const_values).insert(def, v.clone());
+                return Some(v);
+            }
         }
+        if let Some((mrec_id, mc_row)) = self.ext_const_mir(def) {
+            let rec = self.ext.recs[mrec_id as usize];
+            if rec.u8(S::McKind, mc_row as usize) == schema::MC_INT {
+                let raw = rec.u128(S::McValue, mc_row as usize);
+                let cty = if self.def_ty[def as usize].is_none() {
+                    self.rec_ty(mrec_id, rec.u32(S::McTy, mc_row as usize)).unwrap_or(Ty::NONE)
+                } else {
+                    self.def_ty[def as usize]
+                };
+                let v = if cty.is_none() {
+                    crate::world::ConstVal::Int(raw)
+                } else {
+                    match self.tys.kind(cty) {
+                        K::Bool => crate::world::ConstVal::Bool(raw != 0),
+                        K::Char => crate::world::ConstVal::Char(raw as u32),
+                        K::F32 => crate::world::ConstVal::Float((f32::from_bits(raw as u32) as f64).to_bits()),
+                        K::F64 => crate::world::ConstVal::Float(raw as u64),
+                        _ => crate::world::ConstVal::Int(raw),
+                    }
+                };
+                Arc::make_mut(&mut self.const_values).insert(def, v.clone());
+                return Some(v);
+            }
+        }
+        self.ext.ext_const_miss.insert(def);
+        None
     }
 
     fn ext_param_kinds_meta(&mut self, rec_id: u16, row: u32) -> Option<Vec<u8>> {
@@ -3631,6 +3651,17 @@ impl World {
     }
 
     pub(crate) fn trait_candidates_keyed(&mut self, ty: Ty, name: &str, trait_filter: Option<u128>, blanket: bool) -> Rc<[TraitCandidate]> {
+        self.trait_candidates_for_kind(ty, name, trait_filter, blanket, schema::ASSOC_FN)
+    }
+
+    pub(crate) fn trait_candidates_for_kind(
+        &mut self,
+        ty: Ty,
+        name: &str,
+        trait_filter: Option<u128>,
+        blanket: bool,
+        assoc_kind: u8,
+    ) -> Rc<[TraitCandidate]> {
         self.sync_ext_caches();
         let simple_key = if blanket {
             if trait_filter.is_none() {
@@ -3644,7 +3675,7 @@ impl World {
             key
         };
         let name_sym = self.syms.intern(name);
-        let cache_key = (simple_key, name_sym, trait_filter, blanket);
+        let cache_key = (simple_key, name_sym, trait_filter, blanket, assoc_kind);
         if let Some(cached) = self.ext.trait_cand_cache.get(&cache_key) {
             return Rc::clone(cached);
         }
@@ -3680,12 +3711,20 @@ impl World {
             let mut item = None;
             for assoc in rec.list(rec.u32(S::ImplAssoc, row)) {
                 let assoc = assoc as usize;
-                if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
+                if rec.u8(S::AssocKind, assoc) == assoc_kind && rec.str(rec.u32(S::AssocName, assoc)) == name {
                     item = Some((rec.def_hash(rec.u32(S::AssocDef, assoc)), rec.u8(S::AssocFlags, assoc)));
                 }
             }
             let Some(trait_def) = self.def_for_hash(trait_hash) else { continue };
-            let default = if item.is_none() { self.trait_item(trait_def, name) } else { None };
+            let default = if item.is_none() {
+                if assoc_kind == schema::ASSOC_CONST {
+                    self.trait_assoc_const(trait_def, name).map(|d| (d, false))
+                } else {
+                    self.trait_item(trait_def, name)
+                }
+            } else {
+                None
+            };
             if item.is_none() && default.is_none() {
                 continue;
             }
@@ -3706,7 +3745,9 @@ impl World {
                 },
                 None => default.expect("default trait item"),
             };
-            self.def_has_self.set(method, has_self);
+            if assoc_kind == schema::ASSOC_FN {
+                self.def_has_self.set(method, has_self);
+            }
             out.push(TraitCandidate {
                 impl_rec: (rec_id, row as u32),
                 impl_def,
@@ -5326,7 +5367,12 @@ impl World {
                     break;
                 }
                 let name_owned = self.syms.str(sym).to_string();
-                let candidates = self.trait_candidates_keyed(self_ty, &name_owned, Some(trait_hash), blanket);
+                let assoc_kind = if self.kind(method) == DefKind::AssocConst {
+                    schema::ASSOC_CONST
+                } else {
+                    schema::ASSOC_FN
+                };
+                let candidates = self.trait_candidates_for_kind(self_ty, &name_owned, Some(trait_hash), blanket, assoc_kind);
                 for candidate in candidates.iter() {
                     binds.clear();
                     if !self.match_ty(candidate.self_ty, self_ty, &mut binds) {

@@ -503,6 +503,31 @@ pub fn load_dep_macros(records: &[&[u8]], library: &mut nanorust_syntax::expand:
     loaded
 }
 
+fn replace_format_args_marker(source: String) -> String {
+    let mut marker = String::with_capacity(25);
+    marker.push_str("__nanorust_");
+    marker.push_str("format_args__(");
+    if !source.contains(marker.as_str()) {
+        return source;
+    }
+    let bytes = source.as_bytes();
+    let mlen = marker.len();
+    let mut out = String::with_capacity(source.len());
+    let mut pos = 0;
+    while let Some(rel) = source[pos..].find(marker.as_str()) {
+        let idx = pos + rel;
+        if idx > 0 && bytes[idx - 1] == b'"' {
+            out.push_str(&source[pos..idx + mlen]);
+        } else {
+            out.push_str(&source[pos..idx]);
+            out.push_str("format_args!(");
+        }
+        pos = idx + mlen;
+    }
+    out.push_str(&source[pos..]);
+    out
+}
+
 pub fn expand_file_with_library(
     path: &str,
     text: &str,
@@ -538,20 +563,15 @@ pub fn expand_file_with_library(
             read: None,
         };
         match nanorust_syntax::expand::expand_with(text, &options) {
-            Ok(exp) => {
-                if exp.source.contains("__nanorust_format_args__") {
-                    exp.source.replace("__nanorust_format_args__", "format_args!")
-                } else {
-                    exp.source
-                }
-            }
+            Ok(exp) => replace_format_args_marker(exp.source),
             _ => text.to_string(),
         }
     } else {
         text.to_string()
     };
+    let debug_asserts = overflow_checks && cfg.is_none_or(|c| c.iter().any(|(k, v)| k == "debug_assertions" && v.is_none()));
     let (mut source, mut file, local_rules_after) = if has_bang || crate::macros::is_standalone_mode(&pre, cfg) {
-        let (s, f) = crate::macros::expand_with_env(&pre, path, edition, overflow_checks, cfg, menv);
+        let (s, f) = crate::macros::expand_with_env(&pre, path, edition, debug_asserts, cfg, menv);
         let lra = s != pre && s.contains("macro_rules!");
         (s, f, lra)
     } else {
@@ -579,15 +599,11 @@ pub fn expand_file_with_library(
             let Ok(exp) = nanorust_syntax::expand::expand_with(&source, &options) else {
                 break;
             };
-            let next_pre = if exp.source.contains("__nanorust_format_args__") {
-                exp.source.replace("__nanorust_format_args__", "format_args!")
-            } else {
-                exp.source
-            };
+            let next_pre = replace_format_args_marker(exp.source);
             if next_pre == source {
                 break;
             }
-            let (next_src, next_file) = crate::macros::expand_with_env(&next_pre, path, edition, overflow_checks, cfg, menv);
+            let (next_src, next_file) = crate::macros::expand_with_env(&next_pre, path, edition, debug_asserts, cfg, menv);
             source = next_src;
             file = next_file;
         }
@@ -597,7 +613,7 @@ pub fn expand_file_with_library(
             let Some(pre_nested) = expand_inline_stringify(&source) else {
                 break;
             };
-            let (next_src, next_file) = crate::macros::expand_with_env(&pre_nested, path, edition, overflow_checks, cfg, menv);
+            let (next_src, next_file) = crate::macros::expand_with_env(&pre_nested, path, edition, debug_asserts, cfg, menv);
             if next_src == source {
                 break;
             }
@@ -3340,10 +3356,22 @@ fn lower_and_finish_impl(
                             parallel_lower_fn_sigs(&mut world, &mut items, &plain_batch, worker_cap, pool_lock, impls_index.as_ref());
                         }
                     }
+                    let saved_ext_src = if !in_lazy_scope && world.def_params[def as usize] > 0 {
+                        world.load_ext_bounds_meta(def);
+                        if let Some(ks) = world.param_kinds(def) {
+                            std::sync::Arc::make_mut(&mut world.def_param_kinds).entry(def).or_insert(ks);
+                        }
+                        world.ext.def_src.remove(&def)
+                    } else {
+                        None
+                    };
                     let scratch = crate::pool::take_check_scratch();
                     let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
                     let res = if in_lazy_scope { cx.check_fn() } else { cx.check_fn_nonstrict() };
                     let (t, s) = cx.into_parts();
+                    if let Some(src_entry) = saved_ext_src {
+                        world.ext.def_src.insert(def, src_entry);
+                    }
                     crate::pool::put_check_scratch(s);
                     match res {
                         Ok(()) => {
@@ -3546,9 +3574,21 @@ fn lower_and_finish_impl(
                 let mut scratch = crate::pool::take_check_scratch();
                 for def in need_check {
                     let in_lazy_scope = lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.is_ext_origin(def)));
+                    let saved_ext_src = if !in_lazy_scope && world.def_params[def as usize] > 0 {
+                        world.load_ext_bounds_meta(def);
+                        if let Some(ks) = world.param_kinds(def) {
+                            std::sync::Arc::make_mut(&mut world.def_param_kinds).entry(def).or_insert(ks);
+                        }
+                        world.ext.def_src.remove(&def)
+                    } else {
+                        None
+                    };
                     let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
                     let res = if in_lazy_scope { cx.check_fn() } else { cx.check_fn_nonstrict() };
                     let (t, s) = cx.into_parts();
+                    if let Some(src_entry) = saved_ext_src {
+                        world.ext.def_src.insert(def, src_entry);
+                    }
                     scratch = s;
                     match res {
                         Ok(()) => {
@@ -3621,9 +3661,21 @@ fn lower_and_finish_impl(
                         let job_idx = lc_order[pos].0;
                         let def = need_check[job_idx];
                         let c0 = st.world.closures.len() as u32;
+                        let saved_ext_src = if st.world.def_params[def as usize] > 0 {
+                            st.world.load_ext_bounds_meta(def);
+                            if let Some(ks) = st.world.param_kinds(def) {
+                                std::sync::Arc::make_mut(&mut st.world.def_param_kinds).entry(def).or_insert(ks);
+                            }
+                            st.world.ext.def_src.remove(&def)
+                        } else {
+                            None
+                        };
                         let mut cx = Cx::new_with_scratch(&mut st.world, &items, def, scratch);
                         let res = cx.check_fn_nonstrict();
                         let (t, s) = cx.into_parts();
+                        if let Some(src_entry) = saved_ext_src {
+                            st.world.ext.def_src.insert(def, src_entry);
+                        }
                         scratch = s;
                         let c1 = st.world.closures.len() as u32;
                         out.jobs.push((job_idx, def, c0, c1, res.map(|()| t)));
@@ -3785,10 +3837,22 @@ fn lower_and_finish_impl(
                         }
                         Err(_) => {
                             let in_lazy_scope = lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.is_ext_origin(def)));
+                            let saved_ext_src = if !in_lazy_scope && world.def_params[def as usize] > 0 {
+                                world.load_ext_bounds_meta(def);
+                                if let Some(ks) = world.param_kinds(def) {
+                                    std::sync::Arc::make_mut(&mut world.def_param_kinds).entry(def).or_insert(ks);
+                                }
+                                world.ext.def_src.remove(&def)
+                            } else {
+                                None
+                            };
                             let scratch = crate::pool::take_check_scratch();
                             let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
                             let retry = if in_lazy_scope { cx.check_fn() } else { cx.check_fn_nonstrict() };
                             let (t, s) = cx.into_parts();
+                            if let Some(src_entry) = saved_ext_src {
+                                world.ext.def_src.insert(def, src_entry);
+                            }
                             crate::pool::put_check_scratch(s);
                             match retry {
                                 Ok(()) => {
@@ -9346,7 +9410,185 @@ fn export_const_val(world: &mut World, builder: &mut ExportBuilder, ety: u32, ty
             builder.push_u128(ExportSection::McValue, 0);
             Some(mc_row)
         }
+        ConstVal::Struct(..) | ConstVal::Tuple(..) | ConstVal::Array(..) => {
+            let lid = crate::layout::layout(world, ty).ok()?;
+            let size = world.layouts[lid as usize].size as usize;
+            let align = world.layouts[lid as usize].align;
+            if size == 0 {
+                builder.push_u8(ExportSection::McKind, schema::MC_ZERO_SIZED);
+                builder.push_u32(ExportSection::McTy, ety);
+                builder.push_u32(ExportSection::McA, 0);
+                builder.push_u32(ExportSection::McB, 0);
+                builder.push_u128(ExportSection::McValue, 0);
+                return Some(mc_row);
+            }
+            let mut buf = vec![0u8; size];
+            if !serialize_const_val_bytes(world, val, ty, &mut buf, 0) {
+                return None;
+            }
+            let ga = export_global_bytes(builder, &buf, align);
+            builder.push_u8(ExportSection::McKind, schema::MC_INDIRECT);
+            builder.push_u32(ExportSection::McTy, ety);
+            builder.push_u32(ExportSection::McA, ga);
+            builder.push_u32(ExportSection::McB, 0);
+            builder.push_u128(ExportSection::McValue, 0);
+            Some(mc_row)
+        }
         _ => None,
+    }
+}
+
+fn serialize_const_val_bytes(world: &mut World, val: &crate::world::ConstVal, ty: Ty, buf: &mut [u8], base_off: usize) -> bool {
+    use crate::world::ConstVal;
+    let ty = world.normalize_deep(ty);
+    let kind = world.tys.kind(ty);
+    if kind == K::Adt {
+        let adt = world.tys.a(ty);
+        let name = world.name(adt);
+        if matches!(name, "UnsafeCell" | "Cell" | "ManuallyDrop" | "MaybeUninit")
+            && !world.tys.args_of(ty).is_empty()
+            && !matches!(val, ConstVal::Struct(d, _) if *d == adt)
+        {
+            let inner = world.tys.arg(ty, 0);
+            return serialize_const_val_bytes(world, val, inner, buf, base_off);
+        }
+    }
+    let Ok(lid) = crate::layout::layout(world, ty) else {
+        return false;
+    };
+    let lay = world.layouts[lid as usize].clone();
+    let size = lay.size as usize;
+    if base_off + size > buf.len() {
+        return false;
+    }
+    if size == 0 {
+        return true;
+    }
+    match val {
+        ConstVal::Int(v) => {
+            let le = v.to_le_bytes();
+            let take = size.min(16);
+            buf[base_off..base_off + take].copy_from_slice(&le[..take]);
+            true
+        }
+        ConstVal::Bool(b) => {
+            buf[base_off] = u8::from(*b);
+            true
+        }
+        ConstVal::Char(c) if size == 4 => {
+            buf[base_off..base_off + 4].copy_from_slice(&c.to_le_bytes());
+            true
+        }
+        ConstVal::Float(bits) => {
+            if kind == K::F32 && size == 4 {
+                buf[base_off..base_off + 4].copy_from_slice(&(f64::from_bits(*bits) as f32).to_bits().to_le_bytes());
+                true
+            } else if size == 8 {
+                buf[base_off..base_off + 8].copy_from_slice(&bits.to_le_bytes());
+                true
+            } else {
+                false
+            }
+        }
+        ConstVal::RawBytes(raw) if raw.len() == size => {
+            buf[base_off..base_off + size].copy_from_slice(raw);
+            true
+        }
+        ConstVal::Array(elems) => {
+            if kind != K::Array || elems.len() != world.tys.b(ty) as usize {
+                return false;
+            }
+            let elem_ty = world.tys.inner(ty);
+            let Ok(elid) = crate::layout::layout(world, elem_ty) else {
+                return false;
+            };
+            let stride = world.layouts[elid as usize].size as usize;
+            for (i, elem) in elems.iter().enumerate() {
+                if !serialize_const_val_bytes(world, elem, elem_ty, buf, base_off + i * stride) {
+                    return false;
+                }
+            }
+            true
+        }
+        ConstVal::Tuple(elems) => {
+            if kind != K::Tuple {
+                return false;
+            }
+            let elem_tys = world.tys.args_small(ty);
+            if elems.len() != elem_tys.len() || lay.offsets.len() < elems.len() {
+                return false;
+            }
+            for (i, (elem, elem_ty)) in elems.iter().zip(elem_tys).enumerate() {
+                if !serialize_const_val_bytes(world, elem, elem_ty, buf, base_off + lay.offsets[i] as usize) {
+                    return false;
+                }
+            }
+            true
+        }
+        ConstVal::Struct(def, fields) => {
+            if kind != K::Adt {
+                return false;
+            }
+            let adt = world.tys.a(ty);
+            world.load_adt(adt);
+            let adt_args = world.tys.args_of(ty).to_vec();
+            let variant = if world.kind(*def) == DefKind::Variant { *def } else { NONE };
+            let (field_defs, offsets) = if variant != NONE {
+                let Some(&vid) = lay.variants.iter().find(|&&id| world.layouts[id as usize].variant == variant) else {
+                    return false;
+                };
+                (
+                    world.def_fields[variant as usize].clone(),
+                    world.layouts[vid as usize].offsets.clone(),
+                )
+            } else {
+                (world.def_fields[adt as usize].clone(), lay.offsets.clone())
+            };
+            if fields.len() != field_defs.len() || offsets.len() < fields.len() {
+                return false;
+            }
+            for (i, (fval, fdef)) in fields.iter().zip(field_defs).enumerate() {
+                let fty = if adt_args.is_empty() {
+                    fdef.ty
+                } else {
+                    world.subst_ty(fdef.ty, &adt_args)
+                };
+                if !serialize_const_val_bytes(world, fval, fty, buf, base_off + offsets[i] as usize) {
+                    return false;
+                }
+            }
+            if variant != NONE
+                && let Some((tag, tag_offset, encoding)) = lay.tag
+            {
+                let index = world.def_variants[adt as usize].iter().position(|&v| v == variant).unwrap_or(0) as u32;
+                let tag_val = match encoding {
+                    Encoding::Direct => Some(world.def_discr[variant as usize]),
+                    Encoding::Niche {
+                        untagged,
+                        lo,
+                        hi: _,
+                        start,
+                    } => {
+                        if index == untagged {
+                            None
+                        } else {
+                            Some(start.wrapping_add((index - lo) as u128))
+                        }
+                    }
+                };
+                if let Some(tv) = tag_val {
+                    let sz = tag.prim.bytes() as usize;
+                    let t_off = base_off + tag_offset as usize;
+                    if t_off + sz > buf.len() {
+                        return false;
+                    }
+                    let le = tv.to_le_bytes();
+                    buf[t_off..t_off + sz].copy_from_slice(&le[..sz]);
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -14946,6 +15188,44 @@ fn ensure_sysroot_rustc_layout(world: &mut World, raw_ty: Ty) -> Option<u32> {
                     world.set_layout_id(raw_ty, id);
                 }
                 return Some(id);
+            }
+        }
+        if path.ends_with("thread::builder::Builder") {
+            world.load_adt(def);
+            let fields = world.def_fields[def as usize].clone();
+            if fields.len() == 3 {
+                let mut offsets = vec![0u64; 3];
+                let mut matched = true;
+                for (idx, f) in fields.iter().enumerate() {
+                    offsets[idx] = match world.syms.str(f.name) {
+                        "stack_size" => 0,
+                        "name" => 16,
+                        "no_hooks" => 40,
+                        _ => {
+                            matched = false;
+                            break;
+                        }
+                    };
+                }
+                if matched {
+                    let lay = Layout {
+                        size: 48,
+                        align: 8,
+                        repr: Repr::Memory,
+                        offsets,
+                        variant: NONE,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let id = world.layouts.len() as u32;
+                    world.layouts.push(std::sync::Arc::new(lay));
+                    world.set_layout_id(ty, id);
+                    if raw_ty != ty {
+                        world.set_layout_id(raw_ty, id);
+                    }
+                    return Some(id);
+                }
             }
         }
         if path.ends_with("process::unix::common::Command") {

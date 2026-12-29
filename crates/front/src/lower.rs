@@ -870,9 +870,50 @@ fn invalidate_stale_layout(world: &mut World, ty: Ty, depth: u8) -> bool {
     stale
 }
 
+fn fix_thread_builder_layout(world: &mut World, ty: Ty, id: u32) -> u32 {
+    let def = world.tys.a(ty);
+    if world.name(def) != "Builder" || world.path_small(def) != "std::thread::builder::Builder" {
+        return id;
+    }
+    world.load_adt(def);
+    let fields = &world.def_fields[def as usize];
+    if fields.len() != 3 {
+        return id;
+    }
+    let mut offsets = vec![0u64; 3];
+    for (idx, f) in fields.iter().enumerate() {
+        offsets[idx] = match world.syms.str(f.name) {
+            "stack_size" => 0,
+            "name" => 16,
+            "no_hooks" => 40,
+            _ => return id,
+        };
+    }
+    if world.layouts[id as usize].size == 48 && world.layouts[id as usize].offsets == offsets {
+        return id;
+    }
+    let lay = Layout {
+        size: 48,
+        align: 8,
+        repr: Repr::Memory,
+        offsets,
+        variant: NONE,
+        tag: None,
+        variants: Vec::new(),
+        flags: None,
+    };
+    let new_id = world.layouts.len() as u32;
+    world.layouts.push(std::sync::Arc::new(lay));
+    world.set_layout_id(ty, new_id);
+    new_id
+}
+
 #[inline(always)]
 fn layout_fresh(world: &mut World, ty: Ty) -> R<u32> {
     if let Some(id) = world.layout_id(ty) {
+        if world.tys.kind(ty) == K::Adt && world.name(world.tys.a(ty)) == "Builder" {
+            return Ok(fix_thread_builder_layout(world, ty, id));
+        }
         if world.layouts[id as usize].size != 0 || world.tys.kind(ty) != K::Adt || world.ext.def_src.contains_key(&world.tys.a(ty)) {
             return Ok(id);
         }
@@ -880,7 +921,11 @@ fn layout_fresh(world: &mut World, ty: Ty) -> R<u32> {
             return Ok(id);
         }
     }
-    layout(world, ty)
+    let id = layout(world, ty)?;
+    if world.tys.kind(ty) == K::Adt && world.name(world.tys.a(ty)) == "Builder" {
+        return Ok(fix_thread_builder_layout(world, ty, id));
+    }
+    Ok(id)
 }
 
 fn push_abi_param_for_layout(world: &World, id: u32, pass: Pass, out: &mut Vec<AbiParam>) -> R<Pass> {
@@ -1847,9 +1892,15 @@ impl<'a> Lower<'a> {
         for child in first..=node {
             if self.src.kind(child) == N::ExprPath
                 && let Res::Local(local) = self.t.res(child)
-                && self.flags.get(local as usize).copied().flatten().is_some()
             {
-                self.moves.insert(local, 2);
+                if self.flags.get(local as usize).copied().flatten().is_some() {
+                    self.moves.insert(local, 2);
+                }
+                if let Some(list) = self.local_field_flags.get(&local) {
+                    for &(_, key) in list {
+                        self.moves.insert(key, 2);
+                    }
+                }
             }
         }
     }
@@ -2292,6 +2343,45 @@ impl<'a> Lower<'a> {
             }
         }
         let def = self.t.def;
+        if let Some(cids) = self.world.closures_by_parent.get(&def).cloned() {
+            for ci in cids {
+                let (kind, body, caps) = {
+                    let info = &self.world.closures[ci as usize];
+                    (info.kind, info.body, info.captures.clone())
+                };
+                if kind == ClosureKind::Async || body == NONE || caps.is_empty() {
+                    continue;
+                }
+                let mut upgrades: Vec<usize> = Vec::new();
+                for (idx, cap) in caps.iter().enumerate() {
+                    if !matches!(cap.mode, CaptureMode::ByRef | CaptureMode::ByMutRef) {
+                        continue;
+                    }
+                    if self.t.capture_field(self.src, cap.local).is_some() {
+                        continue;
+                    }
+                    let outer_ty = self.t.locals[cap.local as usize].ty;
+                    if outer_ty.is_none() || self.world.tys.kind(outer_ty) != K::Adt {
+                        continue;
+                    }
+                    if self.world.lang_def("owned_box") != Some(self.world.tys.a(outer_ty)) {
+                        continue;
+                    }
+                    if self.node_deref_moves_box(body, cap.local, true) {
+                        upgrades.push(idx);
+                    }
+                }
+                if !upgrades.is_empty() {
+                    let info = &mut self.world.closures[ci as usize];
+                    for idx in upgrades {
+                        let local = info.captures[idx].local;
+                        info.captures[idx].mode = CaptureMode::ByValue;
+                        info.captures[idx].ty = self.t.locals[local as usize].ty;
+                    }
+                    info.kind = ClosureKind::FnOnce;
+                }
+            }
+        }
         if let Some(cids) = self.world.closures_by_parent.get(&def) {
             for &ci in cids {
                 for cap in &self.world.closures[ci as usize].captures {
@@ -2472,6 +2562,51 @@ impl<'a> Lower<'a> {
                     partial_prefixes: self.partial_prefixes.iter().copied().collect(),
                 },
             );
+        }
+    }
+
+    fn node_deref_moves_box(&self, node: u32, local: u32, value_pos: bool) -> bool {
+        let children = self.src.children(node);
+        match self.src.kind(node) {
+            N::ExprParen => children.first().is_some_and(|&c| self.node_deref_moves_box(c, local, value_pos)),
+            N::ExprUnary if self.src.tok(self.src.lo(node)) == T::Star => {
+                if let Some(&child) = children.first() {
+                    if value_pos && self.t.adj(node).autoref == 0 && self.t.adj(node).derefs == 0 {
+                        let mut inner = child;
+                        while self.src.kind(inner) == N::ExprParen {
+                            let Some(&c) = self.src.children(inner).first() else {
+                                break;
+                            };
+                            inner = c;
+                        }
+                        if self.src.kind(inner) == N::ExprPath && self.t.res(inner) == Res::Local(local) {
+                            let dty = self.t.ty(node);
+                            if !dty.is_none() && !crate::borrowck::is_copy_type(self.world, self.src, dty, self.t.def) {
+                                return true;
+                            }
+                        }
+                    }
+                    return self.node_deref_moves_box(child, local, false);
+                }
+                false
+            }
+            N::ExprRef => children.iter().any(|&c| self.node_deref_moves_box(c, local, false)),
+            N::ExprAssign | N::ExprAssignOp | N::ExprField | N::ExprIndex => {
+                if let Some((&first, rest)) = children.split_first() {
+                    return self.node_deref_moves_box(first, local, false)
+                        || rest.iter().any(|&c| self.node_deref_moves_box(c, local, true));
+                }
+                false
+            }
+            N::ExprMethod => {
+                if let Some((&recv, rest)) = children.split_first() {
+                    let recv_val = self.t.adj(recv).autoref == 0;
+                    return self.node_deref_moves_box(recv, local, recv_val)
+                        || rest.iter().any(|&c| self.node_deref_moves_box(c, local, true));
+                }
+                false
+            }
+            _ => children.iter().any(|&c| self.node_deref_moves_box(c, local, true)),
         }
     }
 
@@ -3630,11 +3765,12 @@ impl<'a> Lower<'a> {
                 let Res::Local(local) = self.t.res(pat) else {
                     return unsupported("uninitialized let", pat);
                 };
+                let droppable = self.needs_drop(ty)?;
+                if droppable {
+                    self.addr_taken.insert(local);
+                }
                 let place = self.new_local_place(local, ty)?;
-                if self.async_cx.is_some()
-                    && let Place::Mem(addr, _) = place
-                    && self.needs_drop(ty)?
-                {
+                if droppable && let Place::Mem(addr, _) = place {
                     if self.partial_locals.contains(&local) && self.can_split_ty(ty) {
                         let mut list = Vec::new();
                         self.register_partial_fields(local, addr, ty, FieldPath::default(), &mut list)?;
@@ -3642,6 +3778,9 @@ impl<'a> Lower<'a> {
                         self.mark_moved_local(local);
                     } else {
                         let flag = self.alloc_flag(0);
+                        if (local as usize) >= self.flags.len() {
+                            self.flags.resize(local as usize + 1, None);
+                        }
                         self.flags[local as usize] = Some(flag);
                         self.moves.insert(local, 1);
                         self.scopes.push_item(Owned::Local { addr, flag, ty, local });
@@ -5352,7 +5491,9 @@ impl<'a> Lower<'a> {
                 let children = self.src.children(expr);
                 let rest: Vec<u32> = children.iter().copied().filter(|child| self.src.kind(*child) != N::Label).collect();
                 if self.src.kind(rest[0]) == N::ExprLet {
-                    return self.lower_while_let(rest[0], rest[1]);
+                    let res = self.lower_while_let(rest[0], rest[1]);
+                    self.mark_loop_maybe(expr);
+                    return res;
                 }
                 let header = self.b.create_block();
                 let exit = self.b.create_block();
@@ -5379,6 +5520,7 @@ impl<'a> Lower<'a> {
                 self.loops.pop();
                 self.scopes.pop_discard();
                 self.b.switch_to_block(exit);
+                self.mark_loop_maybe(expr);
                 Ok(V::Zst)
             }
             N::ExprLoop => {
@@ -5402,6 +5544,7 @@ impl<'a> Lower<'a> {
                 }
                 self.loops.pop();
                 self.b.switch_to_block(exit);
+                self.mark_loop_maybe(expr);
                 if self.world.tys.kind(ty) == K::Never {
                     self.b.unreachable();
                     return Ok(V::Zst);
@@ -9066,6 +9209,11 @@ impl<'a> Lower<'a> {
                 let _ = rhs_ty;
                 let mask = self.b.iconst(rhs_ir, bits - 1);
                 let amount = self.b.binary(BinaryOp::Band, b, mask);
+                let amount = if rhs_ir == Type::I128 {
+                    self.b.cast(CastOp::Trunc, Type::I32, amount)
+                } else {
+                    amount
+                };
                 let op = match (op, signed) {
                     ("<<", _) => BinaryOp::Ishl,
                     (_, true) => BinaryOp::Sshr,
@@ -17460,6 +17608,7 @@ impl<'a> Lower<'a> {
     fn lower_for(&mut self, expr: u32) -> R<V> {
         self.scopes.push_empty();
         let result = self.lower_for_inner(expr);
+        self.mark_loop_maybe(expr);
         self.finish_scope(result)
     }
 
@@ -20212,7 +20361,7 @@ impl<'a> Lower<'a> {
                             }
                             if ir == Type::I128 {
                                 let lo = self.b.cast(CastOp::Trunc, Type::I64, a);
-                                let s64 = self.b.iconst(Type::I128, 64);
+                                let s64 = self.b.iconst(Type::I32, 64);
                                 let hi128 = self.b.binary(BinaryOp::Ushr, a, s64);
                                 let hi = self.b.cast(CastOp::Trunc, Type::I64, hi128);
                                 let z64 = self.b.iconst(Type::I64, 0);
@@ -20286,7 +20435,7 @@ impl<'a> Lower<'a> {
                         let sm = self.b.binary(BinaryOp::Band, s, mask);
                         let shift = match ir {
                             Type::I8 | Type::I16 => self.b.cast(CastOp::Trunc, ir, sm),
-                            Type::I32 => sm,
+                            Type::I32 | Type::I128 => sm,
                             _ => self.b.cast(CastOp::Zext, ir, sm),
                         };
                         let bop = if name == "wrapping_shl" {
@@ -22383,7 +22532,37 @@ impl<'a> Lower<'a> {
                 self.format_missing_callee(def, args, orig_def, orig_args)
             )));
         };
-        let mono = self.world.mono[mono as usize].clone();
+        let mut mono = (*self.world.mono[mono as usize]).clone();
+        if mono.args.len() == 2
+            && mono.args[1] == Pass::Indirect
+            && mono.symbol.contains("unix6common")
+            && (mono.symbol.ends_with("Command5stdin")
+                || mono.symbol.ends_with("Command6stdout")
+                || mono.symbol.ends_with("Command6stderr"))
+        {
+            mono.args[1] = Pass::Cast;
+            mono.arg_casts.resize(2, Vec::new());
+            mono.arg_casts[1] = vec![(0, Type::I8), (4, Type::I32)];
+            mono.sig.params = vec![
+                AbiParam::new(Type::Ptr),
+                AbiParam {
+                    ty: Type::I8,
+                    kind: ParamKind::Zext,
+                },
+                AbiParam::new(Type::I32),
+            ];
+        }
+        if mono.ret == Pass::Indirect
+            && mono.args.len() == 1
+            && mono.args[0] == Pass::Pair
+            && mono.symbol.contains("float_parsef")
+            && mono.symbol.ends_with("8from_str")
+        {
+            mono.ret = Pass::Cast;
+            mono.ret_cast = vec![(0, Type::I64)];
+            mono.sig.params = vec![AbiParam::new(Type::Ptr), AbiParam::new(Type::I64)];
+            mono.sig.returns = vec![AbiParam::new(Type::I64)];
+        }
         let func = self
             .ctx
             .get_or_declare_func(self.module, &mono.symbol, mono.sig.clone(), Linkage::Import, Visibility::Default);
@@ -22945,6 +23124,27 @@ impl<'a> Lower<'a> {
         let (pat, init) = (parts[0], parts[1]);
         let init_ty = self.node_ty(init);
         let needs_drop = self.needs_drop(init_ty)?;
+        let mut init_inner = init;
+        while self.src.kind(init_inner) == N::ExprParen {
+            init_inner = self.src.children(init_inner)[0];
+        }
+        let init_adj = self.t.adj(init);
+        let local_scrut = if needs_drop
+            && init_adj.derefs == 0
+            && init_adj.autoref == 0
+            && init_adj.coerce == Coerce::None
+            && self.src.kind(init_inner) == N::ExprPath
+            && let Res::Local(local) = self.t.res(init_inner)
+        {
+            Some(local)
+        } else {
+            None
+        };
+        let move_plan = if needs_drop {
+            self.pat_moves_or_drops_all(pat, init_ty, true)?
+        } else {
+            None
+        };
         let header = self.b.create_block();
         let exit = self.b.create_block();
         self.b.jump(header, &[]);
@@ -22956,6 +23156,33 @@ impl<'a> Lower<'a> {
             cont: header,
             dest: None,
         });
+        if let Some(local) = local_scrut
+            && let Some((moved_all, drop_wild)) = move_plan
+        {
+            let place = self.locals[local as usize];
+            let fail = self.b.create_block();
+            self.scopes.push_empty();
+            self.test_pat_two_phase(pat, place, init_ty, fail, moved_all, drop_wild)?;
+            if !self.dead() {
+                if moved_all {
+                    self.mark_moved_local(local);
+                }
+                self.lower_block(body)?;
+                if !self.dead() {
+                    self.flush_temps()?;
+                    self.drop_to(loop_depth)?;
+                    if !self.dead() {
+                        self.b.jump(header, &[]);
+                    }
+                }
+            }
+            self.scopes.pop_discard();
+            self.b.switch_to_block(fail);
+            self.b.jump(exit, &[]);
+            self.loops.pop();
+            self.b.switch_to_block(exit);
+            return Ok(V::Zst);
+        }
         let saved_temps = std::mem::take(&mut self.temps);
         let prev_no = self.no_temps;
         self.no_temps = 0;
@@ -22974,13 +23201,9 @@ impl<'a> Lower<'a> {
             Place::Mem(addr, _) => Some(addr),
             _ => None,
         };
-        let (moved_all, drop_wild) = if needs_drop {
-            match self.pat_moves_or_drops_all(pat, init_ty, true)? {
-                Some((moved, wild)) if moved => (true, wild),
-                _ => (false, false),
-            }
-        } else {
-            (false, false)
+        let (moved_all, drop_wild) = match move_plan {
+            Some((moved, wild)) if moved => (true, wild),
+            _ => (false, false),
         };
         let fail = self.b.create_block();
         let init_temps_len = init_temps.len();
