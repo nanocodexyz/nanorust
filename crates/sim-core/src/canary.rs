@@ -193,6 +193,7 @@ pub enum Canary {
     ScriptRootsDropHome,
     MeetTwoLiveHolders,
     MeetLeaseNeverExpires,
+    MeetRenewRecreatesLease,
     MeetRecompilesUploaded,
     MeetReleasesBeforeUpload,
     MeetWaitsUnbounded,
@@ -556,6 +557,7 @@ impl Canary {
         Canary::ScriptRootsDropHome,
         Canary::MeetTwoLiveHolders,
         Canary::MeetLeaseNeverExpires,
+        Canary::MeetRenewRecreatesLease,
         Canary::MeetRecompilesUploaded,
         Canary::MeetReleasesBeforeUpload,
         Canary::MeetWaitsUnbounded,
@@ -876,6 +878,7 @@ impl Canary {
             Canary::ScriptRootsDropHome => "script-roots-drop-home",
             Canary::MeetTwoLiveHolders => "meet-two-live-holders",
             Canary::MeetLeaseNeverExpires => "meet-lease-never-expires",
+            Canary::MeetRenewRecreatesLease => "meet-renew-recreates-lease",
             Canary::MeetRecompilesUploaded => "meet-recompiles-uploaded",
             Canary::MeetReleasesBeforeUpload => "meet-releases-before-upload",
             Canary::MeetWaitsUnbounded => "meet-waits-unbounded",
@@ -1269,6 +1272,7 @@ impl Canary {
             | Canary::NodeExitDropsForwards
             | Canary::MeetTwoLiveHolders
             | Canary::MeetLeaseNeverExpires
+            | Canary::MeetRenewRecreatesLease
             | Canary::MeetRecompilesUploaded
             | Canary::MeetReleasesBeforeUpload
             | Canary::MeetWaitsUnbounded

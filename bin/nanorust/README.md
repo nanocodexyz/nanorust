@@ -12,3 +12,7 @@ Pure-native Rust compiler driver with zero `rustc`, zero `cargo`, and zero LLVM 
 - `nanorust doctor` — check native tools and content-addressed store
 - `nanorust setup` — install `nanorust` and sibling native tools into `~/.nanorust/bin`
 - `nanorust store <stats|gc|verify|serve|push|warm>` — manage and serve the content-addressed store
+
+## Store leases
+
+Only a claim can create a build lease in the store server. A renewal returns `lost` (410) unless the same holder still has a live lease.

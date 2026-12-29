@@ -10,6 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const HASH_STACK_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const FICLONE: u64 = 0x4004_9409;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -210,6 +217,74 @@ pub fn hash_blob_file(path: &Path) -> io::Result<(Digest, u64)> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn try_reflink(source: &fs::File, src_dev: u64, destination: &fs::File) -> bool {
+    use std::cell::{Cell, LazyCell};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    thread_local! {
+        static UNSUPPORTED: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    }
+    let dst_dev = LazyCell::new(|| destination.metadata().ok().map(|meta| meta.dev()));
+    if let Some((src, dst)) = UNSUPPORTED.get()
+        && src == src_dev
+        && *dst_dev == Some(dst)
+    {
+        return false;
+    }
+    if unsafe { ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
+        return true;
+    }
+    if matches!(io::Error::last_os_error().raw_os_error(), Some(95 | 18 | 22))
+        && let Some(dst) = *dst_dev
+    {
+        UNSUPPORTED.set(Some((src_dev, dst)));
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn copy_blob_atomic(source: &mut fs::File, destination: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = source.metadata()?;
+    let parent = destination.parent().expect("restore target has a parent");
+    let (temporary, mut dst_file) = create_temp_file(parent, "restore", 0o644)?;
+    let result = (|| {
+        let len = if try_reflink(source, meta.dev(), &dst_file) {
+            meta.len()
+        } else {
+            io::copy(source, &mut dst_file)?
+        };
+        dst_file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        drop(dst_file);
+        fs::rename(&temporary, destination)?;
+        Ok(len)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy_blob_atomic(source: &mut fs::File, destination: &Path) -> io::Result<u64> {
+    let parent = destination.parent().expect("restore target has a parent");
+    let (temporary, mut dst_file) = create_temp_file(parent, "restore", 0o644)?;
+    let result = (|| {
+        let len = io::copy(source, &mut dst_file)?;
+        dst_file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        drop(dst_file);
+        fs::rename(&temporary, destination)?;
+        Ok(len)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
 fn materialize_blob_file(source: &Path, destination: &Path) -> io::Result<u64> {
     let mut file = fs::File::open(source)?;
     if file_starts_with_lz4(&mut file)? {
@@ -219,10 +294,7 @@ fn materialize_blob_file(source: &Path, destination: &Path) -> io::Result<u64> {
         write_atomic(destination, &decoded, 0o644).map_err(|err| io::Error::other(err.to_string()))?;
         Ok(decoded.len() as u64)
     } else {
-        drop(file);
-        let bytes = fs::read(source)?;
-        write_atomic(destination, &bytes, 0o644).map_err(|err| io::Error::other(err.to_string()))?;
-        Ok(bytes.len() as u64)
+        copy_blob_atomic(&mut file, destination)
     }
 }
 
