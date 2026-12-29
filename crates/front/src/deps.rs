@@ -694,7 +694,22 @@ impl World {
     }
 
     fn is_sysroot_krate(k: &str) -> bool {
-        matches!(k, "core" | "alloc" | "std" | "proc_macro" | "test")
+        matches!(
+            k,
+            "core"
+                | "alloc"
+                | "std"
+                | "proc_macro"
+                | "test"
+                | "addr2line"
+                | "gimli"
+                | "object"
+                | "rustc_demangle"
+                | "miniz_oxide"
+                | "hashbrown"
+                | "panic_unwind"
+                | "unwind"
+        )
     }
 
     fn mono_symbol_allowed(sym: &str, rec_krate: &str, loaded_crates: &BTreeSet<&str>, has_local: bool) -> bool {
@@ -1155,8 +1170,54 @@ impl World {
                     .or_else(|| universe.resolve(&format!("alloc::{rest}")))
             }),
         };
-        let res = found.and_then(|f| self.def_for_found(f));
-        self.ext.path_def_cache.insert(path.into(), res);
+        let res = found
+            .and_then(|f| self.def_for_found(f))
+            .or_else(|| {
+                let (prefix, last) = path.rsplit_once("::")?;
+                let parent = self.path_def(prefix)?;
+                if self.kind(parent) == DefKind::Trait {
+                    return self.trait_assoc_def(parent, last);
+                }
+                None
+            })
+            .or_else(|| {
+                if self.def_kind.first() != Some(&DefKind::Crate) {
+                    return None;
+                }
+                let segs: Vec<&str> = path.split("::").collect();
+                if segs.len() < 2 {
+                    return None;
+                }
+                let first = segs[0];
+                if self.ext.krates.contains(first) {
+                    return None;
+                }
+                let mut cur = 0u32;
+                for &seg in &segs[1..segs.len() - 1] {
+                    let sym = self.syms.intern(seg);
+                    let next = self.types_ns.get(&(cur, sym)).copied()?;
+                    cur = next;
+                }
+                let last_sym = self.syms.intern(segs[segs.len() - 1]);
+                if let Some(&d) = self.types_ns.get(&(cur, last_sym)) {
+                    return Some(d);
+                }
+                if let Some(&d) = self.values_ns.get(&(cur, last_sym)) {
+                    return Some(d);
+                }
+                if self.kind(cur) == DefKind::Enum {
+                    for &v in &self.def_variants[cur as usize] {
+                        if self.def_name[v as usize] == last_sym {
+                            return Some(v);
+                        }
+                    }
+                }
+                None
+            });
+        let first_seg = path.split("::").next().unwrap_or("");
+        if res.is_some() || self.ext.krates.contains(first_seg) {
+            self.ext.path_def_cache.insert(path.into(), res);
+        }
         res
     }
 
@@ -1343,6 +1404,51 @@ impl World {
         let adt_row = rec.def_extra(row);
         if adt_row == NONE || adt_row as usize >= rec.rows(S::AdtDef) || rec.u32(S::AdtDef, adt_row as usize) != row {
             return false;
+        }
+        let repr_bits = rec.u32(S::AdtRepr, adt_row as usize);
+        if repr_bits != 0 {
+            let mut repr = crate::world::AdtRepr::default();
+            let mut has_adt_repr = false;
+            if repr_bits & schema::REPR_C != 0 {
+                repr.is_c = true;
+                has_adt_repr = true;
+            }
+            if repr_bits & schema::REPR_TRANSPARENT != 0 {
+                repr.is_transparent = true;
+                has_adt_repr = true;
+            }
+            if repr_bits & schema::REPR_PACKED != 0 {
+                let p = (repr_bits >> schema::REPR_PACK_SHIFT) & 0xff;
+                if p > 0 && p <= 31 {
+                    repr.packed = Some(1u32 << (p - 1));
+                    has_adt_repr = true;
+                }
+            }
+            if repr_bits & schema::REPR_ALIGN != 0 {
+                let a = (repr_bits >> schema::REPR_ALIGN_SHIFT) & 0xff;
+                if a > 0 && a <= 31 {
+                    repr.align = Some(1u32 << (a - 1));
+                    has_adt_repr = true;
+                }
+            }
+            if has_adt_repr {
+                Arc::make_mut(&mut self.def_adt_repr).insert(def, repr);
+            }
+            if repr_bits & schema::REPR_INT != 0 {
+                let code = (repr_bits >> schema::REPR_INT_SHIFT) & 0xff;
+                let signed = (code & 0x80) != 0;
+                let prim = match code & 0x7f {
+                    0 => Some(crate::world::Prim::I8),
+                    1 => Some(crate::world::Prim::I16),
+                    2 => Some(crate::world::Prim::I32),
+                    3 => Some(crate::world::Prim::I64),
+                    4 => Some(crate::world::Prim::I128),
+                    _ => None,
+                };
+                if let Some(p) = prim {
+                    Arc::make_mut(&mut self.def_repr).insert(def, (p, signed));
+                }
+            }
         }
         let is_enum = rec.u8(S::AdtKind, adt_row as usize) == schema::ADT_ENUM;
         let mut ok = true;
@@ -4198,12 +4304,14 @@ impl World {
                 }
             }
             if self.kind(def) == DefKind::Opaque {
+                self.load_ext_opaque_meta(def);
                 let oargs = self.tys.args_of(ty).to_vec();
                 let assoc_sym = self.syms.intern(assoc);
                 if let Some(trait_def) = self.def_for_hash(trait_hash) {
                     if let Some(projs) = self.opaque_proj.get(&def).cloned() {
                         for (td, asym, eq_ty) in &projs {
-                            if *td == trait_def && *asym == assoc_sym {
+                            if *asym == assoc_sym && (*td == trait_def || self.supertraits(*td, &[]).iter().any(|(st, _)| *st == trait_def))
+                            {
                                 return Some(self.subst_ty(*eq_ty, &oargs));
                             }
                         }
@@ -4238,8 +4346,12 @@ impl World {
                         || self.trait_hash_of("core::iter::IntoIterator") == Some(trait_hash);
                     if is_into_iter {
                         let iter_def = self.ext.lang.get("iterator").copied().and_then(|h| self.def_for_hash(h));
-                        let has_iter =
-                            iter_def.is_some_and(|id| self.opaque_bounds.get(&def).is_some_and(|b| b.iter().any(|(td, _)| *td == id)));
+                        let has_iter = iter_def.is_some_and(|id| {
+                            self.opaque_bounds.get(&def).cloned().is_some_and(|b| {
+                                b.iter()
+                                    .any(|(td, _)| *td == id || self.supertraits(*td, &[]).iter().any(|(st, _)| *st == id))
+                            })
+                        });
                         if has_iter {
                             if assoc == "IntoIter" {
                                 return Some(ty);
@@ -4249,12 +4361,20 @@ impl World {
                                 && let Some(projs) = self.opaque_proj.get(&def).cloned()
                             {
                                 for (td, asym, eq_ty) in &projs {
-                                    if *td == id && *asym == assoc_sym {
+                                    if *asym == assoc_sym && (*td == id || self.supertraits(*td, &[]).iter().any(|(st, _)| *st == id)) {
                                         return Some(self.tys.subst(*eq_ty, &oargs));
                                     }
                                 }
                             }
                         }
+                    }
+                }
+                if let Some(&concrete) = self.opaque_concrete.get(&def) {
+                    let resolved = self.subst_ty(concrete, &oargs);
+                    if resolved != ty
+                        && let Some(out) = self.normalize_with(trait_hash, resolved, trait_args, assoc)
+                    {
+                        return Some(out);
                     }
                 }
             }
@@ -4649,8 +4769,25 @@ impl World {
                 _ => None,
             })?;
             self.def_for_hash(hash)
-        })();
-        if slot < 20 {
+        })()
+        .or_else(|| {
+            if name == "eq" {
+                self.lang_items.get("partial_eq").or_else(|| self.lang_items.get("eq")).copied()
+            } else if name == "into_future" {
+                self.lang_items.get("into_future").copied().map(|d| {
+                    if self.kind(d) == DefKind::AssocFn {
+                        let parent = self.def_parent[d as usize];
+                        if parent != NONE && self.kind(parent) == DefKind::Trait {
+                            return parent;
+                        }
+                    }
+                    d
+                })
+            } else {
+                self.lang_items.get(name).copied()
+            }
+        });
+        if slot < 20 && (res.is_some() || !self.ext.recs.is_empty()) {
             self.ext.lang_def_fast[slot] = res.unwrap_or(NONE);
         }
         res

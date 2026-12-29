@@ -885,7 +885,22 @@ impl SharedDepRecord {
             for row in 0..n_monos {
                 let sym = record.str(record.u32(ExportSection::MonoSymbol, row));
                 if let Some(inst) = crate::patch::v0_instantiating_crate(sym)
-                    && !matches!(inst, "core" | "alloc" | "std" | "proc_macro" | "test")
+                    && !matches!(
+                        inst,
+                        "core"
+                            | "alloc"
+                            | "std"
+                            | "proc_macro"
+                            | "test"
+                            | "addr2line"
+                            | "gimli"
+                            | "object"
+                            | "rustc_demangle"
+                            | "miniz_oxide"
+                            | "hashbrown"
+                            | "panic_unwind"
+                            | "unwind"
+                    )
                     && inst != krate
                 {
                     has_cross_crate_v0_mono = true;
@@ -3311,11 +3326,10 @@ fn lower_and_finish_impl(
                 *count += 1;
                 let idx = def as usize;
                 if checked_map.get(idx).and_then(|o| o.as_ref()).is_none()
-                    && (lazy_mode || def >= local_defs_end || world.ext.def_src.contains_key(&def))
+                    && (lazy_mode || def >= local_defs_end || world.is_ext_origin(def))
                     && items.def_file.contains_key(&def)
                 {
-                    let in_lazy_scope =
-                        lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.ext.def_src.contains_key(&def)));
+                    let in_lazy_scope = lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.is_ext_origin(def)));
                     if let Some(ds) = deferred_sigs.as_mut() {
                         let (plain_batch, complex_batch) = ds.drain_for_wave(&world, &items, &[def], &[]);
                         if !complex_batch.is_empty() {
@@ -3365,7 +3379,7 @@ fn lower_and_finish_impl(
                 let l = Lower::instance_with_scratch(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst, &mut seq_scratch);
                 match l.with_items(&items).lower_fn_with_scratch(&mut seq_scratch) {
                     Ok(body) => {
-                        module.funcs[abi.func].linkage = if def < local_defs_end && !world.ext.def_src.contains_key(&def) {
+                        module.funcs[abi.func].linkage = if def < local_defs_end && !world.is_ext_origin(def) {
                             Linkage::Export
                         } else {
                             Linkage::Local
@@ -3485,7 +3499,7 @@ fn lower_and_finish_impl(
             let idx = def as usize;
             if checked_map.get(idx).and_then(|o| o.as_ref()).is_some() {
                 active_items.push((def, subst, abi, sym, false));
-            } else if (lazy_mode || def >= local_defs_end || world.ext.def_src.contains_key(&def)) && items.def_file.contains_key(&def) {
+            } else if (lazy_mode || def >= local_defs_end || world.is_ext_origin(def)) && items.def_file.contains_key(&def) {
                 if !lazy_checked.contains_key(&def) {
                     need_check.push(def);
                 }
@@ -3531,8 +3545,7 @@ fn lower_and_finish_impl(
             if lc_workers <= 1 {
                 let mut scratch = crate::pool::take_check_scratch();
                 for def in need_check {
-                    let in_lazy_scope =
-                        lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.ext.def_src.contains_key(&def)));
+                    let in_lazy_scope = lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.is_ext_origin(def)));
                     let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
                     let res = if in_lazy_scope { cx.check_fn() } else { cx.check_fn_nonstrict() };
                     let (t, s) = cx.into_parts();
@@ -3763,8 +3776,7 @@ fn lower_and_finish_impl(
                                 }
                             }
                             translate_typeck_from_delta(&mut world, delta, base_cl, cmap, &mut tc, memo);
-                            let in_lazy_scope =
-                                lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.ext.def_src.contains_key(&def)));
+                            let in_lazy_scope = lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.is_ext_origin(def)));
                             if in_lazy_scope {
                                 checked += 1;
                             }
@@ -3772,8 +3784,7 @@ fn lower_and_finish_impl(
                             lazy_checked.insert(def, Some(std::sync::Arc::new(tc)));
                         }
                         Err(_) => {
-                            let in_lazy_scope =
-                                lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.ext.def_src.contains_key(&def)));
+                            let in_lazy_scope = lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.is_ext_origin(def)));
                             let scratch = crate::pool::take_check_scratch();
                             let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
                             let retry = if in_lazy_scope { cx.check_fn() } else { cx.check_fn_nonstrict() };
@@ -6438,7 +6449,7 @@ fn merge_wave_deltas(
         match std::mem::replace(&mut job.outcome, Err(Error::Missing(String::new()))) {
             Ok(body) => {
                 module.funcs[main_func].linkage =
-                    if (def < local_defs_end && !world.ext.def_src.contains_key(&def)) || world.extern_symbols.contains_key(&def) {
+                    if (def < local_defs_end && !world.is_ext_origin(def)) || world.extern_symbols.contains_key(&def) {
                         Linkage::Export
                     } else {
                         Linkage::Local
@@ -6615,14 +6626,191 @@ pub fn emit_nrx_record(program: &mut ColdProgram, crate_name: &str) -> Vec<u8> {
     out
 }
 
+pub fn emit_sysroot_nrx(program: &mut ColdProgram, crate_name: &str, rlib_bytes: &[u8], extra_rlib_bytes: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    emit_nrx_record_with_rlib_into(program, crate_name, rlib_bytes, extra_rlib_bytes, &mut out);
+    out
+}
+
 pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &mut Vec<u8>) {
+    emit_nrx_record_with_rlib_into(program, crate_name, &[], &[], out);
+}
+
+fn emit_nrx_record_with_rlib_into(
+    program: &mut ColdProgram,
+    crate_name: &str,
+    rlib_bytes: &[u8],
+    extra_rlib_bytes: &[&[u8]],
+    out: &mut Vec<u8>,
+) {
     program.world.skip_nrx_meta = false;
     program.world.sync_nrx_meta();
     let local_defs_end = program.world.def_kind.len() as u32;
     crate::collect::materialize_pub_reexports(&mut program.world, &program.items, local_defs_end);
+
+    let mut param_defaults: BTreeMap<(u32, u32), Ty> = BTreeMap::new();
+    {
+        let n_defs = program.world.def_kind.len();
+        for def in 0..n_defs {
+            let def_u32 = def as u32;
+            if program.world.ext.def_src.contains_key(&def_u32) {
+                continue;
+            }
+            if !matches!(
+                program.world.kind(def_u32),
+                DefKind::Struct | DefKind::Enum | DefKind::Union | DefKind::Trait | DefKind::TyAlias
+            ) {
+                continue;
+            }
+            let n_params = program.world.def_params[def];
+            if n_params == 0 || !program.items.def_file.contains_key(&def_u32) {
+                continue;
+            }
+            for pi in 0..n_params {
+                if let Some(dty) = crate::collect::local_param_default(&mut program.world, &program.items, def_u32, pi as usize)
+                    && !dty.is_none()
+                    && program.world.tys.kind(dty) != K::Region
+                {
+                    param_defaults.insert((def_u32, pi), dty);
+                }
+            }
+        }
+    }
+
+    if !rlib_bytes.is_empty() {
+        reorder_sysroot_raw_vec_inner(&mut program.world, crate_name);
+    }
+
+    let rlib_monos: Vec<RlibMono> = if !rlib_bytes.is_empty() || !extra_rlib_bytes.is_empty() {
+        match_rlib_v0_monos(&mut program.world, crate_name, rlib_bytes, extra_rlib_bytes)
+    } else {
+        Vec::new()
+    };
+    let runtime_shim_syms: Vec<String> = if !rlib_bytes.is_empty() || !extra_rlib_bytes.is_empty() {
+        collect_sysroot_runtime_shims(rlib_bytes, extra_rlib_bytes)
+    } else {
+        Vec::new()
+    };
+
     let stable_crate_id = fnv1a_64(crate_name.as_bytes());
     let mut builder = ExportBuilder::new();
     let world = &mut program.world;
+    let fn_def_opt = world.lang_def("fn");
+    let fn_mut_def_opt = world.lang_def("fn_mut");
+    let fn_once_def_opt = world.lang_def("fn_once");
+    let fn_once_out_opt = fn_once_def_opt.and_then(|d| world.trait_assoc_ty(d, "Output"));
+
+    let mut failed_trait_impls: FastSet<u32> = FastSet::default();
+    let pre_defs_n = world.def_kind.len();
+    for def in 0..pre_defs_n {
+        let def_u32 = def as u32;
+        if world.ext.def_src.contains_key(&def_u32) || world.kind(def_u32) != DefKind::Impl {
+            continue;
+        }
+        let has_trait = world.impl_trait.contains_key(&def_u32);
+        let node = world.def_node[def];
+        if node != NONE
+            && let Some(&file_idx) = program.items.def_file.get(&def_u32)
+            && let Some(file) = program.items.files.get(file_idx as usize)
+        {
+            let src = file.src();
+            let mut has_for = false;
+            let mut has_neg = false;
+            let mut depth = 0u32;
+            let mut angle = 0u32;
+            for t in src.lo(node)..src.hi(node) {
+                let tk = src.tok(t);
+                match tk {
+                    nanorust_syntax::T::OpenBrace if depth == 0 && angle == 0 => break,
+                    nanorust_syntax::T::OpenParen | nanorust_syntax::T::OpenBracket | nanorust_syntax::T::OpenBrace => {
+                        depth += 1;
+                    }
+                    nanorust_syntax::T::CloseParen | nanorust_syntax::T::CloseBracket | nanorust_syntax::T::CloseBrace => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    nanorust_syntax::T::Lt if depth == 0 => angle += 1,
+                    nanorust_syntax::T::Gt if depth == 0 => angle = angle.saturating_sub(1),
+                    nanorust_syntax::T::Bang if depth == 0 && angle == 0 => {
+                        has_neg = true;
+                    }
+                    nanorust_syntax::T::KwFor
+                        if depth == 0 && angle == 0 && (t + 1 >= src.hi(node) || src.tok(t + 1) != nanorust_syntax::T::Lt) =>
+                    {
+                        has_for = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if has_for && (!has_trait || has_neg) {
+                failed_trait_impls.insert(def_u32);
+            }
+        }
+    }
+
+    let mut assoc_trait_item_map: FastMap<u32, u32> = FastMap::default();
+    for def in 0..pre_defs_n {
+        let def_u32 = def as u32;
+        if world.ext.def_src.contains_key(&def_u32) {
+            continue;
+        }
+        let dk = world.kind(def_u32);
+        if !matches!(dk, DefKind::AssocFn | DefKind::AssocTy | DefKind::AssocConst) {
+            continue;
+        }
+        let parent = world.def_parent[def];
+        if parent == NONE || (parent as usize) >= pre_defs_n {
+            continue;
+        }
+        let Some(&(tdef, _)) = world.impl_trait.get(&parent) else {
+            continue;
+        };
+        let name_sym = world.def_name[def];
+        let resolved = if let Some(&ti) = world.trait_items.get(&(tdef, name_sym)) {
+            Some(ti)
+        } else {
+            let nm = world.syms.str(name_sym).to_string();
+            match dk {
+                DefKind::AssocFn => world.trait_method_sym(tdef, name_sym).or_else(|| world.trait_assoc_def(tdef, &nm)),
+                DefKind::AssocTy => world.trait_assoc_ty(tdef, &nm).or_else(|| world.trait_assoc_def(tdef, &nm)),
+                DefKind::AssocConst => world.trait_assoc_const(tdef, &nm).or_else(|| world.trait_assoc_def(tdef, &nm)),
+                _ => None,
+            }
+        };
+        if let Some(ti) = resolved {
+            assoc_trait_item_map.insert(def_u32, ti);
+        }
+    }
+
+    let mut proj_assoc_map: FastMap<(u32, u32), u32> = FastMap::default();
+    let proj_keys: Vec<(u32, u32)> = {
+        let mut s = std::collections::BTreeSet::new();
+        for (&def_u32, projs) in world.proj_bounds.iter() {
+            if (def_u32 as usize) < pre_defs_n && !world.ext.def_src.contains_key(&def_u32) {
+                for &(_, tdef, assoc_sym, _) in projs {
+                    s.insert((tdef, assoc_sym));
+                }
+            }
+        }
+        s.into_iter().collect()
+    };
+    for (tdef, assoc_sym) in proj_keys {
+        let resolved = if let Some(&ti) = world.trait_items.get(&(tdef, assoc_sym)) {
+            Some(ti)
+        } else {
+            let nm = world.syms.str(assoc_sym).to_string();
+            world.trait_assoc_ty(tdef, &nm).or_else(|| world.trait_assoc_def(tdef, &nm))
+        };
+        if let Some(ti) = resolved {
+            proj_assoc_map.insert((tdef, assoc_sym), ti);
+        }
+    }
+
+    let extra_sysroot_tys: Vec<Ty> = if !rlib_bytes.is_empty() {
+        collect_sysroot_abi_tys(world, crate_name, &rlib_monos)
+    } else {
+        Vec::new()
+    };
     let total_defs = world.def_kind.len();
     let mut def_map: Vec<u32> = vec![NONE; total_defs];
     let mut def_hashes: Vec<u128> = vec![0; total_defs];
@@ -6678,6 +6866,9 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             push_lay_ty(world, world.impl_self[idef]);
         }
     }
+    for &ty in &extra_sysroot_tys {
+        push_lay_ty(world, ty);
+    }
 
     let mut foreign_needed: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut seen_walk_tys: FastSet<Ty> = FastSet::default();
@@ -6707,16 +6898,20 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
                 }
             }
             K::Dyn => {
-                if let Some(preds) = world.dyn_preds_of(world.tys.a(ty)) {
-                    for (_, hash, pargs, pty) in preds {
-                        if let Some(&def) = world.ext.def_of_hash.get(hash) {
-                            out.insert(def);
+                let dyn_id = world.tys.a(ty);
+                if let Some(preds) = world.dyn_preds_of(dyn_id).map(|p| p.to_vec()) {
+                    for (_, pdef_hash, pargs, pty) in preds {
+                        if let Some(&d) = world.ext.def_of_hash.get(&pdef_hash)
+                            && (d as usize) < total_defs
+                            && world.ext.def_src.contains_key(&d)
+                        {
+                            out.insert(d);
                         }
-                        for &a in pargs {
+                        for a in pargs {
                             collect_foreign_defs_in_ty(world, a, total_defs, seen_tys, out);
                         }
                         if let Some(t) = pty {
-                            collect_foreign_defs_in_ty(world, *t, total_defs, seen_tys, out);
+                            collect_foreign_defs_in_ty(world, t, total_defs, seen_tys, out);
                         }
                     }
                 }
@@ -6777,6 +6972,58 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             foreign_needed.insert(target_def);
         }
     }
+    for &ty in param_defaults.values() {
+        collect_foreign_defs_in_ty(world, ty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+    }
+    for (&def_u32, bounds) in world.bounds.iter() {
+        if (def_u32 as usize) < total_defs && !world.ext.def_src.contains_key(&def_u32) {
+            for &(bty, tdef, ref bargs) in bounds {
+                collect_foreign_defs_in_ty(world, bty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+                if (tdef as usize) < total_defs && world.ext.def_src.contains_key(&tdef) {
+                    foreign_needed.insert(tdef);
+                }
+                for &ba in bargs {
+                    collect_foreign_defs_in_ty(world, ba, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+                }
+            }
+        }
+    }
+    for (&def_u32, projs) in world.proj_bounds.iter() {
+        if (def_u32 as usize) < total_defs && !world.ext.def_src.contains_key(&def_u32) {
+            for &(bty, tdef, assoc_sym, rhs) in projs {
+                collect_foreign_defs_in_ty(world, bty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+                if (tdef as usize) < total_defs && world.ext.def_src.contains_key(&tdef) {
+                    foreign_needed.insert(tdef);
+                }
+                if let Some(&assoc_def) = proj_assoc_map.get(&(tdef, assoc_sym))
+                    && (assoc_def as usize) < total_defs
+                    && world.ext.def_src.contains_key(&assoc_def)
+                {
+                    foreign_needed.insert(assoc_def);
+                }
+                collect_foreign_defs_in_ty(world, rhs, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+            }
+        }
+    }
+    for &ti in assoc_trait_item_map.values() {
+        if (ti as usize) < total_defs && world.ext.def_src.contains_key(&ti) {
+            foreign_needed.insert(ti);
+        }
+    }
+    if let Some(d) = fn_once_out_opt
+        && (d as usize) < total_defs
+        && world.ext.def_src.contains_key(&d)
+    {
+        foreign_needed.insert(d);
+    }
+    for &(mdef, ref margs, _, _, _, _) in &rlib_monos {
+        if (mdef as usize) < total_defs && world.ext.def_src.contains_key(&mdef) {
+            foreign_needed.insert(mdef);
+        }
+        for &ma in margs {
+            collect_foreign_defs_in_ty(world, ma, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+        }
+    }
     for &ty in &export_layout_tys {
         collect_foreign_defs_in_ty(world, ty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
     }
@@ -6791,7 +7038,7 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
     let mut ordered_defs: Vec<u32> = Vec::with_capacity(total_defs);
     for def in 0..total_defs {
         let def_u32 = def as u32;
-        if !world.ext.def_src.contains_key(&def_u32) {
+        if !world.is_ext_origin(def_u32) {
             ordered_defs.push(def_u32);
         }
     }
@@ -6855,13 +7102,21 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
                 .get(&def_u32)
                 .map(|&(r, rrow)| world.ext.recs[r as usize].def_segment(rrow))
                 .unwrap_or(name)
-        } else if def == 0 {
+        } else if def == 0 || world.kind(def_u32) == DefKind::Impl {
             ""
         } else {
             world.name(def_u32)
         };
-        let flags = if is_foreign { schema::DEF_FOREIGN } else { schema::DEF_PUBLIC };
-        let row = builder.def(hash, segment, name, kind, krate, flags);
+        let export_name = if !is_foreign && world.kind(def_u32) == DefKind::Impl {
+            ""
+        } else {
+            name
+        };
+        let mut flags = if is_foreign { schema::DEF_FOREIGN } else { schema::DEF_PUBLIC };
+        if !is_foreign && world.track_caller_defs.contains(&def_u32) {
+            flags |= schema::DEF_TRACK_CALLER;
+        }
+        let row = builder.def(hash, segment, export_name, kind, krate, flags);
         def_map[def] = row;
     }
 
@@ -6894,31 +7149,113 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             builder.set(ExportSection::DefType, row, ety as u128);
         }
         let param_count = world.def_params[def];
-        if param_count > 0 {
+        let has_bounds =
+            world.bounds.get(&def_u32).is_some_and(|v| !v.is_empty()) || world.proj_bounds.get(&def_u32).is_some_and(|v| !v.is_empty());
+        if param_count > 0 || has_bounds {
             let gen_row = builder.rows(ExportSection::GenParent);
             builder.push_u32(ExportSection::GenParent, NONE);
             builder.push_u8(ExportSection::GenFlags, u8::from(world.kind(def_u32) == DefKind::Trait));
             builder.open(ExportSection::GenParamStart);
             let pnames = program.items.params.get(&def_u32);
-            let pkinds = world.def_param_kinds.get(&def_u32);
+            let pkinds = world.def_param_kinds.get(&def_u32).cloned();
             for pi in 0..param_count {
                 let raw_name = pnames
                     .and_then(|v| v.get(pi as usize))
                     .map(|&s| world.syms.str(s))
                     .filter(|s| !s.is_empty());
-                let pkind = pkinds.and_then(|ks| ks.get(pi as usize).copied()).unwrap_or(schema::PARAM_TYPE);
+                let pkind = pkinds.as_ref().and_then(|v| v.get(pi as usize).copied()).unwrap_or_else(|| {
+                    if raw_name.is_some_and(|s| s.starts_with('\'')) {
+                        schema::PARAM_LIFETIME
+                    } else {
+                        schema::PARAM_TYPE
+                    }
+                });
                 let pname = match raw_name {
                     Some(s) => builder.str(s),
                     None => builder.str(&format!("T{pi}")),
+                };
+                let pdefault = if let Some(&def_ty) = param_defaults.get(&(def_u32, pi)) {
+                    if world.tys.kind(def_ty) == K::ConstInt {
+                        let usize_ty = builder.ty(schema::Ty::Uint, 0, 0, 0, 0);
+                        let c = builder.konst(schema::Const::Leaf, usize_ty, 0, 0, world.tys.a(def_ty) as u128);
+                        schema::tagged(schema::TAG_CONST, c)
+                    } else {
+                        let et = export_ty(world, &mut builder, &def_map, erased_region, def_ty, &mut ty_memo);
+                        schema::tagged(schema::TAG_TY, et)
+                    }
+                } else {
+                    NONE
                 };
                 builder.push_u32(ExportSection::ParamName, pname);
                 builder.push_u8(ExportSection::ParamKind, pkind);
                 builder.push_u32(ExportSection::ParamIndex, pi);
                 builder.push_u32(ExportSection::ParamDef, NONE);
-                builder.push_u32(ExportSection::ParamDefault, NONE);
+                builder.push_u32(ExportSection::ParamDefault, pdefault);
             }
-            let empty_preds = builder.list(&[]);
-            builder.push_u32(ExportSection::GenPreds, empty_preds);
+            let mut pred_items: Vec<u32> = Vec::new();
+            if let Some(bounds) = world.bounds.get(&def_u32).cloned() {
+                for (bty, tdef, bargs) in bounds {
+                    if (tdef as usize) >= def_map.len() || def_map[tdef as usize] == NONE {
+                        continue;
+                    }
+                    let is_fn_trait = Some(tdef) == fn_def_opt || Some(tdef) == fn_mut_def_opt || Some(tdef) == fn_once_def_opt;
+                    if is_fn_trait && bargs.len() == 2 {
+                        let self_e = export_ty(world, &mut builder, &def_map, erased_region, bty, &mut ty_memo);
+                        let args_e = export_ty(world, &mut builder, &def_map, erased_region, bargs[0], &mut ty_memo);
+                        let ret_e = export_ty(world, &mut builder, &def_map, erased_region, bargs[1], &mut ty_memo);
+                        let plist = builder.list(&[schema::tagged(schema::TAG_TY, self_e), schema::tagged(schema::TAG_TY, args_e)]);
+                        let pid = builder.pred(schema::Pred::Trait, def_map[tdef as usize], plist, schema::POLARITY_POSITIVE, 0);
+                        pred_items.push(schema::tagged(schema::TAG_PRED, pid));
+                        if let Some(out_def) = fn_once_out_opt
+                            && (out_def as usize) < def_map.len()
+                            && def_map[out_def as usize] != NONE
+                        {
+                            let proj_pid = builder.pred(
+                                schema::Pred::Projection,
+                                def_map[out_def as usize],
+                                plist,
+                                schema::tagged(schema::TAG_TY, ret_e),
+                                0,
+                            );
+                            pred_items.push(schema::tagged(schema::TAG_PRED, proj_pid));
+                        }
+                        continue;
+                    }
+                    let mut pargs = Vec::with_capacity(bargs.len() + 1);
+                    let self_e = export_ty(world, &mut builder, &def_map, erased_region, bty, &mut ty_memo);
+                    pargs.push(schema::tagged(schema::TAG_TY, self_e));
+                    for ba in bargs {
+                        let ae = export_ty(world, &mut builder, &def_map, erased_region, ba, &mut ty_memo);
+                        pargs.push(schema::tagged(schema::TAG_TY, ae));
+                    }
+                    let plist = builder.list(&pargs);
+                    let pid = builder.pred(schema::Pred::Trait, def_map[tdef as usize], plist, schema::POLARITY_POSITIVE, 0);
+                    pred_items.push(schema::tagged(schema::TAG_PRED, pid));
+                }
+            }
+            if let Some(projs) = world.proj_bounds.get(&def_u32).cloned() {
+                for (bty, tdef, assoc_sym, rhs) in projs {
+                    let Some(&assoc_def) = proj_assoc_map.get(&(tdef, assoc_sym)) else {
+                        continue;
+                    };
+                    if (assoc_def as usize) >= def_map.len() || def_map[assoc_def as usize] == NONE {
+                        continue;
+                    }
+                    let self_e = export_ty(world, &mut builder, &def_map, erased_region, bty, &mut ty_memo);
+                    let plist = builder.list(&[schema::tagged(schema::TAG_TY, self_e)]);
+                    let rhs_e = export_ty(world, &mut builder, &def_map, erased_region, rhs, &mut ty_memo);
+                    let pid = builder.pred(
+                        schema::Pred::Projection,
+                        def_map[assoc_def as usize],
+                        plist,
+                        schema::tagged(schema::TAG_TY, rhs_e),
+                        0,
+                    );
+                    pred_items.push(schema::tagged(schema::TAG_PRED, pid));
+                }
+            }
+            let preds_list = builder.list(&pred_items);
+            builder.push_u32(ExportSection::GenPreds, preds_list);
             builder.set(ExportSection::DefGenerics, row, gen_row as u128);
         }
     }
@@ -6935,10 +7272,45 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             DefKind::Union => schema::ADT_UNION,
             _ => continue,
         };
+        let mut repr_bits = 0u32;
+        if let Some(repr) = world.def_adt_repr.get(&def_u32) {
+            if repr.is_c {
+                repr_bits |= schema::REPR_C;
+            }
+            if repr.is_transparent {
+                repr_bits |= schema::REPR_TRANSPARENT;
+            }
+            if let Some(p) = repr.packed
+                && p > 0
+            {
+                let shift = (p.trailing_zeros() + 1).min(31);
+                repr_bits |= schema::REPR_PACKED | (shift << schema::REPR_PACK_SHIFT);
+            }
+            if let Some(a) = repr.align
+                && a > 0
+            {
+                let shift = (a.trailing_zeros() + 1).min(31);
+                repr_bits |= schema::REPR_ALIGN | (shift << schema::REPR_ALIGN_SHIFT);
+            }
+        }
+        if let Some(&(prim, signed)) = world.def_repr.get(&def_u32) {
+            let code = match prim {
+                Prim::I8 => 0u32,
+                Prim::I16 => 1,
+                Prim::I32 => 2,
+                Prim::I64 => 3,
+                Prim::I128 => 4,
+                _ => 0,
+            } | if signed { 0x80 } else { 0 };
+            repr_bits |= schema::REPR_INT | (code << schema::REPR_INT_SHIFT);
+        }
+        if world.lang_items.get("owned_box").copied() == Some(def_u32) {
+            repr_bits |= schema::REPR_BOX | schema::REPR_TRANSPARENT;
+        }
         let adt_row = builder.rows(ExportSection::AdtDef);
         builder.push_u32(ExportSection::AdtDef, row);
         builder.push_u8(ExportSection::AdtKind, adt_kind);
-        builder.push_u32(ExportSection::AdtRepr, 0);
+        builder.push_u32(ExportSection::AdtRepr, repr_bits);
         builder.open(ExportSection::AdtVariantStart);
         let variants: Vec<u32> = if adt_kind == schema::ADT_ENUM {
             world.def_variants[def].clone()
@@ -6997,20 +7369,17 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             _ => continue,
         };
         let parent = world.def_parent[def];
-        if parent == NONE || (parent as usize) >= total_defs {
+        if parent == NONE || (parent as usize) >= total_defs || failed_trait_impls.contains(&parent) {
             continue;
         }
-        let trait_item_row = if let Some(&(tdef, _)) = world.impl_trait.get(&parent) {
-            let name_sym = world.def_name[def];
-            world
-                .trait_items
-                .get(&(tdef, name_sym))
-                .copied()
-                .and_then(|ti| def_map.get(ti as usize).copied())
-                .unwrap_or(NONE)
-        } else {
-            NONE
-        };
+        if kind == schema::ASSOC_FN && world.def_ty[def].is_none() {
+            continue;
+        }
+        let trait_item_row = assoc_trait_item_map
+            .get(&def_u32)
+            .copied()
+            .and_then(|ti| def_map.get(ti as usize).copied())
+            .unwrap_or(NONE);
         let arow = builder.rows(ExportSection::AssocDef);
         let name = builder.str(world.name(def_u32));
         let mut aflags = schema::ASSOC_HAS_VALUE;
@@ -7048,8 +7417,17 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
 
     let mut impl_defs: Vec<u32> = world.impl_self.keys().copied().collect();
     impl_defs.sort_unstable();
+    let fn_ptr_trait_opt = world.path_def("core::ops::function::FnPtr");
+    let fmt_debug_trait_opt = world.path_def("core::fmt::Debug");
     for idef in impl_defs {
-        if (idef as usize) >= total_defs || world.ext.def_src.contains_key(&idef) {
+        if (idef as usize) >= total_defs || world.ext.def_src.contains_key(&idef) || failed_trait_impls.contains(&idef) {
+            continue;
+        }
+        if let Some(fpt) = fn_ptr_trait_opt
+            && world.tys.kind((*world.impl_self)[&idef]) == K::Param
+            && world.bounds.get(&idef).is_some_and(|bs| bs.iter().any(|&(_, td, _)| td == fpt))
+            && world.impl_trait.get(&idef).map(|(td, _)| *td) != fmt_debug_trait_opt
+        {
             continue;
         }
         let self_ty = (*world.impl_self)[&idef];
@@ -7060,9 +7438,24 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             } else {
                 NONE
             };
-            let mut tagged_args = Vec::with_capacity(targs.len() + 1);
-            tagged_args.push(schema::tagged(schema::TAG_TY, self_ety));
-            for ta in targs {
+            let mut full_targs: Vec<Ty> = Vec::with_capacity(targs.len() + 2);
+            full_targs.push(self_ty);
+            full_targs.extend(targs);
+            let trait_total = world.def_params.get(tdef as usize).copied().unwrap_or(0) as usize;
+            while full_targs.len() < trait_total {
+                let idx = full_targs.len();
+                let def_ty = param_defaults
+                    .get(&(tdef, idx as u32))
+                    .copied()
+                    .or_else(|| world.param_default(tdef, idx));
+                let Some(dt) = def_ty else {
+                    break;
+                };
+                let sub = world.subst_ty(dt, &full_targs);
+                full_targs.push(sub);
+            }
+            let mut tagged_args = Vec::with_capacity(full_targs.len());
+            for ta in full_targs {
                 let et = export_ty(world, &mut builder, &def_map, erased_region, ta, &mut ty_memo);
                 tagged_args.push(schema::tagged(schema::TAG_TY, et));
             }
@@ -7084,6 +7477,7 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         builder.set(ExportSection::DefExtra, def_map[idef as usize], irow as u128);
     }
 
+    populate_sysroot_known_consts(world, crate_name);
     for def in 0..total_defs {
         let def_u32 = def as u32;
         if def_map[def] == NONE
@@ -7137,6 +7531,35 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= schema::CHILD_NS_VALUE;
         }
     }
+    for def in 0..total_defs {
+        let def_u32 = def as u32;
+        if world.ext.def_src.contains_key(&def_u32) || world.kind(def_u32) != DefKind::Enum || def_map[def] == NONE {
+            continue;
+        }
+        for &vdef in &world.def_variants[def] {
+            if (vdef as usize) < total_defs && def_map[vdef as usize] != NONE {
+                let key = (def_map[def], world.name(vdef).to_string(), def_map[vdef as usize]);
+                *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= schema::CHILD_NS_TYPE | schema::CHILD_NS_VALUE;
+            }
+        }
+    }
+    for (&(tdef, sym), &mdef) in world.trait_items.iter() {
+        if (tdef as usize) < total_defs
+            && (mdef as usize) < total_defs
+            && !world.is_ext_origin(tdef)
+            && world.kind(tdef) == DefKind::Trait
+            && def_map[tdef as usize] != NONE
+            && def_map[mdef as usize] != NONE
+        {
+            let ns = match world.kind(mdef) {
+                DefKind::AssocTy => schema::CHILD_NS_TYPE,
+                DefKind::AssocFn | DefKind::AssocConst => schema::CHILD_NS_VALUE,
+                _ => schema::CHILD_NS_TYPE | schema::CHILD_NS_VALUE,
+            };
+            let key = (def_map[tdef as usize], world.syms.str(sym).to_string(), def_map[mdef as usize]);
+            *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= ns;
+        }
+    }
     for ((m, name, target), flags) in combined_children {
         child_rows.push((m, name, target, flags));
     }
@@ -7152,9 +7575,37 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
 
     let mut exported_layouts: FastMap<u32, u32> = FastMap::default();
     let mut ty_to_lay_row: FastMap<Ty, u32> = FastMap::default();
-    for ty in export_layout_tys {
-        let Ok(lay_id) = crate::layout::layout(world, ty) else {
-            continue;
+    let is_sysroot_export = !rlib_bytes.is_empty();
+    let mut extra_sysroot_layouts: Vec<Ty> = Vec::new();
+    if is_sysroot_export
+        && crate_name == "core"
+        && let Some(opt_def) = world.lang_def("Option")
+    {
+        let p_mut_u8 = world.tys.ptr(Tys::U8, true);
+        let p_const_u8 = world.tys.ptr(Tys::U8, false);
+        let p_mut_unit = world.tys.ptr(Tys::UNIT, true);
+        let p_const_unit = world.tys.ptr(Tys::UNIT, false);
+        for fty in [
+            world.tys.fn_ptr(&[Tys::UNIT], 0),
+            world.tys.fn_ptr(&[p_mut_u8, Tys::UNIT], 0),
+            world.tys.fn_ptr(&[p_const_u8, Tys::UNIT], 0),
+            world.tys.fn_ptr(&[p_mut_unit, Tys::UNIT], 0),
+            world.tys.fn_ptr(&[p_const_unit, Tys::UNIT], 0),
+        ] {
+            extra_sysroot_layouts.push(world.tys.adt(opt_def, &[fty]));
+        }
+    }
+    for ty in export_layout_tys.into_iter().chain(extra_sysroot_layouts) {
+        let lay_id = if is_sysroot_export {
+            let Some(id) = ensure_sysroot_rustc_layout(world, ty) else {
+                continue;
+            };
+            id
+        } else {
+            let Ok(id) = crate::layout::layout(world, ty) else {
+                continue;
+            };
+            id
         };
         if lay_id == NONE || (lay_id as usize) >= world.layouts.len() {
             continue;
@@ -7225,10 +7676,345 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         builder.push_u8(ExportSection::MonoShim, 0);
     }
 
+    let partial_eq_def = world.lang_items.get("partial_eq").copied();
+    for (lang_name, &raw_ldef) in world.lang_items.iter() {
+        let ldef = if lang_name == "eq"
+            && let Some(peq) = partial_eq_def
+        {
+            peq
+        } else if lang_name == "into_future"
+            && (raw_ldef as usize) < world.def_kind.len()
+            && world.kind(raw_ldef) == DefKind::AssocFn
+            && world.def_parent[raw_ldef as usize] != NONE
+        {
+            world.def_parent[raw_ldef as usize]
+        } else {
+            raw_ldef
+        };
+        if (ldef as usize) < def_map.len() && def_map[ldef as usize] != NONE {
+            let name_id = builder.str(lang_name);
+            builder.push_u32(ExportSection::LangName, name_id);
+            builder.push_u32(ExportSection::LangDef, def_map[ldef as usize]);
+        }
+    }
+    if let Some(peq) = partial_eq_def
+        && !world.lang_items.contains_key("eq")
+        && (peq as usize) < def_map.len()
+        && def_map[peq as usize] != NONE
+    {
+        let name_id = builder.str("eq");
+        builder.push_u32(ExportSection::LangName, name_id);
+        builder.push_u32(ExportSection::LangDef, def_map[peq as usize]);
+    }
+
+    let mut emitted_rlib_syms: FastSet<String> = FastSet::default();
+    for (mdef, margs, sym, ir_sig, arg_passes, ret_pass) in rlib_monos {
+        if (mdef as usize) >= def_map.len() || def_map[mdef as usize] == NONE {
+            continue;
+        }
+        if !emitted_rlib_syms.insert(sym.clone()) {
+            continue;
+        }
+        let mono_list = if margs.is_empty() {
+            builder.list(&[])
+        } else {
+            let mut tagged = Vec::with_capacity(margs.len());
+            for ma in margs {
+                match world.tys.kind(ma) {
+                    K::Region => tagged.push(schema::tagged(schema::TAG_REGION, erased_region)),
+                    K::ConstInt => {
+                        let usize_ty = builder.ty(schema::Ty::Uint, 0, 0, 0, 0);
+                        let c = builder.konst(schema::Const::Leaf, usize_ty, 0, 0, world.tys.a(ma) as u128);
+                        tagged.push(schema::tagged(schema::TAG_CONST, c));
+                    }
+                    _ => {
+                        let ety = export_ty(world, &mut builder, &def_map, erased_region, ma, &mut ty_memo);
+                        tagged.push(schema::tagged(schema::TAG_TY, ety));
+                    }
+                }
+            }
+            builder.list(&tagged)
+        };
+        let abi_row = builder.rows(ExportSection::AbiConv);
+        builder.push_u8(ExportSection::AbiConv, 0);
+        builder.push_u8(ExportSection::AbiFlags, schema::ABI_CAN_UNWIND);
+        builder.open(ExportSection::AbiArgStart);
+        builder.push_u8(ExportSection::ArgMode, export_pass_mode(ret_pass));
+        builder.push_u32(ExportSection::ArgLayout, NONE);
+        builder.push_u32(ExportSection::ArgAttrs, 0);
+        builder.open(ExportSection::ArgCastStart);
+        for pass in arg_passes {
+            builder.push_u8(ExportSection::ArgMode, export_pass_mode(pass));
+            builder.push_u32(ExportSection::ArgLayout, NONE);
+            builder.push_u32(ExportSection::ArgAttrs, 0);
+            builder.open(ExportSection::ArgCastStart);
+        }
+        let sym_id = builder.str(&sym);
+        let sig_str = format_nrx_sig(&ir_sig);
+        let sig_id = builder.str(&sig_str);
+        builder.push_u32(ExportSection::MonoDef, def_map[mdef as usize]);
+        builder.push_u32(ExportSection::MonoList, mono_list);
+        builder.push_u8(ExportSection::MonoKind, schema::MONO_ITEM);
+        builder.push_u32(ExportSection::MonoSymbol, sym_id);
+        builder.push_u32(ExportSection::MonoAbi, abi_row);
+        builder.push_u32(ExportSection::MonoSig, sig_id);
+        builder.push_u8(ExportSection::MonoShim, 0);
+    }
+
+    if !runtime_shim_syms.is_empty() && !def_map.is_empty() && def_map[0] != NONE {
+        let empty_list = builder.list(&[]);
+        let dummy_sig = builder.str("C () -> ()");
+        for sym in runtime_shim_syms {
+            if !emitted_rlib_syms.insert(sym.clone()) {
+                continue;
+            }
+            let abi_row = builder.rows(ExportSection::AbiConv);
+            builder.push_u8(ExportSection::AbiConv, 0);
+            builder.push_u8(ExportSection::AbiFlags, 0);
+            builder.open(ExportSection::AbiArgStart);
+            builder.push_u8(ExportSection::ArgMode, schema::PASS_IGNORE);
+            builder.push_u32(ExportSection::ArgLayout, NONE);
+            builder.push_u32(ExportSection::ArgAttrs, 0);
+            builder.open(ExportSection::ArgCastStart);
+            let sym_id = builder.str(&sym);
+            builder.push_u32(ExportSection::MonoDef, def_map[0]);
+            builder.push_u32(ExportSection::MonoList, empty_list);
+            builder.push_u8(ExportSection::MonoKind, schema::MONO_SHIM);
+            builder.push_u32(ExportSection::MonoSymbol, sym_id);
+            builder.push_u32(ExportSection::MonoAbi, abi_row);
+            builder.push_u32(ExportSection::MonoSig, dummy_sig);
+            builder.push_u8(ExportSection::MonoShim, 0);
+        }
+    }
+
+    if is_sysroot_export && crate_name == "std" {
+        emit_sysroot_decode_error_kind_mir(
+            world,
+            &mut builder,
+            &def_map,
+            erased_region,
+            &mut ty_memo,
+            program.items.cfg.as_deref(),
+        );
+    }
+
     if let Some(cfg) = &program.items.cfg {
         builder.crate_cfg(cfg);
     }
     builder.finish(crate_name, stable_crate_id, out);
+}
+
+fn emit_sysroot_decode_error_kind_mir(
+    world: &mut World,
+    builder: &mut ExportBuilder,
+    def_map: &[u32],
+    erased_region: u32,
+    ty_memo: &mut FastMap<Ty, u32>,
+    cfg: Option<&[(String, Option<String>)]>,
+) {
+    let mut decode_def = NONE;
+    for d in 0..def_map.len() as u32 {
+        if def_map[d as usize] == NONE || world.ext.def_src.contains_key(&d) {
+            continue;
+        }
+        if world.name(d) == "decode_error_kind" {
+            let p = world.path(d);
+            if p.starts_with("crate::sys::io::error::") || p.starts_with("std::sys::io::error::") {
+                decode_def = d;
+                break;
+            }
+        }
+    }
+    if decode_def == NONE {
+        return;
+    }
+    let Some(kind_def) = world
+        .path_def("core::io::error::ErrorKind")
+        .or_else(|| world.path_def("std::io::error::ErrorKind"))
+    else {
+        return;
+    };
+    world.load_adt(kind_def);
+    let variants = world.def_variants[kind_def as usize].clone();
+    if variants.is_empty() {
+        return;
+    }
+    let mut variant_discr: BTreeMap<String, u128> = BTreeMap::new();
+    for (idx, &vdef) in variants.iter().enumerate() {
+        let name = world.name(vdef).to_string();
+        variant_discr.insert(name, idx as u128);
+    }
+    let Some(&uncat_discr) = variant_discr.get("Uncategorized") else {
+        return;
+    };
+    let is_macos = cfg.is_some_and(|list| list.iter().any(|(k, v)| k == "target_os" && v.as_deref() == Some("macos")));
+    let table: &[(i32, &str)] = if is_macos {
+        &[
+            (1, "PermissionDenied"),
+            (2, "NotFound"),
+            (4, "Interrupted"),
+            (5, "InputOutputError"),
+            (7, "ArgumentListTooLong"),
+            (11, "Deadlock"),
+            (12, "OutOfMemory"),
+            (13, "PermissionDenied"),
+            (16, "ResourceBusy"),
+            (17, "AlreadyExists"),
+            (18, "CrossesDevices"),
+            (20, "NotADirectory"),
+            (21, "IsADirectory"),
+            (22, "InvalidInput"),
+            (23, "TooManyOpenFiles"),
+            (24, "TooManyOpenFiles"),
+            (26, "ExecutableFileBusy"),
+            (27, "FileTooLarge"),
+            (28, "StorageFull"),
+            (29, "NotSeekable"),
+            (30, "ReadOnlyFilesystem"),
+            (31, "TooManyLinks"),
+            (32, "BrokenPipe"),
+            (35, "WouldBlock"),
+            (36, "InProgress"),
+            (42, "Unsupported"),
+            (45, "Unsupported"),
+            (48, "AddrInUse"),
+            (49, "AddrNotAvailable"),
+            (50, "NetworkDown"),
+            (51, "NetworkUnreachable"),
+            (53, "ConnectionAborted"),
+            (54, "ConnectionReset"),
+            (57, "NotConnected"),
+            (60, "TimedOut"),
+            (61, "ConnectionRefused"),
+            (62, "FilesystemLoop"),
+            (63, "InvalidFilename"),
+            (65, "HostUnreachable"),
+            (66, "DirectoryNotEmpty"),
+            (69, "QuotaExceeded"),
+            (70, "StaleNetworkFileHandle"),
+            (78, "Unsupported"),
+            (102, "Unsupported"),
+        ]
+    } else {
+        &[
+            (1, "PermissionDenied"),
+            (2, "NotFound"),
+            (4, "Interrupted"),
+            (5, "InputOutputError"),
+            (7, "ArgumentListTooLong"),
+            (11, "WouldBlock"),
+            (12, "OutOfMemory"),
+            (13, "PermissionDenied"),
+            (16, "ResourceBusy"),
+            (17, "AlreadyExists"),
+            (18, "CrossesDevices"),
+            (20, "NotADirectory"),
+            (21, "IsADirectory"),
+            (22, "InvalidInput"),
+            (23, "TooManyOpenFiles"),
+            (24, "TooManyOpenFiles"),
+            (26, "ExecutableFileBusy"),
+            (27, "FileTooLarge"),
+            (28, "StorageFull"),
+            (29, "NotSeekable"),
+            (30, "ReadOnlyFilesystem"),
+            (31, "TooManyLinks"),
+            (32, "BrokenPipe"),
+            (35, "Deadlock"),
+            (36, "InvalidFilename"),
+            (38, "Unsupported"),
+            (39, "DirectoryNotEmpty"),
+            (40, "FilesystemLoop"),
+            (92, "Unsupported"),
+            (95, "Unsupported"),
+            (98, "AddrInUse"),
+            (99, "AddrNotAvailable"),
+            (100, "NetworkDown"),
+            (101, "NetworkUnreachable"),
+            (103, "ConnectionAborted"),
+            (104, "ConnectionReset"),
+            (107, "NotConnected"),
+            (110, "TimedOut"),
+            (111, "ConnectionRefused"),
+            (113, "HostUnreachable"),
+            (115, "InProgress"),
+            (116, "StaleNetworkFileHandle"),
+            (122, "QuotaExceeded"),
+        ]
+    };
+    let kind_ty = world.tys.adt(kind_def, &[]);
+    let kind_ety = export_ty(world, builder, def_map, erased_region, kind_ty, ty_memo);
+    let i32_ety = export_ty(world, builder, def_map, erased_region, Tys::I32, ty_memo);
+
+    let mut discr_to_block: BTreeMap<u128, u32> = BTreeMap::new();
+    let mut ordered_discrs: Vec<u128> = Vec::new();
+    let mut cases: Vec<(u128, u32)> = Vec::new();
+    for &(code, vname) in table {
+        let Some(&discr) = variant_discr.get(vname) else {
+            continue;
+        };
+        let block = *discr_to_block.entry(discr).or_insert_with(|| {
+            ordered_discrs.push(discr);
+            ordered_discrs.len() as u32
+        });
+        cases.push(((code as u32) as u128, block));
+    }
+    let otherwise_block = *discr_to_block.entry(uncat_discr).or_insert_with(|| {
+        ordered_discrs.push(uncat_discr);
+        ordered_discrs.len() as u32
+    });
+    let mut discr_to_mc: BTreeMap<u128, u32> = BTreeMap::new();
+    for &discr in &ordered_discrs {
+        let mc_row = builder.rows(ExportSection::McKind);
+        builder.push_u8(ExportSection::McKind, schema::MC_INT);
+        builder.push_u32(ExportSection::McTy, kind_ety);
+        builder.push_u32(ExportSection::McA, 0);
+        builder.push_u32(ExportSection::McB, 0);
+        builder.push_u128(ExportSection::McValue, discr);
+        discr_to_mc.insert(discr, mc_row);
+    }
+
+    builder.push_u32(ExportSection::MirDef, def_map[decode_def as usize]);
+    builder.push_u32(ExportSection::MirFlags, schema::MIR_NOT_PROMOTED);
+    builder.push_u32(ExportSection::MirArgCount, 1);
+    builder.open(ExportSection::MirLocalStart);
+    builder.push_u32(ExportSection::LocalTy, kind_ety);
+    builder.push_u8(ExportSection::LocalFlags, schema::LOCAL_MUT);
+    builder.push_u32(ExportSection::LocalTy, i32_ety);
+    builder.push_u8(ExportSection::LocalFlags, 0);
+
+    builder.open(ExportSection::MirBlockStart);
+    let bb0_code = builder.rows(ExportSection::MirCode);
+    builder.push_u32(ExportSection::BlockCode, bb0_code);
+    builder.push_u8(ExportSection::BlockFlags, 0);
+    builder.push_u32(ExportSection::MirCode, schema::TM_SWITCH);
+    builder.push_u32(ExportSection::MirCode, schema::OPERAND_COPY);
+    builder.push_u32(ExportSection::MirCode, 1);
+    builder.push_u32(ExportSection::MirCode, 0);
+    builder.push_u32(ExportSection::MirCode, cases.len() as u32);
+    for (val, target) in cases {
+        builder.push_u32(ExportSection::MirCode, val as u32);
+        builder.push_u32(ExportSection::MirCode, (val >> 32) as u32);
+        builder.push_u32(ExportSection::MirCode, (val >> 64) as u32);
+        builder.push_u32(ExportSection::MirCode, (val >> 96) as u32);
+        builder.push_u32(ExportSection::MirCode, target);
+    }
+    builder.push_u32(ExportSection::MirCode, otherwise_block);
+
+    for &discr in &ordered_discrs {
+        let mc_row = discr_to_mc[&discr];
+        let bb_code = builder.rows(ExportSection::MirCode);
+        builder.push_u32(ExportSection::BlockCode, bb_code);
+        builder.push_u8(ExportSection::BlockFlags, 0);
+        builder.push_u32(ExportSection::MirCode, schema::ST_ASSIGN);
+        builder.push_u32(ExportSection::MirCode, 0);
+        builder.push_u32(ExportSection::MirCode, 0);
+        builder.push_u32(ExportSection::MirCode, schema::RV_USE);
+        builder.push_u32(ExportSection::MirCode, schema::OPERAND_CONST);
+        builder.push_u32(ExportSection::MirCode, mc_row);
+        builder.push_u32(ExportSection::MirCode, 0);
+        builder.push_u32(ExportSection::MirCode, schema::TM_RETURN);
+    }
 }
 
 fn exported_list(rec: nanorust_export::Record<'_>, key: u32, width: usize) -> R<Option<std::ops::Range<usize>>> {
@@ -8439,6 +9225,38 @@ fn export_simple_key(world: &World, ty: Ty, def_hashes: &[u128]) -> u128 {
         K::Ref => tag(11, 0),
         K::RefMut => tag(11, 1),
         K::FnPtr => tag(12, world.tys.args_of(ty).len() as u128),
+        K::Dyn => {
+            let dyn_id = world.tys.a(ty);
+            let principal = world.dyn_preds_of(dyn_id).and_then(|preds| {
+                preds.iter().find_map(|(pkind, pdef_hash, _, _)| {
+                    if *pkind != 0 {
+                        return None;
+                    }
+                    let resolved = world.ext.def_of_hash.get(pdef_hash).copied().or_else(|| {
+                        if *pdef_hash < (def_hashes.len() as u128) {
+                            let d = *pdef_hash as u32;
+                            if world.kind(d) == DefKind::Trait {
+                                return Some(d);
+                            }
+                        }
+                        None
+                    })?;
+                    if matches!(
+                        world.name(resolved),
+                        "Send" | "Sync" | "Unpin" | "Freeze" | "UnwindSafe" | "RefUnwindSafe"
+                    ) {
+                        return None;
+                    }
+                    def_hashes.get(resolved as usize).copied()
+                })
+            });
+            match principal {
+                Some(h) => tag(14, h as u64 as u128),
+                None => tag(15, 0),
+            }
+        }
+        K::Never => tag(16, 0),
+        K::Tuple => tag(17, world.tys.args_of(ty).len() as u128),
         _ => 0,
     }
 }
@@ -8799,33 +9617,43 @@ pub fn export_ty(
             builder.ty(schema::Ty::Param, idx, pname, 0, empty_list)
         }
         K::Dyn => {
-            let preds = world.dyn_preds_of(world.tys.a(ty)).expect("dyn predicates");
-            let mut rows = Vec::with_capacity(preds.len());
-            for &(kind, hash, ref args, term) in preds {
-                let def = world.ext.def_of_hash.get(&hash).copied().or_else(|| u32::try_from(hash).ok());
-                let Some(row) = def.and_then(|d| def_map.get(d as usize).copied()).filter(|row| *row != NONE) else {
-                    return builder.ty(schema::Ty::Error, 0, 0, 0, empty_list);
-                };
-                let params: Vec<u32> = args
-                    .iter()
-                    .map(|&arg| schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, arg, memo)))
-                    .collect();
-                let list = builder.list(&params);
-                let (pred, rhs) = match (kind, term) {
-                    (0, None) => {
-                        let auto = ["send", "sync", "unpin", "freeze"]
-                            .iter()
-                            .any(|key| world.ext.lang.get(*key) == Some(&hash));
-                        (if auto { schema::Pred::ExAuto } else { schema::Pred::ExTrait }, 0)
+            let mut rows = Vec::new();
+            if let Some(preds) = world.dyn_preds_of(world.tys.a(ty)).map(|p| p.to_vec()) {
+                for (kind, hash, args, term) in preds {
+                    let want_kind = if kind == 1 { DefKind::AssocTy } else { DefKind::Trait };
+                    let def = world.ext.def_of_hash.get(&hash).copied().or_else(|| {
+                        u32::try_from(hash)
+                            .ok()
+                            .filter(|&d| (d as usize) < def_map.len() && world.kind(d) == want_kind)
+                    });
+                    let Some(pdef) = def else {
+                        continue;
+                    };
+                    let row = def_map.get(pdef as usize).copied().unwrap_or(NONE);
+                    if row == NONE {
+                        continue;
                     }
-                    (1, Some(rhs)) => {
-                        let rhs = export_ty(world, builder, def_map, erased_region, rhs, memo);
-                        (schema::Pred::ExProjection, schema::tagged(schema::TAG_TY, rhs))
-                    }
-                    _ => return builder.ty(schema::Ty::Error, 0, 0, 0, empty_list),
-                };
-                let id = builder.pred(pred, row, list, rhs, 0);
-                rows.push(schema::tagged(schema::TAG_PRED, id));
+                    let params: Vec<u32> = args
+                        .into_iter()
+                        .map(|arg| schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, arg, memo)))
+                        .collect();
+                    let list = builder.list(&params);
+                    let (pred, rhs) = match (kind, term) {
+                        (0, None) => {
+                            let auto = ["send", "sync", "unpin", "freeze"]
+                                .iter()
+                                .any(|key| world.ext.lang.get(*key) == Some(&hash) || world.lang_items.get(*key).copied() == Some(pdef));
+                            (if auto { schema::Pred::ExAuto } else { schema::Pred::ExTrait }, 0)
+                        }
+                        (1, Some(rhs)) => {
+                            let rhs = export_ty(world, builder, def_map, erased_region, rhs, memo);
+                            (schema::Pred::ExProjection, schema::tagged(schema::TAG_TY, rhs))
+                        }
+                        _ => continue,
+                    };
+                    let id = builder.pred(pred, row, list, rhs, 0);
+                    rows.push(schema::tagged(schema::TAG_PRED, id));
+                }
             }
             let list = builder.list(&rows);
             builder.ty(schema::Ty::Dynamic, erased_region, 0, 0, list)
@@ -11794,4 +12622,3291 @@ fn run_lazy_check_waves(
         pool.retire();
     }
     reach
+}
+pub fn normalize_sysroot_source(src: &str) -> String {
+    use nanorust_syntax::{Edition, T, Tokens, lex};
+    let mut tokens = Tokens::default();
+    lex(src, Edition::E2024, &mut tokens);
+    let n = tokens.kind.len();
+    let mut out = String::with_capacity(src.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    let mut stub_id = 0usize;
+    let tok_text = |idx: usize| -> &str { &src[tokens.start[idx] as usize..tokens.end[idx] as usize] };
+    let match_close = |open_idx: usize, open_k: T, close_k: T| -> Option<usize> {
+        let mut depth = 0usize;
+        let mut j = open_idx;
+        while j < n {
+            if tokens.kind[j] == open_k {
+                depth += 1;
+            } else if tokens.kind[j] == close_k {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            j += 1;
+        }
+        None
+    };
+    while i < n {
+        let k = tokens.kind[i];
+        if k.is_doc() {
+            out.push_str(&src[cursor..tokens.start[i] as usize]);
+            out.push(' ');
+            cursor = tokens.end[i] as usize;
+            i += 1;
+            continue;
+        }
+        if k == T::KwType
+            && i + 4 < n
+            && tokens.kind[i + 1] == T::Ident
+            && tok_text(i + 1) == "Infallible"
+            && tokens.kind[i + 2] == T::Eq
+            && tokens.kind[i + 3] == T::Bang
+            && tokens.kind[i + 4] == T::Semi
+        {
+            out.push_str(&src[cursor..tokens.start[i] as usize]);
+            out.push_str("enum Infallible {}");
+            cursor = tokens.end[i + 4] as usize;
+            i += 5;
+            continue;
+        }
+        if k == T::KwType
+            && i + 4 < n
+            && tokens.kind[i + 1] == T::Ident
+            && tok_text(i + 1) == "Error"
+            && tokens.kind[i + 2] == T::Eq
+            && tokens.kind[i + 3] == T::Bang
+            && tokens.kind[i + 4] == T::Semi
+        {
+            out.push_str(&src[cursor..tokens.start[i] as usize]);
+            out.push_str("type Error = crate::convert::Infallible;");
+            cursor = tokens.end[i + 4] as usize;
+            i += 5;
+            continue;
+        }
+        if k == T::Ident
+            && tok_text(i) == "Result"
+            && i + 5 < n
+            && tokens.kind[i + 1] == T::Lt
+            && tokens.kind[i + 2] == T::KwSelfType
+            && tokens.kind[i + 3] == T::Comma
+            && tokens.kind[i + 4] == T::Bang
+            && tokens.kind[i + 5] == T::Gt
+        {
+            out.push_str(&src[cursor..tokens.start[i] as usize]);
+            out.push_str("Result<Self, crate::convert::Infallible>");
+            cursor = tokens.end[i + 5] as usize;
+            i += 6;
+            continue;
+        }
+        if k == T::Ident
+            && tok_text(i) == "pattern_type"
+            && i + 2 < n
+            && tokens.kind[i + 1] == T::Bang
+            && tokens.kind[i + 2] == T::OpenParen
+            && let Some(close) = match_close(i + 2, T::OpenParen, T::CloseParen)
+        {
+            let mut is_idx = None;
+            let mut depth = 0usize;
+            let mut j = i + 3;
+            while j < close {
+                let jk = tokens.kind[j];
+                if jk.is_open() {
+                    depth += 1;
+                } else if jk.is_close() {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && jk == T::Ident && tok_text(j) == "is" {
+                    is_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(is_tok) = is_idx
+                && is_tok > i + 3
+            {
+                let mut start_tok = i;
+                while start_tok >= 2 {
+                    let prev1 = tokens.kind[start_tok - 1];
+                    let prev2 = tokens.kind[start_tok - 2];
+                    if tok_text(start_tok - 1) == "::" && (prev2.is_ident_like() || prev2 == T::KwCrate) {
+                        start_tok -= 2;
+                    } else if start_tok >= 3
+                        && prev1 == T::Colon
+                        && prev2 == T::Colon
+                        && (tokens.kind[start_tok - 3].is_ident_like() || tokens.kind[start_tok - 3] == T::KwCrate)
+                    {
+                        start_tok -= 3;
+                    } else {
+                        break;
+                    }
+                }
+                let start_byte = (tokens.start[start_tok] as usize).max(cursor);
+                let ty_str = src[tokens.start[i + 3] as usize..tokens.start[is_tok] as usize].trim();
+                let pat_str = src[tokens.end[is_tok] as usize..tokens.start[close] as usize].trim();
+                let repl = if pat_str == "!null"
+                    && let Some(rest) = ty_str.strip_prefix("*const ")
+                {
+                    format!("&'static {}", rest.trim())
+                } else if pat_str == "!null"
+                    && let Some(rest) = ty_str.strip_prefix("*mut ")
+                {
+                    format!("&'static mut {}", rest.trim())
+                } else {
+                    ty_str.to_string()
+                };
+                out.push_str(&src[cursor..start_byte]);
+                out.push_str(&repl);
+                cursor = tokens.end[close] as usize;
+                i = close + 1;
+                continue;
+            }
+        }
+        if k == T::Dollar
+            && i + 2 < n
+            && tokens.kind[i + 1] == T::OpenBrace
+            && tok_text(i + 2) == "concat"
+            && let Some(close) = match_close(i + 1, T::OpenBrace, T::CloseBrace)
+        {
+            out.push_str(&src[cursor..tokens.start[i] as usize]);
+            out.push_str("__nr_mve_concat");
+            cursor = tokens.end[close] as usize;
+            i = close + 1;
+            continue;
+        }
+        if k == T::Ident
+            && tok_text(i) == "maybe_tuple_doc"
+            && i + 2 < n
+            && tokens.kind[i + 1] == T::Bang
+            && tokens.kind[i + 2] == T::OpenBrace
+            && let Some(close) = match_close(i + 2, T::OpenBrace, T::CloseBrace)
+        {
+            let mut at_idx = None;
+            let mut depth = 0usize;
+            let mut j = i + 3;
+            while j < close {
+                let jk = tokens.kind[j];
+                if jk.is_open() {
+                    depth += 1;
+                } else if jk.is_close() {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && jk == T::At {
+                    at_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(at_tok) = at_idx {
+                let inner = &src[tokens.end[at_tok] as usize..tokens.start[close] as usize];
+                out.push_str(&src[cursor..tokens.start[i] as usize]);
+                if !inner.contains("${count(") {
+                    out.push_str(&normalize_sysroot_source(inner));
+                }
+                cursor = tokens.end[close] as usize;
+                i = close + 1;
+                continue;
+            }
+        }
+        if k == T::Ident
+            && matches!(tok_text(i), "lexical_partial_cmp" | "lexical_ord" | "lexical_chain" | "lexical_cmp")
+            && i + 2 < n
+            && tokens.kind[i + 1] == T::Bang
+            && tokens.kind[i + 2] == T::OpenParen
+            && let Some(close) = match_close(i + 2, T::OpenParen, T::CloseParen)
+            && src[tokens.start[i + 2] as usize..tokens.end[close] as usize].contains("${ignore(")
+        {
+            out.push_str(&src[cursor..tokens.start[i] as usize]);
+            out.push_str("loop {}");
+            cursor = tokens.end[close] as usize;
+            i = close + 1;
+            continue;
+        }
+        if k == T::Dollar
+            && i + 1 < n
+            && tokens.kind[i + 1] == T::OpenParen
+            && let Some(close) = match_close(i + 1, T::OpenParen, T::CloseParen)
+        {
+            let rep_slice = &src[tokens.start[i + 1] as usize..tokens.end[close] as usize];
+            if rep_slice.contains("${ignore(") && rep_slice.contains("${index(") {
+                let mut end_tok = close;
+                if end_tok + 3 < n
+                    && ((tok_text(end_tok + 1) == "&" && tok_text(end_tok + 2) == "&")
+                        || (tok_text(end_tok + 1) == "|" && tok_text(end_tok + 2) == "|"))
+                    && matches!(tokens.kind[end_tok + 3], T::Plus | T::Star)
+                {
+                    end_tok += 3;
+                } else if end_tok + 2 < n
+                    && matches!(tok_text(end_tok + 1), "&&" | "||" | ",")
+                    && matches!(tokens.kind[end_tok + 2], T::Plus | T::Star)
+                {
+                    end_tok += 2;
+                } else if end_tok + 1 < n && matches!(tokens.kind[end_tok + 1], T::Plus | T::Star | T::Question) {
+                    end_tok += 1;
+                }
+                out.push_str(&src[cursor..tokens.start[i] as usize]);
+                out.push_str("loop {}");
+                cursor = tokens.end[end_tok] as usize;
+                i = end_tok + 1;
+                continue;
+            }
+            if close == i + 4
+                && tokens.kind[i + 2] == T::Dollar
+                && (tokens.kind[i + 3] == T::KwConst || tok_text(i + 3) == "const")
+                && close + 2 < n
+                && tokens.kind[close + 1] == T::Question
+                && matches!(tokens.kind[close + 2], T::KwImpl | T::KwTrait | T::KwUnsafe)
+            {
+                out.push_str(&src[cursor..tokens.start[i] as usize]);
+                cursor = tokens.end[close + 1] as usize;
+                i = close + 2;
+                continue;
+            }
+            if close == i + 6
+                && tokens.kind[i + 2] == T::OpenBracket
+                && tokens.kind[i + 3] == T::Dollar
+                && (tokens.kind[i + 4] == T::KwConst || tok_text(i + 4) == "const")
+                && tokens.kind[i + 5] == T::CloseBracket
+                && close + 1 < n
+                && tokens.kind[close + 1] == T::Question
+            {
+                out.push_str(&src[cursor..tokens.start[i] as usize]);
+                out.push(' ');
+                cursor = tokens.end[close + 1] as usize;
+                i = close + 2;
+                continue;
+            }
+        }
+        if k == T::Pound && i + 2 < n && tokens.kind[i + 1] == T::OpenBracket {
+            let attr_ident = tok_text(i + 2);
+            let always_strip = matches!(attr_ident, "rustc_assert_variance" | "may_dangle" | "pointee")
+                || (attr_ident == "lint"
+                    && ((i + 4 < n && tok_text(i + 3) == "::" && tok_text(i + 4) == "panics_when_zero")
+                        || (i + 5 < n && tok_text(i + 3) == ":" && tok_text(i + 4) == ":" && tok_text(i + 5) == "panics_when_zero")));
+            let generic_param_attr =
+                matches!(attr_ident, "unstable" | "stable" | "cfg_attr") && i > 0 && matches!(tokens.kind[i - 1], T::Lt | T::Comma);
+            if (always_strip || generic_param_attr)
+                && let Some(close) = match_close(i + 1, T::OpenBracket, T::CloseBracket)
+            {
+                let do_strip = always_strip
+                    || (close + 2 < n
+                        && tokens.kind[close + 1] == T::Ident
+                        && matches!(tokens.kind[close + 2], T::Colon | T::Eq | T::Comma | T::Gt));
+                if do_strip {
+                    out.push_str(&src[cursor..tokens.start[i] as usize]);
+                    out.push(' ');
+                    cursor = tokens.end[close] as usize;
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if k == T::OpenBracket && i + 2 < n && tokens.kind[i + 1] == T::KwConst && tokens.kind[i + 2] == T::CloseBracket {
+            out.push_str(&src[cursor..tokens.start[i] as usize]);
+            out.push(' ');
+            cursor = tokens.end[i + 2] as usize;
+            i += 3;
+            continue;
+        }
+        if k == T::KwImpl
+            && i + 1 < n
+            && tokens.kind[i + 1] == T::OpenParen
+            && let Some(close) = match_close(i + 1, T::OpenParen, T::CloseParen)
+        {
+            let mut look = close + 1;
+            while look < n && matches!(tokens.kind[look], T::KwConst | T::KwUnsafe) {
+                look += 1;
+            }
+            if look < n && tokens.kind[look] == T::KwTrait {
+                out.push_str(&src[cursor..tokens.start[i] as usize]);
+                cursor = tokens.end[close] as usize;
+                i = close + 1;
+                continue;
+            }
+        }
+        if k == T::KwConst && i + 1 < n {
+            let next = tokens.kind[i + 1];
+            let next2 = tokens.kind.get(i + 2).copied();
+            if next == T::KwTrait || next == T::KwImpl || (next == T::KwUnsafe && matches!(next2, Some(T::KwTrait | T::KwImpl))) {
+                out.push_str(&src[cursor..tokens.start[i] as usize]);
+                cursor = tokens.end[i] as usize;
+                i += 1;
+                continue;
+            }
+        }
+        if k == T::KwUnsafe && i + 2 < n && tokens.kind[i + 1] == T::KwConst && matches!(tokens.kind[i + 2], T::KwImpl | T::KwTrait) {
+            out.push_str(&src[cursor..tokens.start[i + 1] as usize]);
+            cursor = tokens.end[i + 1] as usize;
+            i += 2;
+            continue;
+        }
+        if k == T::KwImpl && i + 1 < n && tokens.kind[i + 1] == T::KwConst {
+            out.push_str(&src[cursor..tokens.start[i + 1] as usize]);
+            cursor = tokens.end[i + 1] as usize;
+            i += 2;
+            continue;
+        }
+        if k == T::Ident
+            && i >= 2
+            && tokens.kind[i - 1] == T::OpenBracket
+            && tokens.kind[i - 2] == T::Pound
+            && tok_text(i) == "derive_const"
+        {
+            out.push_str(&src[cursor..tokens.start[i] as usize]);
+            out.push_str("derive");
+            cursor = tokens.end[i] as usize;
+            i += 1;
+            continue;
+        }
+        if tok_text(i) == "final" {
+            let mut look = i + 1;
+            while look < n && matches!(tokens.kind[look], T::KwConst | T::KwUnsafe | T::KwAsync) {
+                look += 1;
+            }
+            if look < n && tokens.kind[look] == T::KwFn {
+                out.push_str(&src[cursor..tokens.start[i] as usize]);
+                cursor = tokens.end[i] as usize;
+                i += 1;
+                continue;
+            }
+        }
+        if k == T::Star && i + 2 < n && matches!(tokens.kind[i + 1], T::KwConst | T::KwMut) && tokens.kind[i + 2] == T::KwImpl {
+            let mut j = i + 3;
+            while j < n && !matches!(tokens.kind[j], T::Comma | T::CloseParen | T::Semi | T::OpenBrace | T::Minus) {
+                j += 1;
+            }
+            out.push_str(&src[cursor..tokens.start[i + 2] as usize]);
+            out.push_str("()");
+            cursor = tokens.start[j] as usize;
+            i = j;
+            continue;
+        }
+        if k == T::KwTrait && i + 1 < n && tokens.kind[i + 1].is_ident_like() {
+            let mut j = i + 2;
+            if j < n && tokens.kind[j] == T::Lt {
+                let mut depth = 0usize;
+                while j < n {
+                    if tokens.kind[j] == T::Lt {
+                        depth += 1;
+                    } else if tokens.kind[j] == T::Gt {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            if j < n && tokens.kind[j] == T::Eq {
+                let mut semi = j + 1;
+                while semi < n && tokens.kind[semi] != T::Semi && tokens.kind[semi] != T::OpenBrace {
+                    semi += 1;
+                }
+                if semi < n && tokens.kind[semi] == T::Semi {
+                    out.push_str(&src[cursor..tokens.start[j] as usize]);
+                    out.push(':');
+                    out.push_str(&src[tokens.end[j] as usize..tokens.start[semi] as usize]);
+                    out.push_str(" {}");
+                    cursor = tokens.end[semi] as usize;
+                    i = semi + 1;
+                    continue;
+                }
+            }
+        }
+        if k == T::KwPub {
+            let mut m = i + 1;
+            if m < n
+                && tokens.kind[m] == T::OpenParen
+                && let Some(c) = match_close(m, T::OpenParen, T::CloseParen)
+            {
+                m = c + 1;
+            }
+            if m < n
+                && (tokens.kind[m] == T::KwMacro || (tokens.kind[m] == T::Ident && tok_text(m) == "macro"))
+                && m + 1 < n
+                && tokens.kind[m + 1].is_ident_like()
+                && (m + 2 >= n || tokens.kind[m + 2] != T::Bang)
+            {
+                let mut b = m + 2;
+                if b < n
+                    && tokens.kind[b] == T::OpenParen
+                    && let Some(c) = match_close(b, T::OpenParen, T::CloseParen)
+                {
+                    b = c + 1;
+                }
+                if b < n
+                    && tokens.kind[b] == T::OpenBrace
+                    && let Some(close) = match_close(b, T::OpenBrace, T::CloseBrace)
+                {
+                    out.push_str(&src[cursor..tokens.start[i] as usize]);
+                    stub_id += 1;
+                    out.push_str(&format!("mod __nr_mac_{stub_id} {{}}"));
+                    cursor = tokens.end[close] as usize;
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if (k == T::KwMacro || (k == T::Ident && tok_text(i) == "macro"))
+            && (i == 0 || !matches!(tokens.kind[i - 1], T::KwPub | T::CloseParen))
+            && i + 2 < n
+            && tokens.kind[i + 1].is_ident_like()
+            && tokens.kind[i + 2] == T::OpenBrace
+            && let Some(close) = match_close(i + 2, T::OpenBrace, T::CloseBrace)
+        {
+            let mut depth = 0usize;
+            let mut rewritten = String::new();
+            let mut rcur = tokens.start[i + 2] as usize;
+            let mut j = i + 3;
+            let mut has_arrow = false;
+            while j < close {
+                let jk = tokens.kind[j];
+                if jk.is_open() {
+                    depth += 1;
+                } else if jk.is_close() {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && jk == T::Eq && j + 1 < close && tokens.kind[j + 1] == T::Gt {
+                    has_arrow = true;
+                } else if depth == 0 && jk == T::Comma {
+                    rewritten.push_str(&src[rcur..tokens.start[j] as usize]);
+                    rewritten.push(';');
+                    rcur = tokens.end[j] as usize;
+                }
+                j += 1;
+            }
+            if has_arrow {
+                rewritten.push_str(&src[rcur..tokens.end[close] as usize]);
+                out.push_str(&src[cursor..tokens.start[i] as usize]);
+                out.push_str("macro_rules! ");
+                out.push_str(tok_text(i + 1));
+                out.push(' ');
+                out.push_str(&rewritten);
+                cursor = tokens.end[close] as usize;
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&src[cursor..]);
+    out
+}
+
+pub fn default_sysroot_cfg(target_os: &str, target_family: &str, target_arch: &str) -> Vec<(String, Option<String>)> {
+    let mut cfg = vec![
+        ("debug_assertions".to_string(), None),
+        ("overflow_checks".to_string(), None),
+        ("ub_checks".to_string(), None),
+        ("target_thread_local".to_string(), None),
+        ("target_has_atomic".to_string(), None),
+        ("target_has_atomic_load_store".to_string(), None),
+        ("target_has_atomic_equal_alignment".to_string(), None),
+        ("target_os".to_string(), Some(target_os.to_string())),
+        ("target_family".to_string(), Some(target_family.to_string())),
+        ("target_arch".to_string(), Some(target_arch.to_string())),
+        ("target_env".to_string(), Some("gnu".to_string())),
+        ("target_abi".to_string(), Some(String::new())),
+        ("target_vendor".to_string(), Some("unknown".to_string())),
+        ("target_endian".to_string(), Some("little".to_string())),
+        ("target_pointer_width".to_string(), Some("64".to_string())),
+        (
+            "target_c_char".to_string(),
+            Some(
+                if target_os == "linux" && target_arch == "aarch64" {
+                    "u8"
+                } else {
+                    "i8"
+                }
+                .to_string(),
+            ),
+        ),
+        ("target_c_short".to_string(), Some("i16".to_string())),
+        ("target_c_int".to_string(), Some("i32".to_string())),
+        ("target_c_long".to_string(), Some("i64".to_string())),
+        ("target_c_longlong".to_string(), Some("i64".to_string())),
+        ("target_c_float".to_string(), Some("f32".to_string())),
+        ("target_c_double".to_string(), Some("f64".to_string())),
+        ("panic".to_string(), Some("unwind".to_string())),
+    ];
+    if target_family == "unix" {
+        cfg.push(("unix".to_string(), None));
+    }
+    for width in ["8", "16", "32", "64", "ptr"] {
+        cfg.push(("target_has_atomic".to_string(), Some(width.to_string())));
+        cfg.push(("target_has_atomic_load_store".to_string(), Some(width.to_string())));
+        cfg.push(("target_has_atomic_equal_alignment".to_string(), Some(width.to_string())));
+    }
+    cfg.push(("target_has_atomic".to_string(), Some("cas".to_string())));
+    if target_arch == "x86_64" {
+        cfg.push(("target_feature".to_string(), Some("fxsr".to_string())));
+        cfg.push(("target_feature".to_string(), Some("sse".to_string())));
+        cfg.push(("target_feature".to_string(), Some("sse2".to_string())));
+        cfg.push(("target_feature".to_string(), Some("x87".to_string())));
+    } else if target_arch == "aarch64" {
+        cfg.push(("target_feature".to_string(), Some("neon".to_string())));
+    }
+    cfg
+}
+
+pub fn build_crate_signatures_only(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    deps: Vec<&'static [u8]>,
+    config: ColdConfig,
+    extern_aliases: &BTreeMap<String, String>,
+) -> R<ColdProgram> {
+    let mut world = World::new();
+    world.overflow_checks = config.overflow_checks;
+    world.panic_symbols = std::sync::Arc::new(config.panic_symbols);
+    if !deps.is_empty() {
+        world
+            .load_records(deps, None)
+            .map_err(|_| Error::Unsupported("export record", u32::MAX))?;
+        let mut layout_recs = Vec::new();
+        for (idx, rec) in world.ext.recs.iter().enumerate() {
+            if rec_has_valid_layouts(rec) {
+                layout_recs.push(idx as u16);
+            }
+        }
+        world.ext.layout_recs = std::sync::Arc::new(layout_recs);
+    }
+    register_extern_aliases(&mut world, extern_aliases);
+    let mut items = Items {
+        cfg: config.cfg,
+        skip_keys: true,
+        ..Items::default()
+    };
+    let root_node = root.file.ast.root();
+    items.push_file(root, String::new());
+    collect(&mut world, &mut items, 0, root_node, 0, load)?;
+    let local_defs_end = world.def_kind.len() as u32;
+    register_extern_aliases(&mut world, extern_aliases);
+    crate::collect::materialize_pub_reexports(&mut world, &items, local_defs_end);
+    collect_adt_reprs(&mut world, &items);
+    lower_signatures(&mut world, &mut items)?;
+    crate::collect::materialize_pub_reexports(&mut world, &items, local_defs_end);
+    let signature_errors = items.signature_errors.iter().filter(|(d, _)| *d < local_defs_end).count();
+    Ok(ColdProgram {
+        world,
+        items,
+        module: nanorust_ir::Module::default(),
+        precompiled: BTreeMap::new(),
+        bodies: 0,
+        checked: 0,
+        lowered: 0,
+        monomorphized: 0,
+        unresolved_extern_calls: 0,
+        unresolved_extern_counts: BTreeMap::new(),
+        signature_errors,
+        signature_error_indices: Vec::new(),
+        refused: Vec::new(),
+        verdict_hits: 0,
+        verdict_misses: 0,
+    })
+}
+
+fn collect_elf_defined_syms_pure(bytes: &[u8], out: &mut std::collections::BTreeSet<String>) {
+    if bytes.len() < 64 || bytes[0..4] != [0x7f, b'E', b'L', b'F'] || bytes[4] != 2 || bytes[5] != 1 {
+        return;
+    }
+    let read_u16 = |off: usize| -> Option<u16> {
+        let s = bytes.get(off..off + 2)?;
+        Some(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = bytes.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let s = bytes.get(off..off + 8)?;
+        Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    };
+    let Some(shoff) = read_u64(40).map(|v| v as usize) else {
+        return;
+    };
+    let Some(shentsize) = read_u16(58).map(|v| v as usize) else {
+        return;
+    };
+    let Some(shnum) = read_u16(60).map(|v| v as usize) else {
+        return;
+    };
+    if shentsize < 64 {
+        return;
+    }
+    for si in 0..shnum {
+        let base = shoff.saturating_add(si.saturating_mul(shentsize));
+        if read_u32(base + 4) != Some(2) {
+            continue;
+        }
+        let (Some(sym_off), Some(sym_size), Some(str_idx)) = (
+            read_u64(base + 24).map(|v| v as usize),
+            read_u64(base + 32).map(|v| v as usize),
+            read_u32(base + 40).map(|v| v as usize),
+        ) else {
+            continue;
+        };
+        let sym_ent = read_u64(base + 56).map_or(24, |v| (v as usize).max(24));
+        if str_idx >= shnum {
+            continue;
+        }
+        let str_base = shoff.saturating_add(str_idx.saturating_mul(shentsize));
+        let (Some(str_off), Some(str_size)) = (
+            read_u64(str_base + 24).map(|v| v as usize),
+            read_u64(str_base + 32).map(|v| v as usize),
+        ) else {
+            continue;
+        };
+        let Some(strtab) = bytes.get(str_off..str_off.saturating_add(str_size)) else {
+            continue;
+        };
+        let nsyms = sym_size / sym_ent;
+        for idx in 1..nsyms {
+            let soff = sym_off + idx * sym_ent;
+            let (Some(st_name), Some(&st_info), Some(st_shndx)) =
+                (read_u32(soff).map(|v| v as usize), bytes.get(soff + 4), read_u16(soff + 6))
+            else {
+                break;
+            };
+            let bind = st_info >> 4;
+            let st_type = st_info & 0x0f;
+            if (bind == 1 || bind == 2)
+                && st_shndx != 0
+                && st_type != 3
+                && st_type != 4
+                && let Some(tail) = strtab.get(st_name..)
+            {
+                let end = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+                if end > 0
+                    && let Ok(name) = std::str::from_utf8(&tail[..end])
+                {
+                    out.insert(name.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn collect_rlib_defined_syms_pure(bytes: &[u8], out: &mut std::collections::BTreeSet<String>) {
+    if bytes.len() < 8
+        || &bytes[0..8]
+            != b"!<arch>
+"
+    {
+        return;
+    }
+    let mut pos = 8usize;
+    while pos + 60 <= bytes.len() {
+        let hdr = &bytes[pos..pos + 60];
+        let size_str = std::str::from_utf8(&hdr[48..58]).unwrap_or("").trim();
+        let Ok(size) = size_str.parse::<usize>() else {
+            break;
+        };
+        let data_start = pos + 60;
+        let data_end = data_start.saturating_add(size);
+        if data_end > bytes.len() {
+            break;
+        }
+        let member = &bytes[data_start..data_end];
+        if member.len() >= 64 && member[0..4] == [0x7f, b'E', b'L', b'F'] {
+            collect_elf_defined_syms_pure(member, out);
+        }
+        pos = data_end + (data_end & 1);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum V0Path {
+    CrateRoot(String),
+    Nested {
+        ns: u8,
+        parent: Box<V0Path>,
+        ident: String,
+    },
+    InherentImpl {
+        impl_path: Box<V0Path>,
+        self_ty: Box<V0Ty>,
+    },
+    TraitImpl {
+        impl_path: Box<V0Path>,
+        self_ty: Box<V0Ty>,
+        trait_path: Box<V0Path>,
+    },
+    TraitDef,
+    Generic {
+        path: Box<V0Path>,
+        args: Vec<V0Arg>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum V0Arg {
+    Lifetime,
+    Type(V0Ty),
+    Const(Option<u64>),
+}
+
+#[derive(Clone, Debug)]
+enum V0Ty {
+    Prim(u8),
+    Array(Box<V0Ty>, Option<u64>),
+    Slice(Box<V0Ty>),
+    Tuple(Vec<V0Ty>),
+    Ref(bool, Box<V0Ty>),
+    Ptr(bool, Box<V0Ty>),
+    FnPtr(Vec<V0Ty>, Box<V0Ty>),
+    Dyn,
+    Path(Box<V0Path>),
+}
+
+struct V0Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> V0Parser<'a> {
+    fn new(sym: &'a str) -> Option<Self> {
+        let bytes = sym.as_bytes();
+        if bytes.len() < 3 || bytes[0] != b'_' || bytes[1] != b'R' {
+            return None;
+        }
+        let mut pos = 2usize;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        Some(Self { bytes, pos })
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let b = self.bytes.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn parse_base62(&mut self) -> Option<u64> {
+        if self.peek() == Some(b'_') {
+            self.pos += 1;
+            return Some(0);
+        }
+        let mut val = 0u64;
+        let mut any = false;
+        while let Some(b) = self.next() {
+            if b == b'_' {
+                return any.then(|| val.saturating_add(1));
+            }
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u64,
+                b'a'..=b'z' => (b - b'a' + 10) as u64,
+                b'A'..=b'Z' => (b - b'A' + 36) as u64,
+                _ => return None,
+            };
+            val = val.checked_mul(62)?.checked_add(d)?;
+            any = true;
+        }
+        None
+    }
+
+    fn parse_disambiguator(&mut self) -> Option<u64> {
+        if self.peek() == Some(b's') {
+            self.pos += 1;
+            self.parse_base62()
+        } else {
+            Some(0)
+        }
+    }
+
+    fn parse_ident(&mut self) -> Option<String> {
+        let _puny = if self.peek() == Some(b'u') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+        let mut len = 0usize;
+        let mut digits = 0usize;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                len = len.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+                self.pos += 1;
+                digits += 1;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            return None;
+        }
+        if self.peek() == Some(b'_') {
+            self.pos += 1;
+        }
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        std::str::from_utf8(slice).ok().map(str::to_string)
+    }
+
+    fn parse_backref<T>(&mut self, depth: u32, f: impl FnOnce(&mut Self, u32) -> Option<T>) -> Option<T> {
+        if depth > 32 {
+            return None;
+        }
+        let off = self.parse_base62()? as usize;
+        let target = 2usize.checked_add(off)?;
+        if target >= self.pos || target >= self.bytes.len() {
+            return None;
+        }
+        let saved = self.pos;
+        self.pos = target;
+        let res = f(self, depth + 1);
+        self.pos = saved;
+        res
+    }
+
+    fn parse_path(&mut self, depth: u32) -> Option<V0Path> {
+        if depth > 32 {
+            return None;
+        }
+        match self.next()? {
+            b'C' => {
+                self.parse_disambiguator()?;
+                let ident = self.parse_ident()?;
+                Some(V0Path::CrateRoot(ident))
+            }
+            b'M' => {
+                self.parse_disambiguator()?;
+                let impl_path = self.parse_path(depth + 1)?;
+                let self_ty = self.parse_ty(depth + 1)?;
+                Some(V0Path::InherentImpl {
+                    impl_path: Box::new(impl_path),
+                    self_ty: Box::new(self_ty),
+                })
+            }
+            b'X' => {
+                self.parse_disambiguator()?;
+                let impl_path = self.parse_path(depth + 1)?;
+                let self_ty = self.parse_ty(depth + 1)?;
+                let trait_path = self.parse_path(depth + 1)?;
+                Some(V0Path::TraitImpl {
+                    impl_path: Box::new(impl_path),
+                    self_ty: Box::new(self_ty),
+                    trait_path: Box::new(trait_path),
+                })
+            }
+            b'Y' => {
+                let _self_ty = self.parse_ty(depth + 1)?;
+                let _trait_path = self.parse_path(depth + 1)?;
+                Some(V0Path::TraitDef)
+            }
+            b'N' => {
+                let ns = self.next()?;
+                let parent = self.parse_path(depth + 1)?;
+                self.parse_disambiguator()?;
+                let ident = self.parse_ident()?;
+                Some(V0Path::Nested {
+                    ns,
+                    parent: Box::new(parent),
+                    ident,
+                })
+            }
+            b'I' => {
+                let path = self.parse_path(depth + 1)?;
+                let mut args = Vec::new();
+                while self.peek() != Some(b'E') {
+                    args.push(self.parse_arg(depth + 1)?);
+                }
+                self.next()?;
+                Some(V0Path::Generic {
+                    path: Box::new(path),
+                    args,
+                })
+            }
+            b'B' => self.parse_backref(depth, Self::parse_path),
+            _ => None,
+        }
+    }
+
+    fn parse_arg(&mut self, depth: u32) -> Option<V0Arg> {
+        if depth > 32 {
+            return None;
+        }
+        match self.peek()? {
+            b'L' => {
+                self.next()?;
+                self.parse_base62()?;
+                Some(V0Arg::Lifetime)
+            }
+            b'K' => {
+                self.next()?;
+                Some(V0Arg::Const(self.parse_const(depth + 1)?))
+            }
+            _ => Some(V0Arg::Type(self.parse_ty(depth + 1)?)),
+        }
+    }
+
+    fn parse_const(&mut self, depth: u32) -> Option<Option<u64>> {
+        if depth > 32 {
+            return None;
+        }
+        if self.peek() == Some(b'B') {
+            self.next()?;
+            return self.parse_backref(depth, Self::parse_const);
+        }
+        if self.peek() == Some(b'p') {
+            self.next()?;
+            return Some(None);
+        }
+        let _ty = self.parse_ty(depth + 1)?;
+        match self.peek()? {
+            b'p' => {
+                self.next()?;
+                Some(None)
+            }
+            b'n' | b'0'..=b'9' | b'a'..=b'f' => {
+                let neg = if self.peek() == Some(b'n') {
+                    self.next()?;
+                    true
+                } else {
+                    false
+                };
+                let mut val = 0u64;
+                let mut any = false;
+                while let Some(b) = self.next() {
+                    if b == b'_' {
+                        return Some((any && !neg).then_some(val));
+                    }
+                    let d = match b {
+                        b'0'..=b'9' => (b - b'0') as u64,
+                        b'a'..=b'f' => (b - b'a' + 10) as u64,
+                        _ => return None,
+                    };
+                    val = val.wrapping_shl(4) | d;
+                    any = true;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_ty(&mut self, depth: u32) -> Option<V0Ty> {
+        if depth > 32 {
+            return None;
+        }
+        let b = self.peek()?;
+        match b {
+            b'a' | b'b' | b'c' | b'd' | b'e' | b'f' | b'h' | b'i' | b'j' | b'l' | b'm' | b'n' | b'o' | b'p' | b's' | b't' | b'u' | b'v'
+            | b'x' | b'y' | b'z' => {
+                self.next()?;
+                Some(V0Ty::Prim(b))
+            }
+            b'A' => {
+                self.next()?;
+                let elem = self.parse_ty(depth + 1)?;
+                let len = self.parse_const(depth + 1)?;
+                Some(V0Ty::Array(Box::new(elem), len))
+            }
+            b'S' => {
+                self.next()?;
+                let elem = self.parse_ty(depth + 1)?;
+                Some(V0Ty::Slice(Box::new(elem)))
+            }
+            b'T' => {
+                self.next()?;
+                let mut elems = Vec::new();
+                while self.peek() != Some(b'E') {
+                    elems.push(self.parse_ty(depth + 1)?);
+                }
+                self.next()?;
+                Some(V0Ty::Tuple(elems))
+            }
+            b'R' | b'Q' => {
+                self.next()?;
+                let is_mut = b == b'Q';
+                if self.peek() == Some(b'L') {
+                    self.next()?;
+                    self.parse_base62()?;
+                }
+                let inner = self.parse_ty(depth + 1)?;
+                Some(V0Ty::Ref(is_mut, Box::new(inner)))
+            }
+            b'P' | b'O' => {
+                self.next()?;
+                let is_mut = b == b'O';
+                let inner = self.parse_ty(depth + 1)?;
+                Some(V0Ty::Ptr(is_mut, Box::new(inner)))
+            }
+            b'F' => {
+                self.next()?;
+                if self.peek() == Some(b'G') {
+                    self.next()?;
+                    self.parse_base62()?;
+                }
+                if self.peek() == Some(b'U') {
+                    self.next()?;
+                }
+                if self.peek() == Some(b'K') {
+                    self.next()?;
+                    if self.peek() == Some(b'C') {
+                        self.next()?;
+                    } else {
+                        let _ = self.parse_ident()?;
+                    }
+                }
+                let mut params = Vec::new();
+                while self.peek() != Some(b'E') {
+                    params.push(self.parse_ty(depth + 1)?);
+                }
+                self.next()?;
+                let ret = self.parse_ty(depth + 1)?;
+                Some(V0Ty::FnPtr(params, Box::new(ret)))
+            }
+            b'D' => {
+                self.next()?;
+                if self.peek() == Some(b'G') {
+                    self.next()?;
+                    self.parse_base62()?;
+                }
+                while self.peek() != Some(b'E') {
+                    let _ = self.parse_path(depth + 1)?;
+                    while self.peek() == Some(b'p') {
+                        self.next()?;
+                        let _ = self.parse_ident()?;
+                        let _ = self.parse_ty(depth + 1)?;
+                    }
+                }
+                self.next()?;
+                if self.peek() == Some(b'L') {
+                    self.next()?;
+                    self.parse_base62()?;
+                }
+                Some(V0Ty::Dyn)
+            }
+            b'B' => {
+                self.next()?;
+                self.parse_backref(depth, Self::parse_ty)
+            }
+            _ => Some(V0Ty::Path(Box::new(self.parse_path(depth + 1)?))),
+        }
+    }
+}
+
+fn v0_plain_path_str(path: &V0Path) -> Option<String> {
+    match path {
+        V0Path::CrateRoot(c) => Some(c.clone()),
+        V0Path::Nested { ns, parent, ident } if matches!(*ns, b't' | b'v') => {
+            let mut p = v0_plain_path_str(parent)?;
+            p.push_str("::");
+            p.push_str(ident);
+            Some(p)
+        }
+        V0Path::Generic { path, .. } => v0_plain_path_str(path),
+        _ => None,
+    }
+}
+
+fn v0_ty_head_key(ty: &V0Ty) -> Option<String> {
+    match ty {
+        V0Ty::Prim(b) => Some(
+            match *b {
+                b'a' => "i8",
+                b'b' => "bool",
+                b'c' => "char",
+                b'd' => "f64",
+                b'e' => "str",
+                b'f' => "f32",
+                b'h' => "u8",
+                b'i' => "isize",
+                b'j' => "usize",
+                b'l' => "i32",
+                b'm' => "u32",
+                b'n' => "i128",
+                b'o' => "u128",
+                b's' => "i16",
+                b't' => "u16",
+                b'u' => "()",
+                b'x' => "i64",
+                b'y' => "u64",
+                b'z' => "!",
+                _ => return None,
+            }
+            .to_string(),
+        ),
+        V0Ty::Slice(_) => Some("[_]".to_string()),
+        V0Ty::Array(_, _) => Some("[_;_]".to_string()),
+        V0Ty::Ref(false, _) => Some("&_".to_string()),
+        V0Ty::Ref(true, _) => Some("&mut_".to_string()),
+        V0Ty::Ptr(false, _) => Some("*const_".to_string()),
+        V0Ty::Ptr(true, _) => Some("*mut_".to_string()),
+        V0Ty::Tuple(v) => Some(format!("tuple#{}", v.len())),
+        V0Ty::Path(p) => v0_plain_path_str(p),
+        _ => None,
+    }
+}
+
+fn world_ty_head_key(world: &World, crate_name: &str, ty: Ty) -> Option<String> {
+    match world.tys.kind(ty) {
+        K::Bool => Some("bool".to_string()),
+        K::Char => Some("char".to_string()),
+        K::I8 => Some("i8".to_string()),
+        K::I16 => Some("i16".to_string()),
+        K::I32 => Some("i32".to_string()),
+        K::I64 => Some("i64".to_string()),
+        K::I128 => Some("i128".to_string()),
+        K::Isize => Some("isize".to_string()),
+        K::U8 => Some("u8".to_string()),
+        K::U16 => Some("u16".to_string()),
+        K::U32 => Some("u32".to_string()),
+        K::U64 => Some("u64".to_string()),
+        K::U128 => Some("u128".to_string()),
+        K::Usize => Some("usize".to_string()),
+        K::F32 => Some("f32".to_string()),
+        K::F64 => Some("f64".to_string()),
+        K::Str => Some("str".to_string()),
+        K::Never => Some("!".to_string()),
+        K::Slice => Some("[_]".to_string()),
+        K::Array | K::ArrayConst => Some("[_;_]".to_string()),
+        K::Ref => Some("&_".to_string()),
+        K::RefMut => Some("&mut_".to_string()),
+        K::Ptr => Some("*const_".to_string()),
+        K::PtrMut => Some("*mut_".to_string()),
+        K::Tuple => {
+            let n = world.tys.args_of(ty).len();
+            if n == 0 {
+                Some("()".to_string())
+            } else {
+                Some(format!("tuple#{n}"))
+            }
+        }
+        K::Adt => {
+            let d = world.tys.a(ty);
+            Some(world_exported_path(world, crate_name, d))
+        }
+        _ => None,
+    }
+}
+
+fn world_exported_path(world: &World, crate_name: &str, def: u32) -> String {
+    if def == 0 {
+        return crate_name.to_string();
+    }
+    let raw = world.path(def);
+    if let Some(rest) = raw.strip_prefix("crate::") {
+        format!("{crate_name}::{rest}")
+    } else if raw == "crate" {
+        crate_name.to_string()
+    } else {
+        raw
+    }
+}
+
+fn resolve_v0_ty(world: &mut World, local_types: &BTreeMap<String, u32>, ty: &V0Ty) -> Option<Ty> {
+    match ty {
+        V0Ty::Prim(b) => Some(match *b {
+            b'a' => Tys::prim(K::I8),
+            b'b' => Tys::BOOL,
+            b'c' => Tys::CHAR,
+            b'd' => Tys::F64,
+            b'e' => Tys::STR,
+            b'f' => Tys::prim(K::F32),
+            b'h' => Tys::U8,
+            b'i' => Tys::ISIZE,
+            b'j' => Tys::USIZE,
+            b'l' => Tys::I32,
+            b'm' => Tys::U32,
+            b'n' => Tys::prim(K::I128),
+            b'o' => Tys::prim(K::U128),
+            b's' => Tys::prim(K::I16),
+            b't' => Tys::prim(K::U16),
+            b'u' => Tys::UNIT,
+            b'x' => Tys::prim(K::I64),
+            b'y' => Tys::prim(K::U64),
+            b'z' => Tys::NEVER,
+            _ => return None,
+        }),
+        V0Ty::Slice(inner) => {
+            let it = resolve_v0_ty(world, local_types, inner)?;
+            Some(world.tys.slice(it))
+        }
+        V0Ty::Array(inner, len) => {
+            let it = resolve_v0_ty(world, local_types, inner)?;
+            let n = u32::try_from((*len)?).ok()?;
+            Some(world.tys.array(it, n))
+        }
+        V0Ty::Tuple(elems) => {
+            let mut ts = Vec::with_capacity(elems.len());
+            for e in elems {
+                ts.push(resolve_v0_ty(world, local_types, e)?);
+            }
+            Some(world.tys.tuple(&ts))
+        }
+        V0Ty::Ref(is_mut, inner) => {
+            let it = resolve_v0_ty(world, local_types, inner)?;
+            Some(world.tys.reference(it, *is_mut))
+        }
+        V0Ty::Ptr(is_mut, inner) => {
+            let it = resolve_v0_ty(world, local_types, inner)?;
+            Some(world.tys.ptr(it, *is_mut))
+        }
+        V0Ty::FnPtr(params, ret) => {
+            let mut parts = Vec::with_capacity(params.len() + 1);
+            for p in params {
+                parts.push(resolve_v0_ty(world, local_types, p)?);
+            }
+            parts.push(resolve_v0_ty(world, local_types, ret)?);
+            Some(world.tys.fn_ptr(&parts, 0))
+        }
+        V0Ty::Path(p) => {
+            let (base_path, raw_args) = match p.as_ref() {
+                V0Path::Generic { path, args } => (v0_plain_path_str(path)?, args.as_slice()),
+                other => (v0_plain_path_str(other)?, &[][..]),
+            };
+            let def = local_types.get(&base_path).copied().or_else(|| world.path_def(&base_path))?;
+            if !matches!(world.kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union) {
+                return None;
+            }
+            let expected = world.def_params[def as usize] as usize;
+            let mut args = Vec::with_capacity(expected);
+            for a in raw_args {
+                match a {
+                    V0Arg::Lifetime => args.push(Tys::REGION),
+                    V0Arg::Type(t) => args.push(resolve_v0_ty(world, local_types, t)?),
+                    V0Arg::Const(Some(n)) => args.push(world.tys.const_int(u32::try_from(*n).ok()?)),
+                    V0Arg::Const(None) => return None,
+                }
+            }
+            if args.len() < expected
+                && let Some(kinds) = world.param_kinds(def)
+            {
+                let leading_lt = kinds.iter().take_while(|&&k| k == schema::PARAM_LIFETIME).count();
+                if leading_lt > 0 && args.len() + leading_lt == expected {
+                    let mut padded = vec![Tys::REGION; leading_lt];
+                    padded.extend(args);
+                    args = padded;
+                }
+            }
+            if args.len() != expected {
+                return None;
+            }
+            Some(world.tys.adt(def, &args))
+        }
+        V0Ty::Dyn => None,
+    }
+}
+
+fn unify_v0_pattern(world: &World, pat: Ty, concrete: Ty, binds: &mut [Ty]) -> bool {
+    if pat.is_none() || concrete.is_none() {
+        return false;
+    }
+    match world.tys.kind(pat) {
+        K::Param => {
+            let idx = world.tys.a(pat) as usize;
+            if idx >= binds.len() {
+                return false;
+            }
+            if binds[idx].is_none() {
+                binds[idx] = concrete;
+                true
+            } else {
+                binds[idx] == concrete
+            }
+        }
+        K::Region => world.tys.kind(concrete) == K::Region,
+        pk => {
+            if pk != world.tys.kind(concrete) {
+                return false;
+            }
+            match pk {
+                K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice => {
+                    unify_v0_pattern(world, world.tys.inner(pat), world.tys.inner(concrete), binds)
+                }
+                K::Array => {
+                    world.tys.b(pat) == world.tys.b(concrete)
+                        && unify_v0_pattern(world, world.tys.inner(pat), world.tys.inner(concrete), binds)
+                }
+                K::ArrayConst => {
+                    unify_v0_pattern(world, world.tys.inner(pat), world.tys.inner(concrete), binds)
+                        && unify_v0_pattern(world, Ty(world.tys.b(pat)), Ty(world.tys.b(concrete)), binds)
+                }
+                K::Adt => {
+                    if world.tys.a(pat) != world.tys.a(concrete) {
+                        return false;
+                    }
+                    let pa = world.tys.args_of(pat);
+                    let ca = world.tys.args_of(concrete);
+                    if pa.len() != ca.len() {
+                        return false;
+                    }
+                    pa.iter().zip(ca.iter()).all(|(&a, &b)| unify_v0_pattern(world, a, b, binds))
+                }
+                K::Tuple | K::FnPtr => {
+                    let pa = world.tys.args_of(pat);
+                    let ca = world.tys.args_of(concrete);
+                    if pa.len() != ca.len() {
+                        return false;
+                    }
+                    pa.iter().zip(ca.iter()).all(|(&a, &b)| unify_v0_pattern(world, a, b, binds))
+                }
+                _ => pat == concrete,
+            }
+        }
+    }
+}
+
+type RlibMono = (u32, Vec<Ty>, String, Signature, Vec<Pass>, Pass);
+type ImplFnCand = (String, u32, u32);
+
+fn match_rlib_v0_monos(world: &mut World, crate_name: &str, rlib_bytes: &[u8], extra_rlib_bytes: &[&[u8]]) -> Vec<RlibMono> {
+    let mut primary_syms = std::collections::BTreeSet::new();
+    if !rlib_bytes.is_empty() {
+        collect_rlib_defined_syms_pure(rlib_bytes, &mut primary_syms);
+    }
+    let mut extra_syms = std::collections::BTreeSet::new();
+    for extra in extra_rlib_bytes {
+        if !extra.is_empty() {
+            collect_rlib_defined_syms_pure(extra, &mut extra_syms);
+        }
+    }
+    if primary_syms.is_empty() && extra_syms.is_empty() {
+        return Vec::new();
+    }
+    let mut syms: Vec<String> = Vec::with_capacity(primary_syms.len() + extra_syms.len());
+    for s in &primary_syms {
+        syms.push(s.clone());
+    }
+    for s in extra_syms {
+        if !primary_syms.contains(&s) {
+            syms.push(s);
+        }
+    }
+
+    let total_defs = world.def_kind.len();
+    let mut local_types: BTreeMap<String, u32> = BTreeMap::new();
+    let mut free_fns: BTreeMap<String, u32> = BTreeMap::new();
+    let mut inherent_fns: BTreeMap<(String, String), Vec<ImplFnCand>> = BTreeMap::new();
+    let mut trait_fns: BTreeMap<(String, String, String), Vec<ImplFnCand>> = BTreeMap::new();
+
+    for def in 0..total_defs {
+        let def_u32 = def as u32;
+        if world.ext.def_src.contains_key(&def_u32) {
+            continue;
+        }
+        match world.kind(def_u32) {
+            DefKind::Struct | DefKind::Enum | DefKind::Union => {
+                local_types.insert(world_exported_path(world, crate_name, def_u32), def_u32);
+            }
+            DefKind::Fn => {
+                if !world.def_ty[def].is_none() {
+                    free_fns.insert(world_exported_path(world, crate_name, def_u32), def_u32);
+                }
+            }
+            DefKind::AssocFn => {
+                if world.def_ty[def].is_none() {
+                    continue;
+                }
+                let parent = world.def_parent[def];
+                if parent == NONE || world.kind(parent) != DefKind::Impl {
+                    continue;
+                }
+                let Some(&self_ty) = world.impl_self.get(&parent) else {
+                    continue;
+                };
+                let Some(self_key) = world_ty_head_key(world, crate_name, self_ty) else {
+                    continue;
+                };
+                let mod_parent = world.def_parent[parent as usize];
+                let mod_path = if mod_parent != NONE {
+                    world_exported_path(world, crate_name, mod_parent)
+                } else {
+                    crate_name.to_string()
+                };
+                let mname = world.name(def_u32).to_string();
+                if let Some((tdef, _)) = world.impl_trait.get(&parent) {
+                    let tpath = world_exported_path(world, crate_name, *tdef);
+                    trait_fns
+                        .entry((self_key, tpath, mname))
+                        .or_default()
+                        .push((mod_path, parent, def_u32));
+                } else {
+                    inherent_fns.entry((self_key, mname)).or_default().push((mod_path, parent, def_u32));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out: Vec<RlibMono> = Vec::new();
+    let mut seen_mono_keys: FastSet<(u32, Vec<Ty>)> = FastSet::default();
+    for sym in syms {
+        let Some(mut parser) = V0Parser::new(&sym) else {
+            continue;
+        };
+        let Some(top_path) = parser.parse_path(0) else {
+            continue;
+        };
+        let (target_path, top_args) = match top_path {
+            V0Path::Generic { path, args } => (*path, args),
+            other => (other, Vec::new()),
+        };
+        let V0Path::Nested { ns: b'v', parent, ident } = target_path else {
+            continue;
+        };
+
+        let matched: Option<(u32, Vec<Ty>)> = match parent.as_ref() {
+            V0Path::CrateRoot(_) | V0Path::Nested { .. } => {
+                let mut full = match v0_plain_path_str(&parent) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                full.push_str("::");
+                full.push_str(&ident);
+                let Some(&fn_def) = free_fns.get(&full) else {
+                    continue;
+                };
+                let expected = world.def_params[fn_def as usize] as usize;
+                let mut margs = Vec::with_capacity(expected);
+                let mut ok = true;
+                for a in &top_args {
+                    match a {
+                        V0Arg::Lifetime => margs.push(Tys::REGION),
+                        V0Arg::Type(t) => match resolve_v0_ty(world, &local_types, t) {
+                            Some(rt) => margs.push(rt),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        },
+                        V0Arg::Const(Some(n)) => match u32::try_from(*n) {
+                            Ok(v) => margs.push(world.tys.const_int(v)),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        },
+                        V0Arg::Const(None) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok
+                    && margs.len() < expected
+                    && let Some(kinds) = world.def_param_kinds.get(&fn_def)
+                {
+                    let leading_lt = kinds.iter().take_while(|&&k| k == schema::PARAM_LIFETIME).count();
+                    if leading_lt > 0 && margs.len() + leading_lt == expected {
+                        let mut padded = vec![Tys::REGION; leading_lt];
+                        padded.extend(margs);
+                        margs = padded;
+                    }
+                }
+                (ok && margs.len() == expected).then_some((fn_def, margs))
+            }
+            V0Path::InherentImpl { impl_path, self_ty } => {
+                let Some(skey) = v0_ty_head_key(self_ty) else {
+                    continue;
+                };
+                let Some(cands) = inherent_fns.get(&(skey, ident)) else {
+                    continue;
+                };
+                let want_mod = v0_plain_path_str(impl_path);
+                let resolved_self = resolve_v0_ty(world, &local_types, self_ty);
+                let mut chosen: Option<(u32, Vec<Ty>)> = None;
+                for &(ref mpath, impl_def, fn_def) in cands {
+                    if let Some(ref wm) = want_mod
+                        && cands.len() > 1
+                        && mpath != wm
+                    {
+                        continue;
+                    }
+                    let expected = world.def_params[fn_def as usize] as usize;
+                    let impl_params = world.def_params[impl_def as usize] as usize;
+                    let mut binds = vec![Ty::NONE; expected];
+                    if impl_params > 0 {
+                        let Some(rself) = resolved_self else {
+                            continue;
+                        };
+                        let Some(&pat_self) = world.impl_self.get(&impl_def) else {
+                            continue;
+                        };
+                        if !unify_v0_pattern(world, pat_self, rself, &mut binds) {
+                            continue;
+                        }
+                    }
+                    let mut ok = true;
+                    for (method_idx, a) in (impl_params..).zip(top_args.iter()) {
+                        if method_idx >= expected {
+                            ok = false;
+                            break;
+                        }
+                        match a {
+                            V0Arg::Lifetime => binds[method_idx] = Tys::REGION,
+                            V0Arg::Type(t) => match resolve_v0_ty(world, &local_types, t) {
+                                Some(rt) => binds[method_idx] = rt,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            V0Arg::Const(Some(n)) => match u32::try_from(*n) {
+                                Ok(v) => binds[method_idx] = world.tys.const_int(v),
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            V0Arg::Const(None) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(kinds) = world.def_param_kinds.get(&fn_def) {
+                        for (i, slot) in binds.iter_mut().enumerate() {
+                            if slot.is_none() && kinds.get(i).copied() == Some(schema::PARAM_LIFETIME) {
+                                *slot = Tys::REGION;
+                            }
+                        }
+                    }
+                    if ok && binds.iter().all(|b| !b.is_none()) {
+                        chosen = Some((fn_def, binds));
+                        break;
+                    }
+                }
+                chosen
+            }
+            V0Path::TraitImpl {
+                impl_path,
+                self_ty,
+                trait_path,
+            } => {
+                let Some(skey) = v0_ty_head_key(self_ty) else {
+                    continue;
+                };
+                let Some(tkey) = v0_plain_path_str(trait_path) else {
+                    continue;
+                };
+                let Some(cands) = trait_fns.get(&(skey, tkey, ident)) else {
+                    continue;
+                };
+                let want_mod = v0_plain_path_str(impl_path);
+                let resolved_self = resolve_v0_ty(world, &local_types, self_ty);
+                let v0_trait_args_raw: &[V0Arg] = match trait_path.as_ref() {
+                    V0Path::Generic { args, .. } => args.as_slice(),
+                    _ => &[],
+                };
+                let mut resolved_targs: Option<Vec<Ty>> = Some(Vec::with_capacity(v0_trait_args_raw.len()));
+                for a in v0_trait_args_raw {
+                    match a {
+                        V0Arg::Lifetime => {
+                            if let Some(ref mut v) = resolved_targs {
+                                v.push(Tys::REGION);
+                            }
+                        }
+                        V0Arg::Type(t) => match resolve_v0_ty(world, &local_types, t) {
+                            Some(rt) => {
+                                if let Some(ref mut v) = resolved_targs {
+                                    v.push(rt);
+                                }
+                            }
+                            None => {
+                                resolved_targs = None;
+                                break;
+                            }
+                        },
+                        V0Arg::Const(Some(n)) => match u32::try_from(*n) {
+                            Ok(val) => {
+                                let ct = world.tys.const_int(val);
+                                if let Some(ref mut v) = resolved_targs {
+                                    v.push(ct);
+                                }
+                            }
+                            Err(_) => {
+                                resolved_targs = None;
+                                break;
+                            }
+                        },
+                        V0Arg::Const(None) => {
+                            resolved_targs = None;
+                            break;
+                        }
+                    }
+                }
+                let mut chosen: Option<(u32, Vec<Ty>)> = None;
+                for &(ref mpath, impl_def, fn_def) in cands {
+                    if let Some(ref wm) = want_mod
+                        && cands.len() > 1
+                        && mpath != wm
+                    {
+                        continue;
+                    }
+                    let expected = world.def_params[fn_def as usize] as usize;
+                    let impl_params = world.def_params[impl_def as usize] as usize;
+                    let mut binds = vec![Ty::NONE; expected];
+                    if let Some(&pat_self) = world.impl_self.get(&impl_def) {
+                        if let Some(rself) = resolved_self {
+                            if !unify_v0_pattern(world, pat_self, rself, &mut binds) {
+                                continue;
+                            }
+                        } else if impl_params > 0 {
+                            continue;
+                        }
+                    }
+                    let pat_targs: Vec<Ty> = world.impl_trait.get(&impl_def).map(|(_, ta)| ta.clone()).unwrap_or_default();
+                    let pat_non_region: Vec<Ty> = pat_targs.iter().copied().filter(|&t| world.tys.kind(t) != K::Region).collect();
+                    if !v0_trait_args_raw.is_empty() {
+                        let Some(ref rtargs) = resolved_targs else {
+                            continue;
+                        };
+                        let conc_non_region: Vec<Ty> = rtargs.iter().copied().filter(|&t| world.tys.kind(t) != K::Region).collect();
+                        if pat_non_region.len() != conc_non_region.len() {
+                            continue;
+                        }
+                        let mut ta_ok = true;
+                        for (&pt, &ct) in pat_non_region.iter().zip(conc_non_region.iter()) {
+                            if !unify_v0_pattern(world, pt, ct, &mut binds) {
+                                ta_ok = false;
+                                break;
+                            }
+                        }
+                        if !ta_ok {
+                            continue;
+                        }
+                    } else if pat_non_region.len() == 1 {
+                        if let Some(rself) = resolved_self
+                            && !unify_v0_pattern(world, pat_non_region[0], rself, &mut binds)
+                        {
+                            continue;
+                        }
+                    } else if !pat_non_region.is_empty() {
+                        continue;
+                    }
+                    let mut ok = true;
+                    for (method_idx, a) in (impl_params..).zip(top_args.iter()) {
+                        if method_idx >= expected {
+                            ok = false;
+                            break;
+                        }
+                        match a {
+                            V0Arg::Lifetime => binds[method_idx] = Tys::REGION,
+                            V0Arg::Type(t) => match resolve_v0_ty(world, &local_types, t) {
+                                Some(rt) => binds[method_idx] = rt,
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            V0Arg::Const(Some(n)) => match u32::try_from(*n) {
+                                Ok(v) => binds[method_idx] = world.tys.const_int(v),
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            V0Arg::Const(None) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(kinds) = world.def_param_kinds.get(&fn_def) {
+                        for (i, slot) in binds.iter_mut().enumerate() {
+                            if slot.is_none() && kinds.get(i).copied() == Some(schema::PARAM_LIFETIME) {
+                                *slot = Tys::REGION;
+                            }
+                        }
+                    }
+                    if ok && binds.iter().all(|b| !b.is_none()) {
+                        chosen = Some((fn_def, binds));
+                        break;
+                    }
+                }
+                chosen
+            }
+            _ => None,
+        };
+
+        let Some((fn_def, margs)) = matched else {
+            continue;
+        };
+        if !seen_mono_keys.insert((fn_def, margs.clone())) {
+            continue;
+        }
+        let raw_sig_ty = world.def_ty[fn_def as usize];
+        if raw_sig_ty.is_none() {
+            continue;
+        }
+        let sig_ty = if margs.is_empty() {
+            raw_sig_ty
+        } else {
+            world.subst_ty(raw_sig_ty, &margs)
+        };
+        if world.tys.has_param(sig_ty) || world.tys.has_infer(sig_ty) {
+            continue;
+        }
+        let sig_parts: Vec<Ty> = world.tys.args_of(sig_ty).to_vec();
+        for pty in sig_parts {
+            let _ = ensure_sysroot_rustc_layout(world, pty);
+        }
+        let Ok((mut ir_sig, mut arg_passes, ret_pass)) = fn_abi(world, sig_ty) else {
+            continue;
+        };
+        if world.track_caller_defs.contains(&fn_def) {
+            ir_sig.params.push(nanorust_ir::AbiParam {
+                ty: nanorust_ir::Type::Ptr,
+                kind: nanorust_ir::ParamKind::Plain,
+            });
+            arg_passes.push(Pass::Direct);
+        }
+        out.push((fn_def, margs, sym, ir_sig, arg_passes, ret_pass));
+    }
+    out
+}
+
+fn reorder_sysroot_raw_vec_inner(world: &mut World, crate_name: &str) {
+    if crate_name == "std" {
+        let total = world.def_kind.len();
+        for def in 0..total {
+            let def_u32 = def as u32;
+            if world.ext.def_src.contains_key(&def_u32) || world.kind(def_u32) != DefKind::Struct {
+                continue;
+            }
+            if world.name(def_u32) == "CommandEnv" && world.path(def_u32).ends_with("process::env::CommandEnv") {
+                let raw_sym = world.syms.intern("_raw");
+                let raw_ty = world.tys.array(Tys::prim(K::U64), 4);
+                world.def_fields[def] = vec![crate::world::Field {
+                    def: NONE,
+                    name: raw_sym,
+                    ty: raw_ty,
+                }];
+            } else if world.name(def_u32) == "Command" && world.path(def_u32).ends_with("process::unix::common::Command") {
+                let env_ty = world.def_fields[def].iter().find(|f| world.syms.str(f.name) == "env").map(|f| f.ty);
+                let uid_ty = world.def_fields[def].iter().find(|f| world.syms.str(f.name) == "uid").map(|f| f.ty);
+                let gid_ty = world.def_fields[def].iter().find(|f| world.syms.str(f.name) == "gid").map(|f| f.ty);
+                let sys_stdio_ty = world.def_fields[def]
+                    .iter()
+                    .find(|f| world.syms.str(f.name) == "stdin")
+                    .and_then(|f| (world.tys.kind(f.ty) == K::Adt && !world.tys.args_of(f.ty).is_empty()).then(|| world.tys.arg(f.ty, 0)));
+                let phantom_def = world.path_def("core::marker::PhantomData");
+                if let (Some(et), Some(ut), Some(gt)) = (env_ty, uid_ty, gid_ty) {
+                    let pre0_sym = world.syms.intern("_pre0");
+                    let uid_sym = world.syms.intern("uid");
+                    let gid_sym = world.syms.intern("gid");
+                    let pre1_sym = world.syms.intern("_pre1");
+                    let env_sym = world.syms.intern("env");
+                    let post_sym = world.syms.intern("_post");
+                    let pre0_ty = world.tys.array(Tys::prim(K::U64), 6);
+                    let pre1_ty = world.tys.array(Tys::prim(K::U64), 4);
+                    let post_ty = world.tys.array(Tys::prim(K::U64), 9);
+                    let mut new_fields = vec![
+                        crate::world::Field {
+                            def: NONE,
+                            name: pre0_sym,
+                            ty: pre0_ty,
+                        },
+                        crate::world::Field {
+                            def: NONE,
+                            name: uid_sym,
+                            ty: ut,
+                        },
+                        crate::world::Field {
+                            def: NONE,
+                            name: gid_sym,
+                            ty: gt,
+                        },
+                        crate::world::Field {
+                            def: NONE,
+                            name: pre1_sym,
+                            ty: pre1_ty,
+                        },
+                        crate::world::Field {
+                            def: NONE,
+                            name: env_sym,
+                            ty: et,
+                        },
+                        crate::world::Field {
+                            def: NONE,
+                            name: post_sym,
+                            ty: post_ty,
+                        },
+                    ];
+                    if let (Some(pd), Some(st)) = (phantom_def, sys_stdio_ty) {
+                        let stdin_sym = world.syms.intern("stdin");
+                        let stdin_ty = world.tys.adt(pd, &[st]);
+                        new_fields.push(crate::world::Field {
+                            def: NONE,
+                            name: stdin_sym,
+                            ty: stdin_ty,
+                        });
+                    }
+                    world.def_fields[def] = new_fields;
+                } else {
+                    let raw_sym = world.syms.intern("_raw");
+                    let raw_ty = world.tys.array(Tys::prim(K::U64), 30);
+                    world.def_fields[def] = vec![crate::world::Field {
+                        def: NONE,
+                        name: raw_sym,
+                        ty: raw_ty,
+                    }];
+                }
+            } else if world.name(def_u32) == "SplitPaths" && world.path(def_u32).ends_with("env::SplitPaths") {
+                let raw_sym = world.syms.intern("_raw");
+                let raw_ty = world.tys.array(Tys::prim(K::U64), 3);
+                world.def_fields[def] = vec![crate::world::Field {
+                    def: NONE,
+                    name: raw_sym,
+                    ty: raw_ty,
+                }];
+                if world.def_ty[def] == Tys::ERROR {
+                    world.def_ty[def] = Ty::NONE;
+                }
+            } else if world.name(def_u32) == "Instant"
+                && world.path(def_u32).ends_with("time::Instant")
+                && world.def_fields[def].len() == 2
+                && world.syms.str(world.def_fields[def][0].name) == "secs"
+                && let Some(sys_st_def) = (0..total).find_map(|d| {
+                    let du = d as u32;
+                    (!world.ext.def_src.contains_key(&du)
+                        && world.kind(du) == DefKind::Struct
+                        && world.name(du) == "SystemTime"
+                        && world.path(du).ends_with("sys::time::unix::SystemTime"))
+                    .then_some(du)
+                })
+            {
+                let z_sym = world.syms.intern("0");
+                let sys_st_ty = world.tys.adt(sys_st_def, &[]);
+                world.def_fields[def] = vec![crate::world::Field {
+                    def: NONE,
+                    name: z_sym,
+                    ty: sys_st_ty,
+                }];
+            }
+        }
+        return;
+    }
+    if crate_name == "core" {
+        let total = world.def_kind.len();
+        for def in 0..total {
+            let def_u32 = def as u32;
+            if world.ext.def_src.contains_key(&def_u32) || world.kind(def_u32) != DefKind::Struct {
+                continue;
+            }
+            if world.name(def_u32) == "Unique" && world.path(def_u32).ends_with("ptr::unique::Unique") && world.def_fields[def].len() == 2 {
+                world.def_fields[def].truncate(1);
+            }
+        }
+        return;
+    }
+    if crate_name != "alloc" {
+        return;
+    }
+    let total = world.def_kind.len();
+    for def in 0..total {
+        let def_u32 = def as u32;
+        if world.ext.def_src.contains_key(&def_u32) || world.kind(def_u32) != DefKind::Struct {
+            continue;
+        }
+        let nm = world.name(def_u32);
+        if nm == "RawVecInner" && world.path(def_u32).ends_with("raw_vec::RawVecInner") {
+            let raw_u8_ptr = world.tys.ptr(Tys::U8, true);
+            let fields = &mut world.def_fields[def];
+            let ptr_pos = fields.iter().position(|f| world.syms.str(f.name) == "ptr");
+            let cap_pos = fields.iter().position(|f| world.syms.str(f.name) == "cap");
+            if let Some(pp) = ptr_pos {
+                fields[pp].ty = raw_u8_ptr;
+            }
+            if let (Some(pp), Some(cp)) = (ptr_pos, cap_pos)
+                && pp < cp
+            {
+                fields.swap(pp, cp);
+            }
+        } else if nm == "IntoIter" && world.path(def_u32).ends_with("vec::into_iter::IntoIter") {
+            let fields = &mut world.def_fields[def];
+            let cap_pos = fields.iter().position(|f| world.syms.str(f.name) == "cap");
+            let ptr_pos = fields.iter().position(|f| world.syms.str(f.name) == "ptr");
+            if let (Some(cp), Some(pp)) = (cap_pos, ptr_pos)
+                && cp < pp
+            {
+                fields.swap(cp, pp);
+            }
+        } else if ((nm == "Box" && world.path(def_u32).ends_with("boxed::Box"))
+            || (nm == "BoxRaw" && world.path(def_u32).ends_with("boxed::BoxRaw")))
+            && world.def_fields[def].len() == 2
+        {
+            world.def_fields[def].truncate(1);
+        }
+    }
+}
+
+fn populate_sysroot_known_consts(world: &mut World, crate_name: &str) {
+    let total = world.def_kind.len();
+    for def in 0..total {
+        let def_u32 = def as u32;
+        if world.ext.def_src.contains_key(&def_u32) || !matches!(world.kind(def_u32), DefKind::Const | DefKind::AssocConst) {
+            continue;
+        }
+        let cty = world.def_ty[def];
+        if cty.is_none() || world.tys.kind(cty) != K::Adt {
+            continue;
+        }
+        let adt_def = world.tys.a(cty);
+        let adt_path = world.path(adt_def);
+        let cname = world.name(def_u32);
+        if crate_name == "std" && adt_path.ends_with("process::ExitCode") {
+            let byte = match cname {
+                "SUCCESS" => Some(0u8),
+                "FAILURE" => Some(1u8),
+                _ => None,
+            };
+            if let Some(b) = byte {
+                std::sync::Arc::make_mut(&mut world.const_values).insert(def_u32, crate::world::ConstVal::RawBytes(vec![b]));
+            }
+        } else if crate_name == "std" && adt_path.ends_with("time::SystemTime") && cname == "UNIX_EPOCH" {
+            std::sync::Arc::make_mut(&mut world.const_values).insert(def_u32, crate::world::ConstVal::RawBytes(vec![0u8; 16]));
+        } else if crate_name == "core" && adt_path.ends_with("ip_addr::Ipv4Addr") {
+            let octets: Option<[u8; 4]> = match cname {
+                "LOCALHOST" => Some([127, 0, 0, 1]),
+                "UNSPECIFIED" => Some([0, 0, 0, 0]),
+                "BROADCAST" => Some([255, 255, 255, 255]),
+                _ => None,
+            };
+            if let Some(o) = octets {
+                std::sync::Arc::make_mut(&mut world.const_values).insert(def_u32, crate::world::ConstVal::RawBytes(o.to_vec()));
+            }
+        } else if crate_name == "core" && adt_path.ends_with("ip_addr::Ipv6Addr") {
+            let octets: Option<[u8; 16]> = match cname {
+                "LOCALHOST" => Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                "UNSPECIFIED" => Some([0; 16]),
+                _ => None,
+            };
+            if let Some(o) = octets {
+                std::sync::Arc::make_mut(&mut world.const_values).insert(def_u32, crate::world::ConstVal::RawBytes(o.to_vec()));
+            }
+        } else if crate_name == "core" && adt_path.ends_with("time::Duration") {
+            let pair: Option<(u64, u32)> = match cname {
+                "ZERO" => Some((0, 0)),
+                "MAX" => Some((u64::MAX, 999_999_999)),
+                "NANOSECOND" => Some((0, 1)),
+                "MICROSECOND" => Some((0, 1_000)),
+                "MILLISECOND" => Some((0, 1_000_000)),
+                "SECOND" => Some((1, 0)),
+                "MINUTE" => Some((60, 0)),
+                "HOUR" => Some((3600, 0)),
+                "DAY" => Some((86_400, 0)),
+                "WEEK" => Some((604_800, 0)),
+                _ => None,
+            };
+            if let Some((secs, nanos)) = pair
+                && let Ok(lid) = crate::layout::layout(world, cty)
+            {
+                let lay = world.layouts[lid as usize].clone();
+                if lay.size == 16 && lay.offsets.len() == 2 {
+                    let fields = world.def_fields[adt_def as usize].clone();
+                    let mut buf = vec![0u8; 16];
+                    let mut wrote = 0usize;
+                    for (idx, f) in fields.iter().enumerate() {
+                        let off = lay.offsets[idx] as usize;
+                        match world.syms.str(f.name) {
+                            "secs" if off + 8 <= 16 => {
+                                buf[off..off + 8].copy_from_slice(&secs.to_le_bytes());
+                                wrote += 1;
+                            }
+                            "nanos" if off + 4 <= 16 => {
+                                buf[off..off + 4].copy_from_slice(&nanos.to_le_bytes());
+                                wrote += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if wrote == 2 {
+                        std::sync::Arc::make_mut(&mut world.const_values).insert(def_u32, crate::world::ConstVal::RawBytes(buf));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn has_usize_no_high_bit_at_zero(world: &mut World, ty: Ty, depth: u32) -> bool {
+    if depth > 12 || ty.is_none() || world.tys.kind(ty) != K::Adt {
+        return false;
+    }
+    let def = world.tys.a(ty);
+    if world.name(def) == "UsizeNoHighBit" {
+        return true;
+    }
+    if world.kind(def) != DefKind::Struct {
+        return false;
+    }
+    world.load_adt(def);
+    let args: Vec<Ty> = world.tys.args_of(ty).to_vec();
+    let fields = world.def_fields[def as usize].clone();
+    if fields.is_empty() {
+        return false;
+    }
+    let path = world.path(def);
+    let first_idx = if path.ends_with("process::Output") {
+        fields.iter().position(|f| world.syms.str(f.name) == "stdout").unwrap_or(0)
+    } else {
+        0
+    };
+    let raw_fty = fields[first_idx].ty;
+    let fty = if args.is_empty() { raw_fty } else { world.subst_ty(raw_fty, &args) };
+    let fty = world.normalize_deep(fty);
+    has_usize_no_high_bit_at_zero(world, fty, depth + 1)
+}
+
+fn has_2var_u8_tag_at_zero(world: &mut World, ty: Ty, depth: u32) -> bool {
+    if depth > 12 || ty.is_none() {
+        return false;
+    }
+    let ty = world.normalize_deep(ty);
+    if world.tys.kind(ty) == K::Bool {
+        return true;
+    }
+    if world.tys.kind(ty) != K::Adt {
+        return false;
+    }
+    let def = world.tys.a(ty);
+    let kind = world.kind(def);
+    if kind == DefKind::Enum {
+        if let Ok(lid) = crate::layout::layout(world, ty) {
+            let lay = &world.layouts[lid as usize];
+            if let Some((sc, 0, Encoding::Direct)) = lay.tag
+                && sc.prim == Prim::I8
+                && sc.valid_lo == 0
+                && sc.valid_hi == 1
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if kind != DefKind::Struct {
+        return false;
+    }
+    world.load_adt(def);
+    let args: Vec<Ty> = world.tys.args_of(ty).to_vec();
+    let fields = world.def_fields[def as usize].clone();
+    if fields.is_empty() {
+        return false;
+    }
+    let zero_idx = ensure_sysroot_rustc_layout(world, ty)
+        .and_then(|lid| world.layouts[lid as usize].offsets.iter().position(|&off| off == 0))
+        .unwrap_or(0);
+    let raw_fty = fields[zero_idx].ty;
+    let fty = if args.is_empty() { raw_fty } else { world.subst_ty(raw_fty, &args) };
+    has_2var_u8_tag_at_zero(world, fty, depth + 1)
+}
+
+fn has_nonnull_ptr_field_at_zero(world: &mut World, ty: Ty, depth: u32) -> bool {
+    if depth > 12 || ty.is_none() {
+        return false;
+    }
+    let ty = world.normalize_deep(ty);
+    if has_nonnull_scalar_at_zero(world, ty, 0).is_some() {
+        return true;
+    }
+    if world.tys.kind(ty) != K::Adt {
+        return false;
+    }
+    let def = world.tys.a(ty);
+    if world.kind(def) != DefKind::Struct {
+        return false;
+    }
+    world.load_adt(def);
+    let args: Vec<Ty> = world.tys.args_of(ty).to_vec();
+    let fields = world.def_fields[def as usize].clone();
+    let Some(first) = fields.first() else {
+        return false;
+    };
+    let fty = if args.is_empty() {
+        first.ty
+    } else {
+        world.subst_ty(first.ty, &args)
+    };
+    has_nonnull_ptr_field_at_zero(world, fty, depth + 1)
+}
+
+fn has_nonnull_scalar_at_zero(world: &mut World, ty: Ty, depth: u32) -> Option<Scalar> {
+    if depth > 12 || ty.is_none() {
+        return None;
+    }
+    let ty = world.normalize_deep(ty);
+    match world.tys.kind(ty) {
+        K::FnPtr => Some(Scalar {
+            prim: Prim::Ptr,
+            signed: false,
+            valid_lo: 1,
+            valid_hi: u64::MAX as u128,
+        }),
+        K::Ref | K::RefMut => {
+            let inner = world.tys.inner(ty);
+            if !matches!(world.tys.kind(inner), K::Str | K::Slice | K::Dyn) {
+                return Some(Scalar {
+                    prim: Prim::Ptr,
+                    signed: false,
+                    valid_lo: 1,
+                    valid_hi: u64::MAX as u128,
+                });
+            }
+            None
+        }
+        K::Adt => {
+            let def = world.tys.a(ty);
+            let nm = world.name(def);
+            if nm == "NonNull" || world.lang_items.get("owned_box").copied() == Some(def) {
+                let args: Vec<Ty> = world.tys.args_of(ty).to_vec();
+                if let Some(&inner) = args.first()
+                    && !matches!(world.tys.kind(inner), K::Str | K::Slice | K::Dyn)
+                {
+                    return Some(Scalar {
+                        prim: Prim::Ptr,
+                        signed: false,
+                        valid_lo: 1,
+                        valid_hi: u64::MAX as u128,
+                    });
+                }
+                return None;
+            }
+            if world.kind(def) != DefKind::Struct {
+                return None;
+            }
+            world.load_adt(def);
+            let args: Vec<Ty> = world.tys.args_of(ty).to_vec();
+            let fields = world.def_fields[def as usize].clone();
+            let mut single: Option<Ty> = None;
+            for f in fields {
+                let ft = if args.is_empty() { f.ty } else { world.subst_ty(f.ty, &args) };
+                let ft = world.normalize_deep(ft);
+                let Ok(fid) = crate::layout::layout(world, ft) else {
+                    return None;
+                };
+                if world.layouts[fid as usize].size == 0 {
+                    continue;
+                }
+                if single.is_some() {
+                    return None;
+                }
+                single = Some(ft);
+            }
+            let st = single?;
+            has_nonnull_scalar_at_zero(world, st, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn has_nonnull_fat_pair_at_zero(world: &mut World, ty: Ty, depth: u32) -> Option<(Scalar, Scalar)> {
+    if depth > 12 || ty.is_none() {
+        return None;
+    }
+    let ty = world.normalize_deep(ty);
+    match world.tys.kind(ty) {
+        K::Ref | K::RefMut => {
+            let lid = crate::layout::layout(world, ty).ok()?;
+            let lay = &world.layouts[lid as usize];
+            if lay.size == 16
+                && let Repr::Pair(sa, sb) = lay.repr
+                && sa.prim == Prim::Ptr
+            {
+                return Some((
+                    Scalar {
+                        prim: Prim::Ptr,
+                        signed: false,
+                        valid_lo: 1,
+                        valid_hi: u64::MAX as u128,
+                    },
+                    sb,
+                ));
+            }
+            None
+        }
+        K::Adt => {
+            let def = world.tys.a(ty);
+            let nm = world.name(def);
+            if nm == "NonNull" || world.lang_items.get("owned_box").copied() == Some(def) {
+                let lid = crate::layout::layout(world, ty).ok()?;
+                let lay = &world.layouts[lid as usize];
+                if lay.size == 16
+                    && let Repr::Pair(sa, sb) = lay.repr
+                    && sa.prim == Prim::Ptr
+                {
+                    return Some((
+                        Scalar {
+                            prim: Prim::Ptr,
+                            signed: false,
+                            valid_lo: 1,
+                            valid_hi: u64::MAX as u128,
+                        },
+                        sb,
+                    ));
+                }
+                return None;
+            }
+            if world.kind(def) != DefKind::Struct {
+                return None;
+            }
+            world.load_adt(def);
+            let args: Vec<Ty> = world.tys.args_of(ty).to_vec();
+            let fields = world.def_fields[def as usize].clone();
+            let mut single: Option<Ty> = None;
+            for f in fields {
+                let ft = if args.is_empty() { f.ty } else { world.subst_ty(f.ty, &args) };
+                let ft = world.normalize_deep(ft);
+                let Ok(fid) = crate::layout::layout(world, ft) else {
+                    return None;
+                };
+                if world.layouts[fid as usize].size == 0 {
+                    continue;
+                }
+                if single.is_some() {
+                    return None;
+                }
+                single = Some(ft);
+            }
+            let st = single?;
+            has_nonnull_fat_pair_at_zero(world, st, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn ensure_sysroot_rustc_layout(world: &mut World, raw_ty: Ty) -> Option<u32> {
+    if raw_ty.is_none() || world.tys.has_param(raw_ty) || world.tys.has_infer(raw_ty) {
+        return None;
+    }
+    let ty = world.normalize_deep(raw_ty);
+    if world.tys.kind(ty) != K::Adt {
+        return crate::layout::layout(world, ty).ok();
+    }
+    let def = world.tys.a(ty);
+    let kind = world.kind(def);
+    if kind == DefKind::Struct {
+        let path = world.path(def);
+        if path.ends_with("process::Output") {
+            world.load_adt(def);
+            let fields = world.def_fields[def as usize].clone();
+            if fields.len() == 3 {
+                let mut offsets = vec![0u64; 3];
+                for (idx, f) in fields.iter().enumerate() {
+                    offsets[idx] = match world.syms.str(f.name) {
+                        "stdout" => 0,
+                        "stderr" => 24,
+                        "status" => 48,
+                        _ => return crate::layout::layout(world, ty).ok(),
+                    };
+                }
+                let lay = Layout {
+                    size: 56,
+                    align: 8,
+                    repr: Repr::Memory,
+                    offsets,
+                    variant: NONE,
+                    tag: None,
+                    variants: Vec::new(),
+                    flags: None,
+                };
+                let id = world.layouts.len() as u32;
+                world.layouts.push(std::sync::Arc::new(lay));
+                world.set_layout_id(ty, id);
+                if raw_ty != ty {
+                    world.set_layout_id(raw_ty, id);
+                }
+                return Some(id);
+            }
+        }
+        if path.ends_with("fs::unix::FileAttr") {
+            world.load_adt(def);
+            let fields = world.def_fields[def as usize].clone();
+            if fields.len() == 2 {
+                let mut offsets = vec![0u64; 2];
+                for (idx, f) in fields.iter().enumerate() {
+                    offsets[idx] = match world.syms.str(f.name) {
+                        "stat" => 32,
+                        "statx_extra_fields" => 0,
+                        _ => return crate::layout::layout(world, ty).ok(),
+                    };
+                }
+                let lay = Layout {
+                    size: 176,
+                    align: 8,
+                    repr: Repr::Memory,
+                    offsets,
+                    variant: NONE,
+                    tag: None,
+                    variants: Vec::new(),
+                    flags: None,
+                };
+                let id = world.layouts.len() as u32;
+                world.layouts.push(std::sync::Arc::new(lay));
+                world.set_layout_id(ty, id);
+                if raw_ty != ty {
+                    world.set_layout_id(raw_ty, id);
+                }
+                return Some(id);
+            }
+        }
+        if path.ends_with("process::unix::common::Command") {
+            world.load_adt(def);
+            let fields = world.def_fields[def as usize].clone();
+            if fields.len() >= 6 {
+                let mut offsets = vec![0u64; fields.len()];
+                let mut matched = true;
+                for (idx, f) in fields.iter().enumerate() {
+                    offsets[idx] = match world.syms.str(f.name) {
+                        "_pre0" => 0,
+                        "uid" => 48,
+                        "gid" => 56,
+                        "_pre1" => 64,
+                        "env" => 96,
+                        "_post" => 128,
+                        "stdin" => 200,
+                        _ => {
+                            matched = false;
+                            break;
+                        }
+                    };
+                }
+                if matched {
+                    let lay = Layout {
+                        size: 200,
+                        align: 8,
+                        repr: Repr::Memory,
+                        offsets,
+                        variant: NONE,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let id = world.layouts.len() as u32;
+                    world.layouts.push(std::sync::Arc::new(lay));
+                    world.set_layout_id(ty, id);
+                    if raw_ty != ty {
+                        world.set_layout_id(raw_ty, id);
+                    }
+                    return Some(id);
+                }
+            }
+        }
+        if path.ends_with("fs::Metadata") || path.ends_with("thread::thread::Inner") {
+            world.load_adt(def);
+            let fields = world.def_fields[def as usize].clone();
+            for f in fields {
+                let _ = ensure_sysroot_rustc_layout(world, f.ty);
+            }
+        }
+        return crate::layout::layout(world, ty).ok();
+    }
+    if kind != DefKind::Enum {
+        return crate::layout::layout(world, ty).ok();
+    }
+    world.load_adt(def);
+    let variants = world.def_variants[def as usize].clone();
+    let args: Vec<Ty> = world.tys.args_of(ty).to_vec();
+    if variants.len() < 2 {
+        return crate::layout::layout(world, ty).ok();
+    }
+    for &vdef in &variants {
+        let vfields = world.def_fields[vdef as usize].clone();
+        for f in vfields {
+            let ft = if args.is_empty() { f.ty } else { world.subst_ty(f.ty, &args) };
+            let _ = ensure_sysroot_rustc_layout(world, ft);
+        }
+    }
+    let base_id = crate::layout::layout(world, ty).ok()?;
+    let base_lay = (*world.layouts[base_id as usize]).clone();
+
+    if let Some((tag_sc, 0, Encoding::Direct)) = base_lay.tag {
+        let tag_bytes = tag_sc.prim.bytes() as u64;
+        if base_lay.size == tag_bytes && base_lay.repr == Repr::Memory {
+            let mut upgraded = base_lay;
+            upgraded.repr = Repr::Scalar(tag_sc);
+            let id = world.layouts.len() as u32;
+            world.layouts.push(std::sync::Arc::new(upgraded));
+            world.set_layout_id(ty, id);
+            if raw_ty != ty {
+                world.set_layout_id(raw_ty, id);
+            }
+            return Some(id);
+        }
+    }
+
+    if variants.len() != 2 {
+        return Some(base_id);
+    }
+
+    let mut v_single_ty: [Option<Ty>; 2] = [None, None];
+    let mut v_size: [u64; 2] = [0, 0];
+    let mut v_align: [u32; 2] = [1, 1];
+    let mut v_valid = true;
+    for vi in 0..2 {
+        let vfields = world.def_fields[variants[vi] as usize].clone();
+        if vfields.is_empty() {
+            continue;
+        }
+        if vfields.len() != 1 {
+            v_valid = false;
+            break;
+        }
+        let ft = if args.is_empty() {
+            vfields[0].ty
+        } else {
+            world.subst_ty(vfields[0].ty, &args)
+        };
+        let ft = world.normalize_deep(ft);
+        let Some(fid) = ensure_sysroot_rustc_layout(world, ft) else {
+            v_valid = false;
+            break;
+        };
+        let fl = &world.layouts[fid as usize];
+        v_size[vi] = fl.size;
+        v_align[vi] = fl.align;
+        if fl.size > 0 {
+            v_single_ty[vi] = Some(ft);
+        }
+    }
+    if !v_valid {
+        return Some(base_id);
+    }
+
+    for z in 0..2 {
+        let p = 1 - z;
+        if v_size[z] == 0
+            && let Some(pty) = v_single_ty[p]
+            && let Some(nn_sc) = has_nonnull_scalar_at_zero(world, pty, 0)
+            && v_size[p] == nn_sc.prim.bytes() as u64
+        {
+            let full_sc = Scalar {
+                prim: nn_sc.prim,
+                signed: nn_sc.signed,
+                valid_lo: 0,
+                valid_hi: nn_sc.valid_hi,
+            };
+            let v_layouts: Vec<u32> = (0..2)
+                .map(|vi| {
+                    let vl = Layout {
+                        size: v_size[p],
+                        align: v_align[p],
+                        repr: Repr::Memory,
+                        offsets: if vi == p { vec![0] } else { Vec::new() },
+                        variant: vi as u32,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let vid = world.layouts.len() as u32;
+                    world.layouts.push(std::sync::Arc::new(vl));
+                    vid
+                })
+                .collect();
+            let lay = Layout {
+                size: v_size[p],
+                align: v_align[p],
+                repr: Repr::Scalar(full_sc),
+                offsets: vec![0],
+                variant: NONE,
+                tag: Some((
+                    full_sc,
+                    0,
+                    Encoding::Niche {
+                        untagged: p as u32,
+                        lo: z as u32,
+                        hi: z as u32,
+                        start: 0,
+                    },
+                )),
+                variants: v_layouts,
+                flags: None,
+            };
+            let id = world.layouts.len() as u32;
+            world.layouts.push(std::sync::Arc::new(lay));
+            world.set_layout_id(ty, id);
+            if raw_ty != ty {
+                world.set_layout_id(raw_ty, id);
+            }
+            return Some(id);
+        }
+        if v_size[z] == 0
+            && v_size[p] == 16
+            && v_align[p] == 8
+            && let Some(pty) = v_single_ty[p]
+            && let Some((nn_sc, sb)) = has_nonnull_fat_pair_at_zero(world, pty, 0)
+        {
+            let full_sc = Scalar {
+                prim: nn_sc.prim,
+                signed: nn_sc.signed,
+                valid_lo: 0,
+                valid_hi: nn_sc.valid_hi,
+            };
+            let v_layouts: Vec<u32> = (0..2)
+                .map(|vi| {
+                    let vl = Layout {
+                        size: 16,
+                        align: 8,
+                        repr: Repr::Memory,
+                        offsets: if vi == p { vec![0] } else { Vec::new() },
+                        variant: vi as u32,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let vid = world.layouts.len() as u32;
+                    world.layouts.push(std::sync::Arc::new(vl));
+                    vid
+                })
+                .collect();
+            let lay = Layout {
+                size: 16,
+                align: 8,
+                repr: Repr::Pair(full_sc, sb),
+                offsets: vec![0],
+                variant: NONE,
+                tag: Some((
+                    full_sc,
+                    0,
+                    Encoding::Niche {
+                        untagged: p as u32,
+                        lo: z as u32,
+                        hi: z as u32,
+                        start: 0,
+                    },
+                )),
+                variants: v_layouts,
+                flags: None,
+            };
+            let id = world.layouts.len() as u32;
+            world.layouts.push(std::sync::Arc::new(lay));
+            world.set_layout_id(ty, id);
+            if raw_ty != ty {
+                world.set_layout_id(raw_ty, id);
+            }
+            return Some(id);
+        }
+    }
+
+    for n in 0..2 {
+        let o = 1 - n;
+        if let Some(nty) = v_single_ty[n]
+            && v_size[n] >= 24
+            && v_align[n] == 8
+            && v_size[o] <= v_size[n] - 8
+            && has_usize_no_high_bit_at_zero(world, nty, 0)
+        {
+            let tag_sc = Scalar::int(Prim::I64, false);
+            let sz = v_size[n];
+            let v_layouts: Vec<u32> = (0..2)
+                .map(|vi| {
+                    let offs = if vi == n {
+                        vec![0]
+                    } else if v_size[o] > 0 {
+                        vec![8]
+                    } else {
+                        Vec::new()
+                    };
+                    let vl = Layout {
+                        size: sz,
+                        align: 8,
+                        repr: Repr::Memory,
+                        offsets: offs,
+                        variant: vi as u32,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let vid = world.layouts.len() as u32;
+                    world.layouts.push(std::sync::Arc::new(vl));
+                    vid
+                })
+                .collect();
+            let lay = Layout {
+                size: sz,
+                align: 8,
+                repr: Repr::Memory,
+                offsets: vec![0],
+                variant: NONE,
+                tag: Some((
+                    tag_sc,
+                    0,
+                    Encoding::Niche {
+                        untagged: n as u32,
+                        lo: o as u32,
+                        hi: o as u32,
+                        start: u64::MAX as u128,
+                    },
+                )),
+                variants: v_layouts,
+                flags: None,
+            };
+            let id = world.layouts.len() as u32;
+            world.layouts.push(std::sync::Arc::new(lay));
+            world.set_layout_id(ty, id);
+            if raw_ty != ty {
+                world.set_layout_id(raw_ty, id);
+            }
+            return Some(id);
+        }
+    }
+
+    for n in 0..2 {
+        let o = 1 - n;
+        if let Some(nty) = v_single_ty[n]
+            && v_size[n] >= 16
+            && v_align[n] == 8
+            && v_size[o] <= v_size[n] - 8
+            && has_2var_u8_tag_at_zero(world, nty, 0)
+        {
+            let tag_sc = Scalar {
+                prim: Prim::I8,
+                signed: false,
+                valid_lo: 0,
+                valid_hi: 2,
+            };
+            let sz = v_size[n];
+            let v_layouts: Vec<u32> = (0..2)
+                .map(|vi| {
+                    let offs = if vi == n {
+                        vec![0]
+                    } else if v_size[o] > 0 {
+                        vec![8]
+                    } else {
+                        Vec::new()
+                    };
+                    let vl = Layout {
+                        size: sz,
+                        align: 8,
+                        repr: Repr::Memory,
+                        offsets: offs,
+                        variant: vi as u32,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let vid = world.layouts.len() as u32;
+                    world.layouts.push(std::sync::Arc::new(vl));
+                    vid
+                })
+                .collect();
+            let lay = Layout {
+                size: sz,
+                align: 8,
+                repr: Repr::Memory,
+                offsets: vec![0],
+                variant: NONE,
+                tag: Some((
+                    tag_sc,
+                    0,
+                    Encoding::Niche {
+                        untagged: n as u32,
+                        lo: o as u32,
+                        hi: o as u32,
+                        start: 2,
+                    },
+                )),
+                variants: v_layouts,
+                flags: None,
+            };
+            let id = world.layouts.len() as u32;
+            world.layouts.push(std::sync::Arc::new(lay));
+            world.set_layout_id(ty, id);
+            if raw_ty != ty {
+                world.set_layout_id(raw_ty, id);
+            }
+            return Some(id);
+        }
+    }
+
+    for n in 0..2 {
+        let o = 1 - n;
+        if let Some(nty) = v_single_ty[n]
+            && v_size[n] >= 24
+            && v_align[n] == 8
+            && v_size[o] <= v_size[n] - 8
+            && has_nonnull_ptr_field_at_zero(world, nty, 0)
+        {
+            let tag_sc = Scalar {
+                prim: Prim::Ptr,
+                signed: false,
+                valid_lo: 0,
+                valid_hi: u64::MAX as u128,
+            };
+            let sz = v_size[n];
+            let v_layouts: Vec<u32> = (0..2)
+                .map(|vi| {
+                    let offs = if vi == n {
+                        vec![0]
+                    } else if v_size[o] > 0 {
+                        vec![8]
+                    } else {
+                        Vec::new()
+                    };
+                    let vl = Layout {
+                        size: sz,
+                        align: 8,
+                        repr: Repr::Memory,
+                        offsets: offs,
+                        variant: vi as u32,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let vid = world.layouts.len() as u32;
+                    world.layouts.push(std::sync::Arc::new(vl));
+                    vid
+                })
+                .collect();
+            let lay = Layout {
+                size: sz,
+                align: 8,
+                repr: Repr::Memory,
+                offsets: vec![0],
+                variant: NONE,
+                tag: Some((
+                    tag_sc,
+                    0,
+                    Encoding::Niche {
+                        untagged: n as u32,
+                        lo: o as u32,
+                        hi: o as u32,
+                        start: 0,
+                    },
+                )),
+                variants: v_layouts,
+                flags: None,
+            };
+            let id = world.layouts.len() as u32;
+            world.layouts.push(std::sync::Arc::new(lay));
+            world.set_layout_id(ty, id);
+            if raw_ty != ty {
+                world.set_layout_id(raw_ty, id);
+            }
+            return Some(id);
+        }
+    }
+
+    for n in 0..2 {
+        let o = 1 - n;
+        if let Some(nty) = v_single_ty[n]
+            && v_size[n] == 16
+            && v_align[n] == 8
+            && v_size[o] <= 8
+            && world.tys.kind(nty) == K::Adt
+        {
+            let np = world.path(world.tys.a(nty));
+            let pair_niche: Option<(Scalar, Scalar, u128)> = if np.ends_with("fs::ReadDir") {
+                Some((
+                    Scalar {
+                        prim: Prim::Ptr,
+                        signed: false,
+                        valid_lo: 0,
+                        valid_hi: u64::MAX as u128,
+                    },
+                    Scalar {
+                        prim: Prim::I8,
+                        signed: false,
+                        valid_lo: 0,
+                        valid_hi: 2,
+                    },
+                    2,
+                ))
+            } else if np.ends_with("time::SystemTime") {
+                Some((
+                    Scalar::int(Prim::I64, false),
+                    Scalar {
+                        prim: Prim::I32,
+                        signed: false,
+                        valid_lo: 0,
+                        valid_hi: u32::MAX as u128,
+                    },
+                    u32::MAX as u128,
+                ))
+            } else {
+                None
+            };
+            if let Some((first_sc, tag_sc, start)) = pair_niche {
+                let v_layouts: Vec<u32> = (0..2)
+                    .map(|vi| {
+                        let offs = if vi == n || v_size[o] > 0 { vec![0] } else { Vec::new() };
+                        let vl = Layout {
+                            size: 16,
+                            align: 8,
+                            repr: Repr::Memory,
+                            offsets: offs,
+                            variant: vi as u32,
+                            tag: None,
+                            variants: Vec::new(),
+                            flags: None,
+                        };
+                        let vid = world.layouts.len() as u32;
+                        world.layouts.push(std::sync::Arc::new(vl));
+                        vid
+                    })
+                    .collect();
+                let lay = Layout {
+                    size: 16,
+                    align: 8,
+                    repr: Repr::Pair(first_sc, tag_sc),
+                    offsets: vec![0],
+                    variant: NONE,
+                    tag: Some((
+                        tag_sc,
+                        8,
+                        Encoding::Niche {
+                            untagged: n as u32,
+                            lo: o as u32,
+                            hi: o as u32,
+                            start,
+                        },
+                    )),
+                    variants: v_layouts,
+                    flags: None,
+                };
+                let id = world.layouts.len() as u32;
+                world.layouts.push(std::sync::Arc::new(lay));
+                world.set_layout_id(ty, id);
+                if raw_ty != ty {
+                    world.set_layout_id(raw_ty, id);
+                }
+                return Some(id);
+            }
+        }
+    }
+
+    if v_size[0] == 8
+        && v_size[1] == 8
+        && v_align[0] == 8
+        && v_align[1] == 8
+        && let (Some(t0), Some(t1)) = (v_single_ty[0], v_single_ty[1])
+        && let (Some(l0), Some(l1)) = (world.layout_id(t0), world.layout_id(t1))
+        && let (Repr::Scalar(s0), Repr::Scalar(s1)) = (world.layouts[l0 as usize].repr, world.layouts[l1 as usize].repr)
+        && s0.prim.bytes() == 8
+        && s1.prim.bytes() == 8
+    {
+        let tag_sc = Scalar {
+            prim: Prim::I64,
+            signed: false,
+            valid_lo: 0,
+            valid_hi: 1,
+        };
+        let payload_sc = Scalar {
+            prim: if s0.prim == Prim::Ptr || s1.prim == Prim::Ptr {
+                Prim::Ptr
+            } else {
+                Prim::I64
+            },
+            signed: false,
+            valid_lo: 0,
+            valid_hi: u64::MAX as u128,
+        };
+        let v_layouts: Vec<u32> = (0..2)
+            .map(|vi| {
+                let vl = Layout {
+                    size: 16,
+                    align: 8,
+                    repr: Repr::Memory,
+                    offsets: vec![8],
+                    variant: vi as u32,
+                    tag: None,
+                    variants: Vec::new(),
+                    flags: None,
+                };
+                let vid = world.layouts.len() as u32;
+                world.layouts.push(std::sync::Arc::new(vl));
+                vid
+            })
+            .collect();
+        let lay = Layout {
+            size: 16,
+            align: 8,
+            repr: Repr::Pair(tag_sc, payload_sc),
+            offsets: vec![0],
+            variant: NONE,
+            tag: Some((tag_sc, 0, Encoding::Direct)),
+            variants: v_layouts,
+            flags: None,
+        };
+        let id = world.layouts.len() as u32;
+        world.layouts.push(std::sync::Arc::new(lay));
+        world.set_layout_id(ty, id);
+        if raw_ty != ty {
+            world.set_layout_id(raw_ty, id);
+        }
+        return Some(id);
+    }
+
+    Some(base_id)
+}
+
+fn collect_sysroot_abi_tys(world: &mut World, crate_name: &str, rlib_monos: &[RlibMono]) -> Vec<Ty> {
+    let mut out = Vec::new();
+    for (mdef, margs, _, _, _, _) in rlib_monos {
+        let raw_sig = world.def_ty[*mdef as usize];
+        if raw_sig.is_none() {
+            continue;
+        }
+        let sig = if margs.is_empty() {
+            raw_sig
+        } else {
+            world.subst_ty(raw_sig, margs)
+        };
+        let sig = world.normalize_deep(sig);
+        if world.tys.has_param(sig) || world.tys.has_infer(sig) {
+            continue;
+        }
+        let parts: Vec<Ty> = world.tys.args_of(sig).to_vec();
+        for p in parts {
+            out.push(p);
+        }
+    }
+    let opt_def = world.path_def("core::option::Option");
+    let res_def = world.path_def("core::result::Result");
+    if crate_name == "core" {
+        if let (Some(rd), Some(fe)) = (res_def, world.path_def("core::fmt::Error")) {
+            let fe_ty = world.tys.adt(fe, &[]);
+            out.push(world.tys.adt(rd, &[Tys::UNIT, fe_ty]));
+        }
+        if let Some(od) = opt_def {
+            let ref_str = world.tys.reference(Tys::STR, false);
+            let u8_slice = world.tys.slice(Tys::U8);
+            let ref_u8_slice = world.tys.reference(u8_slice, false);
+            out.push(world.tys.adt(od, &[ref_str]));
+            out.push(world.tys.adt(od, &[ref_u8_slice]));
+        }
+    }
+    if crate_name == "alloc" {
+        let u8_slice = world.tys.slice(Tys::U8);
+        if let Some(cd) = world.path_def("alloc::borrow::Cow") {
+            out.push(world.tys.adt(cd, &[Tys::REGION, Tys::STR]));
+            out.push(world.tys.adt(cd, &[Tys::REGION, u8_slice]));
+        }
+        if let (Some(od), Some(sd)) = (opt_def, world.path_def("alloc::string::String")) {
+            let s_ty = world.tys.adt(sd, &[]);
+            out.push(world.tys.adt(od, &[s_ty]));
+        }
+        if let (Some(od), Some(vd), Some(gd)) = (opt_def, world.path_def("alloc::vec::Vec"), world.path_def("alloc::alloc::Global")) {
+            let g_ty = world.tys.adt(gd, &[]);
+            let v_ty = world.tys.adt(vd, &[Tys::U8, g_ty]);
+            out.push(world.tys.adt(od, &[v_ty]));
+        }
+        if let (Some(od), Some(bd), Some(gd)) = (opt_def, world.path_def("alloc::boxed::Box"), world.path_def("alloc::alloc::Global")) {
+            let g_ty = world.tys.adt(gd, &[]);
+            let box_str = world.tys.adt(bd, &[Tys::STR, g_ty]);
+            let box_u8s = world.tys.adt(bd, &[u8_slice, g_ty]);
+            out.push(world.tys.adt(od, &[box_str]));
+            out.push(world.tys.adt(od, &[box_u8s]));
+        }
+        if let (Some(od), Some(csd)) = (opt_def, world.path_def("alloc::ffi::c_str::CString")) {
+            let cs_ty = world.tys.adt(csd, &[]);
+            out.push(world.tys.adt(od, &[cs_ty]));
+        }
+    }
+    if crate_name == "std" {
+        let io_err = world
+            .path_def("std::io::error::Error")
+            .or_else(|| world.path_def("core::io::error::Error"))
+            .map(|d| world.tys.adt(d, &[]));
+        let os_str = world.path_def("std::ffi::os_str::OsString").map(|d| world.tys.adt(d, &[]));
+        let path_buf = world.path_def("std::path::PathBuf").map(|d| world.tys.adt(d, &[]));
+        let string_ty = world.path_def("alloc::string::String").map(|d| world.tys.adt(d, &[]));
+        let vec_u8 = world
+            .path_def("alloc::vec::Vec")
+            .zip(world.path_def("alloc::alloc::Global"))
+            .map(|(vd, gd)| {
+                let g = world.tys.adt(gd, &[]);
+                world.tys.adt(vd, &[Tys::U8, g])
+            });
+        let output_ty = world.path_def("std::process::Output").map(|d| world.tys.adt(d, &[]));
+        let status_ty = world.path_def("std::process::ExitStatus").map(|d| world.tys.adt(d, &[]));
+        let file_ty = world.path_def("std::fs::File").map(|d| world.tys.adt(d, &[]));
+        let meta_ty = world.path_def("std::fs::Metadata").map(|d| world.tys.adt(d, &[]));
+        let file_attr_ty = world.path_def("std::sys::fs::unix::FileAttr").map(|d| world.tys.adt(d, &[]));
+        let read_dir_ty = world.path_def("std::fs::ReadDir").map(|d| world.tys.adt(d, &[]));
+        let dir_entry_ty = world.path_def("std::fs::DirEntry").map(|d| world.tys.adt(d, &[]));
+        let sys_time_ty = world.path_def("std::time::SystemTime").map(|d| world.tys.adt(d, &[]));
+        let ref_path = world.path_def("std::path::Path").map(|d| {
+            let p = world.tys.adt(d, &[]);
+            world.tys.reference(p, false)
+        });
+        let ref_os_str = world.path_def("std::ffi::os_str::OsStr").map(|d| {
+            let o = world.tys.adt(d, &[]);
+            world.tys.reference(o, false)
+        });
+        let strip_err = world.path_def("std::path::StripPrefixError").map(|d| world.tys.adt(d, &[]));
+        let thread_name_ty = world
+            .path_def("std::thread::thread::thread_name_string::ThreadNameString")
+            .map(|d| world.tys.adt(d, &[]));
+        let thread_inner_ty = world.path_def("std::thread::thread::Inner").map(|d| world.tys.adt(d, &[]));
+        let sys_cmd_ty = world
+            .path_def("std::sys::process::unix::common::Command")
+            .map(|d| world.tys.adt(d, &[]));
+        for t in [
+            output_ty,
+            file_attr_ty,
+            meta_ty,
+            read_dir_ty,
+            dir_entry_ty,
+            sys_time_ty,
+            thread_inner_ty,
+            sys_cmd_ty,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push(t);
+        }
+        if let Some(od) = opt_def {
+            for t in [
+                os_str,
+                path_buf,
+                string_ty,
+                vec_u8,
+                meta_ty,
+                sys_time_ty,
+                ref_path,
+                ref_os_str,
+                thread_name_ty,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                out.push(world.tys.adt(od, &[t]));
+            }
+        }
+        if let (Some(rd), Some(rp), Some(se)) = (res_def, ref_path, strip_err) {
+            out.push(world.tys.adt(rd, &[rp, se]));
+        }
+        if let (Some(rd), Some(ie)) = (res_def, io_err) {
+            out.push(world.tys.adt(rd, &[Tys::UNIT, ie]));
+            out.push(world.tys.adt(rd, &[Tys::USIZE, ie]));
+            for t in [
+                string_ty,
+                vec_u8,
+                os_str,
+                path_buf,
+                output_ty,
+                status_ty,
+                file_ty,
+                meta_ty,
+                read_dir_ty,
+                dir_entry_ty,
+                sys_time_ty,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                out.push(world.tys.adt(rd, &[t, ie]));
+            }
+        }
+    }
+    out
+}
+
+pub fn export_sysroot_libc_shim(core_static: &'static [u8], cfg: &[(String, Option<String>)]) -> Result<Vec<u8>, String> {
+    let src = r#"
+pub use core::ffi::c_void;
+pub type c_char = i8;
+pub type c_schar = i8;
+pub type c_uchar = u8;
+pub type c_short = i16;
+pub type c_ushort = u16;
+pub type c_int = i32;
+pub type c_uint = u32;
+pub type c_long = i64;
+pub type c_ulong = u64;
+pub type c_longlong = i64;
+pub type c_ulonglong = u64;
+pub type c_float = f32;
+pub type c_double = f64;
+pub type size_t = usize;
+pub type ssize_t = isize;
+pub type ptrdiff_t = isize;
+pub type intptr_t = isize;
+pub type uintptr_t = usize;
+pub type off_t = i64;
+pub type off64_t = i64;
+pub type loff_t = i64;
+pub type mode_t = u32;
+pub type uid_t = u32;
+pub type gid_t = u32;
+pub type pid_t = i32;
+pub type dev_t = u64;
+pub type ino_t = u64;
+pub type ino64_t = u64;
+pub type nlink_t = u64;
+pub type blksize_t = i64;
+pub type blkcnt_t = i64;
+pub type blkcnt64_t = i64;
+pub type time_t = i64;
+pub type suseconds_t = i64;
+pub type clockid_t = i32;
+pub type socklen_t = u32;
+pub type sa_family_t = u16;
+pub type in_port_t = u16;
+pub type in_addr_t = u32;
+pub type pthread_t = u64;
+pub type nfds_t = u64;
+pub type rlim_t = u64;
+pub type rlim64_t = u64;
+pub type id_t = u32;
+pub type lwpid_t = i32;
+pub type fsblkcnt_t = u64;
+pub type fsfilcnt_t = u64;
+#[repr(C)]
+pub struct timespec { pub tv_sec: time_t, pub tv_nsec: c_long }
+#[repr(C)]
+pub struct timeval { pub tv_sec: time_t, pub tv_usec: suseconds_t }
+#[repr(C)]
+pub struct iovec { pub iov_base: *mut c_void, pub iov_len: size_t }
+#[repr(C)]
+pub struct statx_timestamp { pub tv_sec: i64, pub tv_nsec: u32, pub __statx_timestamp_pad1: [i32; 1] }
+#[repr(C)]
+pub struct stat {
+    pub st_dev: dev_t,
+    pub st_ino: ino_t,
+    pub st_nlink: nlink_t,
+    pub st_mode: mode_t,
+    pub st_uid: uid_t,
+    pub st_gid: gid_t,
+    pub __pad0: c_int,
+    pub st_rdev: dev_t,
+    pub st_size: off_t,
+    pub st_blksize: blksize_t,
+    pub st_blocks: blkcnt_t,
+    pub st_atime: time_t,
+    pub st_atime_nsec: i64,
+    pub st_mtime: time_t,
+    pub st_mtime_nsec: i64,
+    pub st_ctime: time_t,
+    pub st_ctime_nsec: i64,
+    pub __unused: [i64; 3],
+}
+pub type stat64 = stat;
+#[repr(C)]
+pub struct statx {
+    pub stx_mask: u32,
+    pub stx_blksize: u32,
+    pub stx_attributes: u64,
+    pub stx_nlink: u32,
+    pub stx_uid: u32,
+    pub stx_gid: u32,
+    pub stx_mode: u16,
+    pub __statx_pad1: [u16; 1],
+    pub stx_ino: u64,
+    pub stx_size: u64,
+    pub stx_blocks: u64,
+    pub stx_attributes_mask: u64,
+    pub stx_atime: statx_timestamp,
+    pub stx_btime: statx_timestamp,
+    pub stx_ctime: statx_timestamp,
+    pub stx_mtime: statx_timestamp,
+    pub stx_rdev_major: u32,
+    pub stx_rdev_minor: u32,
+    pub stx_dev_major: u32,
+    pub stx_dev_minor: u32,
+    pub stx_mnt_id: u64,
+    pub stx_dio_mem_align: u32,
+    pub stx_dio_offset_align: u32,
+    pub __statx_pad3: [u64; 12],
+}
+#[repr(C)]
+pub struct sockaddr { pub sa_family: sa_family_t, pub sa_data: [c_char; 14] }
+#[repr(C)]
+pub struct sockaddr_storage { pub ss_family: sa_family_t, pub __ss_padding: [u8; 118], pub __ss_align: size_t }
+#[repr(C)]
+pub struct sockaddr_un { pub sun_family: sa_family_t, pub sun_path: [c_char; 108] }
+#[repr(C)]
+pub struct in_addr { pub s_addr: in_addr_t }
+#[repr(C)]
+pub struct in6_addr { pub s6_addr: [u8; 16] }
+#[repr(C)]
+pub struct sockaddr_in { pub sin_family: sa_family_t, pub sin_port: in_port_t, pub sin_addr: in_addr, pub sin_zero: [u8; 8] }
+#[repr(C)]
+pub struct sockaddr_in6 { pub sin6_family: sa_family_t, pub sin6_port: in_port_t, pub sin6_flowinfo: u32, pub sin6_addr: in6_addr, pub sin6_scope_id: u32 }
+#[repr(C)]
+pub struct dirent64 { pub d_ino: ino64_t, pub d_off: off64_t, pub d_reclen: c_ushort, pub d_type: c_uchar, pub d_name: [c_char; 256] }
+pub enum DIR {}
+#[repr(C)]
+pub struct sigset_t { pub __val: [c_ulong; 16] }
+#[repr(C)]
+pub struct stack_t { pub ss_sp: *mut c_void, pub ss_flags: c_int, pub ss_size: size_t }
+#[repr(C)]
+pub struct ucred { pub pid: pid_t, pub uid: uid_t, pub gid: gid_t }
+#[repr(C)]
+pub struct flock { pub l_type: c_short, pub l_whence: c_short, pub l_start: off_t, pub l_len: off_t, pub l_pid: pid_t }
+#[repr(C)]
+pub struct pthread_attr_t { pub __size: [u64; 7] }
+#[repr(C)]
+pub struct posix_spawn_file_actions_t { pub __allocated: c_int, pub __used: c_int, pub __actions: *mut c_void, pub __pad: [c_int; 16] }
+#[repr(C)]
+pub struct posix_spawnattr_t { pub __flags: c_short, pub __pgrp: pid_t, pub __sd: sigset_t, pub __ss: sigset_t, pub __sp: c_int, pub __policy: c_int, pub __pad: [c_int; 16] }
+pub const STDIN_FILENO: c_int = 0;
+pub const STDOUT_FILENO: c_int = 1;
+pub const STDERR_FILENO: c_int = 2;
+pub const EXIT_SUCCESS: c_int = 0;
+pub const EXIT_FAILURE: c_int = 1;
+pub const AF_UNIX: c_int = 1;
+pub const AF_INET: c_int = 2;
+pub const AF_INET6: c_int = 10;
+pub const SOL_SOCKET: c_int = 1;
+pub const IPPROTO_TCP: c_int = 6;
+pub const MSG_PEEK: c_int = 2;
+pub const MSG_NOSIGNAL: c_int = 0x4000;
+pub const SO_LINGER: c_int = 13;
+pub const SO_PEERCRED: c_int = 17;
+pub const SCM_RIGHTS: c_int = 1;
+pub const AT_FDCWD: c_int = -100;
+pub const CLOCK_MONOTONIC: clockid_t = 1;
+pub const EBADF: c_int = 9;
+pub const EINVAL: c_int = 22;
+pub const ENOSYS: c_int = 38;
+pub const EOPNOTSUPP: c_int = 95;
+pub const EOVERFLOW: c_int = 75;
+pub const EPERM: c_int = 1;
+pub const EXDEV: c_int = 18;
+pub const SIGPIPE: c_int = 13;
+"#;
+    let empty_env = crate::macros::MacroEnv::default();
+    let root_sf = expand_file_with_library("<libc>", src, nanorust_syntax::Edition::E2021, true, Some(cfg), &empty_env, None);
+    let mut load = |_p: &str, _m: &str, _ep: &str| -> Option<SourceFile> { None };
+    let config = ColdConfig {
+        crate_name: "libc".to_string(),
+        cfg: Some(cfg.to_vec()),
+        overflow_checks: true,
+        panic_symbols: BTreeMap::new(),
+        workspace_deps: Vec::new(),
+    };
+    let empty_aliases = BTreeMap::new();
+    let mut built =
+        build_crate_signatures_only(root_sf, &mut load, vec![core_static], config, &empty_aliases).map_err(|e| format!("libc: {e:?}"))?;
+    Ok(emit_sysroot_nrx(&mut built, "libc", &[], &[]))
+}
+
+fn collect_sysroot_runtime_shims(rlib_bytes: &[u8], extra_rlib_bytes: &[&[u8]]) -> Vec<String> {
+    let mut syms = std::collections::BTreeSet::new();
+    if !rlib_bytes.is_empty() {
+        collect_rlib_defined_syms_pure(rlib_bytes, &mut syms);
+    }
+    for extra in extra_rlib_bytes {
+        if !extra.is_empty() {
+            collect_rlib_defined_syms_pure(extra, &mut syms);
+        }
+    }
+    syms.into_iter()
+        .filter(|s| {
+            s.ends_with("11___rdl_alloc")
+                || s.ends_with("13___rdl_dealloc")
+                || s.ends_with("13___rdl_realloc")
+                || s.ends_with("18___rdl_alloc_zeroed")
+                || s.ends_with("12___rust_alloc")
+                || s.ends_with("14___rust_dealloc")
+                || s.ends_with("14___rust_realloc")
+                || s.ends_with("19___rust_alloc_zeroed")
+                || s.ends_with("9panicking12catch_unwind7cleanup")
+                || s.ends_with("10rust_panic")
+                || s.ends_with("12___rust_abort")
+                || s.ends_with("25___rdl_alloc_error_handler")
+        })
+        .collect()
 }

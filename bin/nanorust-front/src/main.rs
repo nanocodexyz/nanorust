@@ -3,6 +3,7 @@ mod graph;
 mod nrx;
 mod patch;
 mod rlib;
+mod sysroot;
 
 use nanorust_front::macros::MacroEnv;
 use nanorust_front::program::{
@@ -502,6 +503,7 @@ fn main() -> ExitCode {
         "compile-workspace" => bench::cmd_compile_workspace(&args[2..]),
         "compile-graph" => graph::run_compile_graph(&args[2..]),
         "parse-bench" => bench::cmd_parse_bench(&args[2..]),
+        "export-sysroot" => cmd_export_sysroot(&args[2..]),
         _ => ExitCode::from(2),
     }
 }
@@ -625,32 +627,113 @@ pub(crate) fn load_cold_deps(paths: &[std::path::PathBuf], skip_crate: &str) -> 
     out
 }
 
-pub(crate) fn discover_sysroot_export() -> Option<std::path::PathBuf> {
-    if let Ok(env_dir) = std::env::var("NANORUST_SYSROOT_EXPORT") {
-        let p = std::path::PathBuf::from(env_dir);
-        if p.is_dir() {
-            return Some(p);
+fn cmd_export_sysroot(args: &[String]) -> ExitCode {
+    let mut explicit_sysroot: Option<std::path::PathBuf> = None;
+    let mut out_dir: Option<std::path::PathBuf> = None;
+    let mut verbose = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sysroot" if i + 1 < args.len() => {
+                explicit_sysroot = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--out" if i + 1 < args.len() => {
+                out_dir = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "-v" | "--verbose" => {
+                verbose = true;
+                i += 1;
+            }
+            _ => {
+                eprintln!("unknown option: {}", args[i]);
+                return ExitCode::from(2);
+            }
         }
     }
-    let home = std::env::var("HOME").ok()?;
-    let base = std::path::PathBuf::from(home).join(".nanorust").join("sysroot-export");
-    let entries = std::fs::read_dir(&base).ok()?;
-    let mut dirs: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && std::fs::read_dir(p).is_ok_and(|it| {
-                    it.flatten().any(|f| {
-                        f.file_name()
-                            .to_str()
-                            .is_some_and(|n| n.ends_with(".nrx") && (n.starts_with("core") || n.starts_with("std")))
-                    })
-                })
-        })
-        .collect();
-    dirs.sort();
-    dirs.pop()
+    let Some(lib_dir) = sysroot::find_sysroot_lib_dir(explicit_sysroot.as_deref()) else {
+        eprintln!("export-sysroot: cannot locate Rust sysroot lib directory");
+        return ExitCode::from(1);
+    };
+    let out = out_dir.unwrap_or_else(|| {
+        let base = std::env::var("NANORUST_HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string())).join(".nanorust"));
+        base.join("sysroot-export").join("native")
+    });
+    match sysroot::export_sysroot_to_dir(&lib_dir, &out, verbose) {
+        Ok(()) => {
+            println!("sysroot-export-ok {}", out.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("export-sysroot failed: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub(crate) fn discover_sysroot_export() -> Option<std::path::PathBuf> {
+    let has_core_std = |p: &std::path::Path| -> bool {
+        p.is_dir()
+            && std::fs::read_dir(p).is_ok_and(|it| {
+                let mut has_core = false;
+                let mut has_std = false;
+                for f in it.flatten() {
+                    if let Some(n) = f.file_name().to_str()
+                        && n.ends_with(".nrx")
+                    {
+                        if n.starts_with("core") {
+                            has_core = true;
+                        }
+                        if n.starts_with("std") {
+                            has_std = true;
+                        }
+                    }
+                }
+                has_core && has_std
+            })
+    };
+    for var in ["NANORUST_SYSROOT_EXPORT", "NANORUST_SYSROOT_NRX"] {
+        if let Ok(env_dir) = std::env::var(var) {
+            let p = std::path::PathBuf::from(env_dir);
+            if has_core_std(&p) {
+                return Some(p);
+            }
+        }
+    }
+    let mut bases: Vec<std::path::PathBuf> = Vec::new();
+    let custom_home = std::env::var("NANORUST_HOME").is_ok_and(|v| !v.is_empty());
+    if let Ok(nh) = std::env::var("NANORUST_HOME")
+        && !nh.is_empty()
+    {
+        bases.push(std::path::PathBuf::from(nh).join("sysroot-export"));
+    }
+    if !custom_home && let Ok(home) = std::env::var("HOME") {
+        let b = std::path::PathBuf::from(home).join(".nanorust").join("sysroot-export");
+        if !bases.contains(&b) {
+            bases.push(b);
+        }
+    }
+    for base in &bases {
+        if let Ok(entries) = std::fs::read_dir(base) {
+            let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| has_core_std(p)).collect();
+            dirs.sort();
+            if let Some(found) = dirs.pop() {
+                return Some(found);
+            }
+        }
+    }
+    let lib_dir = sysroot::find_sysroot_lib_dir(None)?;
+    let target_base = bases.into_iter().next()?;
+    let target_dir = target_base.join("native");
+    if sysroot::export_sysroot_to_dir(&lib_dir, &target_dir, false).is_ok() && has_core_std(&target_dir) {
+        return Some(target_dir);
+    }
+    None
 }
 
 fn discover_workspace_dep_paths(start_dir: &std::path::Path) -> BTreeMap<String, std::path::PathBuf> {

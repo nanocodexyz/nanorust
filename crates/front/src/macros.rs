@@ -505,11 +505,20 @@ fn collect_edits(
         let kind = file.ast.kind[node];
         if !matches!(
             kind,
-            N::ExprMac | N::StmtMac | N::ItemMacCall | N::StmtLet | N::Param | N::ClosureParam | N::ExprCall | N::ExprMethod | N::Attr
+            N::ExprMac
+                | N::StmtMac
+                | N::ItemMacCall
+                | N::TyMac
+                | N::StmtLet
+                | N::Param
+                | N::ClosureParam
+                | N::ExprCall
+                | N::ExprMethod
+                | N::Attr
         ) {
             continue;
         }
-        if !has_attr && !matches!(kind, N::ExprMac | N::StmtMac | N::ItemMacCall) {
+        if !has_attr && !matches!(kind, N::ExprMac | N::StmtMac | N::ItemMacCall | N::TyMac) {
             continue;
         }
         if kind == N::StmtLet {
@@ -677,10 +686,11 @@ fn collect_edits(
             }
             continue;
         }
-        if kind != N::ExprMac && kind != N::StmtMac && kind != N::ItemMacCall {
+        if kind != N::ExprMac && kind != N::StmtMac && kind != N::ItemMacCall && kind != N::TyMac {
             continue;
         }
-        let mut lo = file.ast.lo[node] as usize;
+        let orig_lo = file.ast.lo[node] as usize;
+        let mut lo = orig_lo;
         let hi = file.ast.hi[node] as usize;
         if lo >= hi || hi > file.tokens.kind.len() {
             continue;
@@ -697,16 +707,34 @@ fn collect_edits(
             }
             lo = nanorust_syntax::spans::skip_outer_attrs(&file.tokens, lo as u32, hi as u32) as usize;
         }
+        let mut item_cfg_disabled = false;
+        let mut item_had_cfg = false;
         if kind == N::ItemMacCall {
+            let cfg_list = match cfg {
+                Some(c) => c,
+                None => default_host_cfg(),
+            };
             while lo < hi && file.tokens.kind[lo] == T::Pound {
                 lo += 1;
-                if lo < hi && file.tokens.kind[lo] == T::Bang {
+                let is_inner = lo < hi && file.tokens.kind[lo] == T::Bang;
+                if is_inner {
                     lo += 1;
                 }
                 if lo < hi && file.tokens.kind[lo] == T::OpenBracket {
                     let Some(c) = matching_close(&file.tokens.kind, lo, hi) else {
                         break;
                     };
+                    if !is_inner
+                        && lo + 2 < c
+                        && slice_text(source, file, lo + 1, lo + 2) == "cfg"
+                        && file.tokens.kind[lo + 2] == T::OpenParen
+                        && let Some(pred_close) = matching_close(&file.tokens.kind, lo + 2, c)
+                    {
+                        item_had_cfg = true;
+                        if !eval_cfg_tokens(source, file, lo + 3, pred_close, cfg_list).unwrap_or(false) {
+                            item_cfg_disabled = true;
+                        }
+                    }
                     lo = c + 1;
                 }
             }
@@ -750,6 +778,11 @@ fn collect_edits(
         let span_start = file.tokens.start[lo] as usize;
         let span_end = file.tokens.end[hi - 1] as usize;
         if kind == N::ItemMacCall {
+            if (name == "cfg_if" || name == "cfg_select") && item_cfg_disabled {
+                let full_start = file.tokens.start[orig_lo] as usize;
+                edits.push((full_start, span_end, String::new()));
+                continue;
+            }
             if name == "thread_local"
                 && let Some(repl) = expand_thread_local_item(source, file, open + 1, close, span_start)
             {
@@ -757,7 +790,21 @@ fn collect_edits(
             } else if name == "cfg_if"
                 && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg, false)
             {
-                edits.push((span_start, span_end, repl));
+                let edit_start = if item_had_cfg {
+                    file.tokens.start[orig_lo] as usize
+                } else {
+                    span_start
+                };
+                edits.push((edit_start, span_end, repl));
+            } else if name == "cfg_select"
+                && let Some(repl) = expand_cfg_select_item(source, file, open + 1, close, cfg, false)
+            {
+                let edit_start = if item_had_cfg {
+                    file.tokens.start[orig_lo] as usize
+                } else {
+                    span_start
+                };
+                edits.push((edit_start, span_end, repl));
             } else if name == "include"
                 && let Some(repl) = expand_include(source, file, open + 1, close, path, menv)
             {
@@ -769,8 +816,26 @@ fn collect_edits(
             }
             continue;
         }
+        if kind == N::TyMac {
+            if name == "cfg_select"
+                && let Some(repl) = expand_cfg_select_item(source, file, open + 1, close, cfg, false)
+            {
+                edits.push((span_start, span_end, repl));
+            } else if name == "cfg_if"
+                && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg, false)
+            {
+                edits.push((span_start, span_end, repl));
+            }
+            continue;
+        }
         if name == "cfg_if"
             && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg, kind == N::ExprMac)
+        {
+            edits.push((span_start, span_end, repl));
+            continue;
+        }
+        if name == "cfg_select"
+            && let Some(repl) = expand_cfg_select_item(source, file, open + 1, close, cfg, kind == N::ExprMac)
         {
             edits.push((span_start, span_end, repl));
             continue;
@@ -1525,7 +1590,7 @@ fn standalone_panic_expr(msg: &str) -> String {
     format!("crate::__sa_rt::sa_panic_str({lit})")
 }
 
-type StandaloneFmtStep = (Option<String>, Option<(String, String)>);
+type StandaloneFmtStep = (Option<String>, Option<String>);
 type StandaloneFmtSteps = (Vec<(String, String)>, Vec<StandaloneFmtStep>);
 
 fn parse_standalone_fmt_pieces(source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<StandaloneFmtSteps> {
@@ -1636,13 +1701,25 @@ fn parse_standalone_fmt_pieces(source: &str, file: &File, parts: &[(usize, usize
                         }
                     }
                 };
-                let call = match spec.ty.as_str() {
-                    "?" | "x?" | "X?" => "SaDebug::sa_fmt_debug",
-                    "x" => "SaHex::sa_fmt_hex",
-                    "X" => "SaHex::sa_fmt_upper_hex",
-                    _ => "SaFmt::sa_fmt_display",
+                let stmt = if matches!(spec.ty.as_str(), "x" | "X") && (spec.alternate || spec.zero || matches!(spec.width, Count::Is(_))) {
+                    let upper = spec.ty == "X";
+                    let alt = spec.alternate;
+                    let zero = spec.zero;
+                    let width: usize = match &spec.width {
+                        Count::Is(s) => s.parse().unwrap_or(0),
+                        _ => 0,
+                    };
+                    format!("crate::__sa_rt::SaHex::sa_fmt_hex_with({expr}, {upper}, {alt}, {zero}, {width}usize, &mut __nr_fs); ")
+                } else {
+                    let call = match spec.ty.as_str() {
+                        "?" | "x?" | "X?" => "SaDebug::sa_fmt_debug",
+                        "x" => "SaHex::sa_fmt_hex",
+                        "X" => "SaHex::sa_fmt_upper_hex",
+                        _ => "SaFmt::sa_fmt_display",
+                    };
+                    format!("crate::__sa_rt::{call}({expr}, &mut __nr_fs); ")
                 };
-                steps.push((None, Some((expr, call.to_string()))));
+                steps.push((None, Some(stmt)));
             }
         }
     }
@@ -1670,8 +1747,8 @@ fn expand_standalone_format(source: &str, file: &File, parts: &[(usize, usize)],
         if let Some(s) = lit {
             block.push_str(&format!("__nr_fs.push_str({}); ", string_literal(&s)));
         }
-        if let Some((expr, call)) = arg {
-            block.push_str(&format!("crate::__sa_rt::{call}({expr}, &mut __nr_fs); "));
+        if let Some(stmt) = arg {
+            block.push_str(&stmt);
         }
     }
     block.push_str("__nr_fs }");
@@ -1699,8 +1776,8 @@ fn expand_standalone_print(writer_fn: &str, source: &str, file: &File, parts: &[
         if let Some(s) = lit {
             block.push_str(&format!("__nr_fs.push_str({}); ", string_literal(&s)));
         }
-        if let Some((expr, call)) = arg {
-            block.push_str(&format!("crate::__sa_rt::{call}({expr}, &mut __nr_fs); "));
+        if let Some(stmt) = arg {
+            block.push_str(&stmt);
         }
     }
     block.push_str(&format!("{writer_fn}(__nr_fs.as_str()); __nr_fs.free(); }}"));
@@ -1728,8 +1805,8 @@ fn expand_standalone_panic_fmt(source: &str, file: &File, parts: &[(usize, usize
         if let Some(s) = lit {
             block.push_str(&format!("__nr_fs.push_str({}); ", string_literal(&s)));
         }
-        if let Some((expr, call)) = arg {
-            block.push_str(&format!("crate::__sa_rt::{call}({expr}, &mut __nr_fs); "));
+        if let Some(stmt) = arg {
+            block.push_str(&stmt);
         }
     }
     block.push_str("crate::__sa_rt::sa_panic_str(__nr_fs.as_str()) }");
@@ -1772,6 +1849,9 @@ fn source_needs_standalone_prelude(source: &str) -> bool {
         || source.contains("Err(")
         || source.contains("std::")
         || source.contains("ExitCode")
+        || source.contains(".wrapping_mul(")
+        || source.contains(".wrapping_add(")
+        || source.contains(".wrapping_sub(")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2196,7 +2276,7 @@ fn needs_standalone_str(source: &str, file: &File) -> bool {
         matches!(tokens, [T::Dot | T::Colon, T::Ident])
             && matches!(
                 slice_text(source, file, i + 1, i + 2),
-                "lines" | "trim" | "trim_start" | "trim_end" | "starts_with" | "is_empty" | "as_bytes" | "len"
+                "lines" | "trim" | "trim_start" | "trim_end" | "starts_with" | "ends_with" | "is_empty" | "as_bytes" | "len"
             )
     })
 }
@@ -2256,6 +2336,9 @@ fn inject_standalone_prelude(source: &str, file: &File, path: &str, cfg: Option<
         out.push_str("\n#[allow(unused_imports)]\nuse self::__sa_rt::*;\n");
         out.push_str("pub mod __sa_rt {\n");
         out.push_str(STANDALONE_CORE_SRC);
+        if out.contains(".wrapping_mul(") || out.contains(".wrapping_add(") || out.contains(".wrapping_sub(") {
+            out.push_str(STANDALONE_INT_SRC);
+        }
         if out.contains("sa_write_out") {
             out.push_str(STANDALONE_WRITE_OUT_SRC);
         }
@@ -3292,10 +3375,19 @@ fn sa_trim(text: &str, left: bool, right: bool) -> &str {
 }
 pub trait SaPrefix {
     fn sa_prefix_of(self, text: &str) -> bool;
+    fn sa_suffix_of(self, text: &str) -> bool;
 }
 impl SaPrefix for char {
     fn sa_prefix_of(self, text: &str) -> bool {
         sa_str_len(text) != 0 && sa_scalar(text.as_bytes(), 0) == self as u32
+    }
+    fn sa_suffix_of(self, text: &str) -> bool {
+        let len = sa_str_len(text);
+        if len == 0 { return false; }
+        let bytes = text.as_bytes();
+        let mut last = len - 1;
+        while last > 0 && bytes[last] & 0xc0 == 0x80 { last -= 1; }
+        sa_scalar(bytes, last) == self as u32
     }
 }
 impl SaPrefix for &str {
@@ -3303,15 +3395,24 @@ impl SaPrefix for &str {
         let len = sa_str_len(self);
         len <= sa_str_len(text) && sa_byte_eq(sa_str_ptr(text), sa_str_ptr(self), len)
     }
+    fn sa_suffix_of(self, text: &str) -> bool {
+        let len = sa_str_len(self);
+        let tlen = sa_str_len(text);
+        if len > tlen { return false; }
+        let off = tlen - len;
+        sa_byte_eq(unsafe { sa_ptr_add(sa_str_ptr(text) as *mut u8, off) as *const u8 }, sa_str_ptr(self), len)
+    }
 }
 impl SaPrefix for &String {
     fn sa_prefix_of(self, text: &str) -> bool { self.as_str().sa_prefix_of(text) }
+    fn sa_suffix_of(self, text: &str) -> bool { self.as_str().sa_suffix_of(text) }
 }
 pub trait SaStr {
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool;
     fn as_bytes(&self) -> &[u8];
     fn starts_with<P: SaPrefix>(&self, pat: P) -> bool;
+    fn ends_with<P: SaPrefix>(&self, pat: P) -> bool;
     fn trim(&self) -> &str;
     fn trim_start(&self) -> &str;
     fn trim_end(&self) -> &str;
@@ -3322,6 +3423,7 @@ impl SaStr for str {
     fn is_empty(&self) -> bool { sa_str_len(self) == 0 }
     fn as_bytes(&self) -> &[u8] { unsafe { sa_slice_raw(sa_str_ptr(self), sa_str_len(self)) } }
     fn starts_with<P: SaPrefix>(&self, pat: P) -> bool { pat.sa_prefix_of(self) }
+    fn ends_with<P: SaPrefix>(&self, pat: P) -> bool { pat.sa_suffix_of(self) }
     fn trim(&self) -> &str { sa_trim(self, true, true) }
     fn trim_start(&self) -> &str { sa_trim(self, true, false) }
     fn trim_end(&self) -> &str { sa_trim(self, false, true) }
@@ -3677,41 +3779,143 @@ impl<T: SaDebug, E: SaDebug> SaDebug for Result<T, E> {
 impl<T: SaDebug> SaDebug for &T { fn sa_fmt_debug(&self, out: &mut String) { SaDebug::sa_fmt_debug(*self, out); } }
 "#;
 
+const STANDALONE_INT_SRC: &str = r#"
+fn sa_wrapping_add_u64(a: u64, b: u64) -> u64 {
+    let lo = (a & 0xffff_ffffu64) + (b & 0xffff_ffffu64);
+    let hi = ((a >> 32) + (b >> 32) + (lo >> 32)) & 0xffff_ffffu64;
+    (hi << 32) | (lo & 0xffff_ffffu64)
+}
+fn sa_wrapping_sub_u64(a: u64, b: u64) -> u64 {
+    sa_wrapping_add_u64(a, sa_wrapping_add_u64(!b, 1u64))
+}
+fn sa_wrapping_mul_u64(a: u64, b: u64) -> u64 {
+    let a_lo = a & 0xffff_ffffu64;
+    let a_hi = a >> 32;
+    let b_lo = b & 0xffff_ffffu64;
+    let b_hi = b >> 32;
+    let lo = a_lo * b_lo;
+    let mid1 = (a_lo * b_hi) & 0xffff_ffffu64;
+    let mid2 = (a_hi * b_lo) & 0xffff_ffffu64;
+    let hi = ((lo >> 32) + mid1 + mid2) & 0xffff_ffffu64;
+    (hi << 32) | (lo & 0xffff_ffffu64)
+}
+pub trait SaInt {
+    fn wrapping_add(self, rhs: Self) -> Self;
+    fn wrapping_sub(self, rhs: Self) -> Self;
+    fn wrapping_mul(self, rhs: Self) -> Self;
+}
+impl SaInt for u8 {
+    fn wrapping_add(self, rhs: Self) -> Self { ((self as u64) + (rhs as u64)) as u8 }
+    fn wrapping_sub(self, rhs: Self) -> Self { ((self as u64) + 0x100u64 - (rhs as u64)) as u8 }
+    fn wrapping_mul(self, rhs: Self) -> Self { ((self as u64) * (rhs as u64)) as u8 }
+}
+impl SaInt for u16 {
+    fn wrapping_add(self, rhs: Self) -> Self { ((self as u64) + (rhs as u64)) as u16 }
+    fn wrapping_sub(self, rhs: Self) -> Self { ((self as u64) + 0x1_0000u64 - (rhs as u64)) as u16 }
+    fn wrapping_mul(self, rhs: Self) -> Self { ((self as u64) * (rhs as u64)) as u16 }
+}
+impl SaInt for u32 {
+    fn wrapping_add(self, rhs: Self) -> Self { ((self as u64) + (rhs as u64)) as u32 }
+    fn wrapping_sub(self, rhs: Self) -> Self { ((self as u64) + 0x1_0000_0000u64 - (rhs as u64)) as u32 }
+    fn wrapping_mul(self, rhs: Self) -> Self { ((self as u64) * (rhs as u64)) as u32 }
+}
+impl SaInt for u64 {
+    fn wrapping_add(self, rhs: Self) -> Self { sa_wrapping_add_u64(self, rhs) }
+    fn wrapping_sub(self, rhs: Self) -> Self { sa_wrapping_sub_u64(self, rhs) }
+    fn wrapping_mul(self, rhs: Self) -> Self { sa_wrapping_mul_u64(self, rhs) }
+}
+impl SaInt for usize {
+    fn wrapping_add(self, rhs: Self) -> Self { sa_wrapping_add_u64(self as u64, rhs as u64) as usize }
+    fn wrapping_sub(self, rhs: Self) -> Self { sa_wrapping_sub_u64(self as u64, rhs as u64) as usize }
+    fn wrapping_mul(self, rhs: Self) -> Self { sa_wrapping_mul_u64(self as u64, rhs as u64) as usize }
+}
+impl SaInt for i8 {
+    fn wrapping_add(self, rhs: Self) -> Self { ((self as u8 as u64) + (rhs as u8 as u64)) as u8 as i8 }
+    fn wrapping_sub(self, rhs: Self) -> Self { ((self as u8 as u64) + 0x100u64 - (rhs as u8 as u64)) as u8 as i8 }
+    fn wrapping_mul(self, rhs: Self) -> Self { ((self as u8 as u64) * (rhs as u8 as u64)) as u8 as i8 }
+}
+impl SaInt for i16 {
+    fn wrapping_add(self, rhs: Self) -> Self { ((self as u16 as u64) + (rhs as u16 as u64)) as u16 as i16 }
+    fn wrapping_sub(self, rhs: Self) -> Self { ((self as u16 as u64) + 0x1_0000u64 - (rhs as u16 as u64)) as u16 as i16 }
+    fn wrapping_mul(self, rhs: Self) -> Self { ((self as u16 as u64) * (rhs as u16 as u64)) as u16 as i16 }
+}
+impl SaInt for i32 {
+    fn wrapping_add(self, rhs: Self) -> Self { ((self as u32 as u64) + (rhs as u32 as u64)) as u32 as i32 }
+    fn wrapping_sub(self, rhs: Self) -> Self { ((self as u32 as u64) + 0x1_0000_0000u64 - (rhs as u32 as u64)) as u32 as i32 }
+    fn wrapping_mul(self, rhs: Self) -> Self { ((self as u32 as u64) * (rhs as u32 as u64)) as u32 as i32 }
+}
+impl SaInt for i64 {
+    fn wrapping_add(self, rhs: Self) -> Self { sa_wrapping_add_u64(self as u64, rhs as u64) as i64 }
+    fn wrapping_sub(self, rhs: Self) -> Self { sa_wrapping_sub_u64(self as u64, rhs as u64) as i64 }
+    fn wrapping_mul(self, rhs: Self) -> Self { sa_wrapping_mul_u64(self as u64, rhs as u64) as i64 }
+}
+impl SaInt for isize {
+    fn wrapping_add(self, rhs: Self) -> Self { sa_wrapping_add_u64(self as usize as u64, rhs as usize as u64) as usize as isize }
+    fn wrapping_sub(self, rhs: Self) -> Self { sa_wrapping_sub_u64(self as usize as u64, rhs as usize as u64) as usize as isize }
+    fn wrapping_mul(self, rhs: Self) -> Self { sa_wrapping_mul_u64(self as usize as u64, rhs as usize as u64) as usize as isize }
+}
+"#;
+
 const STANDALONE_FMT_HEX_SRC: &str = r#"
-pub fn sa_push_hex(mut v: u64, upper: bool, out: &mut String) {
-    if v == 0 {
-        out.push('0');
-        return;
-    }
+pub fn sa_push_hex_fmt(mut v: u64, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) {
     let alpha = if upper { b'A' } else { b'a' };
     let mut digits = [0u8; 16];
     let mut n: usize = 0;
-    while v > 0 {
-        let d = (v & 0xf) as u8;
-        digits[n] = if d < 10 { b'0' + d } else { alpha + (d - 10) };
-        v >>= 4;
-        n += 1;
+    if v == 0 {
+        digits[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 {
+            let d = (v & 0xf) as u8;
+            digits[n] = if d < 10 { b'0' + d } else { alpha + (d - 10) };
+            v >>= 4;
+            n += 1;
+        }
+    }
+    let plen: usize = if alt { 2 } else { 0 };
+    let pad: usize = if width > plen + n { width - plen - n } else { 0 };
+    if !zero {
+        let mut p: usize = 0;
+        while p < pad {
+            out.buf.push(b' ');
+            p += 1;
+        }
+    }
+    if alt {
+        out.buf.push(b'0');
+        out.buf.push(if upper { b'X' } else { b'x' });
+    }
+    if zero {
+        let mut p: usize = 0;
+        while p < pad {
+            out.buf.push(b'0');
+            p += 1;
+        }
     }
     while n > 0 {
         n -= 1;
         out.buf.push(digits[n]);
     }
 }
+pub fn sa_push_hex(v: u64, upper: bool, out: &mut String) {
+    sa_push_hex_fmt(v, upper, false, false, 0, out);
+}
 pub trait SaHex {
     fn sa_fmt_hex(&self, out: &mut String);
     fn sa_fmt_upper_hex(&self, out: &mut String);
+    fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String);
 }
-impl SaHex for i8 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u8 as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u8 as u64, true, out); } }
-impl SaHex for i16 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u16 as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u16 as u64, true, out); } }
-impl SaHex for i32 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u32 as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u32 as u64, true, out); } }
-impl SaHex for i64 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
-impl SaHex for isize { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as usize as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as usize as u64, true, out); } }
-impl SaHex for u8 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
-impl SaHex for u16 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
-impl SaHex for u32 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
-impl SaHex for u64 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self, true, out); } }
-impl SaHex for usize { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } }
-impl<T: SaHex> SaHex for &T { fn sa_fmt_hex(&self, out: &mut String) { SaHex::sa_fmt_hex(*self, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { SaHex::sa_fmt_upper_hex(*self, out); } }
+impl SaHex for i8 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u8 as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u8 as u64, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self as u8 as u64, upper, alt, zero, width, out); } }
+impl SaHex for i16 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u16 as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u16 as u64, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self as u16 as u64, upper, alt, zero, width, out); } }
+impl SaHex for i32 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u32 as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u32 as u64, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self as u32 as u64, upper, alt, zero, width, out); } }
+impl SaHex for i64 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self as u64, upper, alt, zero, width, out); } }
+impl SaHex for isize { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as usize as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as usize as u64, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self as usize as u64, upper, alt, zero, width, out); } }
+impl SaHex for u8 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self as u64, upper, alt, zero, width, out); } }
+impl SaHex for u16 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self as u64, upper, alt, zero, width, out); } }
+impl SaHex for u32 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self as u64, upper, alt, zero, width, out); } }
+impl SaHex for u64 { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self, upper, alt, zero, width, out); } }
+impl SaHex for usize { fn sa_fmt_hex(&self, out: &mut String) { sa_push_hex(*self as u64, false, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { sa_push_hex(*self as u64, true, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { sa_push_hex_fmt(*self as u64, upper, alt, zero, width, out); } }
+impl<T: SaHex> SaHex for &T { fn sa_fmt_hex(&self, out: &mut String) { SaHex::sa_fmt_hex(*self, out); } fn sa_fmt_upper_hex(&self, out: &mut String) { SaHex::sa_fmt_upper_hex(*self, out); } fn sa_fmt_hex_with(&self, upper: bool, alt: bool, zero: bool, width: usize, out: &mut String) { SaHex::sa_fmt_hex_with(*self, upper, alt, zero, width, out); } }
 "#;
 
 fn resolve_relative_path(base_file: &str, rel: &str) -> String {
@@ -4727,6 +4931,79 @@ fn expand_cfg_if_item(
             return Some(if wrap_braces { "{}".to_string() } else { String::new() });
         }
         return None;
+    }
+    Some(if wrap_braces { "{}".to_string() } else { String::new() })
+}
+
+fn expand_cfg_select_item(
+    source: &str,
+    file: &File,
+    start: usize,
+    end: usize,
+    cfg: Option<&[(String, Option<String>)]>,
+    wrap_braces: bool,
+) -> Option<String> {
+    let cfg_list = match cfg {
+        Some(c) => c,
+        None => default_host_cfg(),
+    };
+    let kinds = &file.tokens.kind;
+    let mut cur = start;
+    while cur < end {
+        if kinds[cur] == T::Comma {
+            cur += 1;
+            continue;
+        }
+        let arrow = find_top_level_fat_arrow(file, cur, end)?;
+        let pred_start = cur;
+        let pred_end = arrow;
+        let matched = if pred_start + 1 == pred_end && slice_text(source, file, pred_start, pred_end) == "_" {
+            true
+        } else {
+            eval_cfg_tokens(source, file, pred_start, pred_end, cfg_list).unwrap_or(false)
+        };
+        let body_start = arrow + 2;
+        if body_start >= end {
+            return None;
+        }
+        if kinds[body_start] == T::OpenBrace {
+            let body_close = matching_close(kinds, body_start, end)?;
+            if matched {
+                let s = if wrap_braces {
+                    file.tokens.start[body_start] as usize
+                } else {
+                    file.tokens.end[body_start] as usize
+                };
+                let e = if wrap_braces {
+                    file.tokens.end[body_close] as usize
+                } else {
+                    file.tokens.start[body_close] as usize
+                };
+                return Some(source[s..e].to_string());
+            }
+            cur = body_close + 1;
+            if cur < end && kinds[cur] == T::Comma {
+                cur += 1;
+            }
+        } else {
+            let mut depth = 0i32;
+            let mut j = body_start;
+            while j < end {
+                match kinds[j] {
+                    T::OpenParen | T::OpenBracket | T::OpenBrace => depth += 1,
+                    T::CloseParen | T::CloseBracket | T::CloseBrace => depth -= 1,
+                    T::Comma if depth == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if matched && j > body_start {
+                let s = file.tokens.start[body_start] as usize;
+                let e = file.tokens.end[j - 1] as usize;
+                return Some(source[s..e].to_string());
+            }
+            cur = if j < end && kinds[j] == T::Comma { j + 1 } else { j };
+        }
     }
     Some(if wrap_braces { "{}".to_string() } else { String::new() })
 }

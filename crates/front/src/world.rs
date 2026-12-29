@@ -609,6 +609,9 @@ pub struct World {
     pub trait_items: std::sync::Arc<FastMap<(u32, u32), u32>>,
     pub tls_statics: std::sync::Arc<FastMap<u32, u32>>,
     pub lang: std::sync::Arc<FastMap<u32, u32>>,
+    pub lang_items: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
+    pub track_caller_defs: std::sync::Arc<FastSet<u32>>,
+    pub bridged_ext_defs: std::sync::Arc<FastSet<u32>>,
     pub layouts: Vec<std::sync::Arc<Layout>>,
     pub layout_of: IndexVec<Ty, u32>,
     pub monos: FastMap<(u32, Ty), u32>,
@@ -698,6 +701,10 @@ impl World {
         self.def_discr.push(0);
         self.def_ctor_fn.resize(self.def_ctor_fn.domain_size() + 1);
         id
+    }
+
+    pub fn is_ext_origin(&self, def: u32) -> bool {
+        self.ext.def_src.contains_key(&def) || self.bridged_ext_defs.contains(&def)
     }
 
     pub fn kind(&self, def: u32) -> DefKind {
@@ -2178,6 +2185,9 @@ pub struct WorldSnapshot {
     trait_items: std::sync::Arc<FastMap<(u32, u32), u32>>,
     tls_statics: std::sync::Arc<FastMap<u32, u32>>,
     lang: std::sync::Arc<FastMap<u32, u32>>,
+    lang_items: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
+    track_caller_defs: std::sync::Arc<FastSet<u32>>,
+    bridged_ext_defs: std::sync::Arc<FastSet<u32>>,
     layouts: Vec<std::sync::Arc<Layout>>,
     layout_of: IndexVec<Ty, u32>,
     monos: FastMap<(u32, Ty), u32>,
@@ -2288,6 +2298,9 @@ impl WorldSnapshot {
             trait_items: world.trait_items.clone(),
             tls_statics: world.tls_statics.clone(),
             lang: world.lang.clone(),
+            lang_items: world.lang_items.clone(),
+            track_caller_defs: world.track_caller_defs.clone(),
+            bridged_ext_defs: world.bridged_ext_defs.clone(),
             layouts: world.layouts.clone(),
             layout_of: world.layout_of.clone(),
             monos: world.monos.clone(),
@@ -2392,6 +2405,9 @@ impl WorldSnapshot {
             trait_items: self.trait_items.clone(),
             tls_statics: self.tls_statics.clone(),
             lang: self.lang.clone(),
+            lang_items: self.lang_items.clone(),
+            track_caller_defs: self.track_caller_defs.clone(),
+            bridged_ext_defs: self.bridged_ext_defs.clone(),
             layouts: self.layouts.clone(),
             layout_of: self.layout_of.clone(),
             monos: self.monos.clone(),
@@ -2556,6 +2572,9 @@ impl World {
             trait_items: std::sync::Arc::clone(&self.trait_items),
             tls_statics: std::sync::Arc::clone(&self.tls_statics),
             lang: std::sync::Arc::clone(&self.lang),
+            lang_items: std::sync::Arc::clone(&self.lang_items),
+            track_caller_defs: std::sync::Arc::clone(&self.track_caller_defs),
+            bridged_ext_defs: std::sync::Arc::clone(&self.bridged_ext_defs),
             layouts: if with_lower_caches { self.layouts.clone() } else { Vec::new() },
             layout_of: if with_lower_caches {
                 self.layout_of.clone()
