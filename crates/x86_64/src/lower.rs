@@ -467,7 +467,7 @@ pub struct LowerScratch {
     pub(crate) switch_targets: Vec<(u32, u32)>,
     pub(crate) rmw_stores: Vec<(u32, crate::inst::AluOp, Value)>,
     pub(crate) dual_select_skip: Option<Inst>,
-    pub(crate) ifma_a_cache: Option<(Value, i32, crate::inst::EvexWidth, VReg, usize)>,
+
     pub(crate) coalesced_stores: Vec<(u32, i32, u8, i32)>,
     pub constants: Vec<u128>,
     pub constants256: Vec<u128>,
@@ -528,7 +528,7 @@ pub struct LowerScratch {
     pub(crate) coalesced_copies: Vec<CoalescedCopy>,
     pub(crate) coalesced_zero_fills: Vec<CoalescedZeroFill>,
     pub(crate) muladd_rows: Vec<MulAddRow>,
-    pub(crate) ifma_batches: Vec<IfmaBatch>,
+    pub(crate) ifma_batches: Vec<IfmaGroup>,
     copy_pending: Vec<PendingCopyLoad>,
     copy_pairs: Vec<CopyPair>,
     zero_stores: Vec<(usize, Inst, i64, Value, i32, u32)>,
@@ -548,6 +548,8 @@ pub struct LowerScratch {
     hc_bfs: Vec<Block>,
     hc_def_block: IndexVec<Value, Block>,
     pub(crate) avx2: crate::lower_avx2::Avx2Plan,
+    pub(crate) xmm64_vals: Vec<bool>,
+    pub(crate) xmm64_ternlog: Vec<(u32, Value, Value, Value, u8)>,
 }
 
 #[derive(Clone, Copy)]
@@ -559,17 +561,27 @@ pub(crate) struct MulAddStep {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct IfmaBatch {
-    pub(crate) emit_at: Inst,
+pub(crate) struct IfmaTerm {
     pub(crate) op: crate::inst::EvexIfmaOp,
-    pub(crate) width: crate::inst::EvexWidth,
-    pub(crate) dst_addr: Value,
-    pub(crate) dst_off: i32,
-    pub(crate) acc_src: Option<(Value, i32)>,
     pub(crate) a_addr: Value,
     pub(crate) a_off: i32,
     pub(crate) b_addr: Value,
     pub(crate) b_off: i32,
+}
+
+#[derive(Clone)]
+pub(crate) struct IfmaBatch {
+    pub(crate) width: crate::inst::EvexWidth,
+    pub(crate) dst_addr: Value,
+    pub(crate) dst_off: i32,
+    pub(crate) acc_src: Option<(Value, i32)>,
+    pub(crate) terms: Vec<IfmaTerm>,
+}
+
+#[derive(Clone)]
+pub(crate) struct IfmaGroup {
+    pub(crate) emit_at: Inst,
+    pub(crate) batches: Vec<IfmaBatch>,
 }
 
 #[derive(Clone)]
@@ -808,6 +820,7 @@ impl<'a> Lower<'a> {
         }
         lower.compute_dom_and_cold_extract_sinks();
         lower.build_avx2_plan();
+        lower.compute_xmm64_vals();
         lower.assign_block_ids();
         if !body.slots.is_empty() && !stack_addrs.is_empty() {
             for &(inst, slot) in &stack_addrs {
@@ -884,7 +897,9 @@ impl<'a> Lower<'a> {
                 }
                 continue;
             }
-            if let Some(m) = lower.scaled_add_of(inst) {
+            if !body.inst_results(inst).first().is_some_and(|&r| lower.is_xmm64(r))
+                && let Some(m) = lower.scaled_add_of(inst)
+            {
                 lower.s.inst_flags[inst] |= INST_SCALED_ADD;
                 lower.s.scaled_adds.push((inst.0, m.base, m.index, m.pre_scale, m.scale, m.disp));
                 if let Some(a) = m.absorb_a {
@@ -1364,7 +1379,7 @@ impl<'a> Lower<'a> {
                         continue;
                     };
                     let res_val = body.inst_results(inst)[0];
-                    if (lower.s.val_flags[body.resolve(res_val)] & VAL_PLAN_OPERAND) != 0 {
+                    if lower.is_xmm64(res_val) || (lower.s.val_flags[body.resolve(res_val)] & VAL_PLAN_OPERAND) != 0 {
                         continue;
                     }
                     let ty = lower.value_type(res_val);
@@ -2152,12 +2167,30 @@ impl<'a> Lower<'a> {
         true
     }
 
+    #[inline]
+    pub fn is_xmm64(&self, value: Value) -> bool {
+        let rv = self.body.resolve(value);
+        self.s.xmm64_vals.get(rv.index()).copied().unwrap_or(false)
+    }
+
+    pub fn xmm64_ternlog_of(&self, inst: Inst) -> Option<(Value, Value, Value, u8)> {
+        self.s
+            .xmm64_ternlog
+            .iter()
+            .find(|&&(id, _, _, _, _)| id == inst.0)
+            .map(|&(_, a, b, c, imm)| (a, b, c, imm))
+    }
+
     pub fn result_vals(&mut self, value: Value) -> Vals {
         let value = self.body.resolve(value);
         if let Some(vals) = self.s.vals[value] {
             return vals;
         }
-        let vals = self.fresh_vals(self.body.value_type(value));
+        let vals = if self.is_xmm64(value) {
+            Vals::One(self.float())
+        } else {
+            self.fresh_vals(self.body.value_type(value))
+        };
         self.s.vals[value] = Some(vals);
         vals
     }
@@ -2898,8 +2931,11 @@ impl<'a> Lower<'a> {
         self.s.coalesced_zero_fills.clear();
         self.s.muladd_rows.clear();
         self.s.ifma_batches.clear();
-        self.s.ifma_a_cache = None;
+        self.s.xmm64_ternlog.clear();
         if !self.fast {
+            if !self.s.xmm64_vals.is_empty() {
+                self.detect_xmm64_ternlog(insts);
+            }
             if has_adx(self.features) && insts.len() >= 12 {
                 self.detect_muladd_rows(insts);
             }
@@ -3104,6 +3140,493 @@ impl<'a> Lower<'a> {
                 .is_some_and(|&a| a != crate::lower_avx2::InstAction::Normal)
     }
 
+    fn compute_xmm64_vals(&mut self) {
+        self.s.xmm64_vals.clear();
+        let body = self.body;
+        if self.fast || !has_avx512(self.features) || self.s.avx2.active || body.values.len() < 16 || body.layout.len() < 2 {
+            return;
+        }
+        for v in &body.values {
+            if matches!(v.ty, Type::V128 | Type::F32 | Type::F64) {
+                return;
+            }
+        }
+        let block_count = body.blocks.len();
+        let mut blk_pos = vec![u32::MAX; block_count];
+        for (pos, &blk) in body.layout.iter().enumerate() {
+            blk_pos[blk.index()] = pos as u32;
+            let diverges = matches!(
+                body.terminator(blk).map(|t| body.insts[t]),
+                Some(InstData::Trap | InstData::Unreachable)
+            );
+            if !diverges {
+                for &inst in &body.blocks[blk].insts {
+                    if matches!(body.insts[inst], InstData::Call { .. } | InstData::Invoke { .. }) {
+                        return;
+                    }
+                }
+            }
+        }
+        let mut is_loop_hdr = vec![false; block_count];
+        let mut incoming: Vec<Vec<nanorust_ir::BlockCall>> = vec![Vec::new(); block_count];
+        for &blk in &body.layout {
+            if let Some(term) = body.terminator(blk) {
+                body.for_each_successor(term, |call_id| {
+                    let target = body.block_call(call_id).block;
+                    incoming[target.index()].push(call_id);
+                    if blk_pos[blk.index()] >= blk_pos[target.index()] {
+                        is_loop_hdr[target.index()] = true;
+                    }
+                });
+            }
+        }
+        let mut bad_seed = vec![false; body.values.len()];
+        for &blk in &body.layout {
+            for &inst in &body.blocks[blk].insts {
+                match body.insts[inst] {
+                    InstData::Binary {
+                        op:
+                            nanorust_ir::BinaryOp::Bxor
+                            | nanorust_ir::BinaryOp::Band
+                            | nanorust_ir::BinaryOp::Bor
+                            | nanorust_ir::BinaryOp::Iadd
+                            | nanorust_ir::BinaryOp::Isub,
+                        ..
+                    }
+                    | InstData::Unary {
+                        op: nanorust_ir::UnaryOp::Bnot,
+                        ..
+                    }
+                    | InstData::Jump { .. }
+                    | InstData::Brif { .. } => {}
+                    InstData::Binary {
+                        op:
+                            nanorust_ir::BinaryOp::Rotl
+                            | nanorust_ir::BinaryOp::Rotr
+                            | nanorust_ir::BinaryOp::Ishl
+                            | nanorust_ir::BinaryOp::Ushr,
+                        args: [_, amt],
+                    } => {
+                        bad_seed[body.resolve(amt).index()] = true;
+                    }
+                    InstData::Store { args: [_, addr], .. } => {
+                        bad_seed[body.resolve(addr).index()] = true;
+                    }
+                    _ => {
+                        body.for_each_arg(inst, |a| {
+                            bad_seed[body.resolve(a).index()] = true;
+                        });
+                    }
+                }
+                if let InstData::Brif { cond, .. } = body.insts[inst] {
+                    bad_seed[body.resolve(cond).index()] = true;
+                }
+            }
+        }
+        let mut xmm64 = vec![false; body.values.len()];
+        let mut seeded = 0usize;
+        for &blk in &body.layout {
+            if !is_loop_hdr[blk.index()] || blk == body.entry() {
+                continue;
+            }
+            let cands: Vec<Value> = body.blocks[blk]
+                .params
+                .iter()
+                .copied()
+                .map(|p| body.resolve(p))
+                .filter(|&rp| body.value_type(rp) == Type::I64 && !bad_seed[rp.index()])
+                .collect();
+            if (16..=28).contains(&cands.len()) {
+                for rp in cands {
+                    if !xmm64[rp.index()] {
+                        xmm64[rp.index()] = true;
+                        seeded += 1;
+                    }
+                }
+            }
+        }
+        if seeded < 16 {
+            return;
+        }
+        let is_plain_load64 = |v: Value| -> bool {
+            let rv = body.resolve(v);
+            if let ValueDef::Result(li, 0) = body.values[rv].def {
+                matches!(
+                    body.insts[li],
+                    InstData::Load {
+                        ty: Type::I64,
+                        flags: nanorust_ir::MemFlags { volatile: false, .. },
+                        ..
+                    }
+                )
+            } else {
+                false
+            }
+        };
+        for _ in 0..16 {
+            let mut grew = false;
+            for &blk in &body.layout {
+                if blk != body.entry() && !incoming[blk.index()].is_empty() {
+                    let params = &body.blocks[blk].params;
+                    for (pi, &p) in params.iter().enumerate() {
+                        let rp = body.resolve(p);
+                        if body.value_type(rp) != Type::I64 {
+                            continue;
+                        }
+                        if xmm64[rp.index()] {
+                            for &call_id in &incoming[blk.index()] {
+                                let args = body.list(body.block_call(call_id).args);
+                                if let Some(&a) = args.get(pi) {
+                                    let ra = body.resolve(a);
+                                    if !xmm64[ra.index()] && is_plain_load64(ra) {
+                                        xmm64[ra.index()] = true;
+                                        grew = true;
+                                    }
+                                }
+                            }
+                        } else if incoming[blk.index()].iter().all(|&call_id| {
+                            body.list(body.block_call(call_id).args)
+                                .get(pi)
+                                .is_some_and(|&a| xmm64[body.resolve(a).index()])
+                        }) {
+                            xmm64[rp.index()] = true;
+                            grew = true;
+                        }
+                    }
+                }
+                for &inst in &body.blocks[blk].insts {
+                    let Some(&res) = body.inst_results(inst).first() else {
+                        continue;
+                    };
+                    let rr = body.resolve(res);
+                    if xmm64[rr.index()] || body.value_type(rr) != Type::I64 {
+                        continue;
+                    }
+                    match body.insts[inst] {
+                        InstData::Unary {
+                            op: nanorust_ir::UnaryOp::Bnot,
+                            arg,
+                        } => {
+                            if xmm64[body.resolve(arg).index()] {
+                                xmm64[rr.index()] = true;
+                                grew = true;
+                            }
+                        }
+                        InstData::Binary {
+                            op:
+                                nanorust_ir::BinaryOp::Bxor
+                                | nanorust_ir::BinaryOp::Band
+                                | nanorust_ir::BinaryOp::Bor
+                                | nanorust_ir::BinaryOp::Iadd
+                                | nanorust_ir::BinaryOp::Isub,
+                            args: [a, b],
+                        } => {
+                            let ra = body.resolve(a);
+                            let rb = body.resolve(b);
+                            let xa = xmm64[ra.index()];
+                            let xb = xmm64[rb.index()];
+                            if xa && xb {
+                                xmm64[rr.index()] = true;
+                                grew = true;
+                            } else if xa && is_plain_load64(rb) {
+                                xmm64[rb.index()] = true;
+                                xmm64[rr.index()] = true;
+                                grew = true;
+                            } else if xb && is_plain_load64(ra) {
+                                xmm64[ra.index()] = true;
+                                xmm64[rr.index()] = true;
+                                grew = true;
+                            }
+                        }
+                        InstData::Binary {
+                            op:
+                                nanorust_ir::BinaryOp::Rotl
+                                | nanorust_ir::BinaryOp::Rotr
+                                | nanorust_ir::BinaryOp::Ishl
+                                | nanorust_ir::BinaryOp::Ushr,
+                            args: [a, amt],
+                        } if xmm64[body.resolve(a).index()] && self.const_of(amt).is_some() => {
+                            xmm64[rr.index()] = true;
+                            grew = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for vi in 0..body.values.len() {
+                if !xmm64[vi] {
+                    continue;
+                }
+                let v = Value(vi as u32);
+                if body.resolve(v) != v || body.value_type(v) != Type::I64 {
+                    xmm64[vi] = false;
+                    changed = true;
+                    continue;
+                }
+                let def_ok = match body.values[v].def {
+                    ValueDef::Param(blk, pi) => {
+                        blk != body.entry()
+                            && !incoming[blk.index()].is_empty()
+                            && incoming[blk.index()].iter().all(|&call_id| {
+                                body.list(body.block_call(call_id).args)
+                                    .get(pi as usize)
+                                    .is_some_and(|&a| xmm64[body.resolve(a).index()])
+                            })
+                    }
+                    ValueDef::Result(inst, 0) => match body.insts[inst] {
+                        InstData::Load {
+                            ty: Type::I64,
+                            flags: nanorust_ir::MemFlags { volatile: false, .. },
+                            ..
+                        } => true,
+                        InstData::Unary {
+                            op: nanorust_ir::UnaryOp::Bnot,
+                            arg,
+                        } => xmm64[body.resolve(arg).index()],
+                        InstData::Binary {
+                            op:
+                                nanorust_ir::BinaryOp::Bxor
+                                | nanorust_ir::BinaryOp::Band
+                                | nanorust_ir::BinaryOp::Bor
+                                | nanorust_ir::BinaryOp::Iadd
+                                | nanorust_ir::BinaryOp::Isub,
+                            args: [a, b],
+                        } => xmm64[body.resolve(a).index()] && xmm64[body.resolve(b).index()],
+                        InstData::Binary {
+                            op:
+                                nanorust_ir::BinaryOp::Rotl
+                                | nanorust_ir::BinaryOp::Rotr
+                                | nanorust_ir::BinaryOp::Ishl
+                                | nanorust_ir::BinaryOp::Ushr,
+                            args: [a, amt],
+                        } => xmm64[body.resolve(a).index()] && self.const_of(amt).is_some(),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !def_ok {
+                    xmm64[vi] = false;
+                    changed = true;
+                }
+            }
+            for &blk in &body.layout {
+                for &inst in &body.blocks[blk].insts {
+                    let res_is_xmm = body.inst_results(inst).first().is_some_and(|&r| xmm64[body.resolve(r).index()]);
+                    match body.insts[inst] {
+                        InstData::Store { args: [_, addr], .. } => {
+                            let ra = body.resolve(addr).index();
+                            if xmm64[ra] {
+                                xmm64[ra] = false;
+                                changed = true;
+                            }
+                        }
+                        InstData::Unary {
+                            op: nanorust_ir::UnaryOp::Bnot,
+                            ..
+                        } if res_is_xmm => {}
+                        InstData::Binary {
+                            op:
+                                nanorust_ir::BinaryOp::Bxor
+                                | nanorust_ir::BinaryOp::Band
+                                | nanorust_ir::BinaryOp::Bor
+                                | nanorust_ir::BinaryOp::Iadd
+                                | nanorust_ir::BinaryOp::Isub,
+                            ..
+                        } if res_is_xmm => {}
+                        InstData::Binary {
+                            op:
+                                nanorust_ir::BinaryOp::Rotl
+                                | nanorust_ir::BinaryOp::Rotr
+                                | nanorust_ir::BinaryOp::Ishl
+                                | nanorust_ir::BinaryOp::Ushr,
+                            args: [_, amt],
+                        } if res_is_xmm => {
+                            let ramt = body.resolve(amt).index();
+                            if xmm64[ramt] {
+                                xmm64[ramt] = false;
+                                changed = true;
+                            }
+                        }
+                        InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
+                            if let InstData::Brif { cond, .. } = body.insts[inst] {
+                                let rc = body.resolve(cond).index();
+                                if xmm64[rc] {
+                                    xmm64[rc] = false;
+                                    changed = true;
+                                }
+                            } else if let InstData::Switch { arg, .. } = body.insts[inst] {
+                                let ra = body.resolve(arg).index();
+                                if xmm64[ra] {
+                                    xmm64[ra] = false;
+                                    changed = true;
+                                }
+                            }
+                            body.for_each_successor(inst, |call_id| {
+                                let bc = body.block_call(call_id);
+                                let params = &body.blocks[bc.block].params;
+                                for (pi, &a) in body.list(bc.args).iter().enumerate() {
+                                    let ra = body.resolve(a).index();
+                                    if xmm64[ra] && !params.get(pi).is_some_and(|&p| xmm64[body.resolve(p).index()]) {
+                                        xmm64[ra] = false;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        }
+                        _ => {
+                            body.for_each_arg(inst, |a| {
+                                let ra = body.resolve(a).index();
+                                if xmm64[ra] {
+                                    xmm64[ra] = false;
+                                    changed = true;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut live_hdr_params = 0usize;
+        for &blk in &body.layout {
+            if is_loop_hdr[blk.index()] {
+                let c = body.blocks[blk].params.iter().filter(|&&p| xmm64[body.resolve(p).index()]).count();
+                live_hdr_params = live_hdr_params.max(c);
+            }
+        }
+        if live_hdr_params >= 16 {
+            self.s.xmm64_vals = xmm64;
+        }
+    }
+
+    fn detect_xmm64_ternlog(&mut self, insts: &[Inst]) {
+        let body = self.body;
+        for (pos, &inst) in insts.iter().enumerate() {
+            if (self.s.inst_flags[inst] & INST_ABSORBED) != 0 {
+                continue;
+            }
+            let InstData::Binary {
+                op: nanorust_ir::BinaryOp::Bxor,
+                args: [x0, x1],
+            } = body.insts[inst]
+            else {
+                continue;
+            };
+            let res = body.inst_results(inst)[0];
+            if !self.is_xmm64(res) {
+                continue;
+            }
+            let mut matched_chi = None;
+            for (other, cand) in [(x0, x1), (x1, x0)] {
+                let rc = body.resolve(cand);
+                if self.use_count(rc) != 1 {
+                    continue;
+                }
+                let ValueDef::Result(band_inst, 0) = body.values[rc].def else {
+                    continue;
+                };
+                if (self.s.inst_flags[band_inst] & INST_ABSORBED) != 0 || !insts[..pos].contains(&band_inst) {
+                    continue;
+                }
+                let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Band,
+                    args: [b0, b1],
+                } = body.insts[band_inst]
+                else {
+                    continue;
+                };
+                for (n_cand, c_val) in [(b0, b1), (b1, b0)] {
+                    let rn = body.resolve(n_cand);
+                    if self.use_count(rn) != 1 {
+                        continue;
+                    }
+                    let ValueDef::Result(bnot_inst, 0) = body.values[rn].def else {
+                        continue;
+                    };
+                    if (self.s.inst_flags[bnot_inst] & INST_ABSORBED) != 0 || !insts[..pos].contains(&bnot_inst) {
+                        continue;
+                    }
+                    if let InstData::Unary {
+                        op: nanorust_ir::UnaryOp::Bnot,
+                        arg: b_val,
+                    } = body.insts[bnot_inst]
+                    {
+                        matched_chi = Some((band_inst, bnot_inst, other, b_val, c_val));
+                        break;
+                    }
+                }
+                if matched_chi.is_some() {
+                    break;
+                }
+            }
+            if let Some((band_inst, bnot_inst, a_val, b_val, c_val)) = matched_chi {
+                self.s.inst_flags[band_inst] |= INST_ABSORBED;
+                self.s.inst_flags[bnot_inst] |= INST_ABSORBED;
+                self.s.xmm64_ternlog.push((inst.0, a_val, b_val, c_val, 0xd2));
+            }
+        }
+        for (pos, &inst) in insts.iter().enumerate() {
+            if (self.s.inst_flags[inst] & INST_ABSORBED) != 0 || self.xmm64_ternlog_of(inst).is_some() {
+                continue;
+            }
+            let InstData::Binary {
+                op: nanorust_ir::BinaryOp::Bxor,
+                args: [x0, x1],
+            } = body.insts[inst]
+            else {
+                continue;
+            };
+            let res = body.inst_results(inst)[0];
+            if !self.is_xmm64(res) {
+                continue;
+            }
+            for (cand, third) in [(x0, x1), (x1, x0)] {
+                let rc = body.resolve(cand);
+                if self.use_count(rc) != 1 {
+                    continue;
+                }
+                let ValueDef::Result(inner_inst, 0) = body.values[rc].def else {
+                    continue;
+                };
+                if (self.s.inst_flags[inner_inst] & INST_ABSORBED) != 0
+                    || self.xmm64_ternlog_of(inner_inst).is_some()
+                    || !insts[..pos].contains(&inner_inst)
+                {
+                    continue;
+                }
+                if let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Bxor,
+                    args: [a, b],
+                } = body.insts[inner_inst]
+                {
+                    self.s.inst_flags[inner_inst] |= INST_ABSORBED;
+                    let ra = body.resolve(a);
+                    let rb = body.resolve(b);
+                    let rc = body.resolve(third);
+                    let (t0, t1, t2) = if self.use_count(ra) == 1 {
+                        (a, b, third)
+                    } else if self.use_count(rb) == 1 {
+                        (b, a, third)
+                    } else if self.use_count(rc) == 1 {
+                        (third, a, b)
+                    } else {
+                        (a, b, third)
+                    };
+                    self.s.xmm64_ternlog.push((inst.0, t0, t1, t2, 0x96));
+                    break;
+                }
+            }
+        }
+    }
+
     fn detect_coalesced_stores(&mut self, insts: &[Inst]) {
         if insts.len() < 2 {
             return;
@@ -3260,7 +3783,8 @@ impl<'a> Lower<'a> {
             let ValueDef::Result(alu_inst, 0) = self.body.values[val_res].def else {
                 continue;
             };
-            if (self.s.inst_flags[alu_inst] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 || self.avx2_owns_inst(alu_inst) {
+            if (self.s.inst_flags[alu_inst] & (INST_ABSORBED | INST_SCALED_ADD)) != 0 || self.avx2_owns_inst(alu_inst) || self.is_xmm64(val)
+            {
                 continue;
             }
             let InstData::Binary { op, args: alu_args } = self.body.insts[alu_inst] else {
@@ -3551,7 +4075,7 @@ impl<'a> Lower<'a> {
     }
 
     fn detect_coalesced_copies(&mut self, insts: &[Inst]) {
-        if insts.len() < 4 {
+        if insts.len() < 4 || !self.s.xmm64_vals.is_empty() {
             return;
         }
         let mut pending = std::mem::take(&mut self.s.copy_pending);
@@ -4381,6 +4905,9 @@ impl<'a> Lower<'a> {
 
     fn sinks_to_terminator(&self, inst: Inst, terminator: Inst) -> bool {
         if self.s.avx2.active && self.s.avx2.inst_action[inst.index()] != crate::lower_avx2::InstAction::Normal {
+            return false;
+        }
+        if self.body.inst_results(inst).first().is_some_and(|&r| self.is_xmm64(r)) {
             return false;
         }
         let InstData::Binary {

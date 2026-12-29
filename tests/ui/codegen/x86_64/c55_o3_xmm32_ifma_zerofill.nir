@@ -1,0 +1,186 @@
+; UNSUPPORTED: darwin
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+data d0 "rc_cg" local default align 8 const bytes "010000000000000082800000000000008a8000000000008000800080000000808b80000000000000010000800000000081800080000000800980000000000080"
+
+; CHECK-LABEL: <xmm32_high_pressure_loop>:
+; CHECK-NOT: pushq
+; CHECK-NOT: %rsp
+; CHECK: vmovq
+; CHECK: vpternlogq
+; CHECK: vprolq
+; CHECK: retq
+func f0 "xmm32_high_pressure_loop" export default c (ptr, i64) -> () features 0x3ffff {
+block0(v0: ptr, v2: i64):
+    v1 = iconst.i64 0
+    v3 = iconst.i64 1
+    v4 = iconst.i64 3
+    v5 = iconst.i64 7
+    v6 = data_addr d0 + 0
+    v9 = iconst.i64 7
+    jump block1(v1)
+block1(v7: i64):
+    v8 = icmp ult v7, v2
+    brif v8, block2, block3
+block2:
+    v10 = load.i64 [v0 + 0] align 8
+    v11 = load.i64 [v0 + 8] align 8
+    v12 = load.i64 [v0 + 16] align 8
+    v13 = load.i64 [v0 + 24] align 8
+    v14 = load.i64 [v0 + 32] align 8
+    v15 = load.i64 [v0 + 40] align 8
+    v16 = load.i64 [v0 + 48] align 8
+    v17 = load.i64 [v0 + 56] align 8
+    v18 = load.i64 [v0 + 64] align 8
+    v19 = load.i64 [v0 + 72] align 8
+    v20 = load.i64 [v0 + 80] align 8
+    v21 = load.i64 [v0 + 88] align 8
+    v22 = load.i64 [v0 + 96] align 8
+    v23 = load.i64 [v0 + 104] align 8
+    v24 = load.i64 [v0 + 112] align 8
+    v25 = load.i64 [v0 + 120] align 8
+    v26 = load.i64 [v0 + 128] align 8
+    v27 = load.i64 [v0 + 136] align 8
+    v30 = bxor.i64 v10, v11
+    v31 = bxor.i64 v30, v12
+    v32 = rotl.i64 v31, v5
+    v33 = bnot.i64 v13
+    v34 = band.i64 v33, v14
+    v35 = bxor.i64 v12, v34
+    v55 = band.i64 v7, v9
+    v36 = ishl.i64 v55, v4
+    v37 = bitcast.ptr v36
+    v38 = iadd.ptr v6, v37
+    v39 = load.i64 [v38 + 0] align 8
+    v40 = bxor.i64 v32, v39
+    v60 = iconst.i64 11
+    v61 = iconst.i64 13
+    v62 = iconst.i64 17
+    v63 = iconst.i64 19
+    v64 = iconst.i64 23
+    v65 = iconst.i64 29
+    v66 = iconst.i64 31
+    v67 = iconst.i64 37
+    v68 = iconst.i64 41
+    v69 = iconst.i64 43
+    v70 = iconst.i64 47
+    v71 = iconst.i64 53
+    v72 = iconst.i64 59
+    v73 = bxor.i64 v15, v40
+    v41 = rotl.i64 v73, v60
+    v74 = bxor.i64 v16, v41
+    v42 = rotl.i64 v74, v61
+    v75 = bxor.i64 v17, v42
+    v43 = rotl.i64 v75, v62
+    v76 = bxor.i64 v18, v43
+    v44 = rotl.i64 v76, v63
+    v77 = bxor.i64 v19, v44
+    v45 = rotl.i64 v77, v64
+    v78 = bxor.i64 v20, v45
+    v46 = rotl.i64 v78, v65
+    v79 = bxor.i64 v21, v46
+    v47 = rotl.i64 v79, v66
+    v80 = bxor.i64 v22, v47
+    v48 = rotl.i64 v80, v67
+    v81 = bxor.i64 v23, v48
+    v49 = rotl.i64 v81, v68
+    v82 = bxor.i64 v24, v49
+    v50 = rotl.i64 v82, v69
+    v83 = bxor.i64 v25, v50
+    v51 = rotl.i64 v83, v70
+    v84 = bxor.i64 v26, v51
+    v52 = rotl.i64 v84, v71
+    v85 = bxor.i64 v27, v52
+    v53 = rotl.i64 v85, v72
+    store v40, [v0 + 0] align 8
+    store v35, [v0 + 8] align 8
+    store v41, [v0 + 16] align 8
+    store v42, [v0 + 24] align 8
+    store v43, [v0 + 32] align 8
+    store v44, [v0 + 40] align 8
+    store v45, [v0 + 48] align 8
+    store v46, [v0 + 56] align 8
+    store v47, [v0 + 64] align 8
+    store v48, [v0 + 72] align 8
+    store v49, [v0 + 80] align 8
+    store v50, [v0 + 88] align 8
+    store v51, [v0 + 96] align 8
+    store v52, [v0 + 104] align 8
+    store v53, [v0 + 112] align 8
+    v86 = bxor.i64 v13, v53
+    v87 = bxor.i64 v14, v86
+    v88 = bxor.i64 v10, v87
+    store v86, [v0 + 120] align 8
+    store v87, [v0 + 128] align 8
+    store v88, [v0 + 136] align 8
+    v54 = iadd.i64 v7, v3
+    jump block1(v54)
+block3:
+    return
+}
+
+; CHECK-LABEL: <inline_avx512_zero_512>:
+; CHECK-NOT: pushq
+; CHECK-NOT: callq
+; CHECK: vpxord %zmm
+; CHECK: vmovdqu32 %zmm
+; CHECK: retq
+func f1 "inline_avx512_zero_512" export default c (i64) -> (i64) features 0x3ffff {
+    ss0 = slot 512 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = iconst.i8 0
+    v3 = iconst.i64 512
+    memset v1, v2, v3
+    v4 = iconst.i64 3
+    v5 = ishl.i64 v0, v4
+    v6 = bitcast.ptr v5
+    v7 = iadd.ptr v1, v6
+    v8 = load.i64 [v7 + 0] align 8
+    return v8
+}
+
+; CHECK-LABEL: <paired_ifma_radix52_dyn>:
+; CHECK: vpmadd52luq
+; CHECK: vpmadd52huq
+func f2 "paired_ifma_radix52_dyn" export default c (ptr, ptr, ptr, ptr, i64) -> () features 0x3ffff {
+block0(v0: ptr, v1: ptr, v2: ptr, v3: ptr, v4: i64):
+    v5 = iconst.i64 0
+    v6 = iconst.i64 1
+    v7 = iconst.i64 3
+    v8 = iconst.i64 4503599627370495
+    v9 = iconst.i128 52
+    jump block1(v5)
+block1(v10: i64):
+    v11 = icmp ult v10, v4
+    brif v11, block2, block3
+block2:
+    v12 = ishl.i64 v10, v7
+    v13 = bitcast.ptr v12
+    v14 = iadd.ptr v0, v13
+    v15 = iadd.ptr v1, v13
+    v16 = iadd.ptr v2, v13
+    v17 = iadd.ptr v3, v13
+    v18 = load.i64 [v14 + 0] align 8
+    v19 = load.i64 [v15 + 0] align 8
+    v20 = load.i64 [v16 + 0] align 8
+    v21 = load.i64 [v17 + 0] align 8
+    v22 = band.i64 v20, v8
+    v23 = band.i64 v21, v8
+    v24 = zext.i128 v22
+    v25 = zext.i128 v23
+    v26 = imul.i128 v24, v25
+    v27 = trunc.i64 v26
+    v28 = band.i64 v27, v8
+    v29 = ushr.i128 v26, v9
+    v30 = trunc.i64 v29
+    v31 = iadd.i64 v18, v28
+    v32 = iadd.i64 v19, v30
+    store v31, [v14 + 0] align 8
+    store v32, [v15 + 0] align 8
+    v33 = iadd.i64 v10, v6
+    jump block1(v33)
+block3:
+    return
+}

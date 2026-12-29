@@ -61,7 +61,8 @@ fn run_inner(module: Option<&nanorust_ir::Module>, body: &mut Body) -> bool {
     let mut changed = run_fixed(body);
     if !armed(Canary::OptUnroll) && body.layout.len() <= 256 {
         let cfg = crate::cfg::borrow_cfg(body);
-        if runtime_unroll(module, body, &cfg) {
+        if exact_inplace_unroll(body, &cfg) || runtime_unroll(module, body, &cfg) {
+            drop(cfg);
             remove_unreachable(body);
             changed = true;
         }
@@ -119,6 +120,295 @@ fn is_inline_fma_call(module: Option<&nanorust_ir::Module>, data: InstData) -> b
     };
     let f = module.func(fid);
     f.body.is_none() && matches!(f.name.as_str(), "fma" | "fmaf") && f.sig.params.len() == 3 && f.sig.returns.len() == 1
+}
+
+struct ExactInplacePlan {
+    header: Block,
+    cond_inst: Inst,
+    back_call: BlockCall,
+    exit_call: BlockCall,
+    enter_on_true: bool,
+    latch_args: Vec<Value>,
+    factor: usize,
+}
+
+fn exact_inplace_unroll(body: &mut Body, cfg: &Cfg) -> bool {
+    let mut plans: Vec<ExactInplacePlan> = Vec::new();
+    for &header in &cfg.rpo {
+        if plans.len() >= 4 {
+            break;
+        }
+        if header == body.entry() || body.blocks[header].catch || body.blocks[header].cold || cfg.edges_in[header] != 2 {
+            continue;
+        }
+        let hdr_params = &body.blocks[header].params;
+        if !(16..=32).contains(&hdr_params.len()) {
+            continue;
+        }
+        let preds = cfg.preds(header);
+        if preds.len() != 2 {
+            continue;
+        }
+        let pre = if preds[0] == header && preds[1] != header {
+            preds[1]
+        } else if preds[1] == header && preds[0] != header {
+            preds[0]
+        } else {
+            continue;
+        };
+        let Some(pre_term) = body.terminator(pre) else {
+            continue;
+        };
+        if matches!(body.insts[pre_term], InstData::Invoke { .. }) {
+            continue;
+        }
+        let mut entry_call = None;
+        let mut entry_count = 0usize;
+        crate::cfg::for_each_successor(body, pre_term, |call| {
+            if body.block_call(call).block == header {
+                entry_call = Some(call);
+                entry_count += 1;
+            }
+        });
+        let (Some(entry_call), 1) = (entry_call, entry_count) else {
+            continue;
+        };
+        let Some(hdr_term) = body.terminator(header) else {
+            continue;
+        };
+        let InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } = body.insts[hdr_term]
+        else {
+            continue;
+        };
+        let (enter_on_true, back_call, exit_call) =
+            if body.block_call(then_dest).block == header && body.block_call(else_dest).block != header {
+                (true, then_dest, else_dest)
+            } else if body.block_call(else_dest).block == header && body.block_call(then_dest).block != header {
+                (false, else_dest, then_dest)
+            } else {
+                continue;
+            };
+        let latch_args = body.block_call_args(back_call).to_vec();
+        if latch_args.len() != hdr_params.len() {
+            continue;
+        }
+        let insts = &body.blocks[header].insts;
+        let body_len = insts.len().saturating_sub(1);
+        if !(32..=220).contains(&body_len) {
+            continue;
+        }
+        let mut loads = 0usize;
+        let mut body_ok = true;
+        for &inst in &insts[..body_len] {
+            let d = body.insts[inst];
+            match d {
+                InstData::Load { flags, .. } if !flags.volatile => loads += 1,
+                _ if crate::util::is_pure(&d) => {}
+                _ => {
+                    body_ok = false;
+                    break;
+                }
+            }
+        }
+        if !body_ok || loads > 2 {
+            continue;
+        }
+        let ValueDef::Result(cond_inst, 0) = body.values[body.resolve(cond)].def else {
+            continue;
+        };
+        if !insts[..body_len].contains(&cond_inst) {
+            continue;
+        }
+        let InstData::Icmp { cond: cc, args } = body.insts[cond_inst] else {
+            continue;
+        };
+        let enter_cc = if enter_on_true { cc } else { invert_cc(cc) };
+        let (cmp_next, limit) = match enter_cc {
+            IntCC::Ult => (body.resolve(args[0]), body.resolve(args[1])),
+            IntCC::Ugt => (body.resolve(args[1]), body.resolve(args[0])),
+            IntCC::Ne => {
+                let a0 = body.resolve(args[0]);
+                let a1 = body.resolve(args[1]);
+                if latch_args.iter().any(|&v| body.resolve(v) == a0) {
+                    (a0, a1)
+                } else if latch_args.iter().any(|&v| body.resolve(v) == a1) {
+                    (a1, a0)
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        let Some(iv_index) = latch_args.iter().position(|&v| body.resolve(v) == cmp_next) else {
+            continue;
+        };
+        let iv = body.resolve(hdr_params[iv_index]);
+        let step = match def_data(body, cmp_next) {
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            }) if body.resolve(a) == iv => iconst_of(body, b),
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            }) if body.resolve(b) == iv => iconst_of(body, a),
+            _ => None,
+        };
+        let Some(step) = step.filter(|&s| (1..=64).contains(&s)) else {
+            continue;
+        };
+        let entry_args = body.block_call_args(entry_call);
+        let (Some(init_k), Some(lim_k)) = (entry_args.get(iv_index).and_then(|&v| iconst_of(body, v)), iconst_of(body, limit)) else {
+            continue;
+        };
+        if lim_k <= init_k || !(lim_k - init_k).is_multiple_of(step) {
+            continue;
+        }
+        let trips = (lim_k - init_k) / step;
+        let factor = if trips >= 16 && trips.is_multiple_of(8) {
+            8
+        } else if trips >= 12 && trips.is_multiple_of(6) {
+            6
+        } else if trips >= 8 && trips.is_multiple_of(4) {
+            4
+        } else if trips >= 4 && trips.is_multiple_of(2) {
+            2
+        } else {
+            continue;
+        };
+        plans.push(ExactInplacePlan {
+            header,
+            cond_inst,
+            back_call,
+            exit_call,
+            enter_on_true,
+            latch_args,
+            factor,
+        });
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    for plan in &plans {
+        apply_exact_inplace(body, plan);
+    }
+    true
+}
+
+fn apply_exact_inplace(body: &mut Body, plan: &ExactInplacePlan) {
+    let header = plan.header;
+    let hdr_params = body.blocks[header].params.clone();
+    let orig_insts = body.blocks[header].insts.clone();
+    let orig_term = *orig_insts.last().expect("header terminator");
+    let orig_body: Vec<Inst> = orig_insts[..orig_insts.len() - 1]
+        .iter()
+        .copied()
+        .filter(|&i| i != plan.cond_inst)
+        .collect();
+    let cond_data = body.insts[plan.cond_inst];
+    let cond_tys: Vec<Type> = body.inst_results(plan.cond_inst).iter().map(|&r| body.value_type(r)).collect();
+    let body_snaps: Vec<(InstData, Vec<Type>, Vec<Value>)> = orig_body
+        .iter()
+        .map(|&inst| {
+            let res: Vec<Value> = body.inst_results(inst).to_vec();
+            let tys: Vec<Type> = res.iter().map(|&r| body.value_type(r)).collect();
+            (body.insts[inst], tys, res)
+        })
+        .collect();
+    let mut cur_map: std::collections::BTreeMap<u32, Value> = std::collections::BTreeMap::new();
+    for &p in &hdr_params {
+        cur_map.insert(body.resolve(p).0, p);
+    }
+    for (_, _, res) in &body_snaps {
+        for &r in res {
+            cur_map.insert(body.resolve(r).0, r);
+        }
+    }
+    body.blocks[header].insts.clear();
+    body.blocks[header].insts.extend_from_slice(&orig_body);
+    let mut cur_latch: Vec<Value> = plan.latch_args.iter().map(|&v| body.resolve(v)).collect();
+
+    for _copy in 1..plan.factor {
+        let mut next_map: std::collections::BTreeMap<u32, Value> = std::collections::BTreeMap::new();
+        for (pi, &p) in hdr_params.iter().enumerate() {
+            next_map.insert(body.resolve(p).0, cur_latch[pi]);
+        }
+        for (data, tys, orig_res) in &body_snaps {
+            let mut remapped = *data;
+            remap_inst_data(&mut remapped, &next_map);
+            let ni = body.append_inst(header, remapped, tys);
+            let new_res = body.inst_results(ni).to_vec();
+            for (&or, nr) in orig_res.iter().zip(new_res) {
+                next_map.insert(body.resolve(or).0, nr);
+            }
+        }
+        cur_latch = plan
+            .latch_args
+            .iter()
+            .map(|&v| {
+                let rv = body.resolve(v);
+                next_map.get(&rv.0).copied().unwrap_or(rv)
+            })
+            .collect();
+        cur_map = next_map;
+    }
+
+    let mut final_cond = cond_data;
+    remap_inst_data(&mut final_cond, &cur_map);
+    let new_cond_inst = body.append_inst(header, final_cond, &cond_tys);
+    let new_cond = body.inst_results(new_cond_inst)[0];
+    let exit_block = body.block_call(plan.exit_call).block;
+    let exit_args: Vec<Value> = body
+        .block_call_args(plan.exit_call)
+        .iter()
+        .map(|&v| {
+            let rv = body.resolve(v);
+            cur_map.get(&rv.0).copied().unwrap_or(rv)
+        })
+        .collect();
+    let new_back = body.make_block_call(header, &cur_latch);
+    let new_exit = body.make_block_call(exit_block, &exit_args);
+    let (then_dest, else_dest) = if plan.enter_on_true {
+        (new_back, new_exit)
+    } else {
+        (new_exit, new_back)
+    };
+    let _ = (orig_term, plan.back_call);
+    body.append_inst(
+        header,
+        InstData::Brif {
+            cond: new_cond,
+            then_dest,
+            else_dest,
+        },
+        &[],
+    );
+
+    let mut repl = crate::util::Repl::new(body);
+    for (&from_raw, &to) in &cur_map {
+        let from = Value(from_raw);
+        if from != to {
+            repl.set(from, to);
+        }
+    }
+    let layout = body.layout.clone();
+    for blk in layout {
+        if blk == header {
+            continue;
+        }
+        let b_insts = body.blocks[blk].insts.clone();
+        for inst in b_insts {
+            repl.rewrite_inst(body, inst);
+        }
+    }
+}
+
+fn remap_inst_data(data: &mut InstData, map: &std::collections::BTreeMap<u32, Value>) {
+    Body::map_direct_args(data, |v| map.get(&v.0).copied().unwrap_or(v));
 }
 
 fn runtime_unroll(module: Option<&nanorust_ir::Module>, body: &mut Body, cfg: &Cfg) -> bool {

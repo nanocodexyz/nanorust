@@ -163,6 +163,7 @@ pub struct Memory {
     entry_param: Vec<u32>,
     entry_noalias: Vec<bool>,
     data_entries: Vec<(u32, u32, bool)>,
+    data_owner: Vec<u32>,
 }
 
 struct AliasScratch {
@@ -252,6 +253,7 @@ pub(crate) struct LoopMemoryBase {
     entry_param: Vec<u32>,
     entry_noalias: Vec<bool>,
     data_entries: Vec<(u32, u32, bool)>,
+    data_owner: Vec<u32>,
     noalias_owner_base: Vec<u32>,
     noalias_base_captured: u64,
     noalias_block_captured: Vec<u64>,
@@ -268,6 +270,7 @@ impl LoopMemoryBase {
             entry_param: Vec::new(),
             entry_noalias: Vec::new(),
             data_entries: Vec::new(),
+            data_owner: Vec::new(),
             noalias_owner_base: Vec::new(),
             noalias_base_captured: 0,
             noalias_block_captured: Vec::new(),
@@ -299,6 +302,7 @@ impl LoopMemoryBase {
             self.entry_noalias.clear();
         }
         resolve_body_datas_into(module, body, cfg, &mut self.data_entries);
+        data_owners_into(body, cfg, &self.data_entries, &mut self.data_owner);
         let entry = body.entry();
         let param_count = body.blocks[entry].params.len();
         if !has_noalias {
@@ -385,6 +389,8 @@ impl LoopMemoryBase {
         out.entry_noalias.extend_from_slice(&self.entry_noalias);
         out.data_entries.clear();
         out.data_entries.extend_from_slice(&self.data_entries);
+        out.data_owner.clear();
+        out.data_owner.extend_from_slice(&self.data_owner);
     }
 }
 
@@ -399,6 +405,7 @@ impl Memory {
             entry_param: Vec::new(),
             entry_noalias: Vec::new(),
             data_entries: Vec::new(),
+            data_owner: Vec::new(),
         }
     }
 
@@ -423,6 +430,7 @@ impl Memory {
             self.entry_noalias.clear();
         }
         resolve_body_datas_into(module, body, cfg, &mut self.data_entries);
+        data_owners_into(body, cfg, &self.data_entries, &mut self.data_owner);
         if has_noalias {
             noalias_owners_scoped_into(body, cfg, noalias, None, None, &[], &mut self.owner);
         } else {
@@ -454,11 +462,17 @@ impl Memory {
         }
     }
 
-    pub fn is_readonly_data(&self, loc: Loc) -> bool {
+    pub fn data_of(&self, loc: Loc) -> u32 {
         match loc.root {
-            Root::Data(data) => self.lookup_data(data).is_some_and(|(_, ro)| ro),
-            _ => false,
+            Root::Data(data) => data,
+            Root::Value(value) => self.data_owner.get(value.index()).copied().unwrap_or(NO_OWNER),
+            _ => NO_OWNER,
         }
+    }
+
+    pub fn is_readonly_data(&self, loc: Loc) -> bool {
+        let data = self.data_of(loc);
+        data != NO_OWNER && self.lookup_data(data).is_some_and(|(_, ro)| ro)
     }
 
     pub fn slot_of(&self, loc: Loc) -> u32 {
@@ -514,6 +528,23 @@ impl Memory {
         }
         let (sa, sb) = (self.slot_of(a), self.slot_of(b));
         let (aa, ab) = (self.alloc_of(a), self.alloc_of(b));
+        let (da, db) = (self.data_of(a), self.data_of(b));
+        if da != NO_OWNER || db != NO_OWNER {
+            if da != NO_OWNER && db != NO_OWNER {
+                let ta = self.lookup_data(da).map_or(da, |(t, _)| t);
+                let tb = self.lookup_data(db).map_or(db, |(t, _)| t);
+                if ta != tb {
+                    return false;
+                }
+                if a.root == b.root {
+                    return a.offset < b.offset.saturating_add(i64::from(b.size)) && b.offset < a.offset.saturating_add(i64::from(a.size));
+                }
+                return true;
+            }
+            if (da != NO_OWNER && (sb != NO_OWNER || ab != NO_OWNER)) || (db != NO_OWNER && (sa != NO_OWNER || aa != NO_OWNER)) {
+                return false;
+            }
+        }
         if aa != NO_OWNER || ab != NO_OWNER {
             if aa != NO_OWNER && ab != NO_OWNER {
                 if aa != ab {
@@ -1110,6 +1141,93 @@ fn entry_param_owners_into(
         return;
     }
     for slot in entry_param.iter_mut() {
+        if *slot >= NONE {
+            *slot = NO_OWNER;
+        }
+    }
+}
+
+fn data_owners_into(body: &Body, cfg: &Cfg, entries: &[(u32, u32, bool)], out: &mut Vec<u32>) {
+    if entries.is_empty() {
+        out.clear();
+        return;
+    }
+    init_owner_lattice_into(body, cfg, out);
+    let mut converged = false;
+    for _ in 0..16 {
+        let mut need_rerun = false;
+        for &block in &cfg.rpo {
+            let block_ord = cfg.order[block];
+            for &inst in &body.blocks[block].insts {
+                let data = body.insts[inst];
+                match data {
+                    InstData::DataAddr { data: d, .. } => {
+                        out[body.inst_results(inst)[0].index()] = d.0;
+                    }
+                    InstData::Binary {
+                        op: BinaryOp::Iadd | BinaryOp::Isub,
+                        args,
+                    } => {
+                        let res = body.inst_results(inst)[0];
+                        if !matches!(body.value_type(res), Type::Ptr | Type::I64) {
+                            continue;
+                        }
+                        let a = out[args[0].index()];
+                        let b = out[args[1].index()];
+                        out[res.index()] = add_sub_owner(a, b, matches!(data, InstData::Binary { op: BinaryOp::Iadd, .. }));
+                    }
+                    InstData::Cast {
+                        op: CastOp::Bitcast,
+                        to: Type::Ptr | Type::I64,
+                        arg,
+                    } if matches!(body.value_type(arg), Type::Ptr | Type::I64) => {
+                        out[body.inst_results(inst)[0].index()] = out[arg.index()];
+                    }
+                    InstData::Select { args } => {
+                        let res = body.inst_results(inst)[0];
+                        if !matches!(body.value_type(res), Type::Ptr | Type::I64) {
+                            continue;
+                        }
+                        out[res.index()] = join_owner(out[args[1].index()], out[args[2].index()]);
+                    }
+                    _ => {}
+                }
+                if data.is_terminator() {
+                    crate::cfg::for_each_successor(body, inst, |call| {
+                        let target = body.block_call(call).block;
+                        let target_params = &body.blocks[target].params;
+                        if target_params.is_empty() {
+                            return;
+                        }
+                        let is_back = cfg.order[target] <= block_ord;
+                        for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
+                            if !matches!(body.value_type(param), Type::Ptr | Type::I64) {
+                                continue;
+                            }
+                            let src = out[arg.index()];
+                            let dst = out[param.index()];
+                            let next = join_owner(dst, src);
+                            if out[param.index()] != next {
+                                out[param.index()] = next;
+                                if is_back {
+                                    need_rerun = true;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        if !need_rerun {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        out.fill(NO_OWNER);
+        return;
+    }
+    for slot in out.iter_mut() {
         if *slot >= NONE {
             *slot = NO_OWNER;
         }

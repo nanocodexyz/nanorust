@@ -182,7 +182,7 @@ def make_high_pressure_leaf_nir():
     return "\n".join(lines)
 
 nir = r"""
-func f0 "scan_zmm" export default c (ptr, ptr, i64) -> (i64) features 0x3ffff {
+func f0 "scan_zmm" export default c (ptr noalias(256), ptr noalias(256), i64) -> (i64) features 0x3ffff {
 block0(v0: ptr, v1: ptr, v2: i64):
     v3 = iconst.i64 0
     jump block1(v3)

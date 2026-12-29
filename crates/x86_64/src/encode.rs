@@ -1590,6 +1590,27 @@ impl Encoder {
             Inst::EvexMovZmm { dst, src } => {
                 self.evex_rr(1, 1, false, 2, 0x6f, dst.number(), 0, src.number());
             }
+            Inst::EvexMovXmm { dst, src } => {
+                self.evex_rr(1, 1, true, 0, 0x6f, dst.number(), 0, src.number());
+            }
+            Inst::EvexLoadXmm { dst, src } => {
+                self.evex_rm(1, 2, true, 0, 0x6f, dst.number(), 0, &src, 0, 16);
+            }
+            Inst::EvexStoreXmm { dst, src } => {
+                self.evex_rm(1, 2, true, 0, 0x7f, src.number(), 0, &dst, 0, 16);
+            }
+            Inst::EvexMovqLoad { dst, src } => {
+                self.evex_rm(1, 2, true, 0, 0x7e, dst.number(), 0, &src, 0, 8);
+            }
+            Inst::EvexMovqStore { dst, src } => {
+                self.evex_rm(1, 1, true, 0, 0xd6, src.number(), 0, &dst, 0, 8);
+            }
+            Inst::EvexMovqToXmm { dst, src } => {
+                self.evex_rr(1, 1, true, 0, 0x6e, dst.number(), 0, src.number());
+            }
+            Inst::EvexMovqFromXmm { dst, src } => {
+                self.evex_rr(1, 1, true, 0, 0x7e, src.number(), 0, dst.number());
+            }
             Inst::EvexBroadcastI32x4 { dst, src } => {
                 self.evex_rm(2, 1, false, 2, 0x5a, dst.number(), 0, &src, 0, 16);
             }

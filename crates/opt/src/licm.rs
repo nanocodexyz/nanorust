@@ -1877,11 +1877,14 @@ fn promote(
                         && dalign >= candidate.flags.align()
                         && ((candidate.loc.offset - dloc.offset) as u64).is_multiple_of(u64::from(candidate.flags.align().max(1)))
                 });
+            let is_header_prefix_load = |data: &InstData| -> bool {
+                is_deref_non_trapping(data) || matches!(data, InstData::Load { flags, .. } if !flags.volatile)
+            };
             let header_deref = deref_before
                 || body.blocks[lp.header]
                     .insts
                     .iter()
-                    .take_while(|&&inst| is_deref_non_trapping(&body.insts[inst]) || group.iter().any(|a| a.inst == inst))
+                    .take_while(|&&inst| is_header_prefix_load(&body.insts[inst]) || group.iter().any(|a| a.inst == inst))
                     .any(|&inst| group.iter().any(|a| a.inst == inst));
             if !header_deref {
                 continue;
@@ -1901,7 +1904,8 @@ fn promote(
                     uncond_header_store = true;
                     break;
                 }
-                if !is_deref_non_trapping(&body.insts[inst]) {
+                let d = &body.insts[inst];
+                if !is_deref_non_trapping(d) && !matches!(d, InstData::Load { flags, .. } if !flags.volatile) {
                     break;
                 }
             }

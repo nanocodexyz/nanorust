@@ -48,6 +48,83 @@ impl Lower<'_> {
             return self.lower_binary_wide(inst, op, args);
         }
         let dst = self.result(inst, 0).one();
+        if self.is_xmm64(self.body.inst_results(inst)[0]) {
+            if let Some((a, b, c, imm)) = self.xmm64_ternlog_of(inst) {
+                let ra = self.get_one(a)?;
+                let rb = self.get_one(b)?;
+                let rc = self.get_one(c)?;
+                self.copy(RegClass::Float, dst, ra);
+                self.push(MInst::EvexTernlog {
+                    qword: true,
+                    width: crate::inst::EvexWidth::W128,
+                    dst: virt(dst),
+                    src1: virt(rb),
+                    src2: virt(rc),
+                    imm,
+                });
+                return Ok(());
+            }
+            match op {
+                BinaryOp::Bxor | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Iadd | BinaryOp::Isub => {
+                    let s1 = self.get_one(args[0])?;
+                    let s2 = self.get_one(args[1])?;
+                    let eop = match op {
+                        BinaryOp::Bxor => crate::inst::EvexPackedOp::Vpxord,
+                        BinaryOp::Band => crate::inst::EvexPackedOp::Vpandd,
+                        BinaryOp::Bor => crate::inst::EvexPackedOp::Vpord,
+                        BinaryOp::Iadd => crate::inst::EvexPackedOp::Vpaddq,
+                        BinaryOp::Isub => crate::inst::EvexPackedOp::Vpsubq,
+                        _ => unreachable!(),
+                    };
+                    self.push(MInst::EvexPackedRR {
+                        op: eop,
+                        width: crate::inst::EvexWidth::W128,
+                        dst: virt(dst),
+                        src1: virt(s1),
+                        src2: virt(s2),
+                    });
+                    return Ok(());
+                }
+                BinaryOp::Rotl | BinaryOp::Rotr => {
+                    let s = self.get_one(args[0])?;
+                    let imm = (self.const_of(args[1]).unwrap_or(0) as u8) & 63;
+                    if imm == 0 {
+                        self.copy(RegClass::Float, dst, s);
+                    } else {
+                        self.push(MInst::EvexRotateImm {
+                            right: op == BinaryOp::Rotr,
+                            qword: true,
+                            width: crate::inst::EvexWidth::W128,
+                            dst: virt(dst),
+                            src: virt(s),
+                            imm,
+                        });
+                    }
+                    return Ok(());
+                }
+                BinaryOp::Ishl | BinaryOp::Ushr => {
+                    let s = self.get_one(args[0])?;
+                    let imm = (self.const_of(args[1]).unwrap_or(0) as u8) & 63;
+                    if imm == 0 {
+                        self.copy(RegClass::Float, dst, s);
+                    } else {
+                        self.push(MInst::EvexShiftImm {
+                            op: if op == BinaryOp::Ishl {
+                                crate::inst::VexShiftImmOp::Vpsllq
+                            } else {
+                                crate::inst::VexShiftImmOp::Vpsrlq
+                            },
+                            width: crate::inst::EvexWidth::W128,
+                            dst: virt(dst),
+                            src: virt(s),
+                            imm,
+                        });
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         if op == BinaryOp::Band
             && ty == Type::I8
             && let Some((x, bit)) = self.try_absorbed_var_bt(args)
@@ -3043,7 +3120,7 @@ impl Lower<'_> {
 
     pub(crate) fn detect_ifma_batches(&mut self, insts: &[Inst]) {
         use crate::inst::{EvexIfmaOp, EvexWidth};
-        use crate::lower::IfmaBatch;
+        use crate::lower::{IfmaBatch, IfmaGroup, IfmaTerm};
         use nanorust_ir::ValueDef;
         const MASK52: u128 = (1u128 << 52) - 1;
         let body = self.body;
@@ -3213,15 +3290,16 @@ impl Lower<'_> {
             Some((op, a_raw, b_raw, chain))
         };
 
+        type Load64 = (Value, i32, Inst, usize);
+        type LaneTerm = (EvexIfmaOp, Load64, Load64);
+
         struct IfmaLane {
             store_inst: Inst,
             store_pos: usize,
-            op: EvexIfmaOp,
             dst_addr: Value,
             dst_off: i32,
-            acc: Option<(Value, i32, Inst, usize)>,
-            a: (Value, i32, Inst, usize),
-            b: (Value, i32, Inst, usize),
+            acc: Option<Load64>,
+            terms: Vec<LaneTerm>,
             chain: Vec<Inst>,
         }
 
@@ -3241,41 +3319,56 @@ impl Lower<'_> {
             if flags.volatile || body.value_type(sv) != Type::I64 {
                 continue;
             }
-            let rsv = body.resolve(sv);
-            let matched = if let ValueDef::Result(ai, 0) = body.values[rsv].def
-                && pos_map.contains_key(&ai.0)
-                && let InstData::Binary {
-                    op: BinaryOp::Iadd,
-                    args: [x, y],
-                } = body.insts[ai]
-            {
-                if let Some((op, a_raw, b_raw, mut ch)) = match_prod52(x) {
-                    ch.push(ai);
-                    match_load64(y).map(|acc| (op, Some(acc), a_raw, b_raw, ch))
-                } else if let Some((op, a_raw, b_raw, mut ch)) = match_prod52(y) {
-                    ch.push(ai);
-                    match_load64(x).map(|acc| (op, Some(acc), a_raw, b_raw, ch))
-                } else {
-                    None
+            let mut acc: Option<Load64> = None;
+            let mut terms: Vec<LaneTerm> = Vec::new();
+            let mut chain: Vec<Inst> = Vec::new();
+            let mut stack: Vec<Value> = vec![body.resolve(sv)];
+            let mut ok = true;
+            while let Some(cur) = stack.pop() {
+                if terms.len() >= 16 {
+                    ok = false;
+                    break;
                 }
-            } else {
-                match_prod52(rsv).map(|(op, a_raw, b_raw, ch)| (op, None, a_raw, b_raw, ch))
-            };
-            let Some((op, acc, a_raw, b_raw, chain)) = matched else {
+                if let Some((op, a_raw, b_raw, ch)) = match_prod52(cur) {
+                    let (Some(al), Some(bl)) = (match_load64(a_raw), match_load64(b_raw)) else {
+                        ok = false;
+                        break;
+                    };
+                    chain.extend(ch);
+                    terms.push((op, al, bl));
+                    continue;
+                }
+                if let ValueDef::Result(ai, 0) = body.values[cur].def
+                    && pos_map.contains_key(&ai.0)
+                    && let InstData::Binary {
+                        op: BinaryOp::Iadd,
+                        args: [x, y],
+                    } = body.insts[ai]
+                {
+                    chain.push(ai);
+                    stack.push(body.resolve(y));
+                    stack.push(body.resolve(x));
+                    continue;
+                }
+                if acc.is_none()
+                    && let Some(ld) = match_load64(cur)
+                {
+                    acc = Some(ld);
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            if !ok || terms.is_empty() {
                 continue;
-            };
-            let (Some(al), Some(bl)) = (match_load64(a_raw), match_load64(b_raw)) else {
-                continue;
-            };
+            }
             lanes.push(IfmaLane {
                 store_inst: inst,
                 store_pos: pos,
-                op,
                 dst_addr: body.resolve(dst_addr),
                 dst_off,
                 acc,
-                a: al,
-                b: bl,
+                terms,
                 chain,
             });
         }
@@ -3331,18 +3424,23 @@ impl Lower<'_> {
             false
         };
 
-        let mut used = vec![false; lanes.len()];
-        let mut absorb_candidates: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-        let mut replaced_stores: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-        let mut groups: std::collections::BTreeMap<(u32, u8), Vec<usize>> = std::collections::BTreeMap::new();
-        for (idx, ln) in lanes.iter().enumerate() {
-            let op_key = match ln.op {
-                EvexIfmaOp::Vpmadd52luq => 0u8,
-                EvexIfmaOp::Vpmadd52huq => 1u8,
-            };
-            groups.entry((ln.dst_addr.0, op_key)).or_default().push(idx);
+        struct CandBatch {
+            slice: Vec<usize>,
+            batch: IfmaBatch,
+            min_load_pos: usize,
+            max_load_pos: usize,
+            min_store_pos: usize,
+            max_store_pos: usize,
+            w_lanes: usize,
         }
-        for (_, mut idxs) in groups {
+
+        let mut used = vec![false; lanes.len()];
+        let mut cands: Vec<CandBatch> = Vec::new();
+        let mut by_dst: std::collections::BTreeMap<(u32, usize), Vec<usize>> = std::collections::BTreeMap::new();
+        for (idx, ln) in lanes.iter().enumerate() {
+            by_dst.entry((ln.dst_addr.0, ln.terms.len())).or_default().push(idx);
+        }
+        for (_, mut idxs) in by_dst {
             idxs.sort_by_key(|&i| (lanes[i].dst_off, lanes[i].store_pos));
             for &(w_lanes, evex_w) in &[(8usize, EvexWidth::W512), (4usize, EvexWidth::W256), (2usize, EvexWidth::W128)] {
                 let mut g = 0usize;
@@ -3361,27 +3459,6 @@ impl Lower<'_> {
                         g += 1;
                         continue;
                     }
-                    let check_ab = |swap: bool| -> Option<(Value, i32, Value, i32)> {
-                        let first = &lanes[slice[0]];
-                        let (a0_addr, a0_off, _, _) = if swap { first.b } else { first.a };
-                        let (b0_addr, b0_off, _, _) = if swap { first.a } else { first.b };
-                        for (k, &i) in slice.iter().enumerate() {
-                            let ln = &lanes[i];
-                            let (aa, ao, _, _) = if swap { ln.b } else { ln.a };
-                            let (ba, bo, _, _) = if swap { ln.a } else { ln.b };
-                            if aa != a0_addr || ao != a0_off.wrapping_add((k as i32) * 8) {
-                                return None;
-                            }
-                            if ba != b0_addr || bo != b0_off.wrapping_add((k as i32) * 8) {
-                                return None;
-                            }
-                        }
-                        Some((a0_addr, a0_off, b0_addr, b0_off))
-                    };
-                    let Some((a_addr, a_off, b_addr, b_off)) = check_ab(false).or_else(|| check_ab(true)) else {
-                        g += 1;
-                        continue;
-                    };
                     let acc_src = if lanes[slice[0]].acc.is_none() {
                         if slice.iter().all(|&i| lanes[i].acc.is_none()) {
                             Some(None)
@@ -3400,94 +3477,242 @@ impl Lower<'_> {
                         g += 1;
                         continue;
                     };
-                    let mut min_p = usize::MAX;
-                    let mut max_p = 0usize;
-                    let mut group_stores: Vec<usize> = Vec::with_capacity(w_lanes);
-                    for &i in slice {
-                        let ln = &lanes[i];
-                        min_p = min_p.min(ln.a.3).min(ln.b.3).min(ln.store_pos);
-                        if let Some((_, _, _, ap)) = ln.acc {
-                            min_p = min_p.min(ap);
+                    let n_terms = lanes[slice[0]].terms.len();
+                    let mut batch_terms: Vec<IfmaTerm> = Vec::with_capacity(n_terms);
+                    let mut terms_ok = true;
+                    for ti in 0..n_terms {
+                        let op0 = lanes[slice[0]].terms[ti].0;
+                        if !slice.iter().all(|&i| lanes[i].terms[ti].0 == op0) {
+                            terms_ok = false;
+                            break;
                         }
-                        max_p = max_p.max(ln.store_pos);
-                        group_stores.push(ln.store_pos);
-                    }
-                    let dst_addr = lanes[slice[0]].dst_addr;
-                    let batch_bytes = (w_lanes as i64) * 8;
-                    let mut clean = true;
-                    for p in (min_p + 1)..max_p {
-                        if group_stores.contains(&p) {
-                            continue;
-                        }
-                        let d = body.insts[insts[p]];
-                        match d {
-                            InstData::Store {
-                                flags,
-                                offset: soff,
-                                args: [sv, saddr],
-                            } => {
-                                let slen = i64::from(body.value_type(body.resolve(sv)).bytes());
-                                let disj = !flags.volatile
-                                    && range_disjoint(saddr, soff, slen, dst_addr, d0, batch_bytes)
-                                    && range_disjoint(saddr, soff, slen, a_addr, a_off, batch_bytes)
-                                    && range_disjoint(saddr, soff, slen, b_addr, b_off, batch_bytes)
-                                    && acc_src.is_none_or(|(aa, ao)| range_disjoint(saddr, soff, slen, aa, ao, batch_bytes));
-                                if !disj {
-                                    clean = false;
-                                    break;
+                        let check_ab = |swap: bool| -> Option<(Value, i32, Value, i32)> {
+                            let first = lanes[slice[0]].terms[ti];
+                            let (a0_addr, a0_off, _, _) = if swap { first.2 } else { first.1 };
+                            let (b0_addr, b0_off, _, _) = if swap { first.1 } else { first.2 };
+                            for (k, &i) in slice.iter().enumerate() {
+                                let t = lanes[i].terms[ti];
+                                let (aa, ao, _, _) = if swap { t.2 } else { t.1 };
+                                let (ba, bo, _, _) = if swap { t.1 } else { t.2 };
+                                if aa != a0_addr || ao != a0_off.wrapping_add((k as i32) * 8) {
+                                    return None;
+                                }
+                                if ba != b0_addr || bo != b0_off.wrapping_add((k as i32) * 8) {
+                                    return None;
                                 }
                             }
-                            InstData::Call { .. }
-                            | InstData::TailCall { .. }
-                            | InstData::Memcpy { .. }
-                            | InstData::Memmove { .. }
-                            | InstData::Memset { .. }
-                            | InstData::Fence { .. }
-                            | InstData::AtomicLoad { .. }
-                            | InstData::AtomicStore { .. }
-                            | InstData::AtomicRmw { .. }
-                            | InstData::AtomicCas { .. } => {
-                                clean = false;
-                                break;
-                            }
-                            _ => {}
-                        }
+                            Some((a0_addr, a0_off, b0_addr, b0_off))
+                        };
+                        let Some((a_addr, a_off, b_addr, b_off)) = check_ab(false).or_else(|| check_ab(true)) else {
+                            terms_ok = false;
+                            break;
+                        };
+                        batch_terms.push(IfmaTerm {
+                            op: op0,
+                            a_addr,
+                            a_off,
+                            b_addr,
+                            b_off,
+                        });
                     }
-                    if !clean {
+                    if !terms_ok {
                         g += 1;
                         continue;
                     }
-                    let emit_at = insts[max_p];
-                    let op = lanes[slice[0]].op;
+                    let mut min_load_pos = usize::MAX;
+                    let mut max_load_pos = 0usize;
+                    let mut min_store_pos = usize::MAX;
+                    let mut max_store_pos = 0usize;
                     for &i in slice {
-                        used[i] = true;
                         let ln = &lanes[i];
-                        replaced_stores.insert(ln.store_inst.0);
-                        if ln.store_inst != emit_at {
-                            self.s.inst_flags[ln.store_inst] |= INST_ABSORBED;
+                        min_store_pos = min_store_pos.min(ln.store_pos);
+                        max_store_pos = max_store_pos.max(ln.store_pos);
+                        if let Some((_, _, _, ap)) = ln.acc {
+                            min_load_pos = min_load_pos.min(ap);
+                            max_load_pos = max_load_pos.max(ap);
                         }
-                        for &ci in &ln.chain {
-                            absorb_candidates.insert(ci.0);
-                        }
-                        for li in [Some(ln.a.2), Some(ln.b.2), ln.acc.map(|x| x.2)].into_iter().flatten() {
-                            absorb_candidates.insert(li.0);
+                        for &(_, al, bl) in &ln.terms {
+                            min_load_pos = min_load_pos.min(al.3).min(bl.3);
+                            max_load_pos = max_load_pos.max(al.3).max(bl.3);
                         }
                     }
-                    self.s.ifma_batches.push(IfmaBatch {
-                        emit_at,
-                        op,
-                        width: evex_w,
-                        dst_addr,
-                        dst_off: d0,
-                        acc_src,
-                        a_addr,
-                        a_off,
-                        b_addr,
-                        b_off,
+                    for &i in slice {
+                        used[i] = true;
+                    }
+                    cands.push(CandBatch {
+                        slice: slice.to_vec(),
+                        batch: IfmaBatch {
+                            width: evex_w,
+                            dst_addr: lanes[slice[0]].dst_addr,
+                            dst_off: d0,
+                            acc_src,
+                            terms: batch_terms,
+                        },
+                        min_load_pos,
+                        max_load_pos,
+                        min_store_pos,
+                        max_store_pos,
+                        w_lanes,
                     });
                     g += w_lanes;
                 }
             }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        cands.sort_by_key(|c| (c.min_store_pos, c.max_store_pos));
+
+        let is_barrier = |d: InstData| -> bool {
+            matches!(
+                d,
+                InstData::Call { .. }
+                    | InstData::TailCall { .. }
+                    | InstData::Memcpy { .. }
+                    | InstData::Memmove { .. }
+                    | InstData::Memset { .. }
+                    | InstData::Fence { .. }
+                    | InstData::AtomicLoad { .. }
+                    | InstData::AtomicStore { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+            )
+        };
+
+        let mut absorb_candidates: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut replaced_stores: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut commit_group = |chosen: &[usize], cands: &[CandBatch]| {
+            let max_p = chosen.iter().map(|&ci| cands[ci].max_store_pos).max().unwrap();
+            let emit_at = insts[max_p];
+            let mut batches = Vec::with_capacity(chosen.len());
+            for &ci in chosen {
+                let c = &cands[ci];
+                for &li in &c.slice {
+                    let ln = &lanes[li];
+                    replaced_stores.insert(ln.store_inst.0);
+                    if ln.store_inst != emit_at {
+                        self.s.inst_flags[ln.store_inst] |= INST_ABSORBED;
+                    }
+                    for &chi in &ln.chain {
+                        absorb_candidates.insert(chi.0);
+                    }
+                    if let Some((_, _, acc_i, _)) = ln.acc {
+                        absorb_candidates.insert(acc_i.0);
+                    }
+                    for &(_, al, bl) in &ln.terms {
+                        absorb_candidates.insert(al.2.0);
+                        absorb_candidates.insert(bl.2.0);
+                    }
+                }
+                batches.push(c.batch.clone());
+            }
+            self.s.ifma_batches.push(IfmaGroup { emit_at, batches });
+        };
+
+        let mut ci = 0usize;
+        while ci < cands.len() {
+            let mut end = ci;
+            if cands[ci].max_load_pos < cands[ci].min_store_pos {
+                let mut g_min_load = cands[ci].min_load_pos;
+                let mut g_first_store = cands[ci].min_store_pos;
+                let mut g_last_store = cands[ci].max_store_pos;
+                let mut uniq_inputs: std::collections::BTreeSet<(u32, i32)> = std::collections::BTreeSet::new();
+                let add_inputs = |b: &IfmaBatch, set: &mut std::collections::BTreeSet<(u32, i32)>| {
+                    if let Some((aa, ao)) = b.acc_src {
+                        set.insert((aa.0, ao));
+                    }
+                    for t in &b.terms {
+                        set.insert((t.a_addr.0, t.a_off));
+                        set.insert((t.b_addr.0, t.b_off));
+                    }
+                };
+                add_inputs(&cands[ci].batch, &mut uniq_inputs);
+                while end + 1 < cands.len() {
+                    let nxt = &cands[end + 1];
+                    if nxt.max_load_pos >= g_first_store || nxt.min_store_pos <= g_last_store {
+                        break;
+                    }
+                    let mut test_inputs = uniq_inputs.clone();
+                    add_inputs(&nxt.batch, &mut test_inputs);
+                    if test_inputs.len() > 24 {
+                        break;
+                    }
+                    g_min_load = g_min_load.min(nxt.min_load_pos);
+                    g_first_store = g_first_store.min(nxt.min_store_pos);
+                    g_last_store = g_last_store.max(nxt.max_store_pos);
+                    uniq_inputs = test_inputs;
+                    end += 1;
+                }
+                let mut group_store_pos: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+                for c in &cands[ci..=end] {
+                    for &li in &c.slice {
+                        group_store_pos.insert(lanes[li].store_pos);
+                    }
+                }
+                let mut group_clean = true;
+                for p in (g_min_load + 1)..g_last_store {
+                    if group_store_pos.contains(&p) {
+                        continue;
+                    }
+                    let d = body.insts[insts[p]];
+                    if matches!(d, InstData::Store { .. }) || is_barrier(d) {
+                        group_clean = false;
+                        break;
+                    }
+                }
+                if group_clean {
+                    let idxs: Vec<usize> = (ci..=end).collect();
+                    commit_group(&idxs, &cands);
+                    ci = end + 1;
+                    continue;
+                }
+            }
+            let c = &cands[ci];
+            let batch_bytes = (c.w_lanes as i64) * 8;
+            let mut group_stores: Vec<usize> = Vec::with_capacity(c.slice.len());
+            for &li in &c.slice {
+                group_stores.push(lanes[li].store_pos);
+            }
+            let min_p = c.min_load_pos.min(c.min_store_pos);
+            let max_p = c.max_store_pos;
+            let mut clean = true;
+            for p in (min_p + 1)..max_p {
+                if group_stores.contains(&p) {
+                    continue;
+                }
+                let d = body.insts[insts[p]];
+                match d {
+                    InstData::Store {
+                        flags,
+                        offset: soff,
+                        args: [sv, saddr],
+                    } => {
+                        let slen = i64::from(body.value_type(body.resolve(sv)).bytes());
+                        let disj = !flags.volatile
+                            && range_disjoint(saddr, soff, slen, c.batch.dst_addr, c.batch.dst_off, batch_bytes)
+                            && c.batch
+                                .acc_src
+                                .is_none_or(|(aa, ao)| range_disjoint(saddr, soff, slen, aa, ao, batch_bytes))
+                            && c.batch.terms.iter().all(|t| {
+                                range_disjoint(saddr, soff, slen, t.a_addr, t.a_off, batch_bytes)
+                                    && range_disjoint(saddr, soff, slen, t.b_addr, t.b_off, batch_bytes)
+                            });
+                        if !disj {
+                            clean = false;
+                            break;
+                        }
+                    }
+                    _ if is_barrier(d) => {
+                        clean = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if clean {
+                commit_group(&[ci], &cands);
+            }
+            ci += 1;
         }
         if !replaced_stores.is_empty() {
             let mut dead_uses: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
@@ -3529,98 +3754,136 @@ impl Lower<'_> {
 
     pub(crate) fn try_lower_ifma_batch(&mut self, inst: Inst) -> Lowered<bool> {
         use crate::inst::{EvexPackedOp, EvexWidth};
-        let Some(pos) = self.s.ifma_batches.iter().position(|b| b.emit_at == inst) else {
+        let Some(pos) = self.s.ifma_batches.iter().position(|g| g.emit_at == inst) else {
             return Ok(false);
         };
-        let batch = self.s.ifma_batches[pos];
-        let acc_reg = self.float();
-        if let Some((acc_addr, acc_off)) = batch.acc_src {
-            let acc_mem = self.amode(acc_addr, acc_off)?;
-            match batch.width {
-                EvexWidth::W512 => self.push(MInst::EvexLoadZmm {
-                    dst: virt(acc_reg),
-                    src: acc_mem,
-                    fp: false,
-                }),
-                EvexWidth::W256 => self.push(MInst::VexLoadDquYmm {
-                    dst: virt(acc_reg),
-                    src: acc_mem,
-                }),
-                EvexWidth::W128 => self.push(MInst::VectorLoad {
-                    dst: virt(acc_reg),
-                    src: acc_mem,
-                }),
-            }
-        } else {
-            self.push(MInst::EvexPackedRR {
-                op: EvexPackedOp::Vpxord,
-                width: batch.width,
-                dst: virt(acc_reg),
-                src1: virt(acc_reg),
-                src2: virt(acc_reg),
-            });
-        }
-        let a_addr_res = self.body.resolve(batch.a_addr);
-        let dst_addr_res = self.body.resolve(batch.dst_addr);
-        let cur_idx = self.current_inst_index();
-        let cached_a = self.s.ifma_a_cache.and_then(|(ca, co, cw, creg, prev_idx)| {
-            if ca == a_addr_res && co == batch.a_off && cw == batch.width && prev_idx < cur_idx {
-                let insts = self.block_insts();
-                let clean = insts[prev_idx + 1..cur_idx].iter().all(|&mid| self.is_absorbed(mid));
-                if clean { Some(creg) } else { None }
-            } else {
-                None
-            }
-        });
-        let a_reg = if let Some(creg) = cached_a {
-            creg
-        } else {
-            let r = self.float();
-            let a_mem = self.amode(batch.a_addr, batch.a_off)?;
-            match batch.width {
-                EvexWidth::W512 => self.push(MInst::EvexLoadZmm {
+        let group = self.s.ifma_batches[pos].clone();
+        let emit_vec_load = |this: &mut Self, width: EvexWidth, addr: Value, off: i32| -> Lowered<VReg> {
+            let r = this.float();
+            let mem = this.amode(addr, off)?;
+            match width {
+                EvexWidth::W512 => this.push(MInst::EvexLoadZmm {
                     dst: virt(r),
-                    src: a_mem,
+                    src: mem,
                     fp: false,
                 }),
-                EvexWidth::W256 => self.push(MInst::VexLoadDquYmm { dst: virt(r), src: a_mem }),
-                EvexWidth::W128 => self.push(MInst::VectorLoad { dst: virt(r), src: a_mem }),
+                EvexWidth::W256 => this.push(MInst::VexLoadDquYmm { dst: virt(r), src: mem }),
+                EvexWidth::W128 => this.push(MInst::VectorLoad { dst: virt(r), src: mem }),
             }
-            r
+            Ok(r)
         };
-        let b_mem = self.amode(batch.b_addr, batch.b_off)?;
-        self.push(MInst::EvexIfmaMem {
-            op: batch.op,
-            width: batch.width,
-            dst: virt(acc_reg),
-            src1: virt(a_reg),
-            src2: b_mem,
-        });
-        let dst_mem = self.amode(batch.dst_addr, batch.dst_off)?;
-        match batch.width {
-            EvexWidth::W512 => self.push(MInst::EvexStoreZmm {
-                src: virt(acc_reg),
-                dst: dst_mem,
-                fp: false,
-            }),
-            EvexWidth::W256 => self.push(MInst::VexStoreDquYmm {
-                src: virt(acc_reg),
-                dst: dst_mem,
-            }),
-            EvexWidth::W128 => self.push(MInst::VectorStore {
-                src: virt(acc_reg),
-                dst: dst_mem,
-            }),
+        let emit_vec_store = |this: &mut Self, width: EvexWidth, reg: VReg, addr: Value, off: i32| -> Lowered<()> {
+            let mem = this.amode(addr, off)?;
+            match width {
+                EvexWidth::W512 => this.push(MInst::EvexStoreZmm {
+                    src: virt(reg),
+                    dst: mem,
+                    fp: false,
+                }),
+                EvexWidth::W256 => this.push(MInst::VexStoreDquYmm { src: virt(reg), dst: mem }),
+                EvexWidth::W128 => this.push(MInst::VectorStore { src: virt(reg), dst: mem }),
+            }
+            Ok(())
+        };
+
+        let multi = group.batches.len() > 1;
+        let mut uses: std::collections::BTreeMap<(u32, i32, u8), u32> = std::collections::BTreeMap::new();
+        let wkey = |w: EvexWidth| match w {
+            EvexWidth::W128 => 0u8,
+            EvexWidth::W256 => 1u8,
+            EvexWidth::W512 => 2u8,
+        };
+        for b in &group.batches {
+            let wk = wkey(b.width);
+            if let Some((aa, ao)) = b.acc_src {
+                *uses.entry((self.body.resolve(aa).0, ao, wk)).or_insert(0) += 1;
+            }
+            for t in &b.terms {
+                *uses.entry((self.body.resolve(t.a_addr).0, t.a_off, wk)).or_insert(0) += 1;
+                *uses.entry((self.body.resolve(t.b_addr).0, t.b_off, wk)).or_insert(0) += 1;
+            }
         }
-        let disjoint_dst_a = a_addr_res != dst_addr_res
-            && (self.s.param_noalias.iter().any(|&(p, _)| {
-                matches!(self.s.vals[dst_addr_res], Some(Vals::One(dv)) if dv == p)
-                    || matches!(self.s.vals[a_addr_res], Some(Vals::One(av)) if av == p)
-            }));
-        if disjoint_dst_a {
-            self.s.ifma_a_cache = Some((a_addr_res, batch.a_off, batch.width, a_reg, cur_idx));
-        } else {
-            self.s.ifma_a_cache = None;
+        let mut cache: std::collections::BTreeMap<(u32, i32, u8), VReg> = std::collections::BTreeMap::new();
+        for b in &group.batches {
+            let wk = wkey(b.width);
+            if multi && let Some((aa, ao)) = b.acc_src {
+                let k = (self.body.resolve(aa).0, ao, wk);
+                if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(k) {
+                    let r = emit_vec_load(self, b.width, aa, ao)?;
+                    e.insert(r);
+                }
+            }
+            for t in &b.terms {
+                let ka = (self.body.resolve(t.a_addr).0, t.a_off, wk);
+                if (multi || uses.get(&ka).copied().unwrap_or(0) >= 2)
+                    && let std::collections::btree_map::Entry::Vacant(e) = cache.entry(ka)
+                {
+                    let r = emit_vec_load(self, b.width, t.a_addr, t.a_off)?;
+                    e.insert(r);
+                }
+                let kb = (self.body.resolve(t.b_addr).0, t.b_off, wk);
+                if (multi || uses.get(&kb).copied().unwrap_or(0) >= 2)
+                    && let std::collections::btree_map::Entry::Vacant(e) = cache.entry(kb)
+                {
+                    let r = emit_vec_load(self, b.width, t.b_addr, t.b_off)?;
+                    e.insert(r);
+                }
+            }
+        }
+        for b in &group.batches {
+            let wk = wkey(b.width);
+            let acc_reg = if let Some((acc_addr, acc_off)) = b.acc_src {
+                let k = (self.body.resolve(acc_addr).0, acc_off, wk);
+                if let Some(&pre) = cache.get(&k) {
+                    if uses.get(&k).copied().unwrap_or(0) == 1 {
+                        pre
+                    } else {
+                        let r = self.float();
+                        self.copy(RegClass::Float, r, pre);
+                        r
+                    }
+                } else {
+                    emit_vec_load(self, b.width, acc_addr, acc_off)?
+                }
+            } else {
+                let r = self.float();
+                self.push(MInst::EvexPackedRR {
+                    op: EvexPackedOp::Vpxord,
+                    width: b.width,
+                    dst: virt(r),
+                    src1: virt(r),
+                    src2: virt(r),
+                });
+                r
+            };
+            for t in &b.terms {
+                let ka = (self.body.resolve(t.a_addr).0, t.a_off, wk);
+                let kb = (self.body.resolve(t.b_addr).0, t.b_off, wk);
+                let a_reg = if let Some(&r) = cache.get(&ka) {
+                    r
+                } else {
+                    emit_vec_load(self, b.width, t.a_addr, t.a_off)?
+                };
+                if let Some(&b_reg) = cache.get(&kb) {
+                    self.push(MInst::EvexIfma {
+                        op: t.op,
+                        width: b.width,
+                        dst: virt(acc_reg),
+                        src1: virt(a_reg),
+                        src2: virt(b_reg),
+                    });
+                } else {
+                    let b_mem = self.amode(t.b_addr, t.b_off)?;
+                    self.push(MInst::EvexIfmaMem {
+                        op: t.op,
+                        width: b.width,
+                        dst: virt(acc_reg),
+                        src1: virt(a_reg),
+                        src2: b_mem,
+                    });
+                }
+            }
+            emit_vec_store(self, b.width, acc_reg, b.dst_addr, b.dst_off)?;
         }
         Ok(true)
     }

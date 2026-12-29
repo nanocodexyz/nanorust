@@ -1,4 +1,4 @@
-use crate::emit::{EmitScratch, Frame, STACK_ALIGN_BYTES, emit_function};
+use crate::emit::{EmitScratch, Frame, STACK_ALIGN_BYTES, compute_leaf_xmm_spills, emit_function};
 use crate::encode::{Encoder, RelocKind};
 use crate::inst::{AluOp, Label, ShiftOp};
 use crate::lower::{
@@ -93,6 +93,11 @@ fn inst_is_evex_float_safe(inst: &MInst, vreg_classes: &nanorust_index::IndexVec
         MInst::EvexLoadZmm { .. }
         | MInst::EvexStoreZmm { .. }
         | MInst::EvexMovZmm { .. }
+        | MInst::EvexMovXmm { .. }
+        | MInst::EvexMovqLoad { .. }
+        | MInst::EvexMovqStore { .. }
+        | MInst::EvexMovqToXmm { .. }
+        | MInst::EvexMovqFromXmm { .. }
         | MInst::EvexBroadcastI32x4 { .. }
         | MInst::EvexBroadcastQFromGpr { .. }
         | MInst::EvexExtractI64x4 { .. }
@@ -130,7 +135,7 @@ fn inst_is_evex_float_safe(inst: &MInst, vreg_classes: &nanorust_index::IndexVec
 }
 
 fn can_use_32_zmm(func: &MachFunction<MInst>, features: u64) -> bool {
-    if !crate::lower::has_avx512(features) || !func.insts.iter().any(MInst::uses_zmm) {
+    if !crate::lower::has_avx512(features) || !func.insts.iter().any(|i| i.uses_zmm() || i.uses_evex_xmm()) {
         return false;
     }
     let mut ops = Vec::with_capacity(8);
@@ -1323,6 +1328,10 @@ fn classify_mem_write(
         | MInst::VexOnesYmm { .. }
         | MInst::EvexLoadZmm { .. }
         | MInst::EvexMovZmm { .. }
+        | MInst::EvexMovXmm { .. }
+        | MInst::EvexMovqLoad { .. }
+        | MInst::EvexMovqToXmm { .. }
+        | MInst::EvexMovqFromXmm { .. }
         | MInst::EvexBroadcastI32x4 { .. }
         | MInst::EvexBroadcastQFromGpr { .. }
         | MInst::EvexExtractI64x4 { .. }
@@ -1366,7 +1375,8 @@ fn classify_mem_write(
         | MInst::FloatStore { dst, .. }
         | MInst::VectorStore { dst, .. }
         | MInst::VexStoreDquYmm { dst, .. }
-        | MInst::EvexStoreZmm { dst, .. } => classify_amode(dst),
+        | MInst::EvexStoreZmm { dst, .. }
+        | MInst::EvexMovqStore { dst, .. } => classify_amode(dst),
         MInst::AluMemImm { .. }
         | MInst::AluMemReg { .. }
         | MInst::Xchg { .. }
@@ -2499,6 +2509,7 @@ fn inst_reads_memory(inst: &MInst) -> bool {
             | MInst::VexShuffleImmRM { .. }
             | MInst::VexFmaMem { .. }
             | MInst::EvexLoadZmm { .. }
+            | MInst::EvexMovqLoad { .. }
             | MInst::EvexBroadcastI32x4 { .. }
             | MInst::EvexPackedRM { .. }
             | MInst::EvexFmaMem { .. }
@@ -2575,6 +2586,7 @@ fn inst_latency(inst: &MInst) -> u16 {
         | MInst::VexPackedImmRM { .. }
         | MInst::VexShuffleImmRM { .. }
         | MInst::EvexLoadZmm { .. }
+        | MInst::EvexMovqLoad { .. }
         | MInst::EvexBroadcastI32x4 { .. }
         | MInst::EvexPackedRM { .. }
         | MInst::EvexFmaMem { .. }
@@ -4442,9 +4454,14 @@ impl Compiler {
             .insts
             .iter()
             .any(|inst| matches!(inst, MInst::Call { .. } | MInst::TlsGetAddr { .. }));
+        let has_avx512 = crate::lower::has_avx512(module.func(func).target_features);
+        let (xmm_spills, all_spills_in_xmm) =
+            compute_leaf_xmm_spills(&lowered.func, &s.allocation, slot_markers.is_some() || use_local, has_avx512);
+        s.emit_scratch.xmm_spills = xmm_spills;
+        let frame_spill_slots = if all_spills_in_xmm { 0 } else { s.allocation.spill_slots };
         if !s.frame.layout_for_func(
             &lowered.slots,
-            s.allocation.spill_slots,
+            frame_spill_slots,
             &s.allocation.edits,
             &lowered.func.insts,
             lowered.outgoing_bytes,

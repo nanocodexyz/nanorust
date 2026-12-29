@@ -1,0 +1,109 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+data d0 "rc_tab" local default align 8 const bytes "010000000000000082800000000000008a800000000000800080008000000080"
+
+; CHECK-LABEL: func f0 "promote_across_indexed_ro_data"
+; CHECK: load.i64 [v0 + 0]
+; CHECK: load.i64 [v0 + 8]
+; CHECK: block3(
+; CHECK-NOT: store
+; CHECK: block8:
+; CHECK: store
+; CHECK: store
+func f0 "promote_across_indexed_ro_data" export default c (ptr, i64) -> () features 0x3ffff {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 1
+    v4 = iconst.i64 3
+    v5 = iconst.i64 3
+    v6 = data_addr d0 + 0
+    jump block1(v2)
+block1(v7: i64):
+    v8 = icmp ult v7, v1
+    brif v8, block2, block3
+block2:
+    v9 = load.i64 [v0 + 0] align 8
+    v10 = load.i64 [v0 + 8] align 8
+    v11 = band.i64 v7, v5
+    v12 = ishl.i64 v11, v4
+    v13 = bitcast.ptr v12
+    v14 = iadd.ptr v6, v13
+    v15 = load.i64 [v14 + 0] align 8
+    v16 = bxor.i64 v9, v15
+    v17 = bxor.i64 v10, v16
+    store v16, [v0 + 0] align 8
+    store v17, [v0 + 8] align 8
+    v18 = iadd.i64 v7, v3
+    jump block1(v18)
+block3:
+    return
+}
+
+; CHECK-LABEL: func f1 "elim_write_only_slot"
+; CHECK-NOT: memset
+; CHECK-NOT: store
+; CHECK: return v0
+func f1 "elim_write_only_slot" export default c (i64) -> (i64) features 0x3ffff {
+    ss0 = slot 128 align 8
+block0(v0: i64):
+    v1 = stack_addr ss0 + 0
+    v2 = iconst.i8 0
+    v3 = iconst.i64 128
+    memset v1, v2, v3
+    store v0, [v1 + 0] align 8
+    store v0, [v1 + 8] align 8
+    return v0
+}
+
+; CHECK-LABEL: func f2 "ifma_radix52_vec8_dyn"
+; CHECK: iconst.i64 -8
+; CHECK: imul.i128
+; CHECK: imul.i128
+; CHECK: imul.i128
+; CHECK: imul.i128
+; CHECK: imul.i128
+; CHECK: imul.i128
+; CHECK: imul.i128
+; CHECK: imul.i128
+; CHECK: return
+func f2 "ifma_radix52_vec8_dyn" export default c (ptr, ptr, ptr, ptr, i64) -> () features 0x3ffff {
+block0(v0: ptr, v1: ptr, v2: ptr, v3: ptr, v4: i64):
+    v5 = iconst.i64 0
+    v6 = iconst.i64 1
+    v7 = iconst.i64 3
+    v8 = iconst.i64 4503599627370495
+    v9 = iconst.i128 52
+    jump block1(v5)
+block1(v10: i64):
+    v11 = icmp ult v10, v4
+    brif v11, block2, block3
+block2:
+    v12 = ishl.i64 v10, v7
+    v13 = bitcast.ptr v12
+    v14 = iadd.ptr v0, v13
+    v15 = iadd.ptr v1, v13
+    v16 = iadd.ptr v2, v13
+    v17 = iadd.ptr v3, v13
+    v18 = load.i64 [v14 + 0] align 8
+    v19 = load.i64 [v15 + 0] align 8
+    v20 = load.i64 [v16 + 0] align 8
+    v21 = load.i64 [v17 + 0] align 8
+    v22 = band.i64 v20, v8
+    v23 = band.i64 v21, v8
+    v24 = zext.i128 v22
+    v25 = zext.i128 v23
+    v26 = imul.i128 v24, v25
+    v27 = trunc.i64 v26
+    v28 = band.i64 v27, v8
+    v29 = ushr.i128 v26, v9
+    v30 = trunc.i64 v29
+    v31 = iadd.i64 v18, v28
+    v32 = iadd.i64 v19, v30
+    store v31, [v14 + 0] align 8
+    store v32, [v15 + 0] align 8
+    v33 = iadd.i64 v10, v6
+    jump block1(v33)
+block3:
+    return
+}

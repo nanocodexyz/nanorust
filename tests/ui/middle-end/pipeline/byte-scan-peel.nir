@@ -8,7 +8,7 @@
 ; CHECK-NOT: load.i8
 ; CHECK: load.v128
 ; CHECK: movemask.i8x16
-func f0 "scan_quote" export default c (ptr, i64, i64) -> (i64) {
+func f0 "scan_quote" export default c (ptr noalias(64), i64, i64) -> (i64) {
 block0(v0: ptr, v1: i64, v2: i64):
     jump block1(v2)
 block1(v3: i64):

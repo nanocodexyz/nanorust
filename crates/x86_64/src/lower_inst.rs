@@ -92,8 +92,14 @@ impl Lower<'_> {
                 self.lower_select(inst, args)
             }
             InstData::Cast { op, to, arg } => self.lower_cast(inst, op, to, arg),
-            InstData::Load { ty, offset, addr, flags } if !flags.volatile && self.try_forward_load(inst, ty, offset, addr)? => Ok(()),
-            InstData::Load { .. } if self.load_folds(inst) => {
+            InstData::Load { ty, offset, addr, flags }
+                if !flags.volatile
+                    && !self.is_xmm64(self.body.inst_results(inst)[0])
+                    && self.try_forward_load(inst, ty, offset, addr)? =>
+            {
+                Ok(())
+            }
+            InstData::Load { .. } if !self.is_xmm64(self.body.inst_results(inst)[0]) && self.load_folds(inst) => {
                 self.mark_folded_load(inst);
                 Ok(())
             }
@@ -3956,6 +3962,9 @@ impl Lower<'_> {
                 });
             }
         }
+        if self.is_xmm64(value) {
+            return;
+        }
         if self.s.recent_stores.len() >= 16 {
             self.s.recent_stores.remove(0);
         }
@@ -4039,6 +4048,10 @@ impl Lower<'_> {
                 dst: virt(dst),
                 src: amode,
             }),
+            Vals::One(dst) if self.is_xmm64(self.body.inst_results(inst)[0]) => self.push(MInst::EvexMovqLoad {
+                dst: virt(dst),
+                src: amode,
+            }),
             Vals::One(dst) if ty.is_float() => self.push(MInst::FloatLoad {
                 precision: precision(ty),
                 dst: virt(dst),
@@ -4105,6 +4118,10 @@ impl Lower<'_> {
                 });
             }
             Vals::One(reg) if ty == Type::V128 => self.push(MInst::VectorStore {
+                src: virt(reg),
+                dst: amode,
+            }),
+            Vals::One(reg) if self.is_xmm64(value) => self.push(MInst::EvexMovqStore {
                 src: virt(reg),
                 dst: amode,
             }),
@@ -4342,17 +4359,35 @@ impl Lower<'_> {
 
     fn inline_fill(&mut self, dst: Value, byte: Value, len: u32) -> Lowered<()> {
         let const_byte = self.const_of(byte).map(|value| value as u8);
-        let fill_unroll_limit = if self
+        let is_cold = self
             .s
             .cold_blocks
             .domain_size()
             .checked_sub(1)
-            .is_some_and(|last| self.s.cold_blocks.contains(last))
-        {
-            24
-        } else {
-            128
-        };
+            .is_some_and(|last| self.s.cold_blocks.contains(last));
+        if !self.fast && crate::lower::has_avx512(self.features) && !is_cold && const_byte == Some(0) && (64..=1024).contains(&len) {
+            let dst = self.amode(dst, 0)?;
+            let z = self.float();
+            self.push(MInst::FloatZero { dst: virt(z) });
+            let mut offset = 0u32;
+            while len - offset >= 64 {
+                self.push(MInst::EvexStoreZmm {
+                    src: virt(z),
+                    dst: Self::offset_amode(dst, offset as i32),
+                    fp: false,
+                });
+                offset += 64;
+            }
+            if offset < len {
+                self.push(MInst::EvexStoreZmm {
+                    src: virt(z),
+                    dst: Self::offset_amode(dst, (len - 64) as i32),
+                    fp: false,
+                });
+            }
+            return Ok(());
+        }
+        let fill_unroll_limit = if is_cold { 24 } else { 128 };
         if len > fill_unroll_limit {
             if u64::from(len) <= INLINE_UNROLL_BYTES_MAX {
                 let dst_addr = self.amode(dst, 0)?;
@@ -4663,7 +4698,21 @@ impl Lower<'_> {
     }
 
     fn lower_memset(&mut self, args: [Value; 3]) -> Lowered<()> {
-        if let Some(len) = self.inline_length(args[2], INLINE_FILL_BYTES_MAX) {
+        let zmm_fill_max = if !self.fast
+            && crate::lower::has_avx512(self.features)
+            && !self
+                .s
+                .cold_blocks
+                .domain_size()
+                .checked_sub(1)
+                .is_some_and(|last| self.s.cold_blocks.contains(last))
+            && self.const_of(args[1]) == Some(0)
+        {
+            1024
+        } else {
+            INLINE_FILL_BYTES_MAX
+        };
+        if let Some(len) = self.inline_length(args[2], zmm_fill_max) {
             return self.inline_fill(args[0], args[1], len);
         }
         let dst = self.get_one(args[0])?;
@@ -4954,6 +5003,17 @@ impl Lower<'_> {
         let dst = self.result(inst, 0).one();
         let bits = ty.bits();
         match op {
+            UnaryOp::Bnot if self.is_xmm64(self.body.inst_results(inst)[0]) => {
+                self.copy(RegClass::Float, dst, src);
+                self.push(MInst::EvexTernlog {
+                    qword: true,
+                    width: crate::inst::EvexWidth::W128,
+                    dst: virt(dst),
+                    src1: virt(dst),
+                    src2: virt(dst),
+                    imm: 0x0f,
+                });
+            }
             UnaryOp::Ineg | UnaryOp::Bnot => {
                 self.copy(RegClass::Int, dst, src);
                 let op = if op == UnaryOp::Ineg { XUnary::Neg } else { XUnary::Not };

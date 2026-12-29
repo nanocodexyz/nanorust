@@ -1,0 +1,115 @@
+; RUN: %nanorust-ir opt "%s" > "%t.nir"
+; RUN: %FileCheck "%s" --input-file="%t.nir"
+
+data d0 "const_buf" local default align 16 const bytes "61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616120"
+
+; CHECK-LABEL: func f0 "scan_raw_ptr"
+; CHECK-NOT: load.v128
+; CHECK: load.i8
+; CHECK: return
+func f0 "scan_raw_ptr" export default c (ptr, i64) -> (i64) features 0x3ffff {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 1
+    v4 = iconst.i8 32
+    jump block1(v2)
+block1(v5: i64):
+    v6 = icmp ult v5, v1
+    brif v6, block2, block4
+block2:
+    v7 = bitcast.ptr v5
+    v8 = iadd.ptr v0, v7
+    v9 = load.i8 [v8 + 0] align 1
+    v10 = icmp eq v9, v4
+    brif v10, block4, block3
+block3:
+    v11 = iadd.i64 v5, v3
+    jump block1(v11)
+block4:
+    return v5
+}
+
+; CHECK-LABEL: func f1 "scan_stack_48_off5"
+; CHECK: iconst.i64 43
+; CHECK: load.v128
+; CHECK: return
+; CHECK: ctz.i32
+func f1 "scan_stack_48_off5" export default c (ptr, i64) -> (i64) features 0x3ffff {
+    ss0 = slot 48 align 8
+block0(v0: ptr, v1: i64):
+    v2 = stack_addr ss0 + 0
+    v3 = iconst.i64 48
+    memcpy v2, v0, v3
+    v4 = stack_addr ss0 + 5
+    v5 = iconst.i64 0
+    v6 = iconst.i64 1
+    v7 = iconst.i8 32
+    jump block1(v5)
+block1(v8: i64):
+    v9 = icmp ult v8, v1
+    brif v9, block2, block4
+block2:
+    v10 = bitcast.ptr v8
+    v11 = iadd.ptr v4, v10
+    v12 = load.i8 [v11 + 0] align 1
+    v13 = icmp eq v12, v7
+    brif v13, block4, block3
+block3:
+    v14 = iadd.i64 v8, v6
+    jump block1(v14)
+block4:
+    return v8
+}
+
+; CHECK-LABEL: func f2 "scan_noalias_128"
+; CHECK: load.v128
+; CHECK: ctz.i64
+; CHECK: return
+func f2 "scan_noalias_128" export default c (ptr noalias(128), i64) -> (i64) features 0x3ffff {
+block0(v0: ptr, v1: i64):
+    v2 = iconst.i64 0
+    v3 = iconst.i64 1
+    v4 = iconst.i8 32
+    jump block1(v2)
+block1(v5: i64):
+    v6 = icmp ult v5, v1
+    brif v6, block2, block4
+block2:
+    v7 = bitcast.ptr v5
+    v8 = iadd.ptr v0, v7
+    v9 = load.i8 [v8 + 0] align 1
+    v10 = icmp eq v9, v4
+    brif v10, block4, block3
+block3:
+    v11 = iadd.i64 v5, v3
+    jump block1(v11)
+block4:
+    return v5
+}
+
+; CHECK-LABEL: func f3 "scan_const_data_64"
+; CHECK: load.v128
+; CHECK: ctz.i64
+; CHECK: return
+func f3 "scan_const_data_64" export default c (i64) -> (i64) features 0x3ffff {
+block0(v0: i64):
+    v1 = data_addr d0 + 0
+    v2 = iconst.i64 0
+    v3 = iconst.i64 1
+    v4 = iconst.i8 32
+    jump block1(v2)
+block1(v5: i64):
+    v6 = icmp ult v5, v0
+    brif v6, block2, block4
+block2:
+    v7 = bitcast.ptr v5
+    v8 = iadd.ptr v1, v7
+    v9 = load.i8 [v8 + 0] align 1
+    v10 = icmp eq v9, v4
+    brif v10, block4, block3
+block3:
+    v11 = iadd.i64 v5, v3
+    jump block1(v11)
+block4:
+    return v5
+}

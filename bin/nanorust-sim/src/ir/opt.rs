@@ -2019,7 +2019,7 @@ fn check_specialized_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Vio
     Ok(())
 }
 
-pub const BYTE_SCAN_MODULE: &str = r#"func f0 "scan_quote" export default c (ptr, i64, i64) -> (i64) {
+pub const BYTE_SCAN_MODULE: &str = r#"func f0 "scan_quote" export default c (ptr noalias(64), i64, i64) -> (i64) {
 block0(v0: ptr, v1: i64, v2: i64):
     jump block1(v2)
 block1(v3: i64):

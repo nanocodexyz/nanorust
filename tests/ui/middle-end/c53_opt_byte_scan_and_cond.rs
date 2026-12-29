@@ -20,7 +20,7 @@ root = pathlib.Path(sys.argv[4])
 nir = r"""
 data d0 "rc_table" local default align 8 const bytes "010000000000000082800000000000008a800000000000800080008000000080"
 
-func f0 "deflate_match" export default c (ptr, ptr, i64) -> (i64) features 0x3ffff {
+func f0 "deflate_match" export default c (ptr noalias(256), ptr noalias(256), i64) -> (i64) features 0x3ffff {
 block0(v0: ptr, v1: ptr, v2: i64):
     v3 = iconst.i64 0
     jump block1(v3)
@@ -43,7 +43,7 @@ block5:
     return v4
 }
 
-func f1 "json_scan" export default c (ptr, i64) -> (i64) features 0x3ffff {
+func f1 "json_scan" export default c (ptr noalias(256), i64) -> (i64) features 0x3ffff {
 block0(v0: ptr, v1: i64):
     v2 = iconst.i64 0
     jump block1(v2)
@@ -173,8 +173,8 @@ def func_ir(name):
 
 dm = func_ir("deflate_match")
 js = func_ir("json_scan")
-assert dm.count("load.v128") >= 8 and "ctz.i64" in dm and "4095" in dm, f"deflate_match not 64B ZMM vectorized:\n{dm}"
-assert js.count("load.v128") >= 4 and "ctz.i64" in js and "4095" in js, f"json_scan not 64B ZMM vectorized:\n{js}"
+assert dm.count("load.v128") >= 8 and "ctz.i64" in dm, f"deflate_match not 64B ZMM vectorized:\n{dm}"
+assert js.count("load.v128") >= 4 and "ctz.i64" in js, f"json_scan not 64B ZMM vectorized:\n{js}"
 print("OPT_BYTE_SCAN_ZMM_OK")
 
 rb = func_ir("range_and_bool")

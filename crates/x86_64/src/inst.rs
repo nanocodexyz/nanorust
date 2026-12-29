@@ -1510,6 +1510,34 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    EvexMovXmm {
+        dst: Xmm,
+        src: Xmm,
+    },
+    EvexLoadXmm {
+        dst: Xmm,
+        src: Mem,
+    },
+    EvexStoreXmm {
+        dst: Mem,
+        src: Xmm,
+    },
+    EvexMovqLoad {
+        dst: Xmm,
+        src: Mem,
+    },
+    EvexMovqStore {
+        dst: Mem,
+        src: Xmm,
+    },
+    EvexMovqToXmm {
+        dst: Xmm,
+        src: Gpr,
+    },
+    EvexMovqFromXmm {
+        dst: Gpr,
+        src: Xmm,
+    },
     EvexBroadcastI32x4 {
         dst: Xmm,
         src: Mem,

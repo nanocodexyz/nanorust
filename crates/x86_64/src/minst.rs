@@ -685,6 +685,26 @@ pub enum MInst {
         dst: Reg,
         src: Reg,
     },
+    EvexMovXmm {
+        dst: Reg,
+        src: Reg,
+    },
+    EvexMovqLoad {
+        dst: Reg,
+        src: Amode,
+    },
+    EvexMovqStore {
+        src: Reg,
+        dst: Amode,
+    },
+    EvexMovqToXmm {
+        dst: Reg,
+        src: Reg,
+    },
+    EvexMovqFromXmm {
+        dst: Reg,
+        src: Reg,
+    },
     EvexBroadcastI32x4 {
         dst: Reg,
         src: Amode,
@@ -1159,15 +1179,18 @@ impl MInst {
                 f(b, Use);
             }
             MInst::VexOnesYmm { dst } => f(dst, Def),
-            MInst::EvexLoadZmm { dst, src, .. } | MInst::EvexBroadcastI32x4 { dst, src } => {
+            MInst::EvexLoadZmm { dst, src, .. } | MInst::EvexMovqLoad { dst, src } | MInst::EvexBroadcastI32x4 { dst, src } => {
                 src.visit(f);
                 f(dst, Def);
             }
-            MInst::EvexStoreZmm { src, dst, .. } => {
+            MInst::EvexStoreZmm { src, dst, .. } | MInst::EvexMovqStore { src, dst } => {
                 f(src, Use);
                 dst.visit(f);
             }
             MInst::EvexMovZmm { dst, src }
+            | MInst::EvexMovXmm { dst, src }
+            | MInst::EvexMovqToXmm { dst, src }
+            | MInst::EvexMovqFromXmm { dst, src }
             | MInst::EvexBroadcastQFromGpr { dst, src }
             | MInst::EvexExtractI64x4 { dst, src, .. }
             | MInst::EvexRotateImm { dst, src, .. }
@@ -1386,6 +1409,11 @@ impl MInst {
             | MInst::EvexLoadZmm { .. }
             | MInst::EvexStoreZmm { .. }
             | MInst::EvexMovZmm { .. }
+            | MInst::EvexMovXmm { .. }
+            | MInst::EvexMovqLoad { .. }
+            | MInst::EvexMovqStore { .. }
+            | MInst::EvexMovqToXmm { .. }
+            | MInst::EvexMovqFromXmm { .. }
             | MInst::EvexBroadcastI32x4 { .. }
             | MInst::EvexBroadcastQFromGpr { .. }
             | MInst::EvexExtractI64x4 { .. }
@@ -1638,6 +1666,34 @@ impl MInst {
                 }
                 | MInst::EvexTestMask {
                     width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+        )
+    }
+
+    #[inline]
+    pub fn uses_evex_xmm(&self) -> bool {
+        matches!(
+            *self,
+            MInst::EvexMovXmm { .. }
+                | MInst::EvexMovqLoad { .. }
+                | MInst::EvexMovqStore { .. }
+                | MInst::EvexMovqToXmm { .. }
+                | MInst::EvexMovqFromXmm { .. }
+                | MInst::EvexPackedRR {
+                    width: EvexWidth::W128,
+                    ..
+                }
+                | MInst::EvexRotateImm {
+                    width: EvexWidth::W128,
+                    ..
+                }
+                | MInst::EvexShiftImm {
+                    width: EvexWidth::W128,
+                    ..
+                }
+                | MInst::EvexTernlog {
+                    width: EvexWidth::W128,
                     ..
                 }
         )
@@ -2141,15 +2197,18 @@ impl MachInst for MInst {
                 operands.push(Operand::use_of(b));
             }
             MInst::VexOnesYmm { dst } => operands.push(Operand::def_of(dst)),
-            MInst::EvexLoadZmm { dst, ref src, .. } | MInst::EvexBroadcastI32x4 { dst, ref src } => {
+            MInst::EvexLoadZmm { dst, ref src, .. } | MInst::EvexMovqLoad { dst, ref src } | MInst::EvexBroadcastI32x4 { dst, ref src } => {
                 src.push_operands(operands);
                 operands.push(Operand::def_of(dst));
             }
-            MInst::EvexStoreZmm { src, ref dst, .. } => {
+            MInst::EvexStoreZmm { src, ref dst, .. } | MInst::EvexMovqStore { src, ref dst } => {
                 operands.push(Operand::use_of(src));
                 dst.push_operands(operands);
             }
             MInst::EvexMovZmm { dst, src }
+            | MInst::EvexMovXmm { dst, src }
+            | MInst::EvexMovqToXmm { dst, src }
+            | MInst::EvexMovqFromXmm { dst, src }
             | MInst::EvexBroadcastQFromGpr { dst, src }
             | MInst::EvexExtractI64x4 { dst, src, .. }
             | MInst::EvexRotateImm { dst, src, .. }

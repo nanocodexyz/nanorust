@@ -777,7 +777,7 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 src: xmm(rng),
             },
         },
-        65 => match rng.below(10) {
+        65 => match rng.below(17) {
             0 => Inst::EvexLoadZmm {
                 dst: Xmm::new(rng.below(32) as u8),
                 src: mem(rng),
@@ -790,6 +790,34 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             },
             2 => Inst::EvexMovZmm {
                 dst: Xmm::new(rng.below(32) as u8),
+                src: Xmm::new(rng.below(32) as u8),
+            },
+            10 => Inst::EvexMovXmm {
+                dst: Xmm::new(rng.below(32) as u8),
+                src: Xmm::new(rng.below(32) as u8),
+            },
+            11 => Inst::EvexLoadXmm {
+                dst: Xmm::new(rng.below(32) as u8),
+                src: mem(rng),
+            },
+            12 => Inst::EvexStoreXmm {
+                dst: mem(rng),
+                src: Xmm::new(rng.below(32) as u8),
+            },
+            13 => Inst::EvexMovqLoad {
+                dst: Xmm::new(rng.below(32) as u8),
+                src: mem(rng),
+            },
+            14 => Inst::EvexMovqStore {
+                dst: mem(rng),
+                src: Xmm::new(rng.below(32) as u8),
+            },
+            15 => Inst::EvexMovqToXmm {
+                dst: Xmm::new(rng.below(32) as u8),
+                src: gpr(rng),
+            },
+            16 => Inst::EvexMovqFromXmm {
+                dst: gpr(rng),
                 src: Xmm::new(rng.below(32) as u8),
             },
             3 => Inst::EvexBroadcastI32x4 {

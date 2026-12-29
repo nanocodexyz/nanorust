@@ -1419,6 +1419,233 @@ thread_local! {
     static SROA_RUN_SCRATCH: RefCell<SroaRunScratch> = const { RefCell::new(SroaRunScratch::new()) };
 }
 
+fn eliminate_write_only_slots(body: &mut Body, rpo: &[Block]) -> bool {
+    let slot_count = body.slots.len();
+    if slot_count == 0 {
+        return false;
+    }
+    const UNSET_S: u32 = u32::MAX;
+    const NONE_S: u32 = u32::MAX - 2;
+    const MIXED_S: u32 = u32::MAX - 1;
+    let join = |dst: u32, src: u32| -> u32 {
+        if src == UNSET_S {
+            dst
+        } else if dst == UNSET_S || dst == src {
+            src
+        } else {
+            MIXED_S
+        }
+    };
+    let mut owner: Vec<u32> = vec![NONE_S; body.values.len()];
+    let mut const_off: Vec<Option<i64>> = vec![None; body.values.len()];
+    let entry = body.entry();
+    for &b in rpo {
+        if b != entry {
+            for &p in &body.blocks[b].params {
+                owner[p.index()] = UNSET_S;
+            }
+        }
+    }
+    let mut converged = false;
+    for _ in 0..8 {
+        let mut changed = false;
+        for &b in rpo {
+            for &inst in &body.blocks[b].insts {
+                let data = body.insts[inst];
+                match data {
+                    InstData::StackAddr { slot, offset } => {
+                        let r = body.inst_results(inst)[0].index();
+                        owner[r] = slot.0;
+                        const_off[r] = Some(i64::from(offset));
+                    }
+                    InstData::Binary {
+                        op: BinaryOp::Iadd | BinaryOp::Isub,
+                        args: [x, y],
+                    } => {
+                        let res = body.inst_results(inst)[0];
+                        if matches!(body.value_type(res), Type::Ptr | Type::I64) {
+                            let is_add = matches!(data, InstData::Binary { op: BinaryOp::Iadd, .. });
+                            let (ox, oy) = (owner[x.index()], owner[y.index()]);
+                            let (no, nco) = if ox < NONE_S && oy == NONE_S {
+                                let co = const_off[x.index()].and_then(|o| {
+                                    iconst_of(body, y).and_then(|k| {
+                                        let d = Type::Ptr.sign_extend(k) as i64;
+                                        if is_add { o.checked_add(d) } else { o.checked_sub(d) }
+                                    })
+                                });
+                                (ox, co)
+                            } else if is_add && oy < NONE_S && ox == NONE_S {
+                                let co = const_off[y.index()]
+                                    .and_then(|o| iconst_of(body, x).and_then(|k| o.checked_add(Type::Ptr.sign_extend(k) as i64)));
+                                (oy, co)
+                            } else if ox == NONE_S && oy == NONE_S {
+                                (NONE_S, None)
+                            } else if (ox == UNSET_S && (oy == NONE_S || oy == UNSET_S)) || (is_add && ox == NONE_S && oy == UNSET_S) {
+                                (UNSET_S, None)
+                            } else {
+                                (MIXED_S, None)
+                            };
+                            owner[res.index()] = no;
+                            const_off[res.index()] = nco;
+                        }
+                    }
+                    InstData::Cast {
+                        op: CastOp::Bitcast,
+                        to: Type::Ptr | Type::I64,
+                        arg,
+                    } if matches!(body.value_type(arg), Type::Ptr | Type::I64) => {
+                        let r = body.inst_results(inst)[0].index();
+                        owner[r] = owner[arg.index()];
+                        const_off[r] = const_off[arg.index()];
+                    }
+                    InstData::Select { args: [_, t, f] } => {
+                        let res = body.inst_results(inst)[0];
+                        if matches!(body.value_type(res), Type::Ptr | Type::I64) {
+                            owner[res.index()] = join(owner[t.index()], owner[f.index()]);
+                            const_off[res.index()] = None;
+                        }
+                    }
+                    _ => {}
+                }
+                if data.is_terminator() {
+                    crate::cfg::for_each_successor(body, inst, |call| {
+                        let tb = body.block_call(call).block;
+                        let tparams = &body.blocks[tb].params;
+                        for (&arg, &param) in body.block_call_args(call).iter().zip(tparams) {
+                            if matches!(body.value_type(param), Type::Ptr | Type::I64) {
+                                let next = join(owner[param.index()], owner[arg.index()]);
+                                if owner[param.index()] != next {
+                                    owner[param.index()] = next;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return false;
+    }
+    let mut dead_ok = vec![true; slot_count];
+    let mut has_write = vec![false; slot_count];
+    let mark_bad = |v: Value, owner: &[u32], dead_ok: &mut [bool]| {
+        let o = owner[v.index()];
+        if o < NONE_S {
+            dead_ok[o as usize] = false;
+        } else if o == MIXED_S {
+            dead_ok.fill(false);
+        }
+    };
+    for &b in rpo {
+        for &inst in &body.blocks[b].insts {
+            let data = body.insts[inst];
+            match data {
+                InstData::StackAddr { .. } => {}
+                InstData::Binary {
+                    op: BinaryOp::Iadd | BinaryOp::Isub,
+                    args: [x, y],
+                } => {
+                    let res = body.inst_results(inst)[0];
+                    if !matches!(body.value_type(res), Type::Ptr | Type::I64) || owner[res.index()] == MIXED_S {
+                        mark_bad(x, &owner, &mut dead_ok);
+                        mark_bad(y, &owner, &mut dead_ok);
+                    }
+                }
+                InstData::Cast {
+                    op: CastOp::Bitcast,
+                    to: Type::Ptr | Type::I64,
+                    arg,
+                } if matches!(body.value_type(arg), Type::Ptr | Type::I64) => {}
+                InstData::Select { args: [c, t, f] } => {
+                    mark_bad(c, &owner, &mut dead_ok);
+                    let res = body.inst_results(inst)[0];
+                    if !matches!(body.value_type(res), Type::Ptr | Type::I64) || owner[res.index()] == MIXED_S {
+                        mark_bad(t, &owner, &mut dead_ok);
+                        mark_bad(f, &owner, &mut dead_ok);
+                    }
+                }
+                InstData::Jump { .. } => {}
+                InstData::Brif { cond, .. } => {
+                    mark_bad(cond, &owner, &mut dead_ok);
+                }
+                InstData::Switch { arg, .. } => {
+                    mark_bad(arg, &owner, &mut dead_ok);
+                }
+                InstData::Store {
+                    flags,
+                    offset,
+                    args: [val, addr],
+                } => {
+                    mark_bad(val, &owner, &mut dead_ok);
+                    let o = owner[addr.index()];
+                    if o < NONE_S {
+                        let s = o as usize;
+                        let sz = i64::from(body.slots[nanorust_ir::StackSlot(o)].size);
+                        let bytes = i64::from(body.value_type(val).bytes());
+                        let in_bounds = const_off[addr.index()]
+                            .and_then(|co| co.checked_add(i64::from(offset)))
+                            .is_some_and(|st| st >= 0 && st.checked_add(bytes).is_some_and(|e| e <= sz));
+                        if flags.volatile || !in_bounds {
+                            dead_ok[s] = false;
+                        } else {
+                            has_write[s] = true;
+                        }
+                    } else if o == MIXED_S {
+                        dead_ok.fill(false);
+                    }
+                }
+                InstData::Memset { args: [dst, val, len] } => {
+                    mark_bad(val, &owner, &mut dead_ok);
+                    mark_bad(len, &owner, &mut dead_ok);
+                    let o = owner[dst.index()];
+                    if o < NONE_S {
+                        let s = o as usize;
+                        let sz = u128::from(body.slots[nanorust_ir::StackSlot(o)].size);
+                        let in_bounds = const_off[dst.index()].is_some_and(|co| {
+                            co >= 0 && iconst_of(body, len).is_some_and(|l| (co as u128).checked_add(l).is_some_and(|e| e <= sz))
+                        });
+                        if !in_bounds {
+                            dead_ok[s] = false;
+                        } else {
+                            has_write[s] = true;
+                        }
+                    } else if o == MIXED_S {
+                        dead_ok.fill(false);
+                    }
+                }
+                _ => {
+                    body.for_each_arg(inst, |v| mark_bad(v, &owner, &mut dead_ok));
+                }
+            }
+        }
+    }
+    if !(0..slot_count).any(|s| dead_ok[s] && has_write[s]) {
+        return false;
+    }
+    let mut removed = false;
+    for &b in rpo {
+        body.blocks[b].insts.retain(|&inst| match body.insts[inst] {
+            InstData::Store { args: [_, addr], .. } | InstData::Memset { args: [addr, ..] } => {
+                let o = owner[addr.index()];
+                if o < NONE_S && dead_ok[o as usize] && has_write[o as usize] {
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        });
+    }
+    removed
+}
+
 pub fn run(body: &mut Body) -> bool {
     if body.slots.is_empty() {
         return false;
@@ -1433,6 +1660,7 @@ pub fn run(body: &mut Body) -> bool {
         remove_unreachable(body);
         cfg.rebuild(body);
     }
+    let wo_changed = eliminate_write_only_slots(body, &cfg.rpo);
     SROA_RUN_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
         analyze_into(body, &cfg.rpo, &mut sc.a);
@@ -1525,7 +1753,7 @@ pub fn run(body: &mut Body) -> bool {
             }
         }
         if var_count == 0 || var_count > VARS_MAX {
-            return vec_changed || pre_changed;
+            return vec_changed || pre_changed || wo_changed;
         }
         let mut reanalyze = false;
         if sc.a.has_wide_op {

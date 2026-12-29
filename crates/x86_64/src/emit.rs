@@ -927,6 +927,9 @@ impl Mirrors {
             | MInst::VexOnesYmm { dst: Reg::Physical(d) }
             | MInst::EvexLoadZmm { dst: Reg::Physical(d), .. }
             | MInst::EvexMovZmm { dst: Reg::Physical(d), .. }
+            | MInst::EvexMovXmm { dst: Reg::Physical(d), .. }
+            | MInst::EvexMovqLoad { dst: Reg::Physical(d), .. }
+            | MInst::EvexMovqToXmm { dst: Reg::Physical(d), .. }
             | MInst::EvexBroadcastI32x4 { dst: Reg::Physical(d), .. }
             | MInst::EvexBroadcastQFromGpr { dst: Reg::Physical(d), .. }
             | MInst::EvexExtractI64x4 { dst: Reg::Physical(d), .. }
@@ -1019,6 +1022,9 @@ impl Mirrors {
                 if width == Width::W32 {
                     self.zext32.insert(d);
                 }
+            }
+            MInst::EvexMovqFromXmm { dst: Reg::Physical(d), .. } => {
+                self.forget(d);
             }
             MInst::Pextrw { dst: Reg::Physical(d), .. } | MInst::Movmsk { dst: Reg::Physical(d), .. } => {
                 self.forget(d);
@@ -1464,6 +1470,7 @@ pub struct EmitScratch {
     pub stencil: bool,
     pub fold_spills: bool,
     pub fast: bool,
+    pub xmm_spills: Vec<u8>,
     elide_forwarded: bool,
     mirrors: Mirrors,
     block_liveness: BlockLiveness,
@@ -8533,6 +8540,13 @@ fn inst_preserves_flags(inst: &Inst) -> bool {
             | Inst::EvexLoadZmm { .. }
             | Inst::EvexStoreZmm { .. }
             | Inst::EvexMovZmm { .. }
+            | Inst::EvexMovXmm { .. }
+            | Inst::EvexLoadXmm { .. }
+            | Inst::EvexStoreXmm { .. }
+            | Inst::EvexMovqLoad { .. }
+            | Inst::EvexMovqStore { .. }
+            | Inst::EvexMovqToXmm { .. }
+            | Inst::EvexMovqFromXmm { .. }
             | Inst::EvexBroadcastI32x4 { .. }
             | Inst::EvexBroadcastQFromGpr { .. }
             | Inst::EvexExtractI64x4 { .. }
@@ -8613,6 +8627,7 @@ fn inst_amode_mut(inst: &mut MInst) -> Option<&mut Amode> {
         | MInst::VexPackedRM { src2: src, .. }
         | MInst::VexFmaMem { src2: src, .. }
         | MInst::EvexLoadZmm { src, .. }
+        | MInst::EvexMovqLoad { src, .. }
         | MInst::EvexBroadcastI32x4 { src, .. }
         | MInst::EvexPackedRM { src2: src, .. }
         | MInst::EvexFmaMem { src2: src, .. }
@@ -8627,6 +8642,7 @@ fn inst_amode_mut(inst: &mut MInst) -> Option<&mut Amode> {
         | MInst::VectorStore { dst, .. }
         | MInst::VexStoreDquYmm { dst, .. }
         | MInst::EvexStoreZmm { dst, .. }
+        | MInst::EvexMovqStore { dst, .. }
         | MInst::CmpMemImm { dst, .. }
         | MInst::TestMemImm { dst, .. }
         | MInst::AluMemImm { dst, .. }
@@ -8663,6 +8679,7 @@ fn inst_amode(inst: &MInst) -> Option<&Amode> {
         | MInst::VexPackedRM { src2: src, .. }
         | MInst::VexFmaMem { src2: src, .. }
         | MInst::EvexLoadZmm { src, .. }
+        | MInst::EvexMovqLoad { src, .. }
         | MInst::EvexBroadcastI32x4 { src, .. }
         | MInst::EvexPackedRM { src2: src, .. }
         | MInst::EvexFmaMem { src2: src, .. }
@@ -8677,6 +8694,7 @@ fn inst_amode(inst: &MInst) -> Option<&Amode> {
         | MInst::VectorStore { dst, .. }
         | MInst::VexStoreDquYmm { dst, .. }
         | MInst::EvexStoreZmm { dst, .. }
+        | MInst::EvexMovqStore { dst, .. }
         | MInst::CmpMemImm { dst, .. }
         | MInst::TestMemImm { dst, .. }
         | MInst::AluMemImm { dst, .. }
@@ -8735,6 +8753,7 @@ pub struct Emitter<'a> {
     pub flags_touched: bool,
     pub uses_ymm: bool,
     pub uses_zmm: bool,
+    pub uses_evex_xmm: bool,
     pub xmm_spills: Vec<u8>,
     pub skip_edge_store: Option<(u32, PReg, u32)>,
     pub ymm_dirty: bool,
@@ -9270,11 +9289,11 @@ impl Emitter<'_> {
 
     fn xmm_spill(&self, slot: u32) -> Option<Xmm> {
         let k = *self.xmm_spills.get(slot as usize)?;
-        (k < 16).then(|| preg_xmm(PReg::new(RegClass::Float, k)))
+        (k < 32).then(|| preg_xmm(PReg::new(RegClass::Float, k)))
     }
 
     fn has_xmm_spills(&self) -> bool {
-        self.xmm_spills.iter().any(|&k| k < 16)
+        self.xmm_spills.iter().any(|&k| k < 32)
     }
 
     fn spill_mem_mirrored(&self, slot: u32, offset: u32, mirrors: &Mirrors) -> Mem {
@@ -9298,42 +9317,65 @@ impl Emitter<'_> {
         if class == RegClass::Int {
             match (from, to) {
                 (Location::Slot(slot), Location::Reg(to)) if let Some(x) = self.xmm_spill(slot) => {
-                    self.put(Inst::MovFromXmm {
-                        width: Width::W64,
-                        dst: preg_gpr(to),
-                        src: x,
-                    });
+                    if self.uses_evex_xmm || x.number() >= 16 {
+                        self.put(Inst::EvexMovqFromXmm { dst: preg_gpr(to), src: x });
+                    } else {
+                        self.put(Inst::MovFromXmm {
+                            width: Width::W64,
+                            dst: preg_gpr(to),
+                            src: x,
+                        });
+                    }
                     return;
                 }
                 (Location::Reg(from), Location::Slot(slot)) if let Some(x) = self.xmm_spill(slot) => {
-                    self.put(Inst::MovToXmm {
-                        width: Width::W64,
-                        dst: x,
-                        src: preg_gpr(from),
-                    });
+                    if self.uses_evex_xmm || x.number() >= 16 {
+                        self.put(Inst::EvexMovqToXmm {
+                            dst: x,
+                            src: preg_gpr(from),
+                        });
+                    } else {
+                        self.put(Inst::MovToXmm {
+                            width: Width::W64,
+                            dst: x,
+                            src: preg_gpr(from),
+                        });
+                    }
                     return;
                 }
                 (Location::Slot(from), Location::Slot(to)) => match (self.xmm_spill(from), self.xmm_spill(to)) {
                     (Some(xf), Some(xt)) => {
-                        self.put(Inst::MovapsRR { dst: xt, src: xf });
+                        if self.uses_evex_xmm || xf.number() >= 16 || xt.number() >= 16 {
+                            self.put(Inst::EvexMovXmm { dst: xt, src: xf });
+                        } else {
+                            self.put(Inst::MovapsRR { dst: xt, src: xf });
+                        }
                         return;
                     }
                     (Some(xf), None) => {
                         let dst = self.spill_mem_mirrored(to, 0, mirrors);
-                        self.put(Inst::StoreScalar {
-                            precision: Precision::F64,
-                            dst,
-                            src: xf,
-                        });
+                        if self.uses_evex_xmm || xf.number() >= 16 {
+                            self.put(Inst::EvexMovqStore { dst, src: xf });
+                        } else {
+                            self.put(Inst::StoreScalar {
+                                precision: Precision::F64,
+                                dst,
+                                src: xf,
+                            });
+                        }
                         return;
                     }
                     (None, Some(xt)) => {
                         let src = self.spill_mem_mirrored(from, 0, mirrors);
-                        self.put(Inst::LoadScalar {
-                            precision: Precision::F64,
-                            dst: xt,
-                            src,
-                        });
+                        if self.uses_evex_xmm || xt.number() >= 16 {
+                            self.put(Inst::EvexMovqLoad { dst: xt, src });
+                        } else {
+                            self.put(Inst::LoadScalar {
+                                precision: Precision::F64,
+                                dst: xt,
+                                src,
+                            });
+                        }
                         return;
                     }
                     (None, None) => {}
@@ -9351,16 +9393,15 @@ impl Emitter<'_> {
                         src,
                     }),
                     RegClass::Float => {
+                        let dst = preg_xmm(to);
                         if self.uses_zmm {
-                            self.put(Inst::EvexLoadZmm {
-                                dst: preg_xmm(to),
-                                src,
-                                fp: false,
-                            });
+                            self.put(Inst::EvexLoadZmm { dst, src, fp: false });
                         } else if self.uses_ymm {
-                            self.put(Inst::VexLoadDquYmm { dst: preg_xmm(to), src });
+                            self.put(Inst::VexLoadDquYmm { dst, src });
+                        } else if self.uses_evex_xmm || dst.number() >= 16 {
+                            self.put(Inst::EvexLoadXmm { dst, src });
                         } else {
-                            self.put(Inst::LoadVector { dst: preg_xmm(to), src });
+                            self.put(Inst::LoadVector { dst, src });
                         }
                     }
                 }
@@ -9374,16 +9415,15 @@ impl Emitter<'_> {
                         src: preg_gpr(from),
                     }),
                     RegClass::Float => {
+                        let src = preg_xmm(from);
                         if self.uses_zmm {
-                            self.put(Inst::EvexStoreZmm {
-                                dst,
-                                src: preg_xmm(from),
-                                fp: false,
-                            });
+                            self.put(Inst::EvexStoreZmm { dst, src, fp: false });
                         } else if self.uses_ymm {
-                            self.put(Inst::VexStoreDquYmm { dst, src: preg_xmm(from) });
+                            self.put(Inst::VexStoreDquYmm { dst, src });
+                        } else if self.uses_evex_xmm || src.number() >= 16 {
+                            self.put(Inst::EvexStoreXmm { dst, src });
                         } else {
-                            self.put(Inst::StoreVector { dst, src: preg_xmm(from) });
+                            self.put(Inst::StoreVector { dst, src });
                         }
                     }
                 }
@@ -9568,28 +9608,37 @@ impl Emitter<'_> {
                     if mirrors.as_deref().is_some_and(|m| m.zeroed.contains(to_p)) {
                         return;
                     }
+                    let dst_x = preg_xmm(to_p);
                     if self.uses_zmm {
                         self.put(Inst::EvexPackedRR {
                             op: crate::inst::EvexPackedOp::Vpxord,
                             width: crate::inst::EvexWidth::W512,
-                            dst: preg_xmm(to_p),
-                            src1: preg_xmm(to_p),
-                            src2: preg_xmm(to_p),
+                            dst: dst_x,
+                            src1: dst_x,
+                            src2: dst_x,
                         });
                     } else if self.uses_ymm {
                         self.put(Inst::VexPackedRR {
                             op: crate::inst::VexPackedOp::Vpxor,
                             wide: false,
-                            dst: preg_xmm(to_p),
-                            src1: preg_xmm(to_p),
-                            src2: preg_xmm(to_p),
+                            dst: dst_x,
+                            src1: dst_x,
+                            src2: dst_x,
+                        });
+                    } else if self.uses_evex_xmm || dst_x.number() >= 16 {
+                        self.put(Inst::EvexPackedRR {
+                            op: crate::inst::EvexPackedOp::Vpxord,
+                            width: crate::inst::EvexWidth::W128,
+                            dst: dst_x,
+                            src1: dst_x,
+                            src2: dst_x,
                         });
                     } else {
                         self.put(Inst::Logic {
                             op: LogicOp::Xor,
                             precision: Precision::F32,
-                            dst: preg_xmm(to_p),
-                            src: preg_xmm(to_p),
+                            dst: dst_x,
+                            src: dst_x,
                         });
                     }
                     if let Some(m) = mirrors {
@@ -9893,21 +9942,16 @@ impl Emitter<'_> {
                     src: preg_gpr(from),
                 }),
                 RegClass::Float => {
+                    let dst = preg_xmm(to);
+                    let src = preg_xmm(from);
                     if self.uses_zmm {
-                        self.put(Inst::EvexMovZmm {
-                            dst: preg_xmm(to),
-                            src: preg_xmm(from),
-                        });
+                        self.put(Inst::EvexMovZmm { dst, src });
                     } else if self.uses_ymm {
-                        self.put(Inst::VexMovYmm {
-                            dst: preg_xmm(to),
-                            src: preg_xmm(from),
-                        });
+                        self.put(Inst::VexMovYmm { dst, src });
+                    } else if self.uses_evex_xmm || dst.number() >= 16 || src.number() >= 16 {
+                        self.put(Inst::EvexMovXmm { dst, src });
                     } else {
-                        self.put(Inst::MovapsRR {
-                            dst: preg_xmm(to),
-                            src: preg_xmm(from),
-                        });
+                        self.put(Inst::MovapsRR { dst, src });
                     }
                 }
             },
@@ -9915,11 +9959,15 @@ impl Emitter<'_> {
                 if class == RegClass::Int
                     && let Some(x) = self.xmm_spill(slot)
                 {
-                    self.put(Inst::MovFromXmm {
-                        width: Width::W64,
-                        dst: preg_gpr(to),
-                        src: x,
-                    });
+                    if self.uses_evex_xmm || x.number() >= 16 {
+                        self.put(Inst::EvexMovqFromXmm { dst: preg_gpr(to), src: x });
+                    } else {
+                        self.put(Inst::MovFromXmm {
+                            width: Width::W64,
+                            dst: preg_gpr(to),
+                            src: x,
+                        });
+                    }
                     return;
                 }
                 let src = self.frame.spill_mem(slot);
@@ -9930,16 +9978,15 @@ impl Emitter<'_> {
                         src,
                     }),
                     RegClass::Float => {
+                        let dst = preg_xmm(to);
                         if self.uses_zmm {
-                            self.put(Inst::EvexLoadZmm {
-                                dst: preg_xmm(to),
-                                src,
-                                fp: false,
-                            });
+                            self.put(Inst::EvexLoadZmm { dst, src, fp: false });
                         } else if self.uses_ymm {
-                            self.put(Inst::VexLoadDquYmm { dst: preg_xmm(to), src });
+                            self.put(Inst::VexLoadDquYmm { dst, src });
+                        } else if self.uses_evex_xmm || dst.number() >= 16 {
+                            self.put(Inst::EvexLoadXmm { dst, src });
                         } else {
-                            self.put(Inst::LoadVector { dst: preg_xmm(to), src });
+                            self.put(Inst::LoadVector { dst, src });
                         }
                     }
                 }
@@ -9948,11 +9995,18 @@ impl Emitter<'_> {
                 if class == RegClass::Int
                     && let Some(x) = self.xmm_spill(slot)
                 {
-                    self.put(Inst::MovToXmm {
-                        width: Width::W64,
-                        dst: x,
-                        src: preg_gpr(from),
-                    });
+                    if self.uses_evex_xmm || x.number() >= 16 {
+                        self.put(Inst::EvexMovqToXmm {
+                            dst: x,
+                            src: preg_gpr(from),
+                        });
+                    } else {
+                        self.put(Inst::MovToXmm {
+                            width: Width::W64,
+                            dst: x,
+                            src: preg_gpr(from),
+                        });
+                    }
                     return;
                 }
                 let dst = self.frame.spill_mem(slot);
@@ -9963,16 +10017,15 @@ impl Emitter<'_> {
                         src: preg_gpr(from),
                     }),
                     RegClass::Float => {
+                        let src = preg_xmm(from);
                         if self.uses_zmm {
-                            self.put(Inst::EvexStoreZmm {
-                                dst,
-                                src: preg_xmm(from),
-                                fp: false,
-                            });
+                            self.put(Inst::EvexStoreZmm { dst, src, fp: false });
                         } else if self.uses_ymm {
-                            self.put(Inst::VexStoreDquYmm { dst, src: preg_xmm(from) });
+                            self.put(Inst::VexStoreDquYmm { dst, src });
+                        } else if self.uses_evex_xmm || src.number() >= 16 {
+                            self.put(Inst::EvexStoreXmm { dst, src });
                         } else {
-                            self.put(Inst::StoreVector { dst, src: preg_xmm(from) });
+                            self.put(Inst::StoreVector { dst, src });
                         }
                     }
                 }
@@ -9981,25 +10034,37 @@ impl Emitter<'_> {
                 if class == RegClass::Int {
                     match (self.xmm_spill(from), self.xmm_spill(to)) {
                         (Some(xf), Some(xt)) => {
-                            self.put(Inst::MovapsRR { dst: xt, src: xf });
+                            if self.uses_evex_xmm || xf.number() >= 16 || xt.number() >= 16 {
+                                self.put(Inst::EvexMovXmm { dst: xt, src: xf });
+                            } else {
+                                self.put(Inst::MovapsRR { dst: xt, src: xf });
+                            }
                             return;
                         }
                         (Some(xf), None) => {
                             let dst = self.frame.spill_mem(to);
-                            self.put(Inst::StoreScalar {
-                                precision: Precision::F64,
-                                dst,
-                                src: xf,
-                            });
+                            if self.uses_evex_xmm || xf.number() >= 16 {
+                                self.put(Inst::EvexMovqStore { dst, src: xf });
+                            } else {
+                                self.put(Inst::StoreScalar {
+                                    precision: Precision::F64,
+                                    dst,
+                                    src: xf,
+                                });
+                            }
                             return;
                         }
                         (None, Some(xt)) => {
                             let src = self.frame.spill_mem(from);
-                            self.put(Inst::LoadScalar {
-                                precision: Precision::F64,
-                                dst: xt,
-                                src,
-                            });
+                            if self.uses_evex_xmm || xt.number() >= 16 {
+                                self.put(Inst::EvexMovqLoad { dst: xt, src });
+                            } else {
+                                self.put(Inst::LoadScalar {
+                                    precision: Precision::F64,
+                                    dst: xt,
+                                    src,
+                                });
+                            }
                             return;
                         }
                         (None, None) => {}
@@ -10213,21 +10278,16 @@ impl Emitter<'_> {
                             src: gpr(src),
                         }),
                         RegClass::Float => {
+                            let d = xmm(dst);
+                            let s = xmm(src);
                             if self.uses_zmm {
-                                self.put(Inst::EvexMovZmm {
-                                    dst: xmm(dst),
-                                    src: xmm(src),
-                                });
+                                self.put(Inst::EvexMovZmm { dst: d, src: s });
                             } else if self.uses_ymm {
-                                self.put(Inst::VexMovYmm {
-                                    dst: xmm(dst),
-                                    src: xmm(src),
-                                });
+                                self.put(Inst::VexMovYmm { dst: d, src: s });
+                            } else if self.uses_evex_xmm || d.number() >= 16 || s.number() >= 16 {
+                                self.put(Inst::EvexMovXmm { dst: d, src: s });
                             } else {
-                                self.put(Inst::MovapsRR {
-                                    dst: xmm(dst),
-                                    src: xmm(src),
-                                });
+                                self.put(Inst::MovapsRR { dst: d, src: s });
                             }
                         }
                     }
@@ -11206,6 +11266,29 @@ impl Emitter<'_> {
                 dst: xmm(dst),
                 src: xmm(src),
             }),
+            MInst::EvexMovXmm { dst, src } => {
+                let d = xmm(dst);
+                let s = xmm(src);
+                if d != s {
+                    self.put(Inst::EvexMovXmm { dst: d, src: s });
+                }
+            }
+            MInst::EvexMovqLoad { dst, src } => {
+                let src = self.mem(&src);
+                self.put(Inst::EvexMovqLoad { dst: xmm(dst), src });
+            }
+            MInst::EvexMovqStore { src, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::EvexMovqStore { dst, src: xmm(src) });
+            }
+            MInst::EvexMovqToXmm { dst, src } => self.put(Inst::EvexMovqToXmm {
+                dst: xmm(dst),
+                src: gpr(src),
+            }),
+            MInst::EvexMovqFromXmm { dst, src } => self.put(Inst::EvexMovqFromXmm {
+                dst: gpr(dst),
+                src: xmm(src),
+            }),
             MInst::EvexBroadcastI32x4 { dst, src } => {
                 let src = self.mem(&src);
                 self.put(Inst::EvexBroadcastI32x4 { dst: xmm(dst), src });
@@ -11504,28 +11587,37 @@ impl Emitter<'_> {
                 self.put(Inst::TlsGd { symbol, get_addr });
             }
             MInst::FloatZero { dst } => {
+                let d = xmm(dst);
                 if self.uses_zmm {
                     self.put(Inst::EvexPackedRR {
                         op: crate::inst::EvexPackedOp::Vpxord,
                         width: crate::inst::EvexWidth::W512,
-                        dst: xmm(dst),
-                        src1: xmm(dst),
-                        src2: xmm(dst),
+                        dst: d,
+                        src1: d,
+                        src2: d,
                     });
                 } else if self.uses_ymm {
                     self.put(Inst::VexPackedRR {
                         op: crate::inst::VexPackedOp::Vpxor,
                         wide: false,
-                        dst: xmm(dst),
-                        src1: xmm(dst),
-                        src2: xmm(dst),
+                        dst: d,
+                        src1: d,
+                        src2: d,
+                    });
+                } else if self.uses_evex_xmm || d.number() >= 16 {
+                    self.put(Inst::EvexPackedRR {
+                        op: crate::inst::EvexPackedOp::Vpxord,
+                        width: crate::inst::EvexWidth::W128,
+                        dst: d,
+                        src1: d,
+                        src2: d,
                     });
                 } else {
                     self.put(Inst::Logic {
                         op: LogicOp::Xor,
                         precision: Precision::F32,
-                        dst: xmm(dst),
-                        src: xmm(dst),
+                        dst: d,
+                        src: d,
                     });
                 }
             }
@@ -11701,11 +11793,17 @@ fn block_needs_no_frame(block_idx: usize, func: &MachFunction<MInst>, allocation
     true
 }
 
-fn compute_leaf_xmm_spills(func: &MachFunction<MInst>, allocation: &Allocation, disabled: bool) -> Vec<u8> {
+pub(crate) fn compute_leaf_xmm_spills(
+    func: &MachFunction<MInst>,
+    allocation: &Allocation,
+    disabled: bool,
+    has_avx512: bool,
+) -> (Vec<u8>, bool) {
     if disabled || allocation.spill_slots == 0 || allocation.edits.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let mut used_xmm_mask = 0u16;
+    let max_xmms = if has_avx512 { 32u8 } else { 16u8 };
+    let mut used_xmm_mask = 0u32;
     let mut ops = Vec::new();
     for blk in &func.blocks {
         if blk.insts_end <= blk.insts_start {
@@ -11715,14 +11813,14 @@ fn compute_leaf_xmm_spills(func: &MachFunction<MInst>, allocation: &Allocation, 
         for ii in blk.insts_start..blk.insts_end {
             let inst = &func.insts[ii as usize];
             if !diverges && matches!(inst, MInst::Call { .. } | MInst::TailCall { .. } | MInst::TlsGetAddr { .. }) {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             if inst.uses_ymm() || inst.uses_zmm() {
-                return Vec::new();
+                return (Vec::new(), false);
             }
             for &p in allocation.inst_pregs(ii) {
-                if p.class() == RegClass::Float && p.hardware() < 16 {
-                    used_xmm_mask |= 1u16 << p.hardware();
+                if p.class() == RegClass::Float && p.hardware() < max_xmms {
+                    used_xmm_mask |= 1u32 << p.hardware();
                 }
             }
             ops.clear();
@@ -11730,20 +11828,22 @@ fn compute_leaf_xmm_spills(func: &MachFunction<MInst>, allocation: &Allocation, 
             for op in &ops {
                 if let Reg::Physical(p) = op.reg
                     && p.class() == RegClass::Float
-                    && p.hardware() < 16
+                    && p.hardware() < max_xmms
                 {
-                    used_xmm_mask |= 1u16 << p.hardware();
+                    used_xmm_mask |= 1u32 << p.hardware();
                 }
             }
             for p in inst.clobbers().iter() {
-                if p.class() == RegClass::Float && p.hardware() < 16 {
-                    used_xmm_mask |= 1u16 << p.hardware();
+                if p.class() == RegClass::Float && p.hardware() < max_xmms {
+                    used_xmm_mask |= 1u32 << p.hardware();
                 }
             }
         }
     }
     let n = allocation.spill_slots as usize;
-    let mut eligible = vec![true; n];
+    let mut used_slot = vec![false; n];
+    let mut strict_eligible = vec![true; n];
+    let mut all_int_eligible = vec![true; n];
     let mut freq = vec![0u32; n];
     for edit in &allocation.edits {
         if edit.class == RegClass::Float {
@@ -11752,15 +11852,17 @@ fn compute_leaf_xmm_spills(func: &MachFunction<MInst>, allocation: &Allocation, 
             }
             for loc in [edit.from, edit.to] {
                 if let Location::Reg(p) = loc
-                    && p.hardware() < 16
+                    && p.hardware() < max_xmms
                 {
-                    used_xmm_mask |= 1u16 << p.hardware();
+                    used_xmm_mask |= 1u32 << p.hardware();
                 }
                 if let Location::Slot(s) = loc
                     && is_remat_slot(s).is_none()
                     && (s as usize) < n
                 {
-                    eligible[s as usize] = false;
+                    used_slot[s as usize] = true;
+                    strict_eligible[s as usize] = false;
+                    all_int_eligible[s as usize] = false;
                 }
             }
             continue;
@@ -11770,7 +11872,9 @@ fn compute_leaf_xmm_spills(func: &MachFunction<MInst>, allocation: &Allocation, 
             if let Location::Slot(ts) = edit.to
                 && (ts as usize) < n
             {
-                eligible[ts as usize] = false;
+                used_slot[ts as usize] = true;
+                strict_eligible[ts as usize] = false;
+                all_int_eligible[ts as usize] = false;
             }
             continue;
         }
@@ -11798,32 +11902,47 @@ fn compute_leaf_xmm_spills(func: &MachFunction<MInst>, allocation: &Allocation, 
                 )
             )
         {
-            eligible[s as usize] = false;
-            continue;
+            strict_eligible[s as usize] = false;
         }
         for loc in [edit.from, edit.to] {
             if let Location::Slot(s) = loc
                 && is_remat_slot(s).is_none()
                 && (s as usize) < n
             {
+                used_slot[s as usize] = true;
                 freq[s as usize] = freq[s as usize].saturating_add(1);
             }
         }
     }
-    let free_xmms: Vec<u8> = (0u8..16).filter(|&k| (used_xmm_mask & (1u16 << k)) == 0).take(4).collect();
+    let free_xmms: Vec<u8> = (0u8..max_xmms).filter(|&k| (used_xmm_mask & (1u32 << k)) == 0).collect();
     if free_xmms.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let mut ranked: Vec<(u32, usize)> = (0..n).filter(|&s| eligible[s] && freq[s] > 0).map(|s| (freq[s], s)).collect();
+    let total_used = used_slot.iter().filter(|&&u| u).count();
+    let can_promote_all = total_used > 0 && total_used <= free_xmms.len() && (0..n).all(|s| !used_slot[s] || all_int_eligible[s]);
+    if can_promote_all {
+        let mut ranked: Vec<(u32, usize)> = (0..n).filter(|&s| used_slot[s]).map(|s| (freq[s], s)).collect();
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut map = vec![u8::MAX; n];
+        for (&xk, &(_, s)) in free_xmms.iter().zip(ranked.iter()) {
+            map[s] = xk;
+        }
+        return (map, true);
+    }
+    let cap = if has_avx512 { 16 } else { 8 };
+    let mut ranked: Vec<(u32, usize)> = (0..n)
+        .filter(|&s| strict_eligible[s] && freq[s] > 0)
+        .map(|s| (freq[s], s))
+        .collect();
     if ranked.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut map = vec![u8::MAX; n];
-    for (&xk, &(_, s)) in free_xmms.iter().zip(ranked.iter()) {
+    for (&xk, &(_, s)) in free_xmms.iter().take(cap).zip(ranked.iter()) {
         map[s] = xk;
     }
-    map
+    (map, false)
 }
 
 fn find_shrink_wrap(
@@ -12979,7 +13098,8 @@ pub fn emit_function(
         flags_touched: true,
         uses_ymm: func.insts.iter().any(MInst::uses_ymm),
         uses_zmm: func.insts.iter().any(MInst::uses_zmm),
-        xmm_spills: compute_leaf_xmm_spills(func, allocation, scratch.stencil || scratch.fast),
+        uses_evex_xmm: func.insts.iter().any(MInst::uses_evex_xmm),
+        xmm_spills: std::mem::take(&mut scratch.xmm_spills),
         skip_edge_store: None,
         ymm_dirty: false,
         epilogue_has_vzeroupper: false,

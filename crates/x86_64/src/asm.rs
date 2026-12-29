@@ -713,6 +713,37 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(f, "{name} {m}, zmm{}", src.number())
         }
         Inst::EvexMovZmm { dst, src } => write!(f, "vmovdqa32 zmm{}, zmm{}", dst.number(), src.number()),
+        Inst::EvexMovXmm { dst, src } => write!(f, "vmovdqa64 xmm{}, xmm{}", dst.number(), src.number()),
+        Inst::EvexLoadXmm { dst, src } => {
+            let m = MemText {
+                mem: &src,
+                size: Some("xmmword ptr"),
+            };
+            write!(f, "vmovdqu64 xmm{}, {m}", dst.number())
+        }
+        Inst::EvexStoreXmm { dst, src } => {
+            let m = MemText {
+                mem: &dst,
+                size: Some("xmmword ptr"),
+            };
+            write!(f, "vmovdqu64 {m}, xmm{}", src.number())
+        }
+        Inst::EvexMovqLoad { dst, src } => {
+            let m = MemText {
+                mem: &src,
+                size: Some("qword ptr"),
+            };
+            write!(f, "vmovq xmm{}, {m}", dst.number())
+        }
+        Inst::EvexMovqStore { dst, src } => {
+            let m = MemText {
+                mem: &dst,
+                size: Some("qword ptr"),
+            };
+            write!(f, "vmovq {m}, xmm{}", src.number())
+        }
+        Inst::EvexMovqToXmm { dst, src } => write!(f, "vmovq xmm{}, {}", dst.number(), gpr(src, Width::W64)),
+        Inst::EvexMovqFromXmm { dst, src } => write!(f, "vmovq {}, xmm{}", gpr(dst, Width::W64), src.number()),
         Inst::EvexBroadcastI32x4 { dst, src } => {
             write!(f, "vbroadcasti32x4 zmm{}, {}", dst.number(), vector(&src))
         }
