@@ -238,6 +238,7 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn alloc_import(&mut self, name: &str) -> Option<FuncId> {
+        self.ensure_abort_exit();
         if let Some(&id) = self.ctx.imports.get(name) {
             return Some(id);
         }
@@ -24648,6 +24649,7 @@ impl<'a> Lower<'a> {
                 "unwrap" | "expect"
                     if self.ctx.allow_cold_mono && ((name == "unwrap" && values.len() == 1) || (name == "expect" && values.len() == 2)) =>
                 {
+                    self.ensure_result_niche_for_socket_addr(recv_ty, ok_v, err_v)?;
                     let place = self.spill(values[0].0, recv_ty)?;
                     let ok_bb = self.b.create_block();
                     let err_bb = self.b.create_block();
@@ -24988,6 +24990,29 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(None)
+    }
+
+    fn ensure_abort_exit(&mut self) {
+        if !self.has_sysroot_nrx() || self.world.path_def("crate::main").is_none() {
+            return;
+        }
+        let void_sig = Signature::new(&[], &[]);
+        let abort_fn = self
+            .ctx
+            .get_or_declare_func(self.module, "abort", void_sig.clone(), Linkage::Export, Visibility::Default);
+        if self.module.func(abort_fn).body.is_none() {
+            let exit_sig = Signature::new(&[Type::I32], &[]);
+            let exit_fn = self
+                .ctx
+                .get_or_declare_func(self.module, "_exit", exit_sig, Linkage::Import, Visibility::Default);
+            let mut fb = nanorust_ir::FunctionBuilder::new(&void_sig);
+            let code = fb.iconst(Type::I32, 101);
+            fb.call(exit_fn, &[code], &[]);
+            fb.trap();
+            self.module.funcs[abort_fn].body = Some(fb.finish());
+            self.module.funcs[abort_fn].linkage = Linkage::Export;
+            self.module.funcs[abort_fn].cold = true;
+        }
     }
 
     pub(super) fn emit_panic_msg(&mut self, msg: Option<(V, Ty)>, fallback: &str, expr: u32) -> R<()> {
