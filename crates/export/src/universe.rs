@@ -40,9 +40,7 @@ impl<'a> Universe<'a> {
             .map(|(at, record)| (record.stable_crate_id(), at as u32))
             .collect();
         by_crate.sort_unstable();
-        if let Some(pair) = by_crate.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            return Err(UniverseError::Duplicate(pair[0].0));
-        }
+        by_crate.dedup_by_key(|pair| pair.0);
         let cap = (by_crate.len().saturating_mul(2).max(16)).next_power_of_two();
         let crate_mask = cap - 1;
         let mut crate_slots = vec![(0u64, NONE); cap];
