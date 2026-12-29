@@ -2032,6 +2032,10 @@ fn binding(linkage: Linkage) -> Binding {
     }
 }
 
+fn precompiled_definition_linkage(linkage: Linkage) -> Linkage {
+    if linkage == Linkage::Import { Linkage::Export } else { linkage }
+}
+
 fn visibility(visibility: Visibility) -> nanorust_object::Visibility {
     match visibility {
         Visibility::Default => nanorust_object::Visibility::Default,
@@ -4367,7 +4371,12 @@ fn write_object_with_scratch(
                     && let Some(helper) = precompiled.get(&function.name)
                 {
                     assert!(function.body.is_none(), "precompiled functions are declared without a body");
-                    assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
+                    if helper.linkage == Linkage::Import && helper.code.is_empty() && helper.symbols.is_empty() {
+                        scratch.func_symbols.push(None);
+                        scratch.func_sections.push(None);
+                        continue;
+                    }
+                    let helper_linkage = precompiled_definition_linkage(helper.linkage);
                     let section = match text_section {
                         Some(id) => id,
                         None => {
@@ -4386,7 +4395,7 @@ fn write_object_with_scratch(
                     let symbol = if helper.symbols.is_empty() {
                         let symbol = object.define(
                             &function.name,
-                            binding(helper.linkage),
+                            binding(helper_linkage),
                             SymbolKind::Func,
                             section,
                             offset,
@@ -4398,7 +4407,7 @@ fn write_object_with_scratch(
                         for extra in &helper.symbols {
                             let sym = object.define(
                                 &extra.name,
-                                binding(extra.linkage),
+                                binding(precompiled_definition_linkage(extra.linkage)),
                                 SymbolKind::Func,
                                 section,
                                 offset + extra.offset,
@@ -4610,6 +4619,12 @@ fn write_object_with_scratch(
                     && let Some(helper) = precompiled.get(&function.name)
                 {
                     assert!(function.body.is_none(), "precompiled functions are declared without a body");
+                    if helper.linkage == Linkage::Import && helper.code.is_empty() && helper.symbols.is_empty() {
+                        scratch.func_symbols.push(None);
+                        scratch.func_sections.push(None);
+                        continue;
+                    }
+                    let helper_linkage = precompiled_definition_linkage(helper.linkage);
                     let section = sections.get_prefixed(&mut object, ".text", ".text", &function.name, SectionKind::Text, 16);
                     let offset = if borrow_elf {
                         let sidx = section.index();
@@ -4626,11 +4641,10 @@ fn write_object_with_scratch(
                     } else {
                         object.append(section, &helper.code, 16)
                     };
-                    assert!(helper.linkage != Linkage::Import, "precompiled functions are definitions");
                     let symbol = if helper.symbols.is_empty() {
                         let symbol = object.define(
                             &function.name,
-                            binding(helper.linkage),
+                            binding(helper_linkage),
                             SymbolKind::Func,
                             section,
                             offset,
@@ -4642,7 +4656,7 @@ fn write_object_with_scratch(
                         for extra in &helper.symbols {
                             let sym = object.define(
                                 &extra.name,
-                                binding(extra.linkage),
+                                binding(precompiled_definition_linkage(extra.linkage)),
                                 SymbolKind::Func,
                                 section,
                                 offset + extra.offset,

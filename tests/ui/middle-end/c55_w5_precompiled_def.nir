@@ -1,0 +1,51 @@
+; RUN: env NANORUST_STATS=1 NANORUST_TIER=auto %nanorust-ir codegen x86_64-unknown-linux-gnu "%s" "%t.auto.o" 2>&1 | %FileCheck "%s" --check-prefix=STATS
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o3.o"
+; RUN: %llvm-objdump -t "%t.auto.o" | %FileCheck "%s" --check-prefix=SYMS
+; RUN: rm -rf "%t.dir" && mkdir -p "%t.dir/src"
+; RUN: printf '[package]\nname="c55_w5_precomp"\nversion="0.1.0"\nedition="2021"\n' > "%t.dir/Cargo.toml"
+; RUN: printf 'use core::arch::naked_asm;\n#[cfg(target_arch = "x86_64")]\n#[unsafe(no_mangle)]\n#[unsafe(naked)]\npub unsafe extern "C" fn c55_w5_naked_add1(x: u64) -> u64 { naked_asm!("lea rax, [rdi + 1]", "ret") }\n#[cfg(target_arch = "aarch64")]\n#[unsafe(no_mangle)]\n#[unsafe(naked)]\npub unsafe extern "C" fn c55_w5_naked_add1(x: u64) -> u64 { naked_asm!("add x0, x0, #1", "ret") }\npub fn f1(x: u64) -> u64 { x.wrapping_add(1) }\npub fn f2(x: u64) -> u64 { x.wrapping_add(2) }\npub fn f3(x: u64) -> u64 { x.wrapping_add(3) }\npub fn f4(x: u64) -> u64 { x.wrapping_add(4) }\npub fn f5(x: u64) -> u64 { x.wrapping_add(5) }\npub fn f6(x: u64) -> u64 { x.wrapping_add(6) }\npub fn f7(x: u64) -> u64 { x.wrapping_add(7) }\npub fn f8(x: u64) -> u64 { unsafe { c55_w5_naked_add1(x) } }\n' > "%t.dir/src/lib.rs"
+; RUN: cd "%t.dir" && env PATH=/nonexistent NANORUST_HOME="%t.dir/home1" NANORUST_REMOTE=off NANORUST_LD_STRICT=1 NANORUST_MAX_THREADS=1 %nanorust build -j 1 --target-dir "%t.dir/one"
+; RUN: cd "%t.dir" && env PATH=/nonexistent NANORUST_HOME="%t.dir/home4" NANORUST_REMOTE=off NANORUST_LD_STRICT=1 NANORUST_MAX_THREADS=4 %nanorust build -j 4 --target-dir "%t.dir/four"
+; RUN: cmp "%t.dir/one/native/debug/cache/"c55_w5_precomp-*.o "%t.dir/four/native/debug/cache/"c55_w5_precomp-*.o
+; RUN: %llvm-objdump -t "%t.dir/four/native/debug/cache/"c55_w5_precomp-*.o | %FileCheck "%s" --check-prefix=PRECOMP
+; RUN: cd "%t.dir" && env PATH=/nonexistent NANORUST_HOME="%t.dir/home1r" NANORUST_REMOTE=off NANORUST_LD_STRICT=1 NANORUST_MAX_THREADS=1 %nanorust build --release -j 1 --target-dir "%t.dir/one_rel"
+; RUN: cd "%t.dir" && env PATH=/nonexistent NANORUST_HOME="%t.dir/home4r" NANORUST_REMOTE=off NANORUST_LD_STRICT=1 NANORUST_MAX_THREADS=4 %nanorust build --release -j 4 --target-dir "%t.dir/four_rel"
+; RUN: cmp "%t.dir/one_rel/native/debug/cache/"c55_w5_precomp-*.o "%t.dir/four_rel/native/debug/cache/"c55_w5_precomp-*.o
+
+; STATS: opt=Auto {{.*}} funcs=2 fast_funcs=1 hot_funcs=1 warm_funcs=0
+; SYMS-DAG: *UND*{{.*}}c55_w5_ext_helper
+; SYMS-DAG: g     F .text.c55_w5_fast_caller{{.*}}c55_w5_fast_caller
+; SYMS-DAG: g     F .text.c55_w5_hot_loop{{.*}}c55_w5_hot_loop
+; PRECOMP: g{{.*}}F {{.*}}c55_w5_naked_add1
+
+func f0 "c55_w5_ext_helper" import default c (i64) -> (i64)
+
+func f1 "c55_w5_fast_caller" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = call f0(v0)
+    return v1
+}
+
+func f2 "c55_w5_hot_loop" export default c (i64, i64) -> (i64) {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    jump block1(v2, v0)
+block1(v3: i64, v4: i64):
+    v5 = icmp ult v3, v1
+    brif v5, block2, block3
+block2:
+    v6 = iconst.i64 17
+    v7 = rotl.i64 v4, v6
+    v8 = iconst.i64 11400714819323198485
+    v9 = imul.i64 v3, v8
+    v10 = bxor.i64 v7, v9
+    v11 = iconst.i64 29
+    v12 = ushr.i64 v10, v11
+    v13 = bxor.i64 v10, v12
+    v14 = iconst.i64 1
+    v15 = iadd.i64 v3, v14
+    jump block1(v15, v13)
+block3:
+    v16 = call f0(v4)
+    return v16
+}
