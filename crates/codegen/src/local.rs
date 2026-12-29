@@ -1086,7 +1086,7 @@ impl LocalScratch {
         for preg in bits(self.occupied) {
             let vreg = self.occupant[preg.index()];
             let v = &self.vregs[vreg as usize];
-            let used_here = v.use_blocks.iter().all(|used| *used == NONE || *used == block || *used == next);
+            let used_here = v.use_blocks.iter().all(|used| *used == NONE || *used == next);
             if carried && used_here {
                 continue;
             }

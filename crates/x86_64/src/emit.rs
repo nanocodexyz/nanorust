@@ -940,6 +940,7 @@ impl Mirrors {
             | MInst::EvexShiftImm { dst: Reg::Physical(d), .. }
             | MInst::EvexShuffleImm { dst: Reg::Physical(d), .. }
             | MInst::EvexAlignD { dst: Reg::Physical(d), .. }
+            | MInst::EvexShufpd { dst: Reg::Physical(d), .. }
             | MInst::EvexFma { dst: Reg::Physical(d), .. }
             | MInst::EvexFmaMem { dst: Reg::Physical(d), .. }
             | MInst::EvexTernlog { dst: Reg::Physical(d), .. }
@@ -8557,6 +8558,7 @@ fn inst_preserves_flags(inst: &Inst) -> bool {
             | Inst::EvexShiftImm { .. }
             | Inst::EvexShuffleImm { .. }
             | Inst::EvexAlignD { .. }
+            | Inst::EvexShufpd { .. }
             | Inst::EvexFma { .. }
             | Inst::EvexFmaMem { .. }
             | Inst::EvexTernlogRR { .. }
@@ -11375,6 +11377,19 @@ impl Emitter<'_> {
                 src2,
                 imm,
             } => self.put(Inst::EvexAlignD {
+                width,
+                dst: xmm(dst),
+                src1: xmm(src1),
+                src2: xmm(src2),
+                imm,
+            }),
+            MInst::EvexShufpd {
+                width,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => self.put(Inst::EvexShufpd {
                 width,
                 dst: xmm(dst),
                 src1: xmm(src1),

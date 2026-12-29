@@ -862,7 +862,7 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 imm: rng.below(64) as u8,
             },
         },
-        66 => match rng.below(8) {
+        66 => match rng.below(9) {
             0 => Inst::EvexShiftImm {
                 op: rng.pick(&VEX_SHIFT_IMM_OPS),
                 width: EvexWidth::W512,
@@ -883,6 +883,13 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 src1: xmm(rng),
                 src2: xmm(rng),
                 imm: rng.below(16) as u8,
+            },
+            8 => Inst::EvexShufpd {
+                width: rng.pick(&EVEX_WIDTHS),
+                dst: Xmm::new(rng.below(32) as u8),
+                src1: Xmm::new(rng.below(32) as u8),
+                src2: Xmm::new(rng.below(32) as u8),
+                imm: rng.below(256) as u8,
             },
             3 => Inst::EvexFma {
                 kind: rng.pick(&[

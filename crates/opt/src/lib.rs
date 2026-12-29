@@ -472,7 +472,11 @@ fn early(
         step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
         step(module, body, Pass::Fold, observer, noalias);
     }
-    dirty |= dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+    let dse_changed = dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+    dirty |= dse_changed;
+    if dse_changed && !body.slots.is_empty() && step(module, body, Pass::Sroa, observer, noalias) {
+        step(module, body, Pass::Fold, observer, noalias);
+    }
     dirty |= step(module, body, Pass::Dce, observer, noalias);
     if inline::simplify_invokes(body, resume, nounwind) {
         dirty = true;
@@ -838,10 +842,6 @@ fn late(
                 cyc = has_cycle(body);
             }
             let mut loop_xformed = false;
-            if vecopt::run_with_noalias(body, noalias) {
-                changed = true;
-                loop_changed = true;
-            }
             if cyc && !size_opt {
                 let (v_changed, v_block_unroll) = vecopt::vectorize_loops_with_module(module, func, body, noalias);
                 if v_changed {
@@ -909,9 +909,6 @@ fn late(
                 step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
                 step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                 changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
-                if vecopt::run_with_noalias(body, noalias) {
-                    changed = true;
-                }
                 if !size_opt {
                     step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
                     step_ro(module, body, Pass::Dce, observer, noalias, readonly);
@@ -944,6 +941,10 @@ fn late(
                     step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                     changed = true;
                 }
+            }
+            if vecopt::run_with_noalias(body, noalias) {
+                changed = true;
+                loop_changed = true;
             }
         }
     }

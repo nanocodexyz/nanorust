@@ -6579,40 +6579,65 @@ fn slp_tree_is_profitable(node: &SlpNode) -> bool {
     )
 }
 
-fn slp_tree_has_overlapping_loads(body: &Body, node: &SlpNode, vec_bytes: i64) -> bool {
-    fn gather(body: &Body, node: &SlpNode, out: &mut Vec<SlpAddrKey>) {
-        match node {
-            SlpNode::Load { addr0, offset0, .. } => {
-                if let Some(k) = decompose_slp_addr(body, *addr0, *offset0) {
-                    out.push(k);
-                }
+fn gather_slp_load_keys(body: &Body, node: &SlpNode, out: &mut Vec<SlpAddrKey>) {
+    match node {
+        SlpNode::Load { addr0, offset0, .. } => {
+            if let Some(k) = decompose_slp_addr(body, *addr0, *offset0) {
+                out.push(k);
             }
-            SlpNode::Splat(_) | SlpNode::Const(_) => {}
-            SlpNode::SignOp { arg, .. }
-            | SlpNode::MulSmallConst { arg, .. }
-            | SlpNode::ShiftImm { arg, .. }
-            | SlpNode::RotateImm { arg, .. }
-            | SlpNode::IntUnary { arg, .. } => gather(body, arg, out),
-            SlpNode::BinOp { lhs, rhs, .. } | SlpNode::FMinMax { lhs, rhs, .. } => {
-                gather(body, lhs, out);
-                gather(body, rhs, out);
-            }
-            SlpNode::FcmpSelect {
-                cmp_a,
-                cmp_b,
-                when_true,
-                when_false,
-                ..
-            } => {
-                gather(body, cmp_a, out);
-                gather(body, cmp_b, out);
-                gather(body, when_true, out);
-                gather(body, when_false, out);
+        }
+        SlpNode::Splat(_) | SlpNode::Const(_) => {}
+        SlpNode::SignOp { arg, .. }
+        | SlpNode::MulSmallConst { arg, .. }
+        | SlpNode::ShiftImm { arg, .. }
+        | SlpNode::RotateImm { arg, .. }
+        | SlpNode::IntUnary { arg, .. } => gather_slp_load_keys(body, arg, out),
+        SlpNode::BinOp { lhs, rhs, .. } | SlpNode::FMinMax { lhs, rhs, .. } => {
+            gather_slp_load_keys(body, lhs, out);
+            gather_slp_load_keys(body, rhs, out);
+        }
+        SlpNode::FcmpSelect {
+            cmp_a,
+            cmp_b,
+            when_true,
+            when_false,
+            ..
+        } => {
+            gather_slp_load_keys(body, cmp_a, out);
+            gather_slp_load_keys(body, cmp_b, out);
+            gather_slp_load_keys(body, when_true, out);
+            gather_slp_load_keys(body, when_false, out);
+        }
+    }
+}
+
+fn slp_tree_has_narrow_store_conflict(
+    body: &Body,
+    node: &SlpNode,
+    vec_bytes: i64,
+    body_stores: &[(Inst, SlpAddrKey, i64)],
+    slice: &[SlpStoreEntry],
+) -> bool {
+    let mut keys = Vec::new();
+    gather_slp_load_keys(body, node, &mut keys);
+    for &(sinst, sk, sbytes) in body_stores {
+        if sbytes >= vec_bytes || slice.iter().any(|e| e.inst == sinst) {
+            continue;
+        }
+        for &lk in &keys {
+            if sk.base == lk.base
+                && (sk.index != lk.index || (sk.byte_offset < lk.byte_offset + vec_bytes && lk.byte_offset < sk.byte_offset + sbytes))
+            {
+                return true;
             }
         }
     }
+    false
+}
+
+fn slp_tree_has_overlapping_loads(body: &Body, node: &SlpNode, vec_bytes: i64) -> bool {
     let mut keys = Vec::new();
-    gather(body, node, &mut keys);
+    gather_slp_load_keys(body, node, &mut keys);
     for i in 0..keys.len() {
         for j in (i + 1)..keys.len() {
             let a = keys[i];
@@ -7159,6 +7184,18 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
     let mut layout_buf = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().layout));
     layout_buf.clear();
     layout_buf.extend_from_slice(&body.layout);
+    let mut body_stores: Vec<(Inst, SlpAddrKey, i64)> = Vec::new();
+    for &blk in &layout_buf {
+        for &inst in &body.blocks[blk].insts {
+            if let InstData::Store { flags, offset, args } = body.insts[inst]
+                && !flags.volatile
+                && let Some(k) = decompose_slp_addr(body, args[1], offset)
+            {
+                let ty = body.value_type(body.resolve(args[0]));
+                body_stores.push((inst, k, i64::from(ty.bytes())));
+            }
+        }
+    }
 
     for &block in &layout_buf {
         let block_insts = &body.blocks[block].insts;
@@ -7332,7 +7369,9 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     };
                     if let Some(tree) = match_slp_node(&ctx, &vals[..count], lanes, 0)
                         && slp_tree_is_profitable(&tree)
-                        && (lanes.is_float() || !slp_tree_has_overlapping_loads(body, &tree, vec_bytes))
+                        && (lanes.is_float()
+                            || (!slp_tree_has_overlapping_loads(body, &tree, vec_bytes)
+                                && !slp_tree_has_narrow_store_conflict(body, &tree, vec_bytes, &body_stores, slice)))
                     {
                         for e in slice {
                             claimed_stores.push(e.inst);
@@ -9345,6 +9384,13 @@ fn vectorize_elementwise_loops(body: &mut Body, noalias: &[Option<u32>], target_
             continue;
         };
         if iv_ty == Type::Ptr && iv_step != u128::from(elem_ty.bytes()) {
+            continue;
+        }
+        let iv_init = body.block_call_args(entry_call)[0];
+        let min_trips = u128::from(lanes.count()).max(4) * 2;
+        if let Some(trips) = known_trip_count(body, iv_init, limit, iv_ty, iv_step, is_ne)
+            && trips < min_trips
+        {
             continue;
         }
         let dst_base = match match_vec_addr(

@@ -1693,6 +1693,16 @@ impl Encoder {
                 self.evex_rr(3, 1, false, width.ll(), 0x03, dst.number(), src1.number(), src2.number());
                 self.bytes.push(imm);
             }
+            Inst::EvexShufpd {
+                width,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                self.evex_rr(1, 1, true, width.ll(), 0xc6, dst.number(), src1.number(), src2.number());
+                self.bytes.push(imm);
+            }
             Inst::EvexFma {
                 kind,
                 width,

@@ -268,6 +268,23 @@ fn exact_inplace_unroll(body: &mut Body, cfg: &Cfg) -> bool {
         if lim_k <= init_k || !(lim_k - init_k).is_multiple_of(step) {
             continue;
         }
+        if hdr_params.len() >= 20 && body_len >= 120 {
+            let bitwise_ops = insts[..body_len]
+                .iter()
+                .filter(|&&i| {
+                    matches!(
+                        body.insts[i],
+                        InstData::Binary {
+                            op: BinaryOp::Bxor | BinaryOp::Rotl | BinaryOp::Rotr,
+                            ..
+                        }
+                    )
+                })
+                .count();
+            if bitwise_ops >= 40 {
+                continue;
+            }
+        }
         let trips = (lim_k - init_k) / step;
         let factor = if trips >= 16 && trips.is_multiple_of(8) {
             8

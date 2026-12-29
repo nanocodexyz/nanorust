@@ -1,0 +1,81 @@
+; RUN: %nanorust-ir opt "%s" | %FileCheck "%s"
+
+; CHECK-LABEL: func f0 "c55_w2_bitcast_ishl_fill"
+; CHECK: memset
+; CHECK-NOT: brif
+func f0 "c55_w2_bitcast_ishl_fill" export default c (ptr) -> () {
+block0(v0: ptr):
+    v1 = iconst.i64 0
+    jump block1(v1)
+block1(v2: i64):
+    v3 = iconst.i64 64
+    v4 = icmp ult v2, v3
+    brif v4, block2, block3
+block2:
+    v5 = iconst.i64 3
+    v6 = ishl.i64 v2, v5
+    v7 = bitcast.ptr v6
+    v8 = iadd.ptr v0, v7
+    store v1, [v8 + 0] align 8
+    v9 = iconst.i64 1
+    v10 = iadd.i64 v2, v9
+    jump block1(v10)
+block3:
+    return
+}
+
+; CHECK-LABEL: func f1 "c55_w2_dual_guard_collapse"
+; CHECK: select.i64
+; CHECK: block1(
+; CHECK-NOT: icmp sgt
+; CHECK: return
+func f1 "c55_w2_dual_guard_collapse" export default c (ptr, i64, i64) -> (i64) {
+block0(v0: ptr, v1: i64, v2: i64):
+    v3 = iconst.i64 0
+    v4 = iconst.i64 1
+    v5 = iconst.i64 -1
+    v6 = iconst.i64 1024
+    v7 = icmp ult v1, v6
+    v8 = select.i64 v7, v1, v6
+    jump block1(v2, v3, v3)
+block1(v10: i64, v11: i64, v12: i64):
+    v13 = icmp sgt v10, v3
+    brif v13, block2, block4
+block2:
+    v14 = icmp ult v11, v8
+    brif v14, block3, block4
+block3:
+    v15 = bitcast.ptr v11
+    v16 = iadd.ptr v0, v15
+    v17 = load.i8 [v16 + 0] align 1
+    v20 = iadd.i64 v11, v4
+    v21 = iadd.i64 v10, v5
+    switch v17, [0: block5, 1: block6, 2: block8, 3: block9, 4: block10, 5: block11, 6: block12], block7
+block5:
+    v22 = iadd.i64 v12, v4
+    jump block1(v21, v20, v22)
+block6:
+    v23 = bxor.i64 v12, v20
+    jump block1(v21, v20, v23)
+block8:
+    v24 = iadd.i64 v12, v20
+    jump block1(v21, v20, v24)
+block9:
+    v25 = bxor.i64 v12, v4
+    jump block1(v21, v20, v25)
+block10:
+    v26 = isub.i64 v12, v4
+    jump block1(v21, v20, v26)
+block11:
+    v27 = rotl.i64 v12, v4
+    jump block1(v21, v20, v27)
+block12:
+    v28 = rotr.i64 v12, v4
+    jump block1(v21, v20, v28)
+block7:
+    v18 = zext.i64 v17
+    v19 = iadd.i64 v12, v18
+    jump block1(v21, v20, v19)
+block4:
+    return v12
+}

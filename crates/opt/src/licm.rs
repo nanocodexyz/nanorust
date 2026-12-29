@@ -1535,6 +1535,7 @@ fn round(
                         hoist.dom_nonnull,
                         hoist.dom_derefs,
                     ) || countdown_iv(body, &cfg, lp, in_loop, pre)
+                        || collapse_dual_guard_iv(body, &cfg, lp, in_loop, pre, defined_in)
                         || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
                 {
                     for block in &lp.blocks {
@@ -2470,6 +2471,356 @@ fn forward_loop_loads(
         repl.set(old_val, phi);
     }
     repl.apply(body);
+    true
+}
+
+fn collapse_dual_guard_iv(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block, defined_in: &[u32]) -> bool {
+    let header = lp.header;
+    if body.blocks[header].catch || body.blocks[header].params.len() < 2 {
+        return false;
+    }
+    let Some(pre_term) = body.terminator(pre) else {
+        return false;
+    };
+    if !matches!(body.insts[pre_term], InstData::Jump { .. }) {
+        return false;
+    }
+    let mut pre_call = None;
+    crate::cfg::for_each_successor(body, pre_term, |call| {
+        if body.block_calls[call].block == header {
+            pre_call = Some(call);
+        }
+    });
+    let Some(pre_call) = pre_call else {
+        return false;
+    };
+    let Some(h_term) = body.terminator(header) else {
+        return false;
+    };
+    let InstData::Brif {
+        cond: c1,
+        then_dest: t1,
+        else_dest: e1,
+    } = body.insts[h_term]
+    else {
+        return false;
+    };
+    let h_insts = &body.blocks[header].insts;
+    if !h_insts[..h_insts.len() - 1].iter().all(|&i| crate::util::is_pure(&body.insts[i])) {
+        return false;
+    }
+    let t1_blk = body.block_calls[t1].block;
+    let e1_blk = body.block_calls[e1].block;
+    let (g1_enter_on_true, target_blk, exit_call1, g1_enter_dest) = if in_loop[t1_blk.index()] && !in_loop[e1_blk.index()] {
+        (true, t1_blk, e1, t1)
+    } else if in_loop[e1_blk.index()] && !in_loop[t1_blk.index()] {
+        (false, e1_blk, t1, e1)
+    } else {
+        return false;
+    };
+    let mut single_band_inst: Option<Inst> = None;
+    let mut cond1_val = body.resolve(c1);
+    let mut cond1_on_true = g1_enter_on_true;
+    let cond2_val;
+    let cond2_on_true;
+    let mut inner_term_opt: Option<(Inst, nanorust_ir::BlockCall)> = None;
+    if g1_enter_on_true
+        && let nanorust_ir::ValueDef::Result(bi, 0) = body.values[cond1_val].def
+        && let InstData::Binary {
+            op: nanorust_ir::BinaryOp::Band,
+            args: [ba, bb],
+        } = body.insts[bi]
+        && h_insts.contains(&bi)
+    {
+        single_band_inst = Some(bi);
+        cond1_val = body.resolve(ba);
+        cond1_on_true = true;
+        cond2_val = body.resolve(bb);
+        cond2_on_true = true;
+    } else {
+        let inner_blk = target_blk;
+        if inner_blk == header
+            || !body.blocks[inner_blk].params.is_empty()
+            || !body.block_call_args(g1_enter_dest).is_empty()
+            || cfg.preds(inner_blk) != [header]
+            || body.blocks[inner_blk].catch
+        {
+            return false;
+        }
+        let Some(i_term) = body.terminator(inner_blk) else {
+            return false;
+        };
+        let InstData::Brif {
+            cond: c2,
+            then_dest: t2,
+            else_dest: e2,
+        } = body.insts[i_term]
+        else {
+            return false;
+        };
+        let i_insts = &body.blocks[inner_blk].insts;
+        if !i_insts[..i_insts.len() - 1].iter().all(|&i| crate::util::is_pure(&body.insts[i])) {
+            return false;
+        }
+        let exit_blk = body.block_calls[exit_call1].block;
+        let exit_args1 = body.block_call_args(exit_call1);
+        let t2_blk = body.block_calls[t2].block;
+        let e2_blk = body.block_calls[e2].block;
+        let (g2_on_true, g2_dest) = if in_loop[t2_blk.index()] && e2_blk == exit_blk && body.block_call_args(e2) == exit_args1 {
+            (true, t2)
+        } else if in_loop[e2_blk.index()] && t2_blk == exit_blk && body.block_call_args(t2) == exit_args1 {
+            (false, e2)
+        } else {
+            return false;
+        };
+        cond2_val = body.resolve(c2);
+        cond2_on_true = g2_on_true;
+        inner_term_opt = Some((i_term, g2_dest));
+    }
+    let mut back_calls = Vec::new();
+    for &b in &lp.blocks {
+        let Some(term) = body.terminator(b) else {
+            continue;
+        };
+        crate::cfg::for_each_successor(body, term, |call| {
+            if body.block_calls[call].block == header {
+                back_calls.push(call);
+            }
+        });
+    }
+    if back_calls.is_empty() {
+        return false;
+    }
+    let params = &body.blocks[header].params;
+    let pre_args = body.block_call_args(pre_call);
+    if pre_args.len() != params.len() {
+        return false;
+    }
+    let parse_cmp = |cond_val: Value, enter_on_true: bool| -> Option<(Inst, nanorust_ir::IntCC, [Value; 2])> {
+        let nanorust_ir::ValueDef::Result(ci, 0) = body.values[cond_val].def else {
+            return None;
+        };
+        let InstData::Icmp { cond, args } = body.insts[ci] else {
+            return None;
+        };
+        let eff = if enter_on_true { cond } else { crate::fold::invert_cond(cond) };
+        Some((ci, eff, args))
+    };
+    let (Some((ci1, cc1, args1)), Some((ci2, cc2, args2))) = (parse_cmp(cond1_val, cond1_on_true), parse_cmp(cond2_val, cond2_on_true))
+    else {
+        return false;
+    };
+    let match_fuel = |cc: nanorust_ir::IntCC, args: [Value; 2]| -> Option<usize> {
+        let cand = match cc {
+            nanorust_ir::IntCC::Sgt if iconst_of(body, args[1]) == Some(0) => args[0],
+            nanorust_ir::IntCC::Slt if iconst_of(body, args[0]) == Some(0) => args[1],
+            _ => return None,
+        };
+        if body.value_type(cand) != Type::I64 {
+            return None;
+        }
+        let pi = params.iter().position(|&p| p == cand)?;
+        let is_dec = |v: Value| -> bool {
+            let nanorust_ir::ValueDef::Result(di, 0) = body.values[v].def else {
+                return false;
+            };
+            match body.insts[di] {
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Iadd,
+                    args: [a, b],
+                } => {
+                    let m = u128::from(u64::MAX);
+                    (a == cand && iconst_of(body, b).is_some_and(|k| (k & m) == m))
+                        || (b == cand && iconst_of(body, a).is_some_and(|k| (k & m) == m))
+                }
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Isub,
+                    args: [a, b],
+                } => a == cand && iconst_of(body, b).is_some_and(|k| (k & u128::from(u64::MAX)) == 1),
+                _ => false,
+            }
+        };
+        if !back_calls
+            .iter()
+            .all(|&call| body.block_call_args(call).get(pi).is_some_and(|&a| is_dec(a)))
+        {
+            return None;
+        }
+        Some(pi)
+    };
+    let match_bound = |cc: nanorust_ir::IntCC, args: [Value; 2]| -> Option<(usize, Value, bool)> {
+        let (cand, bound, bound_is_rhs) = match cc {
+            nanorust_ir::IntCC::Ult => (args[0], args[1], true),
+            nanorust_ir::IntCC::Ugt => (args[1], args[0], false),
+            _ => return None,
+        };
+        if body.value_type(cand) != Type::I64 || body.value_type(bound) != Type::I64 {
+            return None;
+        }
+        let pi = params.iter().position(|&p| p == cand)?;
+        if iconst_of(body, pre_args[pi]) != Some(0) {
+            return None;
+        }
+        let b_def = defined_in.get(bound.index()).copied().unwrap_or(u32::MAX);
+        if b_def != u32::MAX && in_loop[b_def as usize] {
+            return None;
+        }
+        let is_inc = |v: Value| -> bool {
+            let nanorust_ir::ValueDef::Result(di, 0) = body.values[v].def else {
+                return false;
+            };
+            match body.insts[di] {
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Iadd,
+                    args: [a, b],
+                } => {
+                    let m = u128::from(u64::MAX);
+                    (a == cand && iconst_of(body, b).is_some_and(|k| (k & m) == 1))
+                        || (b == cand && iconst_of(body, a).is_some_and(|k| (k & m) == 1))
+                }
+                _ => false,
+            }
+        };
+        if !back_calls
+            .iter()
+            .all(|&call| body.block_call_args(call).get(pi).is_some_and(|&a| is_inc(a)))
+        {
+            return None;
+        }
+        Some((pi, bound, bound_is_rhs))
+    };
+    let (fuel_is_first, pi_fuel, fuel_cmp_inst, bound_cmp_inst, bound_val, bound_is_rhs) =
+        if let (Some(pf), Some((_, bv, brhs))) = (match_fuel(cc1, args1), match_bound(cc2, args2)) {
+            (true, pf, ci1, ci2, bv, brhs)
+        } else if let (Some(pf), Some((_, bv, brhs))) = (match_fuel(cc2, args2), match_bound(cc1, args1)) {
+            (false, pf, ci2, ci1, bv, brhs)
+        } else {
+            return false;
+        };
+    let fuel_param = params[pi_fuel];
+    let mut fuel_step_vals = Vec::new();
+    for &call in &back_calls {
+        let step_v = body.block_call_args(call)[pi_fuel];
+        if !fuel_step_vals.contains(&step_v) {
+            fuel_step_vals.push(step_v);
+        }
+    }
+    let mut fuel_step_insts = Vec::new();
+    for &sv in &fuel_step_vals {
+        let nanorust_ir::ValueDef::Result(si, 0) = body.values[sv].def else {
+            return false;
+        };
+        fuel_step_insts.push(si);
+    }
+    for &b in &body.layout {
+        for &inst in &body.blocks[b].insts {
+            let is_cfg_branch = matches!(
+                body.insts[inst],
+                InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. }
+            );
+            if !is_cfg_branch && inst != fuel_cmp_inst && !fuel_step_insts.contains(&inst) {
+                let mut bad = false;
+                body.for_each_arg(inst, |v| {
+                    let rv = body.resolve(v);
+                    if rv == fuel_param || fuel_step_vals.contains(&rv) {
+                        bad = true;
+                    }
+                });
+                if bad {
+                    return false;
+                }
+            }
+            if body.insts[inst].is_terminator() {
+                let mut bad = false;
+                match body.insts[inst] {
+                    InstData::Brif { cond, .. } => {
+                        let rc = body.resolve(cond);
+                        if rc == fuel_param || fuel_step_vals.contains(&rc) {
+                            bad = true;
+                        }
+                    }
+                    InstData::Switch { arg, .. } => {
+                        let ra = body.resolve(arg);
+                        if ra == fuel_param || fuel_step_vals.contains(&ra) {
+                            bad = true;
+                        }
+                    }
+                    _ => {}
+                }
+                crate::cfg::for_each_successor(body, inst, |call| {
+                    let is_back = back_calls.contains(&call);
+                    for (idx, &v) in body.block_call_args(call).iter().enumerate() {
+                        let rv = body.resolve(v);
+                        if rv == fuel_param {
+                            bad = true;
+                        }
+                        if fuel_step_vals.contains(&rv) && !(is_back && idx == pi_fuel) {
+                            bad = true;
+                        }
+                    }
+                });
+                if bad {
+                    return false;
+                }
+            }
+        }
+    }
+    let fuel_init = pre_args[pi_fuel];
+    let term = body.blocks[pre].insts.pop().expect("preheader terminator");
+    let zero_inst = body.append_inst(pre, InstData::Iconst { ty: Type::I64, imm: 0 }, &[Type::I64]);
+    let zero_val = body.inst_results(zero_inst)[0];
+    let pos_inst = body.append_inst(
+        pre,
+        InstData::Icmp {
+            cond: nanorust_ir::IntCC::Sgt,
+            args: [fuel_init, zero_val],
+        },
+        &[Type::I8],
+    );
+    let pos_val = body.inst_results(pos_inst)[0];
+    let clamped_inst = body.append_inst(
+        pre,
+        InstData::Select {
+            args: [pos_val, fuel_init, zero_val],
+        },
+        &[Type::I64],
+    );
+    let clamped_val = body.inst_results(clamped_inst)[0];
+    let lt_inst = body.append_inst(
+        pre,
+        InstData::Icmp {
+            cond: nanorust_ir::IntCC::Ult,
+            args: [clamped_val, bound_val],
+        },
+        &[Type::I8],
+    );
+    let lt_val = body.inst_results(lt_inst)[0];
+    let eff_inst = body.append_inst(
+        pre,
+        InstData::Select {
+            args: [lt_val, clamped_val, bound_val],
+        },
+        &[Type::I64],
+    );
+    let eff_val = body.inst_results(eff_inst)[0];
+    body.blocks[pre].insts.push(term);
+    if let InstData::Icmp { args, .. } = &mut body.insts[bound_cmp_inst] {
+        if bound_is_rhs {
+            args[1] = eff_val;
+        } else {
+            args[0] = eff_val;
+        }
+    }
+    if single_band_inst.is_some() {
+        let bound_cond_val = body.inst_results(bound_cmp_inst)[0];
+        if let InstData::Brif { cond, .. } = &mut body.insts[h_term] {
+            *cond = bound_cond_val;
+        }
+    } else if fuel_is_first {
+        body.insts[h_term] = InstData::Jump { dest: g1_enter_dest };
+    } else if let Some((i_term, g2_dest)) = inner_term_opt {
+        body.insts[i_term] = InstData::Jump { dest: g2_dest };
+    }
     true
 }
 

@@ -105,9 +105,14 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, header: Bl
         _ => return None,
     };
     let blocks = [header, latch];
-    if !outside(&blocks, body, inst_block, bound) || body.value_type(iv) != Type::I64 {
+    if body.value_type(iv) != Type::I64 {
         return None;
     }
+    let bound_const = if outside(&blocks, body, inst_block, bound) {
+        None
+    } else {
+        Some(iconst_of(body, bound)?)
+    };
     let mut store: Option<(Value, Value)> = None;
     let mut store_offset: i32 = 0;
     let mut next: Option<Value> = None;
@@ -160,7 +165,13 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, header: Bl
         } if outside(&blocks, body, inst_block, b) => (b, a),
         _ => return None,
     };
-    let (index, scale) = match def_data(body, scaled) {
+    let scaled_unwrapped = match def_data(body, scaled) {
+        Some(InstData::Cast {
+            op: CastOp::Bitcast, arg, ..
+        }) => arg,
+        _ => scaled,
+    };
+    let (index, scale) = match def_data(body, scaled_unwrapped) {
         Some(InstData::Binary {
             op: BinaryOp::Ishl,
             args: [x, k],
@@ -169,7 +180,7 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, header: Bl
             op: BinaryOp::Imul,
             args: [x, k],
         }) => (x, iconst_of(body, k)?),
-        _ => (scaled, 1),
+        _ => (scaled_unwrapped, 1),
     };
     if scale != u128::from(stride) {
         return None;
@@ -206,7 +217,7 @@ fn find(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, header: Bl
         exit_call,
         pre,
         bound,
-        bound_const: None,
+        bound_const,
         base,
         value,
         stride,
@@ -298,9 +309,13 @@ fn find_single(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, hea
         }
         _ => return None,
     };
-    if bound_const.is_none() && !outside(&blocks, body, inst_block, bound) {
-        return None;
-    }
+    let bound_const = if bound_const.is_some() {
+        bound_const
+    } else if outside(&blocks, body, inst_block, bound) {
+        None
+    } else {
+        Some(iconst_of(body, bound)?)
+    };
     let ty = body.value_type(value);
     let stride = ty.bytes();
     if !ty.is_int()
@@ -321,7 +336,13 @@ fn find_single(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, hea
         } if outside(&blocks, body, inst_block, b) => (b, a),
         _ => return None,
     };
-    let (index, scale) = match def_data(body, scaled) {
+    let scaled_unwrapped = match def_data(body, scaled) {
+        Some(InstData::Cast {
+            op: CastOp::Bitcast, arg, ..
+        }) => arg,
+        _ => scaled,
+    };
+    let (index, scale) = match def_data(body, scaled_unwrapped) {
         Some(InstData::Binary {
             op: BinaryOp::Ishl,
             args: [x, k],
@@ -330,7 +351,7 @@ fn find_single(body: &Body, cfg: &Cfg, inst_block: &IndexSlice<Inst, Block>, hea
             op: BinaryOp::Imul,
             args: [x, k],
         }) => (x, iconst_of(body, k)?),
-        _ => (scaled, 1),
+        _ => (scaled_unwrapped, 1),
     };
     if scale != u128::from(stride) {
         return None;

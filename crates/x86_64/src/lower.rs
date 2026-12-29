@@ -550,6 +550,25 @@ pub struct LowerScratch {
     pub(crate) avx2: crate::lower_avx2::Avx2Plan,
     pub(crate) xmm64_vals: Vec<bool>,
     pub(crate) xmm64_ternlog: Vec<(u32, Value, Value, Value, u8)>,
+    pub(crate) xmm64_pair2: Option<Xmm64Pair2Loop>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Xmm64Pair2Loop {
+    pub(crate) hdr: Block,
+    pub(crate) exit_blk: Block,
+    pub(crate) entry_call: nanorust_ir::BlockCall,
+    pub(crate) back_call: nanorust_ir::BlockCall,
+    pub(crate) is_state_param: Vec<bool>,
+    pub(crate) param_idx_at: [[usize; 5]; 5],
+    pub(crate) prev_col: [usize; 5],
+    pub(crate) next_col: [usize; 5],
+    pub(crate) rot_at: [[u8; 5]; 5],
+    pub(crate) src_rc_for_dst: [[(usize, usize); 5]; 5],
+    pub(crate) out_val_at: [[Value; 5]; 5],
+    pub(crate) iotas: Vec<(usize, usize, Value)>,
+    pub(crate) hdr_packed: [VReg; 15],
+    pub(crate) out_packed: [VReg; 15],
 }
 
 #[derive(Clone, Copy)]
@@ -822,6 +841,7 @@ impl<'a> Lower<'a> {
         lower.build_avx2_plan();
         lower.compute_xmm64_vals();
         lower.assign_block_ids();
+        lower.detect_xmm64_pair2_loop();
         if !body.slots.is_empty() && !stack_addrs.is_empty() {
             for &(inst, slot) in &stack_addrs {
                 let val = body.inst_results(inst)[0];
@@ -2802,7 +2822,7 @@ impl<'a> Lower<'a> {
                     self.s.cold_blocks.insert(self.s.cold_blocks.domain_size() - 1);
                 }
                 arg_regs.clear();
-                self.avx2_push_edge_args(call, &mut arg_regs)?;
+                self.push_block_edge_args(call, &mut arg_regs)?;
                 self.s.func.edge(target, &arg_regs);
                 self.push(MInst::Jmp { target });
                 self.end();
@@ -2893,7 +2913,7 @@ impl<'a> Lower<'a> {
         let is_entry = id == 0;
         let body = self.body;
         if !is_entry && self.uses_machine_params(block) {
-            self.avx2_push_block_params(block, &mut params);
+            self.push_machine_block_params(block, &mut params);
         }
         self.begin(id, &params);
         if self.block_is_cold(block) {
@@ -2910,6 +2930,9 @@ impl<'a> Lower<'a> {
             self.copy_params_in(call)?;
         }
         self.lower_avx2_block_prefix(block)?;
+        if self.s.xmm64_pair2.as_ref().is_some_and(|p| p.exit_blk == block) {
+            self.emit_xmm64_pair2_exit_unpack();
+        }
         if !self.s.sunk_prefix_start.is_empty() {
             let s0 = self.s.sunk_prefix_start[block.index()] as usize;
             let s1 = self.s.sunk_prefix_start[block.index() + 1] as usize;
@@ -2971,10 +2994,70 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let mut early_store_pair: Option<(usize, Inst)> = None;
+        if !self.fast
+            && !self.s.muladd_rows.is_empty()
+            && insts.len() >= 5
+            && matches!(body.insts[insts[insts.len() - 1]], InstData::Return { .. })
+            && let Some(last_carry) = self.s.muladd_rows.last().and_then(|r| r.final_carry_i64)
+            && let last_idx = insts.len() - 2
+            && let InstData::Store {
+                offset: last_off,
+                args: [last_val, last_addr],
+                flags: last_flags,
+            } = body.insts[insts[last_idx]]
+            && !last_flags.volatile
+            && body.resolve(last_val) == body.resolve(last_carry)
+            && self.value_type(last_val) == Type::I64
+        {
+            let base = body.resolve(last_addr);
+            let mut run_start = last_idx;
+            let mut seen_offs: Vec<i32> = vec![last_off];
+            while run_start > 0 {
+                let prev = insts[run_start - 1];
+                if let InstData::Store {
+                    offset: p_off,
+                    args: [p_val, p_addr],
+                    flags: p_flags,
+                } = body.insts[prev]
+                    && !p_flags.volatile
+                    && body.resolve(p_addr) == base
+                    && self.value_type(p_val) == Type::I64
+                    && self.rmw_store_of(prev).is_none()
+                    && self.coalesced_store_of(prev).is_none()
+                    && self.coalesced_zero_fill_of(prev).is_none()
+                    && seen_offs
+                        .iter()
+                        .all(|&o| i64::from(p_off) + 8 <= i64::from(o) || i64::from(o) + 8 <= i64::from(p_off))
+                {
+                    seen_offs.push(p_off);
+                    run_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if last_idx - run_start >= 3
+                && self.rmw_store_of(insts[last_idx]).is_none()
+                && self.coalesced_store_of(insts[last_idx]).is_none()
+            {
+                early_store_pair = Some((run_start, insts[last_idx]));
+            }
+        }
         let mut deferred_select: Option<Inst> = None;
         for (index, inst) in insts.iter().enumerate() {
             if !self.s.sunk_to_block.is_empty() && self.s.sunk_to_block[inst.index()] != BLOCK_NONE {
                 continue;
+            }
+            if let Some((start_idx, carry_store)) = early_store_pair {
+                if *inst == carry_store {
+                    continue;
+                }
+                if index == start_idx {
+                    self.inst_index = index;
+                    self.next_inst = Some(*inst);
+                    self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
+                    self.lower_inst(carry_store)?;
+                }
             }
             if let Some(prev_sel) = deferred_select.take() {
                 self.inst_index = index;
@@ -3007,6 +3090,9 @@ impl<'a> Lower<'a> {
             self.next_inst = insts.get(index + 1).copied();
             self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
             if index + 1 == insts.len() {
+                if self.s.xmm64_pair2.as_ref().is_some_and(|p| p.hdr == block) {
+                    self.emit_xmm64_pair2_body()?;
+                }
                 self.sunk_order(&mut sunk);
                 if matches!(body.insts[*inst], InstData::Brif { .. }) {
                     for &deferred in &sunk {
@@ -3504,6 +3590,946 @@ impl<'a> Lower<'a> {
         }
         if live_hdr_params >= 16 {
             self.s.xmm64_vals = xmm64;
+        }
+    }
+
+    fn detect_xmm64_pair2_loop(&mut self) {
+        self.s.xmm64_pair2 = None;
+        if self.fast || !has_avx512(self.features) || self.s.xmm64_vals.is_empty() {
+            return;
+        }
+        let body = self.body;
+        for &hdr in &body.layout {
+            if body.blocks[hdr].catch || self.s.incoming[hdr] != 2 {
+                continue;
+            }
+            let h_insts = &body.blocks[hdr].insts;
+            let Some(&term) = h_insts.last() else {
+                continue;
+            };
+            let InstData::Brif { then_dest, else_dest, .. } = body.insts[term] else {
+                continue;
+            };
+            let t_blk = body.block_call(then_dest).block;
+            let e_blk = body.block_call(else_dest).block;
+            let (back_call, exit_call, exit_blk) = if t_blk == hdr && e_blk != hdr {
+                (then_dest, else_dest, e_blk)
+            } else if e_blk == hdr && t_blk != hdr {
+                (else_dest, then_dest, t_blk)
+            } else {
+                continue;
+            };
+            let layout_pos = |blk: Block| body.layout.iter().position(|&b| b == blk);
+            if self.s.incoming[exit_blk] != 1
+                || !body.blocks[exit_blk].params.is_empty()
+                || !body.list(body.block_call(exit_call).args).is_empty()
+                || layout_pos(hdr) >= layout_pos(exit_blk)
+            {
+                continue;
+            }
+            let mut entry_call_opt = None;
+            let mut entry_blk_opt = None;
+            for &b in &body.layout {
+                if b == hdr {
+                    continue;
+                }
+                if let Some(&t) = body.blocks[b].insts.last() {
+                    body.for_each_successor(t, |call_id| {
+                        if body.block_call(call_id).block == hdr {
+                            entry_call_opt = Some(call_id);
+                            entry_blk_opt = Some(b);
+                        }
+                    });
+                }
+            }
+            let (Some(entry_call), Some(entry_blk)) = (entry_call_opt, entry_blk_opt) else {
+                continue;
+            };
+            if layout_pos(entry_blk) >= layout_pos(hdr) {
+                continue;
+            }
+            let hdr_params = &body.blocks[hdr].params;
+            let back_args = body.list(body.block_call(back_call).args);
+            let entry_args = body.list(body.block_call(entry_call).args);
+            if back_args.len() != hdr_params.len() || entry_args.len() != hdr_params.len() {
+                continue;
+            }
+            let mut is_state_param = vec![false; hdr_params.len()];
+            let mut p_indices = Vec::new();
+            let mut p_vals = Vec::new();
+            for (idx, &p) in hdr_params.iter().enumerate() {
+                let rp = body.resolve(p);
+                if self.is_xmm64(rp) {
+                    is_state_param[idx] = true;
+                    p_indices.push(idx);
+                    p_vals.push(rp);
+                }
+            }
+            if p_vals.len() != 25 || hdr_params.len() == 25 {
+                continue;
+            }
+            let param_slot = |v: Value| -> Option<usize> {
+                let rv = body.resolve(v);
+                p_vals.iter().position(|&p| p == rv)
+            };
+            let body_insts = &h_insts[..h_insts.len() - 1];
+            let mut in_hdr = vec![false; body.insts.len()];
+            for &i in body_insts {
+                in_hdr[i.index()] = true;
+            }
+            let mut xor_mask: Vec<Option<(u32, Vec<Inst>)>> = vec![None; body.values.len()];
+            for (k, &pv) in p_vals.iter().enumerate() {
+                xor_mask[pv.index()] = Some((1u32 << k, Vec::new()));
+            }
+            let mut col_cands: Vec<(Value, u32, Vec<Inst>)> = Vec::new();
+            for &inst in body_insts {
+                if let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Bxor,
+                    args: [a, b],
+                } = body.insts[inst]
+                {
+                    let res = body.resolve(body.inst_results(inst)[0]);
+                    if !self.is_xmm64(res) {
+                        continue;
+                    }
+                    let ra = body.resolve(a);
+                    let rb = body.resolve(b);
+                    if let (Some((ma, ia)), Some((mb, ib))) = (&xor_mask[ra.index()], &xor_mask[rb.index()])
+                        && (ma & mb) == 0
+                    {
+                        let a_ok = ma.count_ones() == 1 || self.use_count(ra) == 1;
+                        let b_ok = mb.count_ones() == 1 || self.use_count(rb) == 1;
+                        if a_ok && b_ok {
+                            let m = ma | mb;
+                            let mut v = Vec::with_capacity(ia.len() + ib.len() + 1);
+                            v.extend_from_slice(ia);
+                            v.extend_from_slice(ib);
+                            v.push(inst);
+                            if m.count_ones() == 5 {
+                                col_cands.push((res, m, v));
+                            } else if m.count_ones() < 5 {
+                                xor_mask[res.index()] = Some((m, v));
+                            }
+                        }
+                    }
+                }
+            }
+            if col_cands.len() != 5 {
+                continue;
+            }
+            let mut union_mask = 0u32;
+            let mut col_ok = true;
+            for &(_, m, _) in &col_cands {
+                if (union_mask & m) != 0 {
+                    col_ok = false;
+                    break;
+                }
+                union_mask |= m;
+            }
+            if !col_ok || union_mask != ((1u32 << 25) - 1) {
+                continue;
+            }
+            let mut absorbed: Vec<Inst> = Vec::new();
+            let mut col_of_param = [usize::MAX; 25];
+            let mut c_vals = [p_vals[0]; 5];
+            for (c_idx, (cv, m, insts_used)) in col_cands.into_iter().enumerate() {
+                c_vals[c_idx] = cv;
+                absorbed.extend_from_slice(&insts_used);
+                for (k, slot) in col_of_param.iter_mut().enumerate() {
+                    if (m & (1u32 << k)) != 0 {
+                        *slot = c_idx;
+                    }
+                }
+            }
+            let mut rot1_of_c: [Option<(Value, Inst)>; 5] = [None; 5];
+            for &inst in body_insts {
+                let (src, is_rot1) = match body.insts[inst] {
+                    InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Rotl,
+                        args: [s, amt],
+                    } => (s, self.const_of(amt).is_some_and(|k| (k & 63) == 1)),
+                    InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Rotr,
+                        args: [s, amt],
+                    } => (s, self.const_of(amt).is_some_and(|k| (k & 63) == 63)),
+                    _ => continue,
+                };
+                if !is_rot1 {
+                    continue;
+                }
+                let rs = body.resolve(src);
+                if let Some(ci) = c_vals.iter().position(|&cv| cv == rs) {
+                    let rv = body.resolve(body.inst_results(inst)[0]);
+                    rot1_of_c[ci] = Some((rv, inst));
+                }
+            }
+            if rot1_of_c.iter().any(|x| x.is_none()) {
+                continue;
+            }
+            let mut d_cands: Vec<(Value, Inst, usize, usize)> = Vec::new();
+            for &inst in body_insts {
+                if let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Bxor,
+                    args: [a, b],
+                } = body.insts[inst]
+                {
+                    let ra = body.resolve(a);
+                    let rb = body.resolve(b);
+                    let mut pair = None;
+                    for (ca, cb) in [(ra, rb), (rb, ra)] {
+                        if let Some(prev) = c_vals.iter().position(|&cv| cv == ca)
+                            && let Some(next) = rot1_of_c.iter().position(|r| r.is_some_and(|(rv, _)| rv == cb))
+                            && prev != next
+                        {
+                            pair = Some((prev, next));
+                            break;
+                        }
+                    }
+                    if let Some((prev, next)) = pair {
+                        let dv = body.resolve(body.inst_results(inst)[0]);
+                        d_cands.push((dv, inst, prev, next));
+                    }
+                }
+            }
+            for &r in &rot1_of_c {
+                if let Some((_, ri)) = r {
+                    absorbed.push(ri);
+                }
+            }
+            let mut theta_val: [Option<Value>; 25] = [None; 25];
+            let mut prev_col = [usize::MAX; 5];
+            let mut next_col = [usize::MAX; 5];
+            let mut d_used_col: [Option<(Value, Inst)>; 5] = [None; 5];
+            let mut theta_ok = true;
+            for &inst in body_insts {
+                if let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Bxor,
+                    args: [a, b],
+                } = body.insts[inst]
+                {
+                    let ra = body.resolve(a);
+                    let rb = body.resolve(b);
+                    for (cand_p, cand_d) in [(ra, rb), (rb, ra)] {
+                        if let Some(k) = param_slot(cand_p)
+                            && let Some(&(dv, di, prev, next)) = d_cands.iter().find(|&&(dv, _, _, _)| dv == cand_d)
+                        {
+                            let col = col_of_param[k];
+                            if let Some((ex_dv, _)) = d_used_col[col] {
+                                if ex_dv != dv {
+                                    theta_ok = false;
+                                }
+                            } else {
+                                d_used_col[col] = Some((dv, di));
+                                prev_col[col] = prev;
+                                next_col[col] = next;
+                            }
+                            if theta_val[k].is_some() {
+                                theta_ok = false;
+                            }
+                            theta_val[k] = Some(body.resolve(body.inst_results(inst)[0]));
+                            absorbed.push(inst);
+                            break;
+                        }
+                    }
+                }
+            }
+            if !theta_ok || theta_val.iter().any(|x| x.is_none()) || d_used_col.iter().any(|x| x.is_none()) {
+                continue;
+            }
+            for (_, di) in d_used_col.iter().flatten() {
+                absorbed.push(*di);
+            }
+            let mut b_val = [p_vals[0]; 25];
+            let mut rot_l = [0u8; 25];
+            for k in 0..25 {
+                let tv = theta_val[k].unwrap();
+                b_val[k] = tv;
+                if self.use_count(tv) == 1 {
+                    for &inst in body_insts {
+                        match body.insts[inst] {
+                            InstData::Binary {
+                                op: nanorust_ir::BinaryOp::Rotl,
+                                args: [s, amt],
+                            } if body.resolve(s) == tv => {
+                                if let Some(c) = self.const_of(amt) {
+                                    rot_l[k] = (c as u8) & 63;
+                                    b_val[k] = body.resolve(body.inst_results(inst)[0]);
+                                    absorbed.push(inst);
+                                }
+                                break;
+                            }
+                            InstData::Binary {
+                                op: nanorust_ir::BinaryOp::Rotr,
+                                args: [s, amt],
+                            } if body.resolve(s) == tv => {
+                                if let Some(c) = self.const_of(amt) {
+                                    let r = (c as u8) & 63;
+                                    rot_l[k] = (64 - r) & 63;
+                                    b_val[k] = body.resolve(body.inst_results(inst)[0]);
+                                    absorbed.push(inst);
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let b_slot = |v: Value| -> Option<usize> {
+                let rv = body.resolve(v);
+                b_val.iter().position(|&bv| bv == rv)
+            };
+            type ChiSlot = (Value, Inst, Inst, Inst, usize, usize);
+            let mut chi_info: [Option<ChiSlot>; 25] = [None; 25];
+            for &inst in body_insts {
+                let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Bxor,
+                    args: [x0, x1],
+                } = body.insts[inst]
+                else {
+                    continue;
+                };
+                for (other, cand) in [(x0, x1), (x1, x0)] {
+                    let Some(k0) = b_slot(other) else {
+                        continue;
+                    };
+                    let rc = body.resolve(cand);
+                    if self.use_count(rc) != 1 {
+                        continue;
+                    }
+                    let ValueDef::Result(band_inst, 0) = body.values[rc].def else {
+                        continue;
+                    };
+                    if !in_hdr[band_inst.index()] {
+                        continue;
+                    }
+                    let InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Band,
+                        args: [ba, bb],
+                    } = body.insts[band_inst]
+                    else {
+                        continue;
+                    };
+                    for (nc, c_arg) in [(ba, bb), (bb, ba)] {
+                        let Some(k2) = b_slot(c_arg) else {
+                            continue;
+                        };
+                        let rn = body.resolve(nc);
+                        if self.use_count(rn) != 1 {
+                            continue;
+                        }
+                        let ValueDef::Result(bnot_inst, 0) = body.values[rn].def else {
+                            continue;
+                        };
+                        if !in_hdr[bnot_inst.index()] {
+                            continue;
+                        }
+                        if let InstData::Unary {
+                            op: nanorust_ir::UnaryOp::Bnot,
+                            arg: b_arg,
+                        } = body.insts[bnot_inst]
+                            && let Some(k1) = b_slot(b_arg)
+                        {
+                            let cv = body.resolve(body.inst_results(inst)[0]);
+                            chi_info[k0] = Some((cv, inst, band_inst, bnot_inst, k1, k2));
+                            break;
+                        }
+                    }
+                    if chi_info[k0].is_some() {
+                        break;
+                    }
+                }
+            }
+            if chi_info.iter().any(|x| x.is_none()) {
+                continue;
+            }
+            let mut visited_chi = [false; 25];
+            let mut rings: Vec<[usize; 5]> = Vec::new();
+            let mut rings_ok = true;
+            for start in 0..25 {
+                if visited_chi[start] {
+                    continue;
+                }
+                let mut ring = [0usize; 5];
+                let mut cur = start;
+                for slot in &mut ring {
+                    if visited_chi[cur] {
+                        rings_ok = false;
+                        break;
+                    }
+                    visited_chi[cur] = true;
+                    *slot = cur;
+                    let (_, _, _, _, k1, k2) = chi_info[cur].unwrap();
+                    let (_, _, _, _, k1_next, _) = chi_info[k1].unwrap();
+                    if k2 != k1_next {
+                        rings_ok = false;
+                        break;
+                    }
+                    cur = k1;
+                }
+                if !rings_ok || cur != start {
+                    rings_ok = false;
+                    break;
+                }
+                rings.push(ring);
+            }
+            if !rings_ok || rings.len() != 5 {
+                continue;
+            }
+            for ci in &chi_info {
+                let (_, i0, i1, i2, _, _) = ci.unwrap();
+                absorbed.push(i0);
+                absorbed.push(i1);
+                absorbed.push(i2);
+            }
+            let mut dest_param_of_chi = [usize::MAX; 25];
+            let mut iotas_by_dest: Vec<(usize, Value, Inst)> = Vec::new();
+            let mut back_ok = true;
+            for dest_k in 0..25 {
+                let bv = body.resolve(back_args[p_indices[dest_k]]);
+                if let Some(src_k) = chi_info.iter().position(|c| c.unwrap().0 == bv) {
+                    if dest_param_of_chi[src_k] != usize::MAX {
+                        back_ok = false;
+                        break;
+                    }
+                    dest_param_of_chi[src_k] = dest_k;
+                } else if let ValueDef::Result(bi, 0) = body.values[bv].def
+                    && in_hdr[bi.index()]
+                    && let InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Bxor,
+                        args: [xa, xb],
+                    } = body.insts[bi]
+                {
+                    let rxa = body.resolve(xa);
+                    let rxb = body.resolve(xb);
+                    let found = if let Some(src_k) = chi_info.iter().position(|c| c.unwrap().0 == rxa) {
+                        Some((src_k, rxb))
+                    } else {
+                        chi_info.iter().position(|c| c.unwrap().0 == rxb).map(|src_k| (src_k, rxa))
+                    };
+                    if let Some((src_k, rc_val)) = found
+                        && self.use_count(chi_info[src_k].unwrap().0) == 1
+                        && dest_param_of_chi[src_k] == usize::MAX
+                        && !p_vals.contains(&rc_val)
+                    {
+                        dest_param_of_chi[src_k] = dest_k;
+                        iotas_by_dest.push((dest_k, rc_val, bi));
+                    } else {
+                        back_ok = false;
+                        break;
+                    }
+                } else {
+                    back_ok = false;
+                    break;
+                }
+            }
+            if !back_ok || dest_param_of_chi.contains(&usize::MAX) {
+                continue;
+            }
+            for &(_, _, bi) in &iotas_by_dest {
+                absorbed.push(bi);
+            }
+            let mut ring_ordered = [[0usize; 5]; 5];
+            let mut param_at = [[0usize; 5]; 5];
+            let mut grid_ok = true;
+            for (r, ring) in rings.iter().enumerate() {
+                let mut shift = None;
+                for s in 0..5 {
+                    let dk = dest_param_of_chi[ring[s]];
+                    if col_of_param[dk] == 0 {
+                        shift = Some(s);
+                        break;
+                    }
+                }
+                let Some(s0) = shift else {
+                    grid_ok = false;
+                    break;
+                };
+                for c in 0..5 {
+                    let src_k = ring[(s0 + c) % 5];
+                    let dk = dest_param_of_chi[src_k];
+                    if col_of_param[dk] != c {
+                        grid_ok = false;
+                        break;
+                    }
+                    ring_ordered[r][c] = src_k;
+                    param_at[r][c] = dk;
+                }
+                if !grid_ok {
+                    break;
+                }
+            }
+            if !grid_ok {
+                continue;
+            }
+            let mut rc_of_param = [(0usize, 0usize); 25];
+            for (r, row) in param_at.iter().enumerate() {
+                for (c, &dk) in row.iter().enumerate() {
+                    rc_of_param[dk] = (r, c);
+                }
+            }
+            let mut rot_at = [[0u8; 5]; 5];
+            let mut src_rc_for_dst = [[(0usize, 0usize); 5]; 5];
+            let mut param_idx_at = [[0usize; 5]; 5];
+            let mut out_val_at = [[p_vals[0]; 5]; 5];
+            for r in 0..5 {
+                for c in 0..5 {
+                    let dk = param_at[r][c];
+                    param_idx_at[r][c] = p_indices[dk];
+                    rot_at[r][c] = rot_l[dk];
+                    src_rc_for_dst[r][c] = rc_of_param[ring_ordered[r][c]];
+                    out_val_at[r][c] = body.resolve(back_args[p_indices[dk]]);
+                }
+            }
+            let mut is_absorbed = vec![false; body.insts.len()];
+            for &ai in &absorbed {
+                is_absorbed[ai.index()] = true;
+            }
+            let mut is_out_val = vec![false; body.values.len()];
+            for row in &out_val_at {
+                for &ov in row {
+                    is_out_val[ov.index()] = true;
+                }
+            }
+            let mut is_absorbed_val = vec![false; body.values.len()];
+            for &pv in &p_vals {
+                is_absorbed_val[pv.index()] = true;
+            }
+            for &ai in &absorbed {
+                for &rv in body.inst_results(ai) {
+                    is_absorbed_val[body.resolve(rv).index()] = true;
+                }
+            }
+            let mut sound = true;
+            for &(_, rc_val, _) in &iotas_by_dest {
+                if is_absorbed_val[rc_val.index()] || !self.is_xmm64(rc_val) {
+                    sound = false;
+                    break;
+                }
+            }
+            if sound {
+                for &blk in &body.layout {
+                    for &inst in &body.blocks[blk].insts {
+                        if is_absorbed[inst.index()] {
+                            continue;
+                        }
+                        if blk == hdr && inst == term {
+                            if let InstData::Brif { cond, .. } = body.insts[inst]
+                                && is_absorbed_val[body.resolve(cond).index()]
+                            {
+                                sound = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        body.for_each_arg(inst, |v| {
+                            let rv = body.resolve(v);
+                            if is_absorbed_val[rv.index()] && !(blk == exit_blk && is_out_val[rv.index()]) {
+                                sound = false;
+                            }
+                        });
+                        if !sound {
+                            break;
+                        }
+                    }
+                    if !sound {
+                        break;
+                    }
+                }
+            }
+            if !sound {
+                continue;
+            }
+            for &ai in &absorbed {
+                self.s.inst_flags[ai] |= INST_ABSORBED;
+            }
+            let mut iotas = Vec::with_capacity(iotas_by_dest.len());
+            for (dk, rc_val, _) in iotas_by_dest {
+                let (r, c) = rc_of_param[dk];
+                iotas.push((r, c, rc_val));
+            }
+            let mut hdr_packed = [VReg::new(0); 15];
+            let mut out_packed = [VReg::new(0); 15];
+            for i in 0..15 {
+                hdr_packed[i] = self.float();
+                out_packed[i] = self.float();
+            }
+            self.s.xmm64_pair2 = Some(Xmm64Pair2Loop {
+                hdr,
+                exit_blk,
+                entry_call,
+                back_call,
+                is_state_param,
+                param_idx_at,
+                prev_col,
+                next_col,
+                rot_at,
+                src_rc_for_dst,
+                out_val_at,
+                iotas,
+                hdr_packed,
+                out_packed,
+            });
+            return;
+        }
+    }
+
+    fn push_machine_block_params(&mut self, block: Block, out: &mut Vec<VReg>) {
+        if let Some(p2) = self.s.xmm64_pair2.as_ref().filter(|p| p.hdr == block).cloned() {
+            let params = self.body.block_params(block);
+            for (idx, &param) in params.iter().enumerate() {
+                if !p2.is_state_param[idx] {
+                    let vals = self.result_vals(param);
+                    vals.push_into(out);
+                }
+            }
+            out.extend_from_slice(&p2.hdr_packed);
+            return;
+        }
+        self.avx2_push_block_params(block, out);
+    }
+
+    fn push_block_edge_args(&mut self, call: nanorust_ir::BlockCall, out: &mut Vec<VReg>) -> Lowered<()> {
+        let target = self.body.block_call(call).block;
+        if let Some(p2) = self.s.xmm64_pair2.as_ref().filter(|p| p.hdr == target).cloned() {
+            let args = self.body.list(self.body.block_call(call).args);
+            for (idx, &arg) in args.iter().enumerate() {
+                if !p2.is_state_param[idx] {
+                    let vals = self.get(arg)?;
+                    vals.push_into(out);
+                }
+            }
+            if call == p2.entry_call {
+                let zero = self.float();
+                self.push(MInst::FloatZero { dst: Reg::Virtual(zero) });
+                let mut packed = [VReg::new(0); 15];
+                for c in 0..5 {
+                    let r0 = self.get_one(args[p2.param_idx_at[0][c]])?;
+                    let r1 = self.get_one(args[p2.param_idx_at[1][c]])?;
+                    let d01 = self.float();
+                    self.push(MInst::EvexPackedRR {
+                        op: crate::inst::EvexPackedOp::Vpunpcklqdq,
+                        width: crate::inst::EvexWidth::W128,
+                        dst: Reg::Virtual(d01),
+                        src1: Reg::Virtual(r0),
+                        src2: Reg::Virtual(r1),
+                    });
+                    packed[c] = d01;
+                    let r2 = self.get_one(args[p2.param_idx_at[2][c]])?;
+                    let r3 = self.get_one(args[p2.param_idx_at[3][c]])?;
+                    let d23 = self.float();
+                    self.push(MInst::EvexPackedRR {
+                        op: crate::inst::EvexPackedOp::Vpunpcklqdq,
+                        width: crate::inst::EvexWidth::W128,
+                        dst: Reg::Virtual(d23),
+                        src1: Reg::Virtual(r2),
+                        src2: Reg::Virtual(r3),
+                    });
+                    packed[5 + c] = d23;
+                    let r4 = self.get_one(args[p2.param_idx_at[4][c]])?;
+                    let d4 = self.float();
+                    self.push(MInst::EvexPackedRR {
+                        op: crate::inst::EvexPackedOp::Vpunpcklqdq,
+                        width: crate::inst::EvexWidth::W128,
+                        dst: Reg::Virtual(d4),
+                        src1: Reg::Virtual(r4),
+                        src2: Reg::Virtual(zero),
+                    });
+                    packed[10 + c] = d4;
+                }
+                out.extend_from_slice(&packed);
+            } else if call == p2.back_call {
+                out.extend_from_slice(&p2.out_packed);
+            }
+            return Ok(());
+        }
+        self.avx2_push_edge_args(call, out)
+    }
+
+    fn vector_const_label(&mut self, imm: u128) -> crate::inst::Label {
+        let index = match self.s.constants.iter().position(|c| *c == imm) {
+            Some(i) => i,
+            None => {
+                self.s.constants.push(imm);
+                self.s.constants.len() - 1
+            }
+        };
+        crate::inst::Label(crate::lower_inst::VECTOR_CONSTANT_LABEL_BASE + index as u32)
+    }
+
+    fn emit_xmm64_pair2_body(&mut self) -> Lowered<()> {
+        let Some(p2) = self.s.xmm64_pair2.clone() else {
+            return Ok(());
+        };
+        let w = crate::inst::EvexWidth::W128;
+        let mut c_regs = [VReg::new(0); 5];
+        for c in 0..5 {
+            let t = self.float();
+            self.copy(RegClass::Float, t, p2.hdr_packed[c]);
+            self.push(MInst::EvexTernlog {
+                qword: true,
+                width: w,
+                dst: Reg::Virtual(t),
+                src1: Reg::Virtual(p2.hdr_packed[5 + c]),
+                src2: Reg::Virtual(p2.hdr_packed[10 + c]),
+                imm: 0x96,
+            });
+            let sw = self.float();
+            self.push(MInst::EvexShuffleImm {
+                op: crate::inst::VexShuffleImmOp::Vpshufd,
+                width: w,
+                dst: Reg::Virtual(sw),
+                src: Reg::Virtual(t),
+                imm: 0x4e,
+            });
+            let cv = self.float();
+            self.push(MInst::EvexPackedRR {
+                op: crate::inst::EvexPackedOp::Vpxord,
+                width: w,
+                dst: Reg::Virtual(cv),
+                src1: Reg::Virtual(t),
+                src2: Reg::Virtual(sw),
+            });
+            c_regs[c] = cv;
+        }
+        let mut a_packed = [VReg::new(0); 15];
+        for c in 0..5 {
+            let cp = c_regs[p2.prev_col[c]];
+            let cn = c_regs[p2.next_col[c]];
+            let rc = self.float();
+            self.push(MInst::EvexRotateImm {
+                right: true,
+                qword: true,
+                width: w,
+                dst: Reg::Virtual(rc),
+                src: Reg::Virtual(cn),
+                imm: 63,
+            });
+            let t01 = self.float();
+            self.copy(RegClass::Float, t01, p2.hdr_packed[c]);
+            self.push(MInst::EvexTernlog {
+                qword: true,
+                width: w,
+                dst: Reg::Virtual(t01),
+                src1: Reg::Virtual(cp),
+                src2: Reg::Virtual(rc),
+                imm: 0x96,
+            });
+            let r0 = u128::from(p2.rot_at[0][c]);
+            let r1 = u128::from(p2.rot_at[1][c]);
+            let fin01 = if r0 != 0 || r1 != 0 {
+                let lbl = self.vector_const_label(r0 | (r1 << 64));
+                let dst = self.float();
+                self.push(MInst::EvexPackedRM {
+                    op: crate::inst::EvexPackedOp::Vprolvq,
+                    width: w,
+                    dst: Reg::Virtual(dst),
+                    src1: Reg::Virtual(t01),
+                    src2: Amode::Label { label: lbl, addend: 0 },
+                });
+                dst
+            } else {
+                t01
+            };
+            a_packed[c] = fin01;
+
+            let t23 = self.float();
+            self.copy(RegClass::Float, t23, p2.hdr_packed[5 + c]);
+            self.push(MInst::EvexTernlog {
+                qword: true,
+                width: w,
+                dst: Reg::Virtual(t23),
+                src1: Reg::Virtual(cp),
+                src2: Reg::Virtual(rc),
+                imm: 0x96,
+            });
+            let r2 = u128::from(p2.rot_at[2][c]);
+            let r3 = u128::from(p2.rot_at[3][c]);
+            let fin23 = if r2 != 0 || r3 != 0 {
+                let lbl = self.vector_const_label(r2 | (r3 << 64));
+                let dst = self.float();
+                self.push(MInst::EvexPackedRM {
+                    op: crate::inst::EvexPackedOp::Vprolvq,
+                    width: w,
+                    dst: Reg::Virtual(dst),
+                    src1: Reg::Virtual(t23),
+                    src2: Amode::Label { label: lbl, addend: 0 },
+                });
+                dst
+            } else {
+                t23
+            };
+            a_packed[5 + c] = fin23;
+
+            let t4 = self.float();
+            self.copy(RegClass::Float, t4, p2.hdr_packed[10 + c]);
+            self.push(MInst::EvexTernlog {
+                qword: true,
+                width: w,
+                dst: Reg::Virtual(t4),
+                src1: Reg::Virtual(cp),
+                src2: Reg::Virtual(rc),
+                imm: 0x96,
+            });
+            let r4 = p2.rot_at[4][c];
+            let fin4 = if r4 != 0 {
+                let dst = self.float();
+                self.push(MInst::EvexRotateImm {
+                    right: true,
+                    qword: true,
+                    width: w,
+                    dst: Reg::Virtual(dst),
+                    src: Reg::Virtual(t4),
+                    imm: (64 - r4) & 63,
+                });
+                dst
+            } else {
+                t4
+            };
+            a_packed[10 + c] = fin4;
+        }
+        let loc_of = |(r, c): (usize, usize)| -> (VReg, u8) {
+            match r {
+                0 => (a_packed[c], 0),
+                1 => (a_packed[c], 1),
+                2 => (a_packed[5 + c], 0),
+                3 => (a_packed[5 + c], 1),
+                _ => (a_packed[10 + c], 0),
+            }
+        };
+        let zero = self.float();
+        self.push(MInst::FloatZero { dst: Reg::Virtual(zero) });
+        let mut b_packed = [VReg::new(0); 15];
+        for c in 0..5 {
+            let (s0, h0) = loc_of(p2.src_rc_for_dst[0][c]);
+            let (s1, h1) = loc_of(p2.src_rc_for_dst[1][c]);
+            let b01 = self.float();
+            self.push(MInst::EvexShufpd {
+                width: w,
+                dst: Reg::Virtual(b01),
+                src1: Reg::Virtual(s0),
+                src2: Reg::Virtual(s1),
+                imm: h0 | (h1 << 1),
+            });
+            b_packed[c] = b01;
+
+            let (s2, h2) = loc_of(p2.src_rc_for_dst[2][c]);
+            let (s3, h3) = loc_of(p2.src_rc_for_dst[3][c]);
+            let b23 = self.float();
+            self.push(MInst::EvexShufpd {
+                width: w,
+                dst: Reg::Virtual(b23),
+                src1: Reg::Virtual(s2),
+                src2: Reg::Virtual(s3),
+                imm: h2 | (h3 << 1),
+            });
+            b_packed[5 + c] = b23;
+
+            let (s4, h4) = loc_of(p2.src_rc_for_dst[4][c]);
+            let b4 = self.float();
+            let uop = if h4 == 0 {
+                crate::inst::EvexPackedOp::Vpunpcklqdq
+            } else {
+                crate::inst::EvexPackedOp::Vpunpckhqdq
+            };
+            self.push(MInst::EvexPackedRR {
+                op: uop,
+                width: w,
+                dst: Reg::Virtual(b4),
+                src1: Reg::Virtual(s4),
+                src2: Reg::Virtual(zero),
+            });
+            b_packed[10 + c] = b4;
+        }
+        let mut has_iota = [false; 15];
+        for &(r, c, _) in &p2.iotas {
+            let slot = match r {
+                0 | 1 => c,
+                2 | 3 => 5 + c,
+                _ => 10 + c,
+            };
+            has_iota[slot] = true;
+        }
+        let mut chi_packed = [VReg::new(0); 15];
+        for g in 0..3 {
+            let base = g * 5;
+            for c in 0..5 {
+                let slot = base + c;
+                let d = if has_iota[slot] { self.float() } else { p2.out_packed[slot] };
+                self.copy(RegClass::Float, d, b_packed[slot]);
+                self.push(MInst::EvexTernlog {
+                    qword: true,
+                    width: w,
+                    dst: Reg::Virtual(d),
+                    src1: Reg::Virtual(b_packed[base + (c + 1) % 5]),
+                    src2: Reg::Virtual(b_packed[base + (c + 2) % 5]),
+                    imm: 0xd2,
+                });
+                chi_packed[slot] = d;
+            }
+        }
+        for &(r, c, rc_val) in &p2.iotas {
+            let rc_reg = self.get_one(rc_val)?;
+            let (slot, hi_lane) = match r {
+                0 => (c, false),
+                1 => (c, true),
+                2 => (5 + c, false),
+                3 => (5 + c, true),
+                _ => (10 + c, false),
+            };
+            let mask_reg = if hi_lane {
+                let m = self.float();
+                self.push(MInst::EvexPackedRR {
+                    op: crate::inst::EvexPackedOp::Vpunpcklqdq,
+                    width: w,
+                    dst: Reg::Virtual(m),
+                    src1: Reg::Virtual(zero),
+                    src2: Reg::Virtual(rc_reg),
+                });
+                m
+            } else {
+                rc_reg
+            };
+            self.push(MInst::EvexPackedRR {
+                op: crate::inst::EvexPackedOp::Vpxord,
+                width: w,
+                dst: Reg::Virtual(p2.out_packed[slot]),
+                src1: Reg::Virtual(chi_packed[slot]),
+                src2: Reg::Virtual(mask_reg),
+            });
+            chi_packed[slot] = p2.out_packed[slot];
+        }
+        Ok(())
+    }
+
+    fn emit_xmm64_pair2_exit_unpack(&mut self) {
+        let Some(p2) = self.s.xmm64_pair2.clone() else {
+            return;
+        };
+        let w = crate::inst::EvexWidth::W128;
+        for r in 0..5 {
+            for c in 0..5 {
+                let ov = p2.out_val_at[r][c];
+                let dst = self.result_vals(ov).one();
+                let (slot, hi_lane) = match r {
+                    0 => (c, false),
+                    1 => (c, true),
+                    2 => (5 + c, false),
+                    3 => (5 + c, true),
+                    _ => (10 + c, false),
+                };
+                if hi_lane {
+                    self.push(MInst::EvexShuffleImm {
+                        op: crate::inst::VexShuffleImmOp::Vpshufd,
+                        width: w,
+                        dst: Reg::Virtual(dst),
+                        src: Reg::Virtual(p2.out_packed[slot]),
+                        imm: 0x4e,
+                    });
+                } else {
+                    self.copy(RegClass::Float, dst, p2.out_packed[slot]);
+                }
+            }
         }
     }
 
@@ -5143,7 +6169,7 @@ impl<'a> Lower<'a> {
         if single_successor {
             let mut arg_regs = std::mem::take(&mut self.s.regs);
             arg_regs.clear();
-            self.avx2_push_edge_args(call, &mut arg_regs)?;
+            self.push_block_edge_args(call, &mut arg_regs)?;
             self.s.func.edge(target_id, &arg_regs);
             self.s.regs = arg_regs;
             return Ok(target_id);

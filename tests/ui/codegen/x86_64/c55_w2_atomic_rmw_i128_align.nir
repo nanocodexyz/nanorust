@@ -1,0 +1,52 @@
+; UNSUPPORTED: darwin
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%s" "%t.o0.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o0.o" | %FileCheck "%s"
+; RUN: %nanorust-ir codegen --opt x86_64-unknown-linux-gnu "%s" "%t.o3.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o3.o" | %FileCheck "%s"
+; RUN: python3 -c "import subprocess, sys; q = chr(34); nl = chr(10); c = '#include <stdint.h>' + nl + '#include <stdio.h>' + nl + 'extern uint64_t c55_w2_rmw_i128_align(uint64_t, uint64_t);' + nl + 'extern uint64_t c55_w2_store_i128_align(uint64_t, uint64_t);' + nl + 'int main(void){ uint64_t a = c55_w2_rmw_i128_align(0x1122334455667788ULL, 0x99aabbccddeeff00ULL); uint64_t b = c55_w2_store_i128_align(0xdeadbeefcafebabeULL, 0x0123456789abcdefULL); printf(' + q + '%016lx %016lx' + q + ', a, b); return 0; }' + nl; open(sys.argv[1], 'w').write(c); subprocess.run(['cc', '-O2', sys.argv[1], sys.argv[2], '-o', sys.argv[3]], check=True); subprocess.run(['cc', '-O2', sys.argv[1], sys.argv[4], '-o', sys.argv[5]], check=True); o0 = subprocess.run([sys.argv[3]], capture_output=True, text=True, timeout=5, check=True).stdout.strip(); o3 = subprocess.run([sys.argv[5]], capture_output=True, text=True, timeout=5, check=True).stdout.strip(); assert o0 == o3, (o0, o3); print('EXEC_OK', o0)" "%t.c" "%t.o0.o" "%t.o0" "%t.o3.o" "%t.o3" | %FileCheck --check-prefix=EXEC "%s"
+
+; CHECK-LABEL: <c55_w2_rmw_i128_align>:
+; CHECK: cmpxchg16b
+; CHECK: retq
+; EXEC: EXEC_OK 99aabbccddef0011 0123456789abcdef
+func f0 "c55_w2_rmw_i128_align" export default c (i64, i64) -> (i64) features 0x100 {
+    ss0 = slot 16 align 8192
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    v3 = zext.i128 v0
+    v4 = zext.i128 v1
+    v5 = iconst.i128 64
+    v6 = ishl.i128 v4, v5
+    v7 = bor.i128 v3, v6
+    store v7, [v2 + 0] align 16
+    v8 = iconst.i128 0x00000000000000010000000000000005
+    v9 = atomic_rmw.i128 add seq_cst v2, v8
+    v10 = load.i128 [v2 + 0] align 16
+    v11 = trunc.i64 v9
+    v12 = ushr.i128 v10, v5
+    v13 = trunc.i64 v12
+    v14 = bxor.i64 v11, v13
+    v15 = iadd.i64 v14, v0
+    return v15
+}
+
+; CHECK-LABEL: <c55_w2_store_i128_align>:
+; CHECK: cmpxchg16b
+; CHECK: retq
+func f1 "c55_w2_store_i128_align" export default c (i64, i64) -> (i64) features 0x100 {
+    ss0 = slot 16 align 8192
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    v3 = iconst.i128 0x123456789abcdef0fedcba9876543210
+    store v3, [v2 + 0] align 16
+    v4 = zext.i128 v0
+    v5 = zext.i128 v1
+    v6 = iconst.i128 64
+    v7 = ishl.i128 v5, v6
+    v8 = bor.i128 v4, v7
+    atomic_store seq_cst v8, v2
+    v9 = load.i128 [v2 + 0] align 16
+    v10 = ushr.i128 v9, v6
+    v11 = trunc.i64 v10
+    return v11
+}

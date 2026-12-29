@@ -767,6 +767,13 @@ pub enum MInst {
         src2: Reg,
         imm: u8,
     },
+    EvexShufpd {
+        width: EvexWidth,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        imm: u8,
+    },
     EvexFma {
         kind: VexFmaKind,
         width: EvexWidth,
@@ -1202,6 +1209,7 @@ impl MInst {
             MInst::EvexInsertI64x4 { dst, src1, src2, .. }
             | MInst::EvexPackedRR { dst, src1, src2, .. }
             | MInst::EvexAlignD { dst, src1, src2, .. }
+            | MInst::EvexShufpd { dst, src1, src2, .. }
             | MInst::EvexCmpMaskToGpr { dst, src1, src2, .. }
             | MInst::EvexCmpImmToGpr { dst, src1, src2, .. } => {
                 f(src1, Use);
@@ -1424,6 +1432,7 @@ impl MInst {
             | MInst::EvexShiftImm { .. }
             | MInst::EvexShuffleImm { .. }
             | MInst::EvexAlignD { .. }
+            | MInst::EvexShufpd { .. }
             | MInst::EvexFma { .. }
             | MInst::EvexFmaMem { .. }
             | MInst::EvexTernlog { .. }
@@ -1624,6 +1633,10 @@ impl MInst {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
                 }
+                | MInst::EvexShufpd {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
                 | MInst::EvexFma {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
@@ -1692,6 +1705,18 @@ impl MInst {
                     width: EvexWidth::W128,
                     ..
                 }
+                | MInst::EvexPackedRM {
+                    width: EvexWidth::W128,
+                    ..
+                }
+                | MInst::EvexShuffleImm {
+                    width: EvexWidth::W128,
+                    ..
+                }
+                | MInst::EvexShufpd {
+                    width: EvexWidth::W128,
+                    ..
+                }
                 | MInst::EvexTernlog {
                     width: EvexWidth::W128,
                     ..
@@ -1731,6 +1756,10 @@ impl MInst {
                     ..
                 }
                 | MInst::EvexAlignD {
+                    width: EvexWidth::W512,
+                    ..
+                }
+                | MInst::EvexShufpd {
                     width: EvexWidth::W512,
                     ..
                 }
@@ -2220,6 +2249,7 @@ impl MachInst for MInst {
             MInst::EvexInsertI64x4 { dst, src1, src2, .. }
             | MInst::EvexPackedRR { dst, src1, src2, .. }
             | MInst::EvexAlignD { dst, src1, src2, .. }
+            | MInst::EvexShufpd { dst, src1, src2, .. }
             | MInst::EvexCmpMaskToGpr { dst, src1, src2, .. }
             | MInst::EvexCmpImmToGpr { dst, src1, src2, .. } => {
                 operands.push(Operand::use_of(src1));

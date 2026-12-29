@@ -847,6 +847,16 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let p = width.reg_prefix();
             write!(f, "valignd {p}{}, {p}{}, {p}{}, {imm}", dst.number(), src1.number(), src2.number())
         }
+        Inst::EvexShufpd {
+            width,
+            dst,
+            src1,
+            src2,
+            imm,
+        } => {
+            let p = width.reg_prefix();
+            write!(f, "vshufpd {p}{}, {p}{}, {p}{}, {imm}", dst.number(), src1.number(), src2.number())
+        }
         Inst::EvexFma {
             kind,
             width,
@@ -955,9 +965,29 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             src2,
             imm,
         } => {
-            let name = if unsigned { "vpcmpub" } else { "vpcmpb" };
+            let cc = imm & 7;
             let p = width.reg_prefix();
-            write!(f, "{name} k{}, {p}{}, {p}{}, {}", dst_k & 7, src1.number(), src2.number(), imm & 7)
+            let alias = match (unsigned, cc) {
+                (false, 0) => Some("vpcmpeqb"),
+                (false, 1) => Some("vpcmpltb"),
+                (false, 2) => Some("vpcmpleb"),
+                (false, 4) => Some("vpcmpneqb"),
+                (false, 5) => Some("vpcmpnltb"),
+                (false, 6) => Some("vpcmpnleb"),
+                (true, 0) => Some("vpcmpequb"),
+                (true, 1) => Some("vpcmpltub"),
+                (true, 2) => Some("vpcmpleub"),
+                (true, 4) => Some("vpcmpnequb"),
+                (true, 5) => Some("vpcmpnltub"),
+                (true, 6) => Some("vpcmpnleub"),
+                _ => None,
+            };
+            if let Some(name) = alias {
+                write!(f, "{name} k{}, {p}{}, {p}{}", dst_k & 7, src1.number(), src2.number())
+            } else {
+                let name = if unsigned { "vpcmpub" } else { "vpcmpb" };
+                write!(f, "{name} k{}, {p}{}, {p}{}, {cc}", dst_k & 7, src1.number(), src2.number())
+            }
         }
         Inst::EvexCmpImmRM {
             unsigned,
@@ -967,13 +997,33 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             src2,
             imm,
         } => {
-            let name = if unsigned { "vpcmpub" } else { "vpcmpb" };
+            let cc = imm & 7;
             let p = width.reg_prefix();
             let m = MemText {
                 mem: &src2,
                 size: Some(width.mem_size()),
             };
-            write!(f, "{name} k{}, {p}{}, {m}, {}", dst_k & 7, src1.number(), imm & 7)
+            let alias = match (unsigned, cc) {
+                (false, 0) => Some("vpcmpeqb"),
+                (false, 1) => Some("vpcmpltb"),
+                (false, 2) => Some("vpcmpleb"),
+                (false, 4) => Some("vpcmpneqb"),
+                (false, 5) => Some("vpcmpnltb"),
+                (false, 6) => Some("vpcmpnleb"),
+                (true, 0) => Some("vpcmpequb"),
+                (true, 1) => Some("vpcmpltub"),
+                (true, 2) => Some("vpcmpleub"),
+                (true, 4) => Some("vpcmpnequb"),
+                (true, 5) => Some("vpcmpnltub"),
+                (true, 6) => Some("vpcmpnleub"),
+                _ => None,
+            };
+            if let Some(name) = alias {
+                write!(f, "{name} k{}, {p}{}, {m}", dst_k & 7, src1.number())
+            } else {
+                let name = if unsigned { "vpcmpub" } else { "vpcmpb" };
+                write!(f, "{name} k{}, {p}{}, {m}, {cc}", dst_k & 7, src1.number())
+            }
         }
         Inst::EvexIfmaRR {
             op,

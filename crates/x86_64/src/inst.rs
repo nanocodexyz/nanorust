@@ -670,9 +670,12 @@ pub enum EvexPackedOp {
     Vdivpd,
     Vminpd,
     Vmaxpd,
+    Vprolvq,
+    Vpunpcklqdq,
+    Vpunpckhqdq,
 }
 
-pub const EVEX_PACKED_OPS: [EvexPackedOp; 25] = [
+pub const EVEX_PACKED_OPS: [EvexPackedOp; 28] = [
     EvexPackedOp::Vpaddb,
     EvexPackedOp::Vpaddw,
     EvexPackedOp::Vpaddd,
@@ -698,6 +701,9 @@ pub const EVEX_PACKED_OPS: [EvexPackedOp; 25] = [
     EvexPackedOp::Vdivpd,
     EvexPackedOp::Vminpd,
     EvexPackedOp::Vmaxpd,
+    EvexPackedOp::Vprolvq,
+    EvexPackedOp::Vpunpcklqdq,
+    EvexPackedOp::Vpunpckhqdq,
 ];
 
 impl EvexPackedOp {
@@ -728,6 +734,9 @@ impl EvexPackedOp {
             EvexPackedOp::Vdivpd => (1, 1, true, 0x5e),
             EvexPackedOp::Vminpd => (1, 1, true, 0x5d),
             EvexPackedOp::Vmaxpd => (1, 1, true, 0x5f),
+            EvexPackedOp::Vprolvq => (2, 1, true, 0x15),
+            EvexPackedOp::Vpunpcklqdq => (1, 1, true, 0x6c),
+            EvexPackedOp::Vpunpckhqdq => (1, 1, true, 0x6d),
         }
     }
 
@@ -758,6 +767,9 @@ impl EvexPackedOp {
             EvexPackedOp::Vdivpd => "vdivpd",
             EvexPackedOp::Vminpd => "vminpd",
             EvexPackedOp::Vmaxpd => "vmaxpd",
+            EvexPackedOp::Vprolvq => "vprolvq",
+            EvexPackedOp::Vpunpcklqdq => "vpunpcklqdq",
+            EvexPackedOp::Vpunpckhqdq => "vpunpckhqdq",
         }
     }
 
@@ -788,6 +800,8 @@ impl EvexPackedOp {
             VexPackedOp::Vdivpd => Some(EvexPackedOp::Vdivpd),
             VexPackedOp::Vminpd => Some(EvexPackedOp::Vminpd),
             VexPackedOp::Vmaxpd => Some(EvexPackedOp::Vmaxpd),
+            VexPackedOp::Vpunpcklqdq => Some(EvexPackedOp::Vpunpcklqdq),
+            VexPackedOp::Vpunpckhqdq => Some(EvexPackedOp::Vpunpckhqdq),
             _ => None,
         }
     }
@@ -1600,6 +1614,13 @@ pub enum Inst {
         src2: Xmm,
         imm: u8,
     },
+    EvexShufpd {
+        width: EvexWidth,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+        imm: u8,
+    },
     EvexFma {
         kind: VexFmaKind,
         width: EvexWidth,
@@ -1882,6 +1903,10 @@ impl Inst {
                     ..
                 }
                 | Inst::EvexAlignD {
+                    width: EvexWidth::W256 | EvexWidth::W512,
+                    ..
+                }
+                | Inst::EvexShufpd {
                     width: EvexWidth::W256 | EvexWidth::W512,
                     ..
                 }

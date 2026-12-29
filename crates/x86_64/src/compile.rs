@@ -108,6 +108,7 @@ fn inst_is_evex_float_safe(inst: &MInst, vreg_classes: &nanorust_index::IndexVec
         | MInst::EvexShiftImm { .. }
         | MInst::EvexShuffleImm { .. }
         | MInst::EvexAlignD { .. }
+        | MInst::EvexShufpd { .. }
         | MInst::EvexFma { .. }
         | MInst::EvexFmaMem { .. }
         | MInst::EvexTernlog { .. }
@@ -1342,6 +1343,7 @@ fn classify_mem_write(
         | MInst::EvexShiftImm { .. }
         | MInst::EvexShuffleImm { .. }
         | MInst::EvexAlignD { .. }
+        | MInst::EvexShufpd { .. }
         | MInst::EvexFma { .. }
         | MInst::EvexFmaMem { .. }
         | MInst::EvexTernlog { .. }
@@ -2364,6 +2366,7 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, float_regs: u32, ps: &m
                         | MInst::EvexShiftImm { dst: Reg::Virtual(d), .. }
                         | MInst::EvexShuffleImm { dst: Reg::Virtual(d), .. }
                         | MInst::EvexAlignD { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexShufpd { dst: Reg::Virtual(d), .. }
                             if func.vreg_classes[d] == RegClass::Float && ps.defs(d.index()) == 1 =>
                         {
                             d

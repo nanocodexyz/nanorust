@@ -3041,16 +3041,14 @@ impl Lower<'_> {
             self.copy(RegClass::Int, dst, src_lo);
             acc_regs.push(dst);
         }
-        let zero = self.int();
-        self.push(MInst::MovImm {
+        let flag_reg = match b_ops[0] {
+            Ok((base, _)) => base,
+            Err(br) => br,
+        };
+        self.push(MInst::Test {
             width: Width::W32,
-            dst: virt(zero),
-            imm: 0,
-        });
-        self.push(MInst::TestImm {
-            width: Width::W8,
-            left: virt(zero),
-            imm: 0,
+            left: virt(flag_reg),
+            right: virt(flag_reg),
         });
         self.push(MInst::Copy {
             class: RegClass::Int,
@@ -3094,6 +3092,12 @@ impl Lower<'_> {
                 last_hi = Some(hi);
             }
         }
+        let zero = self.int();
+        self.push(MInst::MovImm {
+            width: Width::W32,
+            dst: virt(zero),
+            imm: 0,
+        });
         let carry_out = self.int();
         self.copy(RegClass::Int, carry_out, last_hi.expect("row nonempty"));
         self.push(MInst::Adox {
