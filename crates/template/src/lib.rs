@@ -10734,7 +10734,11 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.serial = e.serial.wrapping_add(1).max(1);
     if e.defs.len() < body.values.len() {
         e.defs.resize(body.values.len(), Def::None);
+    }
+    if e.def_stamps.len() < body.values.len() {
         e.def_stamps.resize(body.values.len(), 0);
+    }
+    if e.stored.len() < body.values.len() {
         e.stored.resize(body.values.len(), 0);
     }
     if e.home.len() < body.values.len() {

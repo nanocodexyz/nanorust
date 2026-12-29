@@ -1,6 +1,7 @@
+use nanorust_index::DenseBitSet;
 use nanorust_ir::{
     BinaryOp, Body, Callee, Data, DataId, DataInit, FuncId, Function, IndexVec, InlineHint, InstData, Linkage, Module, SigId, Signature,
-    Type, VerifyError, verify_module,
+    Type, Value, ValueDef, VerifyError, verify_module,
 };
 use std::cell::RefCell;
 
@@ -25,83 +26,97 @@ const MAX_CONST_DATA_CLONE_BYTES: usize = 65_536;
 
 #[inline]
 pub fn is_cold_or_glue_symbol(name: &str) -> bool {
-    name == "_Unwind_Resume"
-        || name == "abort"
-        || name == "rust_panic"
-        || name.contains("drop_in_place")
-        || name.contains("drop_glue")
-        || name.contains("drop_slow")
-        || name.contains("panicking")
-        || name.contains("panic_bounds_check")
-        || name.contains("panic_fmt")
-        || name.contains("panic_str")
-        || name.contains("panic_explicit")
-        || name.contains("panic_nounwind")
-        || name.contains("panic_cold")
-        || name.contains("panic_const")
-        || name.contains("panic_in_cleanup")
-        || name.contains("panic_cannot_unwind")
-        || name.contains("panic_")
-        || name.contains("begin_panic")
-        || name.contains("rust_begin_unwind")
-        || name.contains("__rust_start_panic")
-        || name.contains("assert_failed")
-        || name.contains("assert_matches_failed")
-        || name.contains("slice_index_fail")
-        || name.contains("slice_start_index_len_fail")
-        || name.contains("slice_end_index_len_fail")
-        || name.contains("slice_index_order_fail")
-        || name.contains("slice_error_fail")
-        || name.contains("index_fail")
+    if name == "_Unwind_Resume" || name == "abort" || name == "rust_panic" {
+        return true;
+    }
+    if name.contains("panic")
+        && (name.contains("panicking") || name.contains("panic_") || name.contains("begin_panic") || name.contains("__rust_start_panic"))
+    {
+        return true;
+    }
+    if name.contains("drop")
+        && (name.contains("drop_in_place")
+            || name.contains("drop_glue")
+            || name.contains("drop_slow")
+            || name.ends_with("::drop")
+            || name.contains("::drop<")
+            || name.contains("Drop>::drop"))
+    {
+        return true;
+    }
+    if name.contains("fmt")
+        && (name.contains("core3fmt")
+            || name.contains("core::fmt::")
+            || name.contains("fmt::Write::")
+            || name.contains("write_fmt")
+            || name.contains("3fmt5Debug3fmt")
+            || name.contains("3fmt7Display3fmt")
+            || name.contains("fmt::Debug::fmt")
+            || name.contains("fmt::Display::fmt")
+            || name.ends_with("::fmt")
+            || name.contains("::fmt<")
+            || name.contains("Debug>::fmt")
+            || name.contains("Display>::fmt")
+            || name.contains("__front_fmt_"))
+    {
+        return true;
+    }
+    if name.contains("fail")
+        && (name.contains("assert_failed")
+            || name.contains("assert_matches_failed")
+            || name.contains("index_fail")
+            || name.contains("slice_error_fail")
+            || name.contains("unwrap_failed")
+            || name.contains("expect_failed"))
+    {
+        return true;
+    }
+    if name.contains("grow")
+        && (name.contains("RawVec::grow")
+            || name.contains("RawVecInner::grow")
+            || name.contains("RawVecInner::finish_grow")
+            || name.contains("grow_one")
+            || name.contains("grow_amortized"))
+    {
+        return true;
+    }
+    if name.contains("Debug")
+        && (name.contains("DebugStruct")
+            || name.contains("DebugTuple")
+            || name.contains("DebugList")
+            || name.contains("DebugSet")
+            || name.contains("DebugMap"))
+    {
+        return true;
+    }
+    if name.contains("write_") && (name.contains("write_str") || name.contains("write_char")) {
+        return true;
+    }
+    if name.contains("reserve")
+        && (name.contains("handle_reserve") || name.contains("RawVecInner::reserve") || name.contains("reserve_for_push"))
+    {
+        return true;
+    }
+    if name.contains("unwrap_") && (name.contains("unwrap_none") || name.contains("unwrap_err")) {
+        return true;
+    }
+    if name.contains("expect_") && (name.contains("expect_none") || name.contains("expect_err")) {
+        return true;
+    }
+    if name.contains("Error>::") && (name.contains("Error>::source") || name.contains("Error>::description")) {
+        return true;
+    }
+    if name.contains("__nr_") && (name.contains("__nr_tls_init_") || name.contains("__nr_thread_entry_")) {
+        return true;
+    }
+    name.contains("rust_begin_unwind")
         || name.contains("bounds_check")
-        || name.contains("unwrap_failed")
-        || name.contains("unwrap_none")
-        || name.contains("unwrap_err")
-        || name.contains("expect_failed")
-        || name.contains("expect_none")
-        || name.contains("expect_err")
         || name.contains("capacity_overflow")
         || name.contains("handle_alloc_error")
-        || name.contains("handle_reserve")
-        || name.contains("RawVec::grow")
-        || name.contains("RawVecInner::grow")
-        || name.contains("RawVecInner::reserve")
-        || name.contains("RawVecInner::finish_grow")
-        || name.contains("reserve_for_push")
-        || name.contains("grow_one")
-        || name.contains("grow_amortized")
         || name.contains("cold_path")
-        || name.contains("core3fmt")
-        || name.contains("core::fmt::")
-        || name.contains("fmt::Write::")
         || name.contains("io::Write::")
-        || name.contains("write_fmt")
-        || name.contains("write_str")
-        || name.contains("write_char")
         || name.contains("format_args")
         || name.contains("Formatter::")
-        || name.contains("DebugStruct")
-        || name.contains("DebugTuple")
-        || name.contains("DebugList")
-        || name.contains("DebugSet")
-        || name.contains("DebugMap")
-        || name.contains("3fmt5Debug3fmt")
-        || name.contains("3fmt7Display3fmt")
-        || name.contains("fmt::Debug::fmt")
-        || name.contains("fmt::Display::fmt")
-        || name.contains("Error>::source")
-        || name.contains("Error>::description")
-        || name.ends_with("::fmt")
-        || name.ends_with("::drop")
-        || name.contains("::fmt<")
-        || name.contains("::drop<")
-        || name.contains("Debug>::fmt")
-        || name.contains("Display>::fmt")
-        || name.contains("Drop>::drop")
-        || name.contains("__front_fmt_")
-        || name.contains("__front_drop_glue_")
-        || name.contains("__nr_tls_init_")
-        || name.contains("__nr_thread_entry_")
 }
 
 #[inline]
@@ -156,6 +171,25 @@ fn is_kernel_binary_op(op: BinaryOp) -> bool {
 }
 
 #[inline]
+fn is_addr_scale_shift(body: &Body, op: BinaryOp, rhs: Value) -> bool {
+    match op {
+        BinaryOp::Ishl => {
+            let ValueDef::Result(ii, _) = body.values[rhs].def else {
+                return false;
+            };
+            matches!(body.insts[ii], InstData::Iconst { imm, .. } if (1..=4).contains(&imm))
+        }
+        BinaryOp::Imul => {
+            let ValueDef::Result(ii, _) = body.values[rhs].def else {
+                return false;
+            };
+            matches!(body.insts[ii], InstData::Iconst { imm, .. } if matches!(imm, 2 | 4 | 8 | 16))
+        }
+        _ => false,
+    }
+}
+
+#[inline]
 fn body_has_kernel_op(body: &Body) -> bool {
     for data in &body.insts {
         match *data {
@@ -166,7 +200,9 @@ fn body_has_kernel_op(body: &Body) -> bool {
             | InstData::Kernel { .. }
             | InstData::X86 { .. }
             | InstData::Arm { .. } => return true,
-            InstData::Binary { op, args } if is_kernel_binary_op(op) || body.values[args[0]].ty == Type::I128 => {
+            InstData::Binary { op, args }
+                if (is_kernel_binary_op(op) && !is_addr_scale_shift(body, op, args[1])) || body.values[args[0]].ty == Type::I128 =>
+            {
                 return true;
             }
             _ => {}
@@ -204,6 +240,7 @@ fn is_cold_callee(module: &Module, id: FuncId) -> bool {
 }
 
 struct LoopClassifyScratch {
+    layout_pos: Vec<u32>,
     color: Vec<u8>,
     stack: Vec<(u32, u32)>,
     back_edges: Vec<(u32, u32)>,
@@ -219,6 +256,7 @@ struct LoopClassifyScratch {
 impl LoopClassifyScratch {
     const fn new() -> LoopClassifyScratch {
         LoopClassifyScratch {
+            layout_pos: Vec::new(),
             color: Vec::new(),
             stack: Vec::new(),
             back_edges: Vec::new(),
@@ -277,29 +315,99 @@ fn body_is_hot_straight_line_kernel(body: &Body) -> bool {
     (n >= 24 && kernel_ops >= 16 && calls <= 2) || (has_tailcall && has_big_switch)
 }
 
+#[inline]
+fn block_has_backedge(body: &Body, bi: usize, cur_pos: u32, layout_pos: &[u32]) -> bool {
+    let Some(&term) = body.blocks.raw[bi].insts.last() else {
+        return false;
+    };
+    match body.insts[term] {
+        InstData::Jump { dest } => layout_pos[body.block_call(dest).block.index()] <= cur_pos,
+        InstData::Brif { then_dest, else_dest, .. } => {
+            layout_pos[body.block_call(then_dest).block.index()] <= cur_pos
+                || layout_pos[body.block_call(else_dest).block.index()] <= cur_pos
+        }
+        InstData::Invoke { normal, cleanup, .. } => {
+            layout_pos[body.block_call(normal).block.index()] <= cur_pos || layout_pos[body.block_call(cleanup).block.index()] <= cur_pos
+        }
+        InstData::Switch { table, .. } => {
+            let jt = &body.jump_tables[table];
+            if layout_pos[body.block_call(jt.default).block.index()] <= cur_pos {
+                return true;
+            }
+            for &(_, c) in &jt.cases {
+                if layout_pos[body.block_call(c).block.index()] <= cur_pos {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 fn classify_body_with_loops(module: &Module, body: &Body) -> FunctionTier {
     let n_layout = body.layout.len();
     if n_layout == 0 {
         return FunctionTier::Fast;
     }
-    for data in &body.insts {
-        if matches!(
-            *data,
-            InstData::Vector { .. }
-                | InstData::VectorShift { .. }
-                | InstData::VectorReduce { .. }
-                | InstData::Kernel { .. }
-                | InstData::Shuffle { .. }
-                | InstData::X86 { .. }
-                | InstData::Arm { .. }
-        ) {
-            return FunctionTier::Hot;
-        }
-    }
+
     let n_blocks = body.blocks.len();
     let entry = body.entry().index();
+    if n_layout == 1 {
+        let mut self_loop = false;
+        let mut edge = 0u32;
+        while let Some(succ) = next_succ(body, entry, edge) {
+            if succ == entry {
+                self_loop = true;
+                break;
+            }
+            edge += 1;
+        }
+        if !self_loop {
+            return if body_is_hot_straight_line_kernel(body) {
+                FunctionTier::Hot
+            } else {
+                FunctionTier::Fast
+            };
+        }
+    }
     LOOP_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
+        if n_layout > 1 {
+            sc.layout_pos.clear();
+            sc.layout_pos.resize(n_blocks, u32::MAX);
+            for (pos, &blk) in body.layout.iter().enumerate() {
+                sc.layout_pos[blk.index()] = pos as u32;
+            }
+            let mut has_back = false;
+            for (pos, &blk) in body.layout.iter().enumerate() {
+                if block_has_backedge(body, blk.index(), pos as u32, &sc.layout_pos) {
+                    has_back = true;
+                    break;
+                }
+            }
+            if !has_back {
+                return if body_is_hot_straight_line_kernel(body) {
+                    FunctionTier::Hot
+                } else {
+                    FunctionTier::Fast
+                };
+            }
+        }
+        for data in &body.insts {
+            if matches!(
+                *data,
+                InstData::Vector { .. }
+                    | InstData::VectorShift { .. }
+                    | InstData::VectorReduce { .. }
+                    | InstData::Kernel { .. }
+                    | InstData::Shuffle { .. }
+                    | InstData::X86 { .. }
+                    | InstData::Arm { .. }
+            ) {
+                return FunctionTier::Hot;
+            }
+        }
         sc.color.clear();
         sc.color.resize(n_blocks, 0);
         sc.stack.clear();
@@ -421,7 +529,7 @@ fn classify_body_with_loops(module: &Module, body: &Body) -> FunctionTier {
                 match body.insts[inst] {
                     InstData::Binary { op, args } => {
                         loop_compute += 1;
-                        if is_kernel_binary_op(op) || body.values[args[0]].ty == Type::I128 {
+                        if (is_kernel_binary_op(op) && !is_addr_scale_shift(body, op, args[1])) || body.values[args[0]].ty == Type::I128 {
                             loop_kernel_ops += 1;
                         }
                     }
@@ -487,8 +595,7 @@ fn classify_body_with_loops(module: &Module, body: &Body) -> FunctionTier {
         if loop_opaque_calls == 0 {
             if fn_insts <= 2000
                 && ((loop_kernel_ops >= 3 && loop_insts <= 300)
-                    || (loop_kernel_ops >= 2 && loop_insts <= 80)
-                    || (nested_loop && (loop_compute >= 2 || loop_mem >= 2))
+                    || (nested_loop && (loop_kernel_ops >= 2 || (loop_kernel_ops >= 1 && loop_mem >= 1 && loop_cold_calls == 0)))
                     || (loop_inline_calls >= 1 && loop_insts <= 180 && (loop_compute >= 1 || loop_kernel_ops >= 1 || loop_mem >= 1)))
             {
                 return FunctionTier::Hot;
@@ -496,7 +603,10 @@ fn classify_body_with_loops(module: &Module, body: &Body) -> FunctionTier {
             if fn_insts <= 6000 && (loop_kernel_ops >= 16 || (nested_loop && loop_kernel_ops >= 6)) {
                 return FunctionTier::Hot;
             }
-            if fn_insts <= 1600 && (loop_inline_calls >= 1 || loop_kernel_ops >= 1 || loop_compute >= 2 || loop_mem >= 3) {
+            if fn_insts <= 400
+                && loop_insts <= 120
+                && (loop_inline_calls >= 1 || loop_kernel_ops >= 2 || (nested_loop && (loop_kernel_ops >= 1 || loop_mem >= 4)))
+            {
                 return FunctionTier::Warm;
             }
             return FunctionTier::Fast;
@@ -669,12 +779,18 @@ thread_local! {
 
 pub(crate) fn optimize_warm_function_isolated(module: &Module, orig_idx: usize) -> Body {
     let mut body = module.funcs.raw[orig_idx].body.as_ref().expect("warm body").clone();
+    let run_sroa = !body.slots.is_empty() && body.slots.iter().map(|s| u64::from(s.size)).sum::<u64>() <= 128;
+    let run_cfg = body.blocks.len() > 1;
     WARM_NOALIAS.with(|cell| {
         let mut noalias = cell.borrow_mut();
         nanorust_opt::noalias_params_into(module, FuncId::new(orig_idx), &mut noalias);
         nanorust_opt::run_function_pass(module, &mut body, nanorust_opt::Pass::Fold, &noalias);
-        nanorust_opt::run_function_pass(module, &mut body, nanorust_opt::Pass::Sroa, &noalias);
-        nanorust_opt::run_function_pass(module, &mut body, nanorust_opt::Pass::Cfg, &noalias);
+        if run_sroa {
+            nanorust_opt::run_function_pass(module, &mut body, nanorust_opt::Pass::Sroa, &noalias);
+        }
+        if run_cfg {
+            nanorust_opt::run_function_pass(module, &mut body, nanorust_opt::Pass::Cfg, &noalias);
+        }
     });
     body.resolve_aliases();
     body
@@ -912,37 +1028,104 @@ pub(crate) fn optimize_hot_function_isolated(
 }
 
 pub(crate) fn build_hot_codegen_module(module: &Module, mut hot_bodies: Vec<Option<Body>>) -> Module {
-    let mut funcs = IndexVec::with_capacity(module.funcs.len());
-    for (idx, func) in module.funcs.iter().enumerate() {
-        let body = hot_bodies.get_mut(idx).and_then(Option::take);
-        funcs.push(Function {
-            name: func.name.clone(),
-            linkage: func.linkage,
-            visibility: func.visibility,
-            sig: func.sig.clone(),
-            body,
-            cold: func.cold,
-            inline: func.inline,
-            target_features: func.target_features,
-        });
+    let n_funcs = module.funcs.len();
+    let n_datas = module.datas.len();
+    let n_sigs = module.sigs.len();
+    let mut need_func = DenseBitSet::<FuncId>::new_empty(n_funcs);
+    let mut need_data = DenseBitSet::<DataId>::new_empty(n_datas);
+    let mut need_sig = DenseBitSet::<SigId>::new_empty(n_sigs);
+    for (idx, body_opt) in hot_bodies.iter().enumerate() {
+        let Some(body) = body_opt else {
+            continue;
+        };
+        need_func.insert(FuncId::new(idx));
+        for inst in &body.insts {
+            match *inst {
+                InstData::FuncAddr { func } => {
+                    need_func.insert(func);
+                }
+                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } | InstData::Invoke { callee, .. } => match callee {
+                    Callee::Direct(func) => {
+                        need_func.insert(func);
+                    }
+                    Callee::Indirect(sig) => {
+                        need_sig.insert(sig);
+                    }
+                },
+                InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
+                    need_data.insert(data);
+                }
+                _ => {}
+            }
+        }
     }
-    let mut datas = IndexVec::with_capacity(module.datas.len());
-    for data in &module.datas {
+    let empty_sig = Signature {
+        params: Vec::new(),
+        returns: Vec::new(),
+        call_conv: nanorust_ir::CallConv::C,
+        variadic: None,
+    };
+    let mut funcs = IndexVec::with_capacity(n_funcs);
+    for (id, func) in module.funcs.iter_enumerated() {
+        let body = hot_bodies.get_mut(id.index()).and_then(Option::take);
+        if need_func.contains(id) {
+            funcs.push(Function {
+                name: func.name.clone(),
+                linkage: func.linkage,
+                visibility: func.visibility,
+                sig: func.sig.clone(),
+                body,
+                cold: func.cold,
+                inline: func.inline,
+                target_features: func.target_features,
+            });
+        } else {
+            funcs.push(Function {
+                name: String::new(),
+                linkage: func.linkage,
+                visibility: func.visibility,
+                sig: empty_sig.clone(),
+                body: None,
+                cold: func.cold,
+                inline: func.inline,
+                target_features: func.target_features,
+            });
+        }
+    }
+    let mut datas = IndexVec::with_capacity(n_datas);
+    for (id, data) in module.datas.iter_enumerated() {
         let init = data.init.as_ref().map(|_| DataInit::Zeros(0));
-        datas.push(Data {
-            name: data.name.clone(),
-            linkage: data.linkage,
-            visibility: data.visibility,
-            align: data.align,
-            mutable: data.mutable,
-            tls: data.tls,
-            section: data.section.clone(),
-            init,
-        });
+        if need_data.contains(id) {
+            datas.push(Data {
+                name: data.name.clone(),
+                linkage: data.linkage,
+                visibility: data.visibility,
+                align: data.align,
+                mutable: data.mutable,
+                tls: data.tls,
+                section: data.section.clone(),
+                init,
+            });
+        } else {
+            datas.push(Data {
+                name: String::new(),
+                linkage: data.linkage,
+                visibility: data.visibility,
+                align: data.align,
+                mutable: data.mutable,
+                tls: data.tls,
+                section: None,
+                init,
+            });
+        }
     }
-    Module {
-        sigs: module.sigs.clone(),
-        funcs,
-        datas,
+    let mut sigs = IndexVec::with_capacity(n_sigs);
+    for (id, sig) in module.sigs.iter_enumerated() {
+        if need_sig.contains(id) {
+            sigs.push(sig.clone());
+        } else {
+            sigs.push(empty_sig.clone());
+        }
     }
+    Module { sigs, funcs, datas }
 }

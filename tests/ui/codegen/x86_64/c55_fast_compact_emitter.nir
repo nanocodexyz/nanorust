@@ -1,0 +1,78 @@
+; RUN: %nanorust-ir codegen x86_64-unknown-linux-gnu "%s" "%t.o"
+; RUN: %llvm-objdump --disassemble --no-show-raw-insn "%t.o" | %FileCheck "%s"
+
+; CHECK-LABEL: <c55_dense_switch>:
+; CHECK: retq
+func f0 "c55_dense_switch" export default c (i64) -> (i64) {
+block0(v0: i64):
+    switch v0, [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6, 6: block7, 7: block8, 8: block9], block10
+block1:
+    v1 = iconst.i64 11
+    return v1
+block2:
+    v2 = iconst.i64 22
+    return v2
+block3:
+    v3 = iconst.i64 33
+    return v3
+block4:
+    v4 = iconst.i64 44
+    return v4
+block5:
+    v5 = iconst.i64 55
+    return v5
+block6:
+    v6 = iconst.i64 66
+    return v6
+block7:
+    v7 = iconst.i64 77
+    return v7
+block8:
+    v8 = iconst.i64 88
+    return v8
+block9:
+    v9 = iconst.i64 99
+    return v9
+block10:
+    v10 = iconst.i64 0
+    return v10
+}
+
+; CHECK-LABEL: <c55_non_rpo_and_stack_fwd>:
+; CHECK: retq
+func f1 "c55_non_rpo_and_stack_fwd" export default c (i64, i64) -> (i64) {
+    ss0 = slot 8 align 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr ss0 + 0
+    store v0, [v2 + 0] align 8
+    jump block2
+block1:
+    v3 = load.i64 [v2 + 0] align 8
+    v4 = iconst.i64 7
+    v5 = icmp eq v3, v4
+    v6 = zext.i64 v5
+    v7 = iadd.i64 v6, v1
+    jump block3(v7)
+block2:
+    v8 = iadd.i64 v0, v1
+    v9 = imul.i64 v8, v1
+    jump block4
+block3(v10: i64):
+    v11 = iadd.i64 v9, v10
+    v12 = bxor.i64 v11, v8
+    return v12
+block4:
+    jump block1
+}
+
+; CHECK-LABEL: <c55_cold_i128_and_float>:
+; CHECK: retq
+func f2 "c55_cold_i128_and_float" export default c (i128, i128, f64) -> (i64) {
+block0(v0: i128, v1: i128, v2: f64):
+    v3 = udiv.i128 v0, v1
+    v4 = srem.i128 v3, v1
+    v5 = fcvt_from_uint.f64 v4
+    v6 = fadd.f64 v5, v2
+    v7 = fcvt_to_sint_sat.i64 v6
+    return v7
+}

@@ -1474,6 +1474,11 @@ fn compile_all_auto_local_into_slab(
     let fast_use_template = fast_opt == OptLevel::Template || (fast_opt == OptLevel::None && !full_tier());
     let speed_opt = effective_opt(OptLevel::Speed);
     let speed_use_template = speed_opt == OptLevel::Template || (speed_opt == OptLevel::None && !full_tier());
+    let (warm_opt, warm_use_template) = if !full_tier() && speed_opt == OptLevel::Speed {
+        (OptLevel::Template, true)
+    } else {
+        (speed_opt, speed_use_template)
+    };
     with_local_generator(target, |generator| {
         nanorust_template::with_emitter(|emitter| {
             for (index, function) in fast_module.funcs.iter().enumerate() {
@@ -1483,8 +1488,10 @@ fn compile_all_auto_local_into_slab(
                 }
                 let tier = tiers.get(index).copied().unwrap_or(FunctionTier::Fast);
                 let (src_mod, fn_opt, use_tmpl) = match (tier, hot_module) {
-                    (FunctionTier::Hot | FunctionTier::Warm, Some(hm)) => (hm, speed_opt, speed_use_template),
-                    (FunctionTier::Hot | FunctionTier::Warm, None) => (fast_module, speed_opt, speed_use_template),
+                    (FunctionTier::Hot, Some(hm)) => (hm, speed_opt, speed_use_template),
+                    (FunctionTier::Hot, None) => (fast_module, speed_opt, speed_use_template),
+                    (FunctionTier::Warm, Some(hm)) => (hm, warm_opt, warm_use_template),
+                    (FunctionTier::Warm, None) => (fast_module, warm_opt, warm_use_template),
                     (FunctionTier::Fast, _) => (fast_module, fast_opt, fast_use_template),
                 };
                 let local_idx = generator.compile_into_slab_with_emitter(
@@ -1586,6 +1593,11 @@ fn generate_slabs_auto_threads(
     let fast_use_template = fast_opt == OptLevel::Template || (fast_opt == OptLevel::None && !full_tier());
     let speed_opt = effective_opt(OptLevel::Speed);
     let speed_use_template = speed_opt == OptLevel::Template || (speed_opt == OptLevel::None && !full_tier());
+    let (warm_opt, warm_use_template) = if !full_tier() && speed_opt == OptLevel::Speed {
+        (OptLevel::Template, true)
+    } else {
+        (speed_opt, speed_use_template)
+    };
     let run_worker = |worker_id: usize, keep_local: bool| {
         let mut slab = take_worker_slab(keep_local);
         slab.reserve_hint(per_worker_hint);
@@ -1603,8 +1615,10 @@ fn generate_slabs_auto_threads(
                         }
                         let tier = tiers.get(index).copied().unwrap_or(FunctionTier::Fast);
                         let (src_mod, fn_opt, use_tmpl) = match (tier, hot_module) {
-                            (FunctionTier::Hot | FunctionTier::Warm, Some(hm)) => (hm, speed_opt, speed_use_template),
-                            (FunctionTier::Hot | FunctionTier::Warm, None) => (fast_module, speed_opt, speed_use_template),
+                            (FunctionTier::Hot, Some(hm)) => (hm, speed_opt, speed_use_template),
+                            (FunctionTier::Hot, None) => (fast_module, speed_opt, speed_use_template),
+                            (FunctionTier::Warm, Some(hm)) => (hm, warm_opt, warm_use_template),
+                            (FunctionTier::Warm, None) => (fast_module, warm_opt, warm_use_template),
                             (FunctionTier::Fast, _) => (fast_module, fast_opt, fast_use_template),
                         };
                         match generator.compile_into_slab_with_emitter(
@@ -3131,7 +3145,11 @@ enum TargetRef<'a> {
 #[derive(Clone, Copy)]
 enum FuncRef<'a> {
     Owned(&'a CompiledFunction),
-    Slab { slab: &'a CompiledSlab, func: SlabFunc },
+    Slab {
+        slab: &'a CompiledSlab,
+        func: SlabFunc,
+        slab_idx: u16,
+    },
 }
 
 impl<'a> FuncRef<'a> {
@@ -3139,7 +3157,7 @@ impl<'a> FuncRef<'a> {
     fn code(self) -> &'a [u8] {
         match self {
             FuncRef::Owned(c) => c.code.as_slice(),
-            FuncRef::Slab { slab, func } => {
+            FuncRef::Slab { slab, func, .. } => {
                 if func.owned_code != OWNED_NONE {
                     slab.owned_codes[func.owned_code as usize].as_slice()
                 } else {
@@ -3192,7 +3210,7 @@ impl<'a> FuncRef<'a> {
                 };
                 (r.offset, r.kind, t, r.addend)
             }
-            FuncRef::Slab { slab, func } => {
+            FuncRef::Slab { slab, func, .. } => {
                 let r = slab.relocs[func.reloc_start as usize + i];
                 let t = match r.target {
                     SlabTarget::Func(f) => TargetRef::Symbol(SymbolRef::Func(FuncId(f))),
@@ -3208,7 +3226,7 @@ impl<'a> FuncRef<'a> {
     fn cfi(self) -> &'a [(u32, Cfi)] {
         match self {
             FuncRef::Owned(c) => c.cfi.as_slice(),
-            FuncRef::Slab { slab, func } => {
+            FuncRef::Slab { slab, func, .. } => {
                 if func.owned_cfi == OWNED_STANDARD_CFI {
                     &nanorust_template::STANDARD_CFI
                 } else if func.owned_cfi != OWNED_NONE {
@@ -3224,7 +3242,7 @@ impl<'a> FuncRef<'a> {
     fn call_sites(self) -> &'a [CallSite] {
         match self {
             FuncRef::Owned(c) => c.call_sites.as_slice(),
-            FuncRef::Slab { slab, func } => &slab.call_sites[func.cs_start as usize..(func.cs_start + func.cs_len) as usize],
+            FuncRef::Slab { slab, func, .. } => &slab.call_sites[func.cs_start as usize..(func.cs_start + func.cs_len) as usize],
         }
     }
 
@@ -3235,7 +3253,7 @@ impl<'a> FuncRef<'a> {
                 CodeTarget::Symbol(s) => TargetRef::Symbol(*s),
                 CodeTarget::Extern(n) => TargetRef::Extern(n.as_str()),
             }),
-            FuncRef::Slab { slab, func } => func.personality.map(|t| match t {
+            FuncRef::Slab { slab, func, .. } => func.personality.map(|t| match t {
                 SlabTarget::Func(f) => TargetRef::Symbol(SymbolRef::Func(FuncId(f))),
                 SlabTarget::Data(d) => TargetRef::Symbol(SymbolRef::Data(nanorust_ir::DataId(d))),
                 SlabTarget::Extern(e) => TargetRef::Extern(slab.extern_names[e as usize]),
@@ -3277,6 +3295,7 @@ impl CompiledSlice<'_> {
                     Some(FuncRef::Slab {
                         slab,
                         func: slab.funcs[fidx as usize],
+                        slab_idx: sid,
                     })
                 }
             }
@@ -4120,6 +4139,9 @@ struct ObjectScratch {
     data_sections: Vec<Option<(SectionId, u64)>>,
     matched: Vec<Option<SymbolId>>,
     extern_symbols: Vec<SymbolId>,
+    slab_extern_names: Vec<&'static str>,
+    slab_extern_offsets: Vec<usize>,
+    slab_extern_syms: Vec<SymbolId>,
     borrowed_src: Vec<BorrowedSrc>,
     externs: FlatExternTable,
     icf: IcfScratch,
@@ -4140,6 +4162,9 @@ impl ObjectScratch {
             data_sections: Vec::new(),
             matched: Vec::new(),
             extern_symbols: Vec::new(),
+            slab_extern_names: Vec::new(),
+            slab_extern_offsets: Vec::new(),
+            slab_extern_syms: Vec::new(),
             borrowed_src: Vec::new(),
             externs: FlatExternTable::new(),
             icf: IcfScratch::new(),
@@ -4216,31 +4241,33 @@ fn write_object_with_scratch(
     let data_order = &mut scratch.data_order;
     data_order.clear();
     data_order.reserve(module.datas.len());
-    if enable_icf {
-        let icf_data_order = &mut scratch.icf_data_order;
-        icf_data_order.clear();
-        icf_data_order.reserve(module.datas.len());
-        for (index, data) in module.datas.iter().enumerate() {
-            if data.section.is_none() && data.name.starts_with(ICF_ALLOC_PREFIX) {
-                icf_data_order.push(index);
-            } else {
-                data_order.push(index);
+    let icf_data_order = &mut scratch.icf_data_order;
+    icf_data_order.clear();
+    let mut prev_alloc: Option<&str> = None;
+    let mut alloc_sorted = true;
+    for (index, data) in module.datas.iter().enumerate() {
+        if data.section.is_none() && data.name.starts_with(ICF_ALLOC_PREFIX) {
+            if alloc_sorted
+                && let Some(prev) = prev_alloc
+                && prev > data.name.as_str()
+            {
+                alloc_sorted = false;
             }
-        }
-        if icf_data_order.len() > 1 {
-            icf_data_order.sort_unstable_by(|&a, &b| {
-                module.datas[DataId::new(a)]
-                    .name
-                    .cmp(&module.datas[DataId::new(b)].name)
-                    .then_with(|| a.cmp(&b))
-            });
-        }
-        data_order.extend_from_slice(icf_data_order);
-    } else {
-        for index in 0..module.datas.len() {
+            prev_alloc = Some(data.name.as_str());
+            icf_data_order.push(index);
+        } else {
             data_order.push(index);
         }
     }
+    if !alloc_sorted && icf_data_order.len() > 1 {
+        icf_data_order.sort_unstable_by(|&a, &b| {
+            module.datas[DataId::new(a)]
+                .name
+                .cmp(&module.datas[DataId::new(b)].name)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+    data_order.extend_from_slice(icf_data_order);
     let icf_scanned = if enable_icf {
         run_object_icf(&mut scratch.icf, data_order, module, target, &compiled, precompiled)
     } else {
@@ -4855,84 +4882,154 @@ fn write_object_with_scratch(
     }
 
     scratch.externs.clear();
-    if (any_relocs || any_cfi) && (!icf_scanned || !scratch.icf.externs.is_empty() || !precompiled_sections.is_empty()) {
-        for index in 0..compiled.len() {
-            if enable_icf && (scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY) {
-                continue;
+    scratch.extern_symbols.clear();
+    scratch.slab_extern_names.clear();
+    scratch.slab_extern_offsets.clear();
+    scratch.slab_extern_syms.clear();
+    let use_slab_externs = !enable_icf && precompiled_sections.is_empty() && matches!(compiled, CompiledSlice::Slabs { .. });
+    if use_slab_externs {
+        if (any_relocs || any_cfi)
+            && let CompiledSlice::Slabs { slabs, .. } = &compiled
+        {
+            for slab in slabs.iter() {
+                for &name in &slab.extern_names {
+                    if !scratch.slab_extern_names.contains(&name) {
+                        scratch.slab_extern_names.push(name);
+                    }
+                }
             }
-            let Some(code) = compiled.get(index) else {
-                continue;
-            };
-            if !code.may_have_extern() {
-                continue;
+            if !scratch.slab_extern_names.is_empty() {
+                if scratch.slab_extern_names.len() > 1 {
+                    scratch.slab_extern_names.sort_unstable();
+                }
+                let ext_len = scratch.slab_extern_names.len();
+                let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
+                let mut long_names = false;
+                for &name in &scratch.slab_extern_names {
+                    let nlen = name.len();
+                    match lengths.get_mut(nlen / 64) {
+                        Some(word) => *word |= 1 << (nlen % 64),
+                        None => long_names = true,
+                    }
+                }
+                let may_extern = |name: &str| {
+                    lengths
+                        .get(name.len() / 64)
+                        .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
+                };
+                scratch.matched.clear();
+                scratch.matched.resize(ext_len, None);
+                let functions = module
+                    .funcs
+                    .iter()
+                    .map(|function| function.name.as_str())
+                    .zip(scratch.func_symbols.iter());
+                let statics = module.datas.iter().map(|data| data.name.as_str()).zip(scratch.data_symbols.iter());
+                for (name, symbol) in functions.chain(statics) {
+                    let Some(symbol) = *symbol else {
+                        continue;
+                    };
+                    if !may_extern(name) {
+                        continue;
+                    }
+                    if let Ok(at) = scratch.slab_extern_names.binary_search(&name) {
+                        scratch.matched[at] = scratch.matched[at].or(Some(symbol));
+                    }
+                }
+                scratch.extern_symbols.reserve(ext_len);
+                for (ei, &name) in scratch.slab_extern_names.iter().enumerate() {
+                    let sym = scratch.matched[ei].unwrap_or_else(|| object.import(name, SymbolKind::Func));
+                    scratch.extern_symbols.push(sym);
+                }
+                scratch.slab_extern_offsets.reserve(slabs.len());
+                for slab in slabs.iter() {
+                    scratch.slab_extern_offsets.push(scratch.slab_extern_syms.len());
+                    for &name in &slab.extern_names {
+                        let at = scratch.slab_extern_names.binary_search(&name).expect("pre-resolved slab extern");
+                        scratch.slab_extern_syms.push(scratch.extern_symbols[at]);
+                    }
+                }
             }
-            for ri in 0..code.reloc_len() {
-                let (_, _, target, _) = code.reloc_at(ri);
-                if let TargetRef::Extern(name) = target {
+        }
+    } else {
+        if (any_relocs || any_cfi) && (!icf_scanned || !scratch.icf.externs.is_empty() || !precompiled_sections.is_empty()) {
+            for index in 0..compiled.len() {
+                if enable_icf && (scratch.icf.func_alias[index] as usize != index || scratch.icf.func_stub[index] != ICF_EMPTY) {
+                    continue;
+                }
+                let Some(code) = compiled.get(index) else {
+                    continue;
+                };
+                if !code.may_have_extern() {
+                    continue;
+                }
+                for ri in 0..code.reloc_len() {
+                    let (_, _, target, _) = code.reloc_at(ri);
+                    if let TargetRef::Extern(name) = target {
+                        scratch.externs.insert(name);
+                    }
+                }
+                if !code.cfi().is_empty()
+                    && let Some(TargetRef::Extern(name)) = code.personality()
+                {
                     scratch.externs.insert(name);
                 }
             }
-            if !code.cfi().is_empty()
-                && let Some(TargetRef::Extern(name)) = code.personality()
-            {
-                scratch.externs.insert(name);
+            for (_, _, helper) in &precompiled_sections {
+                for reloc in &helper.relocs {
+                    scratch.externs.insert(reloc.symbol.as_str());
+                }
             }
         }
-        for (_, _, helper) in &precompiled_sections {
-            for reloc in &helper.relocs {
-                scratch.externs.insert(reloc.symbol.as_str());
+        if !scratch.externs.is_empty() {
+            let ext_len = scratch.externs.len();
+            let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
+            let mut long_names = false;
+            for ei in 0..ext_len {
+                let nlen = scratch.externs.name_at(ei).len();
+                match lengths.get_mut(nlen / 64) {
+                    Some(word) => *word |= 1 << (nlen % 64),
+                    None => long_names = true,
+                }
             }
-        }
-    }
-    scratch.extern_symbols.clear();
-    if !scratch.externs.is_empty() {
-        let ext_len = scratch.externs.len();
-        let mut lengths = [0u64; EXTERN_LENGTH_WORDS];
-        let mut long_names = false;
-        for ei in 0..ext_len {
-            let nlen = scratch.externs.name_at(ei).len();
-            match lengths.get_mut(nlen / 64) {
-                Some(word) => *word |= 1 << (nlen % 64),
-                None => long_names = true,
-            }
-        }
-        let may_extern = |name: &str| {
-            lengths
-                .get(name.len() / 64)
-                .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
-        };
-        scratch.matched.clear();
-        scratch.matched.resize(ext_len, None);
-        let functions = module
-            .funcs
-            .iter()
-            .map(|function| function.name.as_str())
-            .zip(scratch.func_symbols.iter());
-        let statics = module.datas.iter().map(|data| data.name.as_str()).zip(scratch.data_symbols.iter());
-        for (name, symbol) in functions.chain(statics) {
-            let Some(symbol) = *symbol else {
-                continue;
+            let may_extern = |name: &str| {
+                lengths
+                    .get(name.len() / 64)
+                    .map_or(long_names, |word| word >> (name.len() % 64) & 1 != 0)
             };
-            if !may_extern(name) {
-                continue;
+            scratch.matched.clear();
+            scratch.matched.resize(ext_len, None);
+            let functions = module
+                .funcs
+                .iter()
+                .map(|function| function.name.as_str())
+                .zip(scratch.func_symbols.iter());
+            let statics = module.datas.iter().map(|data| data.name.as_str()).zip(scratch.data_symbols.iter());
+            for (name, symbol) in functions.chain(statics) {
+                let Some(symbol) = *symbol else {
+                    continue;
+                };
+                if !may_extern(name) {
+                    continue;
+                }
+                if let Some(at) = scratch.externs.get(name) {
+                    scratch.matched[at] = scratch.matched[at].or(Some(symbol));
+                }
             }
-            if let Some(at) = scratch.externs.get(name) {
-                scratch.matched[at] = scratch.matched[at].or(Some(symbol));
+            for (&name, &symbol) in &precompiled_symbols {
+                if !may_extern(name) {
+                    continue;
+                }
+                if let Some(at) = scratch.externs.get(name) {
+                    scratch.matched[at] = scratch.matched[at].or(Some(symbol));
+                }
             }
-        }
-        for (&name, &symbol) in &precompiled_symbols {
-            if !may_extern(name) {
-                continue;
+            scratch.extern_symbols.reserve(ext_len);
+            for ei in 0..ext_len {
+                let found = scratch.matched[ei];
+                let sym = found.unwrap_or_else(|| object.import(scratch.externs.name_at(ei), SymbolKind::Func));
+                scratch.extern_symbols.push(sym);
             }
-            if let Some(at) = scratch.externs.get(name) {
-                scratch.matched[at] = scratch.matched[at].or(Some(symbol));
-            }
-        }
-        scratch.extern_symbols.reserve(ext_len);
-        for ei in 0..ext_len {
-            let found = scratch.matched[ei];
-            let sym = found.unwrap_or_else(|| object.import(scratch.externs.name_at(ei), SymbolKind::Func));
-            scratch.extern_symbols.push(sym);
         }
     }
 
@@ -5039,66 +5136,51 @@ fn write_object_with_scratch(
                 continue;
             }
             if !merged && !enable_icf {
-                if let FuncRef::Slab { slab, func } = code {
+                if let FuncRef::Slab { slab, func, slab_idx } = code {
                     let raw = &slab.relocs[func.reloc_start as usize..(func.reloc_start + func.reloc_len) as usize];
-                    let mut all_resolved = true;
-                    for r in raw {
-                        match r.target {
-                            SlabTarget::Func(fi) => {
-                                if scratch.func_symbols[fi as usize].is_none() {
-                                    all_resolved = false;
-                                    break;
-                                }
-                            }
-                            SlabTarget::Data(di) => {
-                                if scratch.data_symbols[di as usize].is_none() {
-                                    all_resolved = false;
-                                    break;
-                                }
-                            }
-                            SlabTarget::Extern(_) => {}
-                        }
-                    }
-                    if !all_resolved {
-                        for r in raw {
-                            match r.target {
-                                SlabTarget::Func(fi) => {
-                                    let fi = fi as usize;
-                                    if scratch.func_symbols[fi].is_none() {
-                                        scratch.func_symbols[fi] = Some(object.import(&module.funcs.raw[fi].name, SymbolKind::Func));
-                                    }
-                                }
-                                SlabTarget::Data(di) => {
-                                    let di = di as usize;
-                                    if scratch.data_symbols[di].is_none() {
-                                        let declared = &module.datas.raw[di];
-                                        let kind = if declared.tls { SymbolKind::Tls } else { SymbolKind::Data };
-                                        scratch.data_symbols[di] = Some(object.import(&declared.name, kind));
-                                    }
-                                }
-                                SlabTarget::Extern(_) => {}
-                            }
-                        }
-                    }
-                    let relocs_out = &mut object.section_mut(section).relocations;
+                    let slab_ext_base = if use_slab_externs && !scratch.slab_extern_offsets.is_empty() {
+                        scratch.slab_extern_offsets[slab_idx as usize]
+                    } else {
+                        0
+                    };
+                    let mut relocs_out = std::mem::take(&mut object.section_mut(section).relocations);
                     relocs_out.reserve(raw.len());
                     for r in raw {
                         let (symbol, extra_addend) = match r.target {
                             SlabTarget::Func(fi) => {
-                                let Some(sym) = (unsafe { *scratch.func_symbols.get_unchecked(fi as usize) }) else {
-                                    unreachable!()
+                                let fi = fi as usize;
+                                let sym = match unsafe { *scratch.func_symbols.get_unchecked(fi) } {
+                                    Some(sym) => sym,
+                                    None => {
+                                        let sym = object.import(&module.funcs.raw[fi].name, SymbolKind::Func);
+                                        scratch.func_symbols[fi] = Some(sym);
+                                        sym
+                                    }
                                 };
                                 (sym, 0)
                             }
                             SlabTarget::Data(di) => {
-                                let Some(sym) = (unsafe { *scratch.data_symbols.get_unchecked(di as usize) }) else {
-                                    unreachable!()
+                                let di = di as usize;
+                                let sym = match unsafe { *scratch.data_symbols.get_unchecked(di) } {
+                                    Some(sym) => sym,
+                                    None => {
+                                        let declared = &module.datas.raw[di];
+                                        let kind = if declared.tls { SymbolKind::Tls } else { SymbolKind::Data };
+                                        let sym = object.import(&declared.name, kind);
+                                        scratch.data_symbols[di] = Some(sym);
+                                        sym
+                                    }
                                 };
-                                (sym, unsafe { *scratch.data_sym_addends.get_unchecked(di as usize) })
+                                (sym, unsafe { *scratch.data_sym_addends.get_unchecked(di) })
                             }
                             SlabTarget::Extern(ei) => {
-                                let name = slab.extern_names[ei as usize];
-                                (scratch.extern_symbols[scratch.externs.get(name).expect("code extern")], 0)
+                                let sym = if use_slab_externs {
+                                    unsafe { *scratch.slab_extern_syms.get_unchecked(slab_ext_base + ei as usize) }
+                                } else {
+                                    let name = slab.extern_names[ei as usize];
+                                    scratch.extern_symbols[scratch.externs.get(name).expect("code extern")]
+                                };
+                                (sym, 0)
                             }
                         };
                         relocs_out.push(Relocation {
@@ -5108,6 +5190,7 @@ fn write_object_with_scratch(
                             kind: r.kind,
                         });
                     }
+                    object.section_mut(section).relocations = relocs_out;
                     continue;
                 }
                 object.section_mut(section).relocations.reserve(rlen);
@@ -5140,7 +5223,15 @@ fn write_object_with_scratch(
                             };
                             (sym, scratch.data_sym_addends[di])
                         }
-                        TargetRef::Extern(name) => (scratch.extern_symbols[scratch.externs.get(name).expect("code extern")], 0),
+                        TargetRef::Extern(name) => {
+                            let sym = if use_slab_externs {
+                                let at = scratch.slab_extern_names.binary_search(&name).expect("code extern");
+                                scratch.extern_symbols[at]
+                            } else {
+                                scratch.extern_symbols[scratch.externs.get(name).expect("code extern")]
+                            };
+                            (sym, 0)
+                        }
                     };
                     object.section_mut(section).relocations.push(Relocation {
                         offset_bytes: reloc_offset,
@@ -5244,7 +5335,15 @@ fn write_object_with_scratch(
                             add,
                         )
                     }
-                    TargetRef::Extern(name) => (scratch.extern_symbols[scratch.externs.get(name).expect("code extern")], 0),
+                    TargetRef::Extern(name) => {
+                        let sym = if use_slab_externs {
+                            let at = scratch.slab_extern_names.binary_search(&name).expect("code extern");
+                            scratch.extern_symbols[at]
+                        } else {
+                            scratch.extern_symbols[scratch.externs.get(name).expect("code extern")]
+                        };
+                        (sym, 0)
+                    }
                 };
                 let relocation = Relocation {
                     offset_bytes: base + reloc_offset,
@@ -5283,7 +5382,14 @@ fn write_object_with_scratch(
                     };
                     resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, mapped)
                 }
-                TargetRef::Extern(name) => scratch.extern_symbols[scratch.externs.get(name).expect("personality extern")],
+                TargetRef::Extern(name) => {
+                    if use_slab_externs {
+                        let at = scratch.slab_extern_names.binary_search(&name).expect("personality extern");
+                        scratch.extern_symbols[at]
+                    } else {
+                        scratch.extern_symbols[scratch.externs.get(name).expect("personality extern")]
+                    }
+                }
             });
             let lsda = if call_sites.is_empty() {
                 None
