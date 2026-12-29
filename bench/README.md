@@ -70,3 +70,17 @@ stderr gets one `sample` line per build. stdout gets, sorted by repo, profile, s
 `test` prints a `test` line per repository and compiler (passed, failed, ignored, test binaries that crashed, compile errors), a `regression` line for each test that passes with LLVM but not with that compiler, a `fallback` line for each distinct fallback message, and a `run` line per `run` spec with the exit status, stdout size and its FNV-1a hash after durations (a number followed by ns, us, µs, ms, s or m) are masked. LLVM runs each spec twice and says whether its own output repeats (`llvm_repeatable`); nanorust says whether it matches it (`same_as_llvm`).
 
 `census` builds each repository with LLVM in debug with `--all-targets`, with `nanorust-bench` as `RUSTC_WRAPPER`: after each successful rustc invocation it runs the same invocation again with `-Zunpretty=mir` and counts MIR lines per feature (128-bit integers, floats, checked arithmetic, casts, transmutes, atomics, SIMD and `core::arch`, inline asm, thread locals, `dyn` and calls through vtables and function pointers, closures, async bodies, `catch_unwind`, cleanup blocks, `should_panic` tests, bit and memory intrinsics, `extern "C"`, statics). It counts the MIR of the crate's own definitions; generic and inline code from other crates is counted where it is defined. It prints a `census` line per repository (units by kind: lib, bin, test, proc macro, build script), a `census_feature` line per feature with the crates that use it most, and `census_corpus` lines across the corpus.
+## Kernels
+
+`bench/kernels/run.sh RUINT_DIR NANORUST_DIR [WORK_DIR]` builds four isolated release configurations of a patched ruint 1.21.1 checkout (LLVM and NanoRust, each with the `nanorust-kernels` feature off and on), runs the loop benchmark in `bench/kernels/bench.rs`, and requires matching result checksums across all four. Kernel calls are lowered only on AArch64 today; see `docs/DESIGN.md` for the x86-64 TODO.
+
+Baseline on Apple Silicon (`aarch64-apple-darwin`) with `KERNEL_BENCH_ITERATIONS=100000` (ns per operation, matching checksum `e45da9ede3a961e5`):
+
+| configuration | add | sub | mul | shift | cmp | divrem | addmod | mulmod | exp |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| LLVM, kernels off | 0.77 | 1.38 | 6.39 | 6.40 | 1.83 | 15.90 | 25.82 | 69.92 | 979.37 |
+| LLVM, kernels on | 0.65 | 1.21 | 6.44 | 4.54 | 1.16 | 20.80 | 37.89 | 573.98 | 525.57 |
+| NanoRust, kernels off | 28.87 | 28.23 | 20.01 | 124.23 | 22.08 | 174.00 | 218.36 | 349.80 | 22268.16 |
+| NanoRust, kernels on | 21.90 | 25.27 | 26.48 | 53.42 | 7.17 | 77.40 | 65.30 | 602.33 | 971.53 |
+
+The out-of-line `addmod`, `mulmod` and `exp` kernel bodies are IR built by `crates/kernel-bodies` and called from AArch64 code.

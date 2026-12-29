@@ -554,6 +554,11 @@ impl<'a> Record<'a> {
         self.u32(S::DefExtra, def as usize)
     }
 
+    #[inline(always)]
+    pub fn def_kernel(&self, def: u32) -> u32 {
+        self.u32(S::DefKernel, def as usize)
+    }
+
     pub fn def_span(&self, def: u32) -> Option<(&'a str, u32, u32)> {
         let file = self.u32(S::DefSpanFile, def as usize);
         (file != NONE).then(|| {

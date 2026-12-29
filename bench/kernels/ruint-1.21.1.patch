@@ -1,0 +1,192 @@
+--- a/src/add.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/add.rs	2026-12-29 10:41:09.436225711 +0100
+@@ -175,6 +175,10 @@
+     #[inline(always)]
+     #[must_use]
+     pub const fn wrapping_add(self, rhs: Self) -> Self {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return Self::from_kernel_words(nanorust_kernels::u256::add(self.kernel_words(), rhs.kernel_words()));
++        }
+         self.overflowing_add(rhs).0
+     }
+ 
+@@ -189,6 +193,10 @@
+     #[inline(always)]
+     #[must_use]
+     pub const fn wrapping_sub(self, rhs: Self) -> Self {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return Self::from_kernel_words(nanorust_kernels::u256::sub(self.kernel_words(), rhs.kernel_words()));
++        }
+         self.overflowing_sub(rhs).0
+     }
+ }
+--- a/src/bits.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/bits.rs	2026-12-29 10:41:09.438801107 +0100
+@@ -464,6 +464,10 @@
+     #[inline(always)]
+     #[must_use]
+     pub const fn wrapping_shl(self, rhs: usize) -> Self {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return Self::from_kernel_words(nanorust_kernels::u256::shl(self.kernel_words(), rhs as u64));
++        }
+         if Self::SHIFT_SELECT {
+             return self.shl_select(rhs);
+         }
+@@ -578,6 +582,10 @@
+     #[inline(always)]
+     #[must_use]
+     pub const fn wrapping_shr(self, rhs: usize) -> Self {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return Self::from_kernel_words(nanorust_kernels::u256::shr(self.kernel_words(), rhs as u64));
++        }
+         if Self::SHIFT_SELECT {
+             return self.shr_select(rhs, 0);
+         }
+@@ -606,6 +614,10 @@
+         if BITS == 0 {
+             return Self::ZERO;
+         }
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return Self::from_kernel_words(nanorust_kernels::u256::sar(self.kernel_words(), rhs as u64));
++        }
+         if Self::SHIFT_SELECT {
+             // Sign-extend the top limb so the shift moves copies of the sign
+             // bit down, then clear the bits above `BITS` again.
+--- a/src/cmp.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/cmp.rs	2026-12-29 10:41:09.442735096 +0100
+@@ -25,7 +25,13 @@
+     }
+ 
+     cmp_fns! {
+-        lt, <  => |a, b| algorithms::lt(a.as_limbs(), b.as_limbs()),
++        lt, <  => |a, b| {
++            #[cfg(feature = "nanorust-kernels")]
++            if Self::KERNEL {
++                return nanorust_kernels::u256::lt(a.kernel_words(), b.kernel_words());
++            }
++            algorithms::lt(a.as_limbs(), b.as_limbs())
++        },
+         gt, >  => |a, b| Self::lt(b, a),
+         ge, >= => |a, b| !Self::lt(a, b),
+         le, <= => |a, b| !Self::lt(b, a),
+@@ -121,6 +127,10 @@
+     #[inline]
+     #[must_use]
+     pub fn is_zero(&self) -> bool {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return nanorust_kernels::u256::is_zero(self.kernel_words());
++        }
+         if cfg!(any(target_arch = "riscv32", target_arch = "riscv64")) {
+             // On riscv, comparing against a materialized `Self::ZERO` becomes a
+             // `bcmp`/`memcmp` libcall; OR-accumulating the limbs avoids both
+--- a/src/div.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/div.rs	2026-12-29 10:41:09.442902722 +0100
+@@ -78,6 +78,15 @@
+     #[must_use]
+     #[track_caller]
+     pub fn div_rem(mut self, mut rhs: Self) -> (Self, Self) {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            if rhs.is_zero() {
++                panic!("attempt to divide by zero");
++            }
++            let [q0, q1, q2, q3, r0, r1, r2, r3] =
++                nanorust_kernels::u256::div_rem(self.kernel_words(), rhs.kernel_words());
++            return (Self::from_kernel_words([q0, q1, q2, q3]), Self::from_kernel_words([r0, r1, r2, r3]));
++        }
+         if LIMBS == 1 {
+             let q = &mut self.limbs[0];
+             let r = &mut rhs.limbs[0];
+@@ -138,6 +147,10 @@
+     #[must_use]
+     #[track_caller]
+     pub fn wrapping_rem(self, mut rhs: Self) -> Self {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return self.div_rem(rhs).1;
++        }
+         if LIMBS == 1 {
+             return self.div_rem(rhs).1;
+         }
+--- a/src/lib.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/lib.rs	2026-12-29 10:46:01.789283660 +0100
+@@ -458,3 +458,23 @@
+         });
+     }
+ }
++
++#[allow(dead_code)]
++impl<const BITS: usize, const LIMBS: usize> Uint<BITS, LIMBS> {
++    pub(crate) const KERNEL: bool = BITS == 256 && LIMBS == 4;
++
++    #[inline(always)]
++    pub(crate) const fn kernel_words(&self) -> [u64; 4] {
++        [self.limbs[0], self.limbs[1], self.limbs[2], self.limbs[3]]
++    }
++
++    #[inline(always)]
++    pub(crate) const fn from_kernel_words(words: [u64; 4]) -> Self {
++        let mut limbs = [0u64; LIMBS];
++        limbs[0] = words[0];
++        limbs[1] = words[1];
++        limbs[2] = words[2];
++        limbs[3] = words[3];
++        Self::from_limbs(limbs)
++    }
++}
+--- a/src/modular.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/modular.rs	2026-12-29 10:41:09.439843490 +0100
+@@ -31,6 +31,10 @@
+     #[inline]
+     #[must_use]
+     pub fn add_mod(self, rhs: Self, mut modulus: Self) -> Self {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return Self::from_kernel_words(nanorust_kernels::u256::addmod(self.kernel_words(), rhs.kernel_words(), modulus.kernel_words()));
++        }
+         // Fast path for a modulus with a nonzero high limb and operands whose
+         // high limbs do not exceed it, which implies that the operands are less
+         // than twice the modulus. This covers already reduced operands.
+@@ -106,6 +110,10 @@
+     #[inline(always)]
+     #[must_use]
+     pub fn mul_mod(self, rhs: Self, mut modulus: Self) -> Self {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return Self::from_kernel_words(nanorust_kernels::u256::mulmod(self.kernel_words(), rhs.kernel_words(), modulus.kernel_words()));
++        }
+         self.mul_mod_by_ref(&rhs, &mut modulus);
+         modulus
+     }
+--- a/src/mul.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/mul.rs	2026-12-29 10:41:09.442220759 +0100
+@@ -77,6 +77,10 @@
+     #[inline(always)]
+     #[must_use]
+     pub const fn wrapping_mul(self, rhs: Self) -> Self {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return Self::from_kernel_words(nanorust_kernels::u256::mul(self.kernel_words(), rhs.kernel_words()));
++        }
+         let mut result = Self::ZERO;
+         algorithms::addmul_n(&mut result.limbs, self.as_limbs(), rhs.as_limbs());
+         result.apply_mask();
+--- a/src/pow.rs	2006-07-24 03:21:28.000000000 +0200
++++ b/src/pow.rs	2026-12-29 10:41:09.437319428 +0100
+@@ -117,6 +117,10 @@
+     #[inline]
+     #[must_use]
+     pub const fn wrapping_pow(mut self, mut exp: Self) -> Self {
++        #[cfg(feature = "nanorust-kernels")]
++        if Self::KERNEL {
++            return Self::from_kernel_words(nanorust_kernels::u256::exp(self.kernel_words(), exp.kernel_words()));
++        }
+         if BITS == 0 {
+             return self;
+         }

@@ -95,6 +95,9 @@ pub enum Canary {
     KernelDivSaturatedDigitLow,
     KernelDivPowerMaskKeepsBit,
     KernelDivWordRemainderUnshifted,
+    KernelAddModSkipsReduce,
+    KernelMulModSkipsBit,
+    KernelExpSkipsSquare,
     RemoteAcceptsWrongBlob,
     StoreForgetsScriptRuns,
     HostsetFollowsDevDeps,
@@ -460,6 +463,9 @@ impl Canary {
         Canary::KernelDivSaturatedDigitLow,
         Canary::KernelDivPowerMaskKeepsBit,
         Canary::KernelDivWordRemainderUnshifted,
+        Canary::KernelAddModSkipsReduce,
+        Canary::KernelMulModSkipsBit,
+        Canary::KernelExpSkipsSquare,
         Canary::RemoteAcceptsWrongBlob,
         Canary::StoreForgetsScriptRuns,
         Canary::HostsetFollowsDevDeps,
@@ -804,6 +810,9 @@ impl Canary {
             Canary::KernelDivSaturatedDigitLow => "kernel-div-saturated-digit-low",
             Canary::KernelDivPowerMaskKeepsBit => "kernel-div-power-mask-keeps-bit",
             Canary::KernelDivWordRemainderUnshifted => "kernel-div-word-remainder-unshifted",
+            Canary::KernelAddModSkipsReduce => "kernel-addmod-skips-reduce",
+            Canary::KernelMulModSkipsBit => "kernel-mulmod-skips-bit",
+            Canary::KernelExpSkipsSquare => "kernel-exp-skips-square",
             Canary::RemoteAcceptsWrongBlob => "remote-accepts-wrong-blob",
             Canary::StoreForgetsScriptRuns => "store-forgets-script-runs",
             Canary::HostsetFollowsDevDeps => "hostset-follows-dev-deps",
@@ -1236,6 +1245,9 @@ impl Canary {
             | Canary::KernelDivSaturatedDigitLow
             | Canary::KernelDivPowerMaskKeepsBit
             | Canary::KernelDivWordRemainderUnshifted
+            | Canary::KernelAddModSkipsReduce
+            | Canary::KernelMulModSkipsBit
+            | Canary::KernelExpSkipsSquare
             | Canary::RegallocEdgeMoveCycle
             | Canary::RegallocRematLiveRangeSplit
             | Canary::AllocatorReloadKeepsClobbered => Check::Native,

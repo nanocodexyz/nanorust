@@ -1,6 +1,6 @@
 use crate::ty::{K, Ty, Tys};
 use nanorust_index::{DenseBitSet, IndexVec};
-use nanorust_ir::{FastMap, FastSet, Signature};
+use nanorust_ir::{FastMap, FastSet, Kernel, Signature};
 
 pub const NONE: u32 = u32::MAX;
 const SMALL_PATH_CAP: usize = 96;
@@ -611,6 +611,7 @@ pub struct World {
     pub lang: std::sync::Arc<FastMap<u32, u32>>,
     pub lang_items: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     pub track_caller_defs: std::sync::Arc<FastSet<u32>>,
+    pub kernel_defs: std::sync::Arc<FastMap<u32, Kernel>>,
     pub bridged_ext_defs: std::sync::Arc<FastSet<u32>>,
     pub layouts: Vec<std::sync::Arc<Layout>>,
     pub layout_of: IndexVec<Ty, u32>,
@@ -2187,6 +2188,7 @@ pub struct WorldSnapshot {
     lang: std::sync::Arc<FastMap<u32, u32>>,
     lang_items: std::sync::Arc<std::collections::BTreeMap<String, u32>>,
     track_caller_defs: std::sync::Arc<FastSet<u32>>,
+    kernel_defs: std::sync::Arc<FastMap<u32, Kernel>>,
     bridged_ext_defs: std::sync::Arc<FastSet<u32>>,
     layouts: Vec<std::sync::Arc<Layout>>,
     layout_of: IndexVec<Ty, u32>,
@@ -2300,6 +2302,7 @@ impl WorldSnapshot {
             lang: world.lang.clone(),
             lang_items: world.lang_items.clone(),
             track_caller_defs: world.track_caller_defs.clone(),
+            kernel_defs: world.kernel_defs.clone(),
             bridged_ext_defs: world.bridged_ext_defs.clone(),
             layouts: world.layouts.clone(),
             layout_of: world.layout_of.clone(),
@@ -2407,6 +2410,7 @@ impl WorldSnapshot {
             lang: self.lang.clone(),
             lang_items: self.lang_items.clone(),
             track_caller_defs: self.track_caller_defs.clone(),
+            kernel_defs: self.kernel_defs.clone(),
             bridged_ext_defs: self.bridged_ext_defs.clone(),
             layouts: self.layouts.clone(),
             layout_of: self.layout_of.clone(),
@@ -2574,6 +2578,7 @@ impl World {
             lang: std::sync::Arc::clone(&self.lang),
             lang_items: std::sync::Arc::clone(&self.lang_items),
             track_caller_defs: std::sync::Arc::clone(&self.track_caller_defs),
+            kernel_defs: std::sync::Arc::clone(&self.kernel_defs),
             bridged_ext_defs: std::sync::Arc::clone(&self.bridged_ext_defs),
             layouts: if with_lower_caches { self.layouts.clone() } else { Vec::new() },
             layout_of: if with_lower_caches {

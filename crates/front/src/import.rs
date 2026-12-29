@@ -4,7 +4,7 @@ use nanorust_export::Record;
 use nanorust_export::schema;
 use nanorust_export::section::S;
 use nanorust_ir::{AbiParam, CallConv, ParamKind, Signature, Type};
-use nanorust_ir::{FastMap, FastSet};
+use nanorust_ir::{FastMap, FastSet, Kernel};
 use std::os::fd::AsRawFd;
 use std::os::raw::c_void;
 use std::path::Path;
@@ -368,6 +368,9 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
                 world.ext.def_of_hash.insert(hash, def);
                 world.ext.def_src.insert(def, (local, found));
                 world.def_hash.insert(def, hash);
+                if let Some(kernel) = Kernel::from_export_code(rec.def_kernel(found)) {
+                    std::sync::Arc::make_mut(&mut world.kernel_defs).insert(def, kernel);
+                }
                 matched.push((found, def));
                 stats.defs_matched += 1;
                 if has_children.contains(&def) {

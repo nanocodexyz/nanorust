@@ -328,6 +328,9 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         if row == NONE {
             continue;
         }
+        if let Some(kernel) = world.kernel_defs.get(&(def as u32)) {
+            b.set(S::DefKernel, row, kernel.export_code() as u128);
+        }
         let parent = world.def_parent[def];
         let parent_row = if parent != NONE && (parent as usize) < def_map.len() && parent as usize != def {
             def_map[parent as usize]

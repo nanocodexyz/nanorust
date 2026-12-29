@@ -657,16 +657,22 @@ pub fn compile_object_with_opt(module: &nanorust_ir::Module, release: bool) -> R
     compile_object_with_helpers(module, release, &BTreeMap::new())
 }
 
-pub fn compile_object_with_helpers(
-    module: &nanorust_ir::Module,
-    release: bool,
-    helpers: &BTreeMap<String, nanorust_backend::Precompiled>,
-) -> Result<Vec<u8>, String> {
-    let target = if cfg!(target_arch = "aarch64") {
+pub fn host_object_target() -> nanorust_backend::Target {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        nanorust_backend::Target::Aarch64Darwin
+    } else if cfg!(target_arch = "aarch64") {
         nanorust_backend::Target::Aarch64Linux
     } else {
         nanorust_backend::Target::X86_64Linux
-    };
+    }
+}
+
+pub fn compile_object_for_target(
+    module: &nanorust_ir::Module,
+    release: bool,
+    helpers: &BTreeMap<String, nanorust_backend::Precompiled>,
+    target: nanorust_backend::Target,
+) -> Result<Vec<u8>, String> {
     let defined = module.funcs.iter().filter(|f| f.body.is_some()).count();
     let threads = if defined >= 16 {
         crate::program::max_threads().min(defined / 8).max(1)
@@ -679,6 +685,31 @@ pub fn compile_object_with_helpers(
         nanorust_backend::OptLevel::Template
     };
     nanorust_backend::compile_module_threads(module, target, opt, helpers, threads).map_err(|e| format!("codegen failed: {e:?}"))
+}
+
+pub fn compile_host_object_with_opt(module: &nanorust_ir::Module, release: bool) -> Result<Vec<u8>, String> {
+    compile_object_for_target(module, release, &BTreeMap::new(), host_object_target())
+}
+
+pub fn compile_host_object_with_helpers(
+    module: &nanorust_ir::Module,
+    release: bool,
+    helpers: &BTreeMap<String, nanorust_backend::Precompiled>,
+) -> Result<Vec<u8>, String> {
+    compile_object_for_target(module, release, helpers, host_object_target())
+}
+
+pub fn compile_object_with_helpers(
+    module: &nanorust_ir::Module,
+    release: bool,
+    helpers: &BTreeMap<String, nanorust_backend::Precompiled>,
+) -> Result<Vec<u8>, String> {
+    let target = if cfg!(target_arch = "aarch64") {
+        nanorust_backend::Target::Aarch64Linux
+    } else {
+        nanorust_backend::Target::X86_64Linux
+    };
+    compile_object_for_target(module, release, helpers, target)
 }
 
 #[derive(Default)]

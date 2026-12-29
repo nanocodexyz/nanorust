@@ -10383,6 +10383,8 @@ impl<'a> Lower<'a> {
                     | "copysign"
                     | "checked_shl"
                     | "checked_shr"
+                    | "unbounded_shl"
+                    | "unbounded_shr"
                     | "saturating_mul"
                     | "next_power_of_two"
                     | "next_multiple_of"
@@ -18539,24 +18541,26 @@ impl<'a> Lower<'a> {
             let neg = self.b.binary(BinaryOp::Isub, z, sv);
             return Ok(Some(V::Scalar(neg)));
         }
-        if name == "index"
+        if matches!(name.as_str(), "index" | "index_mut")
             && values.len() == 2
             && rk.is_ref()
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Slice
-            && values[1].1 == Tys::USIZE
             && self.world.tys.kind(ret_ty).is_ref()
         {
-            let elem_ty = self.world.tys.inner(self.world.tys.inner(recv_ty));
-            if self.world.tys.inner(ret_ty) == elem_ty {
-                let (ptr, len) = self.pair(values[0].0, recv_ty)?;
+            let slice_inner = self.world.tys.inner(recv_ty);
+            let elem_ty = self.world.tys.inner(slice_inner);
+            let ret_inner = self.world.tys.inner(ret_ty);
+            let (ptr, len) = self.pair(values[0].0, recv_ty)?;
+            let idx_ty = values[1].1;
+            if idx_ty == Tys::USIZE && ret_inner == elem_ty {
                 let idx = self.scalar(values[1].0, Tys::USIZE)?;
                 let oob = self.b.icmp(IntCC::Uge, idx, len);
                 let ok_bb = self.b.create_block();
                 let fail_bb = self.b.create_block();
                 self.b.brif(oob, fail_bb, &[], ok_bb, &[]);
                 self.b.switch_to_block(fail_bb);
-                let loc = self.location(expr)?;
-                self.panic_call("panic_bounds_check", &[loc, idx, len])?;
+                self.b.set_cold(fail_bb);
+                self.panic_bounds_check_call(idx, len, expr)?;
                 self.b.switch_to_block(ok_bb);
                 let elay = self.lay(elem_ty)?;
                 let out_ptr = if elay.size == 0 {
@@ -18568,6 +18572,101 @@ impl<'a> Lower<'a> {
                     self.b.binary(BinaryOp::Iadd, ptr, off_p)
                 };
                 return Ok(Some(V::Scalar(out_ptr)));
+            }
+            let slice_ty = self.world.tys.slice(elem_ty);
+            if ret_inner == slice_ty && self.world.tys.kind(idx_ty) == K::Adt {
+                let idef = self.world.tys.a(idx_ty);
+                let zero64 = self.b.iconst(Type::I64, 0);
+                let one64 = self.b.iconst(Type::I64, 1);
+                let (start, end, extra_ok) = if self.world.lang_def("RangeFull") == Some(idef) {
+                    (zero64, len, self.b.iconst(Type::I8, 1))
+                } else if self.world.lang_def("Range") == Some(idef) {
+                    let Some((s_off, _)) = self.field_offset_by_name(idx_ty, "start")? else {
+                        return Ok(None);
+                    };
+                    let Some((e_off, _)) = self.field_offset_by_name(idx_ty, "end")? else {
+                        return Ok(None);
+                    };
+                    let rp = self.spill(values[1].0, idx_ty)?;
+                    let addr = self.place_addr(rp, idx_ty, expr)?;
+                    let sv = self.b.load(Type::I64, MemFlags::aligned(8), addr, s_off as i32);
+                    let ev = self.b.load(Type::I64, MemFlags::aligned(8), addr, e_off as i32);
+                    (sv, ev, self.b.iconst(Type::I8, 1))
+                } else if self.world.lang_def("RangeFrom") == Some(idef) {
+                    let Some((s_off, _)) = self.field_offset_by_name(idx_ty, "start")? else {
+                        return Ok(None);
+                    };
+                    let rp = self.spill(values[1].0, idx_ty)?;
+                    let addr = self.place_addr(rp, idx_ty, expr)?;
+                    let sv = self.b.load(Type::I64, MemFlags::aligned(8), addr, s_off as i32);
+                    (sv, len, self.b.iconst(Type::I8, 1))
+                } else if self.world.lang_def("RangeTo") == Some(idef) {
+                    let Some((e_off, _)) = self.field_offset_by_name(idx_ty, "end")? else {
+                        return Ok(None);
+                    };
+                    let rp = self.spill(values[1].0, idx_ty)?;
+                    let addr = self.place_addr(rp, idx_ty, expr)?;
+                    let ev = self.b.load(Type::I64, MemFlags::aligned(8), addr, e_off as i32);
+                    (zero64, ev, self.b.iconst(Type::I8, 1))
+                } else if self.world.lang_def("RangeToInclusive") == Some(idef) {
+                    let Some((e_off, _)) = self.field_offset_by_name(idx_ty, "end")? else {
+                        return Ok(None);
+                    };
+                    let rp = self.spill(values[1].0, idx_ty)?;
+                    let addr = self.place_addr(rp, idx_ty, expr)?;
+                    let ev = self.b.load(Type::I64, MemFlags::aligned(8), addr, e_off as i32);
+                    let max_u64 = self.b.iconst(Type::I64, u64::MAX as u128);
+                    let not_max = self.b.icmp(IntCC::Ne, ev, max_u64);
+                    let e = self.b.binary(BinaryOp::Iadd, ev, one64);
+                    (zero64, e, not_max)
+                } else if self.world.lang_def("RangeInclusive") == Some(idef) {
+                    let Some((s_off, _)) = self.field_offset_by_name(idx_ty, "start")? else {
+                        return Ok(None);
+                    };
+                    let Some((e_off, _)) = self.field_offset_by_name(idx_ty, "end")? else {
+                        return Ok(None);
+                    };
+                    let rp = self.spill(values[1].0, idx_ty)?;
+                    let addr = self.place_addr(rp, idx_ty, expr)?;
+                    let sv = self.b.load(Type::I64, MemFlags::aligned(8), addr, s_off as i32);
+                    let einc = self.b.load(Type::I64, MemFlags::aligned(8), addr, e_off as i32);
+                    let exhausted = if let Some((x_off, _)) = self.field_offset_by_name(idx_ty, "exhausted")? {
+                        let x = self.b.load(Type::I8, MemFlags::aligned(1), addr, x_off as i32);
+                        let zero8 = self.b.iconst(Type::I8, 0);
+                        self.b.icmp(IntCC::Eq, x, zero8)
+                    } else {
+                        self.b.iconst(Type::I8, 1)
+                    };
+                    let max_u64 = self.b.iconst(Type::I64, u64::MAX as u128);
+                    let not_max = self.b.icmp(IntCC::Ne, einc, max_u64);
+                    let ok = self.b.binary(BinaryOp::Band, exhausted, not_max);
+                    let ev = self.b.binary(BinaryOp::Iadd, einc, one64);
+                    (sv, ev, ok)
+                } else {
+                    return Ok(None);
+                };
+                let le_ok = self.b.icmp(IntCC::Ule, start, end);
+                let hi_ok = self.b.icmp(IntCC::Ule, end, len);
+                let ok0 = self.b.binary(BinaryOp::Band, le_ok, hi_ok);
+                let ok = self.b.binary(BinaryOp::Band, ok0, extra_ok);
+                let good = self.b.create_block();
+                let bad = self.b.create_block();
+                self.b.brif(ok, good, &[], bad, &[]);
+                self.b.switch_to_block(bad);
+                self.b.set_cold(bad);
+                self.panic_bounds_check_call(end, len, expr)?;
+                self.b.switch_to_block(good);
+                let new_len = self.b.binary(BinaryOp::Isub, end, start);
+                let elay = self.lay(elem_ty)?;
+                let out_ptr = if elay.size == 0 {
+                    ptr
+                } else {
+                    let es = self.b.iconst(Type::I64, elay.size as u128);
+                    let off = self.b.binary(BinaryOp::Imul, start, es);
+                    let off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, off);
+                    self.b.binary(BinaryOp::Iadd, ptr, off_p)
+                };
+                return Ok(Some(V::Pair(out_ptr, new_len)));
             }
         }
         if name == "copied"
@@ -25618,8 +25717,7 @@ impl<'a> Lower<'a> {
             self.b.brif(ok, good, &[], bad, &[]);
             self.b.switch_to_block(bad);
             self.b.set_cold(bad);
-            let location = self.location(expr)?;
-            self.panic_call("panic_bounds_check", &[idx, len, location])?;
+            self.panic_bounds_check_call(idx, len, expr)?;
             self.b.switch_to_block(good);
             let lay = self.lay(elem_ty)?;
             if lay.size == 0 {
@@ -25647,8 +25745,7 @@ impl<'a> Lower<'a> {
             self.b.brif(ok, good, &[], bad, &[]);
             self.b.switch_to_block(bad);
             self.b.set_cold(bad);
-            let location = self.location(expr)?;
-            self.panic_call("panic_bounds_check", &[idx, len, location])?;
+            self.panic_bounds_check_call(idx, len, expr)?;
             self.b.switch_to_block(good);
             let lay = self.lay(elem_ty)?;
             if lay.size == 0 {

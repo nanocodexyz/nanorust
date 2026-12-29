@@ -51,6 +51,7 @@ fn read_source(
     library: Option<&nanorust_syntax::expand::Library>,
 ) -> Option<SourceFile> {
     let text = String::from_utf8(sources.read(path)?).ok()?;
+    let raw_hash = crate::program::source_kernel_hash(&text);
     let pre = if text.contains("macro_rules!") || library.is_some_and(|lib| lib.any_invoked_in(&text)) {
         let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
         let options = nanorust_syntax::expand::Options {
@@ -83,6 +84,7 @@ fn read_source(
         path: path.to_string(),
         source,
         file,
+        raw_hash,
     })
 }
 

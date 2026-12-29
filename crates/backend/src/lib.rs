@@ -3,7 +3,7 @@ mod tier;
 
 pub use tier::{AutoTierSummary, FunctionTier, classify_function_tier, classify_module_tiers, is_cold_or_glue_symbol, summarize_tiers};
 
-use nanorust_ir::{DataId, DataInit, FuncId, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
+use nanorust_ir::{DataId, DataInit, FuncId, InstData, Linkage, Module, SymbolRef, VerifyError, Visibility, verify_module};
 use nanorust_object::unwind::{CallSite, Cfi, Frame};
 use nanorust_object::{Binding, Object, ObjectError, RelocKind, Relocation, SectionId, SectionKind, SymbolId, SymbolKind};
 use std::any::Any;
@@ -1423,6 +1423,38 @@ pub fn code_generator(target: Target) -> Box<dyn CodeGenerator> {
     }
 }
 
+fn module_needs_kernel_bodies(module: &Module) -> bool {
+    for function in module.funcs.iter() {
+        let Some(body) = &function.body else {
+            continue;
+        };
+        for inst in body.insts.iter() {
+            if let InstData::Kernel { kernel, .. } = inst
+                && let Some(name) = kernel.info().body
+                && module.func_by_name(name).is_none_or(|id| module.funcs[id].body.is_none())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn prepare_kernel_bodies(module: &mut Module) {
+    if module_needs_kernel_bodies(module) {
+        nanorust_kernel_bodies::add_used(module);
+    }
+}
+
+fn with_kernel_bodies<T>(module: &Module, compile: impl FnOnce(&Module) -> Result<T, BackendError>) -> Result<T, BackendError> {
+    if !module_needs_kernel_bodies(module) {
+        return compile(module);
+    }
+    let mut owned = module.clone();
+    nanorust_kernel_bodies::add_used(&mut owned);
+    compile(&owned)
+}
+
 pub fn compile_module(module: &Module, target: Target, opt: OptLevel) -> Result<Vec<u8>, BackendError> {
     compile_module_precompiled(module, target, opt, &BTreeMap::new())
 }
@@ -1854,7 +1886,7 @@ fn compile_module_auto_mode(
 }
 
 pub fn compile_module_auto(module: &Module, target: Target) -> Result<Vec<u8>, BackendError> {
-    compile_module_auto_mode(module, target, &BTreeMap::new(), 1, true)
+    with_kernel_bodies(module, |module| compile_module_auto_mode(module, target, &BTreeMap::new(), 1, true))
 }
 
 pub fn compile_module_auto_threads(
@@ -1863,7 +1895,9 @@ pub fn compile_module_auto_threads(
     precompiled: &BTreeMap<String, Precompiled>,
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
-    compile_module_auto_mode(module, target, precompiled, threads, true)
+    with_kernel_bodies(module, |module| {
+        compile_module_auto_mode(module, target, precompiled, threads, true)
+    })
 }
 
 pub fn compile_verified_module_auto_threads(
@@ -1872,7 +1906,9 @@ pub fn compile_verified_module_auto_threads(
     precompiled: &BTreeMap<String, Precompiled>,
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
-    compile_module_auto_mode(module, target, precompiled, threads, false)
+    with_kernel_bodies(module, |module| {
+        compile_module_auto_mode(module, target, precompiled, threads, false)
+    })
 }
 
 pub fn compile_module_auto_in_place(
@@ -1882,6 +1918,7 @@ pub fn compile_module_auto_in_place(
     verify: bool,
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
+    prepare_kernel_bodies(module);
     compile_module_auto_mode(module, target, precompiled, threads, verify)
 }
 
@@ -2056,7 +2093,9 @@ pub fn compile_module_precompiled(
     opt: OptLevel,
     precompiled: &BTreeMap<String, Precompiled>,
 ) -> Result<Vec<u8>, BackendError> {
-    compile_module_precompiled_mode(module, target, opt, precompiled, true)
+    with_kernel_bodies(module, |module| {
+        compile_module_precompiled_mode(module, target, opt, precompiled, true)
+    })
 }
 
 fn compile_module_precompiled_mode(
@@ -2380,7 +2419,9 @@ pub fn compile_module_threads(
     precompiled: &BTreeMap<String, Precompiled>,
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
-    compile_module_threads_mode(module, target, opt, precompiled, threads, true)
+    with_kernel_bodies(module, |module| {
+        compile_module_threads_mode(module, target, opt, precompiled, threads, true)
+    })
 }
 
 pub fn compile_verified_module_threads(
@@ -2390,7 +2431,9 @@ pub fn compile_verified_module_threads(
     precompiled: &BTreeMap<String, Precompiled>,
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
-    compile_module_threads_mode(module, target, opt, precompiled, threads, false)
+    with_kernel_bodies(module, |module| {
+        compile_module_threads_mode(module, target, opt, precompiled, threads, false)
+    })
 }
 
 fn compile_module_threads_mode(
@@ -2542,6 +2585,7 @@ pub fn compile_module_in_place(
     verify: bool,
     threads: usize,
 ) -> Result<Vec<u8>, BackendError> {
+    prepare_kernel_bodies(module);
     assert!(threads >= 1);
     if auto_tier() && matches!(opt, OptLevel::None | OptLevel::Template | OptLevel::Speed) {
         return compile_module_auto_mode(module, target, precompiled, threads, verify);
@@ -2609,6 +2653,18 @@ pub fn compile_module_in_place(
 }
 
 pub fn generate_module_threads(
+    module: &Module,
+    target: Target,
+    opt: OptLevel,
+    precompiled: &BTreeMap<String, Precompiled>,
+    threads: usize,
+) -> Result<Vec<u8>, BackendError> {
+    with_kernel_bodies(module, |module| {
+        generate_module_threads_prepared(module, target, opt, precompiled, threads)
+    })
+}
+
+fn generate_module_threads_prepared(
     module: &Module,
     target: Target,
     opt: OptLevel,
@@ -2812,7 +2868,9 @@ pub fn compile_module_with(
     opt: OptLevel,
     generator: &mut dyn CodeGenerator,
 ) -> Result<Vec<u8>, BackendError> {
-    compile_module_inner(module, target, opt, generator, &BTreeMap::new())
+    with_kernel_bodies(module, |module| {
+        compile_module_inner(module, target, opt, generator, &BTreeMap::new())
+    })
 }
 
 fn compile_module_inner(

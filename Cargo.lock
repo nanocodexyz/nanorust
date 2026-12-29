@@ -48,6 +48,7 @@ dependencies = [
  "nanorust-aarch64",
  "nanorust-index",
  "nanorust-ir",
+ "nanorust-kernel-bodies",
  "nanorust-object",
  "nanorust-opt",
  "nanorust-sim-core",

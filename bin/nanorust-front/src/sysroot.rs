@@ -25,6 +25,79 @@ pub fn host_triple() -> &'static str {
     }
 }
 
+fn active_toolchain_names(host: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if !out.iter().any(|existing| existing == name) {
+            out.push(name.to_string());
+        }
+        if !name.contains('-') || name.rsplit('-').next().is_some_and(|last| last.parse::<u32>().is_ok()) {
+            let host_name = format!("{name}-{host}");
+            if !out.iter().any(|existing| existing == &host_name) {
+                out.push(host_name);
+            }
+        }
+    };
+    if let Ok(value) = std::env::var("RUSTUP_TOOLCHAIN")
+        && !value.is_empty()
+    {
+        push(&value);
+    }
+    let mut dir = std::env::current_dir().ok();
+    while let Some(d) = dir {
+        let toml = d.join("rust-toolchain.toml");
+        if let Ok(text) = std::fs::read_to_string(&toml) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("channel")
+                    && let Some((_, value)) = rest.split_once('=')
+                {
+                    let value = value.trim().trim_matches('"').trim_matches('\'');
+                    push(value);
+                }
+            }
+            break;
+        }
+        let plain = d.join("rust-toolchain");
+        if let Ok(text) = std::fs::read_to_string(&plain)
+            && let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('['))
+        {
+            push(line);
+            break;
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+    let mut settings = Vec::new();
+    if let Ok(rh) = std::env::var("RUSTUP_HOME")
+        && !rh.is_empty()
+    {
+        settings.push(PathBuf::from(rh).join("settings.toml"));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join(".rustup").join("settings.toml");
+        if !settings.contains(&p) {
+            settings.push(p);
+        }
+    }
+    for path in settings {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("default_toolchain")
+                    && let Some((_, value)) = rest.split_once('=')
+                {
+                    push(value.trim().trim_matches('"').trim_matches('\''));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn find_sysroot_lib_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     let host = host_triple();
     let has_libstd = |dir: &Path| -> bool {
@@ -67,6 +140,14 @@ pub fn find_sysroot_lib_dir(explicit: Option<&Path>) -> Option<PathBuf> {
         tc_dirs.push(PathBuf::from(home).join(".rustup").join("toolchains"));
     }
     tc_dirs.push(PathBuf::from("/opt/hand-tools/.rustup/toolchains"));
+    let preferred = active_toolchain_names(host);
+    for tc_dir in &tc_dirs {
+        for name in &preferred {
+            if let Some(found) = resolve(&tc_dir.join(name)) {
+                return Some(found);
+            }
+        }
+    }
     for tc_dir in tc_dirs {
         if let Ok(entries) = std::fs::read_dir(&tc_dir) {
             let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();

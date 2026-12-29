@@ -591,15 +591,16 @@ pub fn check_pow2_udiv_urem(seed: u64, settings: &crate::programs::Settings, sta
     ];
     let dir = settings.work.join(format!("pow2-divrem-{seed}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let res = match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+    let outcome = native_outcome(&module, &calls, &dir);
+    let res = match outcome.accepted_calls() {
+        Some(count) => {
             stats.native_calls += count as u64;
             Ok(())
         }
-        other => Err(native_violation(
+        None => Err(native_violation(
             seed,
             "Pow2DivRemFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
         )),
     };
@@ -749,15 +750,16 @@ pub fn check_nullable_noalias(seed: u64, settings: &crate::programs::Settings, s
     ];
     let dir = settings.work.join(format!("nullable-noalias-{seed}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let res = match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+    let outcome = native_outcome(&module, &calls, &dir);
+    let res = match outcome.accepted_calls() {
+        Some(count) => {
             stats.native_calls += count as u64;
             Ok(())
         }
-        other => Err(native_violation(
+        None => Err(native_violation(
             seed,
             "NullableNoAliasFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
         )),
     };
@@ -837,15 +839,16 @@ pub fn check_debug_non_rpo_liveness(seed: u64, settings: &crate::programs::Setti
     ];
     let dir = settings.work.join(format!("debug-non-rpo-{seed}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let res = match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+    let outcome = native_outcome(&module, &calls, &dir);
+    let res = match outcome.accepted_calls() {
+        Some(count) => {
             stats.native_calls += count as u64;
             Ok(())
         }
-        other => Err(native_violation(
+        None => Err(native_violation(
             seed,
             "DebugNonRpoLivenessFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
         )),
     };
@@ -951,15 +954,16 @@ pub fn check_carry_chains(seed: u64, settings: &crate::programs::Settings, stats
         .collect();
     let dir = settings.work.join(format!("carry-chains-{seed}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let res = match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+    let outcome = native_outcome(&module, &calls, &dir);
+    let res = match outcome.accepted_calls() {
+        Some(count) => {
             stats.native_calls += count as u64;
             Ok(())
         }
-        other => Err(native_violation(
+        None => Err(native_violation(
             seed,
             "CarryChainFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
         )),
     };
@@ -1093,10 +1097,23 @@ fn kernel_inputs(kernel: Kernel, seed: u64) -> Vec<Vec<u128>> {
             ([max, 0, 0, sign - 1], [0x0e31_7d74_b7d6_f52a, 0, sign - 1, 0]),
             ([q, r, mixed, max], [mixed | sign, 0, 0, 0]),
         ];
-        return divisions
+        let mut inputs: Vec<Vec<u128>> = divisions
             .iter()
             .map(|(a, b)| wide(&[a.as_slice(), b.as_slice()].concat()))
             .collect();
+        let mut state = seed ^ 0x517c_c1b7_2722_0a95;
+        for _ in 0..8 {
+            let mut next = || {
+                state = state.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(0xbf58_476d_1ce4_e5b9);
+                let x = state;
+                state = state ^ (state >> 31);
+                [x, state.rotate_left(13), x ^ state.rotate_left(29), state.rotate_left(47)]
+            };
+            let a = next();
+            let b = next();
+            inputs.push(wide(&[a.as_slice(), b.as_slice()].concat()));
+        }
+        return inputs;
     }
     if kernel.is_shift() {
         let mut amounts = super::generate::KERNEL_SHIFT_EDGES.to_vec();
@@ -1111,8 +1128,58 @@ fn kernel_inputs(kernel: Kernel, seed: u64) -> Vec<Vec<u128>> {
         }
         return inputs;
     }
+    if info.operands.len() == 12 {
+        let zero = [0u64; 4];
+        let one = [1u64, 0, 0, 0];
+        let all = [max, max, max, max];
+        let mixed = r ^ q;
+        let moduli = [zero, one, all, word, top, [q | 1, r, mixed, 0], [r, max, 1, q]];
+        let mut inputs = Vec::new();
+        for (a, b) in &pairs {
+            for m in &moduli {
+                inputs.push(wide(&[a.as_slice(), b.as_slice(), m.as_slice()].concat()));
+            }
+        }
+        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..16 {
+            let mut next = || {
+                state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(0x94d0_49bb_1331_11eb);
+                let x = state;
+                state = state ^ (state >> 29);
+                [x ^ (state << 13), state, x.rotate_left(17), state.rotate_left(41)]
+            };
+            let a = next();
+            let b = next();
+            let m = next();
+            inputs.push(wide(&[a.as_slice(), b.as_slice(), m.as_slice()].concat()));
+        }
+        inputs.push(wide(
+            &[
+                [max, max, max, 0].as_slice(),
+                [max, max, max, 0].as_slice(),
+                [0, max, max, 1].as_slice(),
+            ]
+            .concat(),
+        ));
+        return inputs;
+    }
     if info.operands.len() == 8 {
-        return pairs.iter().map(|(a, b)| wide(&[a.as_slice(), b.as_slice()].concat())).collect();
+        let mut inputs: Vec<Vec<u128>> = pairs.iter().map(|(a, b)| wide(&[a.as_slice(), b.as_slice()].concat())).collect();
+        if kernel == Kernel::U256Exp {
+            let mut state = seed ^ 0x2545_f491_4f6c_dd1d;
+            for _ in 0..4 {
+                let mut next = || {
+                    state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(0x94d0_49bb_1331_11eb);
+                    let x = state;
+                    state = state ^ (state >> 33);
+                    [x, state.rotate_left(7), x ^ state.rotate_left(19), state.rotate_left(53)]
+                };
+                let a = next();
+                let b = next();
+                inputs.push(wide(&[a.as_slice(), b.as_slice()].concat()));
+            }
+        }
+        return inputs;
     }
     let mut inputs: Vec<Vec<u128>> = words.iter().map(|limbs| wide(limbs)).collect();
     inputs.push(vec![0; 4]);
@@ -1121,10 +1188,112 @@ fn kernel_inputs(kernel: Kernel, seed: u64) -> Vec<Vec<u128>> {
     inputs
 }
 
+fn known_kernel_cases() -> Vec<(Kernel, Vec<u128>, Vec<u128>)> {
+    let w = |limbs: [u64; 4]| limbs.map(u128::from);
+    let operands = |parts: &[[u128; 4]]| parts.iter().flat_map(|part| part.iter().copied()).collect::<Vec<_>>();
+    let max = w([u64::MAX; 4]);
+    let one = [1u128, 0, 0, 0];
+    let zero = [0u128; 4];
+    let cases: [(Kernel, Vec<[u128; 4]>, Vec<u128>); 16] = [
+        (
+            Kernel::U256AddMod,
+            vec![w([5, 0, 0, 0]), w([7, 0, 0, 0]), w([6, 0, 0, 0])],
+            vec![0, 0, 0, 0],
+        ),
+        (Kernel::U256AddMod, vec![max, one, w([7, 0, 0, 0])], vec![2, 0, 0, 0]),
+        (
+            Kernel::U256AddMod,
+            vec![max, max, w([u64::MAX - 1, u64::MAX, u64::MAX, u64::MAX])],
+            vec![2, 0, 0, 0],
+        ),
+        (Kernel::U256AddMod, vec![max, one, one], vec![0, 0, 0, 0]),
+        (
+            Kernel::U256MulMod,
+            vec![w([0, 0, 1, 0]), w([0, 0, 1, 0]), w([u64::MAX, u64::MAX, u64::MAX, u64::MAX])],
+            vec![1, 0, 0, 0],
+        ),
+        (
+            Kernel::U256MulMod,
+            vec![w([10, 0, 0, 0]), w([10, 0, 0, 0]), w([7, 0, 0, 0])],
+            vec![2, 0, 0, 0],
+        ),
+        (Kernel::U256MulMod, vec![max, max, w([0, 0, 0, 1 << 63])], vec![1, 0, 0, 0]),
+        (Kernel::U256MulMod, vec![max, max, max], vec![0, 0, 0, 0]),
+        (Kernel::U256Exp, vec![w([2, 0, 0, 0]), w([255, 0, 0, 0])], vec![0, 0, 0, 1 << 63]),
+        (Kernel::U256Exp, vec![w([3, 0, 0, 0]), w([5, 0, 0, 0])], vec![243, 0, 0, 0]),
+        (Kernel::U256Exp, vec![zero, zero], vec![1, 0, 0, 0]),
+        (Kernel::U256Exp, vec![max, w([2, 0, 0, 0])], vec![1, 0, 0, 0]),
+        (Kernel::U256Exp, vec![max, w([3, 0, 0, 0])], vec![u64::MAX as u128; 4]),
+        (
+            Kernel::U256DivRem,
+            vec![w([10, 0, 0, 0]), w([3, 0, 0, 0])],
+            vec![3, 0, 0, 0, 1, 0, 0, 0],
+        ),
+        (
+            Kernel::U256DivRem,
+            vec![w([0, 0, 0, 1]), w([3, 0, 0, 0])],
+            vec![6148914691236517205, 6148914691236517205, 6148914691236517205, 0, 1, 0, 0, 0],
+        ),
+        (
+            Kernel::U256DivRem,
+            vec![max, w([2, 0, 0, 0])],
+            vec![u64::MAX as u128, u64::MAX as u128, u64::MAX as u128, (1u128 << 63) - 1, 1, 0, 0, 0],
+        ),
+    ];
+    cases
+        .into_iter()
+        .map(|(kernel, parts, expected)| (kernel, operands(&parts), expected))
+        .collect()
+}
+
+fn check_known_kernel_answers(cases: &[(Kernel, Vec<u128>, Vec<u128>)]) -> Result<(), String> {
+    for (kernel, operands, expected) in cases {
+        let got = kernel.eval(operands);
+        if got != *expected {
+            return Err(format!("{kernel} operands={operands:?} expected={expected:?} got={got:?}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_kernels(seed: u64, settings: &crate::programs::Settings, stats: &mut Stats) -> Result<(), Violation> {
     let module = parse_module(&kernel_module()).expect("valid kernel module");
+    let known = known_kernel_cases();
+    if let Err(detail) = check_known_kernel_answers(&known) {
+        return Err(native_violation(seed, "KernelKnownAnswerFailed", detail, &module));
+    }
     verify_module(&module).expect("kernel module verifies");
-    let mut calls = Vec::new();
+    let mut known_calls = Vec::new();
+    let mut known_expected = Vec::new();
+    for (kernel, operands, expected) in &known {
+        for (index, want) in expected.iter().enumerate() {
+            known_calls.push((kernel_function_name(*kernel, index), operands.clone()));
+            known_expected.push(crate::ir::check::canonical_result(kernel.info().results[index], *want));
+        }
+    }
+    let interpreted = crate::ir::check::interpret(&module, &known_calls);
+    for ((call, want), got) in known_calls.iter().zip(&known_expected).zip(&interpreted) {
+        match &got.result {
+            Ok(values) if values.first() == Some(want) => {}
+            Ok(values) => {
+                return Err(native_violation(
+                    seed,
+                    "KernelKnownAnswerFailed",
+                    format!("{} operands={:?} expected={want:#x} interp={values:x?}", call.0, call.1),
+                    &module,
+                ));
+            }
+            Err(trap) => {
+                return Err(native_violation(
+                    seed,
+                    "KernelKnownAnswerFailed",
+                    format!("{} operands={:?} trapped in interpreter: {trap:?}", call.0, call.1),
+                    &module,
+                ));
+            }
+        }
+    }
+    let mut calls = known_calls;
     for kernel in Kernel::ALL {
         let inputs = kernel_inputs(*kernel, seed);
         for name in kernel_function_names(*kernel) {
@@ -1135,18 +1304,20 @@ pub fn check_kernels(seed: u64, settings: &crate::programs::Settings, stats: &mu
     }
     let dir = settings.work.join(format!("kernels-{seed}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let res = match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
-            stats.native_calls += count as u64;
-            Ok(())
-        }
-        NativeOutcome::Unsupported(_) => Ok(()),
-        other => Err(native_violation(
+    let require_native = native::host_is_aarch64();
+    let outcome = native_outcome(&module, &calls, &dir);
+    let res = if let Some(count) = outcome.accepted_calls() {
+        stats.native_calls += count as u64;
+        Ok(())
+    } else if matches!(&outcome, NativeOutcome::Unsupported(_)) && !require_native {
+        Ok(())
+    } else {
+        Err(native_violation(
             seed,
             "KernelWorkloadFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
-        )),
+        ))
     };
     let _ = std::fs::remove_dir_all(&dir);
     res
@@ -1256,18 +1427,19 @@ pub fn check_wide_memops(seed: u64, settings: &crate::programs::Settings, stats:
     }
     let dir = settings.work.join(format!("wide-memops-{seed}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let res = match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
-            stats.native_calls += count as u64;
-            Ok(())
-        }
-        NativeOutcome::Unsupported(_) => Ok(()),
-        other => Err(native_violation(
+    let outcome = native_outcome(&module, &calls, &dir);
+    let res = if let Some(count) = outcome.accepted_calls() {
+        stats.native_calls += count as u64;
+        Ok(())
+    } else if matches!(&outcome, NativeOutcome::Unsupported(_)) {
+        Ok(())
+    } else {
+        Err(native_violation(
             seed,
             "WideMemopsFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
-        )),
+        ))
     };
     let _ = std::fs::remove_dir_all(&dir);
     res
@@ -1373,15 +1545,16 @@ pub fn check_brif_chains(seed: u64, settings: &crate::programs::Settings, stats:
         .collect();
     let dir = settings.work.join(format!("brif-chains-{seed}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let res = match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+    let outcome = native_outcome(&module, &calls, &dir);
+    let res = match outcome.accepted_calls() {
+        Some(count) => {
             stats.native_calls += count as u64;
             Ok(())
         }
-        other => Err(native_violation(
+        None => Err(native_violation(
             seed,
             "BrifChainFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
         )),
     };
@@ -1467,15 +1640,16 @@ pub fn check_unsigned_reduces(seed: u64, settings: &crate::programs::Settings, s
         .collect();
     let dir = settings.work.join(format!("unsigned-reduces-{seed}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let res = match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+    let outcome = native_outcome(&module, &calls, &dir);
+    let res = match outcome.accepted_calls() {
+        Some(count) => {
             stats.native_calls += count as u64;
             Ok(())
         }
-        other => Err(native_violation(
+        None => Err(native_violation(
             seed,
             "UnsignedReduceFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
         )),
     };
@@ -1518,15 +1692,16 @@ pub fn check_select_flags(seed: u64, settings: &crate::programs::Settings, stats
     ];
     let dir = settings.work.join(format!("select-flags-{seed}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let res = match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+    let outcome = native_outcome(&module, &calls, &dir);
+    let res = match outcome.accepted_calls() {
+        Some(count) => {
             stats.native_calls += count as u64;
             Ok(())
         }
-        other => Err(native_violation(
+        None => Err(native_violation(
             seed,
             "SelectFlagsFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
         )),
     };

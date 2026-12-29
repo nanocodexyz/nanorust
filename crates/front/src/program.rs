@@ -247,6 +247,14 @@ pub struct ColdProgram {
     pub verdict_misses: usize,
 }
 
+pub(crate) fn source_kernel_hash(source: &str) -> u128 {
+    if source.contains("kernel") {
+        nanorust_ir::kernel_source_hash(source)
+    } else {
+        0
+    }
+}
+
 pub fn expand_file(
     path: &str,
     text: &str,
@@ -292,7 +300,7 @@ pub fn has_macro_invocation(text: &str) -> bool {
 }
 
 fn expand_inline_stringify(source: &str) -> Option<String> {
-    if !source.contains("stringify!") {
+    if !source.contains("stringify") {
         return None;
     }
     let bytes = source.as_bytes();
@@ -317,65 +325,74 @@ fn expand_inline_stringify(source: &str) -> Option<String> {
             out.push_str(&source[start..i]);
             continue;
         }
-        if source[i..].starts_with("stringify!") && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
-            let mut j = i + "stringify!".len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
+        let ident_start = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let after_name = i + "stringify".len();
+        let ident_end = after_name >= bytes.len() || !(bytes[after_name].is_ascii_alphanumeric() || bytes[after_name] == b'_');
+        if ident_start && ident_end && source[i..].starts_with("stringify") {
+            let mut bang = after_name;
+            while bang < bytes.len() && bytes[bang].is_ascii_whitespace() {
+                bang += 1;
             }
-            if j < bytes.len() && matches!(bytes[j], b'(' | b'[' | b'{') {
-                let open = bytes[j];
-                let close = match open {
-                    b'(' => b')',
-                    b'[' => b']',
-                    _ => b'}',
-                };
-                let inner_start = j + 1;
-                let mut depth = 1usize;
-                let mut k = inner_start;
-                while k < bytes.len() && depth > 0 {
-                    if bytes[k] == b'"' {
-                        k += 1;
-                        while k < bytes.len() {
-                            if bytes[k] == b'\\' && k + 1 < bytes.len() {
-                                k += 2;
-                                continue;
-                            }
-                            if bytes[k] == b'"' {
+            if bang < bytes.len() && bytes[bang] == b'!' {
+                let mut j = bang + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'(' | b'[' | b'{') {
+                    let open = bytes[j];
+                    let close = match open {
+                        b'(' => b')',
+                        b'[' => b']',
+                        _ => b'}',
+                    };
+                    let inner_start = j + 1;
+                    let mut depth = 1usize;
+                    let mut k = inner_start;
+                    while k < bytes.len() && depth > 0 {
+                        if bytes[k] == b'"' {
+                            k += 1;
+                            while k < bytes.len() {
+                                if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                                    k += 2;
+                                    continue;
+                                }
+                                if bytes[k] == b'"' {
+                                    k += 1;
+                                    break;
+                                }
                                 k += 1;
+                            }
+                            continue;
+                        }
+                        if bytes[k] == open {
+                            depth += 1;
+                        } else if bytes[k] == close {
+                            depth -= 1;
+                            if depth == 0 {
                                 break;
                             }
-                            k += 1;
                         }
-                        continue;
+                        k += 1;
                     }
-                    if bytes[k] == open {
-                        depth += 1;
-                    } else if bytes[k] == close {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                if depth == 0 {
-                    let inner = source[inner_start..k].trim();
-                    if !inner.contains('$') {
-                        out.push('"');
-                        for ch in inner.chars() {
-                            match ch {
-                                '\\' => out.push_str("\\\\"),
-                                '"' => out.push_str("\\\""),
-                                '\n' => out.push_str("\\n"),
-                                '\r' => out.push_str("\\r"),
-                                '\t' => out.push_str("\\t"),
-                                _ => out.push(ch),
+                    if depth == 0 {
+                        let inner = source[inner_start..k].trim();
+                        if !inner.contains('$') {
+                            out.push('"');
+                            for ch in inner.chars() {
+                                match ch {
+                                    '\\' => out.push_str("\\\\"),
+                                    '"' => out.push_str("\\\""),
+                                    '\n' => out.push_str("\\n"),
+                                    '\r' => out.push_str("\\r"),
+                                    '\t' => out.push_str("\\t"),
+                                    _ => out.push(ch),
+                                }
                             }
+                            out.push('"');
+                            i = k + 1;
+                            changed = true;
+                            continue;
                         }
-                        out.push('"');
-                        i = k + 1;
-                        changed = true;
-                        continue;
                     }
                 }
             }
@@ -537,6 +554,7 @@ pub fn expand_file_with_library(
     menv: &crate::macros::MacroEnv<'_>,
     library: Option<&nanorust_syntax::expand::Library>,
 ) -> SourceFile {
+    let raw_hash = source_kernel_hash(text);
     let has_bang = has_macro_invocation(text);
     let asm_source = if has_bang && text.contains("asm!") {
         crate::macros::expand_macro_use_mods(text, path, edition, cfg, menv)
@@ -635,6 +653,7 @@ pub fn expand_file_with_library(
         path: path.to_string(),
         source,
         file,
+        raw_hash,
     }
 }
 
@@ -643,6 +662,7 @@ pub fn parse_file(path: &str, source: String) -> Result<SourceFile, String> {
 }
 
 pub fn parse_edition(path: &str, source: String, edition: nanorust_syntax::Edition) -> Result<SourceFile, String> {
+    let raw_hash = source_kernel_hash(&source);
     let mut file = nanorust_syntax::File::default();
     if let Some(error) = file.parse(&source, edition) {
         return Err(format!("{path}: parse error {error:?}"));
@@ -651,6 +671,7 @@ pub fn parse_edition(path: &str, source: String, edition: nanorust_syntax::Editi
         path: path.to_string(),
         source,
         file,
+        raw_hash,
     })
 }
 
@@ -7181,6 +7202,9 @@ fn emit_nrx_record_with_rlib_into(
             flags |= schema::DEF_TRACK_CALLER;
         }
         let row = builder.def(hash, segment, export_name, kind, krate, flags);
+        if let Some(kernel) = world.kernel_defs.get(&def_u32) {
+            builder.set(ExportSection::DefKernel, row, kernel.export_code() as u128);
+        }
         def_map[def] = row;
     }
 
@@ -13528,6 +13552,63 @@ fn collect_elf_defined_syms_pure(bytes: &[u8], out: &mut std::collections::BTree
     }
 }
 
+fn collect_macho_defined_syms_pure(bytes: &[u8], out: &mut std::collections::BTreeSet<String>) {
+    if bytes.len() < 32 || bytes[0..4] != [0xcf, 0xfa, 0xed, 0xfe] {
+        return;
+    }
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = bytes.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let Some(ncmds) = read_u32(16) else {
+        return;
+    };
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        let (Some(cmd), Some(cmdsize)) = (read_u32(off), read_u32(off + 4)) else {
+            break;
+        };
+        let cmdsize = cmdsize as usize;
+        if cmdsize < 8 || off.saturating_add(cmdsize) > bytes.len() {
+            break;
+        }
+        if cmd == 0x2 {
+            let (Some(symoff), Some(nsyms), Some(stroff), Some(strsize)) =
+                (read_u32(off + 8), read_u32(off + 12), read_u32(off + 16), read_u32(off + 20))
+            else {
+                return;
+            };
+            let Some(strtab) = bytes.get(stroff as usize..(stroff as usize).saturating_add(strsize as usize)) else {
+                return;
+            };
+            for index in 0..nsyms as usize {
+                let base = (symoff as usize).saturating_add(index.saturating_mul(16));
+                let (Some(strx), Some(&n_type), Some(&n_sect)) = (read_u32(base), bytes.get(base + 4), bytes.get(base + 5)) else {
+                    break;
+                };
+                let external = n_type & 0x01 != 0;
+                let stab = n_type & 0xe0 != 0;
+                let kind = n_type & 0x0e;
+                if stab || !external || n_sect == 0 || !matches!(kind, 0x0e | 0x02) {
+                    continue;
+                }
+                let Some(tail) = strtab.get(strx as usize..) else {
+                    continue;
+                };
+                let end = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+                if let Ok(name) = std::str::from_utf8(&tail[..end]) {
+                    let name = name.strip_prefix('_').unwrap_or(name);
+                    if !name.is_empty() {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+            return;
+        }
+        off = off.saturating_add(cmdsize);
+    }
+}
+
 fn collect_rlib_defined_syms_pure(bytes: &[u8], out: &mut std::collections::BTreeSet<String>) {
     if bytes.len() < 8
         || &bytes[0..8]
@@ -13543,14 +13624,24 @@ fn collect_rlib_defined_syms_pure(bytes: &[u8], out: &mut std::collections::BTre
         let Ok(size) = size_str.parse::<usize>() else {
             break;
         };
-        let data_start = pos + 60;
+        let mut data_start = pos + 60;
         let data_end = data_start.saturating_add(size);
         if data_end > bytes.len() {
             break;
         }
+        if let Some(rest) = hdr[0..16].strip_prefix(b"#1/")
+            && let Ok(name_len) = std::str::from_utf8(rest).unwrap_or("").trim().parse::<usize>()
+        {
+            data_start = data_start.saturating_add(name_len);
+            if data_start > data_end {
+                break;
+            }
+        }
         let member = &bytes[data_start..data_end];
         if member.len() >= 64 && member[0..4] == [0x7f, b'E', b'L', b'F'] {
             collect_elf_defined_syms_pure(member, out);
+        } else if member.len() >= 32 && member[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
+            collect_macho_defined_syms_pure(member, out);
         }
         pos = data_end + (data_end & 1);
     }

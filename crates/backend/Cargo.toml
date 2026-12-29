@@ -10,6 +10,7 @@ name = "nanorust_backend"
 [dependencies]
 nanorust-index = { path = "../index" }
 nanorust-ir = { path = "../ir" }
+nanorust-kernel-bodies = { path = "../kernel-bodies" }
 nanorust-object = { path = "../object" }
 nanorust-opt = { path = "../opt" }
 nanorust-sim-core = { path = "../sim-core" }

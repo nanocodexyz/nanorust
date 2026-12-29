@@ -4,6 +4,8 @@
 // RUN: grep -v '^//' "%s" > "%t/crate/src/main.rs"
 // RUN: sh -c 'set -eu; FRONT="$(dirname "$1")/nanorust-front"; env -i HOME="$HOME" PATH="/usr/bin:/bin" NANORUST_MAX_THREADS=2 "$FRONT" export-sysroot --out "$2/exp1"; env -i HOME="$HOME" PATH="/usr/bin:/bin" NANORUST_MAX_THREADS=1 "$FRONT" export-sysroot --out "$2/exp2"; for f in "$2/exp1"/*.nrx; do b=$(basename "$f"); cmp -s "$f" "$2/exp2/$b" || { echo "DIFF $b"; exit 1; }; done' _ "%nanorust" "%t"
 // RUN: sh -c 'set -eu; env -i HOME="$HOME" PATH="/usr/bin:/bin" NANORUST_HOME="$2/home" NANORUST_MAX_THREADS=2 CARGO_TARGET_DIR="$2/target" NANORUST_STORE="$2/store" "$1" build --manifest-path "$2/crate/Cargo.toml"' _ "%nanorust" "%t"
+// RUN: sh -c 'set -eu; d=$(dirname "$(find "$2/home/sysroot-export" -name "core-*.nrx" | head -n 1)"); mv "$d" "$(dirname "$d")/native-legacy"; python3 "$3" "$(dirname "$d")/native-legacy"; env -i HOME="$HOME" PATH="/usr/bin:/bin" NANORUST_HOME="$2/home" NANORUST_MAX_THREADS=2 CARGO_TARGET_DIR="$2/target2" NANORUST_STORE="$2/store2" "$1" build --manifest-path "$2/crate/Cargo.toml"' _ "%nanorust" "%t" "%S/Inputs/downgrade_nrx.py"
+// RUN: sh -c 'set -eu; core=$(find "$1/home/sysroot-export" -name "core-*.nrx" -not -path "*native-legacy*" | head -n 1); python3 -c "import sys; b=open(sys.argv[1],\"rb\").read(12); assert int.from_bytes(b[8:12],\"little\")==2" "$core"' _ "%t"
 // RUN: sh -c 'set -eu; ls "$1/home/sysroot-export"/native-*/core-*.nrx "$1/home/sysroot-export"/native-*/alloc-*.nrx "$1/home/sysroot-export"/native-*/std-*.nrx >/dev/null' _ "%t"
 // RUN: "%t/target/debug/c55_pure_native_sysroot" "%t/probe.txt" hello | FileCheck "%s"
 // CHECK: c55-pure-native-sysroot-ok
