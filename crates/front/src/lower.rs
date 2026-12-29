@@ -1291,7 +1291,26 @@ impl<'a> Lower<'a> {
         out
     }
 
+    fn rederive_stack_addr(&mut self, addr: Value) -> Value {
+        if self.async_cx.is_none() {
+            return addr;
+        }
+        let sa = match self.b.body.values[addr].def {
+            nanorust_ir::ValueDef::Result(inst, 0) => match self.b.body.insts[inst] {
+                nanorust_ir::InstData::StackAddr { slot, offset } => Some((slot, offset)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((slot, offset)) = sa {
+            self.b.stack_addr(slot, offset)
+        } else {
+            addr
+        }
+    }
+
     fn drop_glue(&mut self, addr: Value, ty: Ty, pad: Option<Block>) -> R<()> {
+        let addr = self.rederive_stack_addr(addr);
         let mut state = stdlib::DropState::new(pad);
         self.drop_glue_depth(addr, ty, &mut state)
     }

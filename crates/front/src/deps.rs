@@ -5230,29 +5230,63 @@ impl World {
         if binds.iter().all(|b| !b.is_none()) {
             return true;
         }
-        let Some(bounds) = self.bounds.get(&imp).cloned() else {
+        let bounds = self.bounds.get(&imp).cloned();
+        let proj_bounds = self.proj_bounds.get(&imp).cloned();
+        if bounds.is_none() && proj_bounds.is_none() {
             return false;
-        };
+        }
         loop {
             let missing = binds.iter().filter(|b| b.is_none()).count();
-            for (subject, trait_def, args) in &bounds {
-                let &[inputs, output] = args.as_slice() else { continue };
-                if self.tys.kind(*subject) != K::Param
-                    || !["fn", "fn_mut", "fn_once"]
-                        .iter()
-                        .any(|name| self.lang_def(name) == Some(*trait_def))
-                {
-                    continue;
+            if let Some(bounds) = &bounds {
+                for (subject, trait_def, args) in bounds {
+                    let &[inputs, output] = args.as_slice() else { continue };
+                    if self.tys.kind(*subject) != K::Param
+                        || !["fn", "fn_mut", "fn_once"]
+                            .iter()
+                            .any(|name| self.lang_def(name) == Some(*trait_def))
+                    {
+                        continue;
+                    }
+                    let callable = self.tys.subst(*subject, binds);
+                    if callable.is_none() {
+                        continue;
+                    }
+                    let Some((params, ret)) = self.callable_signature(callable) else {
+                        continue;
+                    };
+                    if !self.match_ty(inputs, params, binds) || !self.match_ty(output, ret, binds) || binds.len() != count {
+                        return false;
+                    }
                 }
-                let callable = self.tys.subst(*subject, binds);
-                if callable.is_none() {
-                    continue;
-                }
-                let Some((params, ret)) = self.callable_signature(callable) else {
-                    continue;
-                };
-                if !self.match_ty(inputs, params, binds) || !self.match_ty(output, ret, binds) || binds.len() != count {
-                    return false;
+            }
+            if let Some(pbs) = &proj_bounds {
+                for &(subject, trait_def_pb, assoc_sym, bound_ty) in pbs {
+                    if self.tys.kind(bound_ty) != K::Param {
+                        continue;
+                    }
+                    let pidx = self.tys.a(bound_ty) as usize;
+                    if pidx >= binds.len() || !binds[pidx].is_none() {
+                        continue;
+                    }
+                    if self.tys.kind(subject) != K::Param {
+                        continue;
+                    }
+                    let sidx = self.tys.a(subject) as usize;
+                    if sidx >= binds.len() || binds[sidx].is_none() {
+                        continue;
+                    }
+                    let concrete_subject = binds[sidx];
+                    let assoc_name = self.syms.str(assoc_sym).to_string();
+                    let assoc_def = match self.trait_assoc_ty(trait_def_pb, &assoc_name) {
+                        Some(d) => d,
+                        None => continue,
+                    };
+                    if let Some(resolved) = self.normalize_assoc(assoc_def, &[concrete_subject]) {
+                        let resolved = self.normalize_deep(resolved);
+                        if !resolved.is_none() && !self.tys.has_param(resolved) && self.tys.kind(resolved) != K::Alias {
+                            binds[pidx] = resolved;
+                        }
+                    }
                 }
             }
             let remaining = binds.iter().filter(|b| b.is_none()).count();

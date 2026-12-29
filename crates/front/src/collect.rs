@@ -322,7 +322,9 @@ pub fn extern_path(world: &mut World, src: &Src, segs: &[u32]) -> Option<u32> {
 pub fn member(world: &mut World, items: &Items, parent: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
     if matches!(world.kind(parent), DefKind::Mod | DefKind::Crate) && world.ext.def_src.contains_key(&parent) {
         let text = world.syms.str(name).to_string();
-        return world.ext_child(parent, &text, types);
+        if let r @ Some(_) = world.ext_child(parent, &text, types) {
+            return r;
+        }
     }
     match world.kind(parent) {
         DefKind::Mod | DefKind::Crate => lookup_local(world, items, parent, name, types, depth),
