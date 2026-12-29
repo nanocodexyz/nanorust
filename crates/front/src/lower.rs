@@ -12076,6 +12076,9 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if let Some(val) = self.try_lower_standalone_method(def, &values, ty, expr)? {
+            return Ok(val);
+        }
         if self.is_std_ext_def(def) {
             if let Some(val) = self.try_lower_slice_or_str(def, &values, ty)? {
                 return Ok(val);
@@ -19960,7 +19963,11 @@ impl<'a> Lower<'a> {
                 | "spin_loop_hint"
                 | "from"
                 | "to_bits"
+                | "cast_signed"
+                | "cast_unsigned"
                 | "wrapping_neg"
+                | "wrapping_abs"
+                | "unsigned_abs"
                 | "signum"
                 | "is_power_of_two"
                 | "trailing_zeros"
@@ -20094,11 +20101,33 @@ impl<'a> Lower<'a> {
                             let nonnegative = self.b.select(positive, one, zero);
                             return Ok(Some(V::Scalar(self.b.select(negative, minus_one, nonnegative))));
                         }
+                        "cast_signed" | "cast_unsigned" if rk.is_int() && dk.is_int() && rk.int_bytes() == dk.int_bytes() => {
+                            let a = self.scalar(values[0].0, values[0].1)?;
+                            return Ok(Some(V::Scalar(a)));
+                        }
                         "wrapping_neg" if rk.is_int() && dk == rk => {
                             let a = self.scalar(values[0].0, values[0].1)?;
                             let ir = self.b.body.value_type(a);
                             let zero = self.b.iconst(ir, 0);
                             return Ok(Some(V::Scalar(self.b.binary(BinaryOp::Isub, zero, a))));
+                        }
+                        "wrapping_abs" if rk.is_int() && rk.is_signed() && dk == rk => {
+                            let a = self.scalar(values[0].0, values[0].1)?;
+                            let ir = self.b.body.value_type(a);
+                            let zero = self.b.iconst(ir, 0);
+                            let neg = self.b.binary(BinaryOp::Isub, zero, a);
+                            let is_neg = self.b.icmp(IntCC::Slt, a, zero);
+                            return Ok(Some(V::Scalar(self.b.select(is_neg, neg, a))));
+                        }
+                        "unsigned_abs"
+                            if rk.is_int() && rk.is_signed() && dk.is_int() && !dk.is_signed() && rk.int_bytes() == dk.int_bytes() =>
+                        {
+                            let a = self.scalar(values[0].0, values[0].1)?;
+                            let ir = self.b.body.value_type(a);
+                            let zero = self.b.iconst(ir, 0);
+                            let neg = self.b.binary(BinaryOp::Isub, zero, a);
+                            let is_neg = self.b.icmp(IntCC::Slt, a, zero);
+                            return Ok(Some(V::Scalar(self.b.select(is_neg, neg, a))));
                         }
                         "is_power_of_two" if rk.is_int() && !rk.is_signed() && dk == K::Bool => {
                             let a = self.scalar(values[0].0, values[0].1)?;
@@ -21952,6 +21981,176 @@ impl<'a> Lower<'a> {
         Ok(Some(abi))
     }
 
+    fn try_synth_ref_fmt(
+        &mut self,
+        def: u32,
+        args: Ty,
+        list: &[Ty],
+        orig_def: u32,
+        orig_args: Ty,
+        node: u32,
+    ) -> R<Option<std::sync::Arc<FnAbi>>> {
+        if self.world.name(def) != "fmt" || !self.world.ext.def_src.contains_key(&def) {
+            return Ok(None);
+        }
+        let trait_def = if self.world.is_display_fmt_method(def) {
+            self.world.path_def("core::fmt::Display")
+        } else if self.world.is_debug_fmt_method(def) {
+            self.world.path_def("core::fmt::Debug")
+        } else {
+            None
+        };
+        let Some(trait_def) = trait_def else {
+            return Ok(None);
+        };
+        let Some(fmt_method) = self.world.trait_method(trait_def, "fmt") else {
+            return Ok(None);
+        };
+        let ext_sig = self.world.ext_def_ty(def);
+        if ext_sig.is_none() || ext_sig == Tys::ERROR || self.world.tys.kind(ext_sig) != K::FnPtr {
+            return Ok(None);
+        }
+        let sub_sig = self.world.subst_ty(ext_sig, list);
+        let sig_ty = self.world.normalize_deep(sub_sig);
+        if self.world.tys.has_param(sig_ty) {
+            return Ok(None);
+        }
+        let parts = self.world.tys.args_of(sig_ty).to_vec();
+        if parts.len() != 3 {
+            return Ok(None);
+        }
+        let (arg0, arg1) = (parts[0], parts[1]);
+        if self.world.tys.kind(arg0) != K::Ref || self.world.tys.kind(arg1) != K::RefMut {
+            return Ok(None);
+        }
+        let fmt_inner = self.world.tys.inner(arg1);
+        if self.world.tys.kind(fmt_inner) != K::Adt || !self.world.path_eq(self.world.tys.a(fmt_inner), "core::fmt::Formatter") {
+            return Ok(None);
+        }
+        let outer = self.world.tys.inner(arg0);
+        if !self.world.tys.kind(outer).is_ref() {
+            return Ok(None);
+        }
+        let target = self.world.tys.inner(outer);
+        let (sig, arg_passes, ret) = fn_abi(self.world, sig_ty)?;
+        let ret_types = sig.return_types();
+        if sig.params.len() != 2 || ret_types.len() != 1 {
+            return Ok(None);
+        }
+        if self.world.tys.kind(target) == K::Dyn {
+            let dyn_id = self.world.tys.a(target);
+            if !self.dyn_vtable_has_method(dyn_id, fmt_method) {
+                return Ok(None);
+            }
+            let Some((principal, p_args)) = self.world.dyn_principal_trait(dyn_id) else {
+                return Ok(None);
+            };
+            let methods = self.world.trait_vtable_methods(principal);
+            let slot_info: Option<(Option<usize>, usize)> = if let Some(slot) = methods.iter().position(|&m| m == fmt_method) {
+                Some((None, slot))
+            } else {
+                let sups = self.vtable_supertraits(principal, target, &p_args);
+                let mut found = None;
+                for (sup_idx, (st, _)) in sups.iter().enumerate() {
+                    let smethods = self.world.trait_vtable_methods(*st);
+                    if let Some(sslot) = smethods.iter().position(|&m| m == fmt_method) {
+                        found = Some((Some(3 + methods.len() + sup_idx), sslot));
+                        break;
+                    }
+                }
+                found
+            };
+            let Some((sup_slot_opt, slot)) = slot_info else {
+                return Ok(None);
+            };
+            let name = format!(
+                "__front_ref_dyn_fmt_{:016x}_{:016x}",
+                self.stable_def_hash(fmt_method),
+                self.stable_ty_hash(outer)
+            );
+            let func = self
+                .ctx
+                .get_or_declare_func(self.module, &name, sig.clone(), Linkage::Local, Visibility::Default);
+            if self.module.func(func).body.is_none() {
+                let call_sig = self.module.add_sig(Signature::new(&[Type::Ptr, Type::Ptr], &ret_types));
+                let mut tb = FunctionBuilder::new(&sig);
+                let ps = tb.block_params(tb.entry_block()).to_vec();
+                let data = tb.load(Type::Ptr, MemFlags::aligned(8), ps[0], 0);
+                let vtable = tb.load(Type::Ptr, MemFlags::aligned(8), ps[0], 8);
+                let eff_vtable = if let Some(sup_off) = sup_slot_opt {
+                    tb.load(Type::Ptr, MemFlags::aligned(8), vtable, (sup_off * 8) as i32)
+                } else {
+                    vtable
+                };
+                let fp = tb.load(Type::Ptr, MemFlags::aligned(8), eff_vtable, ((3 + slot) * 8) as i32);
+                let res = tb.call_indirect(call_sig, fp, &[data, ps[1]], &ret_types).to_vec();
+                tb.ret(&res);
+                self.module.funcs[func].body = Some(tb.finish());
+            }
+            let abi = std::sync::Arc::new(FnAbi {
+                can_unwind: true,
+                func,
+                args: arg_passes,
+                ret,
+                sig,
+                arg_casts: Vec::new(),
+                ret_cast: Vec::new(),
+            });
+            self.ctx.mono_fns.insert((def, args), std::sync::Arc::clone(&abi));
+            if orig_def != def || orig_args != args {
+                self.ctx.mono_fns.insert((orig_def, orig_args), std::sync::Arc::clone(&abi));
+            }
+            return Ok(Some(abi));
+        }
+        let Some((inner_def, inner_args)) = self.world.resolve_trait_call(fmt_method, &[target]) else {
+            return Ok(None);
+        };
+        if inner_def == fmt_method || (inner_def == def && self.world.tys.tuple(&inner_args) == args) {
+            return Ok(None);
+        }
+        let inner_args_t = self.world.tys.tuple(&inner_args);
+        let inner_abi = self.abi_for(inner_def, inner_args_t, node)?;
+        if !matches!(inner_abi.sig.params.len(), 2 | 3) || inner_abi.sig.return_types() != ret_types {
+            return Ok(None);
+        }
+        let name = format!(
+            "__front_ref_fmt_{:016x}_{:016x}",
+            self.stable_def_hash(fmt_method),
+            self.stable_ty_hash(outer)
+        );
+        let func = self
+            .ctx
+            .get_or_declare_func(self.module, &name, sig.clone(), Linkage::Local, Visibility::Default);
+        if self.module.func(func).body.is_none() {
+            let mut tb = FunctionBuilder::new(&sig);
+            let ps = tb.block_params(tb.entry_block()).to_vec();
+            let res = if inner_abi.sig.params.len() == 2 {
+                let data = tb.load(inner_abi.sig.params[0].ty, MemFlags::aligned(8), ps[0], 0);
+                tb.call(inner_abi.func, &[data, ps[1]], &ret_types).to_vec()
+            } else {
+                let w0 = tb.load(inner_abi.sig.params[0].ty, MemFlags::aligned(8), ps[0], 0);
+                let w1 = tb.load(inner_abi.sig.params[1].ty, MemFlags::aligned(8), ps[0], 8);
+                tb.call(inner_abi.func, &[w0, w1, ps[1]], &ret_types).to_vec()
+            };
+            tb.ret(&res);
+            self.module.funcs[func].body = Some(tb.finish());
+        }
+        let abi = std::sync::Arc::new(FnAbi {
+            can_unwind: true,
+            func,
+            args: arg_passes,
+            ret,
+            sig,
+            arg_casts: Vec::new(),
+            ret_cast: Vec::new(),
+        });
+        self.ctx.mono_fns.insert((def, args), std::sync::Arc::clone(&abi));
+        if orig_def != def || orig_args != args {
+            self.ctx.mono_fns.insert((orig_def, orig_args), std::sync::Arc::clone(&abi));
+        }
+        Ok(Some(abi))
+    }
+
     fn abi_for(&mut self, def: u32, args: Ty, node: u32) -> R<std::sync::Arc<FnAbi>> {
         let orig_def = def;
         let orig_args = if args.is_none() { Tys::UNIT } else { args };
@@ -22059,6 +22258,9 @@ impl<'a> Lower<'a> {
         }
         let Some(mono) = self.world.ext_mono(def, args) else {
             if let Some(abi) = self.try_synth_string_display_fmt(def, args, &list, orig_def, orig_args, node)? {
+                return Ok(abi);
+            }
+            if let Some(abi) = self.try_synth_ref_fmt(def, args, &list, orig_def, orig_args, node)? {
                 return Ok(abi);
             }
             if self.ctx.allow_cold_mono && self.world.ext.def_src.contains_key(&def) && self.world.def_node[def as usize] != NONE {

@@ -1090,12 +1090,12 @@ impl World {
             } else {
                 self.def_for_hash(rec.def_hash(tr_row))
             };
-            let trait_args = if trait_def.is_some() {
+            let trait_args = if let Some(tdef) = trait_def {
                 let list_id = rec.u32(S::ImplList, row);
                 if list_id == NONE {
                     Vec::new()
                 } else {
-                    self.rec_args(rec_id, list_id)
+                    self.rec_args_for_def(rec_id, tdef, list_id)
                         .map(|a| a.into_iter().skip(1).collect())
                         .unwrap_or_default()
                 }
@@ -1490,23 +1490,82 @@ impl World {
         }
         if !ok {
             self.def_ty[def as usize] = Tys::ERROR;
+        } else if rec.krate() == "std" && self.kind(def) == DefKind::Struct && self.def_params[def as usize] == 0 {
+            let path = self.path(def);
+            if cfg!(target_os = "linux") && path.ends_with("fs::unix::DirEntry") && self.def_fields[def as usize].len() == 3 {
+                let mut offsets = vec![0u64; 3];
+                let mut matched = true;
+                for (idx, f) in self.def_fields[def as usize].iter().enumerate() {
+                    offsets[idx] = match self.syms.str(f.name) {
+                        "dir" => 0,
+                        "name" => 8,
+                        "entry" => 24,
+                        _ => {
+                            matched = false;
+                            break;
+                        }
+                    };
+                }
+                if matched {
+                    let adt_ty = self.tys.adt(def, &[]);
+                    let lay = crate::world::Layout {
+                        size: 40,
+                        align: 8,
+                        repr: crate::world::Repr::Memory,
+                        offsets,
+                        variant: NONE,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let id = self.layouts.len() as u32;
+                    self.layouts.push(Arc::new(lay));
+                    self.set_layout_id(adt_ty, id);
+                }
+            } else if path.ends_with("fs::unix::InnerReadDir") && self.def_fields[def as usize].len() == 2 {
+                let mut offsets = vec![0u64; 2];
+                let mut matched = true;
+                for (idx, f) in self.def_fields[def as usize].iter().enumerate() {
+                    offsets[idx] = match self.syms.str(f.name) {
+                        "root" => 0,
+                        "dirp" => 24,
+                        _ => {
+                            matched = false;
+                            break;
+                        }
+                    };
+                }
+                if matched {
+                    let adt_ty = self.tys.adt(def, &[]);
+                    let lay = crate::world::Layout {
+                        size: 32,
+                        align: 8,
+                        repr: crate::world::Repr::Memory,
+                        offsets,
+                        variant: NONE,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let id = self.layouts.len() as u32;
+                    self.layouts.push(Arc::new(lay));
+                    self.set_layout_id(adt_ty, id);
+                }
+            }
         }
         self.ext.adt_loaded.insert(def, ok);
         ok
     }
 
-    fn rec_adt_args(&mut self, rec_id: u16, adt_def: u32, list: u32) -> Option<Vec<Ty>> {
+    fn rec_args_with_kinds(&mut self, rec_id: u16, list: u32, kinds: Option<&[u8]>) -> Option<Vec<Ty>> {
         let rec = self.ext.recs[rec_id as usize];
         let items: Vec<u32> = rec.list(list).collect();
-        let kinds = self.param_kinds(adt_def);
         let mut out = Vec::with_capacity(items.len());
         for (idx, item) in items.into_iter().enumerate() {
             let (tag, id) = untag(item);
             match tag {
                 TAG_TY => {
-                    if rec.ty_kind(id) == schema::Ty::Error
-                        && kinds.as_ref().and_then(|k| k.get(idx).copied()) == Some(schema::PARAM_LIFETIME)
-                    {
+                    if rec.ty_kind(id) == schema::Ty::Error && kinds.and_then(|k| k.get(idx).copied()) == Some(schema::PARAM_LIFETIME) {
                         out.push(Tys::REGION);
                     } else {
                         out.push(self.rec_ty(rec_id, id)?);
@@ -1522,22 +1581,46 @@ impl World {
         Some(out)
     }
 
-    fn rec_args(&mut self, rec_id: u16, list: u32) -> Option<Vec<Ty>> {
-        let rec = self.ext.recs[rec_id as usize];
-        let items: Vec<u32> = rec.list(list).collect();
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let (tag, id) = untag(item);
-            match tag {
-                TAG_TY => out.push(self.rec_ty(rec_id, id)?),
-                TAG_REGION => out.push(Tys::REGION),
-                TAG_CONST => {
-                    out.push(self.rec_const(rec_id, id)?);
+    fn rec_args_for_def(&mut self, rec_id: u16, def: u32, list: u32) -> Option<Vec<Ty>> {
+        let kinds = self.param_kinds(def);
+        self.rec_args_with_kinds(rec_id, list, kinds.as_deref())
+    }
+
+    fn alias_param_kinds(&mut self, assoc_def: u32) -> Option<Vec<u8>> {
+        let parent = self.def_parent[assoc_def as usize];
+        let own = self.param_kinds(assoc_def);
+        if parent != NONE && self.kind(parent) == DefKind::Trait {
+            let pk = self.param_kinds(parent).unwrap_or_default();
+            match own {
+                Some(ok) if !pk.is_empty() && ok.len() >= pk.len() && ok[..pk.len()] == pk[..] => Some(ok),
+                Some(ok) if !pk.is_empty() => {
+                    let mut combined = pk;
+                    combined.extend_from_slice(&ok);
+                    Some(combined)
                 }
-                _ => return None,
+                Some(ok) => Some(ok),
+                None => (!pk.is_empty()).then_some(pk),
             }
+        } else {
+            own
         }
-        Some(out)
+    }
+
+    fn rec_alias_args(&mut self, rec_id: u16, assoc_def: u32, list: u32) -> Option<Vec<Ty>> {
+        let kinds = self.alias_param_kinds(assoc_def);
+        self.rec_args_with_kinds(rec_id, list, kinds.as_deref())
+    }
+
+    fn rec_dyn_pred_args(&mut self, rec_id: u16, pdef_hash: u128, is_proj: bool, list: u32) -> Option<Vec<Ty>> {
+        let kinds = self.def_for_hash(pdef_hash).and_then(|d| {
+            let full = if is_proj { self.alias_param_kinds(d) } else { self.param_kinds(d) }?;
+            (full.len() > 1).then(|| full[1..].to_vec())
+        });
+        self.rec_args_with_kinds(rec_id, list, kinds.as_deref())
+    }
+
+    fn rec_args(&mut self, rec_id: u16, list: u32) -> Option<Vec<Ty>> {
+        self.rec_args_with_kinds(rec_id, list, None)
     }
 
     fn rec_const(&mut self, rec_id: u16, id: u32) -> Option<Ty> {
@@ -1801,12 +1884,12 @@ impl World {
             }
             schema::Ty::Adt => {
                 let def = self.def_for_rec_def(rec_id, a)?;
-                let args = self.rec_adt_args(rec_id, def, list)?;
+                let args = self.rec_args_for_def(rec_id, def, list)?;
                 self.tys.adt(def, &args)
             }
             schema::Ty::FnDef => {
                 let def = self.def_for_rec_def(rec_id, a)?;
-                let args = self.rec_args(rec_id, list)?;
+                let args = self.rec_args_for_def(rec_id, def, list)?;
                 self.tys.fn_def(def, &args)
             }
             schema::Ty::FnPtr => {
@@ -1830,7 +1913,7 @@ impl World {
                     let plist = rec.u32(S::PredList, pid as usize);
                     let mut pargs = Vec::new();
                     if plist != 0
-                        && let Some(args) = self.rec_args(rec_id, plist)
+                        && let Some(args) = self.rec_dyn_pred_args(rec_id, pdef_hash, pkind == schema::Pred::ExProjection as u8, plist)
                     {
                         for arg in args {
                             if self.tys.kind(arg) != K::Region {
@@ -1858,12 +1941,12 @@ impl World {
             }
             schema::Ty::Alias if a == schema::ALIAS_PROJECTION => {
                 let def = self.def_for_hash(rec.def_hash(b))?;
-                let args = self.rec_args(rec_id, list)?;
+                let args = self.rec_alias_args(rec_id, def, list)?;
                 self.tys.intern(K::Alias, def, 0, &args)
             }
             schema::Ty::Alias if a == schema::ALIAS_OPAQUE => {
                 let def = self.def_for_rec_def(rec_id, b)?;
-                let args = self.rec_args(rec_id, list)?;
+                let args = self.rec_args_for_def(rec_id, def, list)?;
                 self.tys.opaque_defs.insert(def);
                 self.load_ext_opaque_meta(def);
                 self.tys.adt(def, &args)
@@ -2271,7 +2354,7 @@ impl World {
                 if super_def == cur || out.iter().any(|(d, _)| *d == super_def) {
                     continue;
                 }
-                let Some(pargs) = self.rec_args(rec_id, rec.u32(S::PredList, pid)) else {
+                let Some(pargs) = self.rec_args_for_def(rec_id, super_def, rec.u32(S::PredList, pid)) else {
                     continue;
                 };
                 if pargs.first().copied() != Some(self_param) {
@@ -2332,7 +2415,10 @@ impl World {
                     found = Some((ck, inputs));
                 }
             } else if pkind == schema::Pred::Projection as u8
-                && let Some(args) = self.rec_args(rec_id, plist)
+                && let Some(args) = self
+                    .def_for_hash(pdef_hash)
+                    .and_then(|adef| self.rec_alias_args(rec_id, adef, plist))
+                    .or_else(|| self.rec_args(rec_id, plist))
                 && args.first().copied() == Some(param_ty)
             {
                 let (ttag, tid) = untag(rec.u32(S::PredTerm, pid));
@@ -2422,7 +2508,7 @@ impl World {
                 continue;
             };
             let assoc_name = self.name(assoc_def).to_string();
-            let Some(pred_args) = self.rec_args(rec_id, rec.u32(S::PredList, pid)) else {
+            let Some(pred_args) = self.rec_alias_args(rec_id, assoc_def, rec.u32(S::PredList, pid)) else {
                 continue;
             };
             let (ttag, tid) = untag(rec.u32(S::PredTerm, pid));
@@ -2661,7 +2747,7 @@ impl World {
                             let plist = rec.u32(S::PredList, pid);
                             let mut bargs = Vec::new();
                             if plist != 0
-                                && let Some(pargs) = self.rec_args(rec_id, plist)
+                                && let Some(pargs) = self.rec_args_for_def(rec_id, tdef, plist)
                             {
                                 for arg in pargs.into_iter().skip(1) {
                                     if self.tys.kind(arg) != K::Region {
@@ -3604,7 +3690,7 @@ impl World {
             let Some(self_ty) = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row)) else {
                 continue;
             };
-            let Some(trait_args) = self.rec_args(rec_id, rec.u32(S::ImplList, row)) else {
+            let Some(trait_args) = self.rec_args_for_def(rec_id, trait_def, rec.u32(S::ImplList, row)) else {
                 continue;
             };
             let (method, has_self) = match item {
@@ -3631,12 +3717,23 @@ impl World {
     }
 
     pub fn is_display_fmt_method(&mut self, def: u32) -> bool {
-        if self.path_eq(def, "core::fmt::Display::fmt") {
-            return true;
+        self.is_fmt_trait_method(def, "core::fmt::Display")
+    }
+
+    pub fn is_debug_fmt_method(&mut self, def: u32) -> bool {
+        self.is_fmt_trait_method(def, "core::fmt::Debug")
+    }
+
+    fn is_fmt_trait_method(&mut self, def: u32, trait_path: &str) -> bool {
+        if self.name(def) != "fmt" {
+            return false;
         }
-        let Some(disp) = self.path_def("core::fmt::Display") else {
+        let Some(tdef_want) = self.path_def(trait_path) else {
             return false;
         };
+        if self.def_parent[def as usize] == tdef_want {
+            return true;
+        }
         if let Some(&(rec_id, row)) = self.ext.def_src.get(&def) {
             let rec = self.ext.recs[rec_id as usize];
             let parent_row = rec.def_parent(row);
@@ -3644,7 +3741,7 @@ impl World {
                 let impl_row = rec.def_extra(parent_row);
                 if impl_row != NONE && (impl_row as usize) < rec.rows(S::ImplTrait) {
                     let t_row = rec.u32(S::ImplTrait, impl_row as usize);
-                    if t_row != NONE && self.def_for_hash(rec.def_hash(t_row)) == Some(disp) {
+                    if t_row != NONE && self.def_for_hash(rec.def_hash(t_row)) == Some(tdef_want) {
                         return true;
                     }
                 }
@@ -3654,7 +3751,7 @@ impl World {
         if parent != NONE
             && let Some(&(td, _)) = self.impl_trait.get(&parent)
         {
-            return td == disp;
+            return td == tdef_want;
         }
         false
     }
@@ -4465,7 +4562,12 @@ impl World {
                     continue;
                 }
                 let gat_args: &[Ty] = if !trait_args.is_empty() {
-                    let Some(impl_args) = self.rec_args(rec_id, rec.u32(S::ImplList, row as usize)) else {
+                    let impl_list = rec.u32(S::ImplList, row as usize);
+                    let Some(impl_args) = self
+                        .def_for_hash(trait_hash)
+                        .and_then(|tdef| self.rec_args_for_def(rec_id, tdef, impl_list))
+                        .or_else(|| self.rec_args(rec_id, impl_list))
+                    else {
                         continue;
                     };
                     let trait_param_count = impl_args.len().saturating_sub(1);
@@ -4554,7 +4656,7 @@ impl World {
                     let Some(assoc_def) = self.def_for_hash(rec.def_hash(rec.u32(S::PredDef, pred))) else {
                         continue;
                     };
-                    let Some(pred_args) = self.rec_args(rec_id, rec.u32(S::PredList, pred)) else {
+                    let Some(pred_args) = self.rec_alias_args(rec_id, assoc_def, rec.u32(S::PredList, pred)) else {
                         continue;
                     };
                     let (term_tag, term_id) = untag(rec.u32(S::PredTerm, pred));
@@ -4685,7 +4787,15 @@ impl World {
         let res = (|| {
             let impl_def = self.def_for_hash(rec.def_hash(rec.u32(S::ImplDef, row as usize)))?;
             let self_ty = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row as usize))?;
-            let args = self.rec_args(rec_id, rec.u32(S::ImplList, row as usize))?;
+            let impl_list = rec.u32(S::ImplList, row as usize);
+            let trait_row = rec.u32(S::ImplTrait, row as usize);
+            let args = if trait_row != NONE
+                && let Some(tdef) = self.def_for_hash(rec.def_hash(trait_row))
+            {
+                self.rec_args_for_def(rec_id, tdef, impl_list)?
+            } else {
+                self.rec_args(rec_id, impl_list)?
+            };
             Some(Rc::new((impl_def, self_ty, args)))
         })();
         self.ext.impl_self_args_cache.insert((rec_id, row), res.clone());
@@ -4715,7 +4825,12 @@ impl World {
                     return None;
                 }
                 let trait_hash = rec.def_hash(rec.u32(S::PredDef, pred));
-                let args = self.rec_args(rec_id, rec.u32(S::PredList, pred))?;
+                let pred_list = rec.u32(S::PredList, pred);
+                let args = if let Some(tdef) = self.def_for_hash(trait_hash) {
+                    self.rec_args_for_def(rec_id, tdef, pred_list)?
+                } else {
+                    self.rec_args(rec_id, pred_list)?
+                };
                 out.push((trait_hash, args));
             }
             Some(Rc::new(out))
@@ -5364,7 +5479,11 @@ impl World {
                 if rec.list_len(list_id) != want_len {
                     continue;
                 }
-                let Some(list) = self.rec_args(rec_id, list_id) else {
+                let Some(list) = self
+                    .def_for_hash(hash)
+                    .and_then(|d| self.rec_args_for_def(rec_id, d, list_id))
+                    .or_else(|| self.rec_args(rec_id, list_id))
+                else {
                     continue;
                 };
                 if self.tys.tuple(&list) == args {
@@ -5432,7 +5551,11 @@ impl World {
                         }
                     }
                 }
-                let Some(list) = self.rec_args(rec_id, list_id) else {
+                let Some(list) = self
+                    .def_for_hash(hash)
+                    .and_then(|d| self.rec_args_for_def(rec_id, d, list_id))
+                    .or_else(|| self.rec_args(rec_id, list_id))
+                else {
                     continue;
                 };
                 if self.tys.tuple(&list) == args {
@@ -5506,7 +5629,7 @@ impl World {
             if !Self::mono_symbol_allowed(sym, rec.krate(), &loaded_crates, has_local) {
                 continue;
             }
-            let Some(list) = self.rec_args(rec_id, rec.u32(S::MonoList, row as usize)) else {
+            let Some(list) = self.rec_args_for_def(rec_id, def, rec.u32(S::MonoList, row as usize)) else {
                 continue;
             };
             pairs.push((self.tys.tuple(&list), (rec_id, row)));

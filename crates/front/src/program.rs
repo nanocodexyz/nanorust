@@ -7175,14 +7175,7 @@ fn emit_nrx_record_with_rlib_into(
                     None => builder.str(&format!("T{pi}")),
                 };
                 let pdefault = if let Some(&def_ty) = param_defaults.get(&(def_u32, pi)) {
-                    if world.tys.kind(def_ty) == K::ConstInt {
-                        let usize_ty = builder.ty(schema::Ty::Uint, 0, 0, 0, 0);
-                        let c = builder.konst(schema::Const::Leaf, usize_ty, 0, 0, world.tys.a(def_ty) as u128);
-                        schema::tagged(schema::TAG_CONST, c)
-                    } else {
-                        let et = export_ty(world, &mut builder, &def_map, erased_region, def_ty, &mut ty_memo);
-                        schema::tagged(schema::TAG_TY, et)
-                    }
+                    export_generic_arg(world, &mut builder, &def_map, erased_region, def_ty, &mut ty_memo)
                 } else {
                     NONE
                 };
@@ -7225,8 +7218,7 @@ fn emit_nrx_record_with_rlib_into(
                     let self_e = export_ty(world, &mut builder, &def_map, erased_region, bty, &mut ty_memo);
                     pargs.push(schema::tagged(schema::TAG_TY, self_e));
                     for ba in bargs {
-                        let ae = export_ty(world, &mut builder, &def_map, erased_region, ba, &mut ty_memo);
-                        pargs.push(schema::tagged(schema::TAG_TY, ae));
+                        pargs.push(export_generic_arg(world, &mut builder, &def_map, erased_region, ba, &mut ty_memo));
                     }
                     let plist = builder.list(&pargs);
                     let pid = builder.pred(schema::Pred::Trait, def_map[tdef as usize], plist, schema::POLARITY_POSITIVE, 0);
@@ -7456,8 +7448,7 @@ fn emit_nrx_record_with_rlib_into(
             }
             let mut tagged_args = Vec::with_capacity(full_targs.len());
             for ta in full_targs {
-                let et = export_ty(world, &mut builder, &def_map, erased_region, ta, &mut ty_memo);
-                tagged_args.push(schema::tagged(schema::TAG_TY, et));
+                tagged_args.push(export_generic_arg(world, &mut builder, &def_map, erased_region, ta, &mut ty_memo));
             }
             (tr, builder.list(&tagged_args))
         } else {
@@ -7577,6 +7568,13 @@ fn emit_nrx_record_with_rlib_into(
     let mut ty_to_lay_row: FastMap<Ty, u32> = FastMap::default();
     let is_sysroot_export = !rlib_bytes.is_empty();
     let mut extra_sysroot_layouts: Vec<Ty> = Vec::new();
+    if is_sysroot_export && crate_name == "std" {
+        for p in ["std::sys::fs::unix::DirEntry", "std::sys::fs::unix::InnerReadDir"] {
+            if let Some(d) = world.path_def(p) {
+                extra_sysroot_layouts.push(world.tys.adt(d, &[]));
+            }
+        }
+    }
     if is_sysroot_export
         && crate_name == "core"
         && let Some(opt_def) = world.lang_def("Option")
@@ -7720,18 +7718,7 @@ fn emit_nrx_record_with_rlib_into(
         } else {
             let mut tagged = Vec::with_capacity(margs.len());
             for ma in margs {
-                match world.tys.kind(ma) {
-                    K::Region => tagged.push(schema::tagged(schema::TAG_REGION, erased_region)),
-                    K::ConstInt => {
-                        let usize_ty = builder.ty(schema::Ty::Uint, 0, 0, 0, 0);
-                        let c = builder.konst(schema::Const::Leaf, usize_ty, 0, 0, world.tys.a(ma) as u128);
-                        tagged.push(schema::tagged(schema::TAG_CONST, c));
-                    }
-                    _ => {
-                        let ety = export_ty(world, &mut builder, &def_map, erased_region, ma, &mut ty_memo);
-                        tagged.push(schema::tagged(schema::TAG_TY, ety));
-                    }
-                }
+                tagged.push(export_generic_arg(world, &mut builder, &def_map, erased_region, ma, &mut ty_memo));
             }
             builder.list(&tagged)
         };
@@ -9477,6 +9464,26 @@ fn emit_export_layout(
     row
 }
 
+fn export_generic_arg(
+    world: &World,
+    builder: &mut ExportBuilder,
+    def_map: &[u32],
+    erased_region: u32,
+    arg: Ty,
+    memo: &mut FastMap<Ty, u32>,
+) -> u32 {
+    match world.tys.kind(arg) {
+        K::Region => schema::tagged(schema::TAG_REGION, erased_region),
+        K::ConstInt => {
+            let empty_list = builder.list(&[]);
+            let usize_ty = builder.ty(schema::Ty::Uint, schema::INT_ISIZE, 0, 0, empty_list);
+            let k = builder.konst(schema::Const::Leaf, usize_ty, 0, empty_list, world.tys.a(arg) as u128);
+            schema::tagged(schema::TAG_CONST, k)
+        }
+        _ => schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, arg, memo)),
+    }
+}
+
 pub fn export_ty(
     world: &World,
     builder: &mut ExportBuilder,
@@ -9562,15 +9569,7 @@ pub fn export_ty(
                 .args_of(ty)
                 .to_vec()
                 .into_iter()
-                .map(|a| match world.tys.kind(a) {
-                    K::Region => schema::tagged(schema::TAG_REGION, erased_region),
-                    K::ConstInt => {
-                        let usize_ty = builder.ty(schema::Ty::Uint, schema::INT_ISIZE, 0, 0, empty_list);
-                        let k = builder.konst(schema::Const::Leaf, usize_ty, 0, empty_list, world.tys.a(a) as u128);
-                        schema::tagged(schema::TAG_CONST, k)
-                    }
-                    _ => schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, a, memo)),
-                })
+                .map(|a| export_generic_arg(world, builder, def_map, erased_region, a, memo))
                 .collect();
             let list = builder.list(&args);
             builder.ty(schema::Ty::Adt, drow, 0, 0, list)
@@ -9583,7 +9582,7 @@ pub fn export_ty(
                 .args_of(ty)
                 .to_vec()
                 .into_iter()
-                .map(|a| schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, a, memo)))
+                .map(|a| export_generic_arg(world, builder, def_map, erased_region, a, memo))
                 .collect();
             let list = builder.list(&args);
             builder.ty(schema::Ty::FnDef, drow, 0, 0, list)
@@ -9606,7 +9605,7 @@ pub fn export_ty(
                 .args_of(ty)
                 .to_vec()
                 .into_iter()
-                .map(|a| schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, a, memo)))
+                .map(|a| export_generic_arg(world, builder, def_map, erased_region, a, memo))
                 .collect();
             let list = builder.list(&args);
             builder.ty(schema::Ty::Alias, schema::ALIAS_PROJECTION, drow, 0, list)
@@ -9635,7 +9634,7 @@ pub fn export_ty(
                     }
                     let params: Vec<u32> = args
                         .into_iter()
-                        .map(|arg| schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, arg, memo)))
+                        .map(|arg| export_generic_arg(world, builder, def_map, erased_region, arg, memo))
                         .collect();
                     let list = builder.list(&params);
                     let (pred, rhs) = match (kind, term) {
@@ -14991,7 +14990,86 @@ fn ensure_sysroot_rustc_layout(world: &mut World, raw_ty: Ty) -> Option<u32> {
                 }
             }
         }
-        if path.ends_with("fs::Metadata") || path.ends_with("thread::thread::Inner") {
+        if cfg!(target_os = "linux") && path.ends_with("fs::unix::DirEntry") {
+            world.load_adt(def);
+            let fields = world.def_fields[def as usize].clone();
+            if fields.len() == 3 {
+                let mut offsets = vec![0u64; 3];
+                let mut matched = true;
+                for (idx, f) in fields.iter().enumerate() {
+                    offsets[idx] = match world.syms.str(f.name) {
+                        "dir" => 0,
+                        "name" => 8,
+                        "entry" => 24,
+                        _ => {
+                            matched = false;
+                            break;
+                        }
+                    };
+                }
+                if matched {
+                    let lay = Layout {
+                        size: 40,
+                        align: 8,
+                        repr: Repr::Memory,
+                        offsets,
+                        variant: NONE,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let id = world.layouts.len() as u32;
+                    world.layouts.push(std::sync::Arc::new(lay));
+                    world.set_layout_id(ty, id);
+                    if raw_ty != ty {
+                        world.set_layout_id(raw_ty, id);
+                    }
+                    return Some(id);
+                }
+            }
+        }
+        if path.ends_with("fs::unix::InnerReadDir") {
+            world.load_adt(def);
+            let fields = world.def_fields[def as usize].clone();
+            if fields.len() == 2 {
+                let mut offsets = vec![0u64; 2];
+                let mut matched = true;
+                for (idx, f) in fields.iter().enumerate() {
+                    offsets[idx] = match world.syms.str(f.name) {
+                        "root" => 0,
+                        "dirp" => 24,
+                        _ => {
+                            matched = false;
+                            break;
+                        }
+                    };
+                }
+                if matched {
+                    let lay = Layout {
+                        size: 32,
+                        align: 8,
+                        repr: Repr::Memory,
+                        offsets,
+                        variant: NONE,
+                        tag: None,
+                        variants: Vec::new(),
+                        flags: None,
+                    };
+                    let id = world.layouts.len() as u32;
+                    world.layouts.push(std::sync::Arc::new(lay));
+                    world.set_layout_id(ty, id);
+                    if raw_ty != ty {
+                        world.set_layout_id(raw_ty, id);
+                    }
+                    return Some(id);
+                }
+            }
+        }
+        if path.ends_with("fs::Metadata")
+            || path.ends_with("fs::DirEntry")
+            || path.ends_with("fs::ReadDir")
+            || path.ends_with("thread::thread::Inner")
+        {
             world.load_adt(def);
             let fields = world.def_fields[def as usize].clone();
             for f in fields {
