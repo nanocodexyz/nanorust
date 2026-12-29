@@ -3767,7 +3767,8 @@ impl<'a> Lower<'a> {
             } else if self.world.prelude_def("Result", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 2 {
                 !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
                     && !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 1)), K::Slice | K::Str | K::Dyn)
-            } else if (self.world.path_eq(adt, "core::cell::Cell") && self.world.tys.args_of(inner_ty).len() == 1)
+            } else if (self.world.path_eq(adt, "core::cell::Cell") || p == "std::sync::once_lock::OnceLock")
+                && self.world.tys.args_of(inner_ty).len() == 1
                 || (self.world.lang_def("owned_box") == Some(adt)
                     && self
                         .world
@@ -3816,14 +3817,23 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn fmt_dyn_display_thunk_fn(&mut self, inner_ty: Ty, node: u32) -> R<Option<FuncId>> {
-        let Some(target) = self.dyn_fmt_target(inner_ty)? else {
-            return Ok(None);
-        };
         let Some(display) = self.world.path_def("core::fmt::Display::fmt").or_else(|| {
             self.world
                 .path_def("core::fmt::Display")
                 .and_then(|t| self.world.trait_method(t, "fmt"))
         }) else {
+            return Ok(None);
+        };
+        if self.is_str_escape_display(inner_ty) {
+            return self.fmt_thunk_fn(inner_ty, Some(display), node);
+        }
+        if let Some(ra) = self.rc_arc_layout(inner_ty)?
+            && !ra.is_dyn
+            && !matches!(self.world.tys.kind(ra.elem_ty), K::Dyn)
+        {
+            return self.fmt_thunk_fn(inner_ty, Some(display), node);
+        }
+        let Some(target) = self.dyn_fmt_target(inner_ty)? else {
             return Ok(None);
         };
         if !self.dyn_vtable_has_method(self.world.tys.a(target), display)
@@ -3892,7 +3902,32 @@ impl<'a> Lower<'a> {
             let recv = (V::Scalar(ps[0]), recv_ty);
             let fmt = (V::Scalar(ps[1]), fmt_ty);
             let res = if let Some(method) = display {
-                self.lower_dyn_fmt(method, recv, fmt, ret_ty, node)
+                if self.is_str_escape_display(inner_ty) {
+                    self.emit_escape_str_display_fmt(recv, fmt, ret_ty, node)
+                } else if let Some(ra) = self.rc_arc_layout(inner_ty)?
+                    && !ra.is_dyn
+                {
+                    let addr = self.scalar(recv.0, recv.1)?;
+                    if let Some(derefed) = self.try_inline_sync_guard_deref(addr, inner_ty, ra.elem_ty)? {
+                        let elem_ref = self.world.tys.reference(ra.elem_ty, false);
+                        let fargs = [(derefed, elem_ref), fmt];
+                        if let Some((impl_fn, rlist)) = self.world.resolve_trait_call(method, &[ra.elem_ty])
+                            && let rargs = self.world.tys.tuple(&rlist)
+                            && (!self.world.ext.def_src.contains_key(&impl_fn)
+                                || (self.ctx.allow_cold_mono && self.world.def_node[impl_fn as usize] != NONE)
+                                || self.world.ext_mono(impl_fn, rargs).is_some())
+                        {
+                            let abi = self.abi_for(impl_fn, rargs, node)?;
+                            self.call_args(&abi, &fargs, ret_ty).map(Some)
+                        } else {
+                            self.try_lower_std_call(method, &fargs, ret_ty, node)
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    self.lower_dyn_fmt(method, recv, fmt, ret_ty, node)
+                }
             } else if self.world.tys.kind(inner_ty).is_int() {
                 self.debug_integer(recv, fmt, ret_ty, node).map(Some)
             } else {

@@ -4977,7 +4977,11 @@ impl<'a> Cx<'a> {
                     if bty != self_ty {
                         continue;
                     }
-                    if let Some(m) = self.world.trait_method(btrait, name_text)
+                    let is_local_fn = !self.world.ext.def_src.contains_key(&self.t.def);
+                    if let Some(m) = self
+                        .world
+                        .trait_method(btrait, name_text)
+                        .or_else(|| is_local_fn.then(|| self.world.trait_assoc_const(btrait, name_text)).flatten())
                         && !bound_matches.contains(&m)
                     {
                         bound_matches.push(m);
@@ -4996,7 +5000,10 @@ impl<'a> Cx<'a> {
                         }
                     }
                     for st in supers {
-                        if let Some(m) = self.world.trait_method(st, name_text)
+                        if let Some(m) = self
+                            .world
+                            .trait_method(st, name_text)
+                            .or_else(|| is_local_fn.then(|| self.world.trait_assoc_const(st, name_text)).flatten())
                             && !bound_matches.contains(&m)
                         {
                             bound_matches.push(m);
@@ -8715,7 +8722,7 @@ impl<'a> Cx<'a> {
         false
     }
 
-    fn infer_missing_fn_output(&mut self, def: u32, generic: &[Ty]) -> Ty {
+    fn infer_missing_fn_output(&mut self, def: u32, param: Ty, generic: &[Ty]) -> Ty {
         let sig = self.world.ext_def_ty(def);
         if sig.is_none() || self.world.tys.kind(sig) != K::FnPtr {
             return Ty::NONE;
@@ -8724,7 +8731,23 @@ impl<'a> Cx<'a> {
         let Some((&raw_ret, raw_inputs)) = all.split_last() else {
             return Ty::NONE;
         };
-        if let Some(cand) = self.find_ret_only_param(raw_ret, raw_inputs, 0) {
+        let mut excluded: Vec<Ty> = raw_inputs.to_vec();
+        for &inp in raw_inputs {
+            let inner = if self.world.tys.kind(inp).is_ref() {
+                self.world.tys.inner(inp)
+            } else {
+                inp
+            };
+            if self.world.tys.kind(inner) == K::Param
+                && let Some((_, fn_inputs, fn_out)) = self.param_fn_bound(def, inner)
+            {
+                excluded.extend(fn_inputs);
+                if inner != param && (fn_out != Tys::UNIT || self.ext_fn_has_output_proj(def, inner)) {
+                    excluded.push(fn_out);
+                }
+            }
+        }
+        if let Some(cand) = self.find_ret_only_param(raw_ret, &excluded, 0) {
             return self.world.tys.subst(cand, generic);
         }
         Ty::NONE
@@ -8783,7 +8806,7 @@ impl<'a> Cx<'a> {
                 if let Some((_, std_out)) = self.std_closure_fn_bound(def, generic) {
                     std_out
                 } else {
-                    self.infer_missing_fn_output(def, generic)
+                    self.infer_missing_fn_output(def, param, generic)
                 }
             } else {
                 self.world.tys.subst(output, generic)

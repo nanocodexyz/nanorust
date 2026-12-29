@@ -5995,6 +5995,93 @@ impl<'a> Lower<'a> {
                 };
             }
         }
+        if name == "unwrap_or_clone"
+            && values.len() == 1
+            && let Some(ra) = self.rc_arc_layout(values[0].1)?
+            && ra.slice_elem_ty.is_none()
+            && !ra.is_dyn
+            && ret_ty == ra.elem_ty
+            && let Some(clone_trait) = self.world.prelude_def("Clone", true)
+            && let Some(clone_def) = self.world.trait_method(clone_trait, "clone")
+        {
+            let inner_ptr = self.scalar(values[0].0, values[0].1)?;
+            let strong_ptr = self.ptr_add(inner_ptr, ra.strong_off);
+            let weak_ptr = self.ptr_add(inner_ptr, ra.weak_off);
+            let one64 = self.b.iconst(Type::I64, 1);
+            let zero64 = self.b.iconst(Type::I64, 0);
+            let is_unique = if ra.is_atomic {
+                let (_, matched) = self
+                    .b
+                    .atomic_cas(AtomicOrdering::Acquire, AtomicOrdering::Relaxed, strong_ptr, one64, zero64);
+                matched
+            } else {
+                let cur = self.b.load(Type::I64, MemFlags::aligned(8), strong_ptr, 0);
+                self.b.icmp(IntCC::Eq, cur, one64)
+            };
+            let dest = self.dest(ret_ty)?;
+            let ok_bb = self.b.create_block();
+            let free_bb = self.b.create_block();
+            let clone_bb = self.b.create_block();
+            let join = self.b.create_block();
+            self.b.brif(is_unique, ok_bb, &[], clone_bb, &[]);
+
+            self.b.switch_to_block(ok_bb);
+            if !ra.is_atomic {
+                self.b.store(MemFlags::aligned(8), zero64, strong_ptr, 0);
+            }
+            let data_ptr = self.ptr_add(inner_ptr, ra.data_off);
+            let moved = self.read(Place::Mem(data_ptr, None), ra.elem_ty)?;
+            if let Some(d) = dest {
+                self.store(d, moved, ret_ty)?;
+            }
+            let old_weak = if ra.is_atomic {
+                self.b.atomic_rmw(RmwOp::Sub, AtomicOrdering::AcqRel, weak_ptr, one64)
+            } else {
+                let cur = self.b.load(Type::I64, MemFlags::aligned(8), weak_ptr, 0);
+                let dec = self.b.binary(BinaryOp::Isub, cur, one64);
+                self.b.store(MemFlags::aligned(8), dec, weak_ptr, 0);
+                cur
+            };
+            let last_weak = self.b.icmp(IntCC::Eq, old_weak, one64);
+            self.b.brif(last_weak, free_bb, &[], join, &[]);
+
+            self.b.switch_to_block(free_bb);
+            if ra.fixed_size > 0
+                && !ra.is_system
+                && let Some(dealloc_fn) = self.alloc_import("__rust_dealloc")
+            {
+                let sz = self.b.iconst(Type::I64, ra.fixed_size as u128);
+                let al = self.b.iconst(Type::I64, ra.inner_align.max(1) as u128);
+                self.b.call(dealloc_fn, &[inner_ptr, sz, al], &[]);
+            }
+            self.b.jump(join, &[]);
+
+            self.b.switch_to_block(clone_bb);
+            let data_ptr_c = self.ptr_add(inner_ptr, ra.data_off);
+            let cloned = if self.is_bitwise_copy(ra.elem_ty) {
+                self.read(Place::Mem(data_ptr_c, None), ra.elem_ty)?
+            } else if let Some(v) = self.try_lower_clone_std(data_ptr_c, ra.elem_ty, clone_def, expr)? {
+                v
+            } else {
+                let elem_ref = self.world.tys.reference(ra.elem_ty, false);
+                let cargs = self.world.tys.tuple(&[ra.elem_ty]);
+                let abi = self.abi_for(clone_def, cargs, expr)?;
+                self.call_args(&abi, &[(V::Scalar(data_ptr_c), elem_ref)], ra.elem_ty)?
+            };
+            if let Some(d) = dest {
+                self.store(d, cloned, ret_ty)?;
+            }
+            let arc_slot = self.slot(8, 8)?;
+            self.b.store(MemFlags::aligned(8), inner_ptr, arc_slot, 0);
+            self.drop_glue(arc_slot, values[0].1, None)?;
+            self.b.jump(join, &[]);
+
+            self.b.switch_to_block(join);
+            return match dest {
+                Some(d) => self.read(d, ret_ty).map(Some),
+                None => Ok(Some(V::Zst)),
+            };
+        }
         if name == "increment_strong_count"
             && values.len() == 1
             && ret_ty == Tys::UNIT
@@ -8878,6 +8965,9 @@ impl<'a> Lower<'a> {
             let map_val = self.canonical_owned(map_slot, fl.outer_ty)?;
             let lay = self.lay(ret_ty)?;
             let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+            let zero8 = self.b.iconst(Type::I8, 0);
+            let slot_sz = self.b.iconst(Type::I64, lay.size.max(1) as u128);
+            self.b.memset(slot, zero8, slot_sz);
             let fm_base = self.ptr_add(slot, in_off);
             let outer_opt = self.construct(fl.fuse_opt_ty, some_v, &[map_val])?;
             let none_front = self.construct(fl.inner_opt_ty, none_v, &[])?;
