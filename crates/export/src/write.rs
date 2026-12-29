@@ -623,6 +623,20 @@ impl Builder {
         self.list(&[]);
     }
 
+    pub fn crate_cfg(&mut self, cfg: &[(String, Option<String>)]) {
+        let mut pairs = Vec::with_capacity(cfg.len() * 2);
+        for (key, value) in cfg {
+            pairs.push(self.str(key));
+            pairs.push(value.as_deref().map_or(NONE, |v| self.str(v)));
+        }
+        let list = self.list(&pairs);
+        while self.rows(S::Meta) < schema::META_CFG_LIST {
+            self.push(S::Meta, 0);
+        }
+        assert_eq!(self.rows(S::Meta), schema::META_CFG_LIST);
+        self.push(S::Meta, u128::from(list));
+    }
+
     pub fn finish(mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
         self.finish_reusable(krate, stable_crate_id, out);
     }

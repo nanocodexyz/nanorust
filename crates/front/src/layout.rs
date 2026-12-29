@@ -408,7 +408,12 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             if world.def_ty[def as usize] == Tys::ERROR {
                 return unsupported("layout of a type whose fields did not lower", NONE);
             }
-            let adt_repr = world.def_adt_repr.get(&def).copied();
+            let adt_repr = world.def_adt_repr.get(&def).copied().or_else(|| {
+                is_shared_pointer_header(world, def).then_some(AdtRepr {
+                    is_c: true,
+                    ..AdtRepr::default()
+                })
+            });
             match world.kind(def) {
                 crate::world::DefKind::Struct => {
                     let n = world.def_fields[def as usize].len();
@@ -605,6 +610,21 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
         }
         _ => return unsupported("layout of this type", NONE),
     })
+}
+
+fn is_shared_pointer_header(world: &World, def: u32) -> bool {
+    let [strong, weak, data] = world.def_fields[def as usize].as_slice() else {
+        return false;
+    };
+    if world.syms.str(strong.name) != "strong"
+        || world.syms.str(weak.name) != "weak"
+        || !matches!(world.syms.str(data.name), "data" | "value")
+        || !world.ext.def_src.contains_key(&def)
+    {
+        return false;
+    }
+    let path = world.path_small(def);
+    path.starts_with("alloc::rcs::") || path.starts_with("alloc::rc::") || path.starts_with("alloc::sync::")
 }
 
 #[inline(always)]
@@ -807,6 +827,15 @@ fn univariant_with_repr(world: &mut World, fields: &[Ty], variant: u32, prefix: 
         && packed.is_none_or(|p| p >= scalar.prim.bytes())
     {
         Repr::Scalar(scalar)
+    } else if prefix == 0
+        && nz_count == 1
+        && offsets[nz[0]] == 0
+        && let Repr::Pair(a, b) = world.layouts[ids[nz[0]] as usize].repr
+        && world.layouts[ids[nz[0]] as usize].size == size
+        && world.layouts[ids[nz[0]] as usize].align == align
+        && packed.is_none_or(|p| p >= a.prim.bytes().max(b.prim.bytes()))
+    {
+        Repr::Pair(a, b)
     } else if prefix == 0 && nz_count == 2 {
         let (first, second) = if offsets[nz[0]] <= offsets[nz[1]] {
             (nz[0], nz[1])
@@ -1041,6 +1070,8 @@ pub fn unit() -> Ty {
     Tys::UNIT
 }
 
+pub(crate) const ASYNC_CLEANUP_PTR_BYTES: i32 = 8;
+
 pub fn compute_async_frame(
     world: &mut World,
     fut_ty: Ty,
@@ -1063,8 +1094,21 @@ pub fn compute_async_frame(
         offset += sz;
         align = align.max(al);
     }
+    let mut borrowed_offs = Vec::with_capacity(meta.awaits.len());
     let mut await_offs = Vec::with_capacity(meta.awaits.len());
     for aw in &meta.awaits {
+        let mut borrowed = Vec::with_capacity(aw.borrowed.len());
+        for &(node, raw_ty) in &aw.borrowed {
+            let sub = world.subst_ty(raw_ty, args);
+            let ty = world.normalize_deep(sub);
+            let lid = layout(world, ty)?;
+            let lay = &world.layouts[lid as usize];
+            offset = align_to(offset, lay.align);
+            borrowed.push((node, offset, ty));
+            offset += lay.size;
+            align = align.max(lay.align);
+        }
+        borrowed_offs.push(borrowed);
         let f_sub = world.subst_ty(aw.fut_ty, args);
         let f_ty = world.normalize_deep(f_sub);
         let o_sub = world.subst_ty(aw.out_ty, args);
@@ -1088,6 +1132,9 @@ pub fn compute_async_frame(
         align = align.max(al);
     }
     let flags_len = meta.local_tys.len() + 64;
+    if !meta.awaits.is_empty() {
+        offset += ASYNC_CLEANUP_PTR_BYTES as u64;
+    }
     let flags_off = offset;
     offset += flags_len as u64;
     let size = align_to(offset, align);
@@ -1100,6 +1147,7 @@ pub fn compute_async_frame(
         local_offs,
         local_ids: meta.local_ids.clone(),
         await_offs,
+        borrowed_offs,
         extra_offs,
         flags_off,
         flags_len,

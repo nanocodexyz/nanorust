@@ -1584,7 +1584,65 @@ fn bad_loop_uam() {{
     Ok(())
 }
 
+fn check_temporary_drop_order(seed: u64) -> Result<(), Violation> {
+    use nanorust_front::program::{SharedBaseDeps, lower_and_finish_crate, prepare_and_check_crate};
+
+    let source = r#"
+unsafe extern "C" { fn trace__out(x: u64); }
+trait Drop { fn drop(&mut self); }
+struct Guard { id: u64 }
+impl Drop for Guard {
+    fn drop(&mut self) { unsafe { trace__out(self.id) } }
+}
+fn observe(a: &Guard, b: &Guard) { unsafe { trace__out(a.id + b.id) } }
+pub fn run() {
+    observe(&Guard { id: 1 }, &{ let _inner = Guard { id: 4 }; Guard { id: 2 } });
+}
+"#;
+    let fail = |detail| violation("FrontTemporaryDropOrder", seed, detail, source);
+    let root = parse_file(FILE_NAME, source.to_string()).map_err(fail)?;
+    let deps = SharedBaseDeps::from_blobs(&[], true, 1).map_err(fail)?;
+    let mut register_drop = |world: &mut nanorust_front::world::World| {
+        let drop = (0..world.def_kind.len() as u32)
+            .find(|&def| world.name(def) == "Drop")
+            .expect("Drop trait");
+        let hash = u128::from(drop);
+        world.def_hash.insert(drop, hash);
+        std::sync::Arc::make_mut(&mut world.ext.lang).insert("drop".to_string(), hash);
+        world.ext.def_of_hash.insert(hash, drop);
+    };
+    let config = ColdConfig {
+        crate_name: "drop_order".to_string(),
+        ..ColdConfig::default()
+    };
+    let prepared = prepare_and_check_crate(root, &mut |_, _, _| None, &deps, &[], config, None, None, Some(&mut register_drop))
+        .map_err(|e| fail(format!("{e:?}")))?;
+    let (program, _, _) = lower_and_finish_crate(prepared, None, None, false).map_err(|e| fail(format!("{e:?}")))?;
+    if !program.refused.is_empty() {
+        return Err(fail(format!("refused: {:?}", program.refused)));
+    }
+    let run = program
+        .module
+        .funcs
+        .iter()
+        .find(|f| f.body.is_some() && (f.name.ends_with("__run") || f.name.ends_with("::run")))
+        .ok_or_else(|| fail("missing run".to_string()))?;
+    nanorust_ir::verify_module(&program.module).map_err(|e| fail(format!("{e:?}")))?;
+    let host = SimHost {
+        stdout: Vec::new(),
+        panic: None,
+    };
+    let mut interp = Interp::new(&program.module, host, FUEL_INSTRUCTIONS).map_err(|trap| fail(format!("{trap:?}")))?;
+    interp.call_by_name(&run.name, &[]).map_err(|trap| fail(format!("{trap:?}")))?;
+    let trace = String::from_utf8_lossy(&interp.host.stdout);
+    if trace != "4\n3\n2\n1\n" {
+        return Err(fail(format!("expected inner, call, right, left, got {trace:?}")));
+    }
+    Ok(())
+}
+
 pub fn check(seed: u64, settings: &Settings, stats: &mut Stats) -> Result<(), Violation> {
+    check_temporary_drop_order(seed)?;
     check_borrowck_soundness(seed)?;
     let source = generate(seed);
     let dir = settings.work.join(format!("front-{seed}"));

@@ -5,6 +5,14 @@ use nanorust_ir::{FastMap, FastSet, Signature};
 pub const NONE: u32 = u32::MAX;
 const SMALL_PATH_CAP: usize = 96;
 
+#[derive(Clone, Copy)]
+pub(crate) struct StandaloneIterator {
+    pub item: Ty,
+    pub next: u32,
+    pub option: u32,
+    pub some: u32,
+}
+
 pub struct SmallPath {
     buf: [std::mem::MaybeUninit<u8>; SMALL_PATH_CAP],
     len: u16,
@@ -478,6 +486,7 @@ pub enum ConstVal {
     Tuple(Vec<ConstVal>),
     Struct(u32, Vec<ConstVal>),
     Ref(Box<ConstVal>),
+    StaticRef(u32),
     StdInit(StdInitKind),
     RawBytes(Vec<u8>),
     Uninit,
@@ -504,6 +513,7 @@ pub struct AsyncAwaitMeta {
     pub inner: u32,
     pub fut_ty: Ty,
     pub out_ty: Ty,
+    pub borrowed: Vec<(u32, Ty)>,
 }
 
 #[derive(Clone, Debug)]
@@ -525,6 +535,7 @@ pub struct AsyncFrameLayout {
     pub local_offs: Vec<(u64, Ty)>,
     pub local_ids: Vec<u32>,
     pub await_offs: Vec<(u32, u32, u64, Ty, Ty)>,
+    pub borrowed_offs: Vec<Vec<(u32, u64, Ty)>>,
     pub extra_offs: FastMap<u32, (u64, Ty)>,
     pub flags_off: u64,
     pub flags_len: usize,
@@ -636,6 +647,31 @@ pub struct World {
 }
 
 impl World {
+    pub(crate) fn core_inherent_receiver(&self, def: u32) -> Option<nanorust_export::schema::Ty> {
+        self.inherent_receiver_in(def, "core")
+    }
+
+    pub(crate) fn inherent_receiver_in(&self, def: u32, krate: &str) -> Option<nanorust_export::schema::Ty> {
+        if !self.ext.def_src.contains_key(&def) {
+            return None;
+        }
+        let parent = self.def_parent[def as usize];
+        if parent == NONE || self.kind(parent) != DefKind::Impl {
+            return None;
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&parent)?;
+        let rec = self.ext.recs[rec_id as usize];
+        if rec.krate() != krate {
+            return None;
+        }
+        let extra = rec.def_extra(row);
+        if extra == NONE || extra as usize >= rec.rows(nanorust_export::S::ImplDef) {
+            return None;
+        }
+        let self_ty = rec.u32(nanorust_export::S::ImplSelf, extra as usize);
+        (rec.u32(nanorust_export::S::ImplTrait, extra as usize) == NONE).then(|| rec.ty_kind(self_ty))
+    }
+
     pub fn new() -> World {
         let mut world = World {
             overflow_checks: true,
@@ -804,6 +840,67 @@ impl World {
             cursor = self.def_parent[cursor as usize];
         }
         rem.is_empty() && !first
+    }
+
+    pub(crate) fn standalone_vec_ref_element(&self, ty: Ty) -> Option<Ty> {
+        if !self.tys.kind(ty).is_ref() {
+            return None;
+        }
+        let vec = self.tys.inner(ty);
+        if self.tys.kind(vec) != K::Adt || !self.path_eq(self.tys.a(vec), "crate::__sa_rt::Vec") {
+            return None;
+        }
+        let &[elem] = self.tys.args_of(vec) else {
+            return None;
+        };
+        Some(elem)
+    }
+
+    pub(crate) fn standalone_iterator(&mut self, ty: Ty) -> Option<StandaloneIterator> {
+        if self.tys.kind(ty) != K::Adt {
+            return None;
+        }
+        let adt = self.tys.a(ty);
+        let item = match self.tys.args_of(ty) {
+            [_, item] if self.path_eq(adt, "crate::__sa_rt::SaIter") => *item,
+            [item] if self.path_eq(adt, "crate::__sa_rt::std::iter::Once") => *item,
+            [item, _] if self.path_eq(adt, "crate::__sa_rt::std::iter::OnceArrayChain") => *item,
+            [Tys::REGION] if self.path_eq(adt, "crate::__sa_rt::std::path::Ancestors") => {
+                let module = self.def_parent[adt as usize];
+                let path = *self.types_ns.get(&(module, self.syms.get("Path")?))?;
+                let path = self.tys.adt(path, &[]);
+                self.tys.reference(path, false)
+            }
+            _ => return None,
+        };
+        let name = self.syms.get("next")?;
+        let next = self
+            .inherent
+            .get(&adt)?
+            .iter()
+            .find_map(|imp| self.impl_items.get(&(*imp, name)).copied())?;
+        let sig = self.def_ty[next as usize];
+        if sig.is_none() || self.tys.kind(sig) != K::FnPtr {
+            return None;
+        }
+        let params = self.tys.args_small(ty);
+        let sig = self.subst_ty(sig, &params);
+        let receiver = self.tys.reference(ty, true);
+        let [input, output] = self.tys.args_of(sig) else {
+            return None;
+        };
+        if *input != receiver || self.tys.kind(*output) != K::Adt || self.tys.args_of(*output) != [item] {
+            return None;
+        }
+        let option = self.tys.a(*output);
+        if !self.path_eq(option, "crate::__sa_rt::Option") {
+            return None;
+        }
+        let some = self.def_variants[option as usize]
+            .iter()
+            .copied()
+            .find(|&v| self.name(v) == "Some")?;
+        Some(StandaloneIterator { item, next, option, some })
     }
 
     pub fn has_drop_impl(&self, def: u32) -> bool {
@@ -1574,6 +1671,10 @@ impl World {
             ConstVal::Ref(inner) => {
                 out.push('R');
                 self.encode_nrx_const_val(inner, out, depth + 1)
+            }
+            ConstVal::StaticRef(def) => {
+                out.push('G');
+                self.encode_nrx_def_ref(*def, out)
             }
             ConstVal::StdInit(kind) => {
                 out.push('Z');

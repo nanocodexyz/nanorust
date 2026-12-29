@@ -265,6 +265,14 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     for &ty in &export_layout_tys {
         collect_foreign_in_ty(world, ty, &is_foreign, &mut seen_walk_tys, &mut foreign_bits, &mut foreign_needed);
     }
+    for (&(def, args), &idx) in &world.monos {
+        if world.mono[idx as usize].local && is_foreign[def as usize] {
+            if bitset_insert(&mut foreign_bits, def as usize) {
+                foreign_needed.push(def);
+            }
+            collect_foreign_in_ty(world, args, &is_foreign, &mut seen_walk_tys, &mut foreign_bits, &mut foreign_needed);
+        }
+    }
     let mut fi = 0usize;
     while fi < foreign_needed.len() {
         let d = foreign_needed[fi];
@@ -356,6 +364,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
             b.push_u8(S::GenFlags, 0);
             b.open(S::GenParamStart);
             let mut tbuf = [0u8; 16];
+            let pkinds = world.def_param_kinds.get(&(def as u32));
             for i in 0..n_params {
                 tbuf[0] = b'T';
                 let mut pos = tbuf.len();
@@ -375,7 +384,8 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
                 let pname_str = std::str::from_utf8(&tbuf[..1 + digits]).expect("ascii");
                 let pname = b.str(pname_str);
                 b.push_u32(S::ParamName, pname);
-                b.push_u8(S::ParamKind, schema::PARAM_TYPE);
+                let pkind = pkinds.and_then(|ks| ks.get(i as usize).copied()).unwrap_or(schema::PARAM_TYPE);
+                b.push_u8(S::ParamKind, pkind);
                 b.push_u32(S::ParamIndex, i);
                 b.push_u32(S::ParamDef, row);
                 b.push_u32(S::ParamDefault, NONE);
@@ -668,8 +678,8 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         b.push_u8(S::MonoShim, 0);
     }
 
-    let mut world_monos: Vec<(u32, u32)> = Vec::new();
-    for (&(def, _), &mono_idx) in &world.monos {
+    let mut world_monos = Vec::new();
+    for (&(def, args), &mono_idx) in &world.monos {
         let Some(mono) = world.mono.get(mono_idx as usize) else {
             continue;
         };
@@ -679,7 +689,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         if (def as usize) >= def_map.len() || def_map[def as usize] == NONE {
             continue;
         }
-        world_monos.push((def_map[def as usize], mono_idx));
+        world_monos.push((def_map[def as usize], mono_idx, args));
     }
     world_monos.sort_unstable_by(|a, c| {
         world.mono[a.1 as usize]
@@ -688,7 +698,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
             .then_with(|| a.0.cmp(&c.0))
             .then_with(|| a.1.cmp(&c.1))
     });
-    for (def_row, mono_idx) in world_monos {
+    for (def_row, mono_idx, args) in world_monos {
         let m = &world.mono[mono_idx as usize];
         let sym_id = b.str(&m.symbol);
         if !bitset_insert(&mut exported_mono_symbols, sym_id as usize) {
@@ -705,8 +715,13 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         }
         format_sig_into(&m.sig, &mut sig_buf);
         let sig_id = b.str(&sig_buf);
+        let list = if args.is_none() || world.tys.args_of(args).is_empty() {
+            empty_list
+        } else {
+            export_ty_list(world, &mut b, &def_map, erased_region, world.tys.args_of(args), &mut ty_memo)
+        };
         b.push_u32(S::MonoDef, def_row);
-        b.push_u32(S::MonoList, empty_list);
+        b.push_u32(S::MonoList, list);
         b.push_u8(S::MonoKind, schema::MONO_ITEM);
         b.push_u32(S::MonoSymbol, sym_id);
         b.push_u32(S::MonoAbi, abi_row);

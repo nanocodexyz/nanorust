@@ -155,6 +155,7 @@ pub enum Canary {
     VerifyParallelLastError,
     BinaryLosesMemflags,
     FrontDropIgnoresMoves,
+    FrontDropOuterTemps,
     AssertIgnoresUnwind,
     BackendParallelOrder,
     OptSroaAliasBounds,
@@ -519,6 +520,7 @@ impl Canary {
         Canary::VerifyParallelLastError,
         Canary::BinaryLosesMemflags,
         Canary::FrontDropIgnoresMoves,
+        Canary::FrontDropOuterTemps,
         Canary::AssertIgnoresUnwind,
         Canary::BackendParallelOrder,
         Canary::OptSroaAliasBounds,
@@ -709,6 +711,7 @@ impl Canary {
             Canary::None => "none",
             Canary::FrontOverflowUnchecked => "front-overflow-unchecked",
             Canary::FrontDropIgnoresMoves => "front-drop-ignores-moves",
+            Canary::FrontDropOuterTemps => "front-drop-outer-temps",
             Canary::SyntaxCallSpan => "syntax-call-span",
             Canary::SyntaxLayoutIgnoresColumns => "syntax-layout-ignores-columns",
             Canary::SyntaxModuleDirIgnoresParent => "syntax-module-dir-ignores-parent",
@@ -1064,6 +1067,7 @@ impl Canary {
             | Canary::ExportStaleShard => Check::Export,
             Canary::FrontOverflowUnchecked
             | Canary::FrontDropIgnoresMoves
+            | Canary::FrontDropOuterTemps
             | Canary::FrontParallelOrderDrift
             | Canary::BorrowckSkipsUseAfterMove
             | Canary::BorrowckSkipsMoveBorrowCheck

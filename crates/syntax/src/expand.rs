@@ -1,6 +1,6 @@
 use crate::ast::{Ast, N};
 use crate::lex::{Tokens, lex, lex_with};
-use crate::parse::{Fragment, fragment_end, parse};
+use crate::parse::{Fragment, fragment_end, glued_len, parse};
 use crate::token::{Edition, T};
 use nanorust_index::DenseBitSet;
 use nanorust_sim_core::{Canary, armed};
@@ -46,7 +46,7 @@ enum Matcher {
     Token(Tok),
     Group(T, Vec<Matcher>),
     Var(String, Fragment),
-    Repeat(Vec<Matcher>, Option<Tok>, u8),
+    Repeat(Vec<Matcher>, Vec<Tok>, u8),
 }
 
 #[derive(Clone, Debug)]
@@ -54,7 +54,7 @@ enum Transcriber {
     Token(Tok),
     Group(T, Vec<Transcriber>),
     Var(String),
-    Repeat(Vec<Transcriber>, Option<Tok>),
+    Repeat(Vec<Transcriber>, Vec<Tok>),
     Crate,
 }
 
@@ -180,6 +180,25 @@ fn text_of(kind: T) -> &'static str {
     }
 }
 
+fn repetition_suffix(stream: &Stream, start: usize, end: usize) -> Option<(Vec<Tok>, usize)> {
+    let operator = |at: usize| at < end && matches!(stream.tokens.kind[at], T::Star | T::Plus | T::Question);
+    if operator(start) {
+        return Some((Vec::new(), start));
+    }
+    if start >= end {
+        return None;
+    }
+    let at = start + glued_len(stream.tokens, start);
+    if !operator(at) {
+        return None;
+    }
+    let mut separator: Vec<_> = (start..at).map(|i| stream.tok(i)).collect();
+    let last = separator.last_mut()?;
+    last.joint = false;
+    last.adjacent = false;
+    Some((separator, at))
+}
+
 fn parse_matcher(stream: &Stream, mut at: usize, end: usize) -> Option<Vec<Matcher>> {
     let mut out = Vec::new();
     let kinds = &stream.tokens.kind;
@@ -190,22 +209,7 @@ fn parse_matcher(stream: &Stream, mut at: usize, end: usize) -> Option<Vec<Match
             if next == T::OpenParen {
                 let close = stream.close(at + 1);
                 let inner = parse_matcher(stream, at + 2, close)?;
-                let mut after = close + 1;
-                let mut separator = None;
-                let op_at = |at: usize| at < end && matches!(kinds[at], T::Star | T::Plus | T::Question);
-                if !op_at(after) {
-                    if after >= end {
-                        return None;
-                    }
-                    let mut token = stream.tok(after);
-                    token.joint = false;
-                    token.adjacent = false;
-                    separator = Some(token);
-                    after += 1;
-                }
-                if !op_at(after) {
-                    return None;
-                }
+                let (separator, after) = repetition_suffix(stream, close + 1, end)?;
                 let op = stream.tok(after).text.as_bytes()[0];
                 out.push(Matcher::Repeat(inner, separator, op));
                 at = after + 1;
@@ -241,22 +245,7 @@ fn parse_transcriber(stream: &Stream, mut at: usize, end: usize) -> Option<Vec<T
             if next == T::OpenParen {
                 let close = stream.close(at + 1);
                 let inner = parse_transcriber(stream, at + 2, close)?;
-                let mut after = close + 1;
-                let mut separator = None;
-                let op_at = |at: usize| at < end && matches!(kinds[at], T::Star | T::Plus | T::Question);
-                if !op_at(after) {
-                    if after >= end {
-                        return None;
-                    }
-                    let mut token = stream.tok(after);
-                    token.joint = false;
-                    token.adjacent = false;
-                    separator = Some(token);
-                    after += 1;
-                }
-                if !op_at(after) {
-                    return None;
-                }
+                let (separator, after) = repetition_suffix(stream, close + 1, end)?;
                 out.push(Transcriber::Repeat(inner, separator));
                 at = after + 1;
                 continue;
@@ -321,22 +310,20 @@ struct Input {
 }
 
 impl Input {
-    fn tok(&self, at: usize) -> Tok {
+    fn stream(&self) -> Stream<'_> {
         Stream {
             source: &self.source,
             tokens: &self.tokens,
             origins: &self.origins,
         }
-        .tok(at)
+    }
+
+    fn tok(&self, at: usize) -> Tok {
+        self.stream().tok(at)
     }
 
     fn close(&self, open: usize) -> usize {
-        Stream {
-            source: &self.source,
-            tokens: &self.tokens,
-            origins: &self.origins,
-        }
-        .close(open)
+        self.stream().close(open)
     }
 }
 
@@ -408,7 +395,16 @@ fn match_seq(
                 if at >= end {
                     return None;
                 }
-                let stop = fragment_end(&input.tokens, &input.source, input.edition, at, *fragment, ast)?;
+                let stop = if *fragment == Fragment::Expr
+                    && at + 1 < end
+                    && matches!(input.tokens.kind[at], T::Str | T::RawStr)
+                    && input.tokens.kind[at + 1] == T::OpenParen
+                    && input.tok(at + 1).text == INVISIBLE_OPEN_TEXT
+                {
+                    at + 1
+                } else {
+                    fragment_end(&input.tokens, &input.source, input.edition, at, *fragment, ast)?
+                };
                 if stop > end {
                     return None;
                 }
@@ -420,11 +416,14 @@ fn match_seq(
                 let mut position = at;
                 loop {
                     let mut attempt = position;
-                    if let Some(separator) = separator.as_ref().filter(|_| !iterations.is_empty()) {
-                        if attempt >= end || !same(separator, &input.tok(attempt)) {
+                    if !iterations.is_empty() && !separator.is_empty() {
+                        if attempt + separator.len() > end
+                            || glued_len(&input.tokens, attempt) != separator.len()
+                            || separator.iter().enumerate().any(|(i, token)| !same(token, &input.tok(attempt + i)))
+                        {
                             break;
                         }
-                        attempt += 1;
+                        attempt += separator.len();
                     }
                     let mut iteration = BTreeMap::new();
                     match match_seq(inner, input, attempt, end, &mut iteration, ast) {
@@ -463,6 +462,30 @@ fn lookup<'b>(bindings: &'b BTreeMap<String, Binding>, name: &str, indices: &[us
         }
     }
     Some(binding)
+}
+
+fn qualify_inner_macros(body: &mut Vec<Transcriber>) {
+    let tokens = std::mem::take(body);
+    for (i, item) in tokens.iter().enumerate() {
+        if matches!(item, Transcriber::Token(t) if t.kind.is_ident_like())
+            && matches!(tokens.get(i + 1), Some(Transcriber::Token(t)) if t.kind == T::Bang)
+            && matches!(tokens.get(i + 2), Some(Transcriber::Group(..)))
+            && !(i >= 2
+                && matches!(&tokens[i - 1], Transcriber::Token(t) if t.kind == T::Colon)
+                && matches!(&tokens[i - 2], Transcriber::Token(t) if t.kind == T::Colon))
+        {
+            body.push(Transcriber::Crate);
+            let mut path = Vec::new();
+            emit(&mut path, T::Colon, ":", true);
+            emit(&mut path, T::Colon, ":", false);
+            body.extend(path.into_iter().map(Transcriber::Token));
+        }
+        let mut item = item.clone();
+        if let Transcriber::Group(_, inner) | Transcriber::Repeat(inner, _) = &mut item {
+            qualify_inner_macros(inner);
+        }
+        body.push(item);
+    }
 }
 
 fn repeat_count(transcribers: &[Transcriber], bindings: &BTreeMap<String, Binding>, indices: &[usize]) -> Option<usize> {
@@ -616,11 +639,9 @@ fn transcribe(
                     let (start, end) = (*start as usize, *end as usize);
                     let next_is_lt = matches!(transcribers.get(pos + 1), Some(Transcriber::Token(t)) if t.kind == T::Lt);
                     let already_grouped = input.tokens.kind[start].is_open() && input.close(start) + 1 == end;
-                    let wrap = (*fragment == Fragment::Expr
-                        && end - start > 1
-                        && !already_grouped
-                        && !is_block_expr(&input.tokens, start, end))
-                        || (*fragment == Fragment::Ty && next_is_lt && !already_grouped);
+                    let wrap =
+                        (*fragment == Fragment::Expr && end - start > 1 && !already_grouped && !is_block_expr(&input.tokens, start, end))
+                            || (*fragment == Fragment::Ty && next_is_lt && !already_grouped);
                     if wrap {
                         emit(out, T::OpenParen, INVISIBLE_OPEN_TEXT, false);
                     }
@@ -662,19 +683,14 @@ fn transcribe(
                     what: "repetition without a repeating variable",
                 })?;
                 for index in 0..count {
-                    if let Some(separator) = separator.as_ref().filter(|_| index > 0) {
-                        let mut separator = separator.clone();
-                        separator.joint = false;
-                        out.push(separator);
+                    if index > 0 {
+                        out.extend_from_slice(separator);
                     }
                     indices.push(index);
                     transcribe(name, inner, input, bindings, indices, crate_path, out)?;
                     indices.pop();
-                    if let Some(separator) = separator
-                        .as_ref()
-                        .filter(|_| index + 1 == count && armed(Canary::SyntaxMacroSeparatorAfterLast))
-                    {
-                        out.push(separator.clone());
+                    if index + 1 == count && !separator.is_empty() && armed(Canary::SyntaxMacroSeparatorAfterLast) {
+                        out.extend_from_slice(separator);
                     }
                 }
             }
@@ -716,6 +732,36 @@ struct Invocation {
     replace_hi: u32,
     statement: bool,
     expression: bool,
+    asm_input: bool,
+}
+
+fn asm_input_macros(stream: &Stream, node: u32, mut at: usize, end: usize, out: &mut Vec<Invocation>) {
+    let kinds = &stream.tokens.kind;
+    while at + 2 < end {
+        if !kinds[at].is_ident_like() || kinds[at + 1] != T::Bang || !kinds[at + 2].is_open() {
+            at += 1;
+            continue;
+        }
+        let open = at + 2;
+        let close = stream.close(open);
+        let name = stream.tok(at).text;
+        if name == "concat" && kinds[open + 1..close].contains(&T::Bang) {
+            at = open + 1;
+            continue;
+        }
+        out.push(Invocation {
+            node,
+            name,
+            path_lo: at as u32,
+            open: open as u32,
+            close: close as u32,
+            replace_hi: (close + 1) as u32,
+            statement: false,
+            expression: false,
+            asm_input: true,
+        });
+        at = close + 1;
+    }
 }
 
 fn single_ident_path(tokens: &Tokens, lo: u32, bang: u32) -> bool {
@@ -741,17 +787,32 @@ enum Definition {
 
 #[derive(Clone, Debug)]
 struct LibraryMacro {
+    id: usize,
     krate: String,
     module: String,
     name: String,
     definition: Definition,
     edition: Edition,
+    exported: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MacroImport {
+    alias: String,
+    target: Vec<String>,
+    public: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Library {
     macros: Vec<LibraryMacro>,
     by_name: BTreeMap<String, Vec<usize>>,
+    macro_prelude: BTreeMap<String, usize>,
+    reexports: BTreeMap<String, BTreeMap<String, usize>>,
+    modules: BTreeMap<String, String>,
+    module_visibility: BTreeMap<String, bool>,
+    imports: BTreeMap<String, Vec<MacroImport>>,
+    aliases: BTreeSet<String>,
     crates: BTreeSet<String>,
 }
 
@@ -769,17 +830,58 @@ fn single_rule(stream: &Stream, matcher_open: usize) -> Option<Vec<Rule>> {
     Some(vec![Rule { matcher, transcriber }])
 }
 
+fn in_module(from: &str, module: &str) -> bool {
+    module.is_empty() || from == module || from.strip_prefix(module).is_some_and(|tail| tail.starts_with("::"))
+}
+
 impl Library {
     pub fn add_source(&mut self, krate: &str, module: &str, source: &str) -> usize {
         self.add_source_edition(krate, module, source, Edition::E2024)
     }
 
     pub fn add_source_edition(&mut self, krate: &str, module: &str, source: &str, edition: Edition) -> usize {
-        self.add_source_inner(krate, module, source, edition, false)
+        self.add_source_inner(krate, module, source, edition, None)
     }
 
     pub fn add_crate_source_edition(&mut self, krate: &str, module: &str, source: &str, edition: Edition) -> usize {
-        self.add_source_inner(krate, module, source, edition, true)
+        self.add_source_inner(krate, module, source, edition, Some(&HOST_CFG))
+    }
+
+    pub fn add_local_source(&mut self, module: &str, source: &str, edition: Edition, cfg: &[(&str, Option<&str>)]) -> usize {
+        self.add_source_inner("crate", module, source, edition, Some(cfg))
+    }
+
+    pub fn add_local_file(&mut self, file: &str, module: &str, source: &str, edition: Edition, cfg: &[(&str, Option<&str>)]) {
+        self.modules.insert(file.to_owned(), module.to_owned());
+        let configured;
+        let source = if source.contains("cfg_attr") {
+            let options = Options {
+                edition,
+                file_name: file,
+                crate_name: "",
+                cfg,
+                env: None,
+                library: None,
+                read: None,
+            };
+            configured = expand_cfg_attrs(source, &options);
+            configured.as_str()
+        } else {
+            source
+        };
+        self.add_local_source(module, source, edition, cfg);
+    }
+
+    pub fn retain_textual_macros(&mut self) {
+        self.reexports.clear();
+    }
+
+    pub fn use_exported_macros(&mut self, krate: &str, names: Option<&BTreeSet<String>>) {
+        for (index, item) in self.macros.iter().enumerate() {
+            if item.exported && item.krate == krate && names.is_none_or(|selected| selected.contains(&item.name)) {
+                self.macro_prelude.insert(item.name.clone(), index);
+            }
+        }
     }
 
     pub fn any_invoked_in(&self, text: &str) -> bool {
@@ -799,7 +901,10 @@ impl Library {
                 start -= 1;
             }
             if start < end {
-                if self.by_name.contains_key(&text[start..end]) {
+                if self.by_name.contains_key(&text[start..end])
+                    || self.reexports.contains_key(&text[start..end])
+                    || self.aliases.contains(&text[start..end])
+                {
                     return true;
                 }
                 if start >= 2 && bytes[start - 1] == b'#' && bytes[start - 2] == b'r' && self.by_name.contains_key(&text[start - 2..end]) {
@@ -808,11 +913,19 @@ impl Library {
             }
             offset = bang + 1;
         }
-        false
+        text.contains("use") && text.contains("as") && self.reexports.keys().any(|name| text.contains(name))
     }
 
-    fn add_source_inner(&mut self, krate: &str, module: &str, source: &str, edition: Edition, include_local: bool) -> usize {
-        if !source.contains("macro") {
+    fn add_source_inner(
+        &mut self,
+        krate: &str,
+        module: &str,
+        source: &str,
+        edition: Edition,
+        cfg: Option<&[(&str, Option<&str>)]>,
+    ) -> usize {
+        let index_imports = krate == "crate" && !self.modules.is_empty() && (source.contains("use") || source.contains("mod"));
+        if !source.contains("macro") && !index_imports {
             return 0;
         }
         let mut tokens = Tokens::default();
@@ -828,6 +941,7 @@ impl Library {
         let count = tokens.kind.len() - 1;
         let mut depth = 0i32;
         let mut stack: Vec<usize> = Vec::new();
+        let mut local_rules = BTreeMap::new();
         let mut added = 0;
         let mut at = 0;
         while at < count {
@@ -867,6 +981,7 @@ impl Library {
                 }
             }
             let mut attributes = String::new();
+            let mut disabled = false;
             while first > 1 && (tokens.kind[first - 1] == T::CloseBracket || tokens.kind[first - 1].is_doc()) {
                 if tokens.kind[first - 1].is_doc() {
                     first -= 1;
@@ -891,6 +1006,14 @@ impl Library {
                 if back == 0 || tokens.kind[back - 1] != T::Pound {
                     break;
                 }
+                if let Some(cfg) = cfg
+                    && back + 4 < first
+                    && stream.tok(back + 1).text == "cfg"
+                    && tokens.kind[back + 2] == T::OpenParen
+                    && cfg_true(&stream, back + 3, first - 2, cfg).is_some_and(|(active, end)| !active && end == first - 2)
+                {
+                    disabled = true;
+                }
                 attributes.push_str(&source[tokens.start[back - 1] as usize..tokens.end[first - 1] as usize]);
                 first = back - 1;
             }
@@ -906,7 +1029,7 @@ impl Library {
                 }
             });
             at = close + 1;
-            if rules_form && !exported && !include_local {
+            if disabled || (rules_form && !exported && cfg.is_none()) {
                 continue;
             }
             let definition = match builtin {
@@ -918,7 +1041,14 @@ impl Library {
                         parse_rules(&stream, open, close)
                     };
                     match rules {
-                        Some(rules) => Definition::Rules(rules),
+                        Some(mut rules) => {
+                            if exported && krate != "crate" && attributes.contains("local_inner_macros") {
+                                for rule in &mut rules {
+                                    qualify_inner_macros(&mut rule.transcriber);
+                                }
+                            }
+                            Definition::Rules(rules)
+                        }
                         None => continue,
                     }
                 }
@@ -928,20 +1058,314 @@ impl Library {
             if !self.crates.contains(krate) {
                 self.crates.insert(krate.to_string());
             }
-            self.by_name.entry(name.clone()).or_default().push(idx);
+            if rules_form && !exported && krate == "crate" {
+                local_rules.insert(name_at, idx);
+            }
+            if !rules_form || exported || krate != "crate" || stack.is_empty() {
+                self.by_name.entry(name.clone()).or_default().push(idx);
+            }
             self.macros.push(LibraryMacro {
+                id: idx,
                 krate: krate.to_string(),
                 module,
                 name,
                 definition,
                 edition,
+                exported,
             });
             added += 1;
+        }
+        if (!local_rules.is_empty() || index_imports)
+            && let Some(cfg) = cfg
+        {
+            self.index_local_rules(&stream, module, edition, cfg, &local_rules);
         }
         added
     }
 
+    fn index_local_rules(
+        &mut self,
+        stream: &Stream,
+        module: &str,
+        edition: Edition,
+        cfg: &[(&str, Option<&str>)],
+        rules: &BTreeMap<usize, usize>,
+    ) {
+        let tokens = stream.tokens;
+        let mut ast = Ast::default();
+        parse(tokens, stream.source, edition, &mut ast);
+        if ast.error.is_some() {
+            return;
+        }
+        let options = Options {
+            edition,
+            file_name: "",
+            crate_name: "",
+            cfg,
+            env: None,
+            library: None,
+            read: None,
+        };
+        let stripped = strip_cfg(stream.source, tokens, &ast, &mut Vec::new(), &mut false, &options).unwrap_or_default();
+        let mut pending = vec![(ast.root(), module.to_string(), true)];
+        let mut children = Vec::new();
+        while let Some((scope, path, textual)) = pending.pop() {
+            ast.children(scope, &mut children);
+            let mut visible = BTreeMap::new();
+            for &node in &children {
+                let i = node as usize;
+                if !matches!(ast.kind[i], N::ItemMod | N::ItemMacroRules | N::ItemUse) {
+                    continue;
+                }
+                let lo = ast.lo[i];
+                let hi = ast.hi[i];
+                let start = tokens.start[lo as usize] as usize;
+                if stripped
+                    .iter()
+                    .any(|&(from, to, _)| from <= start && tokens.end[hi as usize - 1] as usize <= to)
+                {
+                    continue;
+                }
+                let at = crate::spans::skip_outer_attrs(tokens, lo, hi) as usize;
+                let end = hi as usize - 1;
+                match ast.kind[i] {
+                    N::ItemMod => {
+                        let Some(kw) = (at..end).find(|&j| tokens.kind[j] == T::KwMod) else {
+                            continue;
+                        };
+                        let name = stream.tok(kw + 1).text;
+                        let child = if path.is_empty() { name } else { format!("{path}::{name}") };
+                        self.module_visibility.insert(child.clone(), kw != at);
+                        if tokens.kind[end] != T::CloseBrace {
+                            continue;
+                        }
+                        let attrs = &stream.source[start..tokens.start[at] as usize];
+                        pending.push((node, child, textual && attrs.contains("macro_use")));
+                    }
+                    N::ItemMacroRules => {
+                        let Some(&idx) = rules.get(&(at + 2)) else { continue };
+                        let name = &self.macros[idx].name;
+                        visible.insert(name.as_str(), idx);
+                        if textual && scope != ast.root() {
+                            self.by_name.entry(name.clone()).or_default().push(idx);
+                        }
+                    }
+                    N::ItemUse => {
+                        let use_at = match &tokens.kind[at..end] {
+                            [T::KwUse, ..] => at,
+                            [T::KwPub, T::OpenParen, T::KwCrate, T::CloseParen, T::KwUse, ..] => at + 4,
+                            [T::KwPub, T::OpenParen, T::KwIn, T::KwCrate, T::CloseParen, T::KwUse, ..] => at + 5,
+                            _ => continue,
+                        };
+                        let mut imports = Vec::new();
+                        use_imports(stream, use_at + 1, end, &mut Vec::new(), &mut imports);
+                        for (alias, target) in imports {
+                            if alias == "_" {
+                                continue;
+                            }
+                            let public = use_at != at;
+                            if let [name] = target.as_slice()
+                                && let Some(&idx) = visible.get(name.as_str())
+                                && public
+                            {
+                                self.reexports.entry(alias).or_default().insert(path.clone(), idx);
+                            } else if !self.modules.is_empty() && (target.len() > 1 || alias == "*") {
+                                if alias != "*" && target.last() != Some(&alias) {
+                                    self.aliases.insert(alias.clone());
+                                }
+                                self.imports
+                                    .entry(path.clone())
+                                    .or_default()
+                                    .push(MacroImport { alias, target, public });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn local_path(&self, from: &str, target: &[String]) -> Option<String> {
+        let (root, mut rest) = target.split_first()?;
+        let mut path = match root.as_str() {
+            "crate" => String::new(),
+            "self" => from.to_owned(),
+            "super" => {
+                let mut parent = from;
+                let mut segments = target;
+                while let Some((head, tail)) = segments.split_first() {
+                    if head != "super" {
+                        break;
+                    }
+                    if parent.is_empty() {
+                        return None;
+                    }
+                    parent = parent.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+                    segments = tail;
+                }
+                rest = segments;
+                parent.to_owned()
+            }
+            other if self.has_crate(other) => return None,
+            other => other.to_string(),
+        };
+        for segment in rest {
+            if !path.is_empty() {
+                path.push_str("::");
+            }
+            path.push_str(segment);
+        }
+        Some(path)
+    }
+
+    fn module_visible(&self, from: &str, mut module: &str) -> bool {
+        while !module.is_empty() {
+            let Some(&public) = self.module_visibility.get(module) else {
+                return false;
+            };
+            let Some((parent, _)) = module.rsplit_once("::") else { break };
+            if !public && !in_module(from, parent) {
+                return false;
+            }
+            module = parent;
+        }
+        true
+    }
+
+    fn local_macro(&self, from: &str, module: &str, name: &str) -> Option<&LibraryMacro> {
+        let mut pending = vec![(from.to_owned(), module.to_owned(), name.to_owned())];
+        let mut seen = BTreeSet::new();
+        let mut found = None;
+        while let Some((from, module, name)) = pending.pop() {
+            if !seen.insert((from.clone(), module.clone(), name.clone())) || !self.module_visible(&from, &module) {
+                continue;
+            }
+            if let Some(&idx) = self.reexports.get(&name).and_then(|modules| modules.get(&module)) {
+                if found.is_some_and(|prior| prior != idx) {
+                    return None;
+                }
+                found = Some(idx);
+                continue;
+            }
+            if module.is_empty()
+                && let Some(&idx) = self
+                    .by_name
+                    .get(&name)
+                    .and_then(|ids| ids.iter().find(|&&i| self.macros[i].krate == "crate" && self.macros[i].exported))
+            {
+                if found.is_some_and(|prior| prior != idx) {
+                    return None;
+                }
+                found = Some(idx);
+                continue;
+            }
+            let Some(edges) = self.imports.get(&module) else { continue };
+            let inside = in_module(&from, &module);
+            let explicit = edges.iter().any(|edge| edge.alias == name);
+            for edge in edges {
+                if !edge.public && !inside {
+                    continue;
+                }
+                if edge.alias == name {
+                    if let Some((item, prefix)) = edge.target.split_last()
+                        && let Some(next) = self.local_path(&module, prefix)
+                    {
+                        pending.push((module.clone(), next, item.clone()));
+                    }
+                } else if !explicit
+                    && edge.alias == "*"
+                    && let Some(next) = self.local_path(&module, &edge.target)
+                {
+                    pending.push((module.clone(), next, name.clone()));
+                }
+            }
+        }
+        found.map(|idx| &self.macros[idx])
+    }
+
+    fn scoped_macro(
+        &self,
+        imports: &[(String, Vec<String>)],
+        scopes: &[u32],
+        enclosing: &[u32],
+        segments: &[&str],
+        from: &str,
+        root_file: bool,
+    ) -> Option<&LibraryMacro> {
+        let (&name, prefix) = segments.split_last()?;
+        let lookup = |path: &[String], name: &str| {
+            if let Some((krate, modules)) = path.split_first()
+                && krate != "crate"
+                && self.has_crate(krate)
+            {
+                self.find(Some(krate), &modules.join("::"), name)
+            } else {
+                let module = self.local_path(from, path)?;
+                self.local_macro(from, &module, name)
+            }
+        };
+        if let Some((head, tail)) = prefix.split_first() {
+            let mut path = vec![head.to_string()];
+            if !matches!(*head, "self" | "super" | "crate") {
+                if !self.has_crate(head) {
+                    path.insert(0, "self".to_string());
+                }
+                for &scope in enclosing {
+                    if let Some((_, target)) = imports
+                        .iter()
+                        .zip(scopes)
+                        .find_map(|(entry, &s)| (s == scope && entry.0 == *head).then_some(entry))
+                    {
+                        path.clone_from(target);
+                        break;
+                    }
+                }
+            }
+            path.extend(tail.iter().map(|s| s.to_string()));
+            return lookup(&path, name);
+        }
+        let mut imported = false;
+        for &scope in enclosing {
+            let mut result = None;
+            for glob in [false, true] {
+                if glob && armed(Canary::SyntaxMacroGlobImportIgnored) {
+                    continue;
+                }
+                let expected = if glob { "*" } else { name };
+                for ((alias, target), &owner) in imports.iter().zip(scopes) {
+                    if owner != scope || alias != expected {
+                        continue;
+                    }
+                    imported = true;
+                    let candidate = if glob {
+                        lookup(target, name)
+                    } else {
+                        target.split_last().and_then(|(item, path)| lookup(path, item))
+                    };
+                    if let Some(candidate) = candidate {
+                        if result.is_some_and(|prior: &LibraryMacro| prior.id != candidate.id) {
+                            return None;
+                        }
+                        result = Some(candidate);
+                    }
+                }
+                if result.is_some() {
+                    return result;
+                }
+            }
+        }
+        self.find(None, "", name)
+            .filter(|m| !root_file || m.krate != "crate" || m.exported)
+            .filter(|_| !imported || !armed(Canary::SyntaxMacroImportBlocksPrelude))
+    }
+
     fn find(&self, krate: Option<&str>, module: &str, name: &str) -> Option<&LibraryMacro> {
+        if krate == Some("crate")
+            && let Some(&idx) = self.reexports.get(name).and_then(|modules| modules.get(module))
+        {
+            return Some(&self.macros[idx]);
+        }
         let indices = self.by_name.get(name)?;
         let exact = |krate: &str, module: &str| {
             indices
@@ -950,10 +1374,9 @@ impl Library {
                 .find(|candidate| candidate.krate == krate && candidate.module == module)
         };
         match krate {
-            None => LIBRARY_CRATES
-                .iter()
-                .find_map(|krate| exact(krate, ""))
-                .or_else(|| exact("crate", "")),
+            None => exact("crate", "")
+                .or_else(|| self.macro_prelude.get(name).map(|&index| &self.macros[index]))
+                .or_else(|| LIBRARY_CRATES.iter().find_map(|krate| exact(krate, ""))),
             Some(krate) => exact(krate, module)
                 .or_else(|| {
                     if module.is_empty() {
@@ -1028,7 +1451,7 @@ const BODY_CONTEXT: u32 = u32::MAX;
 
 type Replacement = (usize, usize, String, Vec<(u32, u32)>);
 
-fn cfg_true(input: &Input, mut at: usize, end: usize, cfg: &[(&str, Option<&str>)]) -> Option<(bool, usize)> {
+fn cfg_true(input: &Stream<'_>, mut at: usize, end: usize, cfg: &[(&str, Option<&str>)]) -> Option<(bool, usize)> {
     let name = input.tok(at);
     if !name.kind.is_ident_like() {
         return None;
@@ -1217,7 +1640,15 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
         }
         "concat" => {
             let mut out = String::new();
-            for (start, stop) in split_commas(input, end) {
+            for (mut start, mut stop) in split_commas(input, end) {
+                while start + 2 < stop
+                    && input.tokens.kind[start] == T::OpenParen
+                    && input.tok(start).text == INVISIBLE_OPEN_TEXT
+                    && input.close(start) + 1 == stop
+                {
+                    start += 1;
+                    stop -= 1;
+                }
                 let negative = input.tokens.kind[start] == T::Minus;
                 let at = if negative { start + 1 } else { start };
                 if stop != at + 1 {
@@ -1284,7 +1715,7 @@ fn builtin(name: &str, input: &Input, context: &BuiltinContext, scratch: &mut As
         "file" => text(&crate::builtin::string_literal(context.options.file_name)),
         "module_path" => text(&crate::builtin::string_literal(&context.module_path)),
         "cfg" => {
-            let (value, next) = cfg_true(input, 0, end, context.options.cfg)?;
+            let (value, next) = cfg_true(&input.stream(), 0, end, context.options.cfg)?;
             if next == end || (next + 1 == end && input.tokens.kind[next] == T::Comma) {
                 text(&value.to_string())
             } else {
@@ -1617,6 +2048,13 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                             }
                             at += 1;
                         }
+                        if segments.last().is_some_and(|s| matches!(s.as_str(), "asm" | "naked_asm"))
+                            && (segments.len() == 1
+                                || segments.len() == 3 && matches!(segments[0].as_str(), "core" | "std") && segments[1] == "arch")
+                        {
+                            let open = bang as usize + 1;
+                            asm_input_macros(&stream, node, open + 1, stream.close(open), &mut invocations);
+                        }
                         if segments.is_empty() || (!single_ident_path(&tokens, path_lo, bang) && options.library.is_none()) {
                             continue;
                         }
@@ -1636,6 +2074,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                             replace_hi,
                             statement: kind == N::StmtMac,
                             expression: kind == N::ExprMac,
+                            asm_input: false,
                         });
                     }
                     _ => {}
@@ -1672,7 +2111,8 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 let (root, here_context) = origins[invocation.path_lo as usize];
                 let segments: Vec<&str> = invocation.name.split("::").collect();
                 let name = *segments.last().unwrap_or(&"");
-                let local = if segments.len() == 1 || matches!(segments[0], "crate" | "self" | "super") {
+                let file_module = options.library.and_then(|lib| lib.modules.get(options.file_name));
+                let local = if segments.len() == 1 || file_module.is_none() && matches!(segments[0], "crate" | "self" | "super") {
                     macros
                         .iter()
                         .filter(|definition| {
@@ -1684,8 +2124,9 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 } else {
                     None
                 };
-                let imported = if local.is_none() && segments.len() == 1 {
-                    let mut enclosing = Vec::new();
+                let mut enclosing = Vec::new();
+                let mut module = String::new();
+                if local.is_none() && (segments.len() == 1 || file_module.is_some()) {
                     let mut up = parent[invocation.node as usize];
                     while up != u32::MAX {
                         match ast.kind[up as usize] {
@@ -1701,15 +2142,38 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                     if up == u32::MAX {
                         enclosing.push(u32::MAX);
                     }
-                    imported_macro(&imports, &import_scopes, &enclosing, name)
-                } else {
-                    None
-                };
+                    if let Some(base) = file_module {
+                        module.push_str(base);
+                        let mut nested = Vec::new();
+                        while up != u32::MAX {
+                            let i = up as usize;
+                            if ast.kind[i] == N::ItemMod {
+                                let at = crate::spans::skip_outer_attrs(&tokens, ast.lo[i], ast.hi[i]) as usize;
+                                if let Some(kw) = (at..ast.hi[i] as usize).find(|&j| tokens.kind[j] == T::KwMod) {
+                                    nested.push(stream.tok(kw + 1).text);
+                                }
+                            }
+                            up = parent[i];
+                        }
+                        for item in nested.iter().rev() {
+                            if !module.is_empty() {
+                                module.push_str("::");
+                            }
+                            module.push_str(item);
+                        }
+                    }
+                }
                 let library = if local.is_some() {
                     None
-                } else if let Some((krate, module, imported_name)) = &imported {
+                } else if let Some(base) = file_module {
+                    options
+                        .library
+                        .and_then(|lib| lib.scoped_macro(&imports, &import_scopes, &enclosing, &segments, &module, base.is_empty()))
+                } else if segments.len() == 1
+                    && let Some((krate, module, imported_name)) = imported_macro(&imports, &import_scopes, &enclosing, name)
+                {
                     options.library.and_then(|library| {
-                        library.find(Some(krate), module, imported_name).or_else(|| {
+                        library.find(Some(&krate), &module, &imported_name).or_else(|| {
                             library
                                 .find(None, "", name)
                                 .filter(|_| !armed(Canary::SyntaxMacroImportBlocksPrelude))
@@ -1747,6 +2211,9 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                             Definition::Builtin(name) => DefRef::Builtin(name.as_str()),
                         };
                         (def, cpath, found.edition)
+                    }
+                    (None, None) if invocation.asm_input && matches!(name, "concat" | "stringify") => {
+                        (DefRef::Builtin(name), "::core".to_string(), edition)
                     }
                     (None, None) => continue,
                 };
@@ -1863,11 +2330,12 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                         }
                     }
                 }
-                if invocation.expression && output.len() > 1 && output.last().is_some_and(|token| token.kind == T::Semi) {
+                let expression = invocation.expression && ast.kind.get(parent[invocation.node as usize] as usize) != Some(&N::StmtExpr);
+                if expression && output.len() > 1 && output.last().is_some_and(|token| token.kind == T::Semi) {
                     output.pop();
                 }
                 let terminal = output.first().is_some_and(|token| token.text == FORMAT_ARGS_CALL);
-                let wrap = invocation.expression
+                let wrap = expression
                     && output.len() > 1
                     && !terminal
                     && !(is_builtin && matches!(output.first().map(|token| token.kind), Some(T::Str | T::OpenParen | T::OpenBrace)));
@@ -1989,6 +2457,33 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
     })
 }
 
+fn expand_cfg_attrs(source: &str, options: &Options) -> String {
+    let mut text = source.to_owned();
+    let mut tokens = Tokens::default();
+    let mut ast = Ast::default();
+    for _ in 0..PASSES_MAX {
+        lex_with(&text, options.edition, true, &mut tokens);
+        parse(&tokens, &text, options.edition, &mut ast);
+        if ast.error.is_some() {
+            break;
+        }
+        let Some(edits) = strip_cfg(&text, &tokens, &ast, &mut Vec::new(), &mut false, options) else {
+            break;
+        };
+        let mut changed = false;
+        for (start, end, replacement) in edits.into_iter().rev() {
+            if !replacement.is_empty() {
+                text.replace_range(start..end, &replacement);
+                changed = true;
+            }
+        }
+        if !changed || !text.contains("cfg_attr") {
+            break;
+        }
+    }
+    text
+}
+
 fn strip_cfg(
     text: &str,
     tokens: &Tokens,
@@ -2034,7 +2529,7 @@ fn strip_cfg(
         render(&arguments, &mut input.source);
         lex_with(&input.source, options.edition, true, &mut input.tokens);
         let end = input.tokens.kind.len() - 1;
-        let (value, next) = cfg_true(&input, 0, end, options.cfg)?;
+        let (value, next) = cfg_true(&input.stream(), 0, end, options.cfg)?;
         let attribute_start = tokens.start[lo] as usize;
         let attribute_stop = tokens.end[hi - 1] as usize;
         if name == "cfg_attr" {
@@ -2130,6 +2625,15 @@ fn use_imports(stream: &Stream, mut at: usize, end: usize, prefix: &mut Vec<Stri
                 }
                 prefix.truncate(base);
                 return;
+            }
+            T::KwSelfValue if !prefix.is_empty() && (at + 1 == end || kinds[at + 1] == T::KwAs) => {
+                let alias = if at + 1 == end {
+                    prefix.last().unwrap().clone()
+                } else {
+                    stream.tok(at + 2).text
+                };
+                out.push((alias, prefix.clone()));
+                break;
             }
             kind if kind.is_ident_like() => {
                 prefix.push(stream.tok(at).text);

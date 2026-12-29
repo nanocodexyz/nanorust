@@ -1,7 +1,7 @@
 use crate::FastHasher;
 use std::hash::Hasher;
 
-pub const MAGIC: &[u8; 8] = b"NRLINK08";
+pub const MAGIC: &[u8; 8] = b"NRLINK09";
 pub const NONE: u32 = u32::MAX;
 pub const IDENTITY_BYTES: usize = 24;
 
@@ -20,6 +20,7 @@ pub const SYMBOL_ABSOLUTE: u8 = 2;
 pub const SYMBOL_UNDEFINED: u8 = 3;
 pub const SYMBOL_UNPLACED: u8 = 4;
 pub const FLAG_SHARED: u64 = 1;
+pub const FLAG_LAYOUT_CHANGED: u64 = 2;
 
 const HEADER_WORDS: usize = 42;
 const COUNTS_FIRST: usize = 28;
@@ -699,6 +700,11 @@ impl<'a> State<'a> {
         })
     }
 
+    pub fn function_link_offset(&self, index: usize) -> u64 {
+        assert!(index < self.function_count);
+        (self.functions_at + index * FUNCTION_BYTES + 16) as u64
+    }
+
     pub fn group(&self, index: usize) -> u64 {
         assert!(index < self.group_count);
         word(self.bytes, self.groups_at + index * GROUP_BYTES)
@@ -721,7 +727,7 @@ impl<'a> State<'a> {
         edits.push((self.inputs_at as u64, region));
         for &index in retired {
             if (index as usize) < self.function_count {
-                edits.push(((self.functions_at + index as usize * FUNCTION_BYTES + 16) as u64, vec![0; 16]));
+                edits.push((self.function_link_offset(index as usize), vec![0; 16]));
             }
         }
         edits

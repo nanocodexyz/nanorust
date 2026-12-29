@@ -22,10 +22,12 @@ pub use token::{Edition, T};
 pub struct File {
     pub tokens: Tokens,
     pub ast: Ast,
+    pub edition: Option<Edition>,
 }
 
 impl File {
     pub fn parse(&mut self, source: &str, edition: Edition) -> Option<ParseError> {
+        self.edition = Some(edition);
         lex(source, edition, &mut self.tokens);
         parse(&self.tokens, source, edition, &mut self.ast);
         self.ast.error

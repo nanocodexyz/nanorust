@@ -74,6 +74,7 @@ pub struct Ext {
     pub(crate) implemented_cache: FastMap<(u32, Ty), bool>,
     prelude_sym_cache: FastMap<(u32, bool), Option<u32>>,
     pub(crate) lookup_cache: FastMap<(u32, u32, bool), Option<u32>>,
+    pub(crate) lookup_stack: Vec<(u32, u32, bool)>,
     pub(crate) lookup_cache_gen: (usize, usize, usize),
     pub(crate) marker_hashes: [u128; 7],
     pub(crate) marker_hashes_len: usize,
@@ -165,6 +166,8 @@ pub const PRELUDE_TYPES: &[(&str, &str)] = &[
     ("Fn", "core::ops::Fn"),
     ("FnMut", "core::ops::FnMut"),
     ("FnOnce", "core::ops::FnOnce"),
+    ("Future", "core::future::future::Future"),
+    ("IntoFuture", "core::future::into_future::IntoFuture"),
     ("Iterator", "core::iter::Iterator"),
     ("IntoIterator", "core::iter::IntoIterator"),
     ("Extend", "core::iter::Extend"),
@@ -959,7 +962,8 @@ impl World {
                 | "memchr"
                 | "rustc_demangle"
                 | "cfg_if"
-        ) {
+        ) && rec.meta(schema::META_CFG_LIST).is_none()
+        {
             return None;
         }
         if rec.rows(S::DefSpanFile) == 0 {
@@ -1284,23 +1288,6 @@ impl World {
         let start = self.ext.param_kinds_pool.len() as u32;
         generics_kinds(&rec, rec.def_generics(row), &mut self.ext.param_kinds_pool);
         let len = (self.ext.param_kinds_pool.len() - start as usize) as u16;
-        if len > 0 {
-            let gen_id = rec.def_generics(row);
-            if gen_id != NONE {
-                let own = rec.csr(S::GenParamStart, gen_id as usize);
-                let from_cold_nrx = !own.is_empty()
-                    && rec.u32(S::ParamDef, own.start) == row
-                    && self.ext.param_kinds_pool[start as usize..start as usize + len as usize]
-                        .iter()
-                        .all(|&k| k == schema::PARAM_TYPE);
-                if from_cold_nrx {
-                    let leading = infer_cold_nrx_leading_lifetimes(&rec, row, len as usize);
-                    for i in 0..leading.min(len as usize) {
-                        self.ext.param_kinds_pool[start as usize + i] = schema::PARAM_LIFETIME;
-                    }
-                }
-            }
-        }
         self.ext.param_kinds_ranges.insert(def, (start, len));
         Some((start, len))
     }
@@ -2061,8 +2048,24 @@ impl World {
         Some(def)
     }
 
+    pub(crate) fn is_owning_pointer(&mut self, adt: u32) -> bool {
+        self.ext.def_src.contains_key(&adt)
+            && (self.lang_def("owned_box") == Some(adt)
+                || matches!(
+                    self.path_small(adt).as_str(),
+                    "alloc::sync::Arc" | "alloc::rcs::arc::Arc" | "alloc::rc::Rc" | "alloc::rcs::rc::Rc"
+                ))
+    }
+
     pub fn trait_vtable_methods(&mut self, trait_def: u32) -> Vec<u32> {
         let mut methods: Vec<u32> = Vec::new();
+        if self.path_eq(trait_def, "core::error::Error") {
+            for path in ["core::fmt::Debug", "core::fmt::Display"] {
+                if let Some(fmt) = self.path_def(path).and_then(|tr| self.trait_method(tr, "fmt")) {
+                    methods.push(fmt);
+                }
+            }
+        }
         if let Some(&(rec_id, row)) = self.ext.def_src.get(&trait_def) {
             let rec = self.ext.recs[rec_id as usize];
             let trait_row = rec.def_extra(row);
@@ -2676,7 +2679,9 @@ impl World {
         if !cur.eat(b']') {
             return;
         }
-        if let Some(cty) = concrete {
+        if let Some(cty) = concrete
+            && !(self.tys.kind(cty) == K::Closure && self.closures[self.tys.a(cty) as usize].kind == crate::world::ClosureKind::Async)
+        {
             Arc::make_mut(&mut self.opaque_concrete).insert(def, cty);
         }
         if !bounds.is_empty() {
@@ -3027,7 +3032,9 @@ impl World {
                 let ckind = match kind_code {
                     0 => crate::world::ClosureKind::Fn,
                     1 => crate::world::ClosureKind::FnMut,
-                    _ => crate::world::ClosureKind::FnOnce,
+                    2 => crate::world::ClosureKind::FnOnce,
+                    3 => crate::world::ClosureKind::Async,
+                    _ => return None,
                 };
                 if !cur.eat(b',') {
                     return None;
@@ -3228,6 +3235,7 @@ impl World {
                 Some(ConstVal::Struct(def, fields))
             }
             b'R' => Some(ConstVal::Ref(Box::new(self.decode_nrx_const_val(rec_id, cur, depth + 1)?))),
+            b'G' => Some(ConstVal::StaticRef(self.decode_nrx_def_ref(rec_id, cur)?)),
             b'Z' => match cur.next_byte()? {
                 b'0' => Some(ConstVal::StdInit(StdInitKind::Once)),
                 b'1' => Some(ConstVal::StdInit(StdInitKind::OnceLock)),
@@ -3623,13 +3631,38 @@ impl World {
         res
     }
 
+    pub(crate) fn standalone_path_view(&self, ty: Ty) -> Option<(u32, Ty)> {
+        if self.tys.kind(ty) != K::Adt {
+            return None;
+        }
+        let def = self.tys.a(ty);
+        if !self.path_eq(def, "crate::__sa_rt::std::path::PathBuf") {
+            return None;
+        }
+        let name = self.syms.get("as_path")?;
+        let method = *self.inherent.get(&def)?.iter().find_map(|&imp| self.impl_items.get(&(imp, name)))?;
+        let sig = self.def_ty[method as usize];
+        if sig.is_none() || self.tys.kind(sig) != K::FnPtr {
+            return None;
+        }
+        let &[input, output] = self.tys.args_of(sig) else { return None };
+        if self.tys.kind(input) != K::Ref || self.tys.inner(input) != ty || self.tys.kind(output) != K::Ref {
+            return None;
+        }
+        let target = self.tys.inner(output);
+        (self.tys.kind(target) == K::Adt && self.path_eq(self.tys.a(target), "crate::__sa_rt::std::path::Path")).then_some((method, target))
+    }
+
     pub fn deref_target(&mut self, ty: Ty) -> Option<(Ty, bool)> {
         let kind = self.tys.kind(ty);
         if kind.is_ref() {
             return Some((self.tys.inner(ty), false));
         }
-        if kind != K::Adt || self.ext.recs.is_empty() {
+        if kind != K::Adt {
             return None;
+        }
+        if self.ext.recs.is_empty() {
+            return self.standalone_path_view(ty).map(|(_, target)| (target, true));
         }
         let cacheable = !ty.is_scratch() && !self.tys.has_infer(ty);
         if cacheable {
@@ -3898,6 +3931,30 @@ impl World {
                         return self.normalize_deep_inner(sub, depth + 1);
                     }
                 }
+                if kind == K::Adt
+                    && self.kind(a) == DefKind::Opaque
+                    && let Some(&method) = self.opaque_owner.get(&a)
+                    && let parent = self.def_parent[method as usize]
+                    && parent != NONE
+                    && self.kind(parent) == DefKind::Trait
+                    && let declared = self.def_ty[method as usize]
+                    && !declared.is_none()
+                    && let Some(&ret) = self.tys.args_of(declared).last()
+                    && self.tys.kind(ret) == K::Adt
+                    && self.tys.a(ret) == a
+                    && !norm_args.iter().any(|&arg| self.tys.has_infer(arg) || self.tys.has_param(arg))
+                    && let Some((implementation, args)) = self.resolve_trait_call(method, norm_args)
+                    && implementation != method
+                    && let sig = self.ext_def_ty(implementation)
+                    && !sig.is_none()
+                    && self.tys.kind(sig) == K::FnPtr
+                    && let Some(&output) = self.tys.args_of(sig).last()
+                {
+                    let sub = self.subst_ty(output, &args);
+                    if sub != ty {
+                        return self.normalize_deep_inner(sub, depth + 1);
+                    }
+                }
                 let rebuilt = if changed { self.tys.intern(kind, a, b, norm_args) } else { ty };
                 if kind == K::Alias && !self.tys.has_param(rebuilt) {
                     if let Some(norm) = self.normalize_assoc(a, norm_args)
@@ -3962,6 +4019,27 @@ impl World {
             return res;
         }
         self.normalize_with_uncached(trait_hash, ty, trait_args, assoc)
+    }
+
+    pub fn poll_fn_return(&mut self, callable: Ty) -> Option<Ty> {
+        match self.tys.kind(callable) {
+            K::FnPtr => self.tys.args_of(callable).last().copied(),
+            K::Closure | K::FnDef => {
+                let def = self.tys.a(callable);
+                let ret = if self.tys.kind(callable) == K::Closure {
+                    self.closures.get(def as usize)?.ret
+                } else {
+                    let sig = self.ext_def_ty(def);
+                    if sig.is_none() || self.tys.kind(sig) != K::FnPtr {
+                        return None;
+                    }
+                    *self.tys.args_of(sig).last()?
+                };
+                let args = self.tys.args_small(callable);
+                Some(self.subst_ty(ret, &args))
+            }
+            _ => None,
+        }
     }
 
     fn normalize_with_uncached(&mut self, trait_hash: u128, ty: Ty, trait_args: &[Ty], assoc: &str) -> Option<Ty> {
@@ -4070,21 +4148,7 @@ impl World {
                 if p == "core::future::poll_fn::PollFn" && !self.tys.args_of(ty).is_empty() {
                     if assoc == "Output" {
                         let f_ty = self.normalize_deep(self.tys.arg(ty, 0));
-                        let ret = match self.tys.kind(f_ty) {
-                            K::Closure => {
-                                let cid = self.tys.a(f_ty) as usize;
-                                if cid < self.closures.len() {
-                                    let cargs = self.tys.args_of(f_ty).to_vec();
-                                    let r = self.closures[cid].ret;
-                                    Some(self.subst_ty(r, &cargs))
-                                } else {
-                                    None
-                                }
-                            }
-                            K::FnPtr => self.tys.args_of(f_ty).last().copied(),
-                            _ => None,
-                        };
-                        if let Some(r) = ret {
+                        if let Some(r) = self.poll_fn_return(f_ty) {
                             let r = self.normalize_deep(r);
                             if self.tys.kind(r) == K::Adt
                                 && self.path_small(self.tys.a(r)) == "core::task::poll::Poll"
@@ -4793,7 +4857,7 @@ impl World {
         }
     }
 
-    fn trait_defaults_rhs_to_self(&self, trait_def: u32) -> bool {
+    pub(crate) fn trait_defaults_rhs_to_self(&self, trait_def: u32) -> bool {
         matches!(
             self.path(trait_def).as_str(),
             "core::cmp::PartialEq"
@@ -4819,6 +4883,84 @@ impl World {
                 | "core::ops::bit::ShlAssign"
                 | "core::ops::bit::ShrAssign"
         )
+    }
+
+    pub(crate) fn callable_signature(&mut self, mut ty: Ty) -> Option<(Ty, Ty)> {
+        while self.tys.kind(ty).is_ref() {
+            ty = self.tys.inner(ty);
+        }
+        let sig = match self.tys.kind(ty) {
+            K::FnPtr => ty,
+            K::FnDef => {
+                let raw = self.ext_def_ty(self.tys.a(ty));
+                if raw.is_none() || self.tys.kind(raw) != K::FnPtr {
+                    return None;
+                }
+                let args = self.tys.args_small(ty);
+                self.subst_ty(raw, &args)
+            }
+            K::Closure => {
+                let closure = self.closures.get(self.tys.a(ty) as usize)?;
+                let mut parts = closure.params.clone();
+                parts.push(closure.ret);
+                let raw = self.tys.fn_ptr(&parts, 0);
+                let args = self.tys.args_small(ty);
+                self.subst_ty(raw, &args)
+            }
+            _ => return None,
+        };
+        let sig = self.normalize_deep(sig);
+        let parts = self.tys.args_small(sig);
+        let (&output, inputs) = parts.split_last()?;
+        Some((self.tys.tuple(inputs), output))
+    }
+
+    fn fill_local_impl_binds(&mut self, imp: u32, binds: &mut Vec<Ty>) -> bool {
+        let count = self.def_params[imp as usize] as usize;
+        if binds.len() > count {
+            return false;
+        }
+        binds.resize(count, Ty::NONE);
+        if let Some(kinds) = self.def_param_kinds.get(&imp) {
+            for (bind, &kind) in binds.iter_mut().zip(kinds) {
+                if bind.is_none() && kind == schema::PARAM_LIFETIME {
+                    *bind = Tys::REGION;
+                }
+            }
+        }
+        if binds.iter().all(|b| !b.is_none()) {
+            return true;
+        }
+        let Some(bounds) = self.bounds.get(&imp).cloned() else {
+            return false;
+        };
+        loop {
+            let missing = binds.iter().filter(|b| b.is_none()).count();
+            for (subject, trait_def, args) in &bounds {
+                let &[inputs, output] = args.as_slice() else { continue };
+                if self.tys.kind(*subject) != K::Param
+                    || !["fn", "fn_mut", "fn_once"]
+                        .iter()
+                        .any(|name| self.lang_def(name) == Some(*trait_def))
+                {
+                    continue;
+                }
+                let callable = self.tys.subst(*subject, binds);
+                if callable.is_none() {
+                    continue;
+                }
+                let Some((params, ret)) = self.callable_signature(callable) else {
+                    continue;
+                };
+                if !self.match_ty(inputs, params, binds) || !self.match_ty(output, ret, binds) || binds.len() != count {
+                    return false;
+                }
+            }
+            let remaining = binds.iter().filter(|b| b.is_none()).count();
+            if remaining == 0 || remaining == missing {
+                return remaining == 0;
+            }
+        }
     }
 
     pub fn resolve_trait_call(&mut self, method: u32, args: &[Ty]) -> Option<(u32, Vec<Ty>)> {
@@ -4851,6 +4993,16 @@ impl World {
         resolved
     }
 
+    fn match_impl_trait_arg(&mut self, pattern: Ty, arg: Ty, binds: &mut Vec<Ty>) -> bool {
+        if self.tys.kind(pattern) == K::Alias && binds.iter().all(|ty| !ty.is_none()) {
+            let projected = self.subst_ty(pattern, binds);
+            if !self.tys.has_param(projected) && !self.tys.has_infer(projected) {
+                return self.normalize_deep(projected) == arg;
+            }
+        }
+        self.match_ty(pattern, arg, binds)
+    }
+
     fn resolve_trait_call_uncached(&mut self, method: u32, trait_def: u32, trait_count: usize, args: &[Ty]) -> Option<(u32, Vec<Ty>)> {
         let norm_buf: Vec<Ty>;
         let args: &[Ty] = if args.iter().any(|&a| self.tys.has_alias_or_opaque(a)) {
@@ -4881,20 +5033,13 @@ impl World {
                 || !impl_args
                     .iter()
                     .zip(&trait_args[1..])
-                    .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
+                    .all(|(&pattern, &arg)| self.match_impl_trait_arg(pattern, arg, &mut binds))
             {
                 continue;
             }
-            let count = self.def_params[imp as usize] as usize;
-            if binds.len() > count {
+            if !self.fill_local_impl_binds(imp, &mut binds) {
                 continue;
             }
-            for bind in &mut binds {
-                if bind.is_none() {
-                    *bind = Tys::REGION;
-                }
-            }
-            binds.resize(count, Tys::REGION);
             let entry = match self.impl_items.get(&(imp, sym)).copied() {
                 Some(item) => {
                     let mut all = binds;
@@ -4936,7 +5081,7 @@ impl World {
                             .trait_args
                             .iter()
                             .zip(trait_args)
-                            .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
+                            .all(|(&pattern, &arg)| self.match_impl_trait_arg(pattern, arg, &mut binds))
                         || (rhs_default && !self.match_ty(candidate.self_ty, trait_args[1], &mut binds))
                     {
                         continue;
@@ -5397,7 +5542,7 @@ impl World {
                         }
                         let mut any = false;
                         for field in fields {
-                            let field = self.tys.subst(field, &args);
+                            let field = self.subst_ty(field, &args);
                             if self.tys.has_param(field) {
                                 return None;
                             }
@@ -5444,184 +5589,6 @@ fn generics_kinds(rec: &Record, generics: u32, out: &mut Vec<u8>) {
     for at in rec.csr(S::GenParamStart, generics as usize) {
         out.push(rec.u8(S::ParamKind, at));
     }
-}
-
-fn scan_cold_ty_params(rec: &Record, ty_id: u32, used: &mut u64, has_non_adt_error: &mut bool, depth: u32) {
-    if ty_id == NONE || depth > 32 {
-        return;
-    }
-    let [a, b, _c] = rec.ty_ops(ty_id);
-    let list = rec.ty_list(ty_id);
-    match rec.ty_kind(ty_id) {
-        schema::Ty::Param => {
-            if a < 64 {
-                *used |= 1u64 << a;
-            }
-        }
-        schema::Ty::Error => {
-            *has_non_adt_error = true;
-        }
-        schema::Ty::Ref | schema::Ty::RawPtr | schema::Ty::Slice | schema::Ty::Pat => {
-            scan_cold_ty_params(rec, a, used, has_non_adt_error, depth + 1);
-        }
-        schema::Ty::Array => {
-            scan_cold_ty_params(rec, a, used, has_non_adt_error, depth + 1);
-            if rec.u8(S::ConstKind, b as usize) == schema::Const::Param as u8 {
-                let idx = rec.u32(S::ConstA, b as usize);
-                if idx < 64 {
-                    *used |= 1u64 << idx;
-                }
-            }
-        }
-        schema::Ty::Adt | schema::Ty::FnDef | schema::Ty::Alias => {
-            for item in rec.list(list) {
-                let (tag, id) = untag(item);
-                if tag == TAG_TY && rec.ty_kind(id) != schema::Ty::Error {
-                    scan_cold_ty_params(rec, id, used, has_non_adt_error, depth + 1);
-                } else if tag == TAG_CONST && rec.u8(S::ConstKind, id as usize) == schema::Const::Param as u8 {
-                    let idx = rec.u32(S::ConstA, id as usize);
-                    if idx < 64 {
-                        *used |= 1u64 << idx;
-                    }
-                }
-            }
-        }
-        schema::Ty::Tuple | schema::Ty::FnPtr | schema::Ty::Closure => {
-            for item in rec.list(list) {
-                let (tag, id) = untag(item);
-                if tag == TAG_TY {
-                    scan_cold_ty_params(rec, id, used, has_non_adt_error, depth + 1);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn infer_cold_nrx_leading_lifetimes(rec: &Record, row: u32, n_params: usize) -> usize {
-    let dk = rec.def_kind(row);
-    let is_adt = dk == schema::DefKind::Struct as u8 || dk == schema::DefKind::Enum as u8 || dk == schema::DefKind::Union as u8;
-    if is_adt {
-        let mut from_impl = 0usize;
-        let def_hash = rec.def_hash(row);
-        for order in rec.inherent_impls(def_hash) {
-            let irow = rec.u32(S::ImplOrder, order) as usize;
-            let self_ty = rec.u32(S::ImplSelf, irow);
-            if self_ty != NONE && rec.ty_kind(self_ty) == schema::Ty::Adt && rec.ty_ops(self_ty)[0] == row {
-                let list = rec.ty_list(self_ty);
-                if rec.list_len(list) == n_params {
-                    let mut cnt = 0usize;
-                    for item in rec.list(list) {
-                        let (tag, id) = untag(item);
-                        if tag == TAG_REGION || (tag == TAG_TY && rec.ty_kind(id) == schema::Ty::Error) {
-                            cnt += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    from_impl = from_impl.max(cnt);
-                }
-            }
-        }
-        let mut from_fields = 0usize;
-        let adt_row = rec.def_extra(row);
-        if adt_row != NONE && (adt_row as usize) < rec.rows(S::AdtDef) && rec.u32(S::AdtDef, adt_row as usize) == row {
-            let mut used = 0u64;
-            let mut has_non_adt_error = false;
-            let mut field_count = 0usize;
-            for vrow in rec.csr(S::AdtVariantStart, adt_row as usize) {
-                for frow in rec.csr(S::VarFieldStart, vrow) {
-                    field_count += 1;
-                    let fty = rec.u32(S::FieldTy, frow);
-                    scan_cold_ty_params(rec, fty, &mut used, &mut has_non_adt_error, 0);
-                }
-            }
-            if field_count > 0 && !has_non_adt_error {
-                while from_fields < n_params && from_fields < 64 && (used & (1u64 << from_fields)) == 0 {
-                    from_fields += 1;
-                }
-            }
-        }
-        return from_impl.max(from_fields);
-    }
-    if dk == schema::DefKind::TyAlias as u8 {
-        let dty = rec.def_type(row);
-        if dty != NONE {
-            let mut used = 0u64;
-            let mut has_non_adt_error = false;
-            scan_cold_ty_params(rec, dty, &mut used, &mut has_non_adt_error, 0);
-            if !has_non_adt_error {
-                let mut leading = 0usize;
-                while leading < n_params && leading < 64 && (used & (1u64 << leading)) == 0 {
-                    leading += 1;
-                }
-                return leading;
-            }
-        }
-    }
-    let is_impl_or_assoc = dk == schema::DefKind::Impl as u8
-        || dk == schema::DefKind::AssocFn as u8
-        || dk == schema::DefKind::AssocConst as u8
-        || dk == schema::DefKind::AssocTy as u8;
-    if is_impl_or_assoc {
-        let impl_row = if dk == schema::DefKind::Impl as u8 {
-            row
-        } else {
-            rec.def_parent(row)
-        };
-        if impl_row != NONE && rec.def_kind(impl_row) == schema::DefKind::Impl as u8 {
-            let impl_n = generics_count(rec, rec.def_generics(impl_row)) as usize;
-            let cap = impl_n.min(n_params);
-            if cap > 0 {
-                let irow = rec.def_extra(impl_row);
-                if irow != NONE && (irow as usize) < rec.rows(S::ImplDef) && rec.u32(S::ImplDef, irow as usize) == impl_row {
-                    let self_ty = rec.u32(S::ImplSelf, irow as usize);
-                    let mut from_self_adt = 0usize;
-                    if self_ty != NONE && rec.ty_kind(self_ty) == schema::Ty::Adt {
-                        let list = rec.ty_list(self_ty);
-                        for item in rec.list(list) {
-                            let (tag, id) = untag(item);
-                            if tag == TAG_REGION || (tag == TAG_TY && rec.ty_kind(id) == schema::Ty::Error) {
-                                from_self_adt += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        from_self_adt = from_self_adt.min(cap);
-                    }
-                    let mut used = 0u64;
-                    let mut has_non_adt_error = false;
-                    scan_cold_ty_params(rec, self_ty, &mut used, &mut has_non_adt_error, 0);
-                    let impl_list = rec.u32(S::ImplList, irow as usize);
-                    for item in rec.list(impl_list) {
-                        let (tag, id) = untag(item);
-                        if tag == TAG_TY {
-                            scan_cold_ty_params(rec, id, &mut used, &mut has_non_adt_error, 0);
-                        }
-                    }
-                    if dk != schema::DefKind::Impl as u8 {
-                        let dty = rec.def_type(row);
-                        if dty != NONE {
-                            scan_cold_ty_params(rec, dty, &mut used, &mut has_non_adt_error, 0);
-                        }
-                    }
-                    let from_unused = if !has_non_adt_error {
-                        let mut leading = 0usize;
-                        while leading < cap && leading < 64 && (used & (1u64 << leading)) == 0 {
-                            leading += 1;
-                        }
-                        leading
-                    } else if used != 0 {
-                        (used.trailing_zeros() as usize).min(cap)
-                    } else {
-                        0
-                    };
-                    return from_self_adt.max(from_unused);
-                }
-            }
-        }
-    }
-    0
 }
 
 struct NrxDec<'a> {

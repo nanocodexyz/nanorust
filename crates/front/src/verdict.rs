@@ -141,6 +141,7 @@ enum CachedConstVal {
     Tuple(Vec<CachedConstVal>),
     Struct(u32, Vec<CachedConstVal>),
     Ref(Box<CachedConstVal>),
+    StaticRef(u32),
     StdInit(CachedStdInit),
     RawBytes(Vec<u8>),
     Uninit,
@@ -515,6 +516,10 @@ fn hash_const_val(world: &World, val: &ConstVal, h: &mut Hasher128, depth: u32) 
         ConstVal::Ref(inner) => {
             h.mix_u8(11);
             hash_const_val(world, inner, h, depth + 1);
+        }
+        ConstVal::StaticRef(def) => {
+            h.mix_u8(15);
+            hash_def_identity(world, *def, h);
         }
         ConstVal::StdInit(init) => {
             h.mix_u8(12);
@@ -1038,6 +1043,7 @@ impl<'a> CaptureCx<'a> {
                 CachedConstVal::Struct(di, fs.iter().map(|f| self.capture_const(f)).collect())
             }
             ConstVal::Ref(x) => CachedConstVal::Ref(Box::new(self.capture_const(x))),
+            ConstVal::StaticRef(def) => CachedConstVal::StaticRef(self.intern_def(*def)),
             ConstVal::StdInit(init) => CachedConstVal::StdInit(match init {
                 StdInitKind::Once => CachedStdInit::Once,
                 StdInitKind::OnceLock => CachedStdInit::OnceLock,
@@ -1380,6 +1386,7 @@ fn materialize_const(val: &CachedConstVal, defs: &[u32]) -> ConstVal {
         CachedConstVal::Tuple(xs) => ConstVal::Tuple(xs.iter().map(|x| materialize_const(x, defs)).collect()),
         CachedConstVal::Struct(di, fs) => ConstVal::Struct(defs[*di as usize], fs.iter().map(|f| materialize_const(f, defs)).collect()),
         CachedConstVal::Ref(x) => ConstVal::Ref(Box::new(materialize_const(x, defs))),
+        CachedConstVal::StaticRef(di) => ConstVal::StaticRef(defs[*di as usize]),
         CachedConstVal::StdInit(init) => ConstVal::StdInit(match init {
             CachedStdInit::Once => StdInitKind::Once,
             CachedStdInit::OnceLock => StdInitKind::OnceLock,
@@ -1858,6 +1865,10 @@ impl CachedConstVal {
                 w.u8(10);
                 x.encode(w);
             }
+            CachedConstVal::StaticRef(di) => {
+                w.u8(14);
+                w.u32(*di);
+            }
             CachedConstVal::StdInit(init) => {
                 w.u8(11);
                 match init {
@@ -1931,6 +1942,7 @@ impl CachedConstVal {
                 CachedConstVal::Struct(di, fs)
             }
             10 => CachedConstVal::Ref(Box::new(Self::decode(r)?)),
+            14 => CachedConstVal::StaticRef(r.u32()?),
             11 => CachedConstVal::StdInit(match r.u8()? {
                 0 => CachedStdInit::Once,
                 1 => CachedStdInit::OnceLock,

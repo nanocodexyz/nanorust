@@ -5172,7 +5172,15 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
             }
             let functions = self.function_records(object, cmd_symtab_ref.get(&object));
-            (placed, groups, functions)
+            let interface = if !functions.is_empty()
+                && !linker.is_member(file.file)
+                && !(0..file.sections.len() as u32).any(|s| self.icf.is_shared(object, s))
+            {
+                crate::patch::text_interface(file, functions.len()).unwrap_or(0)
+            } else {
+                0
+            };
+            (placed, groups, functions, interface)
         });
         let mut inputs = Vec::with_capacity(linker.resolved.len());
         let mut objects = Vec::new();
@@ -5203,9 +5211,9 @@ impl<'l, 'a> Image<'l, 'a> {
                         wanted[id as usize] = true;
                     }
                 }
-                let (placed, object_groups, object_functions) = per_object.next().expect("one record per command-line object");
+                let (placed, object_groups, object_functions, interface) = per_object.next().expect("one record per command-line object");
                 objects.push(state::ObjectRecord {
-                    interface: 0,
+                    interface,
                     sections: file.sections.len() as u32,
                     eh_start: 0,
                     eh_layout: 0,

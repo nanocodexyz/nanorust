@@ -2455,6 +2455,15 @@ fn integer(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<()
         return asm.int(1, &[0x0f, 0x90 | cc], 0, false, rm);
     }
     match (mnemonic, args) {
+        ("prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2", [Arg::Mem(mem, None | Some(1))]) => {
+            let hint = match mnemonic {
+                "prefetchnta" => 0,
+                "prefetcht0" => 1,
+                "prefetcht1" => 2,
+                _ => 3,
+            };
+            asm.int(1, &[0x0f, 0x18], hint, false, Rm::Mem(*mem))?;
+        }
         ("mov", [dst, Arg::Reg(src, bytes)]) => {
             let (rm, _) = int_rm(dst).ok_or_else(unsupported)?;
             asm.int(*bytes, &[pick_op(*bytes, 0x88, 0x89)], *src, true, rm)?;

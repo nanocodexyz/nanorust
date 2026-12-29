@@ -1501,7 +1501,107 @@ fn propagate_cross_changed_live(changed: &mut [Changed]) -> Result<(), String> {
     Ok(())
 }
 
+const X86_BRANCH_OPCODE_BYTES: usize = 2;
+const ELF_SECTION_TABLE_OFFSET: usize = 40;
+
+pub(crate) fn text_interface(object: &Object, functions: usize) -> Option<u64> {
+    if object.machine != elf::EM_X86_64 || functions == 0 {
+        return None;
+    }
+    let table = elf::u64_at(object.bytes, ELF_SECTION_TABLE_OFFSET) as usize;
+    let headers = object.bytes.get(table..table + object.sections.len() * elf::SHDR_BYTES)?;
+    let mut parts = vec![&object.bytes[..elf::EHDR_BYTES], headers];
+    let mut text_count = 0;
+    for (index, header) in object.sections.iter().enumerate() {
+        let section = index as u32;
+        if object.name_is(section, crate::fnid::SECTION) {
+            return None;
+        }
+        let data = object.data(section);
+        if header.flags & elf::SHF_EXECINSTR == 0 || data.is_empty() {
+            parts.push(data);
+            continue;
+        }
+        if header.kind != elf::SHT_PROGBITS || header.flags != (elf::SHF_ALLOC | elf::SHF_EXECINSTR) {
+            return None;
+        }
+        text_count += 1;
+        let relocs = object.relocations(section);
+        for i in 0..relocs.len() / elf::RELA_BYTES {
+            let rela = elf::rela_at(relocs, i);
+            if !matches!(rela.kind, R_X86_64_PC32 | R_X86_64_PLT32 | R_X86_64_GOTPCREL) {
+                return None;
+            }
+            let at = usize::try_from(rela.offset).ok()?;
+            let end = at.checked_add(relocation_bytes(rela.kind))?;
+            parts.push(data.get(at.saturating_sub(X86_BRANCH_OPCODE_BYTES)..end)?);
+        }
+    }
+    (text_count == functions).then(|| state::hash_bytes(&parts))
+}
+
+fn text_patch(old: &State, changed: &[Changed]) -> Option<Patch> {
+    if old.header.flags & state::FLAG_LAYOUT_CHANGED != 0 {
+        return None;
+    }
+    let mut patch = Patch::default();
+    for entry in changed {
+        let object = &entry.object;
+        let record = entry.record;
+        if record.interface == 0 || text_interface(object, record.functions_count as usize)? != record.interface {
+            return None;
+        }
+        let mut next = record.functions_first as usize;
+        let end = next + record.functions_count as usize;
+        for index in 1..object.symbol_count() {
+            let sym = object.symbol(index);
+            if sym.kind() != elf::STT_FUNC || !sym.regular() || object.sections[sym.shndx as usize].flags & elf::SHF_EXECINSTR == 0 {
+                continue;
+            }
+            let name = object.symbol_name(&sym);
+            let function = old.function(next)?;
+            let data = object.data(sym.shndx);
+            if next >= end
+                || data.is_empty()
+                || sym.value != 0
+                || function.hash != state::symbol_key(name, b"")
+                || function.check != state::symbol_check(name, b"")
+                || data.len() > function.slot as usize
+                || function.link == [0; 16]
+            {
+                return None;
+            }
+            let link = crate::fnid::section_fingerprint(object, sym.shndx);
+            let offset = old.function_link_offset(next);
+            next += 1;
+            if link == function.link || nanorust_sim_core::armed(nanorust_sim_core::Canary::LinkPatchKeepsChangedFunction) {
+                continue;
+            }
+            let relocs = object.relocations(sym.shndx);
+            let mut cursor = 0;
+            for i in 0..relocs.len() / elf::RELA_BYTES {
+                let rela = elf::rela_at(relocs, i);
+                let at = rela.offset as usize;
+                let span = data.get(cursor..at)?;
+                if !span.is_empty() {
+                    patch.push_write(function.address.checked_add(cursor as u64)?, span);
+                }
+                cursor = at + relocation_bytes(rela.kind);
+            }
+            if cursor < data.len() {
+                patch.push_write(function.address.checked_add(cursor as u64)?, &data[cursor..]);
+            }
+            patch.state_edits.push((offset, link.to_vec()));
+        }
+        if next != end {
+            return None;
+        }
+    }
+    Some(patch)
+}
+
 fn build(patcher: &mut Patcher, changed: &mut [Changed]) -> Result<Patch, String> {
+    patcher.header.flags |= state::FLAG_LAYOUT_CHANGED;
     for entry in changed.iter_mut() {
         patcher.decide(entry)?;
     }
@@ -2022,7 +2122,12 @@ pub fn try_patch(
             patcher.machine = first.object.machine;
         }
         mark("patch_parse");
-        let mut patch = build(&mut patcher, &mut entries).map_err(|why| format!("{why} ({} objects changed)", changed.len()))?;
+        let mut patch = if let Some(patch) = text_patch(&old, &entries) {
+            mark("patch_text");
+            patch
+        } else {
+            build(&mut patcher, &mut entries).map_err(|why| format!("{why} ({} objects changed)", changed.len()))?
+        };
         mark("patch_build");
         let out = output
             .existing(&options.output, old.header.output_bytes)

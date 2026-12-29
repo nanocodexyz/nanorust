@@ -132,7 +132,12 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
             for tr in &traits {
                 match tr.name.as_str() {
                     "Serialize" => emit_serde_enum_ser(&mut generated, &name, &generics, &variants, &container_attrs),
-                    "Deserialize" => emit_serde_enum_de(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "Deserialize" => {
+                        let vis = src
+                            .first_child_of_kind(node as u32, N::Vis)
+                            .map_or("", |v| node_text(source, file, v));
+                        emit_serde_enum_de(&mut generated, &name, &generics, &variants, &container_attrs, vis);
+                    }
                     "Error" => emit_thiserror_enum(&mut generated, &name, &generics, &variants, &container_attrs),
                     "From" if !has_error => emit_derive_more_from_enum(&mut generated, &name, &generics, &variants),
                     "TryInto" => emit_derive_more_try_into_enum(&mut generated, &name, &generics, &variants),
@@ -808,6 +813,20 @@ fn impl_header(generics: &GenericSpec, trait_path: &str, name: &str, extra_bound
     }
 }
 
+fn emit_struct_default(out: &mut String, name: &str, generics: &GenericSpec, fields: &FieldsShape, trait_path: &str) {
+    let hdr = impl_header(generics, trait_path, name, trait_path);
+    let default = format!("{trait_path}::default()");
+    let body = match fields {
+        FieldsShape::Unit => "Self".to_string(),
+        FieldsShape::Tuple(n) => format!("Self({})", vec![default; *n].join(", ")),
+        FieldsShape::Named(fs) => {
+            let items: Vec<String> = fs.iter().map(|f| format!("{f}: {default}")).collect();
+            format!("Self {{ {} }}", items.join(", "))
+        }
+    };
+    out.push_str(&format!("{hdr} {{ fn default() -> Self {{ {body} }} }}\n"));
+}
+
 fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSpec, fields: &FieldsShape, has_copy: bool) {
     match tr {
         "Copy" => {
@@ -818,21 +837,7 @@ fn emit_struct_derive(out: &mut String, tr: &str, name: &str, generics: &Generic
             let hdr = impl_header(generics, "core::cmp::Eq", name, "core::cmp::Eq");
             out.push_str(&format!("{hdr} {{}}\n"));
         }
-        "Default" => {
-            let hdr = impl_header(generics, "core::default::Default", name, "core::default::Default");
-            let body = match fields {
-                FieldsShape::Unit => "Self".to_string(),
-                FieldsShape::Tuple(n) => {
-                    let items: Vec<&str> = vec!["core::default::Default::default()"; *n];
-                    format!("Self({})", items.join(", "))
-                }
-                FieldsShape::Named(fs) => {
-                    let items: Vec<String> = fs.iter().map(|f| format!("{f}: core::default::Default::default()")).collect();
-                    format!("Self {{ {} }}", items.join(", "))
-                }
-            };
-            out.push_str(&format!("{hdr} {{ fn default() -> Self {{ {body} }} }}\n"));
-        }
+        "Default" => emit_struct_default(out, name, generics, fields, "core::default::Default"),
         "Clone" => {
             let hdr = impl_header(generics, "core::clone::Clone", name, "core::clone::Clone");
             let body = if has_copy && generics.type_params.is_empty() {
@@ -1368,6 +1373,7 @@ fn emit_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSp
 
 fn emit_standalone_struct_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSpec, fields: &FieldsShape) {
     match tr {
+        "Default" => emit_struct_default(out, name, generics, fields, "crate::__sa_rt::Default"),
         "PartialEq" => {
             let hdr = impl_header(generics, "crate::__sa_rt::SaEq", name, "crate::__sa_rt::SaEq");
             let body = match fields {
@@ -1424,6 +1430,15 @@ fn emit_standalone_struct_derive(out: &mut String, tr: &str, name: &str, generic
 
 fn emit_standalone_enum_derive(out: &mut String, tr: &str, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
     match tr {
+        "Default" => {
+            let mut defaults = variants.iter().filter(|v| v.is_default);
+            let Some(v) = defaults.next() else { return };
+            if defaults.next().is_some() || !matches!(v.fields, FieldsShape::Unit) {
+                return;
+            }
+            let hdr = impl_header(generics, "crate::__sa_rt::Default", name, "crate::__sa_rt::Default");
+            out.push_str(&format!("{hdr} {{ fn default() -> Self {{ Self::{} }} }}\n", v.name));
+        }
         "PartialEq" => {
             let hdr = impl_header(generics, "crate::__sa_rt::SaEq", name, "crate::__sa_rt::SaEq");
             let mut arms = Vec::new();
@@ -1628,6 +1643,7 @@ enum FieldDefault {
 
 struct SerdeContainer {
     crate_path: String,
+    remote: Option<String>,
     rename_ser: Option<String>,
     rename_de: Option<String>,
     rename_all_ser: RenameRule,
@@ -1651,6 +1667,7 @@ impl Default for SerdeContainer {
     fn default() -> Self {
         Self {
             crate_path: "serde".to_string(),
+            remote: None,
             rename_ser: None,
             rename_de: None,
             rename_all_ser: RenameRule::None,
@@ -1817,6 +1834,7 @@ fn parse_serde_container(attrs: &[String]) -> SerdeContainer {
             } else if let Some((k, v)) = parse_kv_str(item) {
                 match k {
                     "crate" => out.crate_path = v,
+                    "remote" => out.remote = Some(v),
                     "rename" => {
                         out.rename_ser = Some(v.clone());
                         out.rename_de = Some(v);
@@ -1998,23 +2016,19 @@ fn serde_de_header(generics: &GenericSpec, sc: &str, name: &str, custom_bound: O
     let mut params = vec!["'__de".to_string()];
     params.extend(generics.raw_params.iter().cloned());
     let gen_str = format!("<{}>", params.join(", "));
-    let args_str = if generics.arg_names.is_empty() {
-        String::new()
+    let (_, args_str, mut preds) = generic_parts(generics);
+    serde_de_bounds(&mut preds, generics, sc, custom_bound);
+    if preds.is_empty() {
+        format!("impl{gen_str} {sc}::Deserialize<'__de> for {name}{args_str}")
     } else {
-        format!("<{}>", generics.arg_names.join(", "))
-    };
-    let mut preds = Vec::new();
-    if !generics.where_clause.is_empty() {
-        let trimmed = generics
-            .where_clause
-            .strip_prefix("where")
-            .unwrap_or(&generics.where_clause)
-            .trim()
-            .trim_end_matches(',');
-        if !trimmed.is_empty() {
-            preds.push(trimmed.to_string());
-        }
+        format!(
+            "impl{gen_str} {sc}::Deserialize<'__de> for {name}{args_str} where {}",
+            preds.join(", ")
+        )
     }
+}
+
+fn serde_de_bounds(preds: &mut Vec<String>, generics: &GenericSpec, sc: &str, custom_bound: Option<&str>) {
     for lt in &generics.lifetime_params {
         if lt != "'static" {
             preds.push(format!("'__de: {lt}"));
@@ -2028,14 +2042,6 @@ fn serde_de_header(generics: &GenericSpec, sc: &str, name: &str, custom_bound: O
         for tp in &generics.type_params {
             preds.push(format!("{tp}: {sc}::Deserialize<'__de>"));
         }
-    }
-    if preds.is_empty() {
-        format!("impl{gen_str} {sc}::Deserialize<'__de> for {name}{args_str}")
-    } else {
-        format!(
-            "impl{gen_str} {sc}::Deserialize<'__de> for {name}{args_str} where {}",
-            preds.join(", ")
-        )
     }
 }
 
@@ -3732,22 +3738,52 @@ fn emit_tuple_variant_visitor(
     vctor
 }
 
-fn emit_serde_enum_de(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+fn serde_enum_de_header(ca: &SerdeContainer, owner: &str, target: &str, generics: &GenericSpec, vis: &str) -> String {
+    let sc = &ca.crate_path;
+    if ca.remote.is_none() {
+        let hdr = serde_de_header(generics, sc, owner, ca.bound_de.as_deref());
+        return format!(
+            "{hdr} {{ fn deserialize<__D: {sc}::Deserializer<'__de>>(__deserializer: __D) -> core::result::Result<Self, __D::Error>"
+        );
+    }
+    let (params, args, _) = generic_parts(generics);
+    let where_clause = &generics.where_clause;
+    let mut bounds = Vec::new();
+    serde_de_bounds(&mut bounds, generics, sc, ca.bound_de.as_deref());
+    let method_bounds = if bounds.is_empty() {
+        String::new()
+    } else {
+        format!(" where {}", bounds.join(", "))
+    };
+    format!(
+        "impl{params} {owner}{args} {where_clause} {{ {vis} fn deserialize<'__de, __D: {sc}::Deserializer<'__de>>(__deserializer: __D) -> core::result::Result<{target}, __D::Error>{method_bounds}"
+    )
+}
+
+fn emit_serde_enum_de(
+    out: &mut String,
+    owner: &str,
+    generics: &GenericSpec,
+    variants: &[VariantSpec],
+    container_attrs: &[String],
+    vis: &str,
+) {
     let ca = parse_serde_container(container_attrs);
     let sc = &ca.crate_path;
-    let hdr = serde_de_header(generics, sc, name, ca.bound_de.as_deref());
-    let wire_type_name = ca.rename_de.as_deref().unwrap_or(clean_ident(name));
+    let name = ca.remote.as_deref().filter(|&path| path != "Self").unwrap_or(owner);
+    let wire_type_name = ca.rename_de.as_deref().unwrap_or(clean_ident(owner));
     let wire_type_lit = string_literal(wire_type_name);
     let full_target = generic_type_expr(name, generics);
+    let hdr = serde_enum_de_header(&ca, owner, &full_target, generics, vis);
     if let Some(from_ty) = &ca.from_ty {
         out.push_str(&format!(
-            "{hdr} {{ fn deserialize<__D: {sc}::Deserializer<'__de>>(__deserializer: __D) -> core::result::Result<Self, __D::Error> {{ let __v = <{from_ty} as {sc}::Deserialize<'__de>>::deserialize(__deserializer)?; core::result::Result::Ok(core::convert::From::from(__v)) }} }}\n"
+            "{hdr} {{ let __v = <{from_ty} as {sc}::Deserialize<'__de>>::deserialize(__deserializer)?; core::result::Result::Ok(core::convert::From::from(__v)) }} }}\n"
         ));
         return;
     }
     if let Some(tf_ty) = &ca.try_from_ty {
         out.push_str(&format!(
-            "{hdr} {{ fn deserialize<__D: {sc}::Deserializer<'__de>>(__deserializer: __D) -> core::result::Result<Self, __D::Error> {{ let __v = <{tf_ty} as {sc}::Deserialize<'__de>>::deserialize(__deserializer)?; core::convert::TryFrom::try_from(__v).map_err(<__D::Error as {sc}::de::Error>::custom) }} }}\n"
+            "{hdr} {{ let __v = <{tf_ty} as {sc}::Deserialize<'__de>>::deserialize(__deserializer)?; core::convert::TryFrom::try_from(__v).map_err(<__D::Error as {sc}::de::Error>::custom) }} }}\n"
         ));
         return;
     }
@@ -3763,7 +3799,7 @@ fn emit_serde_enum_de(out: &mut String, name: &str, generics: &GenericSpec, vari
         .collect();
     if parsed_vars.is_empty() {
         out.push_str(&format!(
-            "{hdr} {{ fn deserialize<__D: {sc}::Deserializer<'__de>>(_deserializer: __D) -> core::result::Result<Self, __D::Error> {{ core::result::Result::Err(<__D::Error as {sc}::de::Error>::custom(\"cannot deserialize empty enum\")) }} }}\n"
+            "{hdr} {{ core::result::Result::Err(<__D::Error as {sc}::de::Error>::custom(\"cannot deserialize empty enum\")) }} }}\n"
         ));
         return;
     }
@@ -3786,7 +3822,7 @@ fn emit_serde_enum_de(out: &mut String, name: &str, generics: &GenericSpec, vari
             match &v.detail {
                 FieldsDetail::Unit => {
                     body.push_str(&format!(
-                        "if let __NrVal::Unit | __NrVal::None = __raw {{ return core::result::Result::Ok(Self::{}); }} ",
+                        "if let __NrVal::Unit | __NrVal::None = __raw {{ return core::result::Result::Ok({name}::{}); }} ",
                         v.name
                     ));
                 }
@@ -3801,7 +3837,7 @@ fn emit_serde_enum_de(out: &mut String, name: &str, generics: &GenericSpec, vari
                         )
                     };
                     body.push_str(&format!(
-                        "if let core::result::Result::Ok(__v) = {try_expr} {{ return core::result::Result::Ok(Self::{}(__v)); }} ",
+                        "if let core::result::Result::Ok(__v) = {try_expr} {{ return core::result::Result::Ok({name}::{}(__v)); }} ",
                         v.name
                     ));
                 }
@@ -4215,9 +4251,9 @@ fn emit_serde_enum_de(out: &mut String, name: &str, generics: &GenericSpec, vari
             impl_params.join(", ")
         ));
     }
-    let body = qualify_serde_helpers(&body, name);
+    let body = qualify_serde_helpers(&body, owner);
     out.push_str(&format!(
-        "{hdr} {{ fn deserialize<__D: {sc}::Deserializer<'__de>>(__deserializer: __D) -> core::result::Result<Self, __D::Error> {{ use {sc}::de::DeserializeSeed as _; use {sc}::de::EnumAccess as _; use {sc}::de::MapAccess as _; use {sc}::de::SeqAccess as _; use {sc}::de::VariantAccess as _; use {sc}::de::Visitor as _; use {sc}::Deserializer as _; {body} }} }}\n"
+        "{hdr} {{ use {sc}::de::DeserializeSeed as _; use {sc}::de::EnumAccess as _; use {sc}::de::MapAccess as _; use {sc}::de::SeqAccess as _; use {sc}::de::VariantAccess as _; use {sc}::de::Visitor as _; use {sc}::Deserializer as _; {body} }} }}\n"
     ));
 }
 

@@ -45,7 +45,7 @@ fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-fn section_fingerprint(object: &crate::input::Object, section: u32) -> [u8; KEY_BYTES] {
+pub(crate) fn section_fingerprint(object: &crate::input::Object, section: u32) -> [u8; KEY_BYTES] {
     let header = object.sections[section as usize];
     let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h1: u64 = 0x8422_2325_cbf2_9ce4;

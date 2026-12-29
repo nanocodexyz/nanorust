@@ -146,7 +146,9 @@ enum Op {
         node: u32,
     },
     ActivateTwoPhase {
+        slot: u32,
         loan: u32,
+        active: u32,
         node: u32,
     },
     SetOrigin {
@@ -256,6 +258,10 @@ fn place_is_prefix_of(prefix: &Place, target: &Place) -> bool {
         return false;
     }
     prefix.slice() == &target.slice()[..prefix.proj_len as usize]
+}
+
+pub(crate) fn is_copy_type(world: &World, src: Src<'_>, ty: Ty, fn_def: u32) -> bool {
+    CopyCache::new(world).is_copy(world, src, ty, fn_def, 0)
 }
 
 struct CopyCache {
@@ -523,7 +529,7 @@ fn has_local_derive_copy(world: &World, src: Src<'_>, def: u32) -> bool {
     false
 }
 
-fn ty_may_contain_borrow(world: &World, ty: Ty, depth: u8) -> bool {
+pub(crate) fn ty_may_contain_borrow(world: &World, ty: Ty, depth: u8) -> bool {
     if ty.is_none() || depth > MAX_COPY_DEPTH {
         return false;
     }
@@ -591,6 +597,7 @@ fn is_known_borrowing_method(name: &str) -> bool {
             | "last_mut"
             | "split_at"
             | "split_at_mut"
+            | "split_at_mut_checked"
             | "split_first"
             | "split_first_mut"
             | "split_last"
@@ -803,6 +810,17 @@ impl<'a> Builder<'a> {
             from_local_stack,
         });
         id
+    }
+
+    fn activate_loan(&mut self, slot: u32, loan: u32, node: u32) {
+        let reservation = self.loans[loan as usize];
+        assert!(reservation.two_phase && reservation.mutable && slot != NONE);
+        let active = self.loans.len() as u32;
+        self.loans.push(Loan {
+            two_phase: false,
+            ..reservation
+        });
+        self.push_op(Op::ActivateTwoPhase { slot, loan, active, node });
     }
 
     fn extract_place(&self, mut expr: u32, extra_derefs: u8) -> Option<PlaceInfo> {
@@ -2715,7 +2733,7 @@ impl<'a> Builder<'a> {
         };
 
         let mut arg_slots: Vec<(usize, u32)> = Vec::with_capacity(args.len());
-        let mut two_phase_loans: Vec<u32> = Vec::new();
+        let mut two_phase_loans = Vec::new();
         for (i, &arg) in args.iter().enumerate() {
             let allow_reborrow = if matches!(res, Res::FnTraitCall) {
                 let arg_ty = self.ty_of(arg);
@@ -2739,8 +2757,8 @@ impl<'a> Builder<'a> {
                 let mut reborrow_place = info.place;
                 reborrow_place.push(Proj::Deref);
                 let loan = self.alloc_loan(reborrow_place, Mutability::Mutable, true, true, false);
-                two_phase_loans.push(loan);
                 let dst = self.new_slot();
+                two_phase_loans.push((dst, loan));
                 self.push_op(Op::Reborrow {
                     dst,
                     src: info.place.local,
@@ -2755,8 +2773,8 @@ impl<'a> Builder<'a> {
                 arg_slots.push((i, s));
             }
         }
-        for loan in two_phase_loans {
-            self.push_op(Op::ActivateTwoPhase { loan, node: expr });
+        for (slot, loan) in two_phase_loans {
+            self.activate_loan(slot, loan, expr);
         }
         for &(_, s) in &arg_slots {
             self.push_op(Op::UseSlot(s));
@@ -3010,7 +3028,7 @@ impl<'a> Builder<'a> {
         }
 
         if let Some(loan) = two_phase_loan {
-            self.push_op(Op::ActivateTwoPhase { loan, node: expr });
+            self.activate_loan(recv_slot, loan, expr);
         }
         if recv_slot != NONE {
             self.push_op(Op::UseSlot(recv_slot));
@@ -3019,12 +3037,27 @@ impl<'a> Builder<'a> {
             self.push_op(Op::UseSlot(s));
         }
 
+        if let [src] = arg_slots.as_slice()
+            && self.in_typeck(expr)
+            && extends_element_refs(self.world, self.src, self.t, expr)
+            && let Some(info) = self.extract_place(receiver, recv_adj.derefs)
+        {
+            self.push_op(Op::MergeOrigin {
+                dst: info.place.local,
+                src: *src,
+            });
+        }
+
         let is_owned_method = matches!(
             method_name,
             "clone" | "to_owned" | "to_vec" | "to_string" | "cloned" | "copied" | "into_owned"
         );
         if !is_owned_method && ty_may_contain_borrow(self.world, expr_ty, 0) {
-            let known_borrow = is_known_borrowing_method(method_name);
+            let known_borrow = is_known_borrowing_method(method_name)
+                || (matches!(method_name, "unwrap" | "expect")
+                    && !recv_ty.is_none()
+                    && self.world.tys.kind(recv_ty) == K::Adt
+                    && self.world.name(self.world.tys.a(recv_ty)) == "Option");
             let is_str_ref = ty_is_str_ref_or_opt_str_ref(self.world, expr_ty);
             let def_opt = match res {
                 Res::Def(d) => Some(d),
@@ -3249,20 +3282,19 @@ impl<'a> Builder<'a> {
         let body = info.body;
         let mut out_slot = NONE;
         for cap in &info.captures {
-            let local = cap.local;
-            let loc_info = self.t.locals[local as usize];
+            let loc_info = self.t.locals[cap.local as usize];
+            let field = self.t.capture_field(self.src, cap.local);
+            let local = field.map_or(cap.local, |(root, _)| root);
+            let mut place = Place::local(local);
+            if let Some((_, index)) = field {
+                place.push(Proj::Field(index));
+            }
             match cap.mode {
                 CaptureMode::ByValue => {
                     if self.is_copy(loc_info.ty) {
-                        self.push_op(Op::Read {
-                            place: Place::local(local),
-                            node: expr,
-                        });
+                        self.push_op(Op::Read { place, node: expr });
                     } else if !armed(Canary::BorrowckSkipsClosureMove) {
-                        self.push_op(Op::Move {
-                            place: Place::local(local),
-                            node: expr,
-                        });
+                        self.push_op(Op::Move { place, node: expr });
                     }
                     if ty_may_contain_borrow(self.world, loc_info.ty, 0) {
                         if out_slot == NONE {
@@ -3271,6 +3303,29 @@ impl<'a> Builder<'a> {
                         }
                         self.push_op(Op::MergeOrigin { dst: out_slot, src: local });
                     }
+                }
+                CaptureMode::ByRef | CaptureMode::ByMutRef if field.is_some() => {
+                    if armed(Canary::BorrowckSkipsClosureRef) {
+                        continue;
+                    }
+                    let mutable = cap.mode == CaptureMode::ByMutRef;
+                    let mutability = if loc_info.mutable {
+                        Mutability::Mutable
+                    } else {
+                        Mutability::ImmutableLocal
+                    };
+                    let loan = self.alloc_loan(place, mutability, mutable, false, !self.is_captured_local(local));
+                    let tmp = self.new_slot();
+                    self.push_op(Op::Borrow {
+                        dst: tmp,
+                        loan,
+                        node: expr,
+                    });
+                    if out_slot == NONE {
+                        out_slot = self.new_slot();
+                        self.push_op(Op::ClearOrigin { dst: out_slot });
+                    }
+                    self.push_op(Op::MergeOrigin { dst: out_slot, src: tmp });
                 }
                 CaptureMode::ByRef => {
                     if armed(Canary::BorrowckSkipsClosureRef) {
@@ -3678,9 +3733,19 @@ fn analyze_cfg(
     let loan_words = num_loans.div_ceil(64).max(1);
 
     let mut non_local_loan_mask = vec![0u64; loan_words];
+    let mut reborrows = vec![Vec::new(); num_locals];
     for (i, loan) in loans.iter().enumerate() {
         if !loan.from_local_stack {
             bit_set(&mut non_local_loan_mask, i);
+            let local = loan.place.local as usize;
+            if loan.mutable
+                && loan.place.slice() == [Proj::Deref]
+                && let Some(binding) = t.locals.get(local)
+                && !binding.ty.is_none()
+                && world.tys.kind(binding.ty) == K::RefMut
+            {
+                reborrows[local].push(i);
+            }
         }
     }
 
@@ -3819,6 +3884,7 @@ fn analyze_cfg(
                         loan_words,
                         num_slots,
                         &non_local_loan_mask,
+                        &reborrows,
                         &mut tmp_words,
                         &mut touched,
                         &mut touched_mark,
@@ -4068,7 +4134,7 @@ fn analyze_cfg(
                         push_err(errors, &mut seen_errors, BorrowErrorKind::ConflictingBorrow, t.def, node, msg);
                     }
                 }
-                Op::ActivateTwoPhase { loan, node } => {
+                Op::ActivateTwoPhase { loan, node, .. } => {
                     let info = loans[loan as usize];
                     if has_conflicting_loan(&active_loans, loans, &info.place, true, Some(loan)) {
                         push_err(
@@ -4105,6 +4171,13 @@ fn analyze_cfg(
                             _ => format!("cannot assign twice to immutable variable `{}`", local_name(world, t, place.local)),
                         };
                         push_err(errors, &mut seen_errors, BorrowErrorKind::MutateImmutable, t.def, node, msg);
+                    }
+                    if place.proj_len == 0
+                        && let Some(derived) = reborrows.get(place.local as usize)
+                    {
+                        for &loan in derived {
+                            bit_clear(&mut active_loans, loan);
+                        }
                     }
                     if !armed(Canary::BorrowckSkipsWriteWhileShared) && has_conflicting_loan(&active_loans, loans, &place, true, None) {
                         push_err(
@@ -4265,6 +4338,7 @@ fn analyze_cfg(
                     loan_words,
                     num_slots,
                     &non_local_loan_mask,
+                    &reborrows,
                     &mut tmp_words,
                     &mut touched,
                     &mut touched_mark,
@@ -4349,12 +4423,19 @@ fn step_origin(
     loan_words: usize,
     num_slots: usize,
     non_local_mask: &[u64],
+    reborrows: &[Vec<usize>],
     tmp: &mut [u64],
     touched: &mut Vec<u32>,
     touched_mark: &mut [u32],
     epoch: u32,
 ) {
     match *op {
+        Op::ActivateTwoPhase { slot, loan, active, .. } => {
+            let origins = &mut cur[slot as usize * loan_words..(slot as usize + 1) * loan_words];
+            bit_clear(origins, loan as usize);
+            bit_set(origins, active as usize);
+            mark_touched(slot, touched, touched_mark, epoch);
+        }
         Op::Borrow { dst, loan, .. } => {
             if dst != NONE && (dst as usize) < num_slots {
                 let d = &mut cur[dst as usize * loan_words..(dst as usize + 1) * loan_words];
@@ -4416,6 +4497,11 @@ fn step_origin(
             if place.proj_len == 0 {
                 if rhs_slot != NONE && (rhs_slot as usize) < num_slots {
                     tmp.copy_from_slice(&cur[rhs_slot as usize * loan_words..(rhs_slot as usize + 1) * loan_words]);
+                    if let Some(derived) = reborrows.get(place.local as usize) {
+                        for &loan in derived {
+                            bit_clear(tmp, loan);
+                        }
+                    }
                     cur[place.local as usize * loan_words..(place.local as usize + 1) * loan_words].copy_from_slice(tmp);
                     if tmp.iter().any(|&w| w != 0) {
                         mark_touched(place.local, touched, touched_mark, epoch);
@@ -4520,6 +4606,42 @@ fn collect_mut_ref_borrow_params(world: &World, t: &Typeck, params: &[u32]) -> V
     out
 }
 
+pub(crate) fn closure_move_from_shared(world: &World, src: Src<'_>, t: &Typeck, body: u32) -> Option<u32> {
+    let cache = CopyCache::new(world);
+    let mut builder = Builder::new(world, src, None, t, &cache, t.def, Vec::new());
+    builder.lower_expr_value(body, None);
+    for block in &builder.blocks {
+        for op in &block.ops {
+            if let Op::Move { node, place } = *op
+                && place.slice() == [Proj::Deref]
+                && let Some(local) = t.locals.get(place.local as usize)
+                && !local.ty.is_none()
+                && world.tys.kind(local.ty) == K::Ref
+            {
+                return Some(node);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn closure_field_moves(world: &World, src: Src<'_>, t: &Typeck, body: u32) -> Vec<(u32, u32)> {
+    let cache = CopyCache::new(world);
+    let mut builder = Builder::new(world, src, None, t, &cache, t.def, Vec::new());
+    builder.lower_expr_value(body, None);
+    let mut moves = Vec::new();
+    for block in builder.blocks {
+        for op in block.ops {
+            if let Op::Move { place, .. } = op
+                && let [Proj::Field(index)] = place.slice()
+            {
+                moves.push((place.local, *index));
+            }
+        }
+    }
+    moves
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_closure_body(
     world: &World,
@@ -4539,7 +4661,11 @@ fn check_closure_body(
         collect_param_locals(src, t, pnode, &mut param_locals);
     }
     let mut_ref_params = collect_mut_ref_borrow_params(world, t, &param_locals);
-    let captured_locals: Vec<u32> = info.captures.iter().map(|c| c.local).collect();
+    let captured_locals: Vec<u32> = info
+        .captures
+        .iter()
+        .map(|c| t.capture_field(src, c.local).map_or(c.local, |(root, _)| root))
+        .collect();
     for &cap in &captured_locals {
         param_locals.push(cap);
     }
@@ -4570,6 +4696,84 @@ fn check_closure_body(
     for (ncid, nbody) in nested {
         check_closure_body(world, src, crate_files, t, copy_cache, ncid, nbody, errors);
     }
+}
+
+pub(crate) fn closure_local_moves(world: &World, src: Src<'_>, t: &Typeck, body: u32) -> Vec<u32> {
+    let cache = CopyCache::new(world);
+    let mut builder = Builder::new(world, src, None, t, &cache, t.def, Vec::new());
+    if src.kind(body) == N::Block {
+        builder.lower_block(body, true);
+    } else {
+        builder.lower_expr_value(body, None);
+    }
+    let mut moves = Vec::new();
+    for block in builder.blocks {
+        for op in block.ops {
+            if let Op::Move { place, .. } = op
+                && place.proj_len == 0
+            {
+                moves.push(place.local);
+            }
+        }
+    }
+    moves
+}
+
+fn extends_element_refs(world: &World, src: Src<'_>, t: &Typeck, expr: u32) -> bool {
+    let Res::Def(def) = t.res(expr) else {
+        return false;
+    };
+    if world.name(def) != "extend" || src.kind(expr) != N::ExprMethod {
+        return false;
+    }
+    let children = src.children(expr);
+    let [receiver, .., argument] = &children[..] else {
+        return false;
+    };
+    let recv = t.ty(*receiver);
+    let arg = t.ty(*argument);
+    if recv.is_none() || arg.is_none() || world.tys.kind(recv) != K::Adt || world.tys.kind(arg) != K::Ref {
+        return false;
+    }
+    let vec = world.tys.a(recv);
+    if world.path_small(vec) != "alloc::vec::Vec" {
+        return false;
+    }
+    let source = world.tys.inner(arg);
+    let item = match world.tys.kind(source) {
+        K::Slice | K::Array => world.tys.inner(source),
+        K::Adt if world.tys.a(source) == vec && !world.tys.args_of(source).is_empty() => world.tys.arg(source, 0),
+        _ => return false,
+    };
+    world
+        .tys
+        .args_of(recv)
+        .first()
+        .is_some_and(|&elem| world.tys.kind(elem) == K::Ref && world.tys.inner(elem) == item)
+}
+
+pub(crate) fn check_slice_borrow_conflicts(world: &World, src: Src<'_>, t: &Typeck) -> crate::R<()> {
+    let cached_sort = t.res.iter().any(|&res| {
+        let Res::Def(def) = res else { return false };
+        world.name(def) == "sort_by_cached_key" && world.inherent_receiver_in(def, "alloc") == Some(nanorust_export::schema::Ty::Slice)
+    });
+    let splits_slice = t.res.iter().any(|&res| {
+        let Res::Def(def) = res else {
+            return false;
+        };
+        matches!(world.name(def), "split_at_mut" | "split_at_mut_checked") && world.path_small(def).starts_with("core::slice::")
+    });
+    let extends_refs = (0..t.res.len()).any(|i| extends_element_refs(world, src, t, t.base + i as u32));
+    if (splits_slice || extends_refs || cached_sort)
+        && let Some(err) = check_body(world, src, t, t.body).into_iter().find(|err| {
+            err.kind == BorrowErrorKind::ConflictingBorrow
+                || (extends_refs && err.kind == BorrowErrorKind::DanglingLocalRef)
+                || (cached_sort && err.kind == BorrowErrorKind::UseAfterMove)
+        })
+    {
+        return crate::type_error(err.message, err.span);
+    }
+    Ok(())
 }
 
 pub fn check_body(world: &World, src: Src<'_>, t: &Typeck, body_root: u32) -> Vec<BorrowError> {
