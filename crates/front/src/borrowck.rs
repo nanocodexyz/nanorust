@@ -3738,8 +3738,8 @@ fn analyze_cfg(
         if !loan.from_local_stack {
             bit_set(&mut non_local_loan_mask, i);
             let local = loan.place.local as usize;
-            if loan.mutable
-                && loan.place.slice() == [Proj::Deref]
+            if loan.place.proj_len > 0
+                && loan.place.proj[0] == Proj::Deref
                 && let Some(binding) = t.locals.get(local)
                 && !binding.ty.is_none()
                 && world.tys.kind(binding.ty) == K::RefMut
@@ -4497,11 +4497,6 @@ fn step_origin(
             if place.proj_len == 0 {
                 if rhs_slot != NONE && (rhs_slot as usize) < num_slots {
                     tmp.copy_from_slice(&cur[rhs_slot as usize * loan_words..(rhs_slot as usize + 1) * loan_words]);
-                    if let Some(derived) = reborrows.get(place.local as usize) {
-                        for &loan in derived {
-                            bit_clear(tmp, loan);
-                        }
-                    }
                     cur[place.local as usize * loan_words..(place.local as usize + 1) * loan_words].copy_from_slice(tmp);
                     if tmp.iter().any(|&w| w != 0) {
                         mark_touched(place.local, touched, touched_mark, epoch);
@@ -4509,12 +4504,34 @@ fn step_origin(
                 } else {
                     cur[place.local as usize * loan_words..(place.local as usize + 1) * loan_words].fill(0);
                 }
+                if let Some(derived) = reborrows.get(place.local as usize)
+                    && !derived.is_empty()
+                {
+                    for &slot in touched.iter() {
+                        let d = &mut cur[slot as usize * loan_words..(slot as usize + 1) * loan_words];
+                        for &loan in derived {
+                            bit_clear(d, loan);
+                        }
+                    }
+                }
             } else if rhs_slot != NONE && (rhs_slot as usize) < num_slots {
                 tmp.copy_from_slice(&cur[rhs_slot as usize * loan_words..(rhs_slot as usize + 1) * loan_words]);
                 if tmp.iter().any(|&w| w != 0) {
                     let d = &mut cur[place.local as usize * loan_words..(place.local as usize + 1) * loan_words];
                     bits_or(d, tmp);
                     mark_touched(place.local, touched, touched_mark, epoch);
+                }
+            }
+        }
+        Op::StorageDead { local, .. } => {
+            if let Some(derived) = reborrows.get(local as usize)
+                && !derived.is_empty()
+            {
+                for &slot in touched.iter() {
+                    let d = &mut cur[slot as usize * loan_words..(slot as usize + 1) * loan_words];
+                    for &loan in derived {
+                        bit_clear(d, loan);
+                    }
                 }
             }
         }

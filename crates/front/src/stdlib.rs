@@ -10820,6 +10820,8 @@ impl<'a> Lower<'a> {
                     | "try_fold"
                     | "try_for_each"
                     | "unzip"
+                    | "cast_signed"
+                    | "cast_unsigned"
             )
             && let Some(v) = self.try_lower_std_method(def, values, ret_ty, expr)?
         {
@@ -11633,6 +11635,10 @@ impl<'a> Lower<'a> {
         self.canonical_owned(slot, dst_ty).map(Some)
     }
 
+    fn is_copy_for_memcpy(&mut self, ty: Ty) -> R<bool> {
+        Ok(self.is_bitwise_copy(ty) || (!self.needs_drop(ty)? && crate::borrowck::is_copy_type(self.world, self.src, ty, self.t.def)))
+    }
+
     pub(super) fn try_lower_slice_try_into_array(&mut self, val: V, src_ty: Ty, ret_ty: Ty, expr: u32) -> R<Option<V>> {
         if !self.world.tys.kind(src_ty).is_ref() {
             return Ok(None);
@@ -11642,9 +11648,6 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let elem_ty = self.world.tys.inner(src_inner);
-        if !self.is_bitwise_copy(elem_ty) {
-            return Ok(None);
-        }
         if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Result", true) != Some(self.world.tys.a(ret_ty)) {
             return Ok(None);
         }
@@ -11659,7 +11662,13 @@ impl<'a> Lower<'a> {
         } else {
             (false, ok_ty)
         };
+        if ok_is_ref && self.world.tys.kind(ok_ty) == K::RefMut && self.world.tys.kind(src_ty) != K::RefMut {
+            return Ok(None);
+        }
         if self.world.tys.kind(arr_ty) != K::Array || self.world.tys.inner(arr_ty) != elem_ty {
+            return Ok(None);
+        }
+        if !ok_is_ref && !self.is_copy_for_memcpy(elem_ty)? {
             return Ok(None);
         }
         if self.lay(err_ty)?.size != 0 {
@@ -12747,6 +12756,14 @@ impl<'a> Lower<'a> {
             {
                 return self.try_lower_debug_fmt(values[0], values[1], ret_ty, 0, expr);
             }
+        }
+        if matches!(name.as_str(), "cast_signed" | "cast_unsigned")
+            && values.len() == 1
+            && rk.is_int()
+            && self.world.tys.kind(ret_ty).is_int()
+            && self.lay(recv_ty)?.size == self.lay(ret_ty)?.size
+        {
+            return Ok(Some(values[0].0));
         }
         if matches!(name.as_str(), "set_accessed" | "set_modified")
             && self.world.tys.kind(ret_ty) == K::Adt
