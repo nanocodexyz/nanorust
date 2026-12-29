@@ -2146,7 +2146,12 @@ impl<'l, 'a> Image<'l, 'a> {
     fn assign_addresses(&mut self) {
         let options = self.linker.options;
         let classes: Vec<u8> = {
-            let mut classes: Vec<u8> = self.outputs.iter().map(|out| out.class).collect();
+            let mut classes: Vec<u8> = self
+                .outputs
+                .iter()
+                .filter(|out| !(out.flags & elf::SHF_TLS != 0 && out.kind == elf::SHT_NOBITS))
+                .map(|out| out.class)
+                .collect();
             classes.dedup();
             classes
         };
@@ -2175,6 +2180,16 @@ impl<'l, 'a> Image<'l, 'a> {
             if class == NON_ALLOC_CLASS {
                 continue;
             }
+            let is_tbss = self.outputs[index].flags & elf::SHF_TLS != 0 && self.outputs[index].kind == elf::SHT_NOBITS;
+            if is_tbss {
+                let out = &mut self.outputs[index];
+                let align = if tls_start == u64::MAX { tls_align } else { out.align };
+                let address = align_up(cursor, align);
+                out.address = address;
+                tls_start = tls_start.min(address);
+                tls_end = tls_end.max(address + out.size);
+                continue;
+            }
             if class != previous_class {
                 if class != 0 {
                     cursor = align_up(cursor, PAGE_BYTES);
@@ -2194,13 +2209,6 @@ impl<'l, 'a> Image<'l, 'a> {
             let out = &mut self.outputs[index];
             let tls = out.flags & elf::SHF_TLS != 0;
             let align = if tls && tls_start == u64::MAX { tls_align } else { out.align };
-            if tls && out.kind == elf::SHT_NOBITS {
-                let address = align_up(cursor, align);
-                out.address = address;
-                tls_start = tls_start.min(address);
-                tls_end = tls_end.max(address + out.size);
-                continue;
-            }
             cursor = align_up(cursor, align);
             out.address = cursor;
             if tls {
@@ -2622,7 +2630,7 @@ impl<'l, 'a> Image<'l, 'a> {
             let start = self
                 .outputs
                 .iter()
-                .find(|out| out.class == 2)
+                .find(|out| out.class == 2 && out.kind != elf::SHT_NOBITS)
                 .map_or(self.base_vaddr, |out| out.address);
             let end = self
                 .outputs
@@ -4140,11 +4148,14 @@ impl<'l, 'a> Image<'l, 'a> {
                 elf::STB_GLOBAL
             };
             let target = self.global_target(id);
-            let (shndx, value) = match target {
+            let (shndx, mut value) = match target {
                 Target::Section { object, section, .. } => ((self.sec_out(object, section) + 1) as u16, self.value(target).unwrap_or(0)),
                 Target::Absolute(value) => (elf::SHN_ABS as u16, value),
                 _ => (0, 0),
             };
+            if sym.kind() == elf::STT_TLS {
+                value = value.wrapping_sub(self.tls_start);
+            }
             put_u32(out, at, *self.dynstr_map.get(symbol.name).expect("export name interned"));
             out[at + 4] = (binding << 4) | sym.kind();
             out[at + 5] = sym.other & 0x3;
@@ -5157,7 +5168,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
                 let first = elf::u32_at(data, 4) as usize;
                 if file.state.get(first).is_some_and(|&member| member != crate::input::STATE_DISCARDED) {
-                    groups.push(state::hash_bytes(&[file.symbol_name(&file.symbol(header.info))]));
+                    groups.push(state::hash_bytes(&[file.group_signature(header.info)]));
                 }
             }
             let functions = self.function_records(object, cmd_symtab_ref.get(&object));

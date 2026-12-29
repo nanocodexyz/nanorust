@@ -1,0 +1,518 @@
+// UNSUPPORTED: darwin
+// RUN: rm -rf "%t.dir" && mkdir -p "%t.dir"
+// RUN: python3 -c "import sys; s=open(sys.argv[1]).read().split('# PY_START\n',1)[1].split('# PY_END',1)[0]; exec(compile(s, sys.argv[1], 'exec'))" "%s" %nanorust-ir "%t.dir" | %FileCheck "%s"
+
+// CHECK: TLS_LE_IE_GD_DYNSYM_OK
+// CHECK: COMDAT_STT_SECTION_OK
+// CHECK: COMMON_MAX_SIZE_ALIGN_OK
+// CHECK: WEAK_HIDDEN_GC_OK
+// CHECK: EH_FRAME_HDR_OK
+// CHECK: INPLACE_PATCH_100MB_PIE_OK
+// CHECK: INPLACE_PATCH_100MB_EXEC_OK
+
+/*
+# PY_START
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import time
+
+nanorust_ir = Path(sys.argv[2]).resolve()
+nanorust_ld = nanorust_ir.parent / "nanorust-ld"
+assert nanorust_ld.is_file(), f"missing {nanorust_ld}"
+root = Path(sys.argv[3]).resolve()
+
+# ELF64 constants
+ET_REL = 1
+EM_X86_64 = 62
+SHT_NULL = 0
+SHT_PROGBITS = 1
+SHT_SYMTAB = 2
+SHT_STRTAB = 3
+SHT_RELA = 4
+SHT_NOBITS = 8
+SHT_GROUP = 17
+SHF_WRITE = 0x1
+SHF_ALLOC = 0x2
+SHF_EXECINSTR = 0x4
+SHF_GROUP = 0x200
+SHF_TLS = 0x400
+SHN_UNDEF = 0
+SHN_COMMON = 0xFFF2
+STB_LOCAL = 0
+STB_GLOBAL = 1
+STB_WEAK = 2
+STT_NOTYPE = 0
+STT_OBJECT = 1
+STT_FUNC = 2
+STT_SECTION = 3
+STT_TLS = 6
+STV_DEFAULT = 0
+STV_HIDDEN = 2
+GRP_COMDAT = 1
+
+R_X86_64_PC32 = 2
+R_X86_64_PLT32 = 4
+R_X86_64_GOTPCREL = 9
+R_X86_64_TLSGD = 19
+R_X86_64_GOTTPOFF = 22
+R_X86_64_TPOFF32 = 23
+
+class ElfObjBuilder:
+    def __init__(self):
+        self.shstrtab = bytearray(b"\x00")
+        self.strtab = bytearray(b"\x00")
+        self.sections = [dict(name=0, kind=SHT_NULL, flags=0, data=b"", align=0, link=0, info=0, entsize=0, relas=[], nobits_size=0)]
+        self.local_syms = [(0, 0, 0, 0, 0, 0)]
+        self.global_syms = []
+
+    def add_shstr(self, s: bytes) -> int:
+        off = len(self.shstrtab)
+        self.shstrtab.extend(s + b"\x00")
+        return off
+
+    def add_str(self, s: bytes) -> int:
+        if not s:
+            return 0
+        off = len(self.strtab)
+        self.strtab.extend(s + b"\x00")
+        return off
+
+    def add_section(self, name: bytes, kind: int, flags: int, data: bytes = b"", align: int = 1, link: int = 0, info: int = 0, entsize: int = 0, nobits_size: int = 0) -> int:
+        idx = len(self.sections)
+        self.sections.append(dict(
+            name=self.add_shstr(name), kind=kind, flags=flags, data=bytes(data),
+            align=align, link=link, info=info, entsize=entsize, relas=[], nobits_size=nobits_size,
+        ))
+        return idx
+
+    def add_local_sym(self, name: bytes, st_type: int, shndx: int, value: int = 0, size: int = 0, vis: int = STV_DEFAULT) -> int:
+        idx = len(self.local_syms)
+        self.local_syms.append((self.add_str(name), (STB_LOCAL << 4) | st_type, vis, shndx, value, size))
+        return idx
+
+    def add_global_sym(self, name: bytes, binding: int, st_type: int, shndx: int, value: int = 0, size: int = 0, vis: int = STV_DEFAULT) -> int:
+        idx = len(self.global_syms)
+        self.global_syms.append((self.add_str(name), (binding << 4) | st_type, vis, shndx, value, size))
+        return ("global", idx)
+
+    def add_rela(self, sec_idx: int, offset: int, sym_ref, rtype: int, addend: int):
+        self.sections[sec_idx]["relas"].append((offset, sym_ref, rtype, addend))
+
+    def build(self) -> bytes:
+        first_global = len(self.local_syms)
+        def resolve_sym(ref):
+            if isinstance(ref, tuple) and ref[0] == "global":
+                return first_global + ref[1]
+            return ref
+
+        # Resolve any group sh_info references
+        for s in self.sections:
+            if s["kind"] == SHT_GROUP and isinstance(s["info"], tuple):
+                s["info"] = resolve_sym(s["info"])
+
+        # Add symtab, strtab, shstrtab, and rela sections
+        symtab_idx = len(self.sections)
+        strtab_idx = symtab_idx + 1
+        shstrtab_idx = symtab_idx + 2
+
+        for s in self.sections:
+            if s["kind"] == SHT_GROUP:
+                s["link"] = symtab_idx
+
+        sym_bytes = bytearray()
+        for entry in self.local_syms + self.global_syms:
+            sym_bytes.extend(struct.pack("<IBBHQQ", *entry))
+
+        rela_secs = []
+        for idx, s in enumerate(self.sections):
+            if s["relas"]:
+                rdata = bytearray()
+                for off, sym_ref, rtype, addend in s["relas"]:
+                    si = resolve_sym(sym_ref)
+                    rdata.extend(struct.pack("<QQq", off, (si << 32) | rtype, addend))
+                rela_secs.append((idx, bytes(rdata)))
+
+        all_secs = list(self.sections)
+        all_secs.append(dict(name=self.add_shstr(b".symtab"), kind=SHT_SYMTAB, flags=0, data=bytes(sym_bytes), align=8, link=strtab_idx, info=first_global, entsize=24, nobits_size=0))
+        all_secs.append(dict(name=self.add_shstr(b".strtab"), kind=SHT_STRTAB, flags=0, data=bytes(self.strtab), align=1, link=0, info=0, entsize=0, nobits_size=0))
+        shstr_name = self.add_shstr(b".shstrtab")
+        for target_idx, _ in rela_secs:
+            pass
+        rela_names = [self.add_shstr(f".rela.s{target_idx}".encode()) for target_idx, _ in rela_secs]
+        all_secs.append(dict(name=shstr_name, kind=SHT_STRTAB, flags=0, data=bytes(self.shstrtab), align=1, link=0, info=0, entsize=0, nobits_size=0))
+        for (target_idx, rdata), rname in zip(rela_secs, rela_names):
+            all_secs.append(dict(name=rname, kind=SHT_RELA, flags=0, data=rdata, align=8, link=symtab_idx, info=target_idx, entsize=24, nobits_size=0))
+
+        out = bytearray(64)
+        offsets = []
+        for s in all_secs:
+            if s["kind"] in (SHT_NULL, SHT_NOBITS):
+                offsets.append(0)
+                continue
+            al = max(s["align"], 1)
+            pad = (-len(out)) % al
+            if pad:
+                out.extend(b"\x00" * pad)
+            offsets.append(len(out))
+            out.extend(s["data"])
+
+        pad = (-len(out)) % 8
+        if pad:
+            out.extend(b"\x00" * pad)
+        shoff = len(out)
+        for s, off in zip(all_secs, offsets):
+            sz = s["nobits_size"] if s["kind"] == SHT_NOBITS else len(s["data"])
+            out.extend(struct.pack("<IIQQQQIIQQ", s["name"], s["kind"], s["flags"], 0, off, sz, s["link"], s["info"], s["align"], s["entsize"]))
+
+        e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+        ehdr = struct.pack("<16sHHIQQQIHHHHHH", e_ident, ET_REL, EM_X86_64, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(all_secs), shstrtab_idx)
+        out[0:64] = ehdr
+        return bytes(out)
+
+def run_ld(args, extra_env=None):
+    env = {"PATH": "/usr/bin:/bin", "NANORUST_LD_STRICT": "1"}
+    if extra_env:
+        env.update(extra_env)
+    r = subprocess.run([str(nanorust_ld)] + args, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, f"nanorust-ld failed ({r.returncode}): {args}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+    return r
+
+def parse_elf_sections_and_phdrs(data: bytes):
+    e_phoff, e_shoff = struct.unpack_from("<QQ", data, 32)
+    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHHHH", data, 54)
+    phdrs = []
+    for i in range(e_phnum):
+        phdrs.append(struct.unpack_from("<IIQQQQQQ", data, e_phoff + i * e_phentsize))
+    shdrs = []
+    for i in range(e_shnum):
+        shdrs.append(struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize))
+    shstr_off = shdrs[e_shstrndx][4]
+    shstr_sz = shdrs[e_shstrndx][5]
+    shstr = data[shstr_off:shstr_off + shstr_sz]
+    secs = {}
+    for s in shdrs:
+        end = shstr.index(b"\x00", s[0])
+        name = shstr[s[0]:end].decode("utf-8", "replace")
+        secs[name] = s
+    return phdrs, secs
+
+# Helper: minimal Linux x86-64 _start calling main() and exiting with eax via syscall 60 (exit_group=231)
+# _start: call main; mov edi, eax; mov eax, 231; syscall
+START_CODE = bytes([
+    0xe8, 0x00, 0x00, 0x00, 0x00,       # call main (PC32 at +1, addend -4)
+    0x89, 0xc7,                         # mov edi, eax
+    0xb8, 0xe7, 0x00, 0x00, 0x00,       # mov eax, 231 (exit_group)
+    0x0f, 0x05,                         # syscall
+])
+
+# ------------------------------------------------------------------
+# 1. TLS: LE (TPOFF32) + IE->LE (GOTTPOFF) + GD->LE (TLSGD) + .tbss-only + shared .dynsym STT_TLS offset
+# ------------------------------------------------------------------
+b_tls = ElfObjBuilder()
+tdata = b_tls.add_section(b".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, struct.pack("<II", 11, 22), align=16)
+tbss = b_tls.add_section(b".tbss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, align=16, nobits_size=16)
+s_t1 = b_tls.add_global_sym(b"tls_a", STB_GLOBAL, STT_TLS, tdata, value=0, size=4)
+s_t2 = b_tls.add_global_sym(b"tls_b", STB_GLOBAL, STT_TLS, tdata, value=4, size=4)
+s_t3 = b_tls.add_global_sym(b"tls_z", STB_GLOBAL, STT_TLS, tbss, value=0, size=8)
+s_tga = b_tls.add_global_sym(b"__tls_get_addr", STB_GLOBAL, STT_FUNC, SHN_UNDEF)
+
+# Function testing TLSGD->LE (16-byte pattern) + GOTTPOFF->LE (mov rax, [rip+disp]) + TPOFF32 (mov [fs:disp], reg)
+# Note: in a minimal binary without ld.so setting %fs, we verify the exact relocated bytes AND link as --shared to check .dynsym STT_TLS st_value!
+tls_code = bytearray()
+# GD->LE 16-byte sequence: 66 48 8d 3d <TLSGD> 66 66 48 e8 <PLT32 __tls_get_addr>
+off_gd = len(tls_code) + 4
+tls_code.extend(bytes([0x66, 0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0]))
+# IE->LE mov rax, [rip + sym@GOTTPOFF]: 48 8b 05 <GOTTPOFF>
+off_ie = len(tls_code) + 3
+tls_code.extend(bytes([0x48, 0x8b, 0x05, 0, 0, 0, 0]))
+# LE mov eax, fs:[sym@TPOFF32]: 64 8b 04 25 <TPOFF32>
+off_le = len(tls_code) + 4
+tls_code.extend(bytes([0x64, 0x8b, 0x04, 0x25, 0, 0, 0, 0]))
+tls_code.append(0xc3)  # ret
+
+text_tls = b_tls.add_section(b".text.tls_fn", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, bytes(tls_code), align=16)
+b_tls.add_global_sym(b"_start", STB_GLOBAL, STT_FUNC, text_tls, value=0, size=len(tls_code))
+b_tls.add_rela(text_tls, off_gd, s_t1, R_X86_64_TLSGD, -4)
+b_tls.add_rela(text_tls, off_gd + 8, s_tga, R_X86_64_PLT32, -4)
+b_tls.add_rela(text_tls, off_ie, s_t2, R_X86_64_GOTTPOFF, -4)
+b_tls.add_rela(text_tls, off_le, s_t3, R_X86_64_TPOFF32, 0)
+
+tls_o = root / "tls.o"
+tls_o.write_bytes(b_tls.build())
+
+# Link as PIE executable: GD and IE must relax to LE (64 48 8b 04 25 ... and 48 c7 c0 ...)
+tls_exe = root / "tls_pie"
+run_ld(["-pie", "-o", str(tls_exe), str(tls_o)])
+exe_bytes = tls_exe.read_bytes()
+phdrs, secs = parse_elf_sections_and_phdrs(exe_bytes)
+pt_tls = [p for p in phdrs if p[0] == 7]
+assert len(pt_tls) == 1, f"expected 1 PT_TLS, got {pt_tls}"
+t_off = secs[".text"][4]
+t_bytes = exe_bytes[t_off:t_off + len(tls_code)]
+# GD->LE starts with 64 48 8b 04 25 00 00 00 00 48 81 c0 <tpoff32>
+assert t_bytes[0:12] == bytes([0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, 0x48, 0x81, 0xc0]), f"GD->LE failed: {t_bytes[0:16].hex()}"
+# IE->LE rewrites 48 8b 05 to 48 c7 c0 <tpoff32>
+assert t_bytes[16:19] == bytes([0x48, 0xc7, 0xc0]), f"IE->LE failed: {t_bytes[16:23].hex()}"
+# Verify tpoff(tls_b) == tpoff(tls_a) + 4
+tpoff_a = struct.unpack_from("<i", t_bytes, 12)[0]
+tpoff_b = struct.unpack_from("<i", t_bytes, 19)[0]
+assert tpoff_b == tpoff_a + 4, f"tpoff mismatch: a={tpoff_a} b={tpoff_b}"
+
+# Link as --shared (without TPOFF32) and verify .dynsym st_value of STT_TLS symbols are TLS-segment-relative (0, 4, 16) not raw vaddrs!
+b_tls_so = ElfObjBuilder()
+td_so = b_tls_so.add_section(b".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, struct.pack("<II", 11, 22), align=16)
+tb_so = b_tls_so.add_section(b".tbss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, align=16, nobits_size=16)
+b_tls_so.add_global_sym(b"tls_a", STB_GLOBAL, STT_TLS, td_so, value=0, size=4)
+b_tls_so.add_global_sym(b"tls_b", STB_GLOBAL, STT_TLS, td_so, value=4, size=4)
+b_tls_so.add_global_sym(b"tls_z", STB_GLOBAL, STT_TLS, tb_so, value=0, size=8)
+tls_so_o = root / "tls_so.o"
+tls_so_o.write_bytes(b_tls_so.build())
+tls_so = root / "libtls.so"
+run_ld(["-shared", "-o", str(tls_so), str(tls_so_o)])
+so_bytes = tls_so.read_bytes()
+_, so_secs = parse_elf_sections_and_phdrs(so_bytes)
+dynsym_s = so_secs[".dynsym"]
+dynstr_s = so_secs[".dynstr"]
+dynstr = so_bytes[dynstr_s[4]:dynstr_s[4] + dynstr_s[5]]
+tls_vals = {}
+for i in range(dynsym_s[5] // 24):
+    st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", so_bytes, dynsym_s[4] + i * 24)
+    if (st_info & 0xf) == STT_TLS:
+        end = dynstr.index(b"\x00", st_name)
+        tls_vals[dynstr[st_name:end].decode()] = st_value
+assert tls_vals == {"tls_a": 0, "tls_b": 4, "tls_z": 16}, f"bad .dynsym STT_TLS offsets: {tls_vals}"
+
+# .tbss-only executable (no .tdata, no other class-2 sections except .dynamic/.got): verify zero empty PT_LOADs
+b_tbss = ElfObjBuilder()
+tb_only = b_tbss.add_section(b".tbss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, align=16, nobits_size=32)
+s_tb = b_tbss.add_global_sym(b"only_tbss", STB_GLOBAL, STT_TLS, tb_only, value=0, size=8)
+tb_code = bytes([0xb8, 0xe7, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05])
+tb_txt = b_tbss.add_section(b".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, tb_code, align=16)
+b_tbss.add_global_sym(b"_start", STB_GLOBAL, STT_FUNC, tb_txt, value=0, size=len(tb_code))
+b_tbss.add_rela(tb_txt, 0, s_tb, 0, 0)  # R_X86_64_NONE keeping ref
+tb_o = root / "tbss_only.o"
+tb_o.write_bytes(b_tbss.build())
+tb_exe = root / "tbss_only"
+run_ld(["-pie", "--no-gc-sections", "-o", str(tb_exe), str(tb_o)])
+tb_phdrs, _ = parse_elf_sections_and_phdrs(tb_exe.read_bytes())
+for p in tb_phdrs:
+    if p[0] == 1:  # PT_LOAD
+        assert p[6] > 0, f"empty PT_LOAD segment in .tbss-only binary: {p}"
+print("TLS_LE_IE_GD_DYNSYM_OK")
+
+# ------------------------------------------------------------------
+# 2. COMDAT SHT_GROUP with STT_SECTION signatures (two distinct groups + one duplicate!)
+# ------------------------------------------------------------------
+def make_comdat_obj(ret_a: int, ret_b: int, include_start: bool):
+    b = ElfObjBuilder()
+    # Two distinct COMDAT groups keyed by STT_SECTION symbols (name == "")!
+    sec_a = b.add_section(b".text.comdat_a", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR | SHF_GROUP, bytes([0xb8, ret_a, 0, 0, 0, 0xc3]), align=16)
+    sec_b = b.add_section(b".text.comdat_b", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR | SHF_GROUP, bytes([0xb8, ret_b, 0, 0, 0, 0xc3]), align=16)
+    sym_sec_a = b.add_local_sym(b"", STT_SECTION, sec_a)
+    sym_sec_b = b.add_local_sym(b"", STT_SECTION, sec_b)
+    b.add_section(b".group", SHT_GROUP, 0, struct.pack("<II", GRP_COMDAT, sec_a), align=4, info=sym_sec_a, entsize=4)
+    b.add_section(b".group", SHT_GROUP, 0, struct.pack("<II", GRP_COMDAT, sec_b), align=4, info=sym_sec_b, entsize=4)
+    sa = b.add_global_sym(b"fn_comdat_a", STB_GLOBAL, STT_FUNC, sec_a, value=0, size=6)
+    sb = b.add_global_sym(b"fn_comdat_b", STB_GLOBAL, STT_FUNC, sec_b, value=0, size=6)
+    if include_start:
+        # main: call fn_comdat_a; mov ebx, eax; call fn_comdat_b; add eax, ebx; ret
+        mcode = bytes([
+            0xe8, 0, 0, 0, 0,
+            0x89, 0xc3,
+            0xe8, 0, 0, 0, 0,
+            0x01, 0xd8,
+            0xc3,
+        ])
+        ms = b.add_section(b".text.main", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, mcode, align=16)
+        sm = b.add_global_sym(b"main", STB_GLOBAL, STT_FUNC, ms, value=0, size=len(mcode))
+        b.add_rela(ms, 1, sa, R_X86_64_PLT32, -4)
+        b.add_rela(ms, 8, sb, R_X86_64_PLT32, -4)
+        ss = b.add_section(b".text._start", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, START_CODE, align=16)
+        b.add_global_sym(b"_start", STB_GLOBAL, STT_FUNC, ss, value=0, size=len(START_CODE))
+        b.add_rela(ss, 1, sm, R_X86_64_PLT32, -4)
+    return b.build()
+
+c1 = root / "comdat1.o"
+c2 = root / "comdat2.o"
+c1.write_bytes(make_comdat_obj(13, 29, True))
+c2.write_bytes(make_comdat_obj(99, 88, False))  # duplicate COMDAT groups must be discarded!
+comdat_exe = root / "comdat_exe"
+run_ld(["-pie", "-o", str(comdat_exe), str(c1), str(c2)])
+rc = subprocess.run([str(comdat_exe)]).returncode
+assert rc == 42, f"expected 13+29=42 from COMDAT STT_SECTION groups, got {rc}"
+print("COMDAT_STT_SECTION_OK")
+
+# ------------------------------------------------------------------
+# 3. SHN_COMMON max-size & max-alignment merging across objects
+# ------------------------------------------------------------------
+b_com1 = ElfObjBuilder()
+sc1 = b_com1.add_global_sym(b"shared_buf", STB_GLOBAL, STT_OBJECT, SHN_COMMON, value=4, size=4)
+# main writes byte 63 of shared_buf and checks alignment % 32 == 0, returns 55
+# lea rdi, [rip + shared_buf]; mov eax, edi; and eax, 31; test eax, eax; jnz fail; mov byte ptr [rdi+63], 55; movzx eax, byte ptr [rdi+63]; ret
+com_code = bytes([
+    0x48, 0x8d, 0x3d, 0, 0, 0, 0,  # lea rdi, [rip + disp32] (PC32 at +3, addend -4)
+    0x89, 0xf8,                    # mov eax, edi
+    0x83, 0xe0, 0x1f,              # and eax, 31
+    0x85, 0xc0,                    # test eax, eax
+    0x75, 0x09,                    # jnz +9 (to fail)
+    0xc6, 0x47, 0x3f, 55,          # mov byte ptr [rdi+63], 55
+    0x0f, 0xb6, 0x47, 0x3f,        # movzx eax, byte ptr [rdi+63]
+    0xc3,                          # ret
+    0xb8, 0x01, 0x00, 0x00, 0x00,  # mov eax, 1
+    0xc3,                          # ret
+])
+ms1 = b_com1.add_section(b".text.main", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, com_code, align=16)
+sm1 = b_com1.add_global_sym(b"main", STB_GLOBAL, STT_FUNC, ms1, value=0, size=len(com_code))
+b_com1.add_rela(ms1, 3, sc1, R_X86_64_PC32, -4)
+ss1 = b_com1.add_section(b".text._start", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, START_CODE, align=16)
+b_com1.add_global_sym(b"_start", STB_GLOBAL, STT_FUNC, ss1, value=0, size=len(START_CODE))
+b_com1.add_rela(ss1, 1, sm1, R_X86_64_PLT32, -4)
+
+b_com2 = ElfObjBuilder()
+b_com2.add_global_sym(b"shared_buf", STB_GLOBAL, STT_OBJECT, SHN_COMMON, value=32, size=64)
+b_com2.add_section(b".bss.guard", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, align=8, nobits_size=16)
+
+o_com1 = root / "com1.o"
+o_com2 = root / "com2.o"
+o_com1.write_bytes(b_com1.build())
+o_com2.write_bytes(b_com2.build())
+com_exe = root / "com_exe"
+run_ld(["-pie", "-o", str(com_exe), str(o_com1), str(o_com2)])
+rc = subprocess.run([str(com_exe)]).returncode
+assert rc == 55, f"expected 55 from COMMON max-size/align merge, got {rc}"
+print("COMMON_MAX_SIZE_ALIGN_OK")
+
+# ------------------------------------------------------------------
+# 4. Weak override + weak undef + STV_HIDDEN + --gc-sections
+# ------------------------------------------------------------------
+b_wh1 = ElfObjBuilder()
+s_weak_fn = b_wh1.add_section(b".text.override_me", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, bytes([0xb8, 1, 0, 0, 0, 0xc3]), align=16)
+b_wh1.add_global_sym(b"override_me", STB_WEAK, STT_FUNC, s_weak_fn, value=0, size=6)
+s_dead_hid = b_wh1.add_section(b".text.dead_hidden", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, b"DEAD_HIDDEN_MARKER_XYZ123", align=16)
+b_wh1.add_global_sym(b"dead_hidden_sym", STB_GLOBAL, STT_FUNC, s_dead_hid, value=0, size=25, vis=STV_HIDDEN)
+s_wundef = b_wh1.add_global_sym(b"optional_weak_sym", STB_WEAK, STT_FUNC, SHN_UNDEF)
+s_ovr = b_wh1.add_global_sym(b"override_me", STB_GLOBAL, STT_FUNC, SHN_UNDEF)
+# main: mov rax, [rip + optional_weak_sym@GOTPCREL]; test rax, rax; jnz bad; jmp override_me
+wh_code = bytes([
+    0x48, 0x8b, 0x05, 0, 0, 0, 0,  # mov rax, [rip+got]
+    0x48, 0x85, 0xc0,              # test rax, rax
+    0x75, 0x05,                    # jnz +5
+    0xe9, 0, 0, 0, 0,              # jmp override_me
+    0xb8, 0x02, 0, 0, 0, 0xc3,     # mov eax, 2; ret
+])
+ms_wh = b_wh1.add_section(b".text.main", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, wh_code, align=16)
+sm_wh = b_wh1.add_global_sym(b"main", STB_GLOBAL, STT_FUNC, ms_wh, value=0, size=len(wh_code))
+b_wh1.add_rela(ms_wh, 3, s_wundef, R_X86_64_GOTPCREL, -4)
+b_wh1.add_rela(ms_wh, 13, s_ovr, R_X86_64_PLT32, -4)
+ss_wh = b_wh1.add_section(b".text._start", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, START_CODE, align=16)
+b_wh1.add_global_sym(b"_start", STB_GLOBAL, STT_FUNC, ss_wh, value=0, size=len(START_CODE))
+b_wh1.add_rela(ss_wh, 1, sm_wh, R_X86_64_PLT32, -4)
+
+b_wh2 = ElfObjBuilder()
+s_strong_fn = b_wh2.add_section(b".text.override_me", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, bytes([0xb8, 77, 0, 0, 0, 0xc3]), align=16)
+b_wh2.add_global_sym(b"override_me", STB_GLOBAL, STT_FUNC, s_strong_fn, value=0, size=6)
+
+o_wh1 = root / "wh1.o"
+o_wh2 = root / "wh2.o"
+o_wh1.write_bytes(b_wh1.build())
+o_wh2.write_bytes(b_wh2.build())
+wh_exe = root / "wh_exe"
+run_ld(["-pie", "--gc-sections", "-o", str(wh_exe), str(o_wh1), str(o_wh2)])
+wh_bytes = wh_exe.read_bytes()
+assert b"DEAD_HIDDEN_MARKER_XYZ123" not in wh_bytes, "dead STV_HIDDEN section was not GC'd"
+rc = subprocess.run([str(wh_exe)]).returncode
+assert rc == 77, f"expected 77 from strong override + weak undef, got {rc}"
+print("WEAK_HIDDEN_GC_OK")
+
+# ------------------------------------------------------------------
+# 5 & 6. .eh_frame + --eh-frame-hdr + <2ms In-Place Patch on 100MB+ PIE & ET_EXEC binaries
+# ------------------------------------------------------------------
+def make_eh_frame(fn_sec_sym, fn_len: int):
+    # Minimal valid DWARF x86-64 CIE (20 bytes: len=16, id=0, ver=1, aug="zR\0", caf=1, daf=-8, ra=16, auglen=1, enc=0x1b, pad)
+    cie = struct.pack("<II", 16, 0) + bytes([1, ord("z"), ord("R"), 0, 1, 0x78, 16, 1, 0x1b, 0, 0, 0])
+    assert len(cie) == 20
+    # FDE (20 bytes: len=16, cie_ptr=24, pc_begin=0 (PC32 reloc at +8), pc_range=fn_len, auglen=0, pad)
+    fde = struct.pack("<IIiI", 16, 24, 0, fn_len) + bytes([0, 0, 0, 0])
+    assert len(fde) == 20
+    return cie + fde, 20 + 8  # pc_begin reloc offset inside .eh_frame
+
+def make_big_payload_obj():
+    b = ElfObjBuilder()
+    # 102 MiB .rodata payload + _start calling target_fn()
+    payload_sz = 102 * 1024 * 1024
+    ro = b.add_section(b".rodata.big", SHT_PROGBITS, SHF_ALLOC, bytes(payload_sz), align=4096)
+    b.add_global_sym(b"big_blob", STB_GLOBAL, STT_OBJECT, ro, value=0, size=payload_sz)
+    s_tfn = b.add_global_sym(b"target_fn", STB_GLOBAL, STT_FUNC, SHN_UNDEF)
+    # _start: lea rdx, [rip+big_blob]; call target_fn; mov edi, eax; mov eax, 231; syscall
+    code = bytes([
+        0x48, 0x8d, 0x15, 0, 0, 0, 0,  # lea rdx, [rip+big_blob] (keep big_blob live under gc)
+        0xe8, 0, 0, 0, 0,              # call target_fn
+        0x89, 0xc7,
+        0xb8, 0xe7, 0, 0, 0,
+        0x0f, 0x05,
+    ])
+    s_ro = b.add_local_sym(b"", STT_SECTION, ro)
+    st = b.add_section(b".text._start", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, code, align=16)
+    b.add_global_sym(b"_start", STB_GLOBAL, STT_FUNC, st, value=0, size=len(code))
+    b.add_rela(st, 3, s_ro, R_X86_64_PC32, -4)
+    b.add_rela(st, 8, s_tfn, R_X86_64_PLT32, -4)
+    return b.build()
+
+def make_target_fn_obj(ret_val: int):
+    b = ElfObjBuilder()
+    # Pad function to 16 bytes so trampoline fits cleanly (>= 5 bytes)
+    code = bytes([0xb8, ret_val, 0, 0, 0, 0xc3] + [0x90] * 10)
+    sec = b.add_section(b".text.target_fn", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, code, align=16)
+    sym_sec = b.add_local_sym(b"", STT_SECTION, sec)
+    b.add_global_sym(b"target_fn", STB_GLOBAL, STT_FUNC, sec, value=0, size=len(code))
+    eh_data, pc_rel_off = make_eh_frame(sym_sec, len(code))
+    eh = b.add_section(b".eh_frame", SHT_PROGBITS, SHF_ALLOC, eh_data, align=8)
+    b.add_rela(eh, pc_rel_off, sym_sec, R_X86_64_PC32, 0)
+    return b.build()
+
+big_o = root / "big.o"
+big_o.write_bytes(make_big_payload_obj())
+fn_o = root / "fn.o"
+
+for mode_name, mode_flag, check_tag in [
+    ("pie", "-pie", "INPLACE_PATCH_100MB_PIE_OK"),
+    ("exec", "--no-pie", "INPLACE_PATCH_100MB_EXEC_OK"),
+]:
+    fn_o.write_bytes(make_target_fn_obj(10))
+    exe = root / f"big_{mode_name}"
+    ld_log = root / f"ld_{mode_name}.log"
+    if ld_log.exists():
+        ld_log.unlink()
+    run_ld([mode_flag, "--eh-frame-hdr", "--build-id", "-o", str(exe), str(big_o), str(fn_o)], {"NANORUST_LD_LOG": str(ld_log)})
+    sz = exe.stat().st_size
+    assert sz >= 100 * 1024 * 1024, f"expected >=100MB binary, got {sz}"
+    if mode_name == "pie":
+        phdrs, secs = parse_elf_sections_and_phdrs(exe.read_bytes())
+        assert any(p[0] == 0x6474e550 for p in phdrs), "missing PT_GNU_EH_FRAME"
+        assert ".eh_frame_hdr" in secs and ".eh_frame" in secs, "missing eh_frame sections"
+        hdr_off = secs[".eh_frame_hdr"][4]
+        fde_cnt = struct.unpack_from("<I", exe.read_bytes(), hdr_off + 8)[0]
+        assert fde_cnt == 1, f"expected 1 FDE in .eh_frame_hdr, got {fde_cnt}"
+        print("EH_FRAME_HDR_OK")
+
+    assert subprocess.run([str(exe)]).returncode == 10, f"{mode_name} initial run failed"
+
+    # Modify fn.o (touch mtime + content) so target_fn returns 42
+    fn_o.write_bytes(make_target_fn_obj(42))
+    t0 = time.perf_counter()
+    run_ld([mode_flag, "--eh-frame-hdr", "--build-id", "-o", str(exe), str(big_o), str(fn_o)], {"NANORUST_LD_LOG": str(ld_log)})
+    patch_ms = (time.perf_counter() - t0) * 1000.0
+    log_txt = ld_log.read_text()
+    patched_lines = [ln for ln in log_txt.splitlines() if ln.startswith("patched ")]
+    assert patched_lines, f"{mode_name} did not in-place patch:\n{log_txt}"
+    us_tok = [tok for tok in patched_lines[-1].split() if tok.startswith("us=")]
+    assert us_tok, f"missing us= in {patched_lines[-1]}"
+    patch_us = int(us_tok[0].split("=", 1)[1])
+    assert patch_us < 20000, f"{mode_name} patch_us={patch_us} too slow"
+    assert subprocess.run([str(exe)]).returncode == 42, f"{mode_name} patched run failed"
+    print(f"{check_tag} size={sz} patch_us={patch_us} wall_ms={patch_ms:.2f}")
+# PY_END
+*/

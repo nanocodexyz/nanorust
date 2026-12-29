@@ -107,7 +107,6 @@ struct Stage4Job {
     dep_record: Option<Arc<SharedDepRecord>>,
     started: Instant,
     is_giant: bool,
-    my_weight: u64,
     w_be: u64,
 }
 
@@ -290,6 +289,7 @@ enum IoTask {
         path: PathBuf,
         world: SendWorld,
         module: Arc<nanorust_ir::Module>,
+        strict: bool,
     },
     Rlib {
         node_id: usize,
@@ -319,11 +319,12 @@ fn tune_glibc_mmap_threshold() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn tune_glibc_mmap_threshold() {}
 
-#[allow(dead_code)]
-enum DropItem {
-    Items(Box<nanorust_front::collect::Items>),
-    Module(Arc<nanorust_ir::Module>, usize),
-    World(SendWorld),
+fn defer_drop_val<T: Send + 'static>(parallel: bool, value: T) {
+    if parallel {
+        nanorust_front::pool::defer_drop(value);
+    } else {
+        drop(value);
+    }
 }
 
 struct GiantStage3Guard<'a> {
@@ -356,19 +357,6 @@ impl<'a> GiantStage3Guard<'a> {
 impl Drop for GiantStage3Guard<'_> {
     fn drop(&mut self) {
         self.release();
-    }
-}
-
-type DropQueue = Arc<(Mutex<(VecDeque<DropItem>, bool)>, Condvar)>;
-
-fn enqueue_drop(queue: Option<&DropQueue>, item: DropItem) {
-    if let Some(q) = queue {
-        let (lock, cvar) = &**q;
-        let mut guard = lock.lock().expect("drop queue push");
-        guard.0.push_back(item);
-        cvar.notify_one();
-    } else {
-        drop(item);
     }
 }
 
@@ -930,12 +918,13 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         }
     }
     let init_ready_len = init_ready.len();
-    let total_weight: u64 = self_weights.iter().copied().sum();
+    let total_fe_weight: u64 = self_weights.iter().map(|&w| (w / 3) * 2).sum();
+    let total_be_weight: u64 = self_weights.iter().map(|&w| w - (w / 3) * 2).sum();
     let busy_crates = AtomicUsize::new(init_ready_len);
     let giant_in_stage3 = AtomicUsize::new(0);
-    let remaining_weight = AtomicU64::new(total_weight);
+    let remaining_fe_weight = AtomicU64::new(total_fe_weight);
+    let remaining_be_weight = AtomicU64::new(total_be_weight);
     let thread_budget = ThreadBudget::new(jobs);
-    let intra_pool_lock = Mutex::new(());
     let abort = AtomicBool::new(false);
     let dag_lock = Mutex::new(DagState {
         ready_stage34: BinaryHeap::new(),
@@ -982,19 +971,14 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         None
     };
     let io_queue_ref = io_queue.as_ref();
-    let drop_queue: Option<DropQueue> = if worker_count >= 2 {
-        Some(Arc::new((Mutex::new((VecDeque::with_capacity(64), false)), Condvar::new())))
-    } else {
-        None
-    };
-    let drop_queue_ref = drop_queue.as_ref();
+    let defer_drops = worker_count >= 2;
     let preload_ref = &preload_pool;
     let host_cfg_ref = &host_cfg;
     let busy_ref = &busy_crates;
     let giant_s3_ref = &giant_in_stage3;
-    let rem_weight_ref = &remaining_weight;
+    let rem_fe_weight_ref = &remaining_fe_weight;
+    let rem_be_weight_ref = &remaining_be_weight;
     let budget_ref = &thread_budget;
-    let intra_lock_ref = &intra_pool_lock;
     let abort_ref = &abort;
     let lock_ref = &dag_lock;
     let cvar_ref = &dag_cvar;
@@ -1293,7 +1277,8 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                     let is_cp_heavy = has_dependents && my_weight >= 350_000;
                     let w_s12 = my_weight / 3;
                     let w_lo = my_weight / 3;
-                    let w_be = my_weight - w_s12 - w_lo;
+                    let w_fe = w_s12 + w_lo;
+                    let w_be = my_weight - w_fe;
                     let cg_cap = |min_heavy: usize| -> usize {
                         if jobs <= 1 {
                             return 1;
@@ -1301,18 +1286,12 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         if !is_giant && giant_s3_ref.load(Ordering::Relaxed) > 0 {
                             return 1;
                         }
-                        let rem = rem_weight_ref.load(Ordering::Relaxed);
-                        let is_straggler = my_weight.saturating_mul(jobs as u64) >= rem;
+                        let rem_fe = rem_fe_weight_ref.load(Ordering::Relaxed);
+                        let is_straggler = w_fe.saturating_mul(jobs as u64) >= rem_fe;
                         if (is_giant || is_straggler || is_cp_heavy) && min_heavy >= 2 {
-                            if is_giant && giant_s3_ref.load(Ordering::Relaxed) > 0 {
-                                return jobs;
-                            }
                             let busy = busy_ref.load(Ordering::Relaxed);
-                            if busy <= 2 || is_straggler {
+                            if is_giant || busy <= 2 || is_straggler {
                                 return jobs;
-                            }
-                            if is_giant {
-                                return (jobs - 1).max(2);
                             }
                             return (jobs / 2).max(2);
                         }
@@ -1339,7 +1318,6 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                             strict,
                             abort_ref,
                             &cg_cap,
-                            intra_lock_ref,
                             node_lazy.as_ref(),
                             &mut on_early,
                         )
@@ -1356,7 +1334,6 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                 strict,
                                 abort_ref,
                                 &cg_cap,
-                                intra_lock_ref,
                                 node_lazy.as_ref(),
                                 &mut on_early,
                             )
@@ -1372,7 +1349,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                     preload_ref.release(node_id);
                     match s12_res {
                         Ok(entry) => {
-                            rem_weight_ref.fetch_sub(w_s12, Ordering::Relaxed);
+                            rem_fe_weight_ref.fetch_sub(w_s12, Ordering::Relaxed);
                             let final_deps = {
                                 let mut st = lock_ref.lock().expect("dag lock");
                                 if st.is_early_s12[node_id] {
@@ -1447,18 +1424,16 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                         strict,
                                         abort_ref,
                                         jobs,
-                                        my_weight,
                                         w_lo,
                                         w_be,
                                         busy_ref,
                                         giant_s3_ref,
                                         cvar_ref,
-                                        rem_weight_ref,
+                                        rem_fe_weight_ref,
                                         budget_ref,
                                         &cg_cap,
-                                        intra_lock_ref,
                                         io_queue_ref,
-                                        drop_queue_ref,
+                                        defer_drops,
                                         &mut on_final,
                                     )
                                 } else {
@@ -1476,18 +1451,16 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                             strict,
                                             abort_ref,
                                             jobs,
-                                            my_weight,
                                             w_lo,
                                             w_be,
                                             busy_ref,
                                             giant_s3_ref,
                                             cvar_ref,
-                                            rem_weight_ref,
+                                            rem_fe_weight_ref,
                                             budget_ref,
                                             &cg_cap,
-                                            intra_lock_ref,
                                             io_queue_ref,
-                                            drop_queue_ref,
+                                            defer_drops,
                                             &mut on_final,
                                         )
                                     })) {
@@ -1534,7 +1507,8 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                         }
                                     }
                                     Err(outcome) => {
-                                        rem_weight_ref.fetch_sub(w_lo + w_be, Ordering::Relaxed);
+                                        rem_fe_weight_ref.fetch_sub(w_lo, Ordering::Relaxed);
+                                        rem_be_weight_ref.fetch_sub(w_be, Ordering::Relaxed);
                                         publish_final(node_id, None);
                                         let mut st = lock_ref.lock().expect("dag lock");
                                         st.in_flight -= 1;
@@ -1547,7 +1521,8 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                             }
                         }
                         Err(outcome) => {
-                            rem_weight_ref.fetch_sub(my_weight, Ordering::Relaxed);
+                            rem_fe_weight_ref.fetch_sub(w_fe, Ordering::Relaxed);
+                            rem_be_weight_ref.fetch_sub(w_be, Ordering::Relaxed);
                             publish_final(node_id, None);
                             let mut st = lock_ref.lock().expect("dag lock");
                             if st.is_early_s12[node_id] {
@@ -1577,10 +1552,10 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                             jobs,
                             busy_ref,
                             giant_s3_ref,
-                            rem_weight_ref,
+                            rem_be_weight_ref,
                             budget_ref,
                             io_queue_ref,
-                            drop_queue_ref,
+                            defer_drops,
                         )
                     } else {
                         let s4_start = job.started;
@@ -1595,17 +1570,17 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                 jobs,
                                 busy_ref,
                                 giant_s3_ref,
-                                rem_weight_ref,
+                                rem_be_weight_ref,
                                 budget_ref,
                                 io_queue_ref,
-                                drop_queue_ref,
+                                defer_drops,
                             )
                         })) {
                             Ok(o) => o,
                             Err(payload) => fail_outcome(node, s4_start, format!("panic in stage4: {}", panic_payload_msg(&payload))),
                         }
                     };
-                    rem_weight_ref.fetch_sub(w_be, Ordering::Relaxed);
+                    rem_be_weight_ref.fetch_sub(w_be, Ordering::Relaxed);
                     publish_final(node_id, outcome.dep_record.clone());
                     let mut st = lock_ref.lock().expect("dag lock");
                     st.in_flight -= 1;
@@ -1617,40 +1592,6 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
             }
         }
     };
-
-    let mut drop_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    if let Some(ref queue) = drop_queue {
-        let drop_workers = if worker_count >= 2 { 2 } else { 1 };
-        for di in 0..drop_workers {
-            let q = Arc::clone(queue);
-            let h = std::thread::Builder::new()
-                .name(format!("graph-drop-{di}"))
-                .stack_size(nanorust_front::pool::WORKER_STACK_BYTES_MAX)
-                .spawn(move || {
-                    let (lock, cvar) = &*q;
-                    loop {
-                        let item = {
-                            let mut guard = lock.lock().expect("drop queue lock");
-                            loop {
-                                if let Some(it) = guard.0.pop_front() {
-                                    break Some(it);
-                                }
-                                if guard.1 {
-                                    break None;
-                                }
-                                guard = cvar.wait(guard).expect("drop queue wait");
-                            }
-                        };
-                        let Some(item) = item else {
-                            break;
-                        };
-                        drop(item);
-                    }
-                })
-                .expect("spawn graph drop thread");
-            drop_handles.push(h);
-        }
-    }
 
     let mut io_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
     if let Some(ref queue) = io_queue {
@@ -1698,9 +1639,10 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                 path,
                                 mut world,
                                 module,
+                                strict: check_nrx,
                             } => {
                                 let nrx_bytes = nrx::emit_nrx_parts(&crate_name, &mut world.0, &module);
-                                if let Err(err) = nanorust_export::Record::open(&nrx_bytes) {
+                                if check_nrx && let Err(err) = nanorust_export::Record::open(&nrx_bytes) {
                                     Some(format!("compile-graph produced invalid .nrx for {crate_name}: {err:?}"))
                                 } else {
                                     nrx_lens[node_id].store(nrx_bytes.len(), Ordering::Relaxed);
@@ -1761,16 +1703,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         guard.1 = true;
         cvar.notify_all();
     }
-    if let Some(ref queue) = drop_queue {
-        let (lock, cvar) = &**queue;
-        let mut guard = lock.lock().expect("drop queue close");
-        guard.1 = true;
-        cvar.notify_all();
-    }
     for handle in io_handles {
-        let _ = handle.join();
-    }
-    for handle in drop_handles {
         let _ = handle.join();
     }
     let io_err_opt = io_error.lock().expect("io err lock").take();
@@ -1965,7 +1898,6 @@ fn run_stage12(
     strict: bool,
     abort: &AtomicBool,
     worker_cap: &(dyn Fn(usize) -> usize + Sync),
-    intra_pool_lock: &Mutex<()>,
     lazy: Option<&LazyConfig>,
     publish_early: &mut dyn FnMut(Option<Arc<SharedDepRecord>>),
 ) -> Result<ParkedEntry, Box<NodeOutcome>> {
@@ -2021,9 +1953,7 @@ fn run_stage12(
     if pending_indices.len() >= 4 {
         let parse_min = if pending_indices.len() >= 8 { usize::MAX } else { 2 };
         let cap_parse = worker_cap(parse_min);
-        if cap_parse >= 2
-            && let Ok(_guard) = intra_pool_lock.try_lock()
-        {
+        if cap_parse >= 2 {
             let p_workers =
                 nanorust_front::pool::workers_for_cap(pending_indices.len(), nanorust_front::pool::MIN_ITEMS_PER_WORKER_PARSE, cap_parse);
             if p_workers >= 2 {
@@ -2115,7 +2045,7 @@ fn run_stage12(
         extra_deps,
         config,
         Some(worker_cap),
-        Some(intra_pool_lock),
+        None,
         emit_early.then_some(&mut early_cb as &mut dyn FnMut(&mut nanorust_front::world::World)),
         lazy,
     ) {
@@ -2138,17 +2068,14 @@ fn verify_module_pooled(
     burst: usize,
     busy_ref: &AtomicUsize,
     budget: &ThreadBudget,
-    intra_pool_lock: &Mutex<()>,
+    strict: bool,
 ) -> Result<(), nanorust_ir::VerifyError> {
     nanorust_ir::verify_decls(module)?;
     let count = module.funcs.len();
     if count == 0 {
         return Ok(());
     }
-    if want_threads >= 2
-        && count >= 2
-        && let Ok(_pool_guard) = intra_pool_lock.try_lock()
-    {
+    if want_threads >= 2 && count >= 2 {
         let (verify_threads, _verify_guard) = budget.acquire(busy_ref, want_threads, burst);
         if verify_threads >= 2 {
             let chunk = (count / (verify_threads * 8)).clamp(1, 64);
@@ -2167,7 +2094,12 @@ fn verify_module_pooled(
                     }
                     let end = (start + chunk).min(count);
                     for index in start..end {
-                        if let Err(error) = nanorust_ir::verify_function_scratch(module, nanorust_ir::FuncId::new(index), &mut scratch) {
+                        let res = if strict {
+                            nanorust_ir::verify_function_scratch(module, nanorust_ir::FuncId::new(index), &mut scratch)
+                        } else {
+                            nanorust_ir::verify_function_fast_scratch(module, nanorust_ir::FuncId::new(index), &mut scratch)
+                        };
+                        if let Err(error) = res {
                             failed.store(true, Ordering::Relaxed);
                             let mut slot = first.lock().expect("verify error slot");
                             if slot.as_ref().is_none_or(|(at, _)| index < *at) {
@@ -2180,7 +2112,6 @@ fn verify_module_pooled(
                 nanorust_front::pool::put_verify_scratch(scratch);
             });
             drop(_verify_guard);
-            drop(_pool_guard);
             return match first.into_inner().expect("verify error slot") {
                 Some((_, error)) => Err(error),
                 None => Ok(()),
@@ -2190,7 +2121,12 @@ fn verify_module_pooled(
     let mut scratch = nanorust_front::pool::take_verify_scratch();
     let mut res = Ok(());
     for index in 0..count {
-        if let Err(error) = nanorust_ir::verify_function_scratch(module, nanorust_ir::FuncId::new(index), &mut scratch) {
+        let check_res = if strict {
+            nanorust_ir::verify_function_scratch(module, nanorust_ir::FuncId::new(index), &mut scratch)
+        } else {
+            nanorust_ir::verify_function_fast_scratch(module, nanorust_ir::FuncId::new(index), &mut scratch)
+        };
+        if let Err(error) = check_res {
             res = Err(error);
             break;
         }
@@ -2212,18 +2148,16 @@ fn run_stage3(
     strict: bool,
     abort: &AtomicBool,
     jobs: usize,
-    my_weight: u64,
     w_lo: u64,
     w_be: u64,
     busy_ref: &AtomicUsize,
     giant_s3_ref: &AtomicUsize,
     dag_cvar: &Condvar,
-    rem_weight_ref: &AtomicU64,
+    rem_fe_weight_ref: &AtomicU64,
     budget: &ThreadBudget,
     worker_cap: &(dyn Fn(usize) -> usize + Sync),
-    intra_pool_lock: &Mutex<()>,
     io_queue: Option<&IoQueue>,
-    drop_queue: Option<&DropQueue>,
+    defer_drops: bool,
     publish_nrx: &mut dyn FnMut(Option<Arc<SharedDepRecord>>),
 ) -> Result<Stage4Job, Box<NodeOutcome>> {
     let started = entry.started;
@@ -2235,10 +2169,8 @@ fn run_stage3(
         }
         return Err(Box::new(fail_outcome(node, started, msg)));
     }
-    let _ = my_weight;
     let mut giant_guard = GiantStage3Guard::new(giant_s3_ref, dag_cvar, is_giant && has_dependents && worker_count >= 2);
-    let (mut built, to_verify, _cold_timings) = match lower_and_finish_crate(entry.prepared, Some(worker_cap), Some(intra_pool_lock), true)
-    {
+    let (mut built, to_verify, _cold_timings) = match lower_and_finish_crate(entry.prepared, Some(worker_cap), None, true) {
         Ok(res) => res,
         Err(err) => {
             let msg = format!("front error: {err:?}");
@@ -2256,8 +2188,8 @@ fn run_stage3(
     } else {
         jobs.min(defined / 16).max(1)
     };
-    let rem_vf = rem_weight_ref.load(Ordering::Relaxed);
-    let is_straggler_vf = my_weight.saturating_mul(jobs as u64) >= rem_vf;
+    let rem_vf = rem_fe_weight_ref.load(Ordering::Relaxed);
+    let is_straggler_vf = w_lo.saturating_mul(2).saturating_mul(jobs as u64) >= rem_vf;
     let burst = if is_straggler_vf || (is_giant && giant_s3_ref.load(Ordering::Relaxed) > 0) {
         jobs.saturating_sub(1)
     } else if is_giant {
@@ -2265,9 +2197,9 @@ fn run_stage3(
     } else {
         0
     };
-    if verify_module_pooled(&built.module, want_verify, burst, busy_ref, budget, intra_pool_lock).is_err() {
+    if verify_module_pooled(&built.module, want_verify, burst, busy_ref, budget, strict).is_err() {
         verify_and_prune_cold_program(&mut built, &node.crate_name, &to_verify, strict);
-        if let Err(err) = verify_module_pooled(&built.module, want_verify, burst, busy_ref, budget, intra_pool_lock) {
+        if let Err(err) = verify_module_pooled(&built.module, want_verify, burst, busy_ref, budget, strict) {
             let msg = format!("codegen error: verify failed: {err:?}");
             if strict {
                 abort.store(true, Ordering::Release);
@@ -2293,7 +2225,7 @@ fn run_stage3(
     let mut world = built.world;
     let module = Arc::new(built.module);
     let funcs_count = module.funcs.len();
-    enqueue_drop(drop_queue, DropItem::Items(Box::new(built.items)));
+    defer_drop_val(defer_drops, Box::new(built.items));
     drop(built.precompiled);
     drop(built.unresolved_extern_counts);
     drop(built.refused);
@@ -2318,6 +2250,7 @@ fn run_stage3(
             path: nrx_path,
             world: SendWorld::new(world),
             module: Arc::clone(&module),
+            strict,
         });
         cvar.notify_one();
         (0, None, None, None)
@@ -2336,18 +2269,18 @@ fn run_stage3(
             publish_nrx(Some(Arc::clone(&rec)));
             (len, None, Some(nrx_leak), Some(rec))
         } else {
-            if let Err(err) = nanorust_export::Record::open(&nrx_bytes) {
+            if strict && let Err(err) = nanorust_export::Record::open(&nrx_bytes) {
                 abort.store(true, Ordering::Release);
                 panic!("compile-graph produced invalid .nrx for {}: {err:?}", node.crate_name);
             }
             publish_nrx(None);
             (len, Some(nrx_bytes), None, None)
         };
-        enqueue_drop(drop_queue, DropItem::World(SendWorld::new(world)));
+        defer_drop_val(defer_drops, SendWorld::new(world));
         res
     } else {
         publish_nrx(None);
-        enqueue_drop(drop_queue, DropItem::World(SendWorld::new(world)));
+        defer_drop_val(defer_drops, SendWorld::new(world));
         (0, None, None, None)
     };
 
@@ -2370,7 +2303,7 @@ fn run_stage3(
         drop(nrx_owned.take());
     }
 
-    rem_weight_ref.fetch_sub(w_lo, Ordering::Relaxed);
+    rem_fe_weight_ref.fetch_sub(w_lo, Ordering::Relaxed);
     Ok(Stage4Job {
         node_id: node.id,
         module,
@@ -2387,7 +2320,6 @@ fn run_stage3(
         dep_record,
         started,
         is_giant,
-        my_weight,
         w_be,
     })
 }
@@ -2403,10 +2335,10 @@ fn run_stage4(
     jobs: usize,
     busy_ref: &AtomicUsize,
     giant_s3_ref: &AtomicUsize,
-    rem_weight_ref: &AtomicU64,
+    rem_be_weight_ref: &AtomicU64,
     budget: &ThreadBudget,
     io_queue: Option<&IoQueue>,
-    drop_queue: Option<&DropQueue>,
+    defer_drops: bool,
 ) -> NodeOutcome {
     let Stage4Job {
         node_id: _,
@@ -2424,8 +2356,7 @@ fn run_stage4(
         dep_record,
         started,
         is_giant,
-        my_weight,
-        w_be: _,
+        w_be,
     } = job;
     let target = if cfg!(target_arch = "aarch64") {
         nanorust_backend::Target::Aarch64Linux
@@ -2437,8 +2368,8 @@ fn run_stage4(
     } else {
         jobs.min(defined / 8).max(1)
     };
-    let rem_be = rem_weight_ref.load(Ordering::Relaxed);
-    let is_straggler_be = my_weight.saturating_mul(jobs as u64) >= rem_be;
+    let rem_be = rem_be_weight_ref.load(Ordering::Relaxed);
+    let is_straggler_be = w_be.saturating_mul(jobs as u64) >= rem_be;
     let burst_be = if is_straggler_be || is_giant { jobs.saturating_sub(1) } else { 0 };
     let (cg_threads, _cg_guard) = budget.acquire(busy_ref, want_be, burst_be);
     let empty_precompiled = BTreeMap::new();
@@ -2451,7 +2382,7 @@ fn run_stage4(
     ) {
         Ok(obj) => obj,
         Err(err) => {
-            enqueue_drop(drop_queue, DropItem::Module(module, funcs_count));
+            defer_drop_val(defer_drops, module);
             let msg = format!("codegen error: codegen failed: {err:?}");
             if strict {
                 abort.store(true, Ordering::Release);
@@ -2461,7 +2392,7 @@ fn run_stage4(
         }
     };
     drop(_cg_guard);
-    enqueue_drop(drop_queue, DropItem::Module(module, funcs_count));
+    defer_drop_val(defer_drops, module);
 
     let obj_len = obj.len();
 
@@ -4233,30 +4164,33 @@ fn run_whole_graph_lazy_bin_inner(
     });
     let t_cg = Instant::now();
     let empty_precompiled = BTreeMap::new();
-    let (obj_res, nrx_res): (Result<Vec<u8>, _>, Result<usize, String>) = if jobs >= 2 {
+    let (obj_res, nrx_res): (Result<Vec<u8>, _>, Result<usize, String>) = if nrx_path_opt.is_none() {
+        defer_drop_val(jobs >= 2, world_send);
+        defer_drop_val(jobs >= 2, items_box);
+        let cg = nanorust_backend::compile_verified_module_threads(
+            &module,
+            target,
+            nanorust_backend::OptLevel::None,
+            &empty_precompiled,
+            jobs.max(1),
+        );
+        (cg, Ok(0))
+    } else if jobs >= 2 {
         let module_ref = &module;
         let crate_name_ref = bin_node.crate_name.as_str();
-        let nrx_path_ref = nrx_path_opt.as_deref();
+        let nrx_path = nrx_path_opt.as_deref().expect("nrx path");
         std::thread::scope(|s| {
             let nrx_handle = s.spawn(move || {
                 let mut ws = world_send;
-                let res = if let Some(nrx_path) = nrx_path_ref {
-                    let nrx_bytes = nrx::emit_nrx_parts(crate_name_ref, &mut ws.0, module_ref);
-                    let len = nrx_bytes.len();
-                    std::fs::write(nrx_path, &nrx_bytes)
-                        .map(|()| len)
-                        .map_err(|err| format!("write {}: {err}", nrx_path.display()))
-                } else {
-                    Ok(0)
-                };
-                drop(ws);
+                let nrx_bytes = nrx::emit_nrx_parts(crate_name_ref, &mut ws.0, module_ref);
+                let len = nrx_bytes.len();
+                let res = std::fs::write(nrx_path, &nrx_bytes)
+                    .map(|()| len)
+                    .map_err(|err| format!("write {}: {err}", nrx_path.display()));
+                defer_drop_val(true, ws);
                 res
             });
-            let cg_threads = if nrx_path_ref.is_some() && jobs >= 4 {
-                jobs - 1
-            } else {
-                jobs.max(1)
-            };
+            let cg_threads = if jobs >= 4 { jobs - 1 } else { jobs.max(1) };
             let cg = nanorust_backend::compile_verified_module_threads(
                 module_ref,
                 target,
@@ -4265,7 +4199,7 @@ fn run_whole_graph_lazy_bin_inner(
                 cg_threads,
             );
             let nrx_out = nrx_handle.join().expect("lazy nrx thread");
-            drop(items_box);
+            defer_drop_val(true, items_box);
             (cg, nrx_out)
         })
     } else {

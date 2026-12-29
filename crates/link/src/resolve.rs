@@ -1869,7 +1869,7 @@ impl<'a> Linker<'a> {
                     return Err(Self::malformed(&self.name(index as u32), "group member index out of range"));
                 }
             }
-            records.push((object.symbol_name(&object.symbol(signature_index)), section));
+            records.push((object.group_signature(signature_index), section));
         }
         Ok(records)
     }
@@ -2175,24 +2175,50 @@ impl<'a> Linker<'a> {
         if !self.has_common {
             return;
         }
+        let mut common_bounds: crate::FastMap<u32, (u64, u64)> = crate::FastMap::default();
+        for (sym_index, symbol) in self.symbols.iter().enumerate() {
+            let State::Defined { object, index } = symbol.state else {
+                continue;
+            };
+            let sym = self.objects[object as usize].symbol(index);
+            if sym.shndx == elf::SHN_COMMON {
+                common_bounds.insert(sym_index as u32, (sym.size, sym.value.max(1)));
+            }
+        }
+        if common_bounds.is_empty() {
+            return;
+        }
+        for obj in &self.objects {
+            let first = obj.first_global;
+            for (slot, &global_id) in obj.globals.iter().enumerate() {
+                if global_id == u32::MAX {
+                    continue;
+                }
+                if let Some((max_size, max_align)) = common_bounds.get_mut(&global_id) {
+                    let sym = obj.symbol(first + slot as u32);
+                    if sym.shndx == elf::SHN_COMMON {
+                        *max_size = (*max_size).max(sym.size);
+                        *max_align = (*max_align).max(sym.value.max(1));
+                    }
+                }
+            }
+        }
         for sym_index in 0..self.symbols.len() {
+            let Some(&(size, align)) = common_bounds.get(&(sym_index as u32)) else {
+                continue;
+            };
             let State::Defined { object, index } = self.symbols[sym_index].state else {
                 continue;
             };
-            let obj = &self.objects[object as usize];
-            let sym = obj.symbol(index);
-            if sym.shndx != elf::SHN_COMMON {
-                continue;
-            }
             let section = elf::Section {
                 name: 0,
                 kind: elf::SHT_NOBITS,
                 flags: elf::SHF_ALLOC | elf::SHF_WRITE,
                 offset: 0,
-                size: sym.size,
+                size,
                 link: 0,
                 info: 0,
-                align: sym.value.max(1),
+                align,
                 entsize: 0,
                 relocations: 0,
             };

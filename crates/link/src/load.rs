@@ -168,7 +168,7 @@ impl<'a> Loader<'a> {
                 {
                     continue;
                 }
-                if winners.insert(object.symbol_name(&object.symbol(header.info))) {
+                if winners.insert(object.group_signature(header.info)) {
                     continue;
                 }
                 for at in (4..data.len() - data.len() % 4).step_by(4) {

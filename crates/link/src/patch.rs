@@ -290,7 +290,9 @@ impl Patcher<'_, '_> {
                         return None;
                     }
                     let val = (s as i64).wrapping_add(addend);
-                    plan.0.push((place, R_AARCH64_RELATIVE as u64, val));
+                    if self.header.base_vaddr == 0 {
+                        plan.0.push((place, R_AARCH64_RELATIVE as u64, val));
+                    }
                     put_u64(bytes, at, val as u64);
                     Some(())
                 }
@@ -812,7 +814,7 @@ impl<'s, 'a> Patcher<'s, 'a> {
             if data.len() < 4 || elf::u32_at(data, 0) & elf::GRP_COMDAT == 0 || header.info >= object.symbol_count() {
                 continue;
             }
-            let signature = state::hash_bytes(&[object.symbol_name(&object.symbol(header.info))]);
+            let signature = state::hash_bytes(&[object.group_signature(header.info)]);
             if !won.contains(&signature) {
                 for at in (4..data.len()).step_by(4) {
                     let member = elf::u32_at(data, at) as usize;

@@ -430,6 +430,12 @@ pub fn mark(linker: &mut Linker, eh: &[EhFrame]) -> Result<(), LinkError> {
     }
     for (id, symbol) in shared.symbols.iter().enumerate() {
         if symbol.flags & EXPORT != 0 {
+            if let State::Defined { object, index } = symbol.state {
+                let vis = shared.objects[object as usize].symbol(index).visibility();
+                if vis == elf::STV_HIDDEN || vis == elf::STV_INTERNAL {
+                    continue;
+                }
+            }
             marker.global(id as u32, &mut frontier);
         }
     }

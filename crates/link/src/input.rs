@@ -171,6 +171,15 @@ impl<'a> Object<'a> {
         elf::cstr(self.strtab, sym.name as usize).unwrap_or(b"")
     }
 
+    pub fn group_signature(&self, index: u32) -> &'a [u8] {
+        let sym = self.symbol(index);
+        if sym.kind() == elf::STT_SECTION && sym.regular() {
+            self.section_name(sym.shndx)
+        } else {
+            self.symbol_name(&sym)
+        }
+    }
+
     pub fn section_name(&self, index: u32) -> &'a [u8] {
         elf::cstr(self.shstrtab, self.sections[index as usize].name as usize).unwrap_or(b"")
     }
