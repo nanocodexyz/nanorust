@@ -1347,11 +1347,43 @@ impl<'a> Cx<'a> {
         if head_k.is_infer() || head_k == K::Error {
             return ty;
         }
-        if zonked.len() > 1
-            && zonked[1..].iter().any(|&a| self.world.tys.kind(a) == K::Var)
-            && (matches!(self.world.name(parent), "TryInto" | "TryFrom") || !self.world.trait_impls_for_owned(parent, zonked[0]).is_empty())
-        {
-            return ty;
+        if zonked.len() > 1 && zonked[1..].iter().any(|&a| self.world.tys.kind(a) == K::Var) {
+            let defer = matches!(self.world.name(parent), "TryInto" | "TryFrom") || {
+                let mut matching = 0usize;
+                let mut var_conflict = false;
+                for &imp in &*self.world.trait_impls_for_owned(parent, zonked[0]) {
+                    let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
+                        continue;
+                    };
+                    let mut binds = Vec::new();
+                    if !self.world.match_ty(impl_self, zonked[0], &mut binds) {
+                        continue;
+                    }
+                    matching += 1;
+                    if matching > 1 {
+                        break;
+                    }
+                    if let Some((_, impl_args)) = self.world.impl_trait.get(&imp)
+                        && impl_args.len() + 1 == zonked.len()
+                    {
+                        for (&ia, &za) in impl_args.iter().zip(&zonked[1..]) {
+                            if self.world.tys.kind(za) == K::Var
+                                && (self.world.tys.kind(ia) != K::Param
+                                    || binds.get(self.world.tys.a(ia) as usize).is_some_and(|b| !b.is_none()))
+                            {
+                                var_conflict = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        var_conflict = true;
+                    }
+                }
+                matching > 1 || var_conflict
+            };
+            if defer {
+                return ty;
+            }
         }
         if head_k == K::Param && (zonked.len() != 1 || !self.unconditional_blanket(parent)) {
             return ty;
@@ -2297,12 +2329,26 @@ impl<'a> Cx<'a> {
                 if !self.unify(expected, item) {
                     return self.mismatch(expr, expected, item);
                 }
-                self.materialize_collect(expr, target)?;
+                let item_z = self.normalize(item);
+                self.materialize_collect(expr, target, item_z)?;
                 continue;
             }
             if let Some(tag) = self.resolve_collect_target(expr, item, target)? {
                 self.set_res(expr, Res::Combinator(tag));
                 continue;
+            }
+            if self.world.tys.kind(target) == K::Adt
+                && self.is_ext(self.world.tys.a(target))
+                && let Some(from_iter) = self.world.prelude_def("FromIterator", true)
+            {
+                let item_z = self.normalize(item);
+                let _ = self.unify_unique_trait_impl(from_iter, &[target, item_z]);
+                let target_z = self.normalize(target);
+                let item_z = self.normalize(item_z);
+                if self.implemented(from_iter, &[target_z, item_z], 0)? {
+                    self.materialize_collect(expr, target_z, item_z)?;
+                    continue;
+                }
             }
             if let Some(vec_def) = self.world.prelude_def("Vec", true) {
                 let mut vec_args = self.fresh_args(vec_def)?;
@@ -4331,13 +4377,12 @@ impl<'a> Cx<'a> {
                 if ty.is_none() || self.world.tys.kind(ty) != K::Adt {
                     return unsupported("Self constructor of a non-ADT", node);
                 }
-                if self.world.def_ty[self.world.tys.a(ty) as usize] == Tys::ERROR {
-                    return unsupported("type whose fields did not lower", node);
-                }
+                let def = self.world.tys.a(ty);
+                self.require_ctor_fields(def, node)?;
                 if !self.unify(ty, expected) {
                     return self.mismatch(node, expected, ty);
                 }
-                return Ok(self.world.tys.a(ty));
+                return Ok(def);
             }
             _ => return unsupported("constructor path", node),
         };
@@ -8767,6 +8812,9 @@ impl<'a> Cx<'a> {
                     }
                     operand = self.src.first_child(operand).expect("wrapped expression");
                 }
+                if self.src.kind(operand) == N::ExprClosure {
+                    self.apply_def_projections_inner(def, generic, node, false)?;
+                }
                 if self.src.kind(operand) == N::ExprClosure
                     && let Some((mut signature, output)) = self.argument_fn_bound(def, raw_inner, generic)
                 {
@@ -10141,8 +10189,16 @@ impl<'a> Cx<'a> {
         }
         if applicable.len() != 1
             && matches!(self.world.tys.kind(ls), K::Param | K::Alias)
-            && self.unify(ls, r)
             && let Some(trait_def) = self.world.def_for_hash(trait_hash)
+            && {
+                let snap = self.snapshot();
+                if self.unify(ls, r) {
+                    true
+                } else {
+                    self.rollback(snap);
+                    self.implemented(trait_def, &[ls, r], 0)?
+                }
+            }
             && let Some(method) = self.world.trait_method(trait_def, name)
         {
             let tuple = self.world.tys.tuple(&[ls, r]);
@@ -10369,7 +10425,7 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
-    fn materialize_collect(&mut self, expr: u32, target: Ty) -> R<()> {
+    fn materialize_collect(&mut self, expr: u32, target: Ty, item: Ty) -> R<()> {
         let Some(iterator) = self.world.lang_def("iterator") else {
             return unsupported("Iterator lang item", expr);
         };
@@ -10413,6 +10469,21 @@ impl<'a> Cx<'a> {
             self.set_ty(node, current);
             self.set_args(node, tuple);
             self.set_res(node, Res::Def(method));
+        }
+        if self.world.tys.kind(target) == K::Adt && self.is_ext(self.world.tys.a(target)) {
+            let tpath = self.world.path_small(self.world.tys.a(target));
+            if !tpath.starts_with("core::")
+                && !tpath.starts_with("alloc::")
+                && !tpath.starts_with("std::")
+                && let Some(from_iter) = self.world.prelude_def("FromIterator", true)
+                && let Some(from_iter_fn) = self.world.trait_method(from_iter, "from_iter")
+                && let Some((impl_fn, impl_args)) = self.world.resolve_trait_call(from_iter_fn, &[target, item, current])
+            {
+                let args = self.world.tys.tuple(&impl_args);
+                self.set_args(expr, args);
+                self.set_res(expr, Res::Def(impl_fn));
+                return Ok(());
+            }
         }
         let Some(collect) = self.world.trait_method(iterator, "collect") else {
             return unsupported("Iterator::collect", expr);
@@ -11004,35 +11075,38 @@ impl<'a> Cx<'a> {
                     && !self.world.tys.args_of(s).is_empty()
                     && matches!(
                         self.world.name(self.world.tys.a(s)),
-                        "BTreeMap" | "BTreeSet" | "HashMap" | "HashSet"
+                        "BTreeMap" | "BTreeSet" | "HashMap" | "HashSet" | "OrdMap" | "OrdSet" | "IndexMap" | "IndexSet"
                     )
                 {
                     let k_ty = self.resolve_vars(self.world.tys.arg(s, 0));
-                    if self.world.tys.kind(k_ty).is_int() {
-                        if matches!(
-                            name_text,
-                            "get" | "get_mut" | "get_key_value" | "contains_key" | "remove" | "remove_entry" | "contains" | "take"
-                        ) {
-                            let arg_in = self.shallow(inputs[1]);
-                            if self.world.tys.kind(arg_in).is_ref() {
-                                let q_ty = self.shallow(self.world.tys.inner(arg_in));
-                                if self.world.tys.kind(q_ty) == K::IntVar {
-                                    let _ = self.unify(q_ty, k_ty);
+                    if matches!(
+                        name_text,
+                        "get" | "get_mut" | "get_key_value" | "contains_key" | "remove" | "remove_entry" | "contains" | "take"
+                    ) {
+                        let arg_in = self.shallow(inputs[1]);
+                        if self.world.tys.kind(arg_in).is_ref() {
+                            let q_ty = self.resolve_vars(self.world.tys.inner(arg_in));
+                            if self.world.tys.kind(k_ty).is_int() && self.world.tys.kind(q_ty) == K::IntVar {
+                                let _ = self.unify(q_ty, k_ty);
+                            } else if self.has_unresolved(q_ty) && !self.has_unresolved(k_ty) {
+                                let snap = self.snapshot();
+                                if !self.unify(q_ty, k_ty) {
+                                    self.rollback(snap);
                                 }
                             }
-                        } else if matches!(name_text, "range" | "range_mut") {
-                            let r_ty = self.shallow(inputs[1]);
-                            if matches!(self.world.tys.kind(r_ty), K::Adt | K::Tuple) {
-                                let r_args = self.world.tys.args_of(r_ty).to_vec();
-                                for ra in r_args {
-                                    let ra_s = self.shallow(ra);
-                                    if self.world.tys.kind(ra_s) == K::IntVar {
-                                        let _ = self.unify(ra_s, k_ty);
-                                    } else if self.world.tys.kind(ra_s).is_ref() {
-                                        let inner = self.shallow(self.world.tys.inner(ra_s));
-                                        if self.world.tys.kind(inner) == K::IntVar {
-                                            let _ = self.unify(inner, k_ty);
-                                        }
+                        }
+                    } else if self.world.tys.kind(k_ty).is_int() && matches!(name_text, "range" | "range_mut") {
+                        let r_ty = self.shallow(inputs[1]);
+                        if matches!(self.world.tys.kind(r_ty), K::Adt | K::Tuple) {
+                            let r_args = self.world.tys.args_of(r_ty).to_vec();
+                            for ra in r_args {
+                                let ra_s = self.shallow(ra);
+                                if self.world.tys.kind(ra_s) == K::IntVar {
+                                    let _ = self.unify(ra_s, k_ty);
+                                } else if self.world.tys.kind(ra_s).is_ref() {
+                                    let inner = self.shallow(self.world.tys.inner(ra_s));
+                                    if self.world.tys.kind(inner) == K::IntVar {
+                                        let _ = self.unify(inner, k_ty);
                                     }
                                 }
                             }
@@ -14530,6 +14604,15 @@ impl<'a> Cx<'a> {
     }
 
     fn apply_def_projections(&mut self, def: u32, generic: &[Ty], node: u32) -> R<()> {
+        self.apply_def_projections_inner(def, generic, node, true)
+    }
+
+    fn apply_def_projections_inner(&mut self, def: u32, generic: &[Ty], node: u32, defer_bounds: bool) -> R<()> {
+        let fut_def = self
+            .world
+            .lang_def("future_trait")
+            .or_else(|| self.world.path_def("core::future::future::Future"))
+            .or_else(|| self.world.path_def("core::future::Future"));
         if let Some(local_projs) = self.world.proj_bounds.get(&def).cloned() {
             let iter_def = self.world.lang_def("iterator");
             for _pass in 0..2 {
@@ -14541,10 +14624,13 @@ impl<'a> Cx<'a> {
                     }
                     let assoc_name = self.world.syms.str(*assoc_sym).to_string();
                     let iter_item = iter_def == Some(*trait_def) && assoc_name == "Item";
+                    let fut_out = fut_def == Some(*trait_def) && assoc_name == "Output";
                     let norm_opt = if let Some(item) = self.param_projection(*trait_def, self_ty, &assoc_name) {
                         Some(item)
                     } else if iter_item {
                         self.iter_item_ty(self_ty, 0)
+                    } else if fut_out {
+                        self.future_output_of(self_ty)
                     } else {
                         let th = self.world.def_hash.get(trait_def).copied().unwrap_or(*trait_def as u128);
                         self.world.normalize(th, self_ty, &assoc_name)
@@ -14557,7 +14643,7 @@ impl<'a> Cx<'a> {
                     let snap = self.snapshot();
                     if !self.unify(norm, term_sub) {
                         self.rollback(snap);
-                        if iter_item {
+                        if defer_bounds && iter_item {
                             return self.mismatch(node, term_sub, norm);
                         }
                     }
@@ -14570,17 +14656,20 @@ impl<'a> Cx<'a> {
         }) {
             return Ok(());
         }
-        let parent = self.world.def_parent[def as usize];
-        if self.world.bounds.contains_key(&def)
-            || (parent != NONE && self.world.kind(parent) == DefKind::Trait && self.world.def_params[parent as usize] == 2)
-        {
-            let tuple = self.world.tys.tuple(generic);
-            self.deferred_bounds.push((def, tuple));
+        if defer_bounds {
+            let parent = self.world.def_parent[def as usize];
+            if self.world.bounds.contains_key(&def)
+                || (parent != NONE && self.world.kind(parent) == DefKind::Trait && self.world.def_params[parent as usize] == 2)
+            {
+                let tuple = self.world.tys.tuple(generic);
+                self.deferred_bounds.push((def, tuple));
+            }
         }
         let projs = self.world.ext_def_projections(def);
         if projs.is_empty() {
             return Ok(());
         }
+        let fut_hash = fut_def.and_then(|d| self.world.def_hash.get(&d).copied());
         for _pass in 0..2 {
             for (trait_hash, assoc_name, pred_args, term_ty) in projs.iter() {
                 let sub_args: Vec<Ty> = pred_args
@@ -14603,7 +14692,15 @@ impl<'a> Cx<'a> {
                 } else {
                     None
                 };
-                let Some(norm) = param_item.or_else(|| self.world.normalize_with(*trait_hash, self_ty, &sub_args[1..], assoc_name)) else {
+                let fut_item = if param_item.is_none() && sub_args.len() == 1 && assoc_name == "Output" && fut_hash == Some(*trait_hash) {
+                    self.future_output_of(self_ty)
+                } else {
+                    None
+                };
+                let Some(norm) = param_item
+                    .or(fut_item)
+                    .or_else(|| self.world.normalize_with(*trait_hash, self_ty, &sub_args[1..], assoc_name))
+                else {
                     continue;
                 };
                 let norm = self.normalize(norm);
@@ -15883,7 +15980,12 @@ impl<'a> Cx<'a> {
             return None;
         }
         let dyn_id = self.world.tys.a(object);
-        if !matches!(self.world.dyn_preds_of(dyn_id)?, [(0, _, _, None), (1, _, _, Some(_))]) {
+        if !self
+            .world
+            .dyn_preds_of(dyn_id)?
+            .iter()
+            .any(|(k, _, _, term)| *k == 1 && term.is_some())
+        {
             return None;
         }
         let (principal, _) = self.world.dyn_principal_trait(dyn_id)?;
