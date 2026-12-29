@@ -3723,7 +3723,11 @@ impl<'a> Lower<'a> {
         {
             true
         } else if let Some(target) = self.dyn_fmt_target(inner_ty)? {
-            let Some(debug) = self.world.path_def("core::fmt::Debug::fmt") else {
+            let Some(debug) = self.world.path_def("core::fmt::Debug::fmt").or_else(|| {
+                self.world
+                    .path_def("core::fmt::Debug")
+                    .and_then(|t| self.world.trait_method(t, "fmt"))
+            }) else {
                 return Ok(None);
             };
             self.dyn_vtable_has_method(self.world.tys.a(target), debug)
@@ -3815,7 +3819,11 @@ impl<'a> Lower<'a> {
         let Some(target) = self.dyn_fmt_target(inner_ty)? else {
             return Ok(None);
         };
-        let Some(display) = self.world.path_def("core::fmt::Display::fmt") else {
+        let Some(display) = self.world.path_def("core::fmt::Display::fmt").or_else(|| {
+            self.world
+                .path_def("core::fmt::Display")
+                .and_then(|t| self.world.trait_method(t, "fmt"))
+        }) else {
             return Ok(None);
         };
         if !self.dyn_vtable_has_method(self.world.tys.a(target), display)
