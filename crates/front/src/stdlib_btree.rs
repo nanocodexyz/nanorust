@@ -3717,10 +3717,9 @@ impl<'a> Lower<'a> {
             || self.btree_set_layout(inner_ty)?.is_some()
             || self.btree_iter_layout(inner_ty)?.is_some()
             || self.weak_rc_arc_layout(inner_ty)?.is_some()
-            || self
-                .rc_arc_layout(inner_ty)?
-                .is_some_and(|ra| !ra.is_dyn && ra.slice_elem_ty.is_none())
+            || self.rc_arc_layout(inner_ty)?.is_some_and(|ra| !ra.is_dyn)
             || self.is_hash_map_or_set(inner_ty)?
+            || (sk.is_ref() && self.world.tys.inner(inner_ty) == Tys::STR)
         {
             true
         } else if let Some(target) = self.dyn_fmt_target(inner_ty)? {
@@ -3739,10 +3738,10 @@ impl<'a> Lower<'a> {
             && self.world.tys.kind(self.world.tys.inner(inner_ty)) == K::Adt
             && matches!(
                 self.world.path_small(self.world.tys.a(self.world.tys.inner(inner_ty))).as_str(),
-                "std::ffi::os_str::OsStr" | "std::path::Path"
+                "std::ffi::os_str::OsStr" | "std::path::Path" | "core::ffi::c_str::CStr" | "std::ffi::c_str::CStr"
             ))
             || sk.is_int()
-            || matches!(sk, K::Bool | K::F32 | K::F64 | K::Ptr | K::PtrMut | K::FnPtr)
+            || matches!(sk, K::Bool | K::Char | K::F32 | K::F64 | K::Ptr | K::PtrMut | K::FnPtr)
         {
             true
         } else if sk == K::Array {
@@ -3756,6 +3755,7 @@ impl<'a> Lower<'a> {
                 .any(|&t| matches!(self.world.tys.kind(t), K::Slice | K::Str | K::Dyn))
         } else if sk == K::Adt {
             let adt = self.world.tys.a(inner_ty);
+            let p = self.world.path_small(adt);
             if (self.world.prelude_def("Option", true) == Some(adt) || self.is_std_range(inner_ty))
                 && self.world.tys.args_of(inner_ty).len() == 1
             {
@@ -3771,12 +3771,22 @@ impl<'a> Lower<'a> {
                         .args_of(inner_ty)
                         .first()
                         .is_some_and(|&t| self.world.tys.kind(t) != K::Dyn))
-                || self.world.path_small(adt) == "alloc::io::buffered::bufwriter::BufWriter"
                 || matches!(
-                    self.world.path_small(adt).as_str(),
-                    "core::io::error::ErrorKind" | "std::io::error::ErrorKind"
+                    p.as_str(),
+                    "alloc::io::buffered::bufwriter::BufWriter"
+                        | "std::process::ExitStatus"
+                        | "std::path::StripPrefixError"
+                        | "core::io::error::ErrorKind"
+                        | "std::io::error::ErrorKind"
+                        | "core::net::ip_addr::IpAddr"
+                        | "core::net::ip_addr::Ipv4Addr"
+                        | "core::net::ip_addr::Ipv6Addr"
+                        | "core::net::socket_addr::SocketAddr"
+                        | "core::net::socket_addr::SocketAddrV4"
+                        | "core::net::socket_addr::SocketAddrV6"
+                        | "std::path::PathBuf"
+                        | "std::ffi::os_str::OsString"
                 )
-                || self.world.path_small(adt) == "std::process::ExitStatus"
                 || self.world.path_eq(adt, "core::marker::PhantomData")
                 || self.x86_integer_vector(inner_ty).is_some()
                 || self.is_atomic_pointer(inner_ty)
