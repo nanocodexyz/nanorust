@@ -13855,7 +13855,7 @@ impl<'a> Lower<'a> {
 
         let owned = if sk == K::Adt
             && self.world.lang_def("owned_box") == Some(self.world.tys.a(src_ty))
-            && ra.elem_ty == Tys::STR
+            && (ra.elem_ty == Tys::STR || self.slice_backed_pointee(ra.elem_ty)? == Some(Tys::STR))
             && self.world.tys.args_of(src_ty).first() == Some(&ra.elem_ty)
             && self.uses_global_allocator(src_ty)
             && self.uses_global_allocator(dst_ty)

@@ -11,6 +11,7 @@ use nanorust_ir::{
 struct PeekMutOffsets {
     heap: u64,
     original_len: u64,
+    original_len_direct: bool,
     ptr: u64,
     len: u64,
     elem_ty: Ty,
@@ -291,9 +292,11 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let len_layout = self.lay(original_ty)?;
-        if len_layout.size != 8 || !matches!(len_layout.tag, Some((_, 0, Encoding::Niche { start: 0, .. }))) {
-            return Ok(None);
-        }
+        let direct_opt = match (len_layout.size, &len_layout.tag) {
+            (8, Some((_, 0, Encoding::Niche { start: 0, .. }))) => false,
+            (16, Some((_, 0, Encoding::Direct))) => true,
+            _ => return Ok(None),
+        };
         let heap_ty = self.world.tys.inner(heap_ref);
         let Some((data, vec_ty)) = self.adt_field_by_name(heap_ty, "data")? else {
             return Ok(None);
@@ -304,6 +307,7 @@ impl<'a> Lower<'a> {
         Ok(Some(PeekMutOffsets {
             heap,
             original_len,
+            original_len_direct: direct_opt,
             ptr: data + ptr,
             len: data + len,
             elem_ty,
@@ -326,7 +330,13 @@ impl<'a> Lower<'a> {
             let ready = self.b.create_block();
             self.b.brif(preserve, shorten, &[], ready, &[]);
             self.b.switch_to_block(shorten);
-            self.b.store(MemFlags::aligned(8), len, addr, offsets.original_len as i32);
+            if offsets.original_len_direct {
+                let tag_some = self.b.iconst(Type::I8, 0);
+                self.b.store(MemFlags::aligned(1), tag_some, addr, offsets.original_len as i32);
+                self.b.store(MemFlags::aligned(8), len, addr, (offsets.original_len + 8) as i32);
+            } else {
+                self.b.store(MemFlags::aligned(8), len, addr, offsets.original_len as i32);
+            }
             self.b.store(MemFlags::aligned(8), one, heap, offsets.len as i32);
             self.b.jump(ready, &[]);
             self.b.switch_to_block(ready);
@@ -343,9 +353,19 @@ impl<'a> Lower<'a> {
         let Some(offsets) = self.peek_mut_offsets(ty)? else {
             return Ok(false);
         };
-        let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, offsets.original_len as i32);
-        let zero = self.b.iconst(Type::I64, 0);
-        let changed = self.b.icmp(IntCC::Ne, len, zero);
+        let (len, changed) = if offsets.original_len_direct {
+            let tag = self.b.load(Type::I8, MemFlags::aligned(1), addr, offsets.original_len as i32);
+            let zero8 = self.b.iconst(Type::I8, 0);
+            let is_some = self.b.icmp(IntCC::Eq, tag, zero8);
+            let val = self
+                .b
+                .load(Type::I64, MemFlags::aligned(8), addr, (offsets.original_len + 8) as i32);
+            (val, is_some)
+        } else {
+            let val = self.b.load(Type::I64, MemFlags::aligned(8), addr, offsets.original_len as i32);
+            let zero = self.b.iconst(Type::I64, 0);
+            (val, self.b.icmp(IntCC::Ne, val, zero))
+        };
         let restore = self.b.create_block();
         let done = self.b.create_block();
         self.b.brif(changed, restore, &[], done, &[]);
@@ -9296,9 +9316,7 @@ impl<'a> Lower<'a> {
                         if name == "peek" {
                             item_ty == self.world.tys.reference(elem_ty, false)
                         } else {
-                            rk == K::RefMut
-                                && self.is_inline_total_ord(elem_ty)
-                                && self.peek_mut_offsets(item_ty)?.is_some_and(|o| o.elem_ty == elem_ty)
+                            rk == K::RefMut && self.peek_mut_offsets(item_ty)?.is_some_and(|o| o.elem_ty == elem_ty)
                         }
                     }
                     && let Some(some_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "Some")
@@ -9316,7 +9334,17 @@ impl<'a> Lower<'a> {
                     self.b.brif(non_empty, some_bb, &[], none_bb, &[]);
                     self.b.switch_to_block(some_bb);
                     let item = if name == "peek_mut" {
-                        self.construct(item_ty, NONE, &[V::Scalar(hp), V::Scalar(zero)])?
+                        let offsets = self.peek_mut_offsets(item_ty)?.unwrap();
+                        let item_lay = self.lay(item_ty)?;
+                        let slot = self.slot(item_lay.size, item_lay.align)?;
+                        self.b.store(MemFlags::aligned(8), hp, slot, offsets.heap as i32);
+                        if offsets.original_len_direct {
+                            let tag_none = self.b.iconst(Type::I8, 1);
+                            self.b.store(MemFlags::aligned(1), tag_none, slot, offsets.original_len as i32);
+                        } else {
+                            self.b.store(MemFlags::aligned(8), zero, slot, offsets.original_len as i32);
+                        }
+                        self.canonical_owned(slot, item_ty)?
                     } else {
                         V::Scalar(self.b.load(Type::Ptr, MemFlags::aligned(8), dp, ptr_off as i32))
                     };
