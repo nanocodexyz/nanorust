@@ -8,7 +8,7 @@ Goal: build every repository under `github.com/nanocodexyz` (plus `tempoxyz/temp
 
 ## Current Status & Verified Numbers
 
-All measurements below were collected on a 5-core x86-64 Linux host (AMD EPYC 9554, AVX-512F/VL/BW/DQ/IFMA, BMI1/2, ADX) in isolated `env -i PATH=/usr/bin:/bin` environments (zero `rustc`, zero `cargo`) on commit `a065f960` (with kernel A/B measurements from `47d53ebf` and syntax/linker microbenchmarks from `d7b88fe4` / `7dfdcf4d`).
+All measurements below were collected on a 5-core x86-64 Linux host (AMD EPYC 9554, AVX-512F/VL/BW/DQ/IFMA, BMI1/2, ADX) in isolated `env -i PATH=/usr/bin:/bin` environments (zero `rustc`, zero `cargo`) on commit `6b9b0857` (with kernel A/B measurements from `47d53ebf` and syntax/linker microbenchmarks from `d7b88fe4` / `7dfdcf4d`).
 
 ### 1. Three-Stage Bit-Identical Self-Hosting (`scripts/selfhost.py --jobs 4`)
 
@@ -16,39 +16,40 @@ All **7/7** workspace binaries compile, link, and execute natively without `rust
 
 | Binary | Size (bytes) | Stage 0 -> 1 | Stage 1 -> 2 | Stage 2 -> 3 | Stage 2 == Stage 3 SHA-256 (prefix) |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `nanorust` | 55,513,336 | 3,925.7 ms | 53,100.8 ms | 53,506.1 ms | `4fd81d6864398398...` |
-| `nanorust-front` | 54,422,680 | 799.0 ms | 8,764.3 ms | 8,739.9 ms | `b82c051af755d107...` |
-| `nanorust-ld` | 6,845,256 | 548.7 ms | 2,476.0 ms | 2,482.5 ms | `dd74a2e8614644af...` |
-| `nanorust-export` | 960,920 | 338.8 ms | 797.2 ms | 1,093.4 ms | `faf1c3080d53cf93...` |
-| `nanorust-jit` | 27,896,544 | 864.4 ms | 10,901.0 ms | 11,146.4 ms | `69a6884d9bd319fb...` |
-| `nanorust-ir` | 24,264,432 | 469.1 ms | 3,823.8 ms | 3,815.9 ms | `7f7c00c98e5d04ba...` |
-| `nanorust-syntax` | 3,925,984 | 379.3 ms | 1,283.6 ms | 1,312.0 ms | `528d4e84f9b3883e...` |
-| **Total (7/7)** | **173.8 MB** | **7.53 s** | **81.37 s** | **82.33 s** | **7/7 bit-identical** |
+| `nanorust` | 56,521,456 | 4,121.0 ms | 56,661.2 ms | 56,887.8 ms | `067da5d65169886d...` |
+| `nanorust-front` | 55,423,032 | 857.4 ms | 9,824.9 ms | 9,200.1 ms | `d53928cae89a168e...` |
+| `nanorust-ld` | 6,850,440 | 640.3 ms | 2,811.3 ms | 2,523.9 ms | `568f9a5372a074dd...` |
+| `nanorust-export` | 961,696 | 338.5 ms | 844.1 ms | 859.4 ms | `bc6b74298a8b2970...` |
+| `nanorust-jit` | 28,043,648 | 1,019.6 ms | 11,398.6 ms | 11,272.3 ms | `f41fd166c151bcab...` |
+| `nanorust-ir` | 24,327,480 | 495.7 ms | 3,725.8 ms | 3,734.0 ms | `26c6bfec65c51e98...` |
+| `nanorust-syntax` | 3,927,184 | 354.4 ms | 1,262.2 ms | 1,324.8 ms | `edf6552aad745cae...` |
+| **Total (7/7)** | **176.1 MB** | **8.08 s** | **86.76 s** | **86.01 s** | **7/7 bit-identical** |
 
-- Combined 7-binary workspace build (`-j 4`): **5.10 s** cold, **54.9 ms** warm no-op, **352.1 ms** single-file incremental rebuild, **7/7** binaries execute cleanly.
-- Deterministic parallel bootstrap (`nanorust bootstrap --verify`): **66/66** artifacts bit-identical at `-j 1` (7.56 s), `-j 2` (5.65 s), and `-j 4` (5.22 s); Stage-1 `bootstrap --verify --jobs 4` also passes `66/66` (`33/33` crates, `sig_err=0`).
+- Combined 7-binary workspace build (`-j 4`): **5.07 s** cold, **44.2 ms** warm no-op, **369.1 ms** single-file incremental rebuild, **7/7** binaries execute cleanly.
+- Deterministic parallel bootstrap (`nanorust bootstrap --verify`): **66/66** artifacts bit-identical at `-j 1` (7.93 s), `-j 2` (5.74 s), and `-j 4` (5.57 s); Stage-1 `bootstrap --verify --jobs 4` also passes `66/66` (`33/33` crates, `sig_err=0`).
 
 ### 2. Real-World 6-Repository E2E Scorecard (`scripts/e2e_scorecard.py`, `env -i`, `-j 4`)
 
-**6/20** targets currently pass end-to-end (compile, link, and execute/verify with zero `rustc` / zero `cargo`), and native build scripts — including `djs-core/build.rs` and `code-mode-engine/build.rs` (which compiles, links, and executes the `djs` JavaScript engine to build the Code Mode bootstrap snapshot) — run natively with exit 0:
+**8/20** targets currently pass end-to-end (compile, link, and execute/verify with zero `rustc` / zero `cargo`), including full deterministic simulation parity vs LLVM on `nanocloud-dst` (100/100 seeds, byte-identical stdout/stderr) and pure-native compilation of `nanocode-code-mode-engine` (including native execution of `djs-core/build.rs` and `code-mode-engine/build.rs`):
 
 | Repo | Target | Pkgs | Cold (ms) | Warm (ms) | Status | Current Frontier / Notes |
 | --- | --- | ---: | ---: | ---: | --- | --- |
-| `nanorust` | `bootstrap --verify --jobs 1/2/4` | 33 | 7,558 / 5,647 / 5,216 | — | **PASS** | `T=1 == T=2 == T=4` SHA-256 fixed point (66 files) |
-| `nanorust` | `build` (7 workspace bins) | 30 | 5,103.9 | 54.9 | **PASS** | 352.1 ms incremental; 7/7 binaries link & execute |
-| `nanocode` | `--bin nanocode-cua-driver` | 25 | 310.6 | 22.1 | **PASS** | Compiles, links, and executes natively |
-| `nanocode` | `--bin nc-build` | 8 | 1,479.7 | 333.3 | **PASS** | 7/7 crates + 2 build scripts; links & executes natively |
-| `nanocloud` | `--bin nanocloud-dst` | 21 | 1,942.3 | — | 15/19 crates | `nanocode_durability_core`: 3 body refusals (`sig_err=0`, `unresolved_extern=0`) |
-| `nanomanaged` | `--bin nanomanaged-dst` | 39 | 2,268.8 | — | 27/36 crates | Same 3 refusals in `nanocode_durability_core` |
-| `nanocode` | `-p nanocode-code-mode-engine --lib` | 24 | 79,283.6 | — | 20/21 crates | All 4 build scripts pass (incl. `djs-core` & `code-mode-engine`); 3 unresolved externs |
-| `nanocloud` | `--bin nanocloud` | 107 | 63,662.1 | — | Frontier | Past `code-mode-engine/build.rs`; blocked on `psh_engine` (1 refusal, 1 unres) |
-| `nanomanaged` | `--bin nm` | 94 | 63,457.8 | — | Frontier | Past `code-mode-engine/build.rs`; blocked on `nanocode_webp` (4 unres) |
-| `nanocode` | `--bin nanocode` | 141 | 61,842.1 | — | Frontier | Past `code-mode-engine/build.rs`; blocked on `pkg_config` (2 `Bound` unres) |
-| `nanocloud` / `nanomanaged` | `--bin *-tui` | 29 / 33 | 2,445 / 3,055 | — | Frontier | `nanocode_tui`: 2 refusals, 20–21 unresolved externs |
-| `nanocode` | `--bin nc-board` | 40 | 3,039.6 | — | Frontier | All 4 build scripts pass; `nanocode_schema` (11 refusals, 13 unres) |
-| `tempo` | `-p tempo-precompiles --lib` | 1,050 | 2,100.6 | — | Frontier | `pkg_config`: 0 refusals, 2 unresolved externs (`Bound<String>::{clone,fmt}`) |
-| `reth` | `-p reth-trie-common / reth-evm-ethereum` | 517 / 770 | 770.6 / 891.3 | — | Frontier | `autocfg`: 0 sig_err, 0 refusals, 1 unres (`PathBuf::set_extension`) |
-| `tempo` / `reth` | `--bin tempo` / `--bin reth` | 1,293 / 1,049 | 556.1 / 374.1 | — | Frontier | `smolgen`: 1 const-eval refusal, 0 unresolved externs |
+| `nanorust` | `bootstrap --verify --jobs 1/2/4` | 33 | 7,926 / 5,742 / 5,566 | — | **PASS** | `T=1 == T=2 == T=4` SHA-256 fixed point (66 files) |
+| `nanorust` | `build` (7 workspace bins) | 30 | 5,067.2 | 44.2 | **PASS** | 369.1 ms incremental; 7/7 binaries link & execute |
+| `nanocloud` | `--bin nanocloud-dst` | 21 | 4,384.3 | 393.9 | **PASS** | Exact parity vs LLVM (`rc=0`, byte-identical stdout/stderr, 100/100 seeds, `T=1 == T=4`) |
+| `nanocode` | `--bin nanocode-cua-driver` | 25 | 270.7 | 17.3 | **PASS** | Compiles, links, and executes natively |
+| `nanocode` | `--bin nc-build` | 8 | 1,582.4 | 258.1 | **PASS** | 7/7 crates + 2 build scripts; links & executes natively |
+| `nanocode` | `-p nanocode-code-mode-engine --lib` | 24 | 79,318.6 | 381.5 | **PASS** | Library compiles cleanly (all 4 build scripts incl. `djs` VM snapshot) |
+| `nanocode` | `--bin nc-board` | 40 | 4,250.8 | — | Frontier | Past `nanocode_schema`; `nanocode_log_query` (0 refusals, 1 unres: `slice::concat`) |
+| `nanomanaged` | `--bin nanomanaged-dst` | 94 | 81,227.7 | — | Frontier | Past `durability_core` & `turnlog`; `nanocode_image` (0 refusals, 4 unres) |
+| `nanocloud` / `nanomanaged` | `--bin *-tui` | 29 / 33 | 2,685 / 3,230 | — | Frontier | `nanocode_tui`: 0 refusals, 13–14 unresolved externs |
+| `nanomanaged` | `--bin nm` | 94 | 82,060.9 | — | Frontier | `nanocode_tls`: 20 refusals, 2 unresolved externs |
+| `nanocloud` | `--bin nanocloud` | 107 | 65,840.1 | — | Frontier | Past `psh_engine` & `psh_pattern`; IR builder panic in `stdlib_iter_fmt` |
+| `nanocode` | `--bin nanocode` | 141 | 63,135.8 | — | Frontier | Past `pkg_config` & `vcpkg`; `cc` (5 refusals, 25 unres) |
+| `tempo` | `-p tempo-precompiles` / `--bin tempo` | 1,050 / 1,293 | 2,508 / 2,834 | — | Frontier | Past `pkg_config` & `jobserver`; `cc` (5 refusals, 24–25 unres) |
+| `reth` | `-p reth-trie-common --lib` | 517 | 2,363.6 | — | Frontier | Past `autocfg` & `version_check`; `zeroize` (13 refusals, 1 unres) |
+| `reth` | `-p reth-evm-ethereum --lib` | 770 | 1,012.2 | — | Frontier | `cc` (2 refusals, 18 unres) |
+| `reth` | `--bin reth` | 1,049 | 1,154.5 | — | Frontier | `glob` (0 refusals, 12 unres) |
 
 ### 3. Codegen (`-O3` vs LLVM 23), Throughput & Verification
 
@@ -59,30 +60,30 @@ All **7/7** workspace binaries compile, link, and execute natively without `rust
   - `keccak_p24` (scalar 25-lane): **`0.395x`** (281 insts, `0 %rsp` vs LLVM 297 insts, `114 %rsp` — beats `<=0.45x` target)
   - `vm_run_hot_bc` (1024B non-periodic bytecode): **`0.420x`** (beats `<=0.50x` target; periodic 9-byte pattern hits `0.576x` min)
   - `u256_mul_wide` (`mulx`/`adcx`/`adox`): **`0.620x`** vs LLVM lib / **`0.705x`** vs LLVM staticlib (73 insts, `0 %rsp` vs LLVM 119 insts)
+  - Native pure-Rust AArch64 `u256` kernel bodies (`crates/kernel-bodies`, `crates/kernels`) landed for `add`/`sub`/`mul`/`div_rem`/`addmod`/`mulmod`/`exp`.
 - **Fast Tier & Incremental Linker:**
   - Compact single-pass x86-64 fast emitter: **-15.3%** O0 code size, **-36.3%** O0-T4 codegen time, **-53.6%** T4 Auto-Tier Stage-4 time.
   - `nanorust-ld` in-place incremental ELF patching on 108 MB binaries: **0.32 ms** (PIE) / **0.35 ms** (`ET_EXEC`).
   - Lock-free parallel frontend pool: **2.98x** 4-core scaling with `T=1 == T=2 == T=4` bit-identical output.
 - **Ecosystem Syntax Parity:** **53,006 / 53,006** valid `.rs` files across all 6 workspaces and Cargo registry/git checkouts parse with **0 errors** at **1,130–1,233 MB/s** lex and **1,119 MB/s** parse (108,503 macro expansions verified).
 - **Correctness & Test Suites:**
-  - Pure-native UI suite (`python3 scripts/ui -j 4`): **555 / 560 passing (99.11%)**.
-  - Deterministic simulation (`nanorust-sim --check ir,opt,native,encodings --llvm-mc`): **60/60 seeds** (600 IR modules, 17,544 IR calls, 52,572 native calls, 18,590 `llvm-mc`-verified encodings, **0 failures**).
+  - Pure-native UI suite (`python3 scripts/ui -j 4`): **581 / 581 supported tests passing (0 failures**; 3 AArch64-only kernel tests marked unsupported on x86-64).
+  - Deterministic simulation (`nanorust-sim --check ir,opt,native,encodings --llvm-mc`): **60/60 seeds** (600 IR modules, 17,562 IR calls, 52,572 native calls, 18,590 `llvm-mc`-verified encodings, **0 failures**).
   - Pure-native zero-`rustc` sysroot exporter (`bin/nanorust-front/src/sysroot.rs`) auto-generates `~/.nanorust/sysroot-export/*.nrx` on fresh machines from `rust-src` and sysroot `lib*.rlib` archives.
 
 ---
 
 ## Current Limitations
 
-1. **Real-world workspace completeness:** While `nanorust` self-hosts bit-identically and `nc-build` / `nanocode-cua-driver` build and execute natively, larger workspaces still hit specific frontend and stdlib gaps:
-   - `nanocloud-dst` (15/19) and `nanomanaged-dst` (27/36) share 3 remaining refusals in `nanocode_durability_core` (an async value live across `.await` in `manifests_by_content` and 2 trait-impl resolution gaps in `ser::to_writer` / `ser::collect_str`).
-   - `--bin nanocode`, `--bin nm`, `--bin nanocloud`, `tempo`, and `reth` still have unlowered stdlib items (`Bound<T>::{clone,fmt}`, `PathBuf::set_extension`, `BinaryHeap::PeekMut`, `Arc::from(RawValue)`, TUI/schema helpers) and const-eval gaps (`smolgen::from_unix_timestamp`).
+1. **Real-world workspace completeness:** While `nanorust` self-hosts bit-identically and `nanocloud-dst`, `nanocode-code-mode-engine`, `nc-build`, and `nanocode-cua-driver` build natively, larger workspaces still hit specific frontend and stdlib gaps:
+   - `cc` (5 refusals, 24–25 unresolved externs) is now the shared gatekeeper across `--bin nanocode`, `tempo-precompiles`, `--bin tempo`, and `reth-evm-ethereum`.
+   - `nc-board` (`nanocode_log_query`: 1 unres), `nanomanaged-dst` (`nanocode_image`: 4 unres), `*-tui` (`nanocode_tui`: 13–14 unres), `nm` (`nanocode_tls`: 20 refusals, 2 unres), `reth-trie-common` (`zeroize`: 13 refusals, 1 unres), `--bin reth` (`glob`: 12 unres), and `--bin nanocloud` (IR builder panic in `stdlib_iter_fmt`) are the remaining E2E frontiers.
    - `code-mode-engine/build.rs` runs the full `djs` JS VM natively, taking ~58 s on cold builds because build-script dependencies currently compile with default fast-tier codegen rather than promoting the VM dispatch loop early.
 2. **Cold build speed & Stage-1 runtime vs `GOALS.md`:**
-   - Stage-0 -> Stage-1 builds all 7 `nanorust` binaries in **5.10 s** cold (target: `<0.4 s` self-host).
-   - Stage-1 -> Stage-2 takes **81.4 s** because Stage-1 binaries are currently built in the default Auto-Tier profile where most compiler passes run at fast-tier codegen; optimizing Auto-Tier hot-function promotion for self-hosted compiler passes and lazy whole-workspace BFS is the main speed lever ahead.
+   - Stage-0 -> Stage-1 builds all 7 `nanorust` binaries in **5.07 s** cold (target: `<0.4 s` self-host).
+   - Stage-1 -> Stage-2 takes **86.8 s** because Stage-1 binaries are currently built in the default Auto-Tier profile where most compiler passes run at fast-tier codegen; optimizing Auto-Tier hot-function promotion for self-hosted compiler passes and lazy whole-workspace BFS is the main speed lever ahead.
 3. **Production multi-crate `-O3` A/B parity:** The `0.085x–0.705x` numbers above are measured on extracted/standalone hot kernels; end-to-end multi-crate production binary runtime A/B benchmarks against LLVM 23 on `djs-core`, `reth-trie`, and `tempo-precompiles` are still ahead once those workspaces link completely.
 4. **Sysroot `.rlib` dependency:** `nanorust` never invokes `rustc` or `cargo`, but its pure-native sysroot exporter currently reads `rust-src` signatures and links against prebuilt `libcore`/`liballoc`/`libstd` `.rlib` archives (with niche-ABI adapters where `libstd`'s internal layout differs from nanorust's layout). Compiling `core`/`alloc`/`std` bodies natively is future work.
-5. **Remaining UI tests (5/560 failing):** `front/bufreader_generic.rs`, `front/vec_temporary_eq.rs`, and 3 legacy `nm -u` net tests (`tcp_connect_host_port.rs`, `tcp_listener_bind_addr.rs`, `unix_listener_bind.rs`) whose assertions still check for `libstd` internal symbols replaced by pure-native libc lowering.
 
 ---
 
@@ -93,8 +94,8 @@ Tracked against the immutable contract in [GOALS.md](GOALS.md):
 - **Foundation (Zero `rustc`, Zero `cargo`, One Unified Mode):** **Done.** `rustc_codegen_nanorust` and all `rustc`/`cargo` fallbacks deleted; pure-native sysroot `.nrx` exporter auto-bootstraps fresh machines; `build.rs` `cargo:rerun-if-changed` / `OUT_DIR` caching and standalone execution verified byte-identical to Cargo.
 - **Self-Hosting Fixed Point:** **Done.** 7/7 binaries pass Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 SHA-256 bit-identical self-hosting and `bootstrap --verify` across `-j 1/2/4`.
 - **Goal 1 — Real-World E2E & Cold Build Speed (In Progress):**
-  - *Next:* Clear the 3 remaining `nanocode_durability_core` refusals to link and run `nanocloud-dst` (19/19) and `nanomanaged-dst` (36/36) with deterministic output parity vs LLVM 23.
-  - *Next:* Clear remaining stdlib/const-eval frontiers on `nc-board`, `--bin nanocode`, `--bin nm`, `--bin nanocloud`, `tempo-precompiles`, and `reth-trie-common`.
+  - **Done:** `nanocloud-dst` (19/19 crates, exact LLVM parity on 100/100 seeds, `T=1 == T=4`) and `nanocode-code-mode-engine --lib` (24 packages, all build scripts native) now pass end-to-end (**8/20** scorecard targets passing; **581/581** supported pure-native UI tests passing).
+  - *Next:* Clear `cc` (unlocks `--bin nanocode`, `tempo-precompiles`, `--bin tempo`, and `reth-evm-ethereum`), `nanocode_log_query` (`nc-board`), `nanocode_image` (`nanomanaged-dst`), `nanocode_tui` (`*-tui`), `nanocode_tls` (`nm`), `zeroize` (`reth-trie-common`), and the `stdlib_iter_fmt` IR builder panic (`--bin nanocloud`).
   - *Next:* Drive cold builds toward `GOALS.md` targets (`<0.4 s` self-host, `<2.5 s` `--bin nanocode` / `tempo-precompiles` / `reth-trie`) via whole-workspace lazy demand-driven BFS and faster Stage-1 Auto-Tier promotion.
 - **Goal 2 — Zig+ Architecture Throughput (In Progress):** Lock-free frontend pool (`2.98x` 4-core), compact fast-tier emitter, native derives, and `0.32 ms` in-place ELF patching are landed; next is wiring function-level dirty-graph patching end-to-end in `nanorust build` and completing native `clap`/`strum`/`alloy_*` derives.
 - **Goal 3 — Beat LLVM 23 `-O3` by `1.8x–2.2x+` (In Progress):** Scalar `keccak_p24` (`0.395x`), 8-way batched Keccak (`0.106x`), AVX-512 IFMA P-256 (`0.085x–0.193x`), and 1024B bytecode VM (`0.420x`) already beat LLVM 23; next is extending whole-program TCO/register pinning and multi-buffer Keccak/RLP/MPT specialization to full `djs-core`, `reth-trie`, and `tempo-precompiles` binaries.
