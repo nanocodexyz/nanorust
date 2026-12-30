@@ -8323,6 +8323,97 @@ impl<'a> Lower<'a> {
             }
         }
 
+        if name == "reduce"
+            && values.len() == 2
+            && let Some(item_ty) = self.iter_item_ty(recv_ty)?
+            && let Some(opt_def) = self.world.prelude_def("Option", true)
+            && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
+            && let Some(none_v) = self.adt_variant_by_name(opt_def, "None")
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.tys.a(ret_ty) == opt_def
+            && self.world.tys.args_of(ret_ty).len() == 1
+            && self.world.tys.arg(ret_ty, 0) == item_ty
+        {
+            let opt_ty = self.world.tys.adt(opt_def, &[item_ty]);
+            let recv_lay = self.lay(recv_ty)?;
+            let iter_addr = if recv_lay.size == 0 {
+                self.slot(1, 1)?
+            } else {
+                let p = self.spill(values[0].0, recv_ty)?;
+                self.place_addr(p, recv_ty, expr)?
+            };
+            let f_ty = values[1].1;
+            let f_lay = self.lay(f_ty)?;
+            let f_val = if f_lay.size == 0 {
+                values[1].0
+            } else {
+                let f_slot = self.slot(f_lay.size, f_lay.align)?;
+                self.store(Place::Mem(f_slot, None), values[1].0, f_ty)?;
+                V::Mem(f_slot)
+            };
+            let acc_lay = self.lay(item_ty)?;
+            let acc_slot = self.slot(acc_lay.size.max(1), acc_lay.align.max(1))?;
+            let dest = self.dest(ret_ty)?;
+            if let Some(first_nv) = self.emit_iter_next(iter_addr, recv_ty, opt_ty, expr)? {
+                let first_some_bb = self.b.create_block();
+                let empty_bb = self.b.create_block();
+                let join = self.b.create_block();
+                if !self.dead() {
+                    let fp = self.spill(first_nv, opt_ty)?;
+                    let is_some = self
+                        .variant_test(fp, opt_ty, some_v)?
+                        .ok_or(Error::Unsupported("Option::Some", expr))?;
+                    self.b.brif(is_some, first_some_bb, &[], empty_bb, &[]);
+                    self.b.switch_to_block(first_some_bb);
+                    let pay_p = self.project_field_any(fp, opt_ty, some_v, 0, expr)?;
+                    let first_item = self.read(pay_p, item_ty)?;
+                    self.store(Place::Mem(acc_slot, None), first_item, item_ty)?;
+                    let hdr = self.b.create_block();
+                    let body = self.b.create_block();
+                    let done_fold = self.b.create_block();
+                    self.b.jump(hdr, &[]);
+                    self.b.switch_to_block(hdr);
+                    if let Some(nv) = self.emit_iter_next(iter_addr, recv_ty, opt_ty, expr)?
+                        && !self.dead()
+                    {
+                        let np = self.spill(nv, opt_ty)?;
+                        let is_some2 = self
+                            .variant_test(np, opt_ty, some_v)?
+                            .ok_or(Error::Unsupported("Option::Some", expr))?;
+                        self.b.brif(is_some2, body, &[], done_fold, &[]);
+                        self.b.switch_to_block(body);
+                        let pay_p2 = self.project_field_any(np, opt_ty, some_v, 0, expr)?;
+                        let item_v = self.read(pay_p2, item_ty)?;
+                        let acc_v = self.read(Place::Mem(acc_slot, None), item_ty)?;
+                        let next_acc =
+                            self.call_callable_val_with_pad(f_val, f_ty, &[(acc_v, item_ty), (item_v, item_ty)], item_ty, None, expr)?;
+                        if !self.dead() {
+                            self.store(Place::Mem(acc_slot, None), next_acc, item_ty)?;
+                            self.b.jump(hdr, &[]);
+                        }
+                    }
+                    self.b.switch_to_block(done_fold);
+                    let final_acc = self.read(Place::Mem(acc_slot, None), item_ty)?;
+                    let some_result = self.construct(ret_ty, some_v, &[final_acc])?;
+                    if let Some(d) = dest {
+                        self.store(d, some_result, ret_ty)?;
+                    }
+                    self.b.jump(join, &[]);
+                    self.b.switch_to_block(empty_bb);
+                    let none_result = self.construct(ret_ty, none_v, &[])?;
+                    if let Some(d) = dest {
+                        self.store(d, none_result, ret_ty)?;
+                    }
+                    self.b.jump(join, &[]);
+                    self.b.switch_to_block(join);
+                    return match dest {
+                        Some(d) => self.read(d, ret_ty).map(Some),
+                        None => Ok(Some(V::Zst)),
+                    };
+                }
+            }
+        }
+
         if name == "for_each"
             && values.len() == 2
             && let Some(opt_def) = self.world.prelude_def("Option", true)

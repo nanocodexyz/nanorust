@@ -203,6 +203,98 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    pub(super) fn ensure_owned_fd_option_niche(&mut self, ty: Ty) -> R<()> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return Ok(());
+        }
+        let def = self.world.tys.a(ty);
+        if self.world.prelude_def("Option", true) != Some(def) {
+            return Ok(());
+        }
+        let args = self.world.tys.args_of(ty);
+        if args.len() != 1 {
+            return Ok(());
+        }
+        let inner_ty = args[0];
+        if !self.is_owned_fd_type(inner_ty) {
+            return Ok(());
+        }
+        let inner_lay = self.lay(inner_ty)?;
+        if inner_lay.size != 4 || inner_lay.align != 4 {
+            return Ok(());
+        }
+        let lay_id = crate::layout::layout(self.world, ty)?;
+        if self.world.layouts[lay_id as usize].size == 4 {
+            return Ok(());
+        }
+        self.world.load_adt(def);
+        let variants = self.world.def_variants[def as usize].clone();
+        if variants.len() != 2 {
+            return Ok(());
+        }
+        let mut none_idx = u32::MAX;
+        let mut some_idx = u32::MAX;
+        for (vi, &vdef) in variants.iter().enumerate() {
+            if self.world.def_fields[vdef as usize].is_empty() {
+                none_idx = vi as u32;
+            } else {
+                some_idx = vi as u32;
+            }
+        }
+        if none_idx == u32::MAX || some_idx == u32::MAX {
+            return Ok(());
+        }
+        let niche_sc = crate::world::Scalar {
+            prim: crate::world::Prim::I32,
+            signed: false,
+            valid_lo: 0,
+            valid_hi: u32::MAX as u128,
+        };
+        let tag_sc = crate::world::Scalar {
+            prim: crate::world::Prim::I32,
+            signed: false,
+            valid_lo: 0,
+            valid_hi: (u32::MAX - 1) as u128,
+        };
+        let mut v_layouts = vec![0u32; 2];
+        for vi in 0..2u32 {
+            let offs = if vi == some_idx { vec![0] } else { Vec::new() };
+            let vl = Layout {
+                size: 4,
+                align: 4,
+                repr: Repr::Memory,
+                offsets: offs,
+                variant: vi,
+                tag: None,
+                variants: Vec::new(),
+                flags: None,
+            };
+            v_layouts[vi as usize] = self.world.layouts.len() as u32;
+            self.world.layouts.push(std::sync::Arc::new(vl));
+        }
+        let fixed = Layout {
+            size: 4,
+            align: 4,
+            repr: Repr::Scalar(niche_sc),
+            offsets: vec![0],
+            variant: NONE,
+            tag: Some((
+                tag_sc,
+                0,
+                crate::world::Encoding::Niche {
+                    untagged: some_idx,
+                    lo: none_idx,
+                    hi: none_idx,
+                    start: u32::MAX as u128,
+                },
+            )),
+            variants: v_layouts,
+            flags: None,
+        };
+        self.world.layouts[lay_id as usize] = std::sync::Arc::new(fixed);
+        Ok(())
+    }
+
     pub(super) fn ensure_result_niche_for_socket_addr(&mut self, result_ty: Ty, ok_v: u32, err_v: u32) -> R<()> {
         let t_ty = self.world.tys.arg(result_ty, 0);
         if self.world.tys.kind(t_ty) != K::Adt {
@@ -324,7 +416,9 @@ impl<'a> Lower<'a> {
         let Some(&off) = lay.offsets.get(idx) else {
             return Ok(None);
         };
-        Ok(Some((off, ftys[idx])))
+        let fty = ftys[idx];
+        self.ensure_owned_fd_option_niche(fty)?;
+        Ok(Some((off, fty)))
     }
 
     pub(super) fn emit_rwlock_new(&mut self, ret_ty: Ty, rw: &RwLockOffsets, data: V) -> R<V> {
@@ -8224,6 +8318,8 @@ impl<'a> Lower<'a> {
             "ln" | "log2"
                 | "exp"
                 | "sin"
+                | "cos"
+                | "tan"
                 | "sqrt"
                 | "round"
                 | "floor"
@@ -8262,7 +8358,10 @@ impl<'a> Lower<'a> {
                     self.scalar(values[0].0, recv_ty)?
                 };
                 if values.len() == 1
-                    && matches!(name.as_str(), "ln" | "log2" | "exp" | "sin" | "sqrt" | "round" | "floor" | "ceil")
+                    && matches!(
+                        name.as_str(),
+                        "ln" | "log2" | "exp" | "sin" | "cos" | "tan" | "sqrt" | "round" | "floor" | "ceil"
+                    )
                     && ret_ty == f_ty
                 {
                     let cname = match (name.as_str(), is_f32) {
@@ -8274,6 +8373,10 @@ impl<'a> Lower<'a> {
                         ("exp", true) => "expf",
                         ("sin", false) => "sin",
                         ("sin", true) => "sinf",
+                        ("cos", false) => "cos",
+                        ("cos", true) => "cosf",
+                        ("tan", false) => "tan",
+                        ("tan", true) => "tanf",
                         ("sqrt", false) => "sqrt",
                         ("sqrt", true) => "sqrtf",
                         ("round", false) => "round",
@@ -11456,6 +11559,40 @@ impl<'a> Lower<'a> {
                     "try_update" if values.len() == 4 => {
                         return self.lower_atomic_try_update(addr, elem_ty, ir_ty, values, ret_ty, expr);
                     }
+                    "update" if values.len() == 4 && ret_ty == elem_ty => {
+                        let Some((env, cb_ty)) = self.std_callback(values[3], expr)? else {
+                            return Ok(None);
+                        };
+                        let drop_env = self.needs_drop(values[3].1)?;
+                        if drop_env {
+                            self.temps.push(super::Owned::Temp { addr: env, ty: cb_ty });
+                        }
+                        let retry = self.b.create_block();
+                        let current = self.b.append_block_param(retry, ir_ty);
+                        let success = self.b.create_block();
+                        let first = self.b.atomic_load(ir_ty, AtomicOrdering::SeqCst, addr);
+                        self.b.jump(retry, &[first]);
+                        self.b.switch_to_block(retry);
+                        let proposed = self.call_callable_val(V::Mem(env), cb_ty, &[(V::Scalar(current), elem_ty)], elem_ty, expr)?;
+                        if self.dead() {
+                            if drop_env {
+                                self.release_held(&[env]);
+                            }
+                            return Ok(Some(V::Zst));
+                        }
+                        let new = self.scalar(proposed, elem_ty)?;
+                        let (prev, matched) = self
+                            .b
+                            .atomic_cas(AtomicOrdering::SeqCst, AtomicOrdering::SeqCst, addr, current, new);
+                        self.b.brif(matched, success, &[], retry, &[prev]);
+                        self.b.switch_to_block(success);
+                        if drop_env {
+                            self.release_held(&[env]);
+                            let pad = self.cleanup_pad()?;
+                            self.drop_glue(env, cb_ty, pad)?;
+                        }
+                        return Ok(Some(V::Scalar(current)));
+                    }
                     "compare_exchange" | "compare_exchange_weak"
                         if values.len() == 5 && values[1].1 == elem_ty && values[2].1 == elem_ty =>
                     {
@@ -12461,6 +12598,74 @@ impl<'a> Lower<'a> {
                     }
                     "extend" if values.len() == 2 && ret_ty == Tys::UNIT => {
                         return self.try_lower_hash_extend(values, &hs, false, expr);
+                    }
+                    "retain" if values.len() == 2 && ret_ty == Tys::UNIT => {
+                        let ctrl = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, hs.ctrl_off as i32);
+                        let mask = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hs.mask_off as i32);
+                        let zero64 = self.b.iconst(Type::I64, 0);
+                        let one64 = self.b.iconst(Type::I64, 1);
+                        let n = self.b.binary(BinaryOp::Iadd, mask, one64);
+                        let f_ty = values[1].1;
+                        let f_lay = self.lay(f_ty)?;
+                        let f_val = if f_lay.size == 0 {
+                            values[1].0
+                        } else {
+                            let fs = self.slot(f_lay.size, f_lay.align)?;
+                            self.store(Place::Mem(fs, None), values[1].0, f_ty)?;
+                            V::Mem(fs)
+                        };
+                        let k_ref_ty = self.world.tys.reference(hs.k_ty, false);
+                        let idx_var = self.b.declare_var(Type::I64);
+                        self.b.def_var(idx_var, zero64);
+                        let hdr = self.b.create_block();
+                        let body = self.b.create_block();
+                        let full_bb = self.b.create_block();
+                        let keep_bb = self.b.create_block();
+                        let rm_bb = self.b.create_block();
+                        let step = self.b.create_block();
+                        let done_bb = self.b.create_block();
+                        self.b.jump(hdr, &[]);
+                        self.b.switch_to_block(hdr);
+                        let i = self.b.use_var(idx_var);
+                        let more = self.b.icmp(IntCC::Ult, i, n);
+                        self.b.brif(more, body, &[], done_bb, &[]);
+                        self.b.switch_to_block(body);
+                        let i_p = self.b.cast(CastOp::Bitcast, Type::Ptr, i);
+                        let tp = self.b.binary(BinaryOp::Iadd, ctrl, i_p);
+                        let tag = self.b.load(Type::I8, MemFlags::aligned(1), tp, 0);
+                        let zero8 = self.b.iconst(Type::I8, 0);
+                        let is_full = self.b.icmp(IntCC::Sge, tag, zero8);
+                        self.b.brif(is_full, full_bb, &[], step, &[]);
+                        self.b.switch_to_block(full_bb);
+                        let bptr = self.emit_bucket_ptr(ctrl, i, hs.kv_size);
+                        let k_ptr = self.ptr_add(bptr, hs.k_off);
+                        let hit = self.call_callable_val(f_val, f_ty, &[(V::Scalar(k_ptr), k_ref_ty)], Tys::BOOL, expr)?;
+                        if !self.dead() {
+                            let hit_s = self.scalar(hit, Tys::BOOL)?;
+                            self.b.brif(hit_s, keep_bb, &[], rm_bb, &[]);
+                            self.b.switch_to_block(keep_bb);
+                            self.b.jump(step, &[]);
+                            self.b.switch_to_block(rm_bb);
+                            let del_tag = self.b.iconst(Type::I8, 0x80);
+                            self.emit_set_ctrl(ctrl, mask, i, del_tag);
+                            if self.needs_drop(hs.k_ty)? {
+                                let pad = self.cleanup_pad()?;
+                                self.drop_glue(k_ptr, hs.k_ty, pad)?;
+                            }
+                            if !self.dead() {
+                                let items = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hs.items_off as i32);
+                                let next_items = self.b.binary(BinaryOp::Isub, items, one64);
+                                self.b.store(MemFlags::aligned(8), next_items, map_ptr, hs.items_off as i32);
+                                self.b.jump(step, &[]);
+                            }
+                        }
+                        self.b.switch_to_block(step);
+                        let cur_i = self.b.use_var(idx_var);
+                        let next_i = self.b.binary(BinaryOp::Iadd, cur_i, one64);
+                        self.b.def_var(idx_var, next_i);
+                        self.b.jump(hdr, &[]);
+                        self.b.switch_to_block(done_bb);
+                        return Ok(Some(V::Zst));
                     }
                     _ => {}
                 }

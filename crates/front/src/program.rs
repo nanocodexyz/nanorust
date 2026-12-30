@@ -8409,11 +8409,13 @@ fn store_async_meta_nrx(world: &mut World) {
             .chain(meta.extra_slots.iter().map(|&(_, t)| t))
             .chain(std::iter::once(meta.output_ty));
         for ty in all_tys {
-            if world.tys.kind(ty) == K::Closure && !world.tys.has_param(ty) && !closure_layouts.contains_key(&ty) {
-                if let Ok(lid) = crate::layout::layout(world, ty) {
-                    let lay = &world.layouts[lid as usize];
-                    closure_layouts.insert(ty, (lay.size, lay.align));
-                }
+            if world.tys.kind(ty) == K::Closure
+                && !world.tys.has_param(ty)
+                && !closure_layouts.contains_key(&ty)
+                && let Ok(lid) = crate::layout::layout(world, ty)
+            {
+                let lay = &world.layouts[lid as usize];
+                closure_layouts.insert(ty, (lay.size, lay.align));
             }
         }
     }

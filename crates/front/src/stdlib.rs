@@ -9819,6 +9819,7 @@ impl<'a> Lower<'a> {
             let cargs = self.node_args(callee);
             if !cargs.is_none() && self.world.tys.args_of(cargs).len() == 1 {
                 let t = self.world.tys.arg(cargs, 0);
+                self.ensure_owned_fd_option_niche(t)?;
                 let lay = self.lay(t)?;
                 let v = if path.ends_with("size_of") { lay.size } else { lay.align as u64 };
                 return Ok(Some(V::Scalar(self.b.iconst(Type::I64, v as u128))));
@@ -10363,6 +10364,8 @@ impl<'a> Lower<'a> {
                     | "strip_suffix"
                     | "trim_start_matches"
                     | "trim_end_matches"
+                    | "trim_left_matches"
+                    | "trim_right_matches"
                     | "lines"
                     | "split_once"
                     | "to_string"
@@ -10598,6 +10601,7 @@ impl<'a> Lower<'a> {
                     | "fetch_max"
                     | "compare_exchange"
                     | "compare_exchange_weak"
+                    | "update"
                     | "build_hasher"
                     | "len"
                     | "is_empty"
@@ -19211,6 +19215,60 @@ impl<'a> Lower<'a> {
             let ord = self.b.select(is_lt, less, ord0);
             return self.construct(ret_ty, some_v, &[V::Scalar(ord)]).map(Some);
         }
+        if name == "partial_cmp"
+            && values.len() == 2
+            && rk.is_ref()
+            && values[1].1 == recv_ty
+            && {
+                let ik = self.world.tys.kind(self.world.tys.inner(recv_ty));
+                matches!(ik, K::F32 | K::F64)
+            }
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
+            && let Some(some_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "Some")
+            && let Some(none_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "None")
+        {
+            let f_ty = self.world.tys.inner(recv_ty);
+            let is_f32 = self.world.tys.kind(f_ty) == K::F32;
+            let ir_f = if is_f32 { Type::F32 } else { Type::F64 };
+            let al = if is_f32 { 4u32 } else { 8 };
+            let lp = self.scalar(values[0].0, recv_ty)?;
+            let rp = self.scalar(values[1].0, values[1].1)?;
+            let lv = self.b.load(ir_f, MemFlags::aligned(al), lp, 0);
+            let rv = self.b.load(ir_f, MemFlags::aligned(al), rp, 0);
+            let is_lt = self.b.fcmp(FloatCC::Olt, lv, rv);
+            let is_gt = self.b.fcmp(FloatCC::Ogt, lv, rv);
+            let is_eq = self.b.fcmp(FloatCC::Oeq, lv, rv);
+            let ordered = self.b.binary(BinaryOp::Bor, is_lt, is_gt);
+            let ordered = self.b.binary(BinaryOp::Bor, ordered, is_eq);
+            let some_bb = self.b.create_block();
+            let none_bb = self.b.create_block();
+            let join = self.b.create_block();
+            let dest = self.dest(ret_ty)?;
+            self.b.brif(ordered, some_bb, &[], none_bb, &[]);
+            self.b.switch_to_block(some_bb);
+            let less = self.b.iconst(Type::I8, (-1i8 as u8) as u128);
+            let eq_val = self.b.iconst(Type::I8, 0);
+            let greater = self.b.iconst(Type::I8, 1);
+            let o0 = self.b.select(is_gt, greater, eq_val);
+            let o1 = self.b.select(is_lt, less, o0);
+            let sv = self.construct(ret_ty, some_v, &[V::Scalar(o1)])?;
+            if let Some(d) = dest {
+                self.store(d, sv, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+            self.b.switch_to_block(none_bb);
+            let nv = self.construct(ret_ty, none_v, &[])?;
+            if let Some(d) = dest {
+                self.store(d, nv, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+            self.b.switch_to_block(join);
+            return match dest {
+                Some(d) => self.read(d, ret_ty).map(Some),
+                None => Ok(Some(V::Zst)),
+            };
+        }
         if name == "insert"
             && values.len() == 3
             && rk == K::RefMut
@@ -21911,7 +21969,10 @@ impl<'a> Lower<'a> {
         }
 
         if values.len() == 2
-            && matches!(name.as_str(), "trim_start_matches" | "trim_end_matches" | "trim_matches")
+            && matches!(
+                name.as_str(),
+                "trim_start_matches" | "trim_end_matches" | "trim_matches" | "trim_left_matches" | "trim_right_matches"
+            )
             && rk.is_ref()
             && self.world.tys.inner(recv_ty) == Tys::STR
             && self.world.tys.kind(ret_ty).is_ref()
@@ -21919,8 +21980,8 @@ impl<'a> Lower<'a> {
             && let Some(pat) = self.classify_str_pattern(values[1], expr)?
         {
             let (hptr, hlen) = self.pair(values[0].0, recv_ty)?;
-            let do_start = matches!(name.as_str(), "trim_start_matches" | "trim_matches");
-            let do_end = matches!(name.as_str(), "trim_end_matches" | "trim_matches");
+            let do_start = matches!(name.as_str(), "trim_start_matches" | "trim_matches" | "trim_left_matches");
+            let do_end = matches!(name.as_str(), "trim_end_matches" | "trim_matches" | "trim_right_matches");
             let ptr_var = self.b.declare_var(Type::Ptr);
             let len_var = self.b.declare_var(Type::I64);
             self.b.def_var(ptr_var, hptr);
@@ -23211,6 +23272,7 @@ impl<'a> Lower<'a> {
             if self.world.tys.kind(inner) == K::Adt {
                 let adt = self.world.tys.a(inner);
                 if Some(adt) == opt_def && self.world.tys.args_of(inner).len() == 1 {
+                    self.ensure_owned_fd_option_niche(inner)?;
                     let t_ty = self.world.tys.arg(inner, 0);
                     let addr = self.scalar(values[0].0, recv_ty)?;
                     let place = Place::Mem(addr, None);
@@ -23905,6 +23967,7 @@ impl<'a> Lower<'a> {
         }
         let adt = self.world.tys.a(recv_ty);
         if Some(adt) == opt_def && self.world.tys.args_of(recv_ty).len() == 1 {
+            self.ensure_owned_fd_option_niche(recv_ty)?;
             let t_ty = self.world.tys.arg(recv_ty, 0);
             let some_v = self
                 .adt_variant_by_name(adt, "Some")
@@ -30461,6 +30524,7 @@ impl<'a> Lower<'a> {
             return self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, " }", ret_ty).map(Some);
         }
         if sk == K::Adt && Some(self.world.tys.a(self_ty)) == opt_def && self.world.tys.args_of(self_ty).len() == 1 {
+            self.ensure_owned_fd_option_niche(self_ty)?;
             let elem_ty = self.world.tys.arg(self_ty, 0);
             if matches!(self.world.tys.kind(elem_ty), K::Slice | K::Str | K::Dyn) {
                 return Ok(None);
