@@ -169,7 +169,7 @@ pub(crate) fn flags_is_zero_fill(flags: u32) -> bool {
 }
 
 pub(crate) fn segment_section_flags(object: &Object, name: &str, kind: SectionKind) -> Result<(String, String, u32), ObjectError> {
-    if name.contains(',') {
+    if name.contains(',') && !name.starts_with('.') {
         let mut parts = name.split(',');
         let segment = parts.next().unwrap_or("").trim();
         let section = parts.next().unwrap_or("").trim();

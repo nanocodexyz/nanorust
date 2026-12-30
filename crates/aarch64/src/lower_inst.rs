@@ -4876,7 +4876,9 @@ impl Lower<'_> {
             Kernel::U256Shr | Kernel::U256Sar => {
                 self.kernel_shift_right(kernel == Kernel::U256Sar, limbs(&results, 0), a, operands[KERNEL_LIMBS])
             }
-            Kernel::U256DivRem => unreachable!("kernel {kernel} is lowered to a call"),
+            Kernel::U256DivRem | Kernel::U256AddMod | Kernel::U256MulMod | Kernel::U256Exp => {
+                unreachable!("kernel {kernel} is lowered to a call")
+            }
         }
         Ok(())
     }

@@ -432,6 +432,7 @@ impl Builder {
         self.push_u32(S::DefGenerics, NONE);
         self.push_u32(S::DefType, NONE);
         self.push_u32(S::DefExtra, NONE);
+        self.push_u32(S::DefKernel, NONE);
         self.push_u32(S::DefSpanFile, NONE);
         self.push_u32(S::DefSpanLo, 0);
         self.push_u32(S::DefSpanHi, 0);

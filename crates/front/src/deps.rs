@@ -4,7 +4,7 @@ use nanorust_export::Record;
 use nanorust_export::schema::{self, TAG_CONST, TAG_REGION, TAG_TY, untag};
 use nanorust_export::section::S;
 use nanorust_index::IndexVec;
-use nanorust_ir::{FastMap, FastSet};
+use nanorust_ir::{FastMap, FastSet, Kernel};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -126,6 +126,7 @@ pub struct ExtImplInfo {
     pub trait_def: Option<u32>,
     pub trait_args: Vec<Ty>,
     pub methods: Vec<ExtImplMethod>,
+    pub consts: Vec<(String, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1109,19 +1110,24 @@ impl World {
                 Vec::new()
             };
             let mut methods = Vec::new();
+            let mut consts = Vec::new();
             let assoc_list = rec.u32(S::ImplAssoc, row);
             if assoc_list != NONE {
                 for item in rec.list(assoc_list) {
                     let item = item as usize;
-                    if rec.u8(S::AssocKind, item) != schema::ASSOC_FN {
-                        continue;
-                    }
-                    let mname = rec.str(rec.u32(S::AssocName, item)).to_string();
-                    let fn_row = rec.u32(S::AssocDef, item);
-                    let has_self = rec.u8(S::AssocFlags, item) & schema::ASSOC_HAS_SELF != 0;
-                    let span = rec.def_span(fn_row).map(|(f, lo, hi)| (f.to_string(), lo, hi));
-                    if let Some(fn_def) = self.def_for_hash(rec.def_hash(fn_row)) {
-                        methods.push((mname, fn_def, has_self, span));
+                    let assoc_kind = rec.u8(S::AssocKind, item);
+                    let name = rec.str(rec.u32(S::AssocName, item)).to_string();
+                    let def_row = rec.u32(S::AssocDef, item);
+                    if assoc_kind == schema::ASSOC_FN {
+                        let has_self = rec.u8(S::AssocFlags, item) & schema::ASSOC_HAS_SELF != 0;
+                        let span = rec.def_span(def_row).map(|(f, lo, hi)| (f.to_string(), lo, hi));
+                        if let Some(fn_def) = self.def_for_hash(rec.def_hash(def_row)) {
+                            methods.push((name, fn_def, has_self, span));
+                        }
+                    } else if assoc_kind == schema::ASSOC_CONST
+                        && let Some(cdef) = self.def_for_hash(rec.def_hash(def_row))
+                    {
+                        consts.push((name, cdef));
                     }
                 }
             }
@@ -1131,6 +1137,7 @@ impl World {
                 trait_def,
                 trait_args,
                 methods,
+                consts,
             });
         }
         out
@@ -1382,6 +1389,9 @@ impl World {
         self.ext.def_of_hash.insert(hash, def);
         self.ext.def_src.insert(def, (rec_id, row));
         self.def_hash.insert(def, hash);
+        if let Some(kernel) = Kernel::from_export_code(rec.def_kernel(row)) {
+            Arc::make_mut(&mut self.kernel_defs).insert(def, kernel);
+        }
         self.def_params[def as usize] = generics_count(&rec, rec.def_generics(row));
         if kind == DefKind::Opaque {
             self.tys.opaque_defs.insert(def);
@@ -1402,6 +1412,9 @@ impl World {
         let def = self.add_def(kind, name, NONE, NONE);
         self.ext.def_of_hash.insert(hash, def);
         self.def_hash.insert(def, hash);
+        if let Some(kernel) = Kernel::from_export_code(rec.def_kernel(row)) {
+            Arc::make_mut(&mut self.kernel_defs).insert(def, kernel);
+        }
         Some(def)
     }
 

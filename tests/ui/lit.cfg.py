@@ -1,5 +1,6 @@
 from pathlib import Path
 from shlex import quote
+import platform
 import sys
 
 from lit.formats import ShTest
@@ -7,6 +8,11 @@ from lit.formats import ShTest
 config.name = "nanorust-ui"
 if sys.platform == "darwin":
     config.available_features.add("darwin")
+machine = platform.machine().lower()
+if machine in ("arm64", "aarch64"):
+    config.available_features.add("aarch64")
+elif machine in ("x86_64", "amd64"):
+    config.available_features.add("x86_64")
 config.test_format = ShTest()
 config.suffixes = [".rs", ".nir"]
 config.excludes = ["Inputs"]

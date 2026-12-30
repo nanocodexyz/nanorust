@@ -7,7 +7,8 @@ use crate::{Error, R, unsupported};
 use nanorust_index::DenseBitSet;
 use nanorust_ir::{
     AbiParam, BinaryOp, Block, CastOp, Data, DataInit, FastMap, FastSet, FloatCC, FuncId, FunctionBuilder, FunctionBuilderScratch, IntCC,
-    Linkage, MemFlags, Module, OverflowOp, ParamKind, Reloc, Signature, StackSlot, SymbolRef, Type, UnaryOp, Value, Variable, Visibility,
+    Kernel, Linkage, MemFlags, Module, OverflowOp, ParamKind, Reloc, Signature, StackSlot, SymbolRef, Type, UnaryOp, Value, Variable,
+    Visibility,
 };
 use nanorust_syntax::{N, T};
 
@@ -4147,8 +4148,7 @@ impl<'a> Lower<'a> {
         self.b.brif(ok, good, &[], bad, &[]);
         self.b.switch_to_block(bad);
         self.b.set_cold(bad);
-        let location = self.location(expr)?;
-        self.panic_call("panic_bounds_check", &[end, len, location])?;
+        self.panic_bounds_check_call(end, len, expr)?;
         self.b.switch_to_block(good);
         let new_len = self.b.binary(BinaryOp::Isub, end, start);
         let lay = self.lay(elem)?;
@@ -4356,8 +4356,7 @@ impl<'a> Lower<'a> {
                     self.b.brif(ok, good, &[], bad, &[]);
                     self.b.switch_to_block(bad);
                     self.b.set_cold(bad);
-                    let location = self.location(expr)?;
-                    self.panic_call("panic_bounds_check", &[idx, len, location])?;
+                    self.panic_bounds_check_call(idx, len, expr)?;
                     self.b.switch_to_block(good);
                     let lay = self.lay(elem)?;
                     if lay.size == 0 {
@@ -4444,8 +4443,7 @@ impl<'a> Lower<'a> {
                 self.b.brif(ok, good, &[], bad, &[]);
                 self.b.switch_to_block(bad);
                 self.b.set_cold(bad);
-                let location = self.location(expr)?;
-                self.panic_call("panic_bounds_check", &[index, len, location])?;
+                self.panic_bounds_check_call(index, len, expr)?;
                 self.b.switch_to_block(good);
                 let lay = self.lay(elem)?;
                 if lay.size == 0 {
@@ -8627,6 +8625,19 @@ impl<'a> Lower<'a> {
         Ok(id)
     }
 
+    fn panic_bounds_check_call(&mut self, idx: Value, len: Value, expr: u32) -> R<()> {
+        let wants_location = self
+            .world
+            .lang_fn_symbol("panic_bounds_check")
+            .is_none_or(|(_, sig)| sig.param_types().len() >= 3);
+        let location = if wants_location { Some(self.location(expr)?) } else { None };
+        let mut args = vec![idx, len];
+        if let Some(location) = location {
+            args.push(location);
+        }
+        self.panic_call("panic_bounds_check", &args)
+    }
+
     fn panic_call(&mut self, name: &str, args: &[Value]) -> R<()> {
         let types: Vec<Type> = args.iter().map(|arg| self.b.body.value_type(*arg)).collect();
         let func = self.import(name, &types)?;
@@ -9420,6 +9431,105 @@ impl<'a> Lower<'a> {
         Ok(V::Scalar(result))
     }
 
+    fn kernel_parts(&mut self, ty: Ty, out: &mut Vec<Type>) -> bool {
+        let ty = self.world.normalize_deep(ty);
+        match self.world.tys.kind(ty) {
+            K::Array => {
+                let inner = self.world.tys.inner(ty);
+                if self.world.tys.kind(inner) != K::U64 {
+                    return false;
+                }
+                let len = self.world.tys.b(ty);
+                if len > 64 {
+                    return false;
+                }
+                for _ in 0..len {
+                    out.push(Type::I64);
+                }
+                true
+            }
+            K::U64 | K::Usize => {
+                out.push(Type::I64);
+                true
+            }
+            K::Bool => {
+                out.push(Type::I8);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_kernel_call(&mut self, kernel: Kernel, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        if !cfg!(target_arch = "aarch64") {
+            return Ok(None);
+        }
+        let info = kernel.info();
+        let mut operands_ty = Vec::new();
+        for (_, ty) in values {
+            if !self.kernel_parts(*ty, &mut operands_ty) {
+                return Ok(None);
+            }
+        }
+        if operands_ty != info.operands {
+            return Ok(None);
+        }
+        let mut results_ty = Vec::new();
+        if !self.kernel_parts(ret_ty, &mut results_ty) || results_ty != info.results {
+            return Ok(None);
+        }
+        let mut operands = Vec::with_capacity(operands_ty.len());
+        for (value, ty) in values {
+            let ty = self.world.normalize_deep(*ty);
+            match self.world.tys.kind(ty) {
+                K::Array => {
+                    let addr = match value {
+                        V::Mem(addr) => *addr,
+                        other => match self.spill(*other, ty)? {
+                            Place::Mem(addr, _) => addr,
+                            _ => return Ok(None),
+                        },
+                    };
+                    let len = self.world.tys.b(ty);
+                    for index in 0..len {
+                        operands.push(self.b.load(Type::I64, MemFlags::aligned(8), addr, (index * 8) as i32));
+                    }
+                }
+                K::U64 | K::Usize => {
+                    let value = self.scalar(*value, ty)?;
+                    let value = if self.b.body.value_type(value) == Type::I64 {
+                        value
+                    } else {
+                        self.b.cast(CastOp::Zext, Type::I64, value)
+                    };
+                    operands.push(value);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let results = self.b.kernel(kernel, &operands);
+        let ret_ty = self.world.normalize_deep(ret_ty);
+        let value = match self.world.tys.kind(ret_ty) {
+            K::Array => {
+                let len = self.world.tys.b(ret_ty) as usize;
+                let (size, align, _) = self.lay_basic(ret_ty)?;
+                let addr = self.slot(size, align)?;
+                for (index, result) in results.iter().enumerate().take(len) {
+                    self.b.store(MemFlags::aligned(8), *result, addr, (index * 8) as i32);
+                }
+                V::Mem(addr)
+            }
+            K::Bool | K::U64 | K::Usize => {
+                if results.len() != 1 {
+                    return unsupported("kernel result count", expr);
+                }
+                V::Scalar(results[0])
+            }
+            _ => return unsupported("kernel result", expr),
+        };
+        Ok(Some(value))
+    }
+
     fn call_args(&mut self, abi: &FnAbi, arg_values: &[(V, Ty)], ret_ty: Ty) -> R<V> {
         let pad = if abi.can_unwind { self.cleanup_pad()? } else { None };
         self.call_args_with_pad(abi, arg_values, ret_ty, pad)
@@ -9697,6 +9807,11 @@ impl<'a> Lower<'a> {
                     Some(v) => v,
                     None => &vbuf[..vlen],
                 };
+                if let Some(kernel) = self.world.kernel_defs.get(&def).copied()
+                    && let Some(value) = self.lower_kernel_call(kernel, values, ty, expr)?
+                {
+                    return Ok(value);
+                }
                 if let Some(value) = self.try_lower_dyn_method_call(def, args, values, ty, expr)? {
                     return Ok(value);
                 }
@@ -20364,9 +20479,14 @@ impl<'a> Lower<'a> {
                 | "to_be"
                 | "wrapping_shl"
                 | "wrapping_shr"
+                | "unbounded_shl"
+                | "unbounded_shr"
                 | "wrapping_add"
                 | "wrapping_sub"
                 | "wrapping_mul"
+                | "unchecked_add"
+                | "unchecked_sub"
+                | "unchecked_mul"
                 | "saturating_add"
                 | "saturating_sub"
                 | "min"
@@ -20632,12 +20752,47 @@ impl<'a> Lower<'a> {
                         return Ok(Some(V::Scalar(self.b.binary(bop, a, shift))));
                     }
                 }
+                if values.len() == 2 && matches!(name.as_str(), "unbounded_shl" | "unbounded_shr") {
+                    let rk = self.world.tys.kind(values[0].1);
+                    let dk = self.world.tys.kind(ret_ty);
+                    let sk = self.world.tys.kind(values[1].1);
+                    if rk.is_int() && dk == rk && sk == K::U32 {
+                        let a = self.scalar(values[0].0, values[0].1)?;
+                        let s = self.scalar(values[1].0, values[1].1)?;
+                        let ir = self.b.body.value_type(a);
+                        let bits = (ir.bytes() * 8) as u128;
+                        let limit = self.b.iconst(Type::I32, bits);
+                        let in_range = self.b.icmp(IntCC::Ult, s, limit);
+                        let mask = self.b.iconst(Type::I32, bits - 1);
+                        let masked = self.b.binary(BinaryOp::Band, s, mask);
+                        let shift = match ir {
+                            Type::I8 | Type::I16 => self.b.cast(CastOp::Trunc, ir, masked),
+                            Type::I32 => masked,
+                            _ => self.b.cast(CastOp::Zext, ir, masked),
+                        };
+                        let bop = if name == "unbounded_shl" {
+                            BinaryOp::Ishl
+                        } else if rk.is_signed() {
+                            BinaryOp::Sshr
+                        } else {
+                            BinaryOp::Ushr
+                        };
+                        let shifted = self.b.binary(bop, a, shift);
+                        let fallback = if name == "unbounded_shr" && rk.is_signed() {
+                            let amount = self.b.iconst(ir, bits - 1);
+                            self.b.binary(BinaryOp::Sshr, a, amount)
+                        } else {
+                            self.b.iconst(ir, 0)
+                        };
+                        return Ok(Some(V::Scalar(self.b.select(in_range, shifted, fallback))));
+                    }
+                }
             }
         }
         let op_kind = match name.as_str() {
-            "wrapping_add" => 0u8,
-            "wrapping_sub" => 1u8,
-            "wrapping_mul" => 2u8,
+            "wrapping_add" | "unchecked_add" => 0u8,
+            "wrapping_sub" | "unchecked_sub" => 1u8,
+            "wrapping_mul" | "unchecked_mul" => 2u8,
             "saturating_add" => 3u8,
             "saturating_sub" => 4u8,
             "min" => 5u8,

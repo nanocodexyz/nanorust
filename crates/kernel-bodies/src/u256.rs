@@ -463,3 +463,231 @@ fn div_3x2(e: &mut Emit, u2: Value, u1: Value, u0: Value, high: Value, low: Valu
     });
     (fixed[0], fixed[1], fixed[2])
 }
+
+pub fn addmod(builder: &mut FunctionBuilder) {
+    let mut e = Emit { b: builder };
+    let entry = e.b.entry_block();
+    let params = e.b.block_params(entry).to_vec();
+    let a = limbs(&params[..LIMBS]);
+    let b = limbs(&params[LIMBS..2 * LIMBS]);
+    let m = limbs(&params[2 * LIMBS..3 * LIMBS]);
+    let done = e.b.create_block();
+    let outputs: Vec<Value> = (0..LIMBS).map(|_| e.b.append_block_param(done, Type::I64)).collect();
+    let zero = e.word(0);
+    let nonzero = e.b.create_block();
+    let zero_mod = e.b.create_block();
+    let is_zero = e.kernel(Kernel::U256IsZero, &m)[0];
+    e.b.brif(is_zero, zero_mod, &[], nonzero, &[]);
+    e.b.set_cold(zero_mod);
+    e.b.switch_to_block(zero_mod);
+    e.b.jump(done, &[zero; LIMBS]);
+    e.b.switch_to_block(nonzero);
+    let a_less = e.kernel(Kernel::U256Lt, &[a.as_slice(), m.as_slice()].concat())[0];
+    let b_less = e.kernel(Kernel::U256Lt, &[b.as_slice(), m.as_slice()].concat())[0];
+    let both = e.both(a_less, b_less);
+    let reduced = e.b.create_block();
+    let reduce = e.b.create_block();
+    e.b.brif(both, reduced, &[], reduce, &[]);
+    e.b.switch_to_block(reduced);
+    let direct = add_mod(&mut e, a, b, m);
+    e.b.jump(done, &direct);
+    e.b.switch_to_block(reduce);
+    let qa = e.kernel(Kernel::U256DivRem, &[a.as_slice(), m.as_slice()].concat());
+    let qb = e.kernel(Kernel::U256DivRem, &[b.as_slice(), m.as_slice()].concat());
+    let ra = limbs(&qa[LIMBS..2 * LIMBS]);
+    let rb = limbs(&qb[LIMBS..2 * LIMBS]);
+    let result = add_mod(&mut e, ra, rb, m);
+    e.b.jump(done, &result);
+    e.b.switch_to_block(done);
+    e.b.ret(&outputs);
+}
+
+pub fn mulmod(builder: &mut FunctionBuilder) {
+    let mut e = Emit { b: builder };
+    let entry = e.b.entry_block();
+    let params = e.b.block_params(entry).to_vec();
+    let a = limbs(&params[..LIMBS]);
+    let b = limbs(&params[LIMBS..2 * LIMBS]);
+    let m = limbs(&params[2 * LIMBS..3 * LIMBS]);
+    let done = e.b.create_block();
+    let outputs: Vec<Value> = (0..LIMBS).map(|_| e.b.append_block_param(done, Type::I64)).collect();
+    let zero = e.word(0);
+    let nonzero = e.b.create_block();
+    let zero_mod = e.b.create_block();
+    let is_zero = e.kernel(Kernel::U256IsZero, &m)[0];
+    e.b.brif(is_zero, zero_mod, &[], nonzero, &[]);
+    e.b.set_cold(zero_mod);
+    e.b.switch_to_block(zero_mod);
+    e.b.jump(done, &[zero; LIMBS]);
+
+    e.b.switch_to_block(nonzero);
+    let qa = e.kernel(Kernel::U256DivRem, &[a.as_slice(), m.as_slice()].concat());
+    let qb = e.kernel(Kernel::U256DivRem, &[b.as_slice(), m.as_slice()].concat());
+    let x0 = limbs(&qa[LIMBS..2 * LIMBS]);
+    let y0 = limbs(&qb[LIMBS..2 * LIMBS]);
+    let acc: Vec<Variable> = (0..LIMBS).map(|_| e.b.declare_var(Type::I64)).collect();
+    let x: Vec<Variable> = (0..LIMBS).map(|_| e.b.declare_var(Type::I64)).collect();
+    let y: Vec<Variable> = (0..LIMBS).map(|_| e.b.declare_var(Type::I64)).collect();
+    let count = e.b.declare_var(Type::I64);
+    for index in 0..LIMBS {
+        e.b.def_var(acc[index], zero);
+        e.b.def_var(x[index], x0[index]);
+        e.b.def_var(y[index], y0[index]);
+    }
+    let limit = e.word(256);
+    e.b.def_var(count, limit);
+    let loop_block = e.b.create_block();
+    let body = e.b.create_block();
+    let finish = e.b.create_block();
+    e.b.jump(loop_block, &[]);
+
+    e.b.switch_to_block(loop_block);
+    let count_now = e.b.use_var(count);
+    let active = e.is_nonzero(count_now);
+    e.b.brif(active, body, &[], finish, &[]);
+    e.b.switch_to_block(finish);
+    let result: Vec<Value> = acc.iter().map(|var| e.b.use_var(*var)).collect();
+    e.b.jump(done, &result);
+
+    e.b.switch_to_block(body);
+    let xv = limbs(&x.iter().map(|var| e.b.use_var(*var)).collect::<Vec<_>>());
+    let yv = limbs(&y.iter().map(|var| e.b.use_var(*var)).collect::<Vec<_>>());
+    let av = limbs(&acc.iter().map(|var| e.b.use_var(*var)).collect::<Vec<_>>());
+    let one = e.word(1);
+    let bit = e.and(yv[0], one);
+    let set_bit = e.b.create_block();
+    let join = e.b.create_block();
+    let merged: Vec<Value> = (0..LIMBS).map(|_| e.b.append_block_param(join, Type::I64)).collect();
+    let bit_set = if armed(Canary::KernelMulModSkipsBit) {
+        e.cmp(IntCC::Eq, zero, zero)
+    } else {
+        e.is_nonzero(bit)
+    };
+    e.b.brif(bit_set, set_bit, &[], join, &av);
+    e.b.switch_to_block(set_bit);
+    let added = add_mod(&mut e, av, xv, m);
+    e.b.jump(join, &added);
+    e.b.switch_to_block(join);
+    let next_acc = limbs(&merged);
+    let next_x = add_mod(&mut e, xv, xv, m);
+    let next_y = e.kernel(Kernel::U256Shr, &[yv.as_slice(), &[one]].concat());
+    for index in 0..LIMBS {
+        e.b.def_var(acc[index], next_acc[index]);
+        e.b.def_var(x[index], next_x[index]);
+        e.b.def_var(y[index], next_y[index]);
+    }
+    let count_now = e.b.use_var(count);
+    let next_count = e.sub(count_now, one);
+    e.b.def_var(count, next_count);
+    e.b.jump(loop_block, &[]);
+
+    e.b.switch_to_block(done);
+    e.b.ret(&outputs);
+}
+
+pub fn exp(builder: &mut FunctionBuilder) {
+    let mut e = Emit { b: builder };
+    let entry = e.b.entry_block();
+    let params = e.b.block_params(entry).to_vec();
+    let base = limbs(&params[..LIMBS]);
+    let exponent = limbs(&params[LIMBS..2 * LIMBS]);
+    let done = e.b.create_block();
+    let outputs: Vec<Value> = (0..LIMBS).map(|_| e.b.append_block_param(done, Type::I64)).collect();
+    let zero = e.word(0);
+    let one = e.word(1);
+    let result: Vec<Variable> = (0..LIMBS).map(|_| e.b.declare_var(Type::I64)).collect();
+    let power: Vec<Variable> = (0..LIMBS).map(|_| e.b.declare_var(Type::I64)).collect();
+    let e_bits: Vec<Variable> = (0..LIMBS).map(|_| e.b.declare_var(Type::I64)).collect();
+    e.b.def_var(result[0], one);
+    for &var in result.iter().skip(1) {
+        e.b.def_var(var, zero);
+    }
+    for index in 0..LIMBS {
+        e.b.def_var(power[index], base[index]);
+        e.b.def_var(e_bits[index], exponent[index]);
+    }
+    let loop_block = e.b.create_block();
+    let body = e.b.create_block();
+    let finish = e.b.create_block();
+    e.b.jump(loop_block, &[]);
+
+    e.b.switch_to_block(loop_block);
+    let e0 = e.b.use_var(e_bits[0]);
+    let e1 = e.b.use_var(e_bits[1]);
+    let e2 = e.b.use_var(e_bits[2]);
+    let e3 = e.b.use_var(e_bits[3]);
+    let low = e.or(e0, e1);
+    let high = e.or(e2, e3);
+    let any = e.or(low, high);
+    let active = e.is_nonzero(any);
+    e.b.brif(active, body, &[], finish, &[]);
+    e.b.switch_to_block(finish);
+    let values: Vec<Value> = result.iter().map(|var| e.b.use_var(*var)).collect();
+    e.b.jump(done, &values);
+
+    e.b.switch_to_block(body);
+    let rv = limbs(&result.iter().map(|var| e.b.use_var(*var)).collect::<Vec<_>>());
+    let pv = limbs(&power.iter().map(|var| e.b.use_var(*var)).collect::<Vec<_>>());
+    let ev = limbs(&e_bits.iter().map(|var| e.b.use_var(*var)).collect::<Vec<_>>());
+    let bit = e.and(ev[0], one);
+    let set_bit = e.b.create_block();
+    let join = e.b.create_block();
+    let merged: Vec<Value> = (0..LIMBS).map(|_| e.b.append_block_param(join, Type::I64)).collect();
+    let bit_set = e.is_nonzero(bit);
+    e.b.brif(bit_set, set_bit, &[], join, &rv);
+    e.b.switch_to_block(set_bit);
+    let multiplied = e.kernel(Kernel::U256Mul, &[rv.as_slice(), pv.as_slice()].concat());
+    e.b.jump(join, &multiplied);
+    e.b.switch_to_block(join);
+    let next_result = limbs(&merged);
+    let squared = if armed(Canary::KernelExpSkipsSquare) {
+        rv
+    } else {
+        limbs(&e.kernel(Kernel::U256Mul, &[pv.as_slice(), pv.as_slice()].concat()))
+    };
+    let shifted = e.kernel(Kernel::U256Shr, &[ev.as_slice(), &[one]].concat());
+    for index in 0..LIMBS {
+        e.b.def_var(result[index], next_result[index]);
+        e.b.def_var(power[index], squared[index]);
+        e.b.def_var(e_bits[index], shifted[index]);
+    }
+    e.b.jump(loop_block, &[]);
+
+    e.b.switch_to_block(done);
+    e.b.ret(&outputs);
+}
+
+fn add_mod(e: &mut Emit, a: Limbs, b: Limbs, m: Limbs) -> Limbs {
+    let (r0, c0) = e.adds(a[0], b[0]);
+    let (t1, f1) = e.adds(a[1], b[1]);
+    let w0 = e.widen(c0);
+    let (r1, c1) = e.adds(t1, w0);
+    let carry1 = e.either(f1, c1);
+    let (t2, f2) = e.adds(a[2], b[2]);
+    let w1 = e.widen(carry1);
+    let (r2, c2) = e.adds(t2, w1);
+    let carry2 = e.either(f2, c2);
+    let (t3, f3) = e.adds(a[3], b[3]);
+    let w2 = e.widen(carry2);
+    let (r3, c3) = e.adds(t3, w2);
+    let carry3 = e.either(f3, c3);
+    let sum = [r0, r1, r2, r3];
+    let subtract = e.b.create_block();
+    let check = e.b.create_block();
+    let join = e.b.create_block();
+    let merged: Vec<Value> = (0..LIMBS).map(|_| e.b.append_block_param(join, Type::I64)).collect();
+    e.b.brif(carry3, subtract, &[], check, &[]);
+    e.b.switch_to_block(check);
+    let zero = e.word(0);
+    let less = if armed(Canary::KernelAddModSkipsReduce) {
+        e.cmp(IntCC::Eq, zero, zero)
+    } else {
+        e.kernel(Kernel::U256Lt, &[sum.as_slice(), m.as_slice()].concat())[0]
+    };
+    e.b.brif(less, join, &sum, subtract, &[]);
+    e.b.switch_to_block(subtract);
+    let difference = e.kernel(Kernel::U256Sub, &[sum.as_slice(), m.as_slice()].concat());
+    e.b.jump(join, &difference);
+    e.b.switch_to_block(join);
+    limbs(&merged)
+}

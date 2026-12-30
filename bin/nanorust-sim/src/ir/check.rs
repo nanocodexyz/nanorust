@@ -222,7 +222,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
 
 pub enum NativeOutcome {
     Ran(usize),
-    RanPartly(usize, String),
+    RanPartly { calls: usize, skipped: String, host_ran: bool },
     Invalid(String),
     InterpTrap(String),
     Unsupported(String),
@@ -233,9 +233,17 @@ pub enum NativeOutcome {
 }
 
 impl NativeOutcome {
+    pub fn accepted_calls(&self) -> Option<usize> {
+        match self {
+            NativeOutcome::Ran(calls) => Some(*calls),
+            NativeOutcome::RanPartly { calls, host_ran, .. } if !native::host_is_aarch64() || *host_ran => Some(*calls),
+            _ => None,
+        }
+    }
+
     pub fn class(&self) -> String {
         match self {
-            NativeOutcome::Ran(_) | NativeOutcome::RanPartly(..) => "ok".to_string(),
+            NativeOutcome::Ran(_) | NativeOutcome::RanPartly { .. } => "ok".to_string(),
             NativeOutcome::Invalid(_) => "invalid".to_string(),
             NativeOutcome::InterpTrap(_) => "trap".to_string(),
             NativeOutcome::Unsupported(_) => "unsupported".to_string(),
@@ -249,7 +257,7 @@ impl NativeOutcome {
     pub fn detail(&self) -> String {
         match self {
             NativeOutcome::Ran(calls) => format!("{calls} calls agree"),
-            NativeOutcome::RanPartly(calls, skipped) => format!("{calls} calls agree; {skipped}"),
+            NativeOutcome::RanPartly { calls, skipped, .. } => format!("{calls} calls agree; {skipped}"),
             NativeOutcome::Invalid(detail)
             | NativeOutcome::InterpTrap(detail)
             | NativeOutcome::Unsupported(detail)
@@ -270,6 +278,7 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
         return NativeOutcome::InterpTrap(format!("{}({:x?}) trapped: {:?}", trapped.name, trapped.args, trapped.result));
     }
     let mut ran = 0;
+    let mut host_ran = false;
     let mut skipped: Vec<String> = Vec::new();
     'targets: for target in native::targets() {
         let mut objects: Vec<(nanorust_backend::OptLevel, Vec<u8>)> = Vec::new();
@@ -317,7 +326,12 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
         for (opt, object) in objects {
             let checked = compare_native(module, calls, &expected, dir, target, opt, &object);
             match checked {
-                NativeOutcome::Ran(count) => ran += count,
+                NativeOutcome::Ran(count) => {
+                    if target == native::host() {
+                        host_ran = true;
+                    }
+                    ran += count;
+                }
                 other => return other,
             }
         }
@@ -325,7 +339,11 @@ pub fn native_outcome(module: &Module, calls: &[(String, Vec<u128>)], dir: &std:
     match (ran, skipped.is_empty()) {
         (_, true) => NativeOutcome::Ran(ran),
         (0, false) => NativeOutcome::Unsupported(skipped.join("; ")),
-        (_, false) => NativeOutcome::RanPartly(ran, skipped.join("; ")),
+        (_, false) => NativeOutcome::RanPartly {
+            calls: ran,
+            skipped: skipped.join("; "),
+            host_ran,
+        },
     }
 }
 
@@ -571,14 +589,15 @@ fn check_regalloc_edge_cycles(seed: u64, settings: &crate::programs::Settings, s
         }
         return Ok(());
     }
-    match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+    let outcome = native_outcome(&module, &calls, &dir);
+    match outcome.accepted_calls() {
+        Some(count) => {
             stats.native_calls += count as u64;
             Ok(())
         }
-        other => Err(native_violation(
+        None => Err(native_violation(
             "RegallocEdgeCycleFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
         )),
     }
@@ -703,14 +722,15 @@ block0(v0: i64, v1: i64, v2: i64, v3: i64):
         }
         return Ok(());
     }
-    match native_outcome(&module, &calls, &dir) {
-        NativeOutcome::Ran(count) | NativeOutcome::RanPartly(count, _) => {
+    let outcome = native_outcome(&module, &calls, &dir);
+    match outcome.accepted_calls() {
+        Some(count) => {
             stats.native_calls += count as u64;
             Ok(())
         }
-        other => Err(native_violation(
+        None => Err(native_violation(
             "RegallocRematSplitFailed",
-            format!("{}: {}", other.class(), other.detail()),
+            format!("{}: {}", outcome.class(), outcome.detail()),
             &module,
         )),
     }
@@ -875,7 +895,7 @@ pub fn run_nir_file(path: &std::path::Path, work: &std::path::Path, machine: boo
     } else {
         println!("{}: {}", outcome.class(), outcome.detail());
     }
-    matches!(outcome, NativeOutcome::Ran(_) | NativeOutcome::RanPartly(..))
+    outcome.accepted_calls().is_some()
 }
 
 fn host_lse(seed: u64, module: &mut Module) {

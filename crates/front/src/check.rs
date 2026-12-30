@@ -5093,7 +5093,7 @@ impl<'a> Cx<'a> {
         if !self.world.ext.recs.is_empty() {
             let ext_consts = self.world.ext_assoc_consts(self_ty, name_text);
             if ext_consts.len() == 1 {
-                return Ok(ValueRes::Def(ext_consts[0].0, *last));
+                return Ok(ValueRes::Assoc(ext_consts[0].0, ext_consts[0].1, self_ty));
             }
             let mut candidates = self.world.ext_methods(self_ty, name_text, false);
             if candidates.is_empty() {
@@ -5661,18 +5661,30 @@ impl<'a> Cx<'a> {
             N::ExprAssignOp => {
                 let children = self.src.children(expr);
                 let lhs_raw = self.check_expr_for(children[0], Expect::None, PlaceUse::Mutable)?;
-                let lhs = self.normalize(lhs_raw);
+                let mut lhs = self.normalize(lhs_raw);
                 self.mark_place_mut_capture(children[0]);
                 let op = self.binary_op(expr);
                 let is_shift = op == "<<" || op == ">>";
                 let rhs_expect = if is_shift { Expect::None } else { Expect::Has(lhs) };
                 let rhs = self.check_expr(children[1], rhs_expect)?;
                 let rhs = self.deref_prim_operand(children[1], rhs);
-                let rhs = self.normalize(rhs);
-                let lhs = self.normalize(lhs);
+                let mut rhs = self.normalize(rhs);
+                lhs = self.normalize(lhs);
                 let kl = self.kind_of(lhs);
                 let kr = self.kind_of(rhs);
                 if !(kl.is_numeric() || kl == K::Bool || kl.is_infer()) || !(kr.is_numeric() || kr == K::Bool || kr.is_infer()) {
+                    if kl == K::Adt
+                        && kr == K::Adt
+                        && self.world.tys.a(lhs) == self.world.tys.a(rhs)
+                        && (self.has_unresolved(lhs) || self.has_unresolved(rhs))
+                    {
+                        let snap = self.snapshot();
+                        if !self.unify(lhs, rhs) {
+                            self.rollback(snap);
+                        }
+                        lhs = self.normalize(lhs);
+                        rhs = self.normalize(rhs);
+                    }
                     let trait_path = match op.as_str() {
                         "+" => Some(("core::ops::arith::AddAssign", "add_assign")),
                         "-" => Some(("core::ops::arith::SubAssign", "sub_assign")),
@@ -6854,6 +6866,16 @@ impl<'a> Cx<'a> {
                 let (kl, kr) = (self.kind_of(l), self.kind_of(r));
                 let prim = |k: K| k.is_numeric() || k == K::Bool || k == K::Char || k.is_infer() || k == K::Ptr || k == K::PtrMut;
                 if !prim(kl) || !prim(kr) {
+                    if kl == K::Adt
+                        && kr == K::Adt
+                        && self.world.tys.a(l) == self.world.tys.a(r)
+                        && (self.has_unresolved(l) || self.has_unresolved(r))
+                    {
+                        let snap = self.snapshot();
+                        if !self.unify(l, r) {
+                            self.rollback(snap);
+                        }
+                    }
                     if kl == K::Tuple && kr == K::Tuple && self.world.ext.recs.is_empty() {
                         if !self.unify(l, r) {
                             return self.mismatch(expr, l, r);
@@ -6947,6 +6969,16 @@ impl<'a> Cx<'a> {
                 let ok = |k: K| k.is_numeric() || k == K::IntVar || k == K::FloatVar || (bitwise && k == K::Bool);
                 let infer_integer = (kl == K::Var && kr.is_int()) || (kr == K::Var && kl.is_int());
                 if !infer_integer && (!ok(kl) || !ok(kr)) {
+                    if kl == K::Adt
+                        && kr == K::Adt
+                        && self.world.tys.a(l) == self.world.tys.a(r)
+                        && (self.has_unresolved(l) || self.has_unresolved(r))
+                    {
+                        let snap = self.snapshot();
+                        if !self.unify(l, r) {
+                            self.rollback(snap);
+                        }
+                    }
                     let trait_info = match op.as_str() {
                         "+" => Some(("core::ops::arith::Add", "add")),
                         "-" => Some(("core::ops::arith::Sub", "sub")),
@@ -11345,7 +11377,7 @@ impl<'a> Cx<'a> {
                 }
                 if name_text == "into"
                     && args.is_empty()
-                    && self.has_unresolved(output)
+                    && (self.has_unresolved(output) || self.has_unresolved(s))
                     && let Some(from_trait) = self.world.path_def("core::convert::From")
                 {
                     let out_r = self.resolve_vars(output);
@@ -12177,6 +12209,13 @@ impl<'a> Cx<'a> {
                     && let Some(from) = self.world.path_def("core::convert::From")
                 {
                     self.unify_unique_trait_impl(from, &[*ret, *input])?;
+                }
+                let parent = self.world.def_parent[def as usize];
+                if parent != NONE && self.world.kind(parent) == DefKind::Trait && self.world.path_eq(parent, "core::convert::From") {
+                    let resolved: Vec<Ty> = generic.iter().map(|&g| self.resolve_vars(g)).collect();
+                    if resolved.iter().any(|&t| self.has_unresolved(t)) {
+                        let _ = self.unify_unique_trait_impl(parent, &resolved);
+                    }
                 }
                 Ok(*ret)
             }

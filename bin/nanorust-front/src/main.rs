@@ -662,7 +662,7 @@ fn cmd_export_sysroot(args: &[String]) -> ExitCode {
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".to_string())).join(".nanorust"));
-        base.join("sysroot-export").join("native")
+        base.join("sysroot-export").join(format!("native-v{}", nanorust_export::VERSION))
     });
     match sysroot::export_sysroot_to_dir(&lib_dir, &out, verbose) {
         Ok(()) => {
@@ -676,27 +676,54 @@ fn cmd_export_sysroot(args: &[String]) -> ExitCode {
     }
 }
 
-pub(crate) fn discover_sysroot_export() -> Option<std::path::PathBuf> {
-    let has_core_std = |p: &std::path::Path| -> bool {
-        p.is_dir()
-            && std::fs::read_dir(p).is_ok_and(|it| {
-                let mut has_core = false;
-                let mut has_std = false;
-                for f in it.flatten() {
-                    if let Some(n) = f.file_name().to_str()
-                        && n.ends_with(".nrx")
-                    {
-                        if n.starts_with("core") {
-                            has_core = true;
-                        }
-                        if n.starts_with("std") {
-                            has_std = true;
-                        }
-                    }
-                }
-                has_core && has_std
-            })
+fn nrx_path_has_current_schema(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
     };
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).is_ok() && nanorust_export::schema_header_ok(&header)
+}
+
+fn nrx_dir_has_core_std(p: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(p) else {
+        return false;
+    };
+    let mut has_core = false;
+    let mut has_std = false;
+    for f in entries.flatten() {
+        if let Some(n) = f.file_name().to_str()
+            && n.ends_with(".nrx")
+        {
+            if !nrx_path_has_current_schema(&f.path()) {
+                return false;
+            }
+            if n.starts_with("core") {
+                has_core = true;
+            }
+            if n.starts_with("std") {
+                has_std = true;
+            }
+        }
+    }
+    has_core && has_std
+}
+
+fn sysroot_std_rlib_hash(lib_dir: &std::path::Path) -> Option<String> {
+    let entries = std::fs::read_dir(lib_dir).ok()?;
+    let mut matches: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("libstd-") && n.ends_with(".rlib"))
+        .map(|n| n["libstd-".len()..n.len() - ".rlib".len()].to_string())
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+pub(crate) fn discover_sysroot_export() -> Option<std::path::PathBuf> {
+    let has_core_std = nrx_dir_has_core_std;
+    let preferred_hash = sysroot::find_sysroot_lib_dir(None).as_deref().and_then(sysroot_std_rlib_hash);
     for var in ["NANORUST_SYSROOT_EXPORT", "NANORUST_SYSROOT_NRX"] {
         if let Ok(env_dir) = std::env::var(var) {
             let p = std::path::PathBuf::from(env_dir);
@@ -722,6 +749,11 @@ pub(crate) fn discover_sysroot_export() -> Option<std::path::PathBuf> {
         if let Ok(entries) = std::fs::read_dir(base) {
             let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| has_core_std(p)).collect();
             dirs.sort();
+            if let Some(hash) = &preferred_hash
+                && let Some(found) = dirs.iter().find(|d| d.join(format!("std-{hash}.nrx")).is_file())
+            {
+                return Some(found.clone());
+            }
             if let Some(found) = dirs.pop() {
                 return Some(found);
             }
@@ -729,7 +761,10 @@ pub(crate) fn discover_sysroot_export() -> Option<std::path::PathBuf> {
     }
     let lib_dir = sysroot::find_sysroot_lib_dir(None)?;
     let target_base = bases.into_iter().next()?;
-    let target_dir = target_base.join("native");
+    let target_dir = match &preferred_hash {
+        Some(hash) => target_base.join(format!("native-{hash}-v{}", nanorust_export::VERSION)),
+        None => target_base.join(format!("native-v{}", nanorust_export::VERSION)),
+    };
     if sysroot::export_sysroot_to_dir(&lib_dir, &target_dir, false).is_ok() && has_core_std(&target_dir) {
         return Some(target_dir);
     }

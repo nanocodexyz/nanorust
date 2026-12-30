@@ -31,6 +31,7 @@ enum Proj {
     Deref,
     Field(u32),
     Index,
+    SliceElem(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,6 +76,11 @@ fn places_conflict(a: &Place, b: &Place) -> bool {
         if let (Proj::Field(fa), Proj::Field(fb)) = (sa[i], sb[i])
             && fa != fb
             && !armed(Canary::BorrowckBreaksDisjointFields)
+        {
+            return false;
+        }
+        if let (Proj::SliceElem(fa), Proj::SliceElem(fb)) = (sa[i], sb[i])
+            && fa != fb
         {
             return false;
         }
@@ -475,9 +481,21 @@ impl CopyCache {
                     }
                     return false;
                 }
-                for &arg in args {
+                let kinds = world.def_param_kinds.get(&def).map(Vec::as_slice);
+                for (idx, &arg) in args.iter().enumerate() {
                     let ak = world.tys.kind(arg);
                     if matches!(ak, K::Region | K::ConstInt) {
+                        continue;
+                    }
+                    // Const and lifetime generic arguments are not owned values that need `Copy`.
+                    if ak == K::Param
+                        && kinds.is_some_and(|ks| {
+                            matches!(
+                                ks.get(idx),
+                                Some(&nanorust_export::schema::PARAM_CONST) | Some(&nanorust_export::schema::PARAM_LIFETIME)
+                            )
+                        })
+                    {
                         continue;
                     }
                     if !self.is_copy(world, src, arg, fn_def, depth + 1) {
@@ -1626,14 +1644,21 @@ impl<'a> Builder<'a> {
                 }
             }
             N::PatSlice => {
-                let idx_place = place_opt.map(|mut info| {
-                    info.place.push(Proj::Index);
-                    info
-                });
-                for elem in self.src.children(pat) {
-                    if self.src.kind(elem) != N::PatRest {
-                        self.bind_pat_rec(elem, idx_place, origin_slot, node);
+                let elems = self.src.children(pat);
+                let has_rest = elems.iter().any(|&e| self.src.kind(e) == N::PatRest);
+                for (index, elem) in elems.into_iter().enumerate() {
+                    if self.src.kind(elem) == N::PatRest {
+                        continue;
                     }
+                    let elem_place = place_opt.map(|mut info| {
+                        if has_rest {
+                            info.place.push(Proj::Index);
+                        } else {
+                            info.place.push(Proj::SliceElem(index as u32));
+                        }
+                        info
+                    });
+                    self.bind_pat_rec(elem, elem_place, origin_slot, node);
                 }
             }
             N::PatOr => {

@@ -1,6 +1,17 @@
 use crate::types::{Type, named_enum};
 use nanorust_kernels::u256;
 
+pub const KERNEL_U256_SOURCE: &str = include_str!("../../kernels/src/u256.rs");
+
+pub fn kernel_source_hash(source: &str) -> u128 {
+    let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_b15b_8b6du128;
+    for &byte in source.as_bytes() {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013bu128);
+    }
+    hash
+}
+
 named_enum!(Kernel {
     U256Add = "u256.add",
     U256Sub = "u256.sub",
@@ -12,6 +23,9 @@ named_enum!(Kernel {
     U256Shr = "u256.shr",
     U256Sar = "u256.sar",
     U256DivRem = "u256.div_rem",
+    U256AddMod = "u256.addmod",
+    U256MulMod = "u256.mulmod",
+    U256Exp = "u256.exp",
 });
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,6 +62,7 @@ impl KernelInfo {
 const WORDS: &[Type] = &[Type::I64; u256::LIMBS];
 const WORD_PAIR: &[Type] = &[Type::I64; 2 * u256::LIMBS];
 const WORD_AND_AMOUNT: &[Type] = &[Type::I64; u256::LIMBS + 1];
+const WORD_TRIPLE: &[Type] = &[Type::I64; 3 * u256::LIMBS];
 const FLAG: &[Type] = &[Type::I8];
 
 const QUOTIENT_AND_REMAINDER: &[Type] = &[Type::I64; 2 * u256::LIMBS];
@@ -71,6 +86,9 @@ impl Kernel {
                 Some("__nanorust_kernel_u256_div_rem"),
                 Some(Lowering::Call),
             ),
+            Kernel::U256AddMod => (WORD_TRIPLE, WORDS, Some("__nanorust_kernel_u256_addmod"), Some(Lowering::Call)),
+            Kernel::U256MulMod => (WORD_TRIPLE, WORDS, Some("__nanorust_kernel_u256_mulmod"), Some(Lowering::Call)),
+            Kernel::U256Exp => (WORD_PAIR, WORDS, Some("__nanorust_kernel_u256_exp"), Some(Lowering::Call)),
         };
         KernelInfo {
             operands,
@@ -79,6 +97,63 @@ impl Kernel {
             aarch64,
             x86_64: None,
         }
+    }
+
+    pub fn export_code(self) -> u32 {
+        match self {
+            Kernel::U256Add => 1,
+            Kernel::U256Sub => 2,
+            Kernel::U256Mul => 3,
+            Kernel::U256Lt => 4,
+            Kernel::U256Eq => 5,
+            Kernel::U256IsZero => 6,
+            Kernel::U256Shl => 7,
+            Kernel::U256Shr => 8,
+            Kernel::U256Sar => 9,
+            Kernel::U256DivRem => 10,
+            Kernel::U256AddMod => 11,
+            Kernel::U256MulMod => 12,
+            Kernel::U256Exp => 13,
+        }
+    }
+
+    pub fn from_export_code(code: u32) -> Option<Kernel> {
+        Some(match code {
+            1 => Kernel::U256Add,
+            2 => Kernel::U256Sub,
+            3 => Kernel::U256Mul,
+            4 => Kernel::U256Lt,
+            5 => Kernel::U256Eq,
+            6 => Kernel::U256IsZero,
+            7 => Kernel::U256Shl,
+            8 => Kernel::U256Shr,
+            9 => Kernel::U256Sar,
+            10 => Kernel::U256DivRem,
+            11 => Kernel::U256AddMod,
+            12 => Kernel::U256MulMod,
+            13 => Kernel::U256Exp,
+            _ => return None,
+        })
+    }
+
+    pub fn declared(name: &str, source_hash: u128) -> Option<Kernel> {
+        let kernel = Kernel::from_name(name)?;
+        let expected = match kernel {
+            Kernel::U256Add
+            | Kernel::U256Sub
+            | Kernel::U256Mul
+            | Kernel::U256Lt
+            | Kernel::U256Eq
+            | Kernel::U256IsZero
+            | Kernel::U256Shl
+            | Kernel::U256Shr
+            | Kernel::U256Sar
+            | Kernel::U256DivRem
+            | Kernel::U256AddMod
+            | Kernel::U256MulMod
+            | Kernel::U256Exp => kernel_source_hash(KERNEL_U256_SOURCE),
+        };
+        (source_hash == expected).then_some(kernel)
     }
 
     pub fn is_shift(self) -> bool {
@@ -104,6 +179,9 @@ impl Kernel {
             Kernel::U256Shr => words(u256::shr(limbs(a), word(b))),
             Kernel::U256Sar => words(u256::sar(limbs(a), word(b))),
             Kernel::U256DivRem => u256::div_rem(limbs(a), limbs(b)).iter().map(|limb| u128::from(*limb)).collect(),
+            Kernel::U256AddMod => words(u256::addmod(limbs(a), limbs(b), limbs(2 * u256::LIMBS))),
+            Kernel::U256MulMod => words(u256::mulmod(limbs(a), limbs(b), limbs(2 * u256::LIMBS))),
+            Kernel::U256Exp => words(u256::exp(limbs(a), limbs(b))),
         }
     }
 }

@@ -20,7 +20,7 @@ use nanorust_syntax::Edition;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1748,7 +1748,7 @@ fn compile_unit(
     apply_host_target_features(&mut built.module);
     guard_fast_tier_brif_pending(&mut built.module);
 
-    let obj_bytes = nanorust_front::patch::compile_object_with_helpers(&built.module, true, &built.precompiled)
+    let obj_bytes = nanorust_front::patch::compile_host_object_with_helpers(&built.module, true, &built.precompiled)
         .map_err(|err| fail(format!("codegen failed: {err}")))?;
     write_atomic(&obj_path, &obj_bytes, 0o644).map_err(fail)?;
     if node.kind == TargetKind::Bin {
@@ -2237,7 +2237,7 @@ fn run_native_build_script(
         sysroot.remap_module_imports(&mut built.module);
         apply_host_target_features(&mut built.module);
         guard_fast_tier_brif_pending(&mut built.module);
-        let obj = nanorust_front::patch::compile_object_with_helpers(&built.module, false, &built.precompiled)
+        let obj = nanorust_front::patch::compile_host_object_with_helpers(&built.module, false, &built.precompiled)
             .map_err(|e| format!("build.rs {} codegen: {e}", bs_path.display()))?;
         let obj_path = pkg_build_dir.join("build_script_build.o");
         write_atomic(&obj_path, &obj, 0o644)?;
@@ -2585,6 +2585,30 @@ fn link_native_executable(
             .arg(bin_out)
             .stdin(Stdio::null());
         cmd.output().map_err(|e| format!("spawn nanorust-ld: {e}"))?
+    } else if cfg!(target_os = "macos") {
+        let shim_path = ensure_alloc_shim_file(sysroot, cache_dir)?;
+        let mut cmd = Command::new("cc");
+        cmd.arg(&stable_bin_obj).arg(&shim_path);
+        if stable_dep_objs.is_empty() {
+            for rlib in dep_rlibs {
+                cmd.arg(rlib);
+            }
+        } else {
+            for obj in &stable_dep_objs {
+                cmd.arg(obj);
+            }
+        }
+        for rlib in &sysroot.rlibs {
+            cmd.arg(rlib);
+        }
+        for sdir in extra_search {
+            cmd.arg("-L").arg(sdir);
+        }
+        for lib in extra_libs {
+            cmd.arg(format!("-l{lib}"));
+        }
+        cmd.args(["-lSystem", "-lc", "-lm", "-o"]).arg(&tmp_out).stdin(Stdio::null());
+        cmd.output().map_err(|e| format!("spawn cc: {e}"))?
     } else {
         let shim_path = ensure_alloc_shim_file(sysroot, cache_dir)?;
         let ld_dir = config.home.join("native").join("cold-ld");
@@ -2916,7 +2940,10 @@ fn discover_sysroot(opts: &NativeOpts, config: &Config) -> Result<SysrootPaths, 
         && find_rust_src_library_dir(&lib_dir).is_some()
     {
         let tag_label = lib_tag.as_deref().unwrap_or("native");
-        let target_dir = config.home.join("sysroot-export").join(format!("native-{tag_label}"));
+        let target_dir = config
+            .home
+            .join("sysroot-export")
+            .join(format!("native-{tag_label}-v{}", nanorust_export::VERSION));
         let already = target_dir.is_dir() && nrx_dir_has_core_std(&target_dir);
         let ready = already || export_sysroot_native(&lib_dir, &target_dir).is_ok();
         if ready && nrx_dir_has_core_std(&target_dir) {
@@ -2998,7 +3025,7 @@ fn load_or_discover_std_symbols(syslib: &Path, home: &Path) -> (Option<String>, 
         })
         .unwrap_or_default();
     let mut kh = Hasher::new();
-    kh.field("sysroot_meta_v1", stamp.as_bytes());
+    kh.field("sysroot_meta_v2", stamp.as_bytes());
     let meta_path = home.join(format!("native-sysroot-{}.meta", &kh.finish().hex()[..16]));
     if let Ok(text) = fs::read_to_string(&meta_path) {
         let mut lines = text.lines();
@@ -3028,8 +3055,20 @@ fn load_or_discover_std_symbols(syslib: &Path, home: &Path) -> (Option<String>, 
         let end = pos + needle.len() - 1;
         std::str::from_utf8(&bytes[start..end]).ok().map(str::to_string)
     };
-    let alloc = find_prefix(b"11___rdl_alloc\0");
-    let cleanup = find_full(b"9panicking12catch_unwind7cleanup\0");
+    let strip_macho_prefix = |s: Option<String>| -> Option<String> {
+        if cfg!(target_os = "macos") {
+            s.map(|mut v| {
+                if v.starts_with('_') {
+                    v.remove(0);
+                }
+                v
+            })
+        } else {
+            s
+        }
+    };
+    let alloc = strip_macho_prefix(find_prefix(b"11___rdl_alloc\0"));
+    let cleanup = strip_macho_prefix(find_full(b"9panicking12catch_unwind7cleanup\0"));
     if fs::create_dir_all(home).is_ok() {
         let body = format!(
             "{stamp}\n{}\n{}\n",
@@ -3039,6 +3078,79 @@ fn load_or_discover_std_symbols(syslib: &Path, home: &Path) -> (Option<String>, 
         let _ = write_atomic(&meta_path, body.as_bytes(), 0o644);
     }
     (alloc, cleanup)
+}
+
+fn active_toolchain_names(host: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if !out.iter().any(|existing| existing == name) {
+            out.push(name.to_string());
+        }
+        if !name.contains('-') || name.rsplit('-').next().is_some_and(|last| last.parse::<u32>().is_ok()) {
+            let host_name = format!("{name}-{host}");
+            if !out.iter().any(|existing| existing == &host_name) {
+                out.push(host_name);
+            }
+        }
+    };
+    if let Ok(value) = env::var("RUSTUP_TOOLCHAIN")
+        && !value.is_empty()
+    {
+        push(&value);
+    }
+    let mut dir = env::current_dir().ok();
+    while let Some(d) = dir {
+        let toml = d.join("rust-toolchain.toml");
+        if let Ok(text) = fs::read_to_string(&toml) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("channel")
+                    && let Some((_, value)) = rest.split_once('=')
+                {
+                    let value = value.trim().trim_matches('"').trim_matches('\'');
+                    push(value);
+                }
+            }
+            break;
+        }
+        let plain = d.join("rust-toolchain");
+        if let Ok(text) = fs::read_to_string(&plain)
+            && let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('['))
+        {
+            push(line);
+            break;
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+    let mut settings = Vec::new();
+    if let Ok(rh) = env::var("RUSTUP_HOME")
+        && !rh.is_empty()
+    {
+        settings.push(PathBuf::from(rh).join("settings.toml"));
+    }
+    if let Ok(home) = env::var("HOME") {
+        let p = PathBuf::from(home).join(".rustup").join("settings.toml");
+        if !settings.contains(&p) {
+            settings.push(p);
+        }
+    }
+    for path in settings {
+        if let Ok(text) = fs::read_to_string(path) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("default_toolchain")
+                    && let Some((_, value)) = rest.split_once('=')
+                {
+                    push(value.trim().trim_matches('"').trim_matches('\''));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn find_sysroot_lib_dirs(explicit: Option<&Path>, host: &str) -> Vec<PathBuf> {
@@ -3098,6 +3210,14 @@ fn find_sysroot_lib_dirs(explicit: Option<&Path>, host: &str) -> Vec<PathBuf> {
         tc_dirs.push(PathBuf::from("/opt/hand-tools/.rustup/toolchains"));
     }
     let mut visited_tc: HashSet<PathBuf> = HashSet::new();
+    let preferred = active_toolchain_names(host);
+    for tc_dir in &tc_dirs {
+        for name in &preferred {
+            if let Some(found) = resolve_candidate(&tc_dir.join(name)) {
+                push_unique(found);
+            }
+        }
+    }
     for tc_dir in tc_dirs {
         if !visited_tc.insert(tc_dir.clone()) {
             continue;
@@ -3127,26 +3247,7 @@ fn has_libstd_rlib(dir: &Path) -> bool {
 }
 
 fn find_sysroot_nrx_dirs(explicit: Option<&Path>, config: &Config) -> Vec<PathBuf> {
-    let has_core_std = |dir: &Path| -> bool {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
-        };
-        let mut has_core = false;
-        let mut has_std = false;
-        for e in entries.flatten() {
-            if let Some(n) = e.file_name().to_str()
-                && n.ends_with(".nrx")
-            {
-                if n.starts_with("core-") || n == "core.nrx" {
-                    has_core = true;
-                }
-                if n.starts_with("std-") || n == "std.nrx" {
-                    has_std = true;
-                }
-            }
-        }
-        has_core && has_std
-    };
+    let has_core_std = nrx_dir_has_core_std;
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut push_unique = |p: PathBuf| {
@@ -3248,6 +3349,14 @@ fn resolve_c_tool(env_var: &str, candidates: &[&str]) -> Option<String> {
     None
 }
 
+fn nrx_path_has_current_schema(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).is_ok() && nanorust_export::schema_header_ok(&header)
+}
+
 fn nrx_dir_has_core_std(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
@@ -3258,6 +3367,9 @@ fn nrx_dir_has_core_std(dir: &Path) -> bool {
         if let Some(n) = e.file_name().to_str()
             && n.ends_with(".nrx")
         {
+            if !nrx_path_has_current_schema(&e.path()) {
+                return false;
+            }
             if n.starts_with("core-") || n == "core.nrx" {
                 has_core = true;
             }
@@ -4005,7 +4117,7 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
         cold: false,
         body: Some(builder.finish()),
     });
-    let obj = nanorust_front::patch::compile_object(&module)?;
+    let obj = nanorust_front::patch::compile_host_object_with_opt(&module, false)?;
     write_atomic(&path, &obj, 0o644)?;
     Ok(path)
 }
@@ -6784,6 +6896,9 @@ fn emit_native_nrx_into(
         if row == FRONT_NONE {
             continue;
         }
+        if let Some(kernel) = world.kernel_defs.get(&(def as u32)) {
+            b.set(NrxS::DefKernel, row, kernel.export_code() as u128);
+        }
         let parent = world.def_parent[def];
         let parent_row = if parent != FRONT_NONE && (parent as usize) < def_map.len() && parent as usize != def {
             def_map[parent as usize]
@@ -8163,7 +8278,7 @@ fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
         });
     }
 
-    nanorust_front::patch::compile_object(&module)
+    nanorust_front::patch::compile_host_object_with_opt(&module, false)
 }
 
 fn build_standalone_crt_x86_64_elf() -> Vec<u8> {
@@ -8666,7 +8781,7 @@ fn run_native_tests(
                 sysroot.remap_module_imports(&mut built.module);
                 apply_host_target_features(&mut built.module);
                 guard_fast_tier_brif_pending(&mut built.module);
-                let obj = nanorust_front::patch::compile_object_with_helpers(&built.module, true, &built.precompiled)
+                let obj = nanorust_front::patch::compile_host_object_with_helpers(&built.module, true, &built.precompiled)
                     .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
                 write_atomic(&obj_path, &obj, 0o644)?;
                 in_mem_obj = Some(obj);
@@ -10560,6 +10675,63 @@ fn collect_elf_defined_v0_syms(bytes: &[u8], out: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_macho_defined_v0_syms(bytes: &[u8], out: &mut BTreeSet<String>) {
+    if bytes.len() < 32 || bytes[0..4] != [0xcf, 0xfa, 0xed, 0xfe] {
+        return;
+    }
+    let read_u32 = |off: usize| -> Option<u32> {
+        let s = bytes.get(off..off + 4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let Some(ncmds) = read_u32(16) else {
+        return;
+    };
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        let (Some(cmd), Some(cmdsize)) = (read_u32(off), read_u32(off + 4)) else {
+            break;
+        };
+        let cmdsize = cmdsize as usize;
+        if cmdsize < 8 || off.saturating_add(cmdsize) > bytes.len() {
+            break;
+        }
+        if cmd == 0x2 {
+            let (Some(symoff), Some(nsyms), Some(stroff), Some(strsize)) =
+                (read_u32(off + 8), read_u32(off + 12), read_u32(off + 16), read_u32(off + 20))
+            else {
+                return;
+            };
+            let Some(strtab) = bytes.get(stroff as usize..(stroff as usize).saturating_add(strsize as usize)) else {
+                return;
+            };
+            for index in 0..nsyms as usize {
+                let base = (symoff as usize).saturating_add(index.saturating_mul(16));
+                let (Some(strx), Some(&n_type), Some(&n_sect)) = (read_u32(base), bytes.get(base + 4), bytes.get(base + 5)) else {
+                    break;
+                };
+                let external = n_type & 0x01 != 0;
+                let stab = n_type & 0xe0 != 0;
+                let kind = n_type & 0x0e;
+                if stab || !external || n_sect == 0 || !matches!(kind, 0x0e | 0x02) {
+                    continue;
+                }
+                let Some(tail) = strtab.get(strx as usize..) else {
+                    continue;
+                };
+                let end = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
+                if let Ok(name) = std::str::from_utf8(&tail[..end]) {
+                    let name = name.strip_prefix('_').unwrap_or(name);
+                    if name.len() > 2 && name.starts_with("_R") {
+                        out.insert(name.to_string());
+                    }
+                }
+            }
+            return;
+        }
+        off = off.saturating_add(cmdsize);
+    }
+}
+
 fn collect_rlib_defined_v0_syms(bytes: &[u8], out: &mut BTreeSet<String>) {
     if bytes.len() < 8
         || &bytes[0..8]
@@ -10575,14 +10747,24 @@ fn collect_rlib_defined_v0_syms(bytes: &[u8], out: &mut BTreeSet<String>) {
         let Ok(size) = size_str.parse::<usize>() else {
             break;
         };
-        let data_start = pos + 60;
+        let mut data_start = pos + 60;
         let data_end = data_start.saturating_add(size);
         if data_end > bytes.len() {
             break;
         }
+        if let Some(rest) = hdr[0..16].strip_prefix(b"#1/")
+            && let Ok(name_len) = std::str::from_utf8(rest).unwrap_or("").trim().parse::<usize>()
+        {
+            data_start = data_start.saturating_add(name_len);
+            if data_start > data_end {
+                break;
+            }
+        }
         let member = &bytes[data_start..data_end];
         if member.len() >= 64 && member[0..4] == [0x7f, b'E', b'L', b'F'] {
             collect_elf_defined_v0_syms(member, out);
+        } else if member.len() >= 32 && member[0..4] == [0xcf, 0xfa, 0xed, 0xfe] {
+            collect_macho_defined_v0_syms(member, out);
         }
         pos = data_end + (data_end & 1);
     }
@@ -10590,7 +10772,7 @@ fn collect_rlib_defined_v0_syms(bytes: &[u8], out: &mut BTreeSet<String>) {
 
 fn load_or_build_sysroot_sym_map(rlibs: &[PathBuf], home: &Path) -> SysrootSymMap {
     let mut sh = Hasher::new();
-    sh.field("v", b"sysroot-symmap-v1");
+    sh.field("v", b"sysroot-symmap-v2");
     for rlib in rlibs {
         sh.field("p", rlib.to_string_lossy().as_bytes());
         if let Ok(m) = fs::metadata(rlib) {

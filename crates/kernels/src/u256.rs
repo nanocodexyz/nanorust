@@ -258,6 +258,77 @@ pub const fn div_rem(a: [u64; LIMBS], b: [u64; LIMBS]) -> [u64; 2 * LIMBS] {
     out
 }
 
+#[nanorust::kernel = "u256.addmod"]
+#[inline]
+pub const fn addmod(a: [u64; LIMBS], b: [u64; LIMBS], m: [u64; LIMBS]) -> [u64; LIMBS] {
+    if is_zero(m) {
+        return [0; LIMBS];
+    }
+    if lt(a, m) && lt(b, m) {
+        return add_mod_reduced(a, b, m);
+    }
+    let ra = remainder_of(a, m);
+    let rb = remainder_of(b, m);
+    add_mod_reduced(ra, rb, m)
+}
+
+#[nanorust::kernel = "u256.mulmod"]
+#[inline]
+pub const fn mulmod(a: [u64; LIMBS], b: [u64; LIMBS], m: [u64; LIMBS]) -> [u64; LIMBS] {
+    if is_zero(m) {
+        return [0; LIMBS];
+    }
+    let mut x = remainder_of(a, m);
+    let y = remainder_of(b, m);
+    let mut acc = [0; LIMBS];
+    let mut i = 0;
+    while i < BITS as usize {
+        if (y[i / 64] >> (i % 64)) & 1 != 0 {
+            acc = add_mod_reduced(acc, x, m);
+        }
+        x = add_mod_reduced(x, x, m);
+        i += 1;
+    }
+    acc
+}
+
+#[nanorust::kernel = "u256.exp"]
+#[inline]
+pub const fn exp(base: [u64; LIMBS], exponent: [u64; LIMBS]) -> [u64; LIMBS] {
+    let mut result = [1, 0, 0, 0];
+    let mut b = base;
+    let mut e = exponent;
+    while !is_zero(e) {
+        if e[0] & 1 != 0 {
+            result = mul(result, b);
+        }
+        b = mul(b, b);
+        e = shr(e, 1);
+    }
+    result
+}
+
+#[inline]
+const fn remainder_of(a: [u64; LIMBS], m: [u64; LIMBS]) -> [u64; LIMBS] {
+    let out = div_rem(a, m);
+    [out[4], out[5], out[6], out[7]]
+}
+
+#[inline]
+const fn add_mod_reduced(a: [u64; LIMBS], b: [u64; LIMBS], m: [u64; LIMBS]) -> [u64; LIMBS] {
+    let mut sum = [0u64; LIMBS];
+    let mut carry = false;
+    let mut index = 0;
+    while index < LIMBS {
+        let (value, first) = a[index].overflowing_add(b[index]);
+        let (value, second) = value.overflowing_add(carry as u64);
+        sum[index] = value;
+        carry = first | second;
+        index += 1;
+    }
+    if carry || !lt(sum, m) { sub(sum, m) } else { sum }
+}
+
 #[inline]
 const fn significant(a: [u64; LIMBS]) -> usize {
     let mut count = LIMBS;

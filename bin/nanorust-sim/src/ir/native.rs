@@ -40,6 +40,10 @@ pub fn host() -> Target {
     }
 }
 
+pub fn host_is_aarch64() -> bool {
+    matches!(host(), Target::Aarch64Darwin | Target::Aarch64Linux)
+}
+
 pub fn targets() -> Vec<Target> {
     let mut targets = vec![host()];
     if host() != Target::Aarch64Linux && aarch64_available() {

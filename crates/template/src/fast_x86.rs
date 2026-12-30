@@ -7424,16 +7424,21 @@ fn direct_emit_binary_cold(
             {
                 buf_shift128_imm(buf, op, state.vals[ai].slot, imm as u32, dst);
             } else {
-                let b_slot = direct_materialize(
-                    buf,
-                    state.vals[bi_v].kind_only(),
-                    state.vals[bi_v].slot,
-                    state.val_imm[bi_v],
-                    -8,
-                    &mut regs.rax,
-                    &mut regs.flags,
-                    &mut regs.rcx_zero,
-                );
+                let b_kind = state.vals[bi_v].kind_only();
+                let b_slot = if b_kind == VK_WIDE {
+                    state.vals[bi_v].slot
+                } else {
+                    direct_materialize(
+                        buf,
+                        b_kind,
+                        state.vals[bi_v].slot,
+                        state.val_imm[bi_v],
+                        -8,
+                        &mut regs.rax,
+                        &mut regs.flags,
+                        &mut regs.rcx_zero,
+                    )
+                };
                 buf_shift128_var(buf, op, state.vals[ai].slot, b_slot, dst);
             }
             regs.rax = 0;
