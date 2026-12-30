@@ -2797,6 +2797,7 @@ fn prepare_and_check_impl_with_aliases(
     }
     if !early_stop {
         populate_async_meta(&mut world, &items, &checked_map);
+        store_async_meta_nrx(&mut world);
     }
     Ok(PreparedCrate {
         world,
@@ -8065,6 +8066,416 @@ fn emit_sysroot_decode_error_kind_mir(
         builder.push_u32(ExportSection::MirCode, mc_row);
         builder.push_u32(ExportSection::MirCode, 0);
         builder.push_u32(ExportSection::MirCode, schema::TM_RETURN);
+    }
+}
+
+fn encode_nrx_ty_text_cl(world: &World, ty: Ty, out: &mut String, depth: u8, cl: &FastMap<Ty, (u64, u32)>) -> bool {
+    use std::fmt::Write as _;
+    if ty.is_none() || depth > 32 {
+        return false;
+    }
+    let k = world.tys.kind(ty);
+    let a = world.tys.a(ty);
+    let b = world.tys.b(ty);
+    match k {
+        K::Bool => out.push('b'),
+        K::Char => out.push('c'),
+        K::I8 => out.push_str("s1"),
+        K::I16 => out.push_str("s2"),
+        K::I32 => out.push_str("s3"),
+        K::I64 => out.push_str("s4"),
+        K::I128 => out.push_str("s5"),
+        K::Isize => out.push_str("s0"),
+        K::U8 => out.push_str("u1"),
+        K::U16 => out.push_str("u2"),
+        K::U32 => out.push_str("u3"),
+        K::U64 => out.push_str("u4"),
+        K::U128 => out.push_str("u5"),
+        K::Usize => out.push_str("u0"),
+        K::F32 => out.push_str("f1"),
+        K::F64 => out.push_str("f2"),
+        K::Str => out.push('S'),
+        K::Never => out.push('!'),
+        K::Region => out.push('g'),
+        K::Error => out.push('E'),
+        K::Ref => {
+            out.push('&');
+            return encode_nrx_ty_text_cl(world, Ty(a), out, depth + 1, cl);
+        }
+        K::RefMut => {
+            out.push('m');
+            return encode_nrx_ty_text_cl(world, Ty(a), out, depth + 1, cl);
+        }
+        K::Ptr => {
+            out.push('*');
+            return encode_nrx_ty_text_cl(world, Ty(a), out, depth + 1, cl);
+        }
+        K::PtrMut => {
+            out.push('M');
+            return encode_nrx_ty_text_cl(world, Ty(a), out, depth + 1, cl);
+        }
+        K::Slice => {
+            out.push('[');
+            if !encode_nrx_ty_text_cl(world, Ty(a), out, depth + 1, cl) {
+                return false;
+            }
+            out.push(']');
+        }
+        K::Array => {
+            out.push('a');
+            let _ = write!(out, "{b}");
+            out.push(';');
+            return encode_nrx_ty_text_cl(world, Ty(a), out, depth + 1, cl);
+        }
+        K::ArrayConst => {
+            out.push('A');
+            if !encode_nrx_ty_text_cl(world, Ty(b), out, depth + 1, cl) {
+                return false;
+            }
+            out.push(';');
+            return encode_nrx_ty_text_cl(world, Ty(a), out, depth + 1, cl);
+        }
+        K::Tuple => {
+            let args = world.tys.args_of(ty);
+            out.push('(');
+            let _ = write!(out, "{}", args.len());
+            out.push(':');
+            for (i, &arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !encode_nrx_ty_text_cl(world, arg, out, depth + 1, cl) {
+                    return false;
+                }
+            }
+            out.push(')');
+        }
+        K::Adt | K::FnDef | K::Alias => {
+            out.push(match k {
+                K::Adt => 'd',
+                K::FnDef => 'F',
+                _ => 'q',
+            });
+            if !encode_nrx_def_text(world, a, out) {
+                return false;
+            }
+            let args = world.tys.args_of(ty);
+            out.push('(');
+            let _ = write!(out, "{}", args.len());
+            out.push(':');
+            for (i, &arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !encode_nrx_ty_text_cl(world, arg, out, depth + 1, cl) {
+                    return false;
+                }
+            }
+            out.push(')');
+        }
+        K::FnPtr => {
+            out.push('P');
+            let _ = write!(out, "{b}");
+            let args = world.tys.args_of(ty);
+            out.push('(');
+            let _ = write!(out, "{}", args.len());
+            out.push(':');
+            for (i, &arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !encode_nrx_ty_text_cl(world, arg, out, depth + 1, cl) {
+                    return false;
+                }
+            }
+            out.push(')');
+        }
+        K::Param => {
+            out.push('p');
+            let _ = write!(out, "{a}");
+            out.push(';');
+        }
+        K::ConstInt => {
+            out.push('k');
+            let _ = write!(out, "{a}");
+            out.push(';');
+        }
+        K::Foreign => {
+            out.push('x');
+            return encode_nrx_def_text(world, a, out);
+        }
+        K::Closure => {
+            if let Some(info) = world.closures.get(a as usize) {
+                if info.parent_def != NONE && !world.ext.def_src.contains_key(&info.parent_def) {
+                    let local_ord = world.closures[..a as usize]
+                        .iter()
+                        .filter(|c| c.parent_def == info.parent_def)
+                        .count() as u32;
+                    let kind_code: u32 = match info.kind {
+                        crate::world::ClosureKind::Fn => 0,
+                        crate::world::ClosureKind::FnMut => 1,
+                        crate::world::ClosureKind::FnOnce => 2,
+                        crate::world::ClosureKind::Async => 3,
+                    };
+                    out.push('L');
+                    let _ = write!(out, "{kind_code}");
+                    out.push(',');
+                    let mut rel = String::new();
+                    world.push_nrx_canon_path(info.parent_def, &mut rel);
+                    let _ = write!(out, "{}", rel.len());
+                    out.push(':');
+                    out.push_str(&rel);
+                    out.push(',');
+                    let _ = write!(out, "{local_ord}");
+                    out.push(',');
+                    let _ = write!(out, "{}", info.captures.len());
+                    out.push('[');
+                    for (ci, cap) in info.captures.iter().enumerate() {
+                        if ci > 0 {
+                            out.push(',');
+                        }
+                        let mcode: u32 = match cap.mode {
+                            crate::world::CaptureMode::ByValue => 0,
+                            crate::world::CaptureMode::ByRef => 1,
+                            crate::world::CaptureMode::ByMutRef => 2,
+                        };
+                        let _ = write!(out, "{mcode}");
+                        out.push(',');
+                        if !encode_nrx_ty_text_cl(world, cap.ty, out, depth + 1, cl) {
+                            return false;
+                        }
+                    }
+                    out.push(']');
+                    out.push(',');
+                    let _ = write!(out, "{}", info.params.len());
+                    out.push('[');
+                    for (pi, &pt) in info.params.iter().enumerate() {
+                        if pi > 0 {
+                            out.push(',');
+                        }
+                        if !encode_nrx_ty_text_cl(world, pt, out, depth + 1, cl) {
+                            return false;
+                        }
+                    }
+                    out.push(']');
+                    out.push(',');
+                    if !encode_nrx_ty_text_cl(world, info.ret, out, depth + 1, cl) {
+                        return false;
+                    }
+                    let cargs = world.tys.args_of(ty);
+                    out.push('(');
+                    let _ = write!(out, "{}", cargs.len());
+                    out.push(':');
+                    for (ai, &carg) in cargs.iter().enumerate() {
+                        if ai > 0 {
+                            out.push(',');
+                        }
+                        if !encode_nrx_ty_text_cl(world, carg, out, depth + 1, cl) {
+                            return false;
+                        }
+                    }
+                    out.push(')');
+                } else if let Some(&(size, _align)) = cl.get(&ty) {
+                    out.push('a');
+                    let _ = write!(out, "{size}");
+                    out.push(';');
+                    out.push_str("u1");
+                } else {
+                    return false;
+                }
+            } else if let Some(&(size, _align)) = cl.get(&ty) {
+                out.push('a');
+                let _ = write!(out, "{size}");
+                out.push(';');
+                out.push_str("u1");
+            } else {
+                return false;
+            }
+        }
+        K::Dyn => {
+            let Some(preds) = world.dyn_preds_of(a) else {
+                return false;
+            };
+            out.push('D');
+            out.push('(');
+            let _ = write!(out, "{}", preds.len());
+            out.push(':');
+            for (i, (pkind, pdef_hash, pargs, term)) in preds.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}", *pkind as u32);
+                out.push(',');
+                if *pdef_hash == 0 {
+                    out.push('z');
+                } else if world.ext.def_of_hash.contains_key(pdef_hash) || *pdef_hash > (u32::MAX as u128) {
+                    out.push('h');
+                    for shift in (0..32).rev() {
+                        let nib = ((*pdef_hash >> (shift * 4)) & 0xf) as usize;
+                        out.push(b"0123456789abcdef"[nib] as char);
+                    }
+                } else if (*pdef_hash as usize) < world.def_kind.len() {
+                    if !encode_nrx_def_text(world, *pdef_hash as u32, out) {
+                        return false;
+                    }
+                } else {
+                    out.push('h');
+                    for shift in (0..32).rev() {
+                        let nib = ((*pdef_hash >> (shift * 4)) & 0xf) as usize;
+                        out.push(b"0123456789abcdef"[nib] as char);
+                    }
+                }
+                out.push('(');
+                let _ = write!(out, "{}", pargs.len());
+                out.push(':');
+                for (ai, &arg) in pargs.iter().enumerate() {
+                    if ai > 0 {
+                        out.push(',');
+                    }
+                    if !encode_nrx_ty_text_cl(world, arg, out, depth + 1, cl) {
+                        return false;
+                    }
+                }
+                out.push(')');
+                if let Some(tty) = term {
+                    out.push('Y');
+                    if !encode_nrx_ty_text_cl(world, *tty, out, depth + 1, cl) {
+                        return false;
+                    }
+                } else {
+                    out.push('N');
+                }
+            }
+            out.push(')');
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn encode_nrx_def_text(world: &World, def: u32, out: &mut String) -> bool {
+    use std::fmt::Write as _;
+    if def == NONE || (def as usize) >= world.def_kind.len() {
+        return false;
+    }
+    if let Some(&hash) = world.def_hash.get(&def) {
+        out.push('h');
+        for shift in (0..32).rev() {
+            let nib = ((hash >> (shift * 4)) & 0xf) as usize;
+            out.push(b"0123456789abcdef"[nib] as char);
+        }
+        return true;
+    }
+    if let Some(&(rec_id, row)) = world.ext.def_src.get(&def) {
+        let hash = world.ext.recs[rec_id as usize].def_hash(row);
+        out.push('h');
+        for shift in (0..32).rev() {
+            let nib = ((hash >> (shift * 4)) & 0xf) as usize;
+            out.push(b"0123456789abcdef"[nib] as char);
+        }
+        return true;
+    }
+    let mut rel = String::new();
+    world.push_nrx_canon_path(def, &mut rel);
+    out.push('l');
+    let _ = write!(out, "{}", rel.len());
+    out.push(':');
+    out.push_str(&rel);
+    true
+}
+
+fn store_async_meta_nrx(world: &mut World) {
+    use std::fmt::Write as _;
+    let entries: Vec<(u32, crate::world::AsyncBodyMeta)> = world
+        .async_meta
+        .iter()
+        .filter(|&(&opaque_def, _)| !world.ext.def_src.contains_key(&opaque_def) && world.def_params[opaque_def as usize] > 0)
+        .map(|(&k, v)| (k, v.clone()))
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let mut closure_layouts: FastMap<Ty, (u64, u32)> = FastMap::default();
+    for (_, meta) in &entries {
+        let all_tys = meta
+            .local_tys
+            .iter()
+            .copied()
+            .chain(meta.awaits.iter().flat_map(|aw| {
+                std::iter::once(aw.fut_ty)
+                    .chain(std::iter::once(aw.out_ty))
+                    .chain(aw.borrowed.iter().map(|&(_, t)| t))
+            }))
+            .chain(meta.extra_slots.iter().map(|&(_, t)| t))
+            .chain(std::iter::once(meta.output_ty));
+        for ty in all_tys {
+            if world.tys.kind(ty) == K::Closure && !world.tys.has_param(ty) && !closure_layouts.contains_key(&ty) {
+                if let Ok(lid) = crate::layout::layout(world, ty) {
+                    let lay = &world.layouts[lid as usize];
+                    closure_layouts.insert(ty, (lay.size, lay.align));
+                }
+            }
+        }
+    }
+    for (opaque_def, meta) in entries {
+        let mut sym = String::from("__nr_m:a:");
+        world.push_nrx_canon_path(opaque_def, &mut sym);
+        sym.push('=');
+        let _ = write!(sym, "{}", meta.param_count);
+        sym.push('~');
+        if !encode_nrx_def_text(world, meta.owner_def, &mut sym) {
+            continue;
+        }
+        sym.push('~');
+        let _ = write!(sym, "{}", meta.local_tys.len());
+        sym.push('~');
+        let mut ok = true;
+        for &lty in &meta.local_tys {
+            ok &= encode_nrx_ty_text_cl(world, lty, &mut sym, 0, &closure_layouts);
+            sym.push('~');
+        }
+        let _ = write!(sym, "{}", meta.awaits.len());
+        sym.push('~');
+        for aw in &meta.awaits {
+            ok &= encode_nrx_ty_text_cl(world, aw.fut_ty, &mut sym, 0, &closure_layouts);
+            sym.push('~');
+            ok &= encode_nrx_ty_text_cl(world, aw.out_ty, &mut sym, 0, &closure_layouts);
+            sym.push('~');
+            let _ = write!(sym, "{}", aw.borrowed.len());
+            sym.push('~');
+            for &(_, bty) in &aw.borrowed {
+                ok &= encode_nrx_ty_text_cl(world, bty, &mut sym, 0, &closure_layouts);
+                sym.push('~');
+            }
+        }
+        let _ = write!(sym, "{}", meta.extra_slots.len());
+        sym.push('~');
+        for &(_, ety) in &meta.extra_slots {
+            ok &= encode_nrx_ty_text_cl(world, ety, &mut sym, 0, &closure_layouts);
+            sym.push('~');
+        }
+        ok &= encode_nrx_ty_text_cl(world, meta.output_ty, &mut sym, 0, &closure_layouts);
+        if !ok {
+            continue;
+        }
+        let key_ty = Tys::prim(K::U8);
+        if world.monos.contains_key(&(opaque_def, key_ty)) {
+            continue;
+        }
+        world.add_mono(
+            opaque_def,
+            key_ty,
+            crate::world::Mono {
+                symbol: sym,
+                sig: Signature::new(&[], &[]),
+                args: Vec::new(),
+                arg_casts: Vec::new(),
+                ret: crate::world::Pass::Ignore,
+                ret_cast: Vec::new(),
+                can_unwind: false,
+                local: true,
+            },
+        );
     }
 }
 

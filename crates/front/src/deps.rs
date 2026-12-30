@@ -1401,6 +1401,11 @@ impl World {
                 self.ext.adt_loaded.insert(def, true);
                 return true;
             }
+            self.load_ext_async_meta(def);
+            if self.async_meta.contains_key(&def) {
+                self.ext.adt_loaded.insert(def, true);
+                return true;
+            }
         }
         let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
             return false;
@@ -2801,8 +2806,8 @@ impl World {
                 }
             }
             let ty_id = rec.def_type(row);
-            if ty_id != NONE
-                && let Some(cty) = self.rec_ty(rec_id, ty_id)
+            let cty_opt = if ty_id != NONE { self.rec_ty(rec_id, ty_id) } else { None };
+            if let Some(cty) = cty_opt
                 && cty != Tys::ERROR
             {
                 Arc::make_mut(&mut self.opaque_concrete).insert(def, cty);
@@ -2816,7 +2821,8 @@ impl World {
             return;
         };
         let mut cur = NrxDec::new(payload.as_bytes());
-        let concrete = match cur.next_byte() {
+        let first_byte = cur.next_byte();
+        let concrete = match first_byte {
             Some(b'Y') => self.decode_nrx_ty(rec_id, &mut cur, 0),
             Some(b'N') => None,
             _ => return,
@@ -2907,6 +2913,127 @@ impl World {
         }
         if !projs.is_empty() {
             Arc::make_mut(&mut self.opaque_proj).insert(def, projs);
+        }
+    }
+
+    fn load_ext_async_meta(&mut self, def: u32) {
+        if self.async_meta.contains_key(&def) {
+            return;
+        }
+        let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
+            return;
+        };
+        let Some(payload) = self.nrx_meta_payload(rec_id, row, b'a') else {
+            return;
+        };
+        let parts: Vec<&str> = payload.split('~').collect();
+        let mut pi = 0usize;
+        let next_str = |p: &mut usize| -> Option<&str> {
+            if *p < parts.len() {
+                let s = parts[*p];
+                *p += 1;
+                Some(s)
+            } else {
+                None
+            }
+        };
+        let next_u32 = |p: &mut usize| -> Option<u32> { next_str(p).and_then(|s| s.parse::<u32>().ok()) };
+        let Some(param_count) = next_u32(&mut pi) else { return };
+        let owner_def = {
+            let Some(os) = next_str(&mut pi) else { return };
+            let mut oc = NrxDec::new(os.as_bytes());
+            match oc.peek_byte() {
+                Some(b'h') => {
+                    oc.pos += 1;
+                    if let Some(hash) = oc.read_hex_u128_fixed() {
+                        self.def_for_hash(hash).unwrap_or(def)
+                    } else {
+                        def
+                    }
+                }
+                Some(b'l') => {
+                    oc.pos += 1;
+                    if let Some(rel) = oc.read_len_str() {
+                        self.nrx_rec_local_def(rec_id, rel).unwrap_or(def)
+                    } else {
+                        def
+                    }
+                }
+                _ => def,
+            }
+        };
+        let Some(n_locals) = next_u32(&mut pi) else { return };
+        let mut local_tys = Vec::with_capacity(n_locals as usize);
+        for _ in 0..n_locals {
+            let Some(s) = next_str(&mut pi) else { return };
+            let mut cur = NrxDec::new(s.as_bytes());
+            let Some(ty) = self.decode_nrx_ty(rec_id, &mut cur, 0) else {
+                return;
+            };
+            local_tys.push(ty);
+        }
+        let Some(n_awaits) = next_u32(&mut pi) else { return };
+        let mut awaits = Vec::with_capacity(n_awaits as usize);
+        for _ in 0..n_awaits {
+            let Some(fs) = next_str(&mut pi) else { return };
+            let mut fc = NrxDec::new(fs.as_bytes());
+            let Some(fut_ty) = self.decode_nrx_ty(rec_id, &mut fc, 0) else {
+                return;
+            };
+            let Some(os) = next_str(&mut pi) else { return };
+            let mut oc = NrxDec::new(os.as_bytes());
+            let Some(out_ty) = self.decode_nrx_ty(rec_id, &mut oc, 0) else {
+                return;
+            };
+            let Some(n_borrow) = next_u32(&mut pi) else { return };
+            let mut borrowed = Vec::with_capacity(n_borrow as usize);
+            for _ in 0..n_borrow {
+                let Some(bs) = next_str(&mut pi) else { return };
+                let mut bc = NrxDec::new(bs.as_bytes());
+                let Some(bty) = self.decode_nrx_ty(rec_id, &mut bc, 0) else {
+                    return;
+                };
+                borrowed.push((0u32, bty));
+            }
+            awaits.push(crate::world::AsyncAwaitMeta {
+                expr: 0,
+                inner: 0,
+                fut_ty,
+                out_ty,
+                borrowed,
+            });
+        }
+        let Some(n_extra) = next_u32(&mut pi) else { return };
+        let mut extra_slots = Vec::with_capacity(n_extra as usize);
+        for _ in 0..n_extra {
+            let Some(es) = next_str(&mut pi) else { return };
+            let mut ec = NrxDec::new(es.as_bytes());
+            let Some(ety) = self.decode_nrx_ty(rec_id, &mut ec, 0) else {
+                return;
+            };
+            extra_slots.push((0u32, ety));
+        }
+        let Some(outs) = next_str(&mut pi) else { return };
+        let mut outc = NrxDec::new(outs.as_bytes());
+        let Some(output_ty) = self.decode_nrx_ty(rec_id, &mut outc, 0) else {
+            return;
+        };
+        let local_ids: Vec<u32> = (0..local_tys.len() as u32).collect();
+        let meta = crate::world::AsyncBodyMeta {
+            owner_def,
+            body_node: 0,
+            param_count: param_count as usize,
+            local_tys,
+            local_ids,
+            awaits,
+            extra_slots,
+            output_ty,
+        };
+        std::sync::Arc::make_mut(&mut self.async_meta).insert(def, meta);
+        if owner_def != def {
+            std::sync::Arc::make_mut(&mut self.opaque_owner).insert(def, owner_def);
+            std::sync::Arc::make_mut(&mut self.async_opaque).insert(owner_def, def);
+            std::sync::Arc::make_mut(&mut self.async_fns).insert(owner_def);
         }
     }
 

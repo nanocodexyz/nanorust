@@ -973,11 +973,35 @@ impl<'a> Cx<'a> {
                 if tys.a(a) != tys.a(b) {
                     return false;
                 }
-                let count = tys.args_of(a).len();
-                if count != tys.args_of(b).len() {
-                    return false;
+                let ca = tys.args_of(a).len();
+                let cb = tys.args_of(b).len();
+                if ca != cb {
+                    if ka != K::Adt || ca == 0 || cb == 0 {
+                        return false;
+                    }
+                    let common = ca.min(cb);
+                    for index in 0..common {
+                        let (x, y) = (self.world.tys.arg(a, index), self.world.tys.arg(b, index));
+                        if !self.unify(x, y) {
+                            return false;
+                        }
+                    }
+                    let adt_def = self.world.tys.a(a);
+                    let longer = if ca > cb { a } else { b };
+                    let extras: Vec<(usize, Ty)> = (common..ca.max(cb))
+                        .filter_map(|i| {
+                            let e = self.world.tys.arg(longer, i);
+                            self.world.tys.kind(e).is_infer().then_some((i, e))
+                        })
+                        .collect();
+                    for (index, extra) in extras {
+                        if let Some(default) = self.world.param_default(adt_def, index) {
+                            let _ = self.unify(extra, default);
+                        }
+                    }
+                    return true;
                 }
-                for index in 0..count {
+                for index in 0..ca {
                     let (x, y) = (self.world.tys.arg(a, index), self.world.tys.arg(b, index));
                     if !self.unify(x, y) {
                         return false;
@@ -2522,6 +2546,30 @@ impl<'a> Cx<'a> {
                 if !self.has_unresolved(body_ty) {
                     let _ = self.unify(ret, body_ty);
                     ret = self.zonk(self.world.closures[ci].ret);
+                }
+            }
+            if self.has_unresolved(ret) {
+                let cbody = self.world.closures[ci].body;
+                for n in self.src.first(cbody)..=cbody {
+                    if !self.has_unresolved(ret) {
+                        break;
+                    }
+                    if let Res::Def(d) = self.t.res(n) {
+                        let pd = self.world.def_parent[d as usize];
+                        if pd != NONE && self.world.kind(pd) == DefKind::Trait {
+                            let at = self.t.args(n);
+                            if !at.is_none() {
+                                let raw: Vec<Ty> = self.world.tys.args_of(at).to_vec();
+                                if raw.len() >= 2 {
+                                    let rv: Vec<Ty> = raw.iter().map(|&a| self.resolve_vars(a)).collect();
+                                    if rv.iter().any(|r| self.has_unresolved(*r)) {
+                                        let _ = self.unify_unique_trait_impl(pd, &rv);
+                                        ret = self.zonk(self.world.closures[ci].ret);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if self.has_unresolved(ret) {
@@ -9078,6 +9126,7 @@ impl<'a> Cx<'a> {
             K::FnDef => {
                 let def = self.world.tys.a(s);
                 let generic = self.world.tys.args_small(s);
+
                 let sig = self.world.def_ty[def as usize];
                 let raw_all = self.world.tys.args_small(sig);
                 let (_, raw_inputs) = raw_all.split_last().expect("output");
@@ -15514,6 +15563,7 @@ impl<'a> Cx<'a> {
             }
         }
         let mut ext_matches: Vec<(u16, u32, bool)> = Vec::new();
+        let mut ext_has_parametric_arg: Vec<bool> = Vec::new();
         if let Some(&trait_hash) = self.world.def_hash.get(&trait_def) {
             let rows = self.world.impl_rows_for(trait_hash, self_ty);
             for &(rec_id, row, blanket) in rows.iter() {
@@ -15525,6 +15575,7 @@ impl<'a> Cx<'a> {
                 let generic = self.fresh_args(imp_def)?;
                 let pat = self.world.tys.subst(impl_self, &generic);
                 let mut fits = self.unify(pat, self_ty);
+                let mut parametric_trait_arg = false;
                 if fits {
                     for (a, b) in impl_args.iter().skip(1).zip(&resolved[1..]) {
                         let sub = self.world.tys.subst(*a, &generic);
@@ -15532,16 +15583,34 @@ impl<'a> Cx<'a> {
                             fits = false;
                             break;
                         }
+                        if self.world.tys.has_param(*a) {
+                            parametric_trait_arg = true;
+                        }
                     }
                 }
                 self.rollback(snapshot);
                 if fits {
                     ext_matches.push((rec_id, row, blanket));
+                    ext_has_parametric_arg.push(parametric_trait_arg);
                 }
             }
         }
-        if !strict && ext_matches.len() > 1 && ext_matches.iter().any(|&(_, _, b)| !b) {
-            ext_matches.retain(|&(_, _, b)| !b);
+        if !strict && ext_matches.len() > 1 {
+            let has_non_blanket = ext_matches.iter().any(|&(_, _, b)| !b);
+            let has_non_parametric = ext_has_parametric_arg.iter().any(|&p| !p);
+            if has_non_blanket || has_non_parametric {
+                let filtered: Vec<((u16, u32, bool), bool)> = ext_matches
+                    .iter()
+                    .copied()
+                    .zip(ext_has_parametric_arg.iter().copied())
+                    .filter(|&((_, _, blanket), parametric)| {
+                        let keep_blanket = !has_non_blanket || !blanket;
+                        let keep_parametric = !has_non_parametric || !parametric;
+                        keep_blanket && keep_parametric
+                    })
+                    .collect();
+                ext_matches = filtered.iter().map(|&(m, _)| m).collect();
+            }
         }
         if local_matches.len() == 1 && ext_matches.is_empty() {
             let imp = local_matches[0];
