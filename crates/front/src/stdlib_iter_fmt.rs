@@ -9563,7 +9563,7 @@ impl<'a> Lower<'a> {
                     && rk == K::RefMut
                     && values[1].1 == elem_ty
                     && ret_ty == Tys::UNIT
-                    && self.is_inline_total_ord(elem_ty)
+                    && (self.is_inline_total_ord(elem_ty) || self.has_ord_impl(elem_ty))
                     && let Some(ord_def) = self.world.path_def("core::cmp::Ordering")
                     && let Some(less_v) = self.adt_variant_by_name(ord_def, "Less")
                     && (elem_lay.size == 0
@@ -9631,7 +9631,7 @@ impl<'a> Lower<'a> {
                     && self.world.tys.kind(ret_ty) == K::Adt
                     && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
                     && self.world.tys.args_of(ret_ty) == [elem_ty]
-                    && self.is_inline_total_ord(elem_ty)
+                    && (self.is_inline_total_ord(elem_ty) || self.has_ord_impl(elem_ty))
                     && let Some(some_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "Some")
                     && let Some(none_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "None")
                 {
@@ -10893,7 +10893,7 @@ impl<'a> Lower<'a> {
             )
             && let Some(item_ty) = self.iter_item_ty(recv_ty)?
             && self.world.tys.args_of(ret_ty).first() == Some(&item_ty)
-            && self.is_inline_total_ord(item_ty)
+            && (self.is_inline_total_ord(item_ty) || self.has_ord_impl(item_ty))
             && let Some(&(new_def, _)) = self.world.ext_methods(ret_ty, "new", false).first()
             && let Some(&(push_def, _)) = self.world.ext_methods(ret_ty, "push", true).first()
             && let Some(heap) = self.try_lower_iter_fmt_call(new_def, &[], ret_ty, expr)?

@@ -3381,28 +3381,42 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             let is_async = (src.after_attrs(node)..src.hi(node))
                 .take_while(|&token| src.tok(token) != T::KwFn)
                 .any(|token| src.tok(token) == T::KwAsync);
-            if is_async && !world.ext.def_src.contains_key(&def) {
+            if is_async && !world.async_fns.contains(&def) {
                 std::sync::Arc::make_mut(&mut world.async_fns).insert(def);
-                let name = world.syms.intern(&format!("__async_{def}"));
-                let opaque_def = world.add_def(DefKind::Opaque, name, def, node);
-                world.tys.opaque_defs.insert(opaque_def);
-                let pcount = world.def_params[def as usize];
-                world.def_params[opaque_def as usize] = pcount;
-                let p_args: Vec<Ty> = (0..pcount).map(|i| world.tys.param(i)).collect();
-                let opaque_ty = world.tys.adt(opaque_def, &p_args);
-                if let Some(future_def) = world
-                    .lang_def("future_trait")
-                    .or_else(|| world.path_def("core::future::future::Future"))
-                    .or_else(|| world.path_def("core::future::Future"))
-                {
-                    let out_sym = world.syms.intern("Output");
-                    std::sync::Arc::make_mut(&mut world.opaque_bounds).insert(opaque_def, vec![(future_def, Vec::new())]);
-                    std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, vec![(future_def, out_sym, output)]);
+                if world.tys.kind(output) == K::Adt && world.kind(world.tys.a(output)) == DefKind::Opaque {
+                    let opaque_def = world.tys.a(output);
+                    let out_ty = world
+                        .opaque_proj
+                        .get(&opaque_def)
+                        .and_then(|projs| projs.first().map(|p| p.2))
+                        .unwrap_or(Tys::UNIT);
+                    std::sync::Arc::make_mut(&mut world.async_opaque).insert(def, opaque_def);
+                    std::sync::Arc::make_mut(&mut world.async_output).insert(def, out_ty);
+                    if !world.opaque_owner.contains_key(&opaque_def) {
+                        std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
+                    }
+                } else {
+                    let name = world.syms.intern(&format!("__async_{def}"));
+                    let opaque_def = world.add_def(DefKind::Opaque, name, def, node);
+                    world.tys.opaque_defs.insert(opaque_def);
+                    let pcount = world.def_params[def as usize];
+                    world.def_params[opaque_def as usize] = pcount;
+                    let p_args: Vec<Ty> = (0..pcount).map(|i| world.tys.param(i)).collect();
+                    let opaque_ty = world.tys.adt(opaque_def, &p_args);
+                    if let Some(future_def) = world
+                        .lang_def("future_trait")
+                        .or_else(|| world.path_def("core::future::future::Future"))
+                        .or_else(|| world.path_def("core::future::Future"))
+                    {
+                        let out_sym = world.syms.intern("Output");
+                        std::sync::Arc::make_mut(&mut world.opaque_bounds).insert(opaque_def, vec![(future_def, Vec::new())]);
+                        std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, vec![(future_def, out_sym, output)]);
+                    }
+                    std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
+                    std::sync::Arc::make_mut(&mut world.async_opaque).insert(def, opaque_def);
+                    std::sync::Arc::make_mut(&mut world.async_output).insert(def, output);
+                    output = opaque_ty;
                 }
-                std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
-                std::sync::Arc::make_mut(&mut world.async_opaque).insert(def, opaque_def);
-                std::sync::Arc::make_mut(&mut world.async_output).insert(def, output);
-                output = opaque_ty;
             }
             inputs.push(output);
             let flags = if is_variadic { crate::ty::FN_PTR_VARIADIC } else { 0 };
@@ -7606,13 +7620,22 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
             false,
         )?;
         let entry = std::sync::Arc::make_mut(&mut world.bounds).entry(def).or_default();
-        entry.push((ty, trait_def, args.clone()));
-        entry.extend(local_extra_bounds);
+        let bound_item = (ty, trait_def, args.clone());
+        if !entry.contains(&bound_item) {
+            entry.push(bound_item);
+        }
+        for extra in local_extra_bounds {
+            if !entry.contains(&extra) {
+                entry.push(extra);
+            }
+        }
         if !local_proj.is_empty() {
-            std::sync::Arc::make_mut(&mut world.proj_bounds)
-                .entry(def)
-                .or_default()
-                .extend(local_proj.iter().copied());
+            let pentry = std::sync::Arc::make_mut(&mut world.proj_bounds).entry(def).or_default();
+            for p in &local_proj {
+                if !pentry.contains(p) {
+                    pentry.push(*p);
+                }
+            }
         }
         if !matches!(world.kind(def), DefKind::Trait | DefKind::AssocTy) {
             propagate_trait_assoc_bounds(world, def, ty, trait_def, &args);
@@ -8063,6 +8086,7 @@ fn bridge_ext_mod(
                             let _ = world.ext_def_ty(ext_def);
                             let _ = collect_bounds(world, items, ext_def, file);
                             collect_body_items(world, items, file, node, module, ext_def);
+                            bridge_ext_detect_async(world, items, file, node, ext_def);
                         }
                     }
                 }
@@ -8387,6 +8411,7 @@ pub fn bridge_ext_crate(
                 items.params.insert(ext_fn_def, fn_params);
                 let _ = collect_bounds(world, items, ext_fn_def, file);
                 collect_body_items(world, items, file, fn_node, module, ext_fn_def);
+                bridge_ext_detect_async(world, items, file, fn_node, ext_fn_def);
             }
         }
     }
@@ -8401,4 +8426,66 @@ pub fn bridge_ext_crate(
             break;
         }
     }
+}
+
+fn bridge_ext_detect_async(world: &mut World, items: &Items, file: u32, fn_node: u32, fn_def: u32) {
+    if world.async_fns.contains(&fn_def) {
+        return;
+    }
+    let is_async = {
+        let src = items.files[file as usize].src();
+        (src.after_attrs(fn_node)..src.hi(fn_node))
+            .take_while(|&token| src.tok(token) != T::KwFn)
+            .any(|token| src.tok(token) == T::KwAsync)
+    };
+    if !is_async {
+        return;
+    }
+    let sig = world.def_ty[fn_def as usize];
+    if sig.is_none() || world.tys.kind(sig) != K::FnPtr {
+        return;
+    }
+    let args_vec: Vec<Ty> = world.tys.args_of(sig).to_vec();
+    let Some(&ret) = args_vec.last() else {
+        return;
+    };
+    if world.tys.kind(ret) == K::Adt && world.kind(world.tys.a(ret)) == DefKind::Opaque {
+        let opaque_def = world.tys.a(ret);
+        let output_ty = world
+            .opaque_proj
+            .get(&opaque_def)
+            .and_then(|projs| projs.first().map(|p| p.2))
+            .unwrap_or(Tys::UNIT);
+        std::sync::Arc::make_mut(&mut world.async_fns).insert(fn_def);
+        std::sync::Arc::make_mut(&mut world.async_opaque).insert(fn_def, opaque_def);
+        std::sync::Arc::make_mut(&mut world.async_output).insert(fn_def, output_ty);
+        if !world.opaque_owner.contains_key(&opaque_def) {
+            std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, fn_def);
+        }
+        return;
+    }
+    let pcount = world.def_params[fn_def as usize];
+    let name = world.syms.intern(&format!("__async_{fn_def}"));
+    let opaque_def = world.add_def(DefKind::Opaque, name, fn_def, fn_node);
+    world.tys.opaque_defs.insert(opaque_def);
+    world.def_params[opaque_def as usize] = pcount;
+    let p_args: Vec<Ty> = (0..pcount).map(|i| world.tys.param(i)).collect();
+    let opaque_ty = world.tys.adt(opaque_def, &p_args);
+    if let Some(future_def) = world
+        .lang_def("future_trait")
+        .or_else(|| world.path_def("core::future::future::Future"))
+        .or_else(|| world.path_def("core::future::Future"))
+    {
+        let out_sym = world.syms.intern("Output");
+        std::sync::Arc::make_mut(&mut world.opaque_bounds).insert(opaque_def, vec![(future_def, Vec::new())]);
+        std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, vec![(future_def, out_sym, ret)]);
+    }
+    std::sync::Arc::make_mut(&mut world.async_fns).insert(fn_def);
+    std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, fn_def);
+    std::sync::Arc::make_mut(&mut world.async_opaque).insert(fn_def, opaque_def);
+    std::sync::Arc::make_mut(&mut world.async_output).insert(fn_def, ret);
+    let mut new_inputs: Vec<Ty> = args_vec[..args_vec.len() - 1].to_vec();
+    new_inputs.push(opaque_ty);
+    let flags = world.tys.b(sig);
+    world.def_ty[fn_def as usize] = world.tys.fn_ptr(&new_inputs, flags);
 }

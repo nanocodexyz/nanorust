@@ -976,6 +976,14 @@ impl<'a> Cx<'a> {
             }
             K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure => {
                 if tys.a(a) != tys.a(b) {
+                    if ka == K::Adt && self.world.ext_defs_same_path(tys.a(a), tys.a(b)) {
+                        let aa_args: Vec<Ty> = self.world.tys.args_of(a).to_vec();
+                        let ba_args: Vec<Ty> = self.world.tys.args_of(b).to_vec();
+                        if aa_args.len() != ba_args.len() {
+                            return false;
+                        }
+                        return aa_args.iter().zip(ba_args.iter()).all(|(&x, &y)| self.unify(x, y));
+                    }
                     return false;
                 }
                 let ca = tys.args_of(a).len();
@@ -2763,7 +2771,7 @@ impl<'a> Cx<'a> {
             {
                 return type_error("cannot move out of a shared reference", node);
             }
-            if info.kind == ClosureKind::Async || info.captures.is_empty() {
+            if info.captures.is_empty() {
                 continue;
             }
             let moves = crate::borrowck::closure_local_moves(self.world, self.src, &self.t, info.body);
@@ -2772,7 +2780,9 @@ impl<'a> Cx<'a> {
                 if moves.contains(&capture.local) {
                     capture.mode = CaptureMode::ByValue;
                     capture.ty = self.t.locals[capture.local as usize].ty;
-                    info.kind = ClosureKind::FnOnce;
+                    if info.kind != ClosureKind::Async {
+                        info.kind = ClosureKind::FnOnce;
+                    }
                 }
             }
         }
@@ -6552,6 +6562,27 @@ impl<'a> Cx<'a> {
         self.diverges = saved_div;
         self.loops = saved_loops;
         body_res?;
+        for &(local, mode) in &frame.captures {
+            if mode == CaptureMode::ByValue {
+                let local_ty = self.resolve_vars(self.t.locals[local as usize].ty);
+                let is_copy = !local_ty.is_scratch()
+                    && !self.world.tys.has_infer(local_ty)
+                    && crate::borrowck::is_copy_type(self.world, self.src, local_ty, self.t.def);
+                if !is_copy {
+                    for outer in self.closure_stack.iter_mut().rev() {
+                        if local >= outer.min_local {
+                            break;
+                        }
+                        if outer.kind != ClosureKind::Async {
+                            outer.kind = ClosureKind::FnOnce;
+                        }
+                        if let Some(entry) = outer.captures.iter_mut().find(|(l, _)| *l == local) {
+                            entry.1 = CaptureMode::ByValue;
+                        }
+                    }
+                }
+            }
+        }
         let mut captures = Vec::with_capacity(frame.captures.len());
         for (local, mode) in frame.captures {
             let local_ty = self.t.locals[local as usize].ty;
@@ -8806,6 +8837,7 @@ impl<'a> Cx<'a> {
     fn param_fn_bound(&mut self, def: u32, param_ty: Ty) -> Option<(ClosureKind, Vec<Ty>, Ty)> {
         let mut cursor = def;
         while cursor != NONE {
+            self.world.load_ext_bounds_meta(cursor);
             if let Some(bounds) = self.world.bounds.get(&cursor).cloned() {
                 for (bty, trait_def, bargs) in bounds {
                     if bty == param_ty
@@ -10516,6 +10548,7 @@ impl<'a> Cx<'a> {
     }
 
     fn infer_method_bounds(&mut self, method: u32, generic: &[Ty], node: u32) -> R<()> {
+        self.world.load_ext_bounds_meta(method);
         let Some(bounds) = self.world.bounds.get(&method).cloned() else {
             return Ok(());
         };
@@ -10540,11 +10573,40 @@ impl<'a> Cx<'a> {
                 }
                 continue;
             }
-            if self.is_ext(trait_def) || self.world.tys.kind(actual) != K::Adt || self.has_unresolved(arg) {
+            if self.world.tys.kind(actual) != K::Adt || self.has_unresolved(arg) {
                 continue;
             }
-            let candidates = self.world.trait_impls_for_owned(trait_def, actual);
-            let &[imp] = &*candidates else { continue };
+            let imp = if !self.is_ext(trait_def) {
+                let candidates = self.world.trait_impls_for_owned(trait_def, actual);
+                let &[imp] = &*candidates else { continue };
+                imp
+            } else {
+                let adt_def = self.world.tys.a(actual);
+                let mut found: Option<u32> = None;
+                let mut ambiguous = false;
+                for (&cand, &(tr, _)) in self.world.impl_trait.iter() {
+                    if tr != trait_def {
+                        continue;
+                    }
+                    let Some(&pat) = self.world.impl_self.get(&cand) else {
+                        continue;
+                    };
+                    if self.world.tys.kind(pat) == K::Adt
+                        && (self.world.tys.a(pat) == adt_def || self.world.ext_defs_same_path(self.world.tys.a(pat), adt_def))
+                    {
+                        if found.is_some() {
+                            ambiguous = true;
+                            break;
+                        }
+                        found = Some(cand);
+                    }
+                }
+                if ambiguous {
+                    continue;
+                }
+                let Some(imp) = found else { continue };
+                imp
+            };
             let Some(&pattern) = self.world.impl_self.get(&imp) else { continue };
             let Some((_, impl_args)) = self.world.impl_trait.get(&imp) else {
                 continue;
@@ -10554,6 +10616,7 @@ impl<'a> Cx<'a> {
             if !self.world.match_ty(pattern, actual, &mut binds) || !self.world.match_ty(impl_arg, arg, &mut binds) {
                 continue;
             }
+            self.world.load_ext_bounds_meta(imp);
             let Some(predicates) = self.world.bounds.get(&imp).cloned() else {
                 continue;
             };
@@ -11914,6 +11977,27 @@ impl<'a> Cx<'a> {
         self.diverges = saved_div;
         self.loops = saved_loops;
         body_res?;
+        for &(local, mode) in &frame.captures {
+            if mode == CaptureMode::ByValue {
+                let local_ty = self.resolve_vars(self.t.locals[local as usize].ty);
+                let is_copy = !local_ty.is_scratch()
+                    && !self.world.tys.has_infer(local_ty)
+                    && crate::borrowck::is_copy_type(self.world, self.src, local_ty, self.t.def);
+                if !is_copy {
+                    for outer in self.closure_stack.iter_mut().rev() {
+                        if local >= outer.min_local {
+                            break;
+                        }
+                        if outer.kind != ClosureKind::Async {
+                            outer.kind = ClosureKind::FnOnce;
+                        }
+                        if let Some(entry) = outer.captures.iter_mut().find(|(l, _)| *l == local) {
+                            entry.1 = CaptureMode::ByValue;
+                        }
+                    }
+                }
+            }
+        }
         let mut captures = Vec::with_capacity(frame.captures.len());
         let mut kind = frame.kind;
         let mut field_moves = None;
@@ -13438,13 +13522,16 @@ impl<'a> Cx<'a> {
         let mut cursor = self.t.def;
         let mut raw_bounds = Vec::new();
         while cursor != NONE {
+            self.world.load_ext_bounds_meta(cursor);
             if let Some(found) = self.world.bounds.get(&cursor) {
                 for (ty, trait_def, args) in found {
                     if *ty == s {
                         let mut prefix = Vec::with_capacity(args.len() + 1);
                         prefix.push(s);
                         prefix.extend_from_slice(args);
-                        raw_bounds.push((*trait_def, prefix));
+                        if !raw_bounds.iter().any(|(td, prior)| *td == *trait_def && *prior == prefix) {
+                            raw_bounds.push((*trait_def, prefix));
+                        }
                     }
                 }
             }
@@ -14814,8 +14901,20 @@ impl<'a> Cx<'a> {
             {
                 pending.push((parent, subject, arg));
             }
+            self.world.load_ext_bounds_meta(def);
             if let Some(bounds) = self.world.bounds.get(&def).cloned() {
                 for (raw, trait_def, args) in bounds {
+                    if args.is_empty() {
+                        let raw_sub = self.world.tys.subst(raw, &generic);
+                        let subject = self.resolve_vars(raw_sub);
+                        if self.world.tys.kind(subject) == K::IntVar
+                            && !self.implemented(trait_def, &[Tys::I32], 0)?
+                            && self.implemented(trait_def, &[Tys::USIZE], 0)?
+                        {
+                            let _ = self.unify(subject, Tys::USIZE);
+                        }
+                        continue;
+                    }
                     let &[arg] = args.as_slice() else { continue };
                     let subject = self.world.tys.subst(raw, &generic);
                     let arg = self.world.tys.subst(arg, &generic);
@@ -14849,6 +14948,7 @@ impl<'a> Cx<'a> {
             .lang_def("future_trait")
             .or_else(|| self.world.path_def("core::future::future::Future"))
             .or_else(|| self.world.path_def("core::future::Future"));
+        self.world.load_ext_bounds_meta(def);
         if let Some(local_projs) = self.world.proj_bounds.get(&def).cloned() {
             let iter_def = self.world.lang_def("iterator");
             for _pass in 0..2 {
@@ -14886,13 +14986,13 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        if !generic.iter().any(|&t| {
-            let z = self.zonk(t);
-            self.has_unresolved(z)
-        }) {
-            return Ok(());
-        }
-        if defer_bounds {
+        if defer_bounds
+            && generic.iter().any(|&t| {
+                let r = self.resolve_vars(t);
+                self.has_unresolved(r)
+            })
+        {
+            self.world.load_ext_bounds_meta(def);
             let parent = self.world.def_parent[def as usize];
             if self.world.bounds.contains_key(&def)
                 || (parent != NONE && self.world.kind(parent) == DefKind::Trait && self.world.def_params[parent as usize] == 2)
@@ -14900,6 +15000,12 @@ impl<'a> Cx<'a> {
                 let tuple = self.world.tys.tuple(generic);
                 self.deferred_bounds.push((def, tuple));
             }
+        }
+        if !generic.iter().any(|&t| {
+            let z = self.zonk(t);
+            self.has_unresolved(z)
+        }) {
+            return Ok(());
         }
         let projs = self.world.ext_def_projections(def);
         if projs.is_empty() {

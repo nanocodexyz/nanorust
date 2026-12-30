@@ -1161,6 +1161,72 @@ impl World {
         self.def_for_hash(hash)
     }
 
+    pub fn ext_defs_same_path(&self, da: u32, db: u32) -> bool {
+        if da == db {
+            return true;
+        }
+        let a_ext = self.ext.def_src.contains_key(&da) || self.def_hash.contains_key(&da);
+        let b_ext = self.ext.def_src.contains_key(&db) || self.def_hash.contains_key(&db);
+        if !a_ext || !b_ext {
+            return false;
+        }
+        if self.kind(da) != self.kind(db) || self.def_name[da as usize] != self.def_name[db as usize] {
+            return false;
+        }
+        if self.ext_defs_same_span(da, db) {
+            return true;
+        }
+        let pa = self.def_parent[da as usize];
+        let pb = self.def_parent[db as usize];
+        if pa == pb {
+            return true;
+        }
+        if pa == NONE || pb == NONE {
+            return false;
+        }
+        if self.def_parent[pa as usize] == NONE && self.def_parent[pb as usize] == NONE {
+            return self.ext_crate_roots_same(pa, pb);
+        }
+        self.ext_defs_same_path(pa, pb)
+    }
+
+    fn ext_defs_same_span(&self, da: u32, db: u32) -> bool {
+        if let (Some(&(ra, row_a)), Some(&(rb, row_b))) = (self.ext.def_src.get(&da), self.ext.def_src.get(&db))
+            && (ra as usize) < self.ext.recs.len()
+            && (rb as usize) < self.ext.recs.len()
+            && let (Some(sa), Some(sb)) = (
+                self.ext.recs[ra as usize].def_span(row_a),
+                self.ext.recs[rb as usize].def_span(row_b),
+            )
+            && !sa.0.is_empty()
+        {
+            return sa == sb;
+        }
+        false
+    }
+
+    fn ext_root_crate_name(&self, root: u32) -> &str {
+        let name = self.syms.str(self.def_name[root as usize]);
+        if name != "crate" && !name.is_empty() {
+            return name;
+        }
+        if let Some(&(rec_id, _)) = self.ext.def_src.get(&root)
+            && (rec_id as usize) < self.ext.recs.len()
+        {
+            let k = self.ext.recs[rec_id as usize].krate();
+            if !k.is_empty() {
+                return k;
+            }
+        }
+        name
+    }
+
+    fn ext_crate_roots_same(&self, a: u32, b: u32) -> bool {
+        let ka = self.ext_root_crate_name(a);
+        let kb = self.ext_root_crate_name(b);
+        !ka.is_empty() && ka == kb
+    }
+
     pub fn path_def(&mut self, path: &str) -> Option<u32> {
         self.sync_ext_caches();
         if let Some(&cached) = self.ext.path_def_cache.get(path) {
@@ -2574,16 +2640,26 @@ impl World {
 
     pub fn preload_ext_opaque_meta(&mut self) {
         self.ensure_nrx_meta_indexed();
-        let mut keys: Vec<(u16, u32)> = self
+        let mut keys: Vec<(u16, u32, u8)> = self
             .ext
             .nrx_meta_by_def
             .keys()
-            .filter_map(|&(rec_id, def_row, tag)| if tag == b'o' { Some((rec_id, def_row)) } else { None })
+            .filter_map(|&(rec_id, def_row, tag)| {
+                if tag == b'o' || tag == b'a' {
+                    Some((rec_id, def_row, tag))
+                } else {
+                    None
+                }
+            })
             .collect();
         keys.sort_unstable();
-        for (rec_id, def_row) in keys {
+        for (rec_id, def_row, tag) in keys {
             let hash = self.ext.recs[rec_id as usize].def_hash(def_row);
-            let _ = self.def_for_hash(hash);
+            if let Some(def) = self.def_for_hash(hash)
+                && tag == b'a'
+            {
+                self.load_ext_async_meta(def);
+            }
         }
     }
 
@@ -4866,6 +4942,12 @@ impl World {
                 }
             }
         }
+        if !binds.iter().all(|b| !b.is_none()) {
+            self.load_ext_bounds_meta(impl_def);
+            if self.fill_local_impl_binds(impl_def, binds) {
+                return true;
+            }
+        }
         binds.iter().all(|b| !b.is_none())
     }
 
@@ -5236,7 +5318,22 @@ impl World {
                 binds[index] = concrete;
                 return true;
             }
-            return binds[index] == concrete;
+            if binds[index] == concrete {
+                return true;
+            }
+            let bound = binds[index];
+            if self.tys.kind(bound) == K::Adt
+                && self.tys.kind(concrete) == K::Adt
+                && self.tys.a(bound) != self.tys.a(concrete)
+                && self.ext_defs_same_path(self.tys.a(bound), self.tys.a(concrete))
+            {
+                let bargs = self.tys.args_of(bound);
+                let cargs = self.tys.args_of(concrete);
+                if bargs.len() == cargs.len() {
+                    return (0..bargs.len()).all(|i| self.match_ty(self.tys.arg(bound, i), self.tys.arg(concrete, i), binds));
+                }
+            }
+            return false;
         }
         if kind == K::Region || self.tys.kind(concrete) == K::Region {
             return kind == self.tys.kind(concrete);
@@ -5255,8 +5352,12 @@ impl World {
             let cl = Ty(self.tys.b(concrete));
             return self.match_ty(pe, ce, binds) && self.match_ty(pl, cl, binds);
         }
-        if kind != self.tys.kind(concrete)
-            || self.tys.a(pattern) != self.tys.a(concrete) && !matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array)
+        if kind != self.tys.kind(concrete) {
+            return false;
+        }
+        if self.tys.a(pattern) != self.tys.a(concrete)
+            && !matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array)
+            && !(kind == K::Adt && self.ext_defs_same_path(self.tys.a(pattern), self.tys.a(concrete)))
         {
             return false;
         }
@@ -5619,6 +5720,17 @@ impl World {
                 for (def, all, _, _) in dedup {
                     found.push((def, all));
                 }
+            }
+        }
+        if found.is_empty() && self.tys.kind(self_ty) == K::Adt {
+            let adt_def = self.tys.a(self_ty);
+            if self.kind(adt_def) == DefKind::Opaque
+                && self
+                    .opaque_bounds
+                    .get(&adt_def)
+                    .is_some_and(|b| b.iter().any(|(td, _)| *td == trait_def))
+            {
+                found.push((method, args.to_vec()));
             }
         }
         if found.len() != 1 {

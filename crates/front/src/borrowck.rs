@@ -2118,6 +2118,16 @@ impl<'a> Builder<'a> {
                 }
                 NONE
             }
+            N::ExprAwait => {
+                let ch = self.src.children(expr);
+                if let Some(&inner) = ch.first() {
+                    let s = self.lower_expr_value(inner, None);
+                    if s != NONE {
+                        self.push_op(Op::UseSlot(s));
+                    }
+                }
+                NONE
+            }
             N::ExprTry => {
                 let ch = self.src.children(expr);
                 let Some(&inner) = ch.first() else {

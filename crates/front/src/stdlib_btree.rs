@@ -3842,6 +3842,15 @@ impl<'a> Lower<'a> {
         }) else {
             return Ok(None);
         };
+        if self.world.tys.kind(inner_ty) == K::Adt
+            && self.world.path_eq(self.world.tys.a(inner_ty), "core::num::nonzero::NonZero")
+            && let Some(&elem_ty) = self.world.tys.args_of(inner_ty).first()
+            && self.world.tys.kind(elem_ty).is_int()
+        {
+            let args = self.world.tys.tuple(&[elem_ty]);
+            let abi = self.abi_for(display, args, node)?;
+            return Ok(Some(abi.func));
+        }
         if self.is_str_escape_display(inner_ty) {
             return self.fmt_thunk_fn(inner_ty, Some(display), node);
         }

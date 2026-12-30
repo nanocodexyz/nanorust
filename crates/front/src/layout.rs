@@ -545,7 +545,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                     flags: None,
                 }
             } else {
-                return unsupported("layout of this type", NONE);
+                return unsupported("layout of ArrayConst type", NONE);
             }
         }
         K::Alias => {
@@ -606,9 +606,9 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                     return Ok((*world.layouts[id as usize]).clone());
                 }
             }
-            return unsupported("layout of this type", NONE);
+            return unsupported("layout of unresolved Alias type", NONE);
         }
-        _ => return unsupported("layout of this type", NONE),
+        _ => return unsupported("layout of unhandled kind", NONE),
     })
 }
 
@@ -1079,7 +1079,10 @@ pub fn compute_async_frame(
     args: &[Ty],
 ) -> R<std::sync::Arc<crate::world::AsyncFrameLayout>> {
     if let Some(existing) = world.async_frames.get(&fut_ty) {
-        return Ok(std::sync::Arc::clone(existing));
+        let stale_ast = existing.await_offs.iter().any(|aw| aw.0 == 0) && meta.awaits.iter().any(|aw| aw.expr != 0);
+        if !stale_ast {
+            return Ok(std::sync::Arc::clone(existing));
+        }
     }
     let mut offset = 4u64;
     let mut align = 4u32;
