@@ -580,6 +580,197 @@ impl<'a> Lower<'a> {
         self.world.name(def) == "Option" && self.is_owned_fd_type(args[0])
     }
 
+    pub(super) fn try_lower_sync_fmt_blanket(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        if values.is_empty() {
+            return Ok(None);
+        }
+        let name = self.world.name(def).to_string();
+        if !matches!(name.as_str(), "fmt" | "as_pthread_t" | "to_owned" | "into") {
+            return Ok(None);
+        }
+        let recv_ty = values[0].1;
+        let rk = self.world.tys.kind(recv_ty);
+        let is_result = self.world.tys.kind(ret_ty) == K::Adt && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty));
+
+        if name == "as_pthread_t" && values.len() == 1 && rk.is_ref() && self.lay(ret_ty)?.size == 8 {
+            let handle = self.world.tys.inner(recv_ty);
+            if self.world.tys.kind(handle) == K::Adt
+                && matches!(
+                    self.world.path_small(self.world.tys.a(handle)).as_str(),
+                    "std::thread::join_handle::JoinHandle" | "std::thread::JoinHandle"
+                )
+            {
+                self.world.load_adt(self.world.tys.a(handle));
+                let (layout, fields) = self.field_layout(handle, NONE)?;
+                if let [inner] = &*fields
+                    && let Some((native_off, native_ty)) = self.field_offset_by_name(*inner, "native")?
+                    && let Some((tid_rel, _)) = self.field_offset_by_name(native_ty, "id")?
+                {
+                    let ptr = self.scalar(values[0].0, recv_ty)?;
+                    let offset = (layout.offsets[0] + native_off + tid_rel) as i32;
+                    let tid = self.b.load(Type::I64, MemFlags::aligned(8), ptr, offset);
+                    return Ok(Some(V::Scalar(tid)));
+                }
+            }
+        }
+
+        if name == "fmt" && values.len() == 2 && rk.is_ref() && is_result && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt {
+            let self_ty = self.world.tys.inner(recv_ty);
+            let self_path = self.world.path_small(self.world.tys.a(self_ty));
+            if matches!(
+                self_path.as_str(),
+                "std::thread::join_handle::JoinHandle" | "std::thread::JoinHandle"
+            ) && self.world.is_debug_fmt_method(def)
+            {
+                return self.emit_fmt_literal(values[1], "JoinHandle { .. }", ret_ty, expr);
+            }
+            if self_path == "alloc::borrow::Cow" {
+                if self.world.is_display_fmt_method(def) {
+                    return self.lower_cow_display_fmt(values[0], values[1], ret_ty, expr);
+                }
+                if self.world.is_debug_fmt_method(def) {
+                    return self.try_lower_debug_fmt(values[0], values[1], ret_ty, 0, expr);
+                }
+            }
+        }
+
+        if name == "to_owned" && values.len() == 1 && rk.is_ref() {
+            let inner_ty = self.world.tys.inner(recv_ty);
+            if ret_ty == inner_ty
+                && self.world.tys.kind(ret_ty) == K::Adt
+                && !self.is_std_ext_def(self.world.tys.a(ret_ty))
+                && let Some(clone_trait) = self.world.lang_def("clone")
+                && let Some(clone_def) = self.world.trait_method(clone_trait, "clone")
+            {
+                let addr = self.scalar(values[0].0, recv_ty)?;
+                return self.lower_clone_value(addr, ret_ty, clone_def, expr).map(Some);
+            }
+        }
+
+        if name == "into" && values.len() == 1 && self.world.tys.kind(ret_ty) == K::Adt {
+            let ret_path = self.world.path_small(self.world.tys.a(ret_ty));
+            if ret_path == "alloc::borrow::Cow"
+                && rk.is_ref()
+                && let inner_ty = self.world.tys.inner(recv_ty)
+                && self.world.tys.kind(inner_ty) == K::Adt
+                && self.world.prelude_def("String", true) == Some(self.world.tys.a(inner_ty))
+                && self.world.tys.args_of(ret_ty).last() == Some(&Tys::STR)
+                && let Some(bor_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "Borrowed")
+                && let Some((ptr, len, None)) = self.extract_as_bytes_arg(values[0], expr)?
+            {
+                return self.construct(ret_ty, bor_v, &[V::Pair(ptr, len)]).map(Some);
+            }
+            if rk == K::Adt
+                && self.world.path_small(self.world.tys.a(recv_ty)) == "alloc::borrow::Cow"
+                && (self.world.prelude_def("Vec", true) == Some(self.world.tys.a(ret_ty))
+                    || self.world.prelude_def("String", true) == Some(self.world.tys.a(ret_ty)))
+                && let Some(&(into_owned, _)) = self.world.ext_methods(recv_ty, "into_owned", true).first()
+            {
+                return self.try_lower_std_method(into_owned, values, ret_ty, expr);
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn lower_cow_display_fmt(
+        &mut self,
+        (recv_val, recv_ty): (V, Ty),
+        (fmt_val, fmt_ty): (V, Ty),
+        ret_ty: Ty,
+        expr: u32,
+    ) -> R<Option<V>> {
+        let self_ty = self.world.tys.inner(recv_ty);
+        let cow_def = self.world.tys.a(self_ty);
+        self.world.load_adt(cow_def);
+        let Some(bor_v) = self.adt_variant_by_name(cow_def, "Borrowed") else {
+            return Ok(None);
+        };
+        let Some(own_v) = self.adt_variant_by_name(cow_def, "Owned") else {
+            return Ok(None);
+        };
+        let Some(&inner_t) = self.world.tys.args_of(self_ty).last() else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(inner_t) != K::Adt {
+            return Ok(None);
+        }
+        let (_, own_ftys) = self.field_layout(self_ty, own_v)?;
+        let Some(&raw_own_ty) = own_ftys.first() else {
+            return Ok(None);
+        };
+        let own_ty = self.world.normalize_deep(raw_own_ty);
+        let Some(display_trait) = self.world.path_def("core::fmt::Display") else {
+            return Ok(None);
+        };
+        let Some(display_fmt_def) = self.world.trait_method(display_trait, "fmt") else {
+            return Ok(None);
+        };
+        let addr = self.scalar(recv_val, recv_ty)?;
+        let place = Place::Mem(addr, None);
+        let Some(is_bor) = self.variant_test(place, self_ty, bor_v)? else {
+            return Ok(None);
+        };
+        let dest = self.dest(ret_ty)?;
+        let bor_bb = self.b.create_block();
+        let own_bb = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.brif(is_bor, bor_bb, &[], own_bb, &[]);
+
+        self.b.switch_to_block(bor_bb);
+        let bp = self.project_field_any(place, self_ty, bor_v, 0, expr)?;
+        let ref_inner = self.world.tys.reference(inner_t, false);
+        let bv = self.read(bp, ref_inner)?;
+        let bargs = self.world.tys.tuple(&[inner_t]);
+        let babi = self.abi_for(display_fmt_def, bargs, expr)?;
+        let br = self.call_args(&babi, &[(bv, ref_inner), (fmt_val, fmt_ty)], ret_ty)?;
+        if !self.dead() {
+            if let Some(d) = dest {
+                self.store(d, br, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+        }
+
+        self.b.switch_to_block(own_bb);
+        let op = self.project_field_any(place, self_ty, own_v, 0, expr)?;
+        let oaddr = self.place_addr(op, own_ty, expr)?;
+        let own_ref = self.world.tys.reference(own_ty, false);
+        let oargs = self.world.tys.tuple(&[own_ty]);
+        let oabi = self.abi_for(display_fmt_def, oargs, expr)?;
+        let or = self.call_args(&oabi, &[(V::Scalar(oaddr), own_ref), (fmt_val, fmt_ty)], ret_ty)?;
+        if !self.dead() {
+            if let Some(d) = dest {
+                self.store(d, or, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+        }
+
+        self.b.switch_to_block(join);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
+    pub(super) fn emit_fmt_literal(&mut self, (fmt_val, fmt_ty): (V, Ty), text: &str, ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let fmt_inner = self.world.tys.inner(fmt_ty);
+        let Some(&(write_str_def, _)) = self.world.ext_methods(fmt_inner, "write_str", true).first() else {
+            return Ok(None);
+        };
+        let write_str_args = if let Some(kinds) = self.world.param_kinds(write_str_def) {
+            let mut g = Vec::with_capacity(kinds.len());
+            for k in kinds {
+                if k == nanorust_export::schema::PARAM_LIFETIME {
+                    g.push(Tys::REGION);
+                }
+            }
+            if g.is_empty() { Tys::UNIT } else { self.world.tys.tuple(&g) }
+        } else {
+            Tys::UNIT
+        };
+        let write_str_abi = self.abi_for(write_str_def, write_str_args, expr)?;
+        self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, text, ret_ty).map(Some)
+    }
+
     pub(super) fn field_offset_by_name(&mut self, ty: Ty, field_name: &str) -> R<Option<(u64, Ty)>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
@@ -4541,6 +4732,9 @@ impl<'a> Lower<'a> {
 
     pub(super) fn try_lower_sync_or_map_call(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
         let name = self.world.name(def).to_string();
+        if let Some(v) = self.try_lower_sync_fmt_blanket(def, values, ret_ty, expr)? {
+            return Ok(Some(v));
+        }
         if name == "new"
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt
@@ -7035,6 +7229,9 @@ impl<'a> Lower<'a> {
         let recv_ty = values[0].1;
         let rk = self.world.tys.kind(recv_ty);
 
+        if let Some(v) = self.try_lower_sync_fmt_blanket(def, values, ret_ty, expr)? {
+            return Ok(Some(v));
+        }
         if name == "into" && values.len() == 1 && self.is_owned_fd_type(recv_ty) && self.is_owned_fd_type(ret_ty) {
             return self.try_lower_sync_or_map_call(def, values, ret_ty, expr);
         }

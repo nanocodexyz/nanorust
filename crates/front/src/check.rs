@@ -2837,7 +2837,12 @@ impl<'a> Cx<'a> {
     }
 
     fn resolve_body_path(&mut self, segs: &[u32]) -> Option<PathRes> {
-        if let Some((&first, rest)) = segs.split_first()
+        self.resolve_body_path_in(segs, self.tycx.module, false)
+    }
+
+    fn resolve_body_path_in(&mut self, segs: &[u32], module: u32, global: bool) -> Option<PathRes> {
+        if !global
+            && let Some((&first, rest)) = segs.split_first()
             && let Some(sym) = self.world.syms.get(seg_name(&self.src, first))
             && let Some(root) = self.lookup_local_use(sym, true)
             && let Some(def) = rest.iter().try_fold(root, |parent, &seg| {
@@ -2847,7 +2852,7 @@ impl<'a> Cx<'a> {
         {
             return Some(PathRes::Def(def));
         }
-        crate::collect::resolve_module_path(self.world, self.items, self.tycx.module, &self.src, segs, 0)
+        crate::collect::resolve_module_path(self.world, self.items, module, &self.src, segs, 0)
     }
 
     fn collect_local_use_item(&mut self, node: u32) {
@@ -4740,6 +4745,9 @@ impl<'a> Cx<'a> {
             }
             return unsupported("qualified path", path);
         }
+        let global_root = crate::collect::global_root(self.world, self.items, self.tycx.file, self.tycx.module, &self.src, path);
+        let global = global_root.is_some();
+        let module = global_root.unwrap_or(self.tycx.module);
         if segs.len() == 1 {
             let text = seg_name(&self.src, segs[0]);
             if text == "self" {
@@ -4751,23 +4759,24 @@ impl<'a> Cx<'a> {
             if text == "Self" {
                 return Ok(ValueRes::SelfCtor(self.tycx.self_ty));
             }
-            if seg_generic_args(&self.src, segs[0]).is_none()
+            if !global
+                && seg_generic_args(&self.src, segs[0]).is_none()
                 && let Some(sym) = self.world.syms.get(text)
                 && let Some(local) = self.lookup_local(sym)
             {
                 return Ok(ValueRes::Local(local));
             }
             let sym = self.sym(text);
-            if let Some(def) = self.lookup_local_use(sym, false) {
+            if !global && let Some(def) = self.lookup_local_use(sym, false) {
                 return Ok(ValueRes::Def(def, segs[0]));
             }
-            if let Some(def) = crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, false, 0) {
+            if let Some(def) = crate::collect::lookup_in(self.world, self.items, module, sym, false, 0) {
                 return Ok(ValueRes::Def(def, segs[0]));
             }
-            if let Some(def) = self.lookup_local_use(sym, true) {
+            if !global && let Some(def) = self.lookup_local_use(sym, true) {
                 return Ok(ValueRes::TypeDef(def));
             }
-            if let Some(def) = crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, true, 0) {
+            if let Some(def) = crate::collect::lookup_in(self.world, self.items, module, sym, true, 0) {
                 return Ok(ValueRes::TypeDef(def));
             }
             if seg_generic_args(&self.src, segs[0]).is_none()
@@ -4782,7 +4791,7 @@ impl<'a> Cx<'a> {
         let module_res = if prefix.len() == 1 && prefix_text == "Self" {
             None
         } else {
-            self.resolve_body_path(prefix)
+            self.resolve_body_path_in(prefix, module, global)
         };
         let name_text = seg_name(&self.src, *last);
         let name = self.sym(name_text);
@@ -6249,7 +6258,7 @@ impl<'a> Cx<'a> {
                     }
                 }
             }
-            N::ExprStruct => self.check_struct_expr(expr),
+            N::ExprStruct => self.check_struct_expr(expr, expect),
             N::ExprRange => {
                 let children = self.src.children(expr);
                 let inclusive =
@@ -15954,12 +15963,22 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn check_struct_expr(&mut self, expr: u32) -> R<Ty> {
+    fn check_struct_expr(&mut self, expr: u32, expect: Expect) -> R<Ty> {
         let children = self.src.children(expr);
         let path = children[0];
         let var = self.fresh(K::Var);
         let def = self.resolve_ctor_path(path, var, expr)?;
         self.set_res(expr, Res::Def(def));
+        if let Expect::Has(exp_ty) = expect {
+            let exp_s = self.shallow(exp_ty);
+            let var_s = self.shallow(var);
+            if self.world.tys.kind(exp_s) == K::Adt && self.world.tys.kind(var_s) == K::Adt {
+                let snap = self.snapshot();
+                if !self.unify(var, exp_ty) {
+                    self.rollback(snap);
+                }
+            }
+        }
         let fields = self.world.def_fields[def as usize].clone();
         let args = self.adt_args_of(var);
         let mut seen = DenseBitSet::new_empty(fields.len());

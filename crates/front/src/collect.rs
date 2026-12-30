@@ -194,6 +194,13 @@ pub fn seg_generic_args(src: &Src, seg: u32) -> Option<u32> {
     src.first_child_of_kind(seg, N::GenericArgs)
 }
 
+pub fn global_root(world: &World, items: &Items, file: u32, module: u32, src: &Src, path: u32) -> Option<u32> {
+    if src.tok(src.lo(path)) == T::Colon && items.files[file as usize].file.edition == Some(nanorust_syntax::Edition::E2015) {
+        return Some(world.crate_root_of(module));
+    }
+    None
+}
+
 pub fn module_of(world: &World, mut def: u32) -> u32 {
     while def != NONE && !matches!(world.kind(def), DefKind::Mod | DefKind::Crate) {
         def = world.def_parent[def as usize];
@@ -2147,10 +2154,14 @@ impl TyCx<'_> {
         let src = self.items.files[self.file as usize].src();
         let segs = segments(&src, path);
         let first = seg_name(&src, segs[0]);
-        if first == "Self" {
+        let global_root = global_root(world, self.items, self.file, self.module, &src, path);
+        let module = global_root.unwrap_or(self.module);
+        if global_root.is_none() && first == "Self" {
             return Some((PathRes::SelfTy, segs));
         }
-        if let Some(sym) = world.syms.get(first) {
+        if global_root.is_none()
+            && let Some(sym) = world.syms.get(first)
+        {
             if let Some(index) = self.params.iter().position(|param| *param == sym) {
                 return Some((PathRes::Param(index as u32), segs));
             }
@@ -2164,7 +2175,9 @@ impl TyCx<'_> {
                 }
             }
         }
-        if let Some(body_uses) = self.items.body_uses.get(&self.owner) {
+        if global_root.is_none()
+            && let Some(body_uses) = self.items.body_uses.get(&self.owner)
+        {
             let mut stack: Vec<(u32, Vec<u32>)> = Vec::new();
             for &use_node in body_uses {
                 for ch in src.children(use_node) {
@@ -2203,20 +2216,20 @@ impl TyCx<'_> {
                 if alias == first {
                     let mut combined = full;
                     combined.extend_from_slice(&segs[1..]);
-                    if let Some(found) = resolve_module_path(world, self.items, self.module, &src, &combined, 0) {
+                    if let Some(found) = resolve_module_path(world, self.items, module, &src, &combined, 0) {
                         return Some((found, segs));
                     }
                 }
             }
         }
         for count in (1..=segs.len()).rev() {
-            if let Some(found) = resolve_module_path(world, self.items, self.module, &src, &segs[..count], 0) {
+            if let Some(found) = resolve_module_path(world, self.items, module, &src, &segs[..count], 0) {
                 if count == segs.len()
                     && count > 1
                     && let PathRes::Def(def) = found
                     && world.kind(def) == DefKind::Fn
                     && world.ext.def_src.contains_key(&def)
-                    && let Some(PathRes::Def(parent)) = resolve_module_path(world, self.items, self.module, &src, &segs[..count - 1], 0)
+                    && let Some(PathRes::Def(parent)) = resolve_module_path(world, self.items, module, &src, &segs[..count - 1], 0)
                     && let Some(ty) = world.ext_child(parent, seg_name(&src, segs[count - 1]), true)
                 {
                     return Some((PathRes::Def(ty), segs));
@@ -5392,8 +5405,13 @@ fn projected_const(world: &mut World, parent: u32, index: usize, args: &[Ty], na
         resolved = Some(target);
     }
     let (def, impl_args) = resolved?;
-    let ty = world.subst_ty(world.def_ty[def as usize], &impl_args);
-    Some((ty, world.const_values.get(&def)?.clone()))
+    let declared = world.ext_def_ty(def);
+    if declared.is_none() {
+        return None;
+    }
+    let ty = world.subst_ty(declared, &impl_args);
+    let value = world.const_values.get(&def).cloned().or_else(|| world.ext_const_val(def))?;
+    Some((ty, value))
 }
 
 pub(crate) fn eval_const_instance(world: &mut World, items: &Items, def: u32, args: &[Ty]) -> Option<ConstVal> {

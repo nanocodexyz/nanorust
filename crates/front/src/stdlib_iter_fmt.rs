@@ -1332,6 +1332,70 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    pub(super) fn str_splitn_str_iter_offsets(&mut self, ty: Ty) -> R<Option<(StrSplitStrIterOffsets, u64)>> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return Ok(None);
+        }
+        let adt = self.world.tys.a(ty);
+        if self.world.path_small(adt) != "core::str::iter::SplitN" {
+            return Ok(None);
+        }
+        self.world.load_adt(adt);
+        let (lay, ftys) = self.field_layout(ty, NONE)?;
+        if ftys.len() != 1 {
+            return Ok(None);
+        }
+        let n_off = lay.offsets[0];
+        let n_ty = ftys[0];
+        let Some((iter_rel, inner_ty)) = self.adt_field_by_name(n_ty, "iter")? else {
+            return Ok(None);
+        };
+        let Some((count_rel, _)) = self.adt_field_by_name(n_ty, "count")? else {
+            return Ok(None);
+        };
+        let inner_off = n_off + iter_rel;
+        let Some((start_rel, _)) = self.adt_field_by_name(inner_ty, "start")? else {
+            return Ok(None);
+        };
+        let Some((end_rel, _)) = self.adt_field_by_name(inner_ty, "end")? else {
+            return Ok(None);
+        };
+        let Some((allow_rel, _)) = self.adt_field_by_name(inner_ty, "allow_trailing_empty")? else {
+            return Ok(None);
+        };
+        let Some((fin_rel, _)) = self.adt_field_by_name(inner_ty, "finished")? else {
+            return Ok(None);
+        };
+        let Some((matcher_rel, matcher_ty)) = self.adt_field_by_name(inner_ty, "matcher")? else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(matcher_ty) != K::Adt
+            || self.world.path_small(self.world.tys.a(matcher_ty)) != "core::str::pattern::StrSearcher"
+        {
+            return Ok(None);
+        }
+        let matcher_off = inner_off + matcher_rel;
+        let Some((hs_rel, _)) = self.adt_field_by_name(matcher_ty, "haystack")? else {
+            return Ok(None);
+        };
+        let Some((nd_rel, _)) = self.adt_field_by_name(matcher_ty, "needle")? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            StrSplitStrIterOffsets {
+                start_off: inner_off + start_rel,
+                end_off: inner_off + end_rel,
+                allow_trailing_off: inner_off + allow_rel,
+                finished_off: inner_off + fin_rel,
+                haystack_off: matcher_off + hs_rel,
+                needle_off: matcher_off + nd_rel,
+                inclusive: false,
+                reverse: false,
+            },
+            n_off + count_rel,
+        )))
+    }
+
     pub(super) fn str_split_char_arr_iter_offsets(&mut self, ty: Ty) -> R<Option<StrSplitCharArrIterOffsets>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
@@ -2896,6 +2960,7 @@ impl<'a> Lower<'a> {
             || self.str_rsplit_char_iter_offsets(ty)?.is_some()
             || self.str_rsplitn_char_iter_offsets(ty)?.is_some()
             || self.str_splitn_char_iter_offsets(ty)?.is_some()
+            || self.str_splitn_str_iter_offsets(ty)?.is_some()
             || self.str_split_pred_iter_offsets(ty)?.is_some()
             || self.str_split_str_iter_offsets(ty)?.is_some()
             || self.str_split_char_arr_iter_offsets(ty)?.is_some()
@@ -5139,7 +5204,12 @@ impl<'a> Lower<'a> {
                 None => Ok(Some(V::Zst)),
             };
         }
-        if let Some(sp) = self.str_split_str_iter_offsets(iter_ty)? {
+        let (split_str_offs, split_str_count_off) = if let Some((sp, co)) = self.str_splitn_str_iter_offsets(iter_ty)? {
+            (Some(sp), Some(co))
+        } else {
+            (self.str_split_str_iter_offsets(iter_ty)?, None)
+        };
+        if let Some(sp) = split_str_offs {
             let dest = self.dest(ret_ty)?;
             let zero8 = self.b.iconst(Type::I8, 0);
             let one8 = self.b.iconst(Type::I8, 1);
@@ -5164,7 +5234,21 @@ impl<'a> Lower<'a> {
             let emit_end_bb = self.b.create_block();
             let none_bb = self.b.create_block();
             let join = self.b.create_block();
-            self.b.brif(is_fin, none_bb, &[], search_init, &[]);
+            let mut last_piece = None;
+            if let Some(count_off) = split_str_count_off {
+                let active_bb = self.b.create_block();
+                let cnt = self.b.load(Type::I64, MemFlags::aligned(8), iter_addr, count_off as i32);
+                let cnt_zero = self.b.icmp(IntCC::Eq, cnt, zero64);
+                let stop = self.b.binary(BinaryOp::Bor, cnt_zero, is_fin);
+                self.b.brif(stop, none_bb, &[], active_bb, &[]);
+                self.b.switch_to_block(active_bb);
+                let ncnt = self.b.binary(BinaryOp::Isub, cnt, one64);
+                self.b.store(MemFlags::aligned(8), ncnt, iter_addr, count_off as i32);
+                last_piece = Some(self.b.icmp(IntCC::Eq, ncnt, zero64));
+                self.b.jump(search_init, &[]);
+            } else {
+                self.b.brif(is_fin, none_bb, &[], search_init, &[]);
+            }
 
             self.b.switch_to_block(search_init);
             let hs_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), iter_addr, sp.haystack_off as i32);
@@ -5174,7 +5258,11 @@ impl<'a> Lower<'a> {
             let nd_len = self.b.load(Type::I64, MemFlags::aligned(8), iter_addr, (sp.needle_off + 8) as i32);
             let f_var = self.b.declare_var(Type::I64);
             self.b.def_var(f_var, start);
-            self.b.jump(scan_hdr, &[]);
+            if let Some(last) = last_piece {
+                self.b.brif(last, end_bb, &[], scan_hdr, &[]);
+            } else {
+                self.b.jump(scan_hdr, &[]);
+            }
 
             self.b.switch_to_block(scan_hdr);
             let cur_f = self.b.use_var(f_var);
@@ -9202,6 +9290,35 @@ impl<'a> Lower<'a> {
             let el8 = self.b.cast(CastOp::Trunc, Type::I8, el);
             self.b.store(MemFlags::aligned(1), el8, slot, sp.utf8_size_off as i32);
             self.b.store(MemFlags::aligned(8), count, slot, sn.count_off as i32);
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+
+        if name == "splitn"
+            && values.len() == 3
+            && rk.is_ref()
+            && self.world.tys.inner(recv_ty) == Tys::STR
+            && values[1].1 == Tys::USIZE
+            && let Some((sp, count_off)) = self.str_splitn_str_iter_offsets(ret_ty)?
+            && let Some((nptr, nlen)) = self.str_pattern_as_slice(values[2], expr)?
+        {
+            let (hptr, hlen) = self.pair(values[0].0, recv_ty)?;
+            let count = self.scalar(values[1].0, Tys::USIZE)?;
+            let lay = self.lay(ret_ty)?;
+            let slot = self.slot(lay.size, lay.align)?;
+            let zero64 = self.b.iconst(Type::I64, 0);
+            let zero8 = self.b.iconst(Type::I8, 0);
+            let one8 = self.b.iconst(Type::I8, 1);
+            let sz_v = self.b.iconst(Type::I64, lay.size as u128);
+            self.b.memset(slot, zero8, sz_v);
+            self.b.store(MemFlags::aligned(8), zero64, slot, sp.start_off as i32);
+            self.b.store(MemFlags::aligned(8), hlen, slot, sp.end_off as i32);
+            self.b.store(MemFlags::aligned(1), one8, slot, sp.allow_trailing_off as i32);
+            self.b.store(MemFlags::aligned(1), zero8, slot, sp.finished_off as i32);
+            self.b.store(MemFlags::aligned(8), hptr, slot, sp.haystack_off as i32);
+            self.b.store(MemFlags::aligned(8), hlen, slot, (sp.haystack_off + 8) as i32);
+            self.b.store(MemFlags::aligned(8), nptr, slot, sp.needle_off as i32);
+            self.b.store(MemFlags::aligned(8), nlen, slot, (sp.needle_off + 8) as i32);
+            self.b.store(MemFlags::aligned(8), count, slot, count_off as i32);
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
 

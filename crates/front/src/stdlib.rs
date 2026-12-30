@@ -16,6 +16,18 @@ const BACKTRACE_CAPTURE_OFFSET: u64 = 8;
 const BACKTRACE_STATE_OFFSET: i32 = 40;
 const BACKTRACE_CAPTURED: u128 = 2;
 
+pub(super) struct SplitNStrOffsets {
+    pub(super) base_off: u64,
+    pub(super) start_off: u64,
+    pub(super) end_off: u64,
+    pub(super) allow_trailing_off: u64,
+    pub(super) finished_off: u64,
+    pub(super) haystack_off: u64,
+    pub(super) needle_off: u64,
+    pub(super) count_off: u64,
+    pub(super) split_ty: Ty,
+}
+
 pub(super) struct ArrayIntoIterOffsets {
     pub(super) start_off: u64,
     pub(super) end_off: u64,
@@ -458,11 +470,11 @@ impl<'a> Lower<'a> {
         }
         let (lay, fields) = self.field_layout(ty, NONE)?;
         if let [tail] = &*fields
-            && matches!(self.world.tys.kind(*tail), K::Str | K::Slice)
             && lay.offsets.as_slice() == [0]
-            && lay.align == self.lay(*tail)?.align
+            && let Some(leaf) = self.slice_backed_pointee(*tail)?
+            && lay.align == self.lay(leaf)?.align
         {
-            return Ok(Some(*tail));
+            return Ok(Some(leaf));
         }
         Ok(None)
     }
@@ -1956,6 +1968,9 @@ impl<'a> Lower<'a> {
         if let Some(item) = self.borrowed_dyn_iter_item(ty) {
             return Ok(Some(item));
         }
+        if self.splitn_str_offsets(ty)?.is_some() {
+            return Ok(Some(self.world.tys.reference(Tys::STR, false)));
+        }
         if let Some((_, _, elem_ty, is_mut)) = self.slice_iter_offsets(ty)? {
             return Ok(Some(self.world.tys.reference(elem_ty, is_mut)));
         }
@@ -2185,6 +2200,9 @@ impl<'a> Lower<'a> {
     pub(super) fn emit_iter_next(&mut self, iter_addr: Value, iter_ty: Ty, ret_ty: Ty, expr: u32) -> R<Option<V>> {
         if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty)) {
             return Ok(None);
+        }
+        if let Some(sn) = self.splitn_str_offsets(iter_ty)? {
+            return self.emit_splitn_str_next(iter_addr, &sn, ret_ty, expr);
         }
         let opt_def = self.world.tys.a(ret_ty);
         let some_v = self
@@ -4312,6 +4330,9 @@ impl<'a> Lower<'a> {
     pub(super) fn try_lower_clone_std(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<Option<V>> {
         if let Some(offsets) = self.ref_cell_offsets(ty)? {
             return self.clone_ref_cell(ptr, ty, offsets, expr).map(Some);
+        }
+        if self.splitn_str_offsets(ty)?.is_some() {
+            return self.read(Place::Mem(ptr, None), ty).map(Some);
         }
         if self.is_bitwise_copy(ty)
             || (self.world.tys.kind(ty) == K::Adt
@@ -8155,6 +8176,11 @@ impl<'a> Lower<'a> {
         }
         let name = self.world.name(def).to_string();
         let path = self.world.path_small(def);
+        if name == "borrow_raw"
+            && let Some(v) = self.try_lower_borrowed_fd_raw(values, ret_ty)?
+        {
+            return Ok(Some(v));
+        }
         if name == "new"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
@@ -12013,6 +12039,9 @@ impl<'a> Lower<'a> {
         let dst_ty = self.world.normalize_deep(dst_ty);
         if src_ty == dst_ty {
             return Ok(Some(val));
+        }
+        if let Some(v) = self.try_lower_w13_conversion(val, src_ty, dst_ty, expr)? {
+            return Ok(Some(v));
         }
         if self.world.tys.kind(src_ty).is_ref()
             && self.world.tys.kind(dst_ty) == K::Adt
@@ -23009,10 +23038,434 @@ impl<'a> Lower<'a> {
             return Ok(Some(val));
         }
 
+        if let Some(v) = self.try_lower_w13_core_method(&name, values, ret_ty, expr)? {
+            return Ok(Some(v));
+        }
         if let Some(v) = self.try_lower_iter_fmt_method(def, values, ret_ty, expr)? {
             return Ok(Some(v));
         }
         self.try_lower_sync_map_str_cmp_method(def, values, ret_ty, expr)
+    }
+
+    fn try_lower_w13_core_method(&mut self, name: &str, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        match name {
+            "checked_div_euclid" | "checked_rem_euclid" => self.try_lower_checked_euclid(name == "checked_div_euclid", values, ret_ty),
+            "trim_left" | "trim_right" => self.try_lower_trim_alias(name == "trim_left", values, ret_ty, expr),
+            "to_owned" => self.try_lower_clone_to_owned(values, ret_ty, expr),
+            "clone" => self.try_lower_normalized_clone(values, ret_ty, expr),
+            "take" => self.try_lower_cell_take_zero(values, ret_ty),
+            "splitn" => self.try_lower_splitn_str(values, ret_ty),
+            "next" => self.try_lower_splitn_str_next(values, ret_ty, expr),
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn splitn_str_offsets(&mut self, ty: Ty) -> R<Option<SplitNStrOffsets>> {
+        if self.world.tys.kind(ty) != K::Adt || self.world.path_small(self.world.tys.a(ty)) != "core::str::iter::SplitN" {
+            return Ok(None);
+        }
+        let args = self.world.tys.args_of(ty).to_vec();
+        let Some(&pat) = args.last() else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(pat) != K::Ref || self.world.tys.inner(pat) != Tys::STR {
+            return Ok(None);
+        }
+        let Some(split_adt) = self.world.path_def("core::str::iter::Split") else {
+            return Ok(None);
+        };
+        self.world.load_adt(self.world.tys.a(ty));
+        let (lay, ftys) = self.field_layout(ty, NONE)?;
+        if ftys.len() != 1 {
+            return Ok(None);
+        }
+        let n_ty = self.world.normalize_deep(ftys[0]);
+        let Some((iter_rel, iter_ty)) = self.adt_field_by_name(n_ty, "iter")? else {
+            return Ok(None);
+        };
+        let Some((count_rel, _)) = self.adt_field_by_name(n_ty, "count")? else {
+            return Ok(None);
+        };
+        let Some((start_rel, _)) = self.adt_field_by_name(iter_ty, "start")? else {
+            return Ok(None);
+        };
+        let Some((end_rel, _)) = self.adt_field_by_name(iter_ty, "end")? else {
+            return Ok(None);
+        };
+        let Some((allow_rel, _)) = self.adt_field_by_name(iter_ty, "allow_trailing_empty")? else {
+            return Ok(None);
+        };
+        let Some((fin_rel, _)) = self.adt_field_by_name(iter_ty, "finished")? else {
+            return Ok(None);
+        };
+        let Some((matcher_rel, matcher_ty)) = self.adt_field_by_name(iter_ty, "matcher")? else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(matcher_ty) != K::Adt
+            || self.world.path_small(self.world.tys.a(matcher_ty)) != "core::str::pattern::StrSearcher"
+        {
+            return Ok(None);
+        }
+        let Some((hay_rel, _)) = self.adt_field_by_name(matcher_ty, "haystack")? else {
+            return Ok(None);
+        };
+        let Some((needle_rel, _)) = self.adt_field_by_name(matcher_ty, "needle")? else {
+            return Ok(None);
+        };
+        let base_off = lay.offsets[0] + iter_rel;
+        let split_ty = self.world.tys.adt(split_adt, &args);
+        Ok(Some(SplitNStrOffsets {
+            base_off,
+            start_off: base_off + start_rel,
+            end_off: base_off + end_rel,
+            allow_trailing_off: base_off + allow_rel,
+            finished_off: base_off + fin_rel,
+            haystack_off: base_off + matcher_rel + hay_rel,
+            needle_off: base_off + matcher_rel + needle_rel,
+            count_off: lay.offsets[0] + count_rel,
+            split_ty,
+        }))
+    }
+
+    fn try_lower_splitn_str(&mut self, values: &[(V, Ty)], ret_ty: Ty) -> R<Option<V>> {
+        let [(hay, hay_ty), (count, count_ty), (pat, pat_ty)] = *values else {
+            return Ok(None);
+        };
+        if !self.world.tys.kind(hay_ty).is_ref()
+            || self.world.tys.inner(hay_ty) != Tys::STR
+            || count_ty != Tys::USIZE
+            || self.world.tys.kind(pat_ty) != K::Ref
+            || self.world.tys.inner(pat_ty) != Tys::STR
+        {
+            return Ok(None);
+        }
+        let Some(sn) = self.splitn_str_offsets(ret_ty)? else {
+            return Ok(None);
+        };
+        let (hptr, hlen) = self.pair(hay, hay_ty)?;
+        let (nptr, nlen) = self.pair(pat, pat_ty)?;
+        let count = self.scalar(count, count_ty)?;
+        let lay = self.lay(ret_ty)?;
+        let slot = self.slot(lay.size, lay.align)?;
+        let zero8 = self.b.iconst(Type::I8, 0);
+        let one8 = self.b.iconst(Type::I8, 1);
+        let zero64 = self.b.iconst(Type::I64, 0);
+        let size = self.b.iconst(Type::I64, lay.size as u128);
+        self.b.memset(slot, zero8, size);
+        self.b.store(MemFlags::aligned(8), zero64, slot, sn.start_off as i32);
+        self.b.store(MemFlags::aligned(8), hlen, slot, sn.end_off as i32);
+        self.b.store(MemFlags::aligned(1), one8, slot, sn.allow_trailing_off as i32);
+        self.b.store(MemFlags::aligned(1), zero8, slot, sn.finished_off as i32);
+        self.b.store(MemFlags::aligned(8), hptr, slot, sn.haystack_off as i32);
+        self.b.store(MemFlags::aligned(8), hlen, slot, (sn.haystack_off + 8) as i32);
+        self.b.store(MemFlags::aligned(8), nptr, slot, sn.needle_off as i32);
+        self.b.store(MemFlags::aligned(8), nlen, slot, (sn.needle_off + 8) as i32);
+        self.b.store(MemFlags::aligned(8), count, slot, sn.count_off as i32);
+        self.canonical_owned(slot, ret_ty).map(Some)
+    }
+
+    fn try_lower_splitn_str_next(&mut self, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let [(recv, recv_ty)] = *values else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(recv_ty) != K::RefMut {
+            return Ok(None);
+        }
+        let iter_ty = self.world.tys.inner(recv_ty);
+        if self.splitn_str_offsets(iter_ty)?.is_none() {
+            return Ok(None);
+        }
+        let addr = self.scalar(recv, recv_ty)?;
+        self.emit_iter_next(addr, iter_ty, ret_ty, expr)
+    }
+
+    fn emit_splitn_str_next(&mut self, iter_addr: Value, sn: &SplitNStrOffsets, ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        if self.str_split_str_iter_offsets(sn.split_ty)?.is_none() {
+            return Ok(None);
+        }
+        let opt_def = self.world.tys.a(ret_ty);
+        let (Some(some_v), Some(none_v)) = (self.adt_variant_by_name(opt_def, "Some"), self.adt_variant_by_name(opt_def, "None")) else {
+            return Ok(None);
+        };
+        let dest = self.dest(ret_ty)?;
+        let zero8 = self.b.iconst(Type::I8, 0);
+        let one8 = self.b.iconst(Type::I8, 1);
+        let zero64 = self.b.iconst(Type::I64, 0);
+        let one64 = self.b.iconst(Type::I64, 1);
+        let none_bb = self.b.create_block();
+        let live_bb = self.b.create_block();
+        let last_bb = self.b.create_block();
+        let more_bb = self.b.create_block();
+        let tail_bb = self.b.create_block();
+        let join = self.b.create_block();
+        let count = self.b.load(Type::I64, MemFlags::aligned(8), iter_addr, sn.count_off as i32);
+        let is_zero = self.b.icmp(IntCC::Eq, count, zero64);
+        self.b.brif(is_zero, none_bb, &[], live_bb, &[]);
+        self.b.switch_to_block(live_bb);
+        let is_one = self.b.icmp(IntCC::Eq, count, one64);
+        self.b.brif(is_one, last_bb, &[], more_bb, &[]);
+        self.b.switch_to_block(last_bb);
+        self.b.store(MemFlags::aligned(8), zero64, iter_addr, sn.count_off as i32);
+        let finished = self.b.load(Type::I8, MemFlags::aligned(1), iter_addr, sn.finished_off as i32);
+        let is_finished = self.b.icmp(IntCC::Ne, finished, zero8);
+        self.b.brif(is_finished, none_bb, &[], tail_bb, &[]);
+        self.b.switch_to_block(tail_bb);
+        self.b.store(MemFlags::aligned(1), one8, iter_addr, sn.finished_off as i32);
+        let start = self.b.load(Type::I64, MemFlags::aligned(8), iter_addr, sn.start_off as i32);
+        let end = self.b.load(Type::I64, MemFlags::aligned(8), iter_addr, sn.end_off as i32);
+        let hptr = self.b.load(Type::Ptr, MemFlags::aligned(8), iter_addr, sn.haystack_off as i32);
+        let start_ptr = self.b.cast(CastOp::Bitcast, Type::Ptr, start);
+        let rest_ptr = self.b.binary(BinaryOp::Iadd, hptr, start_ptr);
+        let rest_len = self.b.binary(BinaryOp::Isub, end, start);
+        let rest = self.construct(ret_ty, some_v, &[V::Pair(rest_ptr, rest_len)])?;
+        if let Some(d) = dest {
+            self.store(d, rest, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(more_bb);
+        let remaining = self.b.binary(BinaryOp::Isub, count, one64);
+        self.b.store(MemFlags::aligned(8), remaining, iter_addr, sn.count_off as i32);
+        let split_addr = self.ptr_add(iter_addr, sn.base_off);
+        let Some(next) = self.emit_iter_next_extra(split_addr, sn.split_ty, ret_ty, some_v, none_v, expr)? else {
+            return unsupported("splitn next delegate", expr);
+        };
+        if let Some(d) = dest {
+            self.store(d, next, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(none_bb);
+        let none = self.construct(ret_ty, none_v, &[])?;
+        if let Some(d) = dest {
+            self.store(d, none, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(join);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
+    fn try_lower_trim_alias(&mut self, is_start: bool, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let [(_, recv_ty)] = *values else {
+            return Ok(None);
+        };
+        if !self.world.tys.kind(recv_ty).is_ref() || self.world.tys.inner(recv_ty) != Tys::STR {
+            return Ok(None);
+        }
+        let target = if is_start { "trim_start" } else { "trim_end" };
+        let Some(&(def, _)) = self.world.ext_methods(Tys::STR, target, true).first() else {
+            return Ok(None);
+        };
+        self.try_lower_std_method(def, values, ret_ty, expr)
+    }
+
+    fn try_lower_clone_to_owned(&mut self, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let [(recv, recv_ty)] = *values else {
+            return Ok(None);
+        };
+        if !self.world.tys.kind(recv_ty).is_ref() || self.world.tys.inner(recv_ty) != ret_ty {
+            return Ok(None);
+        }
+        if matches!(self.world.tys.kind(ret_ty), K::Str | K::Slice | K::Dyn) || self.world.tys.has_param(ret_ty) {
+            return Ok(None);
+        }
+        let Some(clone_def) = self.world.lang_def("clone").and_then(|t| self.world.trait_method(t, "clone")) else {
+            return Ok(None);
+        };
+        let ptr = self.scalar(recv, recv_ty)?;
+        self.lower_clone_value(ptr, ret_ty, clone_def, expr).map(Some)
+    }
+
+    fn try_lower_normalized_clone(&mut self, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let [(recv, recv_ty)] = *values else {
+            return Ok(None);
+        };
+        if !self.world.tys.kind(recv_ty).is_ref() {
+            return Ok(None);
+        }
+        let inner = self.world.tys.inner(recv_ty);
+        let norm = self.world.normalize_deep(inner);
+        if norm == inner || self.world.tys.has_alias(norm) || self.world.tys.has_param(norm) || self.world.normalize_deep(ret_ty) != norm {
+            return Ok(None);
+        }
+        let Some(clone_def) = self.world.lang_def("clone").and_then(|t| self.world.trait_method(t, "clone")) else {
+            return Ok(None);
+        };
+        let ptr = self.scalar(recv, recv_ty)?;
+        self.lower_clone_value(ptr, norm, clone_def, expr).map(Some)
+    }
+
+    fn try_lower_cell_take_zero(&mut self, values: &[(V, Ty)], ret_ty: Ty) -> R<Option<V>> {
+        let [(recv, recv_ty)] = *values else {
+            return Ok(None);
+        };
+        if !self.world.tys.kind(recv_ty).is_ref() {
+            return Ok(None);
+        }
+        let cell = self.world.tys.inner(recv_ty);
+        if self.world.tys.kind(cell) != K::Adt
+            || !self.world.path_eq(self.world.tys.a(cell), "core::cell::Cell")
+            || self.world.tys.args_of(cell) != [ret_ty]
+            || !self.is_zero_default_ty(ret_ty)
+            || self.lay(cell)?.size != self.lay(ret_ty)?.size
+        {
+            return Ok(None);
+        }
+        let zero = self.lower_zero_value(ret_ty)?;
+        let addr = self.scalar(recv, recv_ty)?;
+        let old = self.read(Place::Mem(addr, None), ret_ty)?;
+        let old_place = self.spill(old, ret_ty)?;
+        self.store(Place::Mem(addr, None), zero, ret_ty)?;
+        self.read(old_place, ret_ty).map(Some)
+    }
+
+    fn try_lower_borrowed_fd_raw(&mut self, values: &[(V, Ty)], ret_ty: Ty) -> R<Option<V>> {
+        let [(raw, raw_ty)] = *values else {
+            return Ok(None);
+        };
+        if raw_ty != Tys::I32
+            || self.world.tys.kind(ret_ty) != K::Adt
+            || self.world.path_small(self.world.tys.a(ret_ty)) != "std::os::fd::owned::BorrowedFd"
+        {
+            return Ok(None);
+        }
+        let lay = self.lay(ret_ty)?;
+        if lay.size != 4 || !matches!(lay.repr, Repr::Scalar(_)) {
+            return Ok(None);
+        }
+        Ok(Some(V::Scalar(self.scalar(raw, raw_ty)?)))
+    }
+
+    fn try_lower_w13_conversion(&mut self, val: V, src_ty: Ty, dst_ty: Ty, expr: u32) -> R<Option<V>> {
+        let dst_is_cow = self.world.tys.kind(dst_ty) == K::Adt && self.world.path_small(self.world.tys.a(dst_ty)) == "alloc::borrow::Cow";
+        if dst_is_cow && self.world.tys.kind(src_ty) == K::Ref {
+            return self.try_lower_cow_from_owned_ref(val, src_ty, dst_ty);
+        }
+        let src_is_cow = self.world.tys.kind(src_ty) == K::Adt && self.world.path_small(self.world.tys.a(src_ty)) == "alloc::borrow::Cow";
+        if src_is_cow && self.world.tys.kind(dst_ty) == K::Adt && !dst_is_cow {
+            let Some(&(def, _)) = self.world.ext_methods(src_ty, "into_owned", true).first() else {
+                return Ok(None);
+            };
+            return self.try_lower_std_method(def, &[(val, src_ty)], dst_ty, expr);
+        }
+        Ok(None)
+    }
+
+    fn try_lower_cow_from_owned_ref(&mut self, val: V, src_ty: Ty, dst_ty: Ty) -> R<Option<V>> {
+        let owned = self.world.tys.inner(src_ty);
+        let Some(&cow_inner) = self.world.tys.args_of(dst_ty).last() else {
+            return Ok(None);
+        };
+        let Some((ptr_off, _, len_off, elem_ty)) = self.vec_field_offsets(owned)? else {
+            return Ok(None);
+        };
+        let is_string = self.world.tys.kind(owned) == K::Adt && self.world.path_small(self.world.tys.a(owned)) == "alloc::string::String";
+        let matches_borrowed = if cow_inner == Tys::STR {
+            is_string
+        } else {
+            self.world.tys.kind(cow_inner) == K::Slice && self.world.tys.inner(cow_inner) == elem_ty && !is_string
+        };
+        if !matches_borrowed {
+            return Ok(None);
+        }
+        let Some(bor_v) = self.adt_variant_by_name(self.world.tys.a(dst_ty), "Borrowed") else {
+            return Ok(None);
+        };
+        let addr = self.scalar(val, src_ty)?;
+        let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
+        let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
+        self.construct(dst_ty, bor_v, &[V::Pair(ptr, len)]).map(Some)
+    }
+
+    fn try_lower_checked_euclid(&mut self, is_div: bool, values: &[(V, Ty)], ret_ty: Ty) -> R<Option<V>> {
+        let [(lhs, recv_ty), (rhs, rhs_ty)] = *values else {
+            return Ok(None);
+        };
+        let by_ref = self.world.tys.kind(recv_ty).is_ref();
+        let it_ty = if by_ref { self.world.tys.inner(recv_ty) } else { recv_ty };
+        let ik = self.world.tys.kind(it_ty);
+        if !ik.is_int() || rhs_ty != it_ty {
+            return Ok(None);
+        }
+        let Some(opt_def) = self.world.prelude_def("Option", true) else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(ret_ty) != K::Adt || self.world.tys.a(ret_ty) != opt_def || self.world.tys.args_of(ret_ty) != [it_ty] {
+            return Ok(None);
+        }
+        let (Some(some_v), Some(none_v)) = (self.adt_variant_by_name(opt_def, "Some"), self.adt_variant_by_name(opt_def, "None")) else {
+            return Ok(None);
+        };
+        let Repr::Scalar(sc) = self.lay(it_ty)?.repr else {
+            return Ok(None);
+        };
+        let ir_t = crate::lower::ir_scalar(sc);
+        let bits = ir_t.bits();
+        let a = if by_ref {
+            let p = self.scalar(lhs, recv_ty)?;
+            self.b.load(ir_t, MemFlags::aligned(ir_t.bytes()), p, 0)
+        } else {
+            self.scalar(lhs, recv_ty)?
+        };
+        let b = self.scalar(rhs, it_ty)?;
+        let signed = ik.is_signed();
+        let zero = self.b.iconst(ir_t, 0);
+        let is_zero = self.b.icmp(IntCC::Eq, b, zero);
+        let bad = if signed {
+            let all_ones = self.b.iconst(ir_t, if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 });
+            let min_v = self.b.iconst(ir_t, 1u128 << (bits - 1));
+            let a_min = self.b.icmp(IntCC::Eq, a, min_v);
+            let b_neg1 = self.b.icmp(IntCC::Eq, b, all_ones);
+            let overflow = self.b.binary(BinaryOp::Band, a_min, b_neg1);
+            self.b.binary(BinaryOp::Bor, is_zero, overflow)
+        } else {
+            is_zero
+        };
+        let dest = self.dest(ret_ty)?;
+        let ok_bb = self.b.create_block();
+        let none_bb = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.brif(bad, none_bb, &[], ok_bb, &[]);
+        self.b.switch_to_block(ok_bb);
+        let res = self.emit_euclid_value(is_div, signed, a, b, zero, ir_t);
+        let some = self.construct(ret_ty, some_v, &[V::Scalar(res)])?;
+        if let Some(d) = dest {
+            self.store(d, some, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(none_bb);
+        let none = self.construct(ret_ty, none_v, &[])?;
+        if let Some(d) = dest {
+            self.store(d, none, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(join);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
+    fn emit_euclid_value(&mut self, is_div: bool, signed: bool, a: Value, b: Value, zero: Value, ir_t: Type) -> Value {
+        if !signed {
+            return self.b.binary(if is_div { BinaryOp::Udiv } else { BinaryOp::Urem }, a, b);
+        }
+        let rem = self.b.binary(BinaryOp::Srem, a, b);
+        let rem_neg = self.b.icmp(IntCC::Slt, rem, zero);
+        let b_neg = self.b.icmp(IntCC::Slt, b, zero);
+        if is_div {
+            let one = self.b.iconst(ir_t, 1);
+            let quot = self.b.binary(BinaryOp::Sdiv, a, b);
+            let quot_dec = self.b.binary(BinaryOp::Isub, quot, one);
+            let quot_inc = self.b.binary(BinaryOp::Iadd, quot, one);
+            let adjusted = self.b.select(b_neg, quot_inc, quot_dec);
+            return self.b.select(rem_neg, adjusted, quot);
+        }
+        let neg_b = self.b.binary(BinaryOp::Isub, zero, b);
+        let abs_b = self.b.select(b_neg, neg_b, b);
+        let fixed = self.b.binary(BinaryOp::Iadd, rem, abs_b);
+        self.b.select(rem_neg, fixed, rem)
     }
 
     pub(super) fn str_pattern_as_slice(&mut self, pat: (V, Ty), _expr: u32) -> R<Option<(Value, Value)>> {

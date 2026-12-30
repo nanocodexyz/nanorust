@@ -3794,6 +3794,8 @@ impl<'a> Lower<'a> {
                 || matches!(
                     p.as_str(),
                     "alloc::io::buffered::bufwriter::BufWriter"
+                        | "alloc::borrow::Cow"
+                        | "std::thread::join_handle::JoinHandle"
                         | "std::process::ExitStatus"
                         | "std::path::StripPrefixError"
                         | "core::io::error::ErrorKind"
@@ -3857,6 +3859,17 @@ impl<'a> Lower<'a> {
         if let Some(ra) = self.rc_arc_layout(inner_ty)?
             && !ra.is_dyn
             && !matches!(self.world.tys.kind(ra.elem_ty), K::Dyn)
+        {
+            return self.fmt_thunk_fn(inner_ty, Some(display), node);
+        }
+        if self.world.tys.kind(inner_ty) == K::Adt
+            && self.world.path_small(self.world.tys.a(inner_ty)) == "alloc::borrow::Cow"
+            && self
+                .world
+                .tys
+                .args_of(inner_ty)
+                .last()
+                .is_some_and(|&t| self.world.tys.kind(t) == K::Adt)
         {
             return self.fmt_thunk_fn(inner_ty, Some(display), node);
         }
@@ -3931,6 +3944,10 @@ impl<'a> Lower<'a> {
             let res = if let Some(method) = display {
                 if self.is_str_escape_display(inner_ty) {
                     self.emit_escape_str_display_fmt(recv, fmt, ret_ty, node)
+                } else if self.world.tys.kind(inner_ty) == K::Adt
+                    && self.world.path_small(self.world.tys.a(inner_ty)) == "alloc::borrow::Cow"
+                {
+                    self.lower_cow_display_fmt(recv, fmt, ret_ty, node)
                 } else if let Some(ra) = self.rc_arc_layout(inner_ty)?
                     && !ra.is_dyn
                 {
