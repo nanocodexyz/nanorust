@@ -640,6 +640,9 @@ pub fn lookup_layout(world: &mut World, ty: Ty) -> Option<u32> {
     if world.ext.layout_miss.contains(&ty) {
         return None;
     }
+    if let Ok(Some(id)) = crate::layout::path_family_layout(world, ty) {
+        return Some(id);
+    }
     if let Some(id) = search_layout_recs(world, ty, 0) {
         return Some(id);
     }

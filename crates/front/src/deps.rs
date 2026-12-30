@@ -4337,6 +4337,44 @@ impl World {
         Some(value)
     }
 
+    fn trait_method_opaque_impl_ty(&mut self, opaque: u32, args: &[Ty]) -> Option<Ty> {
+        let method = match self.opaque_owner.get(&opaque) {
+            Some(&owner) => owner,
+            None => {
+                let parent = self.def_parent[opaque as usize];
+                if parent == NONE || !self.ext.def_src.contains_key(&opaque) {
+                    return None;
+                }
+                parent
+            }
+        };
+        let trait_def = self.def_parent[method as usize];
+        if trait_def == NONE || self.kind(trait_def) != DefKind::Trait {
+            return None;
+        }
+        let declared = self.ext_def_ty(method);
+        if declared.is_none() || self.tys.kind(declared) != K::FnPtr {
+            return None;
+        }
+        let ret = *self.tys.args_of(declared).last()?;
+        if self.tys.kind(ret) != K::Adt || self.tys.a(ret) != opaque {
+            return None;
+        }
+        if args.iter().any(|&arg| self.tys.has_infer(arg) || self.tys.has_param(arg)) {
+            return None;
+        }
+        let (implementation, impl_args) = self.resolve_trait_call(method, args)?;
+        if implementation == method {
+            return None;
+        }
+        let sig = self.ext_def_ty(implementation);
+        if sig.is_none() || self.tys.kind(sig) != K::FnPtr {
+            return None;
+        }
+        let output = *self.tys.args_of(sig).last()?;
+        Some(self.subst_ty(output, &impl_args))
+    }
+
     pub fn normalize_deep(&mut self, ty: Ty) -> Ty {
         self.normalize_deep_inner(ty, 0)
     }
@@ -4399,27 +4437,10 @@ impl World {
                 }
                 if kind == K::Adt
                     && self.kind(a) == DefKind::Opaque
-                    && let Some(&method) = self.opaque_owner.get(&a)
-                    && let parent = self.def_parent[method as usize]
-                    && parent != NONE
-                    && self.kind(parent) == DefKind::Trait
-                    && let declared = self.def_ty[method as usize]
-                    && !declared.is_none()
-                    && let Some(&ret) = self.tys.args_of(declared).last()
-                    && self.tys.kind(ret) == K::Adt
-                    && self.tys.a(ret) == a
-                    && !norm_args.iter().any(|&arg| self.tys.has_infer(arg) || self.tys.has_param(arg))
-                    && let Some((implementation, args)) = self.resolve_trait_call(method, norm_args)
-                    && implementation != method
-                    && let sig = self.ext_def_ty(implementation)
-                    && !sig.is_none()
-                    && self.tys.kind(sig) == K::FnPtr
-                    && let Some(&output) = self.tys.args_of(sig).last()
+                    && let Some(sub) = self.trait_method_opaque_impl_ty(a, norm_args)
+                    && sub != ty
                 {
-                    let sub = self.subst_ty(output, &args);
-                    if sub != ty {
-                        return self.normalize_deep_inner(sub, depth + 1);
-                    }
+                    return self.normalize_deep_inner(sub, depth + 1);
                 }
                 let rebuilt = if changed { self.tys.intern(kind, a, b, norm_args) } else { ty };
                 if kind == K::Alias && !self.tys.has_param(rebuilt) {

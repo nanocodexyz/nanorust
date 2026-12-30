@@ -4999,7 +4999,7 @@ pub fn eval_const_with_self(
                         "Once" => return Some(ConstVal::StdInit(StdInitKind::Once)),
                         "OnceLock" => return Some(ConstVal::StdInit(StdInitKind::OnceLock)),
                         "Condvar" => return Some(ConstVal::Int(0)),
-                        "Vec" => return Some(ConstVal::StdInit(StdInitKind::VecEmpty)),
+                        "Vec" | "String" => return Some(ConstVal::StdInit(StdInitKind::VecEmpty)),
                         "BTreeMap" | "BTreeSet" => return Some(ConstVal::StdInit(StdInitKind::BTreeMapEmpty)),
                         _ => {}
                     }
@@ -8186,7 +8186,7 @@ fn ctfe_expr_with_output(
                         "Once" => return Some(CtfeCtrl::Val(ConstVal::StdInit(StdInitKind::Once))),
                         "OnceLock" => return Some(CtfeCtrl::Val(ConstVal::StdInit(StdInitKind::OnceLock))),
                         "Condvar" => return Some(CtfeCtrl::Val(ConstVal::Int(0))),
-                        "Vec" => return Some(CtfeCtrl::Val(ConstVal::StdInit(StdInitKind::VecEmpty))),
+                        "Vec" | "String" => return Some(CtfeCtrl::Val(ConstVal::StdInit(StdInitKind::VecEmpty))),
                         "BTreeMap" | "BTreeSet" => return Some(CtfeCtrl::Val(ConstVal::StdInit(StdInitKind::BTreeMapEmpty))),
                         _ => {}
                     }

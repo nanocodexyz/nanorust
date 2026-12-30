@@ -56,6 +56,12 @@ struct ChunkByOffsets {
     pred_ty: Ty,
 }
 
+struct FuseIterOffsets {
+    iter_off: u64,
+    opt_ty: Ty,
+    inner_ty: Ty,
+}
+
 struct CycleIterOffsets {
     orig_off: u64,
     iter_off: u64,
@@ -2959,6 +2965,11 @@ impl<'a> Lower<'a> {
                 let os_ty = self.world.tys.adt(os_def, &[]);
                 return Ok(Some(self.world.tys.reference(os_ty, false)));
             }
+            if tp == "core::iter::adapters::fuse::Fuse"
+                && let Some(fuse) = self.fuse_iter_offsets(ty)?
+            {
+                return self.iter_item_ty(fuse.inner_ty);
+            }
             if tp == "std::env::SplitPaths"
                 && let Some(pb_def) = self.world.path_def("std::path::PathBuf")
             {
@@ -3453,6 +3464,11 @@ impl<'a> Lower<'a> {
             return self
                 .emit_range_inclusive_char_next(iter_addr, &offsets, ret_ty, (some_v, none_v))
                 .map(Some);
+        }
+        if let Some(fuse) = self.fuse_iter_offsets(iter_ty)?
+            && self.iter_item_ty(fuse.inner_ty)?.is_some()
+        {
+            return self.emit_fuse_next(iter_addr, &fuse, ret_ty, (some_v, none_v), expr);
         }
         if self.world.tys.kind(iter_ty) == K::Adt && self.world.path_small(self.world.tys.a(iter_ty)) == "std::path::Iter" {
             let iter_ref = self.world.tys.reference(iter_ty, true);
@@ -7789,6 +7805,249 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn fuse_iter_offsets(&mut self, ty: Ty) -> R<Option<FuseIterOffsets>> {
+        if self.world.tys.kind(ty) != K::Adt || self.world.path_small(self.world.tys.a(ty)) != "core::iter::adapters::fuse::Fuse" {
+            return Ok(None);
+        }
+        let Some((iter_off, opt_ty)) = self.field_offset_by_name(ty, "iter")? else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(opt_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(opt_ty)) {
+            return Ok(None);
+        }
+        let Some(&inner_ty) = self.world.tys.args_of(opt_ty).first() else {
+            return Ok(None);
+        };
+        Ok(Some(FuseIterOffsets {
+            iter_off,
+            opt_ty,
+            inner_ty,
+        }))
+    }
+
+    fn try_lower_iter_fuse(&mut self, recv: (V, Ty), ret_ty: Ty) -> R<Option<V>> {
+        let Some(fuse) = self.fuse_iter_offsets(ret_ty)? else {
+            return Ok(None);
+        };
+        if fuse.inner_ty != recv.1 {
+            return Ok(None);
+        }
+        let opt_def = self.world.tys.a(fuse.opt_ty);
+        let Some(some_v) = self.adt_variant_by_name(opt_def, "Some") else {
+            return Ok(None);
+        };
+        let live = self.construct(fuse.opt_ty, some_v, &[recv.0])?;
+        let lay = self.lay(ret_ty)?;
+        let slot = self.slot(lay.size.max(1), lay.align)?;
+        let field = self.ptr_add(slot, fuse.iter_off);
+        self.store(Place::Mem(field, None), live, fuse.opt_ty)?;
+        self.canonical_owned(slot, ret_ty).map(Some)
+    }
+
+    fn emit_fuse_next(&mut self, iter_addr: Value, fuse: &FuseIterOffsets, ret_ty: Ty, variants: (u32, u32), expr: u32) -> R<Option<V>> {
+        let (some_v, none_v) = variants;
+        let opt_def = self.world.tys.a(fuse.opt_ty);
+        let (Some(live_v), Some(gone_v)) = (self.adt_variant_by_name(opt_def, "Some"), self.adt_variant_by_name(opt_def, "None")) else {
+            return Ok(None);
+        };
+        let field = self.ptr_add(iter_addr, fuse.iter_off);
+        let place = Place::Mem(field, None);
+        let Some(is_live) = self.variant_test(place, fuse.opt_ty, live_v)? else {
+            return Ok(None);
+        };
+        let dest = self.dest(ret_ty)?;
+        let live_bb = self.b.create_block();
+        let hit_bb = self.b.create_block();
+        let exhausted_bb = self.b.create_block();
+        let gone_bb = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.brif(is_live, live_bb, &[], gone_bb, &[]);
+        self.b.switch_to_block(live_bb);
+        let payload = self.project_field_any(place, fuse.opt_ty, live_v, 0, expr)?;
+        let payload_addr = self.place_addr(payload, fuse.inner_ty, expr)?;
+        let Some(next) = self.emit_iter_next(payload_addr, fuse.inner_ty, ret_ty, expr)? else {
+            return Ok(None);
+        };
+        if !self.dead() {
+            let np = self.spill(next, ret_ty)?;
+            let Some(is_item) = self.variant_test(np, ret_ty, some_v)? else {
+                return Ok(None);
+            };
+            self.b.brif(is_item, hit_bb, &[], exhausted_bb, &[]);
+            self.b.switch_to_block(hit_bb);
+            let item = self.read(np, ret_ty)?;
+            if let Some(d) = dest {
+                self.store(d, item, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+            self.b.switch_to_block(exhausted_bb);
+            if self.needs_drop(fuse.inner_ty)? {
+                let pad = self.cleanup_pad()?;
+                self.drop_glue(payload_addr, fuse.inner_ty, pad)?;
+            }
+            let cleared = self.construct(fuse.opt_ty, gone_v, &[])?;
+            self.store(Place::Mem(field, None), cleared, fuse.opt_ty)?;
+            self.b.jump(gone_bb, &[]);
+        }
+        self.b.switch_to_block(gone_bb);
+        let none = self.construct(ret_ty, none_v, &[])?;
+        if let Some(d) = dest {
+            self.store(d, none, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(join);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
+    fn try_lower_result_map_err_by_ref(&mut self, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let (recv_ty, op_ty) = (values[0].1, values[1].1);
+        let Some(res_def) = self.world.prelude_def("Result", true) else {
+            return Ok(None);
+        };
+        let is_result = |lower: &Self, ty: Ty| lower.world.tys.kind(ty) == K::Adt && lower.world.tys.a(ty) == res_def;
+        if !is_result(self, recv_ty) || !is_result(self, ret_ty) || !self.world.tys.kind(op_ty).is_ref() {
+            return Ok(None);
+        }
+        let mut callee = op_ty;
+        while self.world.tys.kind(callee).is_ref() {
+            callee = self.world.tys.inner(callee);
+        }
+        if !matches!(self.world.tys.kind(callee), K::Closure | K::FnDef | K::FnPtr) {
+            return Ok(None);
+        }
+        let (Some(&t_ty), Some(&e_ty), Some(&out_e)) = (
+            self.world.tys.args_of(recv_ty).first(),
+            self.world.tys.args_of(recv_ty).get(1),
+            self.world.tys.args_of(ret_ty).get(1),
+        ) else {
+            return Ok(None);
+        };
+        let (Some(ok_v), Some(err_v)) = (self.adt_variant_by_name(res_def, "Ok"), self.adt_variant_by_name(res_def, "Err")) else {
+            return Ok(None);
+        };
+        let place = self.spill(values[0].0, recv_ty)?;
+        let op_place = self.spill(values[1].0, op_ty)?;
+        let op_addr = self.place_addr(op_place, op_ty, expr)?;
+        let dest = self.dest(ret_ty)?;
+        let ok_bb = self.b.create_block();
+        let err_bb = self.b.create_block();
+        let join = self.b.create_block();
+        if let Some(is_ok) = self.variant_test(place, recv_ty, ok_v)? {
+            self.b.brif(is_ok, ok_bb, &[], err_bb, &[]);
+        } else {
+            self.b.jump(ok_bb, &[]);
+        }
+        self.b.switch_to_block(ok_bb);
+        let ok_place = self.project_field_any(place, recv_ty, ok_v, 0, expr)?;
+        let ok_val = self.read(ok_place, t_ty)?;
+        let passed = self.construct(ret_ty, ok_v, &[ok_val])?;
+        if let Some(d) = dest {
+            self.store(d, passed, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(err_bb);
+        let err_place = self.project_field_any(place, recv_ty, err_v, 0, expr)?;
+        let err_val = self.read(err_place, e_ty)?;
+        let mapped = self.call_iter_fn(op_addr, op_ty, &[(err_val, e_ty)], out_e, expr)?;
+        if !self.dead() {
+            let failed = self.construct(ret_ty, err_v, &[mapped])?;
+            if let Some(d) = dest {
+                self.store(d, failed, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+        }
+        self.b.switch_to_block(join);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
+    fn try_lower_iter_find(&mut self, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let recv_ty = values[0].1;
+        let pred_ty = values[1].1;
+        if !matches!(self.world.tys.kind(pred_ty), K::Closure | K::FnPtr | K::FnDef) {
+            return Ok(None);
+        }
+        let iter_ty = self.world.tys.inner(recv_ty);
+        let Some(item_ty) = self.iter_item_ty(iter_ty)? else {
+            return Ok(None);
+        };
+        let Some(opt_def) = self.world.prelude_def("Option", true) else {
+            return Ok(None);
+        };
+        let item_opt_ty = self.world.tys.adt(opt_def, &[item_ty]);
+        if ret_ty != item_opt_ty {
+            return Ok(None);
+        }
+        let (Some(some_v), Some(none_v)) = (self.adt_variant_by_name(opt_def, "Some"), self.adt_variant_by_name(opt_def, "None")) else {
+            return Ok(None);
+        };
+        let iter_addr = self.scalar(values[0].0, recv_ty)?;
+        let pred_place = self.spill(values[1].0, pred_ty)?;
+        let pred_addr = self.place_addr(pred_place, pred_ty, expr)?;
+        let item_ref_ty = self.world.tys.reference(item_ty, false);
+        let dest = self.dest(ret_ty)?;
+        let head = self.b.create_block();
+        let test_bb = self.b.create_block();
+        let hit_bb = self.b.create_block();
+        let miss_bb = self.b.create_block();
+        let none_bb = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.jump(head, &[]);
+        self.b.switch_to_block(head);
+        let Some(next) = self.emit_iter_next(iter_addr, iter_ty, item_opt_ty, expr)? else {
+            return Ok(None);
+        };
+        if !self.dead() {
+            let np = self.spill(next, item_opt_ty)?;
+            let Some(is_some) = self.variant_test(np, item_opt_ty, some_v)? else {
+                return Ok(None);
+            };
+            self.b.brif(is_some, test_bb, &[], none_bb, &[]);
+            self.b.switch_to_block(test_bb);
+            let item_place = self.project_field_any(np, item_opt_ty, some_v, 0, expr)?;
+            let item_addr = self.place_addr(item_place, item_ty, expr)?;
+            let verdict = self.call_iter_fn(pred_addr, pred_ty, &[(V::Scalar(item_addr), item_ref_ty)], Tys::BOOL, expr)?;
+            if !self.dead() {
+                let keep = self.scalar(verdict, Tys::BOOL)?;
+                self.b.brif(keep, hit_bb, &[], miss_bb, &[]);
+                self.b.switch_to_block(hit_bb);
+                let found = self.read(np, item_opt_ty)?;
+                if let Some(d) = dest {
+                    self.store(d, found, ret_ty)?;
+                }
+                self.b.jump(join, &[]);
+                self.b.switch_to_block(miss_bb);
+                if self.needs_drop(item_ty)? {
+                    let pad = self.cleanup_pad()?;
+                    self.drop_glue(item_addr, item_ty, pad)?;
+                }
+                if !self.dead() {
+                    self.b.jump(head, &[]);
+                }
+            }
+        }
+        self.b.switch_to_block(none_bb);
+        let none = self.construct(ret_ty, none_v, &[])?;
+        if let Some(d) = dest {
+            self.store(d, none, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(join);
+        if self.needs_drop(pred_ty)? {
+            let pad = self.cleanup_pad()?;
+            self.drop_glue(pred_addr, pred_ty, pad)?;
+        }
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
     pub(super) fn try_lower_path_error_leaf(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty) -> R<Option<V>> {
         if values.len() != 1 {
             return Ok(None);
@@ -9129,6 +9388,26 @@ impl<'a> Lower<'a> {
         }
 
         if let Some(v) = self.try_lower_path_error_leaf(def, values, ret_ty)? {
+            return Ok(Some(v));
+        }
+
+        if name == "fuse"
+            && values.len() == 1
+            && let Some(v) = self.try_lower_iter_fuse(values[0], ret_ty)?
+        {
+            return Ok(Some(v));
+        }
+        if name == "find"
+            && values.len() == 2
+            && rk == K::RefMut
+            && let Some(v) = self.try_lower_iter_find(values, ret_ty, expr)?
+        {
+            return Ok(Some(v));
+        }
+        if name == "map_err"
+            && values.len() == 2
+            && let Some(v) = self.try_lower_result_map_err_by_ref(values, ret_ty, expr)?
+        {
             return Ok(Some(v));
         }
 

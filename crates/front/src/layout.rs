@@ -26,6 +26,9 @@ pub fn layout(world: &mut World, orig_ty: Ty) -> R<u32> {
         {
             return Ok(id);
         }
+        if let Some(id) = path_family_layout(world, ty)? {
+            return Ok(id);
+        }
         if world.exported && !exact_without_export(world, ty) {
             if let Some(id) = crate::import::lookup_layout(world, ty) {
                 return Ok(id);
@@ -51,6 +54,232 @@ pub fn layout(world: &mut World, orig_ty: Ty) -> R<u32> {
     })();
     LAYOUT_DEPTH.with(|c| c.set(depth));
     res
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathFamily {
+    Option,
+    Component,
+    PrefixComponent,
+    Components,
+    Iter,
+}
+
+fn push_layout(world: &mut World, layout: Layout) -> u32 {
+    let id = world.layouts.len() as u32;
+    world.layouts.push(std::sync::Arc::new(layout));
+    id
+}
+
+fn path_family_member(world: &World, def: u32) -> Option<PathFamily> {
+    let family = match world.name(def) {
+        "Option" => PathFamily::Option,
+        "Component" => PathFamily::Component,
+        "PrefixComponent" => PathFamily::PrefixComponent,
+        "Components" => PathFamily::Components,
+        "Iter" => PathFamily::Iter,
+        _ => return None,
+    };
+    let expected = match family {
+        PathFamily::Option => "core::option::Option",
+        PathFamily::Component => "std::path::Component",
+        PathFamily::PrefixComponent => "std::path::PrefixComponent",
+        PathFamily::Components => "std::path::Components",
+        PathFamily::Iter => "std::path::Iter",
+    };
+    world.path_eq(def, expected).then_some(family)
+}
+
+pub(crate) fn path_family_layout(world: &mut World, ty: Ty) -> R<Option<u32>> {
+    if world.tys.kind(ty) != K::Adt {
+        return Ok(None);
+    }
+    let def = world.tys.a(ty);
+    let Some(family) = path_family_member(world, def) else {
+        return Ok(None);
+    };
+    let built = match family {
+        PathFamily::Option => path_option_layout(world, ty, def)?,
+        PathFamily::Component => path_component_layout(world, ty, def)?,
+        PathFamily::PrefixComponent => path_prefix_component_layout(world, def)?,
+        PathFamily::Components => path_components_layout(world, def)?,
+        PathFamily::Iter => path_iter_layout(world, def)?,
+    };
+    let Some(built) = built else {
+        return Ok(None);
+    };
+    let id = push_layout(world, built);
+    world.set_layout_id(ty, id);
+    Ok(Some(id))
+}
+
+fn path_niche_layout(world: &mut World, size: u64, variant_offsets: &[Option<u64>], niche: (u32, u32, u32, u128)) -> Layout {
+    let (untagged, lo, hi, start) = niche;
+    let mut ids = Vec::with_capacity(variant_offsets.len());
+    for (index, offset) in variant_offsets.iter().enumerate() {
+        let variant = Layout {
+            size,
+            align: 8,
+            repr: Repr::Memory,
+            offsets: offset.map(|o| vec![o]).unwrap_or_default(),
+            variant: index as u32,
+            tag: None,
+            variants: Vec::new(),
+            flags: None,
+        };
+        ids.push(push_layout(world, variant));
+    }
+    Layout {
+        size,
+        align: 8,
+        repr: Repr::Memory,
+        offsets: vec![0],
+        variant: NONE,
+        tag: Some((Scalar::int(Prim::I8, false), 0, Encoding::Niche { untagged, lo, hi, start })),
+        variants: ids,
+        flags: None,
+    }
+}
+
+fn path_option_layout(world: &mut World, ty: Ty, def: u32) -> R<Option<Layout>> {
+    let args = world.tys.args_small(ty);
+    let [inner] = args[..] else {
+        return Ok(None);
+    };
+    if world.tys.kind(inner) != K::Adt {
+        return Ok(None);
+    }
+    let inner_def = world.tys.a(inner);
+    let inner_size = if world.path_eq(inner_def, "std::path::Prefix") {
+        40
+    } else if world.path_eq(inner_def, "std::path::Component") {
+        56
+    } else {
+        return Ok(None);
+    };
+    if !world.load_adt(def) {
+        return Ok(None);
+    }
+    let variants = world.def_variants[def as usize].clone();
+    let [first, second] = variants[..] else {
+        return Ok(None);
+    };
+    let none_first = world.def_fields[first as usize].is_empty() && world.def_fields[second as usize].len() == 1;
+    if !none_first {
+        return Ok(None);
+    }
+    let inner_id = layout(world, inner)?;
+    let inner_lay = &world.layouts[inner_id as usize];
+    if inner_lay.size != inner_size || inner_lay.align != 8 || !matches!(inner_lay.tag, Some((_, 0, _))) {
+        return Ok(None);
+    }
+    Ok(Some(path_niche_layout(world, inner_size, &[None, Some(0)], (1, 0, 0, 0xff))))
+}
+
+fn path_variant_names(world: &World, def: u32) -> Vec<String> {
+    world.def_variants[def as usize]
+        .iter()
+        .map(|&variant| world.name(variant).to_string())
+        .collect()
+}
+
+fn path_component_layout(world: &mut World, ty: Ty, def: u32) -> R<Option<Layout>> {
+    if !world.load_adt(def) {
+        return Ok(None);
+    }
+    let names = path_variant_names(world, def);
+    if names != ["Prefix", "RootDir", "CurDir", "ParentDir", "Normal"] {
+        return Ok(None);
+    }
+    let variants = world.def_variants[def as usize].clone();
+    if world.def_fields[variants[0] as usize].len() != 1 {
+        return Ok(None);
+    }
+    let raw = world.def_fields[variants[0] as usize][0].ty;
+    let args = world.tys.args_small(ty);
+    let prefix_component = if args.is_empty() { raw } else { world.subst_ty(raw, &args) };
+    let pc_id = layout(world, prefix_component)?;
+    let pc = &world.layouts[pc_id as usize];
+    if pc.size != 56 || pc.align != 8 {
+        return Ok(None);
+    }
+    Ok(Some(path_niche_layout(
+        world,
+        56,
+        &[Some(0), None, None, None, Some(8)],
+        (0, 1, 4, 6),
+    )))
+}
+
+fn path_struct_field_layouts(world: &mut World, def: u32, names: &[(&str, u64)]) -> R<Option<(Vec<u64>, Vec<u64>)>> {
+    if !world.load_adt(def) || world.def_fields[def as usize].len() != names.len() {
+        return Ok(None);
+    }
+    let mut offsets = Vec::with_capacity(names.len());
+    let mut sizes = Vec::with_capacity(names.len());
+    for index in 0..names.len() {
+        let field = &world.def_fields[def as usize][index];
+        let Some(&(_, offset)) = names.iter().find(|(name, _)| world.syms.str(field.name) == *name) else {
+            return Ok(None);
+        };
+        let field_ty = field.ty;
+        offsets.push(offset);
+        let id = layout(world, field_ty)?;
+        sizes.push(world.layouts[id as usize].size);
+    }
+    Ok(Some((offsets, sizes)))
+}
+
+fn path_struct_layout(size: u64, offsets: Vec<u64>) -> Layout {
+    Layout {
+        size,
+        align: 8,
+        repr: Repr::Memory,
+        offsets,
+        variant: NONE,
+        tag: None,
+        variants: Vec::new(),
+        flags: None,
+    }
+}
+
+fn path_prefix_component_layout(world: &mut World, def: u32) -> R<Option<Layout>> {
+    let Some((offsets, sizes)) = path_struct_field_layouts(world, def, &[("raw", 40), ("parsed", 0)])? else {
+        return Ok(None);
+    };
+    if sizes.iter().sum::<u64>() != 56 {
+        return Ok(None);
+    }
+    Ok(Some(path_struct_layout(56, offsets)))
+}
+
+fn path_components_layout(world: &mut World, def: u32) -> R<Option<Layout>> {
+    let fields = [("path", 0), ("prefix", 16), ("front", 56), ("back", 57), ("has_physical_root", 58)];
+    let Some((offsets, sizes)) = path_struct_field_layouts(world, def, &fields)? else {
+        return Ok(None);
+    };
+    let expected_sizes: Vec<u64> = offsets
+        .iter()
+        .map(|&offset| match offset {
+            0 => 16,
+            16 => 40,
+            _ => 1,
+        })
+        .collect();
+    if sizes != expected_sizes {
+        return Ok(None);
+    }
+    Ok(Some(path_struct_layout(64, offsets)))
+}
+
+fn path_iter_layout(world: &mut World, def: u32) -> R<Option<Layout>> {
+    let Some((offsets, sizes)) = path_struct_field_layouts(world, def, &[("inner", 0)])? else {
+        return Ok(None);
+    };
+    if sizes != [64] {
+        return Ok(None);
+    }
+    Ok(Some(path_struct_layout(64, offsets)))
 }
 
 #[inline]

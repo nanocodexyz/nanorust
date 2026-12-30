@@ -9905,6 +9905,13 @@ impl<'a> Cx<'a> {
         }
     }
 
+    fn is_open_conversion_trait(&self, trait_def: u32) -> bool {
+        matches!(
+            self.world.path_small(trait_def).as_str(),
+            "core::convert::From" | "core::convert::TryFrom"
+        )
+    }
+
     fn assoc_fn_candidates(&mut self, self_ty: Ty, name: u32) -> R<Option<(u32, Ty)>> {
         let text = self.world.syms.str(name).to_string();
         let mut out: Vec<(u32, Ty, u32)> = Vec::new();
@@ -9942,7 +9949,7 @@ impl<'a> Cx<'a> {
         if applicable.len() == 1 {
             let (def, impl_self, trait_def) = applicable[0];
             if trait_def != NONE
-                && self.world.path_small(trait_def) == "core::convert::From"
+                && self.is_open_conversion_trait(trait_def)
                 && let Some(method) = self.world.trait_method(trait_def, &text)
             {
                 return Ok(Some((method, Ty::NONE)));
@@ -10000,7 +10007,7 @@ impl<'a> Cx<'a> {
             if in_scope.len() == 1 {
                 let (def, impl_self, td0) = in_scope[0];
                 if td0 != NONE
-                    && self.world.path_small(td0) == "core::convert::From"
+                    && self.is_open_conversion_trait(td0)
                     && let Some(method) = self.world.trait_method(td0, &text)
                 {
                     return Ok(Some((method, Ty::NONE)));
@@ -14941,7 +14948,8 @@ impl<'a> Cx<'a> {
             && self.world.tys.has_infer(subject)
             && !self.world.tys.kind(subject).is_infer()
             && self.world.tys.kind(arg) == K::Adt
-            && !self.is_ext(self.world.tys.a(arg))
+            && (!self.is_ext(self.world.tys.a(arg))
+                || (self.world.tys.kind(subject) == K::Adt && self.world.tys.a(subject) == self.world.tys.a(arg)))
             && self.world.trait_impls_for_owned(trait_def, subject).is_empty()
             && let Some(from) = self.world.path_def("core::convert::From")
         {
