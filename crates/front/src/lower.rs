@@ -6119,6 +6119,12 @@ impl<'a> Lower<'a> {
                     let raw = self.b.iconst(Type::I64, *value & Type::I64.mask());
                     return Ok(V::Scalar(self.b.cast(CastOp::Bitcast, Type::Ptr, raw)));
                 }
+                if kind == K::Bool {
+                    return Ok(V::Scalar(self.b.iconst(Type::I8, value & 1)));
+                }
+                if kind == K::Char {
+                    return Ok(V::Scalar(self.b.iconst(Type::I32, value & Type::I32.mask())));
+                }
                 if !kind.is_int() {
                     return unsupported("const int for non-int type", expr);
                 }

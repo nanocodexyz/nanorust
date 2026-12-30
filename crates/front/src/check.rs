@@ -209,6 +209,7 @@ pub struct Cx<'a> {
     deferred_bounds: Vec<(u32, Ty)>,
     borrowed_vec_extends: Vec<(u32, Ty, Ty)>,
     try_err_defaults: Vec<(Ty, Ty)>,
+    try_ok_defaults: Vec<Ty>,
     deferred_poll_tries: Vec<(u32, Ty, Ty)>,
     opaque_ret_fn: Option<(Vec<Ty>, Ty)>,
     probe_args: Vec<Ty>,
@@ -478,6 +479,7 @@ pub struct CheckScratch {
     deferred_bounds: Vec<(u32, Ty)>,
     borrowed_vec_extends: Vec<(u32, Ty, Ty)>,
     try_err_defaults: Vec<(Ty, Ty)>,
+    try_ok_defaults: Vec<Ty>,
     deferred_poll_tries: Vec<(u32, Ty, Ty)>,
     probe_args: Vec<Ty>,
     probe_inherent: Vec<u32>,
@@ -550,6 +552,7 @@ impl<'a> Cx<'a> {
         scratch.deferred_bounds.clear();
         scratch.borrowed_vec_extends.clear();
         scratch.try_err_defaults.clear();
+        scratch.try_ok_defaults.clear();
         scratch.deferred_poll_tries.clear();
         scratch.probe_args.clear();
         scratch.probe_inherent.clear();
@@ -624,6 +627,7 @@ impl<'a> Cx<'a> {
             deferred_bounds: scratch.deferred_bounds,
             borrowed_vec_extends: scratch.borrowed_vec_extends,
             try_err_defaults: scratch.try_err_defaults,
+            try_ok_defaults: scratch.try_ok_defaults,
             deferred_poll_tries: scratch.deferred_poll_tries,
             opaque_ret_fn: None,
             probe_args: scratch.probe_args,
@@ -679,6 +683,7 @@ impl<'a> Cx<'a> {
             deferred_bounds: std::mem::take(&mut self.deferred_bounds),
             borrowed_vec_extends: std::mem::take(&mut self.borrowed_vec_extends),
             try_err_defaults: std::mem::take(&mut self.try_err_defaults),
+            try_ok_defaults: std::mem::take(&mut self.try_ok_defaults),
             deferred_poll_tries: std::mem::take(&mut self.deferred_poll_tries),
             probe_args: std::mem::take(&mut self.probe_args),
             probe_inherent: std::mem::take(&mut self.probe_inherent),
@@ -2410,6 +2415,12 @@ impl<'a> Cx<'a> {
                 if !self.unify(s, source) {
                     self.rollback(snap);
                 }
+            }
+        }
+        for ok_var in std::mem::take(&mut self.try_ok_defaults) {
+            let s = self.shallow(ok_var);
+            if self.world.tys.kind(s) == K::Var {
+                let _ = self.unify(s, Tys::UNIT);
             }
         }
         let collects = std::mem::take(&mut self.deferred_collects);
@@ -6326,6 +6337,10 @@ impl<'a> Cx<'a> {
                     && self.world.tys.args_of(s).len() >= 2
                     && self.world.tys.args_of(ret).len() >= 2
                 {
+                    let inner_ok = self.resolve_vars(self.world.tys.arg(s, 0));
+                    if self.world.tys.kind(inner_ok) == K::Var {
+                        self.try_ok_defaults.push(inner_ok);
+                    }
                     let inner_err = self.resolve_vars(self.world.tys.arg(s, 1));
                     let ret_err = self.resolve_vars(self.world.tys.arg(ret, 1));
                     if self.has_unresolved(inner_err) {
