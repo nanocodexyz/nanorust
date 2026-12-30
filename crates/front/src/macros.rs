@@ -1535,6 +1535,7 @@ fn expand_one(
                 Some(byte_string_literal(&bytes))
             }
         }
+        "try" if !inner.is_empty() => Some(format!("(({inner})?)")),
         _ => None,
     }
 }

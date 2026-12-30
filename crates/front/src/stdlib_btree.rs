@@ -1020,7 +1020,10 @@ impl<'a> Lower<'a> {
         {
             return Ok(true);
         }
-        Ok(false)
+        Ok(self.world.tys.kind(q_inner) == K::Slice
+            && self.world.tys.kind(k_ty) == K::Adt
+            && self.world.lang_def("owned_box") == Some(self.world.tys.a(k_ty))
+            && self.world.tys.args_of(k_ty).first().copied() == Some(q_inner))
     }
 
     fn btree_cmp_key(&mut self, k_ptr: Value, k_ty: Ty, q_val: V, mut q_ty: Ty, expr: u32) -> R<Option<Value>> {
@@ -1093,6 +1096,18 @@ impl<'a> Lower<'a> {
         {
             let k_data = self.b.load(Type::Ptr, MemFlags::aligned(8), k_ptr, ptr_off as i32);
             let k_len = self.b.load(Type::I64, MemFlags::aligned(8), k_ptr, len_off as i32);
+            let slice_ref = self.world.tys.reference(q_inner, false);
+            if let Some(ord_v) = self.try_inline_cmp((V::Pair(k_data, k_len), slice_ref), (qv, slice_ref), ord_ty, expr)? {
+                return self.scalar(ord_v, ord_ty).map(Some);
+            }
+        }
+        if self.world.tys.kind(q_inner) == K::Slice
+            && self.world.tys.kind(k_ty) == K::Adt
+            && self.world.lang_def("owned_box") == Some(self.world.tys.a(k_ty))
+            && self.world.tys.args_of(k_ty).first().copied() == Some(q_inner)
+        {
+            let k_data = self.b.load(Type::Ptr, MemFlags::aligned(8), k_ptr, 0);
+            let k_len = self.b.load(Type::I64, MemFlags::aligned(8), k_ptr, 8);
             let slice_ref = self.world.tys.reference(q_inner, false);
             if let Some(ord_v) = self.try_inline_cmp((V::Pair(k_data, k_len), slice_ref), (qv, slice_ref), ord_ty, expr)? {
                 return self.scalar(ord_v, ord_ty).map(Some);
@@ -3827,6 +3842,15 @@ impl<'a> Lower<'a> {
         }) else {
             return Ok(None);
         };
+        if self.world.tys.kind(inner_ty) == K::Adt
+            && self.world.path_eq(self.world.tys.a(inner_ty), "core::num::nonzero::NonZero")
+            && let Some(&elem_ty) = self.world.tys.args_of(inner_ty).first()
+            && self.world.tys.kind(elem_ty).is_int()
+        {
+            let args = self.world.tys.tuple(&[elem_ty]);
+            let abi = self.abi_for(display, args, node)?;
+            return Ok(Some(abi.func));
+        }
         if self.is_str_escape_display(inner_ty) {
             return self.fmt_thunk_fn(inner_ty, Some(display), node);
         }
@@ -4756,6 +4780,60 @@ impl<'a> Lower<'a> {
                     if self.emit_btree_clear(map_ptr, &bt, &mut state)? {
                         return Ok(Some(V::Zst));
                     }
+                }
+                "split_off" if values.len() == 2 && ret_ty == inner_ty => {
+                    let Some(dealloc_fn) = self.alloc_import("__rust_dealloc") else {
+                        return Ok(None);
+                    };
+                    if self.alloc_import("__rust_alloc").is_none() || !self.btree_can_cmp_key(bt.k_ty, values[1].1)? {
+                        return Ok(None);
+                    }
+                    let map_lay = self.lay(ret_ty)?;
+                    let new_slot = self.slot(map_lay.size.max(1), map_lay.align.max(1))?;
+                    let null_p = self.b.iconst(Type::Ptr, 0);
+                    let zero64 = self.b.iconst(Type::I64, 0);
+                    let one64 = self.b.iconst(Type::I64, 1);
+                    let zero8 = self.b.iconst(Type::I8, 0);
+                    self.b.store(MemFlags::aligned(8), null_p, new_slot, bt.root_node_off as i32);
+                    self.btree_store_opt_tag(new_slot, bt.root_tag, false);
+                    self.b.store(MemFlags::aligned(8), zero64, new_slot, bt.root_height_off as i32);
+                    self.b.store(MemFlags::aligned(8), zero64, new_slot, bt.length_off as i32);
+                    let k_slot = self.slot(bt.k_size.max(1), bt.k_align)?;
+                    let v_slot = self.slot(bt.v_size.max(1), bt.v_align)?;
+                    let loop_hdr = self.b.create_block();
+                    let loop_body = self.b.create_block();
+                    let done_bb = self.b.create_block();
+                    self.b.jump(loop_hdr, &[]);
+                    self.b.switch_to_block(loop_hdr);
+                    let len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
+                    let empty = self.b.icmp(IntCC::Eq, len, zero64);
+                    self.b.brif(empty, done_bb, &[], loop_body, &[]);
+                    self.b.switch_to_block(loop_body);
+                    let root = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, bt.root_node_off as i32);
+                    let height = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.root_height_off as i32);
+                    let last_leaf = self.btree_last_leaf(root, height, &bt);
+                    let last_len = self.btree_load_len(last_leaf, &bt);
+                    let last_idx = self.b.binary(BinaryOp::Isub, last_len, one64);
+                    let last_kp = self.btree_elem_ptr(last_leaf, bt.keys_off, bt.k_size, last_idx);
+                    let Some(ord) = self.btree_cmp_key(last_kp, bt.k_ty, values[1].0, values[1].1, expr)? else {
+                        return Ok(None);
+                    };
+                    let ge_query = self.b.icmp(IntCC::Sge, ord, zero8);
+                    let remove_bb = self.b.create_block();
+                    self.b.brif(ge_query, remove_bb, &[], done_bb, &[]);
+                    self.b.switch_to_block(remove_bb);
+                    self.emit_btree_remove_at(map_ptr, &bt, last_leaf, last_idx, zero64, Some(k_slot), v_slot, dealloc_fn)?;
+                    if !self.dead() {
+                        let key = self.read(Place::Mem(k_slot, None), bt.k_ty)?;
+                        let value = self.read(Place::Mem(v_slot, None), bt.v_ty)?;
+                        self.emit_btree_insert_raw(new_slot, &bt, key, value, BTreeInsert::ReplaceEntry, expr)?
+                            .ok_or(Error::Unsupported("BTreeMap split_off insert", expr))?;
+                        if !self.dead() {
+                            self.b.jump(loop_hdr, &[]);
+                        }
+                    }
+                    self.b.switch_to_block(done_bb);
+                    return self.canonical_owned(new_slot, ret_ty).map(Some);
                 }
                 "iter" | "iter_mut" | "into_iter" | "keys" | "values" | "values_mut" if values.len() == 1 => {
                     return self.emit_btree_iter_init(map_ptr, &bt, ret_ty, expr);

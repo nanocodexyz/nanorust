@@ -11,6 +11,7 @@ use nanorust_ir::{
 struct PeekMutOffsets {
     heap: u64,
     original_len: u64,
+    original_len_direct: bool,
     ptr: u64,
     len: u64,
     elem_ty: Ty,
@@ -291,9 +292,11 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let len_layout = self.lay(original_ty)?;
-        if len_layout.size != 8 || !matches!(len_layout.tag, Some((_, 0, Encoding::Niche { start: 0, .. }))) {
-            return Ok(None);
-        }
+        let direct_opt = match (len_layout.size, &len_layout.tag) {
+            (8, Some((_, 0, Encoding::Niche { start: 0, .. }))) => false,
+            (16, Some((_, 0, Encoding::Direct))) => true,
+            _ => return Ok(None),
+        };
         let heap_ty = self.world.tys.inner(heap_ref);
         let Some((data, vec_ty)) = self.adt_field_by_name(heap_ty, "data")? else {
             return Ok(None);
@@ -304,6 +307,7 @@ impl<'a> Lower<'a> {
         Ok(Some(PeekMutOffsets {
             heap,
             original_len,
+            original_len_direct: direct_opt,
             ptr: data + ptr,
             len: data + len,
             elem_ty,
@@ -326,7 +330,13 @@ impl<'a> Lower<'a> {
             let ready = self.b.create_block();
             self.b.brif(preserve, shorten, &[], ready, &[]);
             self.b.switch_to_block(shorten);
-            self.b.store(MemFlags::aligned(8), len, addr, offsets.original_len as i32);
+            if offsets.original_len_direct {
+                let tag_some = self.b.iconst(Type::I8, 0);
+                self.b.store(MemFlags::aligned(1), tag_some, addr, offsets.original_len as i32);
+                self.b.store(MemFlags::aligned(8), len, addr, (offsets.original_len + 8) as i32);
+            } else {
+                self.b.store(MemFlags::aligned(8), len, addr, offsets.original_len as i32);
+            }
             self.b.store(MemFlags::aligned(8), one, heap, offsets.len as i32);
             self.b.jump(ready, &[]);
             self.b.switch_to_block(ready);
@@ -343,9 +353,19 @@ impl<'a> Lower<'a> {
         let Some(offsets) = self.peek_mut_offsets(ty)? else {
             return Ok(false);
         };
-        let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, offsets.original_len as i32);
-        let zero = self.b.iconst(Type::I64, 0);
-        let changed = self.b.icmp(IntCC::Ne, len, zero);
+        let (len, changed) = if offsets.original_len_direct {
+            let tag = self.b.load(Type::I8, MemFlags::aligned(1), addr, offsets.original_len as i32);
+            let zero8 = self.b.iconst(Type::I8, 0);
+            let is_some = self.b.icmp(IntCC::Eq, tag, zero8);
+            let val = self
+                .b
+                .load(Type::I64, MemFlags::aligned(8), addr, (offsets.original_len + 8) as i32);
+            (val, is_some)
+        } else {
+            let val = self.b.load(Type::I64, MemFlags::aligned(8), addr, offsets.original_len as i32);
+            let zero = self.b.iconst(Type::I64, 0);
+            (val, self.b.icmp(IntCC::Ne, val, zero))
+        };
         let restore = self.b.create_block();
         let done = self.b.create_block();
         self.b.brif(changed, restore, &[], done, &[]);
@@ -7532,6 +7552,13 @@ impl<'a> Lower<'a> {
         {
             return self.construct(ret_ty, NONE, &[values[0].0]).map(Some);
         }
+        if name == "repeat_with"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "core::iter::sources::repeat_with::RepeatWith"
+        {
+            return self.construct(ret_ty, NONE, &[values[0].0]).map(Some);
+        }
         if name == "repeat_n"
             && values.len() == 2
             && values[1].1 == Tys::USIZE
@@ -7579,7 +7606,7 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(done_bb);
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
-        if name == "escape_default"
+        if matches!(name.as_str(), "escape_default" | "escape_ascii")
             && values.len() == 1
             && values[0].1 == Tys::U8
             && let Some(ed) = self.ascii_escape_default_offsets(ret_ty)?
@@ -8127,6 +8154,101 @@ impl<'a> Lower<'a> {
         let recv_ty = values[0].1;
         let rk = self.world.tys.kind(recv_ty);
 
+        if matches!(name.as_str(), "escape_default" | "escape_ascii")
+            && values.len() == 1
+            && recv_ty == Tys::U8
+            && let Some(ed) = self.ascii_escape_default_offsets(ret_ty)?
+        {
+            let b = self.scalar(values[0].0, Tys::U8)?;
+            let lay = self.lay(ret_ty)?;
+            let slot = self.slot(lay.size, lay.align)?;
+            let data = self.ptr_add(slot, ed.data_off);
+            let zero8 = self.b.iconst(Type::I8, 0);
+            let one8 = self.b.iconst(Type::I8, 1);
+            let two8 = self.b.iconst(Type::I8, 2);
+            let four8 = self.b.iconst(Type::I8, 4);
+            let bslash = self.b.iconst(Type::I8, 0x5c);
+            self.b.store(MemFlags::aligned(1), zero8, slot, ed.start_off as i32);
+
+            let check_tab = self.b.create_block();
+            let check_cr = self.b.create_block();
+            let check_nl = self.b.create_block();
+            let check_bs = self.b.create_block();
+            let check_sq = self.b.create_block();
+            let check_dq = self.b.create_block();
+            let check_print = self.b.create_block();
+            let emit_esc2 = self.b.create_block();
+            let emit_raw = self.b.create_block();
+            let emit_hex = self.b.create_block();
+            let done_bb = self.b.create_block();
+            let esc_ch = self.b.declare_var(Type::I8);
+            self.b.jump(check_tab, &[]);
+
+            let cases: [(nanorust_ir::Block, nanorust_ir::Block, u8, u8); 6] = [
+                (check_tab, check_cr, 0x09, b't'),
+                (check_cr, check_nl, 0x0d, b'r'),
+                (check_nl, check_bs, 0x0a, b'n'),
+                (check_bs, check_sq, 0x5c, 0x5c),
+                (check_sq, check_dq, 0x27, 0x27),
+                (check_dq, check_print, 0x22, 0x22),
+            ];
+            for (cur_bb, nxt_bb, match_b, out_b) in cases {
+                self.b.switch_to_block(cur_bb);
+                let mb = self.b.iconst(Type::I8, match_b as u128);
+                let ob = self.b.iconst(Type::I8, out_b as u128);
+                self.b.def_var(esc_ch, ob);
+                let eq = self.b.icmp(IntCC::Eq, b, mb);
+                self.b.brif(eq, emit_esc2, &[], nxt_bb, &[]);
+            }
+
+            self.b.switch_to_block(check_print);
+            let c20 = self.b.iconst(Type::I8, 0x20);
+            let c7e = self.b.iconst(Type::I8, 0x7e);
+            let ge20 = self.b.icmp(IntCC::Uge, b, c20);
+            let le7e = self.b.icmp(IntCC::Ule, b, c7e);
+            let is_print = self.b.binary(BinaryOp::Band, ge20, le7e);
+            self.b.brif(is_print, emit_raw, &[], emit_hex, &[]);
+
+            self.b.switch_to_block(emit_esc2);
+            self.b.store(MemFlags::aligned(1), bslash, data, 0);
+            let ecv = self.b.use_var(esc_ch);
+            self.b.store(MemFlags::aligned(1), ecv, data, 1);
+            self.b.store(MemFlags::aligned(1), two8, slot, ed.end_off as i32);
+            self.b.jump(done_bb, &[]);
+
+            self.b.switch_to_block(emit_raw);
+            self.b.store(MemFlags::aligned(1), b, data, 0);
+            self.b.store(MemFlags::aligned(1), one8, slot, ed.end_off as i32);
+            self.b.jump(done_bb, &[]);
+
+            self.b.switch_to_block(emit_hex);
+            let ch_x = self.b.iconst(Type::I8, b'x' as u128);
+            let s4 = self.b.iconst(Type::I8, 4);
+            let m0f = self.b.iconst(Type::I8, 0x0f);
+            let c10 = self.b.iconst(Type::I8, 10);
+            let c0 = self.b.iconst(Type::I8, b'0' as u128);
+            let ca = self.b.iconst(Type::I8, (b'a' - 10) as u128);
+            let hi_n = self.b.binary(BinaryOp::Ushr, b, s4);
+            let lo_n = self.b.binary(BinaryOp::Band, b, m0f);
+            let hi_lt = self.b.icmp(IntCC::Ult, hi_n, c10);
+            let hi_d = self.b.binary(BinaryOp::Iadd, hi_n, c0);
+            let hi_a = self.b.binary(BinaryOp::Iadd, hi_n, ca);
+            let hi_c = self.b.select(hi_lt, hi_d, hi_a);
+            let lo_lt = self.b.icmp(IntCC::Ult, lo_n, c10);
+            let lo_d = self.b.binary(BinaryOp::Iadd, lo_n, c0);
+            let lo_a = self.b.binary(BinaryOp::Iadd, lo_n, ca);
+            let lo_c = self.b.select(lo_lt, lo_d, lo_a);
+            self.b.store(MemFlags::aligned(1), bslash, data, 0);
+            self.b.store(MemFlags::aligned(1), ch_x, data, 1);
+            self.b.store(MemFlags::aligned(1), hi_c, data, 2);
+            self.b.store(MemFlags::aligned(1), lo_c, data, 3);
+            self.b.store(MemFlags::aligned(1), four8, slot, ed.end_off as i32);
+            self.b.jump(done_bb, &[]);
+
+            self.b.switch_to_block(done_bb);
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+
         if name == "find_map"
             && values.len() == 2
             && rk == K::RefMut
@@ -8300,6 +8422,97 @@ impl<'a> Lower<'a> {
                 }
                 self.b.switch_to_block(done);
                 return self.read(Place::Mem(acc_slot, None), acc_ty).map(Some);
+            }
+        }
+
+        if name == "reduce"
+            && values.len() == 2
+            && let Some(item_ty) = self.iter_item_ty(recv_ty)?
+            && let Some(opt_def) = self.world.prelude_def("Option", true)
+            && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
+            && let Some(none_v) = self.adt_variant_by_name(opt_def, "None")
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.tys.a(ret_ty) == opt_def
+            && self.world.tys.args_of(ret_ty).len() == 1
+            && self.world.tys.arg(ret_ty, 0) == item_ty
+        {
+            let opt_ty = self.world.tys.adt(opt_def, &[item_ty]);
+            let recv_lay = self.lay(recv_ty)?;
+            let iter_addr = if recv_lay.size == 0 {
+                self.slot(1, 1)?
+            } else {
+                let p = self.spill(values[0].0, recv_ty)?;
+                self.place_addr(p, recv_ty, expr)?
+            };
+            let f_ty = values[1].1;
+            let f_lay = self.lay(f_ty)?;
+            let f_val = if f_lay.size == 0 {
+                values[1].0
+            } else {
+                let f_slot = self.slot(f_lay.size, f_lay.align)?;
+                self.store(Place::Mem(f_slot, None), values[1].0, f_ty)?;
+                V::Mem(f_slot)
+            };
+            let acc_lay = self.lay(item_ty)?;
+            let acc_slot = self.slot(acc_lay.size.max(1), acc_lay.align.max(1))?;
+            let dest = self.dest(ret_ty)?;
+            if let Some(first_nv) = self.emit_iter_next(iter_addr, recv_ty, opt_ty, expr)? {
+                let first_some_bb = self.b.create_block();
+                let empty_bb = self.b.create_block();
+                let join = self.b.create_block();
+                if !self.dead() {
+                    let fp = self.spill(first_nv, opt_ty)?;
+                    let is_some = self
+                        .variant_test(fp, opt_ty, some_v)?
+                        .ok_or(Error::Unsupported("Option::Some", expr))?;
+                    self.b.brif(is_some, first_some_bb, &[], empty_bb, &[]);
+                    self.b.switch_to_block(first_some_bb);
+                    let pay_p = self.project_field_any(fp, opt_ty, some_v, 0, expr)?;
+                    let first_item = self.read(pay_p, item_ty)?;
+                    self.store(Place::Mem(acc_slot, None), first_item, item_ty)?;
+                    let hdr = self.b.create_block();
+                    let body = self.b.create_block();
+                    let done_fold = self.b.create_block();
+                    self.b.jump(hdr, &[]);
+                    self.b.switch_to_block(hdr);
+                    if let Some(nv) = self.emit_iter_next(iter_addr, recv_ty, opt_ty, expr)?
+                        && !self.dead()
+                    {
+                        let np = self.spill(nv, opt_ty)?;
+                        let is_some2 = self
+                            .variant_test(np, opt_ty, some_v)?
+                            .ok_or(Error::Unsupported("Option::Some", expr))?;
+                        self.b.brif(is_some2, body, &[], done_fold, &[]);
+                        self.b.switch_to_block(body);
+                        let pay_p2 = self.project_field_any(np, opt_ty, some_v, 0, expr)?;
+                        let item_v = self.read(pay_p2, item_ty)?;
+                        let acc_v = self.read(Place::Mem(acc_slot, None), item_ty)?;
+                        let next_acc =
+                            self.call_callable_val_with_pad(f_val, f_ty, &[(acc_v, item_ty), (item_v, item_ty)], item_ty, None, expr)?;
+                        if !self.dead() {
+                            self.store(Place::Mem(acc_slot, None), next_acc, item_ty)?;
+                            self.b.jump(hdr, &[]);
+                        }
+                    }
+                    self.b.switch_to_block(done_fold);
+                    let final_acc = self.read(Place::Mem(acc_slot, None), item_ty)?;
+                    let some_result = self.construct(ret_ty, some_v, &[final_acc])?;
+                    if let Some(d) = dest {
+                        self.store(d, some_result, ret_ty)?;
+                    }
+                    self.b.jump(join, &[]);
+                    self.b.switch_to_block(empty_bb);
+                    let none_result = self.construct(ret_ty, none_v, &[])?;
+                    if let Some(d) = dest {
+                        self.store(d, none_result, ret_ty)?;
+                    }
+                    self.b.jump(join, &[]);
+                    self.b.switch_to_block(join);
+                    return match dest {
+                        Some(d) => self.read(d, ret_ty).map(Some),
+                        None => Ok(Some(V::Zst)),
+                    };
+                }
             }
         }
 
@@ -9296,9 +9509,7 @@ impl<'a> Lower<'a> {
                         if name == "peek" {
                             item_ty == self.world.tys.reference(elem_ty, false)
                         } else {
-                            rk == K::RefMut
-                                && self.is_inline_total_ord(elem_ty)
-                                && self.peek_mut_offsets(item_ty)?.is_some_and(|o| o.elem_ty == elem_ty)
+                            rk == K::RefMut && self.peek_mut_offsets(item_ty)?.is_some_and(|o| o.elem_ty == elem_ty)
                         }
                     }
                     && let Some(some_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "Some")
@@ -9316,7 +9527,17 @@ impl<'a> Lower<'a> {
                     self.b.brif(non_empty, some_bb, &[], none_bb, &[]);
                     self.b.switch_to_block(some_bb);
                     let item = if name == "peek_mut" {
-                        self.construct(item_ty, NONE, &[V::Scalar(hp), V::Scalar(zero)])?
+                        let offsets = self.peek_mut_offsets(item_ty)?.unwrap();
+                        let item_lay = self.lay(item_ty)?;
+                        let slot = self.slot(item_lay.size, item_lay.align)?;
+                        self.b.store(MemFlags::aligned(8), hp, slot, offsets.heap as i32);
+                        if offsets.original_len_direct {
+                            let tag_none = self.b.iconst(Type::I8, 1);
+                            self.b.store(MemFlags::aligned(1), tag_none, slot, offsets.original_len as i32);
+                        } else {
+                            self.b.store(MemFlags::aligned(8), zero, slot, offsets.original_len as i32);
+                        }
+                        self.canonical_owned(slot, item_ty)?
                     } else {
                         V::Scalar(self.b.load(Type::Ptr, MemFlags::aligned(8), dp, ptr_off as i32))
                     };
@@ -9342,7 +9563,7 @@ impl<'a> Lower<'a> {
                     && rk == K::RefMut
                     && values[1].1 == elem_ty
                     && ret_ty == Tys::UNIT
-                    && self.is_inline_total_ord(elem_ty)
+                    && (self.is_inline_total_ord(elem_ty) || self.has_ord_impl(elem_ty))
                     && let Some(ord_def) = self.world.path_def("core::cmp::Ordering")
                     && let Some(less_v) = self.adt_variant_by_name(ord_def, "Less")
                     && (elem_lay.size == 0
@@ -9410,7 +9631,7 @@ impl<'a> Lower<'a> {
                     && self.world.tys.kind(ret_ty) == K::Adt
                     && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
                     && self.world.tys.args_of(ret_ty) == [elem_ty]
-                    && self.is_inline_total_ord(elem_ty)
+                    && (self.is_inline_total_ord(elem_ty) || self.has_ord_impl(elem_ty))
                     && let Some(some_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "Some")
                     && let Some(none_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "None")
                 {
@@ -10672,7 +10893,7 @@ impl<'a> Lower<'a> {
             )
             && let Some(item_ty) = self.iter_item_ty(recv_ty)?
             && self.world.tys.args_of(ret_ty).first() == Some(&item_ty)
-            && self.is_inline_total_ord(item_ty)
+            && (self.is_inline_total_ord(item_ty) || self.has_ord_impl(item_ty))
             && let Some(&(new_def, _)) = self.world.ext_methods(ret_ty, "new", false).first()
             && let Some(&(push_def, _)) = self.world.ext_methods(ret_ty, "push", true).first()
             && let Some(heap) = self.try_lower_iter_fmt_call(new_def, &[], ret_ty, expr)?

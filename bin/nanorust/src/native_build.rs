@@ -7,7 +7,8 @@ use nanorust_front::lower::{cold_fn_symbol, fn_abi};
 use nanorust_front::macros::MacroEnv;
 use nanorust_front::program::{
     ColdConfig, ColdProgram, LazyConfig, SharedBaseDeps, SharedDepRecord, build_crate_with_deps_timed_aliases,
-    build_crate_with_deps_timed_cached_lazy, build_crate_with_shared_deps_timed_lazy, expand_file_with_library, max_threads, parse_file,
+    build_crate_with_deps_timed_aliases_lazy, build_crate_with_deps_timed_cached_lazy, build_crate_with_shared_deps_timed_lazy,
+    expand_file_with_library, max_threads, parse_file,
 };
 use nanorust_front::ty::{K as FrontK, Ty as FrontTy};
 use nanorust_front::world::{
@@ -1723,8 +1724,17 @@ fn compile_unit(
         let mut all_nrx: Vec<&'static [u8]> = Vec::with_capacity(sys_nrx.len() + dep_entries.len());
         all_nrx.extend(extra_deps.iter().map(|dep| dep.bytes));
         all_nrx.extend_from_slice(sys_nrx);
-        build_crate_with_deps_timed_aliases(root_sf, &mut load, all_nrx, cold_cfg, &node.dep_aliases, true)
-            .map_err(|err| fail(format!("front error: {err:?}")))?
+        build_crate_with_deps_timed_aliases_lazy(
+            root_sf,
+            &mut load,
+            all_nrx,
+            cold_cfg,
+            &node.dep_aliases,
+            worker_cap,
+            pool_lock,
+            None,
+        )
+        .map_err(|err| fail(format!("front error: {err:?}")))?
     };
 
     if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {

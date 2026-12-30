@@ -323,10 +323,9 @@ pub fn extern_path(world: &mut World, src: &Src, segs: &[u32]) -> Option<u32> {
 pub fn member(world: &mut World, items: &Items, parent: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
     if matches!(world.kind(parent), DefKind::Mod | DefKind::Crate) && world.ext.def_src.contains_key(&parent) {
         let text = world.syms.str(name).to_string();
-        if let Some(def) = world.ext_child(parent, &text, types) {
-            return Some(def);
+        if let r @ Some(_) = world.ext_child(parent, &text, types) {
+            return r;
         }
-        return lookup_local(world, items, parent, name, types, depth);
     }
     match world.kind(parent) {
         DefKind::Mod | DefKind::Crate => lookup_local(world, items, parent, name, types, depth),
@@ -3425,28 +3424,42 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             let is_async = (src.after_attrs(node)..src.hi(node))
                 .take_while(|&token| src.tok(token) != T::KwFn)
                 .any(|token| src.tok(token) == T::KwAsync);
-            if is_async && !world.ext.def_src.contains_key(&def) {
+            if is_async && !world.async_fns.contains(&def) {
                 std::sync::Arc::make_mut(&mut world.async_fns).insert(def);
-                let name = world.syms.intern(&format!("__async_{def}"));
-                let opaque_def = world.add_def(DefKind::Opaque, name, def, node);
-                world.tys.opaque_defs.insert(opaque_def);
-                let pcount = world.def_params[def as usize];
-                world.def_params[opaque_def as usize] = pcount;
-                let p_args: Vec<Ty> = (0..pcount).map(|i| world.tys.param(i)).collect();
-                let opaque_ty = world.tys.adt(opaque_def, &p_args);
-                if let Some(future_def) = world
-                    .lang_def("future_trait")
-                    .or_else(|| world.path_def("core::future::future::Future"))
-                    .or_else(|| world.path_def("core::future::Future"))
-                {
-                    let out_sym = world.syms.intern("Output");
-                    std::sync::Arc::make_mut(&mut world.opaque_bounds).insert(opaque_def, vec![(future_def, Vec::new())]);
-                    std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, vec![(future_def, out_sym, output)]);
+                if world.tys.kind(output) == K::Adt && world.kind(world.tys.a(output)) == DefKind::Opaque {
+                    let opaque_def = world.tys.a(output);
+                    let out_ty = world
+                        .opaque_proj
+                        .get(&opaque_def)
+                        .and_then(|projs| projs.first().map(|p| p.2))
+                        .unwrap_or(Tys::UNIT);
+                    std::sync::Arc::make_mut(&mut world.async_opaque).insert(def, opaque_def);
+                    std::sync::Arc::make_mut(&mut world.async_output).insert(def, out_ty);
+                    if !world.opaque_owner.contains_key(&opaque_def) {
+                        std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
+                    }
+                } else {
+                    let name = world.syms.intern(&format!("__async_{def}"));
+                    let opaque_def = world.add_def(DefKind::Opaque, name, def, node);
+                    world.tys.opaque_defs.insert(opaque_def);
+                    let pcount = world.def_params[def as usize];
+                    world.def_params[opaque_def as usize] = pcount;
+                    let p_args: Vec<Ty> = (0..pcount).map(|i| world.tys.param(i)).collect();
+                    let opaque_ty = world.tys.adt(opaque_def, &p_args);
+                    if let Some(future_def) = world
+                        .lang_def("future_trait")
+                        .or_else(|| world.path_def("core::future::future::Future"))
+                        .or_else(|| world.path_def("core::future::Future"))
+                    {
+                        let out_sym = world.syms.intern("Output");
+                        std::sync::Arc::make_mut(&mut world.opaque_bounds).insert(opaque_def, vec![(future_def, Vec::new())]);
+                        std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, vec![(future_def, out_sym, output)]);
+                    }
+                    std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
+                    std::sync::Arc::make_mut(&mut world.async_opaque).insert(def, opaque_def);
+                    std::sync::Arc::make_mut(&mut world.async_output).insert(def, output);
+                    output = opaque_ty;
                 }
-                std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
-                std::sync::Arc::make_mut(&mut world.async_opaque).insert(def, opaque_def);
-                std::sync::Arc::make_mut(&mut world.async_output).insert(def, output);
-                output = opaque_ty;
             }
             inputs.push(output);
             let flags = if is_variadic { crate::ty::FN_PTR_VARIADIC } else { 0 };
@@ -4167,7 +4180,10 @@ pub fn eval_const_with_self(
             };
             let mut env = Vec::new();
             let mut budget = CTFE_STEPS_MAX;
-            match ctfe_expr(world, items, file, module, target, &mut env, depth + 1, &mut budget)? {
+            let prev_self = CTFE_SELF_TY.with(|c| c.replace(self_ty));
+            let result = ctfe_expr(world, items, file, module, target, &mut env, depth + 1, &mut budget);
+            CTFE_SELF_TY.with(|c| c.set(prev_self));
+            match result? {
                 CtfeCtrl::Val(v) | CtfeCtrl::Ret(v) => Some(v),
                 _ => None,
             }
@@ -5803,7 +5819,14 @@ fn const_receiver_for_path(
         return Some(receiver);
     }
     if const_path_requires_explicit_receiver(world, items, module, src, path) {
-        return None;
+        let path_kids = src.children(path);
+        let has_qself = path_kids.len() >= 2 && src.kind(path_kids[0]).category() == nanorust_syntax::Category::Ty;
+        let segs = segments(src, path);
+        let has_explicit_args = segs.len() >= 2 && seg_generic_args(src, segs[segs.len() - 2]).is_some();
+        if has_qself || has_explicit_args {
+            return None;
+        }
+        return Some(Ty::NONE);
     }
     Some(self_ty)
 }
@@ -6045,7 +6068,7 @@ fn ctfe_call_fn(
             })
         {
             candidate
-        } else if !impl_self.is_none() && !world.tys.has_param(impl_self) {
+        } else if !impl_self.is_none() {
             impl_self
         } else {
             Ty::NONE
@@ -6888,6 +6911,11 @@ fn ctfe_expr_with_output(
                             .iter()
                             .copied()
                             .find(|c| src.kind(*c).category() == nanorust_syntax::Category::Expr);
+                        let else_block = kids
+                            .iter()
+                            .copied()
+                            .find(|&c| src.kind(c) == N::LetElse)
+                            .and_then(|le| src.children(le).into_iter().find(|&inner| src.kind(inner) == N::Block));
                         let val = if let Some(init) = init {
                             match ctfe_expr_with_output(world, items, file, module, init, env, depth + 1, budget, &mut inferred_ty)? {
                                 CtfeCtrl::Val(v) => v,
@@ -6899,7 +6927,19 @@ fn ctfe_expr_with_output(
                         } else {
                             ConstVal::Uninit
                         };
-                        ctfe_bind_pat(&src, pat, val, explicit_ty.unwrap_or(inferred_ty), env)?;
+                        if let Some(else_block) = else_block {
+                            if !ctfe_pat_match_bind(world, items, file, module, pat, &val, env, depth + 1)? {
+                                match ctfe_expr(world, items, file, module, else_block, env, depth + 1, budget)? {
+                                    CtfeCtrl::Val(_) => return None,
+                                    other => {
+                                        env.truncate(saved);
+                                        return Some(other);
+                                    }
+                                }
+                            }
+                        } else {
+                            ctfe_bind_pat(&src, pat, val, explicit_ty.unwrap_or(inferred_ty), env)?;
+                        }
                         last = ConstVal::Tuple(Vec::new());
                     }
                     N::StmtExpr | N::StmtSemi => {
@@ -7058,11 +7098,11 @@ fn ctfe_expr_with_output(
                 }
             };
             let res = if cv {
-                ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)
+                ctfe_expr_with_output(world, items, file, module, kids[1], env, depth + 1, budget, output)
             } else {
                 env.truncate(saved);
                 if let Some(&els) = kids.get(2) {
-                    ctfe_expr(world, items, file, module, els, env, depth + 1, budget)
+                    ctfe_expr_with_output(world, items, file, module, els, env, depth + 1, budget, output)
                 } else {
                     Some(CtfeCtrl::Val(ConstVal::Tuple(Vec::new())))
                 }
@@ -7679,6 +7719,34 @@ fn ctfe_expr_with_output(
                         None => Some(CtfeCtrl::Val(ConstVal::Struct(none_def, Vec::new()))),
                     }
                 }
+                "div_euclid" | "rem_euclid" if kids.len() == 2 => {
+                    let a = ctfe_as_int(world, &recv)?;
+                    let bv = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)?;
+                    let b = ctfe_as_int(world, &bv)?;
+                    let signed = int_kind.is_some_and(K::is_signed) || (int_kind.is_none() && (a as i128) < 0);
+                    let rbits = int_kind.unwrap_or(K::I64).int_bytes() * 8;
+                    let res = if signed {
+                        let sext = |v: u128| match rbits {
+                            8 => (v as i8) as i128,
+                            16 => (v as i16) as i128,
+                            32 => (v as i32) as i128,
+                            128 => v as i128,
+                            _ => (v as i64) as i128,
+                        };
+                        let (sa, sb) = (sext(a), sext(b));
+                        let r = if name == "div_euclid" {
+                            sa.checked_div_euclid(sb)?
+                        } else {
+                            sa.checked_rem_euclid(sb)?
+                        };
+                        r as u128
+                    } else if name == "div_euclid" {
+                        a.checked_div_euclid(b)?
+                    } else {
+                        a.checked_rem_euclid(b)?
+                    };
+                    Some(CtfeCtrl::Val(ConstVal::Int(res)))
+                }
                 "ilog2" if kids.len() == 1 => {
                     let a = ctfe_as_int(world, &recv)?;
                     let log = if int_kind.is_some_and(|kind| kind.is_signed()) {
@@ -7735,17 +7803,6 @@ fn ctfe_expr_with_output(
                     Some(CtfeCtrl::Val(ConstVal::Int(a.unsigned_abs())))
                 }
                 _ => {
-                    let mut method_self = recv_ty;
-                    while !method_self.is_none() && world.tys.kind(method_self).is_ref() {
-                        method_self = world.tys.inner(method_self);
-                    }
-                    if method_self.is_none() {
-                        let current_self = CTFE_SELF_TY.with(|cell| cell.get());
-                        if current_self.is_none() || !const_expr_is_implicit_self(&src, recv_node) {
-                            return None;
-                        }
-                        method_self = current_self;
-                    }
                     let adt_def = match &recv {
                         ConstVal::Struct(d, _) => {
                             if world.kind(*d) == DefKind::Variant {
@@ -7756,6 +7813,20 @@ fn ctfe_expr_with_output(
                         }
                         _ => None,
                     }?;
+                    let mut method_self = recv_ty;
+                    while !method_self.is_none() && world.tys.kind(method_self).is_ref() {
+                        method_self = world.tys.inner(method_self);
+                    }
+                    if method_self.is_none() {
+                        let current_self = CTFE_SELF_TY.with(|cell| cell.get());
+                        if !current_self.is_none() && const_expr_is_implicit_self(&src, recv_node) {
+                            method_self = current_self;
+                        } else if world.def_params.get(adt_def as usize).copied().unwrap_or(0) == 0 {
+                            method_self = world.tys.adt(adt_def, &[]);
+                        } else {
+                            return None;
+                        }
+                    }
                     let msym = world.syms.intern(name);
                     let imps = world.inherent.get(&adt_def).cloned().unwrap_or_default();
                     let mut mdef = None;
@@ -8274,13 +8345,22 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
             false,
         )?;
         let entry = std::sync::Arc::make_mut(&mut world.bounds).entry(def).or_default();
-        entry.push((ty, trait_def, args.clone()));
-        entry.extend(local_extra_bounds);
+        let bound_item = (ty, trait_def, args.clone());
+        if !entry.contains(&bound_item) {
+            entry.push(bound_item);
+        }
+        for extra in local_extra_bounds {
+            if !entry.contains(&extra) {
+                entry.push(extra);
+            }
+        }
         if !local_proj.is_empty() {
-            std::sync::Arc::make_mut(&mut world.proj_bounds)
-                .entry(def)
-                .or_default()
-                .extend(local_proj.iter().copied());
+            let pentry = std::sync::Arc::make_mut(&mut world.proj_bounds).entry(def).or_default();
+            for p in &local_proj {
+                if !pentry.contains(p) {
+                    pentry.push(*p);
+                }
+            }
         }
         if !matches!(world.kind(def), DefKind::Trait | DefKind::AssocTy) {
             propagate_trait_assoc_bounds(world, def, ty, trait_def, &args);
@@ -8732,6 +8812,7 @@ fn bridge_ext_mod(
                             let _ = world.ext_def_ty(ext_def);
                             let _ = collect_bounds(world, items, ext_def, file);
                             collect_body_items(world, items, file, node, module, ext_def);
+                            bridge_ext_detect_async(world, items, file, node, ext_def);
                         }
                     }
                 }
@@ -8968,7 +9049,7 @@ pub fn bridge_ext_crate(
             continue;
         };
         let temp_params: Vec<u32> = impl_param_names.iter().map(|n| world.syms.intern(n)).collect();
-        let (ast_self_ty, ast_trait_def, ast_trait_args) = {
+        let (ast_self_ty, ast_trait_def, ast_trait_args, ast_has_trait_args) = {
             let src = items.files[file as usize].src();
             let cx = TyCx {
                 items,
@@ -8989,25 +9070,35 @@ pub fn bridge_ext_crate(
                     return None;
                 }
                 let mut args = Vec::new();
+                let mut has_args = false;
+                let mut args_ok = true;
                 if let Some(generic) = seg_generic_args(&src, *segs.last()?) {
+                    has_args = true;
                     for arg in src.children(generic) {
                         if src.kind(arg) == N::Lifetime {
                             args.push(Tys::REGION);
                             continue;
                         }
                         if src.kind(arg).category() != nanorust_syntax::Category::Ty {
-                            return None;
+                            args_ok = false;
+                            break;
                         }
-                        args.push(cx.lower_ty(world, arg).ok()?);
+                        match cx.lower_ty(world, arg) {
+                            Ok(ty) => args.push(ty),
+                            Err(_) => {
+                                args_ok = false;
+                                break;
+                            }
+                        }
                     }
                 }
-                Some((td, args))
+                Some((td, if args_ok { args } else { Vec::new() }, has_args))
             });
-            let (td, targs) = match trait_info {
-                Some((td, args)) => (Some(td), args),
-                None => (None, Vec::new()),
+            let (td, targs, has_args) = match trait_info {
+                Some((td, args, has_args)) => (Some(td), args, has_args),
+                None => (None, Vec::new(), false),
             };
-            (st, td, targs)
+            (st, td, targs, has_args)
         };
         let Some(ast_self_ty) = ast_self_ty else {
             continue;
@@ -9025,14 +9116,16 @@ pub fn bridge_ext_crate(
             }
             if !ast_trait_args.is_empty() {
                 if ei.trait_args.len() != ast_trait_args.len()
-                    || !ast_trait_args
-                        .iter()
-                        .zip(ei.trait_args.iter())
-                        .all(|(&a, &e)| ext_ty_matches(world, a, e))
+                    || !ast_trait_args.iter().zip(ei.trait_args.iter()).all(|(&a, &e)| {
+                        ext_ty_matches(world, a, e)
+                            || matches!(world.tys.kind(a), K::Alias | K::Error)
+                            || matches!(world.tys.kind(e), K::Alias | K::Error)
+                    })
                 {
                     continue;
                 }
-            } else if ast_trait_def.is_some()
+            } else if !ast_has_trait_args
+                && ast_trait_def.is_some()
                 && !ei.trait_args.is_empty()
                 && !(ei.trait_args.len() == 1 && ext_ty_matches(world, ast_self_ty, ei.trait_args[0]))
             {
@@ -9113,6 +9206,7 @@ pub fn bridge_ext_crate(
                 items.params.insert(ext_fn_def, fn_params);
                 let _ = collect_bounds(world, items, ext_fn_def, file);
                 collect_body_items(world, items, file, fn_node, module, ext_fn_def);
+                bridge_ext_detect_async(world, items, file, fn_node, ext_fn_def);
             }
         }
     }
@@ -9127,4 +9221,66 @@ pub fn bridge_ext_crate(
             break;
         }
     }
+}
+
+fn bridge_ext_detect_async(world: &mut World, items: &Items, file: u32, fn_node: u32, fn_def: u32) {
+    if world.async_fns.contains(&fn_def) {
+        return;
+    }
+    let is_async = {
+        let src = items.files[file as usize].src();
+        (src.after_attrs(fn_node)..src.hi(fn_node))
+            .take_while(|&token| src.tok(token) != T::KwFn)
+            .any(|token| src.tok(token) == T::KwAsync)
+    };
+    if !is_async {
+        return;
+    }
+    let sig = world.def_ty[fn_def as usize];
+    if sig.is_none() || world.tys.kind(sig) != K::FnPtr {
+        return;
+    }
+    let args_vec: Vec<Ty> = world.tys.args_of(sig).to_vec();
+    let Some(&ret) = args_vec.last() else {
+        return;
+    };
+    if world.tys.kind(ret) == K::Adt && world.kind(world.tys.a(ret)) == DefKind::Opaque {
+        let opaque_def = world.tys.a(ret);
+        let output_ty = world
+            .opaque_proj
+            .get(&opaque_def)
+            .and_then(|projs| projs.first().map(|p| p.2))
+            .unwrap_or(Tys::UNIT);
+        std::sync::Arc::make_mut(&mut world.async_fns).insert(fn_def);
+        std::sync::Arc::make_mut(&mut world.async_opaque).insert(fn_def, opaque_def);
+        std::sync::Arc::make_mut(&mut world.async_output).insert(fn_def, output_ty);
+        if !world.opaque_owner.contains_key(&opaque_def) {
+            std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, fn_def);
+        }
+        return;
+    }
+    let pcount = world.def_params[fn_def as usize];
+    let name = world.syms.intern(&format!("__async_{fn_def}"));
+    let opaque_def = world.add_def(DefKind::Opaque, name, fn_def, fn_node);
+    world.tys.opaque_defs.insert(opaque_def);
+    world.def_params[opaque_def as usize] = pcount;
+    let p_args: Vec<Ty> = (0..pcount).map(|i| world.tys.param(i)).collect();
+    let opaque_ty = world.tys.adt(opaque_def, &p_args);
+    if let Some(future_def) = world
+        .lang_def("future_trait")
+        .or_else(|| world.path_def("core::future::future::Future"))
+        .or_else(|| world.path_def("core::future::Future"))
+    {
+        let out_sym = world.syms.intern("Output");
+        std::sync::Arc::make_mut(&mut world.opaque_bounds).insert(opaque_def, vec![(future_def, Vec::new())]);
+        std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, vec![(future_def, out_sym, ret)]);
+    }
+    std::sync::Arc::make_mut(&mut world.async_fns).insert(fn_def);
+    std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, fn_def);
+    std::sync::Arc::make_mut(&mut world.async_opaque).insert(fn_def, opaque_def);
+    std::sync::Arc::make_mut(&mut world.async_output).insert(fn_def, ret);
+    let mut new_inputs: Vec<Ty> = args_vec[..args_vec.len() - 1].to_vec();
+    new_inputs.push(opaque_ty);
+    let flags = world.tys.b(sig);
+    world.def_ty[fn_def as usize] = world.tys.fn_ptr(&new_inputs, flags);
 }

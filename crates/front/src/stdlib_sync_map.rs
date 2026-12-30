@@ -2,11 +2,16 @@ use super::stdlib::DropState;
 use super::{Lower, Place, V};
 use crate::ty::{K, Ty, Tys};
 use crate::world::NONE;
-use crate::world::Repr;
+use crate::world::{Layout, Repr};
 use crate::{Error, R};
 use nanorust_ir::{AbiParam, CallConv, FunctionBuilder, Linkage, Signature, Visibility};
 use nanorust_ir::{AtomicOrdering, BinaryOp, CastOp, FloatCC, FuncId, IntCC, MemFlags, OverflowOp, RmwOp, Type, Value};
 type FsPathArg = (V, Option<(Value, Ty)>);
+
+fn align_to_val(value: u64, align: u32) -> u64 {
+    let a = align as u64;
+    (value + a - 1) & !(a - 1)
+}
 
 pub(super) struct RawTableLayout {
     pub(super) elem_ty: Ty,
@@ -145,7 +150,434 @@ impl<'a> Lower<'a> {
                     | "std::process::ChildStdin"
                     | "std::process::ChildStdout"
                     | "std::process::ChildStderr"
+                    | "std::sys::process::unix::pidfd::PidFd"
             )
+    }
+
+    fn ensure_sysroot_socket_layout(&mut self, ty: Ty) -> R<()> {
+        let adt = self.world.tys.a(ty);
+        let path = self.world.path_small(adt);
+        let expected: &[(u64, &str)] = match path.as_str() {
+            "core::net::socket_addr::SocketAddrV4" => &[(0, "ip"), (4, "port")],
+            "core::net::socket_addr::SocketAddrV6" => &[(0, "ip"), (24, "port"), (16, "flowinfo"), (20, "scope_id")],
+            _ => return Ok(()),
+        };
+        let lay_id = crate::layout::layout(self.world, ty)?;
+        let lay = &self.world.layouts[lay_id as usize];
+        let fields = &self.world.def_fields[adt as usize];
+        let mut needs_fix = false;
+        for &(expected_off, fname) in expected {
+            if let Some(idx) = fields.iter().position(|f| self.world.syms.str(f.name) == fname)
+                && lay.offsets.get(idx).copied() != Some(expected_off)
+            {
+                needs_fix = true;
+                break;
+            }
+        }
+        if !needs_fix {
+            return Ok(());
+        }
+        let mut new_offsets = lay.offsets.clone();
+        for &(expected_off, fname) in expected {
+            if let Some(idx) = fields.iter().position(|f| self.world.syms.str(f.name) == fname)
+                && idx < new_offsets.len()
+            {
+                new_offsets[idx] = expected_off;
+            }
+        }
+        let (new_size, new_align) = match path.as_str() {
+            "core::net::socket_addr::SocketAddrV4" => (6u64, 2u32),
+            _ => (28u64, 4u32),
+        };
+        let old = &self.world.layouts[lay_id as usize];
+        let fixed = Layout {
+            size: new_size,
+            align: new_align,
+            repr: Repr::Memory,
+            offsets: new_offsets,
+            variant: old.variant,
+            tag: old.tag,
+            variants: old.variants.clone(),
+            flags: old.flags,
+        };
+        self.world.layouts[lay_id as usize] = std::sync::Arc::new(fixed);
+        Ok(())
+    }
+
+    pub(super) fn ensure_owned_fd_option_niche(&mut self, ty: Ty) -> R<()> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return Ok(());
+        }
+        let def = self.world.tys.a(ty);
+        if self.world.prelude_def("Option", true) != Some(def) {
+            return Ok(());
+        }
+        let args = self.world.tys.args_of(ty);
+        if args.len() != 1 {
+            return Ok(());
+        }
+        let inner_ty = args[0];
+        if !self.is_owned_fd_type(inner_ty) {
+            return Ok(());
+        }
+        let inner_lay = self.lay(inner_ty)?;
+        if inner_lay.size != 4 || inner_lay.align != 4 {
+            return Ok(());
+        }
+        let lay_id = crate::layout::layout(self.world, ty)?;
+        if self.world.layouts[lay_id as usize].size == 4 {
+            return Ok(());
+        }
+        self.world.load_adt(def);
+        let variants = self.world.def_variants[def as usize].clone();
+        if variants.len() != 2 {
+            return Ok(());
+        }
+        let mut none_idx = u32::MAX;
+        let mut some_idx = u32::MAX;
+        for (vi, &vdef) in variants.iter().enumerate() {
+            if self.world.def_fields[vdef as usize].is_empty() {
+                none_idx = vi as u32;
+            } else {
+                some_idx = vi as u32;
+            }
+        }
+        if none_idx == u32::MAX || some_idx == u32::MAX {
+            return Ok(());
+        }
+        let niche_sc = crate::world::Scalar {
+            prim: crate::world::Prim::I32,
+            signed: false,
+            valid_lo: 0,
+            valid_hi: u32::MAX as u128,
+        };
+        let tag_sc = crate::world::Scalar {
+            prim: crate::world::Prim::I32,
+            signed: false,
+            valid_lo: 0,
+            valid_hi: (u32::MAX - 1) as u128,
+        };
+        let mut v_layouts = vec![0u32; 2];
+        for vi in 0..2u32 {
+            let offs = if vi == some_idx { vec![0] } else { Vec::new() };
+            let vl = Layout {
+                size: 4,
+                align: 4,
+                repr: Repr::Memory,
+                offsets: offs,
+                variant: vi,
+                tag: None,
+                variants: Vec::new(),
+                flags: None,
+            };
+            v_layouts[vi as usize] = self.world.layouts.len() as u32;
+            self.world.layouts.push(std::sync::Arc::new(vl));
+        }
+        let fixed = Layout {
+            size: 4,
+            align: 4,
+            repr: Repr::Scalar(niche_sc),
+            offsets: vec![0],
+            variant: NONE,
+            tag: Some((
+                tag_sc,
+                0,
+                crate::world::Encoding::Niche {
+                    untagged: some_idx,
+                    lo: none_idx,
+                    hi: none_idx,
+                    start: u32::MAX as u128,
+                },
+            )),
+            variants: v_layouts,
+            flags: None,
+        };
+        self.world.layouts[lay_id as usize] = std::sync::Arc::new(fixed);
+        Ok(())
+    }
+
+    pub(super) fn ensure_result_niche_for_socket_addr(&mut self, result_ty: Ty, ok_v: u32, err_v: u32) -> R<()> {
+        let t_ty = self.world.tys.arg(result_ty, 0);
+        if self.world.tys.kind(t_ty) != K::Adt {
+            return Ok(());
+        }
+        let t_adt = self.world.tys.a(t_ty);
+        if self.world.path_small(t_adt) != "core::net::socket_addr::SocketAddr" {
+            return Ok(());
+        }
+        let t_lid = crate::layout::layout(self.world, t_ty)?;
+        let (tag_sc, tag_off, t_size, t_align) = {
+            let tl = &self.world.layouts[t_lid as usize];
+            let Some((sc, off, _)) = tl.tag else {
+                return Ok(());
+            };
+            if sc.valid_hi >= 255 {
+                return Ok(());
+            }
+            (sc, off, tl.size, tl.align)
+        };
+        let r_lid = crate::layout::layout(self.world, result_ty)?;
+        let r_size = self.world.layouts[r_lid as usize].size;
+        if r_size <= t_size {
+            return Ok(());
+        }
+        let e_ty = self.world.tys.arg(result_ty, 1);
+        let e_lid = crate::layout::layout(self.world, e_ty)?;
+        let (e_size, e_align) = {
+            let el = &self.world.layouts[e_lid as usize];
+            (el.size, el.align)
+        };
+        let niche_start = tag_sc.valid_hi + 1;
+        let niche_tag = crate::world::Scalar {
+            prim: tag_sc.prim,
+            signed: tag_sc.signed,
+            valid_lo: tag_sc.valid_lo,
+            valid_hi: niche_start & 0xff,
+        };
+        let ok_idx = {
+            let parent = self.world.def_parent[ok_v as usize];
+            self.world.def_variants[parent as usize]
+                .iter()
+                .position(|&v| v == ok_v)
+                .unwrap_or(0) as u32
+        };
+        let err_idx = {
+            let parent = self.world.def_parent[err_v as usize];
+            self.world.def_variants[parent as usize]
+                .iter()
+                .position(|&v| v == err_v)
+                .unwrap_or(1) as u32
+        };
+        let result_align = t_align.max(e_align);
+        let result_size = align_to_val(t_size.max(e_size), result_align);
+        let ok_variant = Layout {
+            size: result_size,
+            align: result_align,
+            repr: Repr::Memory,
+            offsets: vec![0],
+            variant: ok_idx,
+            tag: None,
+            variants: Vec::new(),
+            flags: None,
+        };
+        let err_data_off = align_to_val(1, e_align);
+        let err_variant = Layout {
+            size: result_size,
+            align: result_align,
+            repr: Repr::Memory,
+            offsets: vec![err_data_off],
+            variant: err_idx,
+            tag: None,
+            variants: Vec::new(),
+            flags: None,
+        };
+        let ok_vid = self.world.layouts.len() as u32;
+        self.world.layouts.push(std::sync::Arc::new(ok_variant));
+        let err_vid = self.world.layouts.len() as u32;
+        self.world.layouts.push(std::sync::Arc::new(err_variant));
+        let fixed = Layout {
+            size: result_size,
+            align: result_align,
+            repr: Repr::Memory,
+            offsets: vec![0],
+            variant: NONE,
+            tag: Some((
+                niche_tag,
+                tag_off,
+                crate::world::Encoding::Niche {
+                    untagged: ok_idx,
+                    lo: err_idx,
+                    hi: err_idx,
+                    start: niche_start,
+                },
+            )),
+            variants: vec![ok_vid, err_vid],
+            flags: None,
+        };
+        self.world.layouts[r_lid as usize] = std::sync::Arc::new(fixed);
+        Ok(())
+    }
+
+    fn ensure_struct_owned_fd_niches(&mut self, ty: Ty, depth: u32) -> R<()> {
+        if depth > 4 || self.world.tys.kind(ty) != K::Adt {
+            return Ok(());
+        }
+        let adt = self.world.tys.a(ty);
+        if !self.world.load_adt(adt) {
+            return Ok(());
+        }
+        let args = self.world.tys.args_small(ty);
+        let n = self.world.def_fields[adt as usize].len();
+        let mut any_fixed = false;
+        for i in 0..n {
+            let raw_fty = self.world.def_fields[adt as usize][i].ty;
+            let fty = if args.is_empty() {
+                raw_fty
+            } else {
+                self.world.subst_ty(raw_fty, &args)
+            };
+            if self.world.tys.kind(fty) == K::Adt && self.is_owned_fd_option(fty) {
+                let lay_id = crate::layout::layout(self.world, fty)?;
+                if self.world.layouts[lay_id as usize].size != 4 {
+                    self.ensure_owned_fd_option_niche(fty)?;
+                    if self.world.layouts[lay_id as usize].size == 4 {
+                        any_fixed = true;
+                    }
+                }
+            } else if self.world.tys.kind(fty) == K::Adt {
+                let before = self.world.layouts.len();
+                self.ensure_struct_owned_fd_niches(fty, depth + 1)?;
+                if self.world.layouts.len() != before {
+                    any_fixed = true;
+                }
+            }
+        }
+        if any_fixed && let Some(id) = self.world.layout_id(ty) {
+            let _ = id;
+            self.world.set_layout_id(ty, NONE);
+        }
+        Ok(())
+    }
+
+    fn ensure_child_process_layout(&mut self, child_ty: Ty) -> R<()> {
+        if self.world.tys.kind(child_ty) != K::Adt {
+            return Ok(());
+        }
+        let child_adt = self.world.tys.a(child_ty);
+        if !self.world.load_adt(child_adt) {
+            return Ok(());
+        }
+        let child_fields = &self.world.def_fields[child_adt as usize];
+        if child_fields.len() != 4 {
+            return Ok(());
+        }
+        let handle_raw = child_fields[0].ty;
+        let args = self.world.tys.args_small(child_ty);
+        let handle_ty = if args.is_empty() {
+            handle_raw
+        } else {
+            self.world.subst_ty(handle_raw, &args)
+        };
+        if self.world.tys.kind(handle_ty) != K::Adt {
+            return Ok(());
+        }
+        let proc_adt = self.world.tys.a(handle_ty);
+        if !self.world.load_adt(proc_adt) {
+            return Ok(());
+        }
+        for i in 1..4 {
+            let raw_fty = self.world.def_fields[child_adt as usize][i].ty;
+            let fty = if args.is_empty() {
+                raw_fty
+            } else {
+                self.world.subst_ty(raw_fty, &args)
+            };
+            self.ensure_owned_fd_option_niche(fty)?;
+        }
+        let pargs = self.world.tys.args_small(handle_ty);
+        let proc_n = self.world.def_fields[proc_adt as usize].len();
+        let proc_raw_ftys: Vec<Ty> = (0..proc_n).map(|i| self.world.def_fields[proc_adt as usize][i].ty).collect();
+        let proc_ftys: Vec<Ty> = proc_raw_ftys
+            .iter()
+            .map(|&raw| if pargs.is_empty() { raw } else { self.world.subst_ty(raw, &pargs) })
+            .collect();
+        for &fty in &proc_ftys {
+            if self.is_owned_fd_option(fty) {
+                self.ensure_owned_fd_option_niche(fty)?;
+            }
+        }
+        let mut proc_field_lids = Vec::new();
+        for &fty in &proc_ftys {
+            proc_field_lids.push(crate::layout::layout(self.world, fty)?);
+        }
+        {
+            let mut off = 0u64;
+            let mut align = 1u32;
+            let mut offsets = vec![0u64; proc_field_lids.len()];
+            for (i, &lid) in proc_field_lids.iter().enumerate() {
+                let fl = &self.world.layouts[lid as usize];
+                let fa = fl.align;
+                off = (off + fa as u64 - 1) & !(fa as u64 - 1);
+                offsets[i] = off;
+                off += fl.size;
+                if fa > align {
+                    align = fa;
+                }
+            }
+            let size = (off + align as u64 - 1) & !(align as u64 - 1);
+            let proc_lid = crate::layout::layout(self.world, handle_ty)?;
+            let old = &self.world.layouts[proc_lid as usize];
+            if old.size != size {
+                let fixed = Layout {
+                    size,
+                    align,
+                    repr: Repr::Memory,
+                    offsets,
+                    variant: old.variant,
+                    tag: old.tag,
+                    variants: old.variants.clone(),
+                    flags: old.flags,
+                };
+                self.world.layouts[proc_lid as usize] = std::sync::Arc::new(fixed);
+            }
+        }
+        let proc_lid = crate::layout::layout(self.world, handle_ty)?;
+        let _ = proc_lid;
+        let mut child_field_lids = Vec::new();
+        child_field_lids.push(proc_lid);
+        for i in 1..4 {
+            let raw_fty = self.world.def_fields[child_adt as usize][i].ty;
+            let fty = if args.is_empty() {
+                raw_fty
+            } else {
+                self.world.subst_ty(raw_fty, &args)
+            };
+            child_field_lids.push(crate::layout::layout(self.world, fty)?);
+        }
+        {
+            let mut off = 0u64;
+            let mut align = 1u32;
+            let mut offsets = vec![0u64; 4];
+            for (i, &lid) in child_field_lids.iter().enumerate() {
+                let fl = &self.world.layouts[lid as usize];
+                let fa = fl.align;
+                off = (off + fa as u64 - 1) & !(fa as u64 - 1);
+                offsets[i] = off;
+                off += fl.size;
+                if fa > align {
+                    align = fa;
+                }
+            }
+            let size = (off + align as u64 - 1) & !(align as u64 - 1);
+            let child_lid = crate::layout::layout(self.world, child_ty)?;
+            let old = &self.world.layouts[child_lid as usize];
+            if old.size != size {
+                let fixed = Layout {
+                    size,
+                    align,
+                    repr: Repr::Memory,
+                    offsets,
+                    variant: old.variant,
+                    tag: old.tag,
+                    variants: old.variants.clone(),
+                    flags: old.flags,
+                };
+                self.world.layouts[child_lid as usize] = std::sync::Arc::new(fixed);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_owned_fd_option(&self, ty: Ty) -> bool {
+        if self.world.tys.kind(ty) != K::Adt {
+            return false;
+        }
+        let def = self.world.tys.a(ty);
+        let args = self.world.tys.args_of(ty);
+        if args.len() != 1 {
+            return false;
+        }
+        self.world.name(def) == "Option" && self.is_owned_fd_type(args[0])
     }
 
     pub(super) fn field_offset_by_name(&mut self, ty: Ty, field_name: &str) -> R<Option<(u64, Ty)>> {
@@ -156,6 +588,8 @@ impl<'a> Lower<'a> {
         if !self.world.load_adt(adt) {
             return Ok(None);
         }
+        self.ensure_sysroot_socket_layout(ty)?;
+        self.ensure_struct_owned_fd_niches(ty, 0)?;
         let (lay, ftys) = self.field_layout(ty, NONE)?;
         let Some(idx) = self.world.def_fields[adt as usize]
             .iter()
@@ -166,7 +600,9 @@ impl<'a> Lower<'a> {
         let Some(&off) = lay.offsets.get(idx) else {
             return Ok(None);
         };
-        Ok(Some((off, ftys[idx])))
+        let fty = ftys[idx];
+        self.ensure_owned_fd_option_niche(fty)?;
+        Ok(Some((off, fty)))
     }
 
     pub(super) fn emit_rwlock_new(&mut self, ret_ty: Ty, rw: &RwLockOffsets, data: V) -> R<V> {
@@ -378,7 +814,7 @@ impl<'a> Lower<'a> {
         }))
     }
 
-    fn hash_map_layout(&mut self, ty: Ty) -> R<Option<HashMapLayout>> {
+    pub(super) fn hash_map_layout(&mut self, ty: Ty) -> R<Option<HashMapLayout>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
         }
@@ -2710,7 +3146,7 @@ impl<'a> Lower<'a> {
         self.world.ext_mono(impl_fn, args).map(|_| method)
     }
 
-    fn can_compute_hash_ty(&mut self, s_ty: Ty, k_ty: Ty) -> R<bool> {
+    pub(super) fn can_compute_hash_ty(&mut self, s_ty: Ty, k_ty: Ty) -> R<bool> {
         let Some(hasher_trait) = self.world.path_def("core::hash::Hasher") else {
             return Ok(false);
         };
@@ -3138,7 +3574,7 @@ impl<'a> Lower<'a> {
         (self.b.use_var(out_idx), self.b.use_var(out_tag))
     }
 
-    fn emit_hashmap_init(&mut self, hm: &HashMapLayout, ret_ty: Ty, cap_opt: Option<Value>, hb_val: V) -> R<Option<V>> {
+    pub(super) fn emit_hashmap_init(&mut self, hm: &HashMapLayout, ret_ty: Ty, cap_opt: Option<Value>, hb_val: V) -> R<Option<V>> {
         let lay = self.lay(ret_ty)?;
         let slot = self.slot(lay.size.max(1), lay.align)?;
         let hb_ptr = self.ptr_add(slot, hm.hb_off);
@@ -5139,20 +5575,113 @@ impl<'a> Lower<'a> {
         {
             return self.try_connect_host_port(values[0], ret_ty, expr);
         }
-        if matches!(name.as_str(), "bind" | "from_pathname")
+        if name == "from_pathname"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
             && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
             && self.world.tys.args_of(ret_ty).len() == 2
             && self.world.tys.kind(self.world.tys.arg(ret_ty, 0)) == K::Adt
-            && matches!(
-                (
-                    name.as_str(),
-                    self.world.path_small(self.world.tys.a(self.world.tys.arg(ret_ty, 0))).as_str()
-                ),
-                ("bind", "std::os::unix::net::listener::UnixListener") | ("from_pathname", "std::os::unix::net::addr::SocketAddr")
-            )
+            && self.world.path_small(self.world.tys.a(self.world.tys.arg(ret_ty, 0))) == "std::os::unix::net::addr::SocketAddr"
         {
+            return self.try_unix_path_result(values[0], ret_ty, expr);
+        }
+        if name == "bind"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+            && self.world.tys.args_of(ret_ty).len() == 2
+            && self.world.tys.kind(self.world.tys.arg(ret_ty, 0)) == K::Adt
+            && self.world.path_small(self.world.tys.a(self.world.tys.arg(ret_ty, 0))) == "std::os::unix::net::listener::UnixListener"
+            && let Some(&(ba_def, _)) = self.world.ext_methods(self.world.tys.arg(ret_ty, 0), "bind_addr", false).first()
+            && let Some((p, l, drop_p)) = self.extract_as_bytes_arg(values[0], expr)?
+        {
+            let ba_sig = self.world.ext_def_ty(ba_def);
+            let sa_ty_opt = if !ba_sig.is_none()
+                && self.world.tys.kind(ba_sig) == K::FnPtr
+                && self.world.tys.args_of(ba_sig).len() >= 2
+                && self.world.tys.kind(self.world.tys.arg(ba_sig, 0)).is_ref()
+            {
+                Some(self.world.tys.inner(self.world.tys.arg(ba_sig, 0)))
+            } else {
+                self.world
+                    .path_def("std::os::unix::net::addr::SocketAddr")
+                    .or_else(|| self.world.path_def("std::os::unix::net::SocketAddr"))
+                    .map(|adt| self.world.tys.adt(adt, &[]))
+            };
+            if let Some(sa_ty) = sa_ty_opt {
+                let sa_lay = self.lay(sa_ty)?;
+                let (addr_off, len_off, un_size) = if let Some((ao, un_ty)) = self.field_offset_by_name(sa_ty, "addr")?
+                    && let Some((lo, _)) = self.field_offset_by_name(sa_ty, "len")?
+                {
+                    (ao, lo, self.lay(un_ty)?.size)
+                } else if sa_lay.size == 116 {
+                    (0u64, 112u64, 110u64)
+                } else {
+                    (0u64, 0u64, 0u64)
+                };
+                if un_size == 110 {
+                    let max_bytes = 108u64;
+                    let path_off = 2u64;
+                    let slot = self.slot(sa_lay.size.max(1), sa_lay.align.max(1))?;
+                    let zero8 = self.b.iconst(Type::I8, 0);
+                    let total_sz = self.b.iconst(Type::I64, sa_lay.size as u128);
+                    self.b.memset(slot, zero8, total_sz);
+                    let fam_ptr = self.ptr_add(slot, addr_off);
+                    let af_unix = self.b.iconst(Type::I16, 1);
+                    self.b.store(MemFlags::aligned(2), af_unix, fam_ptr, 0);
+                    let memchr_sig = Signature {
+                        params: vec![AbiParam::new(Type::Ptr), AbiParam::new(Type::I32), AbiParam::new(Type::I64)],
+                        returns: vec![AbiParam::new(Type::Ptr)],
+                        call_conv: CallConv::C,
+                        variadic: None,
+                    };
+                    let memchr_fn = self
+                        .ctx
+                        .get_or_declare_func(self.module, "memchr", memchr_sig, Linkage::Import, Visibility::Default);
+                    let zero32 = self.b.iconst(Type::I32, 0);
+                    let nul_hit = self.b.call(memchr_fn, &[p, zero32, l], &[Type::Ptr])[0];
+                    let null_p = self.b.iconst(Type::Ptr, 0);
+                    let has_nul = self.b.icmp(IntCC::Ne, nul_hit, null_p);
+                    let nul_ok_bb = self.b.create_block();
+                    let copy_bb = self.b.create_block();
+                    let bad_bb = self.b.create_block();
+                    let call_bb = self.b.create_block();
+                    let slen_var = self.b.declare_var(Type::I32);
+                    self.b.brif(has_nul, bad_bb, &[], nul_ok_bb, &[]);
+
+                    self.b.switch_to_block(nul_ok_bb);
+                    let max_v = self.b.iconst(Type::I64, max_bytes as u128);
+                    let fits = self.b.icmp(IntCC::Ult, l, max_v);
+                    self.b.brif(fits, copy_bb, &[], bad_bb, &[]);
+
+                    self.b.switch_to_block(copy_bb);
+                    let dst_path = self.ptr_add(slot, addr_off + path_off);
+                    self.b.memcpy(dst_path, p, l);
+                    let base_off = self.b.iconst(Type::I64, path_off as u128);
+                    let l1 = self.b.binary(BinaryOp::Iadd, base_off, l);
+                    let one64 = self.b.iconst(Type::I64, 1);
+                    let l2 = self.b.binary(BinaryOp::Iadd, l1, one64);
+                    let l32 = self.b.cast(CastOp::Trunc, Type::I32, l2);
+                    self.b.def_var(slen_var, l32);
+                    self.b.jump(call_bb, &[]);
+
+                    self.b.switch_to_block(bad_bb);
+                    let zero32b = self.b.iconst(Type::I32, 0);
+                    self.b.def_var(slen_var, zero32b);
+                    self.b.jump(call_bb, &[]);
+
+                    self.b.switch_to_block(call_bb);
+                    let len_ptr = self.ptr_add(slot, len_off);
+                    let slen_v = self.b.use_var(slen_var);
+                    self.b.store(MemFlags::aligned(4), slen_v, len_ptr, 0);
+                    let sa_ref = self.world.tys.reference(sa_ty, false);
+                    let ba_abi = self.abi_for(ba_def, Tys::UNIT, expr)?;
+                    let res = self.call_args(&ba_abi, &[(V::Scalar(slot), sa_ref)], ret_ty)?;
+                    self.drop_temp_arg(drop_p)?;
+                    return Ok(Some(res));
+                }
+            }
+            self.drop_temp_arg(drop_p)?;
             return self.try_unix_path_result(values[0], ret_ty, expr);
         }
         if name == "bind"
@@ -7304,6 +7833,118 @@ impl<'a> Lower<'a> {
             self.b.store(MemFlags::aligned(8), p, slot, 0);
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
+        if name == "accept"
+            && values.len() == 1
+            && rk.is_ref()
+            && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::os::unix::net::listener::UnixListener"
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+            && self.world.tys.args_of(ret_ty).len() == 2
+        {
+            let tup_ty = self.world.tys.arg(ret_ty, 0);
+            let err_ty = self.world.tys.arg(ret_ty, 1);
+            let res_def = self.world.tys.a(ret_ty);
+            if let (Some(ok_v), Some(err_v)) = (self.adt_variant_by_name(res_def, "Ok"), self.adt_variant_by_name(res_def, "Err"))
+                && self.world.tys.kind(tup_ty) == K::Tuple
+                && self.world.tys.args_of(tup_ty).len() == 2
+            {
+                let tup_args = self.world.tys.args_of(tup_ty);
+                let (stream_idx, addr_idx) = if self.world.tys.kind(tup_args[0]) == K::Adt
+                    && self.world.path_small(self.world.tys.a(tup_args[0])).contains("UnixStream")
+                {
+                    (0usize, 1usize)
+                } else {
+                    (1usize, 0usize)
+                };
+                let stream_ty = tup_args[stream_idx];
+                let addr_ty = tup_args[addr_idx];
+                if self.lay(stream_ty)?.size == 4 && self.world.tys.kind(addr_ty) == K::Adt {
+                    let sa_lay = self.lay(addr_ty)?;
+                    let got_offsets = if let Some((ao, un_ty)) = self.field_offset_by_name(addr_ty, "addr")?
+                        && let Some((lo, _)) = self.field_offset_by_name(addr_ty, "len")?
+                        && self.lay(un_ty)?.size == 110
+                    {
+                        Some((ao, lo))
+                    } else if sa_lay.size == 116 {
+                        Some((0u64, 112u64))
+                    } else {
+                        None
+                    };
+                    if let Some((addr_off, len_off)) = got_offsets {
+                        let accept_fn = self.ctx.get_or_declare_func(
+                            self.module,
+                            "accept",
+                            Signature::new(&[Type::I32, Type::Ptr, Type::Ptr], &[Type::I32]),
+                            Linkage::Import,
+                            Visibility::Default,
+                        );
+                        let fcntl_fn = self.ctx.get_or_declare_func(
+                            self.module,
+                            "fcntl",
+                            Signature::new(&[Type::I32, Type::I32, Type::I32], &[Type::I32]),
+                            Linkage::Import,
+                            Visibility::Default,
+                        );
+                        let listener_p = self.scalar(values[0].0, recv_ty)?;
+                        let listen_fd = self.b.load(Type::I32, MemFlags::aligned(4), listener_p, 0);
+                        let sa_slot = self.slot(sa_lay.size.max(1), sa_lay.align.max(1))?;
+                        let z8 = self.b.iconst(Type::I8, 0);
+                        let sa_sz_v = self.b.iconst(Type::I64, sa_lay.size as u128);
+                        self.b.memset(sa_slot, z8, sa_sz_v);
+                        let sa_addr_ptr = self.ptr_add(sa_slot, addr_off);
+                        let len_ptr = self.ptr_add(sa_slot, len_off);
+                        let un_size_i32 = self.b.iconst(Type::I32, 110);
+                        self.b.store(MemFlags::aligned(4), un_size_i32, len_ptr, 0);
+                        let new_fd = self.b.call(accept_fn, &[listen_fd, sa_addr_ptr, len_ptr], &[Type::I32])[0];
+                        let z32 = self.b.iconst(Type::I32, 0);
+                        let accept_ok = self.b.icmp(IntCC::Sge, new_fd, z32);
+                        let ok_bb = self.b.create_block();
+                        let err_bb = self.b.create_block();
+                        let join_bb = self.b.create_block();
+                        let dest = self.dest(ret_ty)?;
+                        self.b.brif(accept_ok, ok_bb, &[], err_bb, &[]);
+                        self.b.switch_to_block(ok_bb);
+                        let fd_setfd = self.b.iconst(Type::I32, 2);
+                        let cloexec_flag = self.b.iconst(Type::I32, 1);
+                        let _ = self.b.call(fcntl_fn, &[new_fd, fd_setfd, cloexec_flag], &[Type::I32]);
+                        let stream_slot = self.slot(4, 4)?;
+                        self.b.store(MemFlags::aligned(4), new_fd, stream_slot, 0);
+                        let stream_val = self.canonical_owned(stream_slot, stream_ty)?;
+                        let addr_val = self.canonical_owned(sa_slot, addr_ty)?;
+                        let tup_fields = if stream_idx == 0 {
+                            [stream_val, addr_val]
+                        } else {
+                            [addr_val, stream_val]
+                        };
+                        let tup_val = self.construct(tup_ty, NONE, &tup_fields)?;
+                        let ok_res = self.construct(ret_ty, ok_v, &[tup_val])?;
+                        if let Some(d) = dest {
+                            self.store(d, ok_res, ret_ty)?;
+                        }
+                        self.b.jump(join_bb, &[]);
+                        self.b.switch_to_block(err_bb);
+                        let ev = if let Some(ev) = self.emit_last_os_error(err_ty, expr)? {
+                            ev
+                        } else {
+                            let sh32 = self.b.iconst(Type::I64, 32);
+                            let kind_other = self.b.iconst(Type::I64, 0);
+                            let tag3 = self.b.iconst(Type::I64, 3);
+                            let sh = self.b.binary(BinaryOp::Ishl, kind_other, sh32);
+                            let tg = self.b.binary(BinaryOp::Bor, sh, tag3);
+                            V::Scalar(self.b.cast(CastOp::Bitcast, Type::Ptr, tg))
+                        };
+                        let err_res = self.construct(ret_ty, err_v, &[ev])?;
+                        if let Some(d) = dest {
+                            self.store(d, err_res, ret_ty)?;
+                        }
+                        self.b.jump(join_bb, &[]);
+                        self.b.switch_to_block(join_bb);
+                        return self.read(dest.unwrap(), ret_ty).map(Some);
+                    }
+                }
+            }
+        }
         if name == "recursive"
             && values.len() == 2
             && rk == K::RefMut
@@ -7861,6 +8502,8 @@ impl<'a> Lower<'a> {
             "ln" | "log2"
                 | "exp"
                 | "sin"
+                | "cos"
+                | "tan"
                 | "sqrt"
                 | "round"
                 | "floor"
@@ -7899,7 +8542,10 @@ impl<'a> Lower<'a> {
                     self.scalar(values[0].0, recv_ty)?
                 };
                 if values.len() == 1
-                    && matches!(name.as_str(), "ln" | "log2" | "exp" | "sin" | "sqrt" | "round" | "floor" | "ceil")
+                    && matches!(
+                        name.as_str(),
+                        "ln" | "log2" | "exp" | "sin" | "cos" | "tan" | "sqrt" | "round" | "floor" | "ceil"
+                    )
                     && ret_ty == f_ty
                 {
                     let cname = match (name.as_str(), is_f32) {
@@ -7911,6 +8557,10 @@ impl<'a> Lower<'a> {
                         ("exp", true) => "expf",
                         ("sin", false) => "sin",
                         ("sin", true) => "sinf",
+                        ("cos", false) => "cos",
+                        ("cos", true) => "cosf",
+                        ("tan", false) => "tan",
+                        ("tan", true) => "tanf",
                         ("sqrt", false) => "sqrt",
                         ("sqrt", true) => "sqrtf",
                         ("round", false) => "round",
@@ -11093,6 +11743,40 @@ impl<'a> Lower<'a> {
                     "try_update" if values.len() == 4 => {
                         return self.lower_atomic_try_update(addr, elem_ty, ir_ty, values, ret_ty, expr);
                     }
+                    "update" if values.len() == 4 && ret_ty == elem_ty => {
+                        let Some((env, cb_ty)) = self.std_callback(values[3], expr)? else {
+                            return Ok(None);
+                        };
+                        let drop_env = self.needs_drop(values[3].1)?;
+                        if drop_env {
+                            self.temps.push(super::Owned::Temp { addr: env, ty: cb_ty });
+                        }
+                        let retry = self.b.create_block();
+                        let current = self.b.append_block_param(retry, ir_ty);
+                        let success = self.b.create_block();
+                        let first = self.b.atomic_load(ir_ty, AtomicOrdering::SeqCst, addr);
+                        self.b.jump(retry, &[first]);
+                        self.b.switch_to_block(retry);
+                        let proposed = self.call_callable_val(V::Mem(env), cb_ty, &[(V::Scalar(current), elem_ty)], elem_ty, expr)?;
+                        if self.dead() {
+                            if drop_env {
+                                self.release_held(&[env]);
+                            }
+                            return Ok(Some(V::Zst));
+                        }
+                        let new = self.scalar(proposed, elem_ty)?;
+                        let (prev, matched) = self
+                            .b
+                            .atomic_cas(AtomicOrdering::SeqCst, AtomicOrdering::SeqCst, addr, current, new);
+                        self.b.brif(matched, success, &[], retry, &[prev]);
+                        self.b.switch_to_block(success);
+                        if drop_env {
+                            self.release_held(&[env]);
+                            let pad = self.cleanup_pad()?;
+                            self.drop_glue(env, cb_ty, pad)?;
+                        }
+                        return Ok(Some(V::Scalar(current)));
+                    }
                     "compare_exchange" | "compare_exchange_weak"
                         if values.len() == 5 && values[1].1 == elem_ty && values[2].1 == elem_ty =>
                     {
@@ -12098,6 +12782,74 @@ impl<'a> Lower<'a> {
                     }
                     "extend" if values.len() == 2 && ret_ty == Tys::UNIT => {
                         return self.try_lower_hash_extend(values, &hs, false, expr);
+                    }
+                    "retain" if values.len() == 2 && ret_ty == Tys::UNIT => {
+                        let ctrl = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, hs.ctrl_off as i32);
+                        let mask = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hs.mask_off as i32);
+                        let zero64 = self.b.iconst(Type::I64, 0);
+                        let one64 = self.b.iconst(Type::I64, 1);
+                        let n = self.b.binary(BinaryOp::Iadd, mask, one64);
+                        let f_ty = values[1].1;
+                        let f_lay = self.lay(f_ty)?;
+                        let f_val = if f_lay.size == 0 {
+                            values[1].0
+                        } else {
+                            let fs = self.slot(f_lay.size, f_lay.align)?;
+                            self.store(Place::Mem(fs, None), values[1].0, f_ty)?;
+                            V::Mem(fs)
+                        };
+                        let k_ref_ty = self.world.tys.reference(hs.k_ty, false);
+                        let idx_var = self.b.declare_var(Type::I64);
+                        self.b.def_var(idx_var, zero64);
+                        let hdr = self.b.create_block();
+                        let body = self.b.create_block();
+                        let full_bb = self.b.create_block();
+                        let keep_bb = self.b.create_block();
+                        let rm_bb = self.b.create_block();
+                        let step = self.b.create_block();
+                        let done_bb = self.b.create_block();
+                        self.b.jump(hdr, &[]);
+                        self.b.switch_to_block(hdr);
+                        let i = self.b.use_var(idx_var);
+                        let more = self.b.icmp(IntCC::Ult, i, n);
+                        self.b.brif(more, body, &[], done_bb, &[]);
+                        self.b.switch_to_block(body);
+                        let i_p = self.b.cast(CastOp::Bitcast, Type::Ptr, i);
+                        let tp = self.b.binary(BinaryOp::Iadd, ctrl, i_p);
+                        let tag = self.b.load(Type::I8, MemFlags::aligned(1), tp, 0);
+                        let zero8 = self.b.iconst(Type::I8, 0);
+                        let is_full = self.b.icmp(IntCC::Sge, tag, zero8);
+                        self.b.brif(is_full, full_bb, &[], step, &[]);
+                        self.b.switch_to_block(full_bb);
+                        let bptr = self.emit_bucket_ptr(ctrl, i, hs.kv_size);
+                        let k_ptr = self.ptr_add(bptr, hs.k_off);
+                        let hit = self.call_callable_val(f_val, f_ty, &[(V::Scalar(k_ptr), k_ref_ty)], Tys::BOOL, expr)?;
+                        if !self.dead() {
+                            let hit_s = self.scalar(hit, Tys::BOOL)?;
+                            self.b.brif(hit_s, keep_bb, &[], rm_bb, &[]);
+                            self.b.switch_to_block(keep_bb);
+                            self.b.jump(step, &[]);
+                            self.b.switch_to_block(rm_bb);
+                            let del_tag = self.b.iconst(Type::I8, 0x80);
+                            self.emit_set_ctrl(ctrl, mask, i, del_tag);
+                            if self.needs_drop(hs.k_ty)? {
+                                let pad = self.cleanup_pad()?;
+                                self.drop_glue(k_ptr, hs.k_ty, pad)?;
+                            }
+                            if !self.dead() {
+                                let items = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hs.items_off as i32);
+                                let next_items = self.b.binary(BinaryOp::Isub, items, one64);
+                                self.b.store(MemFlags::aligned(8), next_items, map_ptr, hs.items_off as i32);
+                                self.b.jump(step, &[]);
+                            }
+                        }
+                        self.b.switch_to_block(step);
+                        let cur_i = self.b.use_var(idx_var);
+                        let next_i = self.b.binary(BinaryOp::Iadd, cur_i, one64);
+                        self.b.def_var(idx_var, next_i);
+                        self.b.jump(hdr, &[]);
+                        self.b.switch_to_block(done_bb);
+                        return Ok(Some(V::Zst));
                     }
                     _ => {}
                 }
@@ -13492,7 +14244,7 @@ impl<'a> Lower<'a> {
 
         let owned = if sk == K::Adt
             && self.world.lang_def("owned_box") == Some(self.world.tys.a(src_ty))
-            && ra.elem_ty == Tys::STR
+            && (ra.elem_ty == Tys::STR || self.slice_backed_pointee(ra.elem_ty)? == Some(Tys::STR))
             && self.world.tys.args_of(src_ty).first() == Some(&ra.elem_ty)
             && self.uses_global_allocator(src_ty)
             && self.uses_global_allocator(dst_ty)
@@ -21192,6 +21944,14 @@ impl<'a> Lower<'a> {
                     return Ok(Some(values[0].0));
                 }
             }
+        }
+        if name == "spawn"
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+            && self.world.tys.args_of(ret_ty).len() == 2
+        {
+            let child_ty = self.world.tys.arg(ret_ty, 0);
+            self.ensure_child_process_layout(child_ty)?;
         }
         let _ = ret_ty;
         Ok(None)
