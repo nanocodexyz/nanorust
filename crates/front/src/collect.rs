@@ -8652,12 +8652,11 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
             N::WhereClause => {
                 for pred in src.children(child) {
                     let parts = src.children(pred);
-                    let Some(first) = parts.first().copied() else { continue };
-                    if src.kind(first).category() != nanorust_syntax::Category::Ty {
+                    let Some(ty_idx) = parts.iter().position(|&p| src.kind(p).category() == nanorust_syntax::Category::Ty) else {
                         continue;
-                    }
-                    let Ok(ty) = cx.lower_ty(world, first) else { continue };
-                    for bound in &parts[1..] {
+                    };
+                    let Ok(ty) = cx.lower_ty(world, parts[ty_idx]) else { continue };
+                    for bound in &parts[ty_idx + 1..] {
                         if src.kind(*bound) == N::TraitBound {
                             let _ = add(world, ty, *bound);
                         }

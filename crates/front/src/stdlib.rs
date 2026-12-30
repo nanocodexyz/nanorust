@@ -9633,6 +9633,18 @@ impl<'a> Lower<'a> {
         {
             return Ok(Some(val));
         }
+        if name == "try_from"
+            && values.len() == 1
+            && values[0].1 == Tys::U8
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+            && self.world.tys.args_of(ret_ty).first() == Some(&Tys::CHAR)
+            && let Some(ok_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "Ok")
+        {
+            let b = self.scalar(values[0].0, Tys::U8)?;
+            let ch = self.b.cast(CastOp::Zext, Type::I32, b);
+            return self.construct(ret_ty, ok_v, &[V::Scalar(ch)]).map(Some);
+        }
         if ((name == "into_raw" && self.world.tys.kind(ret_ty).is_ptr())
             || (name == "leak" && matches!(self.world.tys.kind(ret_ty), K::Ref | K::RefMut)))
             && values.len() == 1
@@ -17908,6 +17920,30 @@ impl<'a> Lower<'a> {
             let empty = self.construct(elem_ty, none, &[])?;
             self.store(value, empty, elem_ty)?;
             return Ok(Some(old));
+        }
+        if name == "replace"
+            && values.len() == 2
+            && rk == K::Ref
+            && let Some((borrow_off, value_off, elem_ty)) = self.ref_cell_offsets(self.world.tys.inner(recv_ty))?
+            && self.world.normalize_deep(elem_ty) == self.world.normalize_deep(ret_ty)
+            && self.world.normalize_deep(values[1].1) == self.world.normalize_deep(ret_ty)
+        {
+            let cell = self.scalar(values[0].0, recv_ty)?;
+            let count = self.b.load(Type::I64, MemFlags::aligned(8), cell, borrow_off as i32);
+            let zero = self.b.iconst(Type::I64, 0);
+            let free = self.b.icmp(IntCC::Eq, count, zero);
+            let take = self.b.create_block();
+            let borrowed = self.b.create_block();
+            self.b.brif(free, take, &[], borrowed, &[]);
+            self.b.switch_to_block(borrowed);
+            self.b.set_cold(borrowed);
+            self.emit_panic_msg(None, "already borrowed", expr)?;
+            self.b.switch_to_block(take);
+            let value = Place::Mem(self.ptr_add(cell, value_off), None);
+            let old = self.read(value, elem_ty)?;
+            let old_p = self.spill(old, elem_ty)?;
+            self.store(value, values[1].0, elem_ty)?;
+            return self.read(old_p, elem_ty).map(Some);
         }
 
         if values.len() == 1 && matches!(name.as_str(), "borrow" | "borrow_mut") && rk.is_ref() {

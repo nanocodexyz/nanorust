@@ -7151,10 +7151,31 @@ impl<'a> Cx<'a> {
                     {
                         let tz = self.zonk(ty);
                         if !self.has_unresolved(tz) && self.implemented(trait_def, &[tz], 0)? {
+                            let out_sym = self.world.syms.intern("Output");
+                            let mut out_ty = None;
+                            let mut scope = self.t.def;
+                            while scope != NONE {
+                                if let Some(list) = self.world.proj_bounds.get(&scope)
+                                    && let Some(&(_, _, _, eq)) = list
+                                        .iter()
+                                        .find(|&&(pty, td, sym, _)| pty == tz && td == trait_def && sym == out_sym)
+                                {
+                                    out_ty = Some(self.normalize(eq));
+                                    break;
+                                }
+                                let next = self.world.def_parent[scope as usize];
+                                if next == scope || matches!(self.world.kind(next), DefKind::Mod | DefKind::Crate) {
+                                    break;
+                                }
+                                scope = next;
+                            }
                             let trait_hash = self.world.def_hash.get(&trait_def).copied();
-                            let out_ty = trait_hash
-                                .and_then(|h| self.world.normalize_with(h, tz, &[], "Output"))
-                                .map(|t| self.world.normalize_deep(t))
+                            let out_ty = out_ty
+                                .or_else(|| {
+                                    trait_hash
+                                        .and_then(|h| self.world.normalize_with(h, tz, &[], "Output"))
+                                        .map(|t| self.world.normalize_deep(t))
+                                })
                                 .unwrap_or(tz);
                             let args = self.world.tys.tuple(&[tz]);
                             self.set_res(expr, Res::Def(method));
@@ -7181,10 +7202,31 @@ impl<'a> Cx<'a> {
                     {
                         let tz = self.zonk(ty);
                         if !self.has_unresolved(tz) && self.implemented(trait_def, &[tz], 0)? {
+                            let out_sym = self.world.syms.intern("Output");
+                            let mut out_ty = None;
+                            let mut scope = self.t.def;
+                            while scope != NONE {
+                                if let Some(list) = self.world.proj_bounds.get(&scope)
+                                    && let Some(&(_, _, _, eq)) = list
+                                        .iter()
+                                        .find(|&&(pty, td, sym, _)| pty == tz && td == trait_def && sym == out_sym)
+                                {
+                                    out_ty = Some(self.normalize(eq));
+                                    break;
+                                }
+                                let next = self.world.def_parent[scope as usize];
+                                if next == scope || matches!(self.world.kind(next), DefKind::Mod | DefKind::Crate) {
+                                    break;
+                                }
+                                scope = next;
+                            }
                             let trait_hash = self.world.def_hash.get(&trait_def).copied();
-                            let out_ty = trait_hash
-                                .and_then(|h| self.world.normalize_with(h, tz, &[], "Output"))
-                                .map(|t| self.world.normalize_deep(t))
+                            let out_ty = out_ty
+                                .or_else(|| {
+                                    trait_hash
+                                        .and_then(|h| self.world.normalize_with(h, tz, &[], "Output"))
+                                        .map(|t| self.world.normalize_deep(t))
+                                })
                                 .unwrap_or(tz);
                             let args = self.world.tys.tuple(&[tz]);
                             self.set_res(expr, Res::Def(method));
@@ -13793,6 +13835,33 @@ impl<'a> Cx<'a> {
                         return Ok(true);
                     }
                 }
+            }
+        }
+        if kind != K::Param && kind != K::Alias {
+            let mut scope = self.t.def;
+            while scope != NONE {
+                if let Some(found) = self.world.bounds.get(&scope).cloned() {
+                    for (ty, bound, bargs) in found {
+                        if ty == self_ty {
+                            let mut prefix = Vec::with_capacity(bargs.len() + 1);
+                            prefix.push(self_ty);
+                            prefix.extend_from_slice(&bargs);
+                            if bound == trait_def && self.bound_args_match(trait_def, &prefix, args) {
+                                return Ok(true);
+                            }
+                            for (super_def, sargs) in self.world.supertraits(bound, &prefix) {
+                                if super_def == trait_def && self.bound_args_match(trait_def, &sargs, args) {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
+                }
+                let next = self.world.def_parent[scope as usize];
+                if next == scope || matches!(self.world.kind(next), DefKind::Mod | DefKind::Crate) {
+                    break;
+                }
+                scope = next;
             }
         }
         if kind == K::Param {
