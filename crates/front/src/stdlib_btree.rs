@@ -1020,7 +1020,10 @@ impl<'a> Lower<'a> {
         {
             return Ok(true);
         }
-        Ok(false)
+        Ok(self.world.tys.kind(q_inner) == K::Slice
+            && self.world.tys.kind(k_ty) == K::Adt
+            && self.world.lang_def("owned_box") == Some(self.world.tys.a(k_ty))
+            && self.world.tys.args_of(k_ty).first().copied() == Some(q_inner))
     }
 
     fn btree_cmp_key(&mut self, k_ptr: Value, k_ty: Ty, q_val: V, mut q_ty: Ty, expr: u32) -> R<Option<Value>> {
@@ -1093,6 +1096,18 @@ impl<'a> Lower<'a> {
         {
             let k_data = self.b.load(Type::Ptr, MemFlags::aligned(8), k_ptr, ptr_off as i32);
             let k_len = self.b.load(Type::I64, MemFlags::aligned(8), k_ptr, len_off as i32);
+            let slice_ref = self.world.tys.reference(q_inner, false);
+            if let Some(ord_v) = self.try_inline_cmp((V::Pair(k_data, k_len), slice_ref), (qv, slice_ref), ord_ty, expr)? {
+                return self.scalar(ord_v, ord_ty).map(Some);
+            }
+        }
+        if self.world.tys.kind(q_inner) == K::Slice
+            && self.world.tys.kind(k_ty) == K::Adt
+            && self.world.lang_def("owned_box") == Some(self.world.tys.a(k_ty))
+            && self.world.tys.args_of(k_ty).first().copied() == Some(q_inner)
+        {
+            let k_data = self.b.load(Type::Ptr, MemFlags::aligned(8), k_ptr, 0);
+            let k_len = self.b.load(Type::I64, MemFlags::aligned(8), k_ptr, 8);
             let slice_ref = self.world.tys.reference(q_inner, false);
             if let Some(ord_v) = self.try_inline_cmp((V::Pair(k_data, k_len), slice_ref), (qv, slice_ref), ord_ty, expr)? {
                 return self.scalar(ord_v, ord_ty).map(Some);

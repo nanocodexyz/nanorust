@@ -10431,6 +10431,7 @@ impl<'a> Lower<'a> {
                     | "trim_end"
                     | "is_char_boundary"
                     | "repeat"
+                    | "repeat_with"
                     | "checked_add"
                     | "checked_sub"
                     | "checked_mul"
@@ -10463,6 +10464,7 @@ impl<'a> Lower<'a> {
                     | "is_alphabetic"
                     | "floor_char_boundary"
                     | "ceil_char_boundary"
+                    | "escape_ascii"
                     | "escape_debug"
                     | "escape_default"
                     | "is_ascii_hexdigit"
@@ -12051,6 +12053,21 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Pair(self.b.use_var(out_ptr), len)));
             }
         }
+        if self.world.tys.kind(src_ty) == K::Adt
+            && self.world.lang_def("owned_box") == Some(self.world.tys.a(src_ty))
+            && self.world.tys.args_of(src_ty).first().copied() == Some(Tys::STR)
+            && self.world.tys.kind(dst_ty) == K::Adt
+            && self.world.prelude_def("String", true) == Some(self.world.tys.a(dst_ty))
+            && let Some((ptr_off, cap_off, len_off, _)) = self.vec_field_offsets(dst_ty)?
+        {
+            let (ptr, len) = self.pair(val, src_ty)?;
+            let lay = self.lay(dst_ty)?;
+            let slot = self.slot(lay.size.max(1), lay.align)?;
+            self.b.store(MemFlags::aligned(8), ptr, slot, ptr_off as i32);
+            self.b.store(MemFlags::aligned(8), len, slot, cap_off as i32);
+            self.b.store(MemFlags::aligned(8), len, slot, len_off as i32);
+            return self.canonical_owned(slot, dst_ty).map(Some);
+        }
         if self.world.tys.kind(dst_ty) == K::Adt
             && self.world.path_eq(self.world.tys.a(dst_ty), "core::task::wake::Waker")
             && let Some(wl) = self.waker_layout_offsets(dst_ty)?
@@ -12128,6 +12145,51 @@ impl<'a> Lower<'a> {
                 let Some(old) = self.emit_btree_insert(map_ptr, &bt, kv, vv, opt_v_ty, expr)? else {
                     return Ok(None);
                 };
+                if !self.dead() && self.needs_drop(opt_v_ty)? {
+                    let op = self.spill(old, opt_v_ty)?;
+                    let oa = self.place_addr(op, opt_v_ty, expr)?;
+                    let pad = self.cleanup_pad()?;
+                    self.drop_glue(oa, opt_v_ty, pad)?;
+                }
+            }
+            return self.read(map_place, dst_ty).map(Some);
+        }
+        if self.world.tys.kind(src_ty) == K::Array
+            && let Some(hm) = self.hash_map_layout(dst_ty)?
+            && self.world.tys.kind(self.world.tys.inner(src_ty)) == K::Tuple
+            && self.world.tys.args_of(self.world.tys.inner(src_ty)) == [hm.k_ty, hm.v_ty]
+            && let Some(opt_def) = self.world.prelude_def("Option", true)
+            && self.adt_variant_by_name(opt_def, "Some").is_some()
+            && self.adt_variant_by_name(opt_def, "None").is_some()
+            && self.can_compute_hash_ty(hm.s_ty, hm.k_ty)?
+            && let Some(hb_val) = self.lower_default_of_ty(hm.s_ty, expr)?
+            && let Some(empty_map) = self.emit_hashmap_init(&hm, dst_ty, None, hb_val)?
+            && let Some(&(insert_def, _)) = self.world.ext_methods(dst_ty, "insert", true).first()
+        {
+            let n = self.world.tys.b(src_ty) as u64;
+            let tup_ty = self.world.tys.inner(src_ty);
+            let tup_lay = self.lay(tup_ty)?;
+            let map_place = self.spill(empty_map, dst_ty)?;
+            let map_ptr = self.place_addr(map_place, dst_ty, expr)?;
+            let map_mut_ty = self.world.tys.reference(dst_ty, true);
+            let opt_v_ty = self.world.tys.adt(opt_def, &[hm.v_ty]);
+            let arr_place = self.spill(val, src_ty)?;
+            let arr_addr = self.place_addr(arr_place, src_ty, expr)?;
+            for i in 0..n {
+                let elem_ptr = self.ptr_add(arr_addr, i * tup_lay.size);
+                let ep = Place::Mem(elem_ptr, None);
+                let kp = self.project_field_any(ep, tup_ty, NONE, 0, expr)?;
+                let vp = self.project_field_any(ep, tup_ty, NONE, 1, expr)?;
+                let kv = self.read(kp, hm.k_ty)?;
+                let vv = self.read(vp, hm.v_ty)?;
+                let old = self
+                    .try_lower_sync_map_str_cmp_method(
+                        insert_def,
+                        &[(V::Scalar(map_ptr), map_mut_ty), (kv, hm.k_ty), (vv, hm.v_ty)],
+                        opt_v_ty,
+                        expr,
+                    )?
+                    .ok_or(Error::Unsupported("HashMap::from array insert", expr))?;
                 if !self.dead() && self.needs_drop(opt_v_ty)? {
                     let op = self.spill(old, opt_v_ty)?;
                     let oa = self.place_addr(op, opt_v_ty, expr)?;
@@ -17266,6 +17328,48 @@ impl<'a> Lower<'a> {
                     let fp = self.project_field_any(opt_place, opt_ty, some_v, 0, expr)?;
                     let faddr = self.place_addr(fp, elem_ty, expr)?;
                     return Ok(Some(V::Scalar(faddr)));
+                }
+                if name == "set"
+                    && values.len() == 2
+                    && values[1].1 == elem_ty
+                    && self.world.tys.kind(ret_ty) == K::Adt
+                    && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+                {
+                    let res_def = self.world.tys.a(ret_ty);
+                    let Some(ok_v) = self.adt_variant_by_name(res_def, "Ok") else {
+                        return Ok(None);
+                    };
+                    let Some(err_v) = self.adt_variant_by_name(res_def, "Err") else {
+                        return Ok(None);
+                    };
+                    let dest = self.dest(ret_ty)?;
+                    let already_bb = self.b.create_block();
+                    let write_bb = self.b.create_block();
+                    let join_bb = self.b.create_block();
+                    if let Some(cond) = self.variant_test(opt_place, opt_ty, some_v)? {
+                        self.b.brif(cond, already_bb, &[], write_bb, &[]);
+                    } else {
+                        self.b.jump(write_bb, &[]);
+                    }
+                    self.b.switch_to_block(already_bb);
+                    let ev = self.construct(ret_ty, err_v, &[values[1].0])?;
+                    if let Some(d) = dest {
+                        self.store(d, ev, ret_ty)?;
+                    }
+                    self.b.jump(join_bb, &[]);
+                    self.b.switch_to_block(write_bb);
+                    let sv = self.construct(opt_ty, some_v, &[values[1].0])?;
+                    self.store(opt_place, sv, opt_ty)?;
+                    let ov = self.construct(ret_ty, ok_v, &[V::Zst])?;
+                    if let Some(d) = dest {
+                        self.store(d, ov, ret_ty)?;
+                    }
+                    self.b.jump(join_bb, &[]);
+                    self.b.switch_to_block(join_bb);
+                    return match dest {
+                        Some(d) => self.read(d, ret_ty).map(Some),
+                        None => Ok(Some(V::Zst)),
+                    };
                 }
             }
         }
@@ -23762,6 +23866,35 @@ impl<'a> Lower<'a> {
                                     let not_exh = self.b.icmp(IntCC::Eq, exh_s, zero);
                                     ok = self.b.binary(BinaryOp::Band, ok, not_exh);
                                 }
+                                return Ok(Some(V::Scalar(ok)));
+                            }
+                        }
+                        if is_range && elem_ty == item_ty && ek == K::Adt {
+                            let (lay, ftys) = self.field_layout(inner, expr)?;
+                            let fields = self.world.def_fields[iadt as usize].clone();
+                            let start_idx = fields.iter().position(|f| self.world.syms.str(f.name) == "start");
+                            let end_idx = fields.iter().position(|f| self.world.syms.str(f.name) == "end");
+                            if let (Some(si), Some(ei)) = (start_idx, end_idx)
+                                && ftys[si] == elem_ty
+                                && ftys[ei] == elem_ty
+                                && self.world.path_def("core::cmp::Ordering").is_some()
+                            {
+                                let ord_def = self.world.path_def("core::cmp::Ordering").unwrap();
+                                let ord_ty = self.world.tys.adt(ord_def, &[]);
+                                let addr = self.scalar(values[0].0, recv_ty)?;
+                                let item_ptr = self.scalar(values[1].0, values[1].1)?;
+                                let start_addr = self.ptr_add(addr, lay.offsets[si]);
+                                let end_addr = self.ptr_add(addr, lay.offsets[ei]);
+                                let cmp1 =
+                                    self.emit_value_cmp(Place::Mem(item_ptr, None), Place::Mem(start_addr, None), elem_ty, ord_ty, expr)?;
+                                let c1 = self.scalar(cmp1, ord_ty)?;
+                                let zero8 = self.b.iconst(Type::I8, 0);
+                                let ge_start = self.b.icmp(IntCC::Sge, c1, zero8);
+                                let cmp2 =
+                                    self.emit_value_cmp(Place::Mem(item_ptr, None), Place::Mem(end_addr, None), elem_ty, ord_ty, expr)?;
+                                let c2 = self.scalar(cmp2, ord_ty)?;
+                                let lt_end = self.b.icmp(IntCC::Slt, c2, zero8);
+                                let ok = self.b.binary(BinaryOp::Band, ge_start, lt_end);
                                 return Ok(Some(V::Scalar(ok)));
                             }
                         }

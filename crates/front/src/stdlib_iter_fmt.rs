@@ -7552,6 +7552,13 @@ impl<'a> Lower<'a> {
         {
             return self.construct(ret_ty, NONE, &[values[0].0]).map(Some);
         }
+        if name == "repeat_with"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "core::iter::sources::repeat_with::RepeatWith"
+        {
+            return self.construct(ret_ty, NONE, &[values[0].0]).map(Some);
+        }
         if name == "repeat_n"
             && values.len() == 2
             && values[1].1 == Tys::USIZE
@@ -7599,7 +7606,7 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(done_bb);
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
-        if name == "escape_default"
+        if matches!(name.as_str(), "escape_default" | "escape_ascii")
             && values.len() == 1
             && values[0].1 == Tys::U8
             && let Some(ed) = self.ascii_escape_default_offsets(ret_ty)?
@@ -8146,6 +8153,101 @@ impl<'a> Lower<'a> {
         let name = self.world.name(def).to_string();
         let recv_ty = values[0].1;
         let rk = self.world.tys.kind(recv_ty);
+
+        if matches!(name.as_str(), "escape_default" | "escape_ascii")
+            && values.len() == 1
+            && recv_ty == Tys::U8
+            && let Some(ed) = self.ascii_escape_default_offsets(ret_ty)?
+        {
+            let b = self.scalar(values[0].0, Tys::U8)?;
+            let lay = self.lay(ret_ty)?;
+            let slot = self.slot(lay.size, lay.align)?;
+            let data = self.ptr_add(slot, ed.data_off);
+            let zero8 = self.b.iconst(Type::I8, 0);
+            let one8 = self.b.iconst(Type::I8, 1);
+            let two8 = self.b.iconst(Type::I8, 2);
+            let four8 = self.b.iconst(Type::I8, 4);
+            let bslash = self.b.iconst(Type::I8, 0x5c);
+            self.b.store(MemFlags::aligned(1), zero8, slot, ed.start_off as i32);
+
+            let check_tab = self.b.create_block();
+            let check_cr = self.b.create_block();
+            let check_nl = self.b.create_block();
+            let check_bs = self.b.create_block();
+            let check_sq = self.b.create_block();
+            let check_dq = self.b.create_block();
+            let check_print = self.b.create_block();
+            let emit_esc2 = self.b.create_block();
+            let emit_raw = self.b.create_block();
+            let emit_hex = self.b.create_block();
+            let done_bb = self.b.create_block();
+            let esc_ch = self.b.declare_var(Type::I8);
+            self.b.jump(check_tab, &[]);
+
+            let cases: [(nanorust_ir::Block, nanorust_ir::Block, u8, u8); 6] = [
+                (check_tab, check_cr, 0x09, b't'),
+                (check_cr, check_nl, 0x0d, b'r'),
+                (check_nl, check_bs, 0x0a, b'n'),
+                (check_bs, check_sq, 0x5c, 0x5c),
+                (check_sq, check_dq, 0x27, 0x27),
+                (check_dq, check_print, 0x22, 0x22),
+            ];
+            for (cur_bb, nxt_bb, match_b, out_b) in cases {
+                self.b.switch_to_block(cur_bb);
+                let mb = self.b.iconst(Type::I8, match_b as u128);
+                let ob = self.b.iconst(Type::I8, out_b as u128);
+                self.b.def_var(esc_ch, ob);
+                let eq = self.b.icmp(IntCC::Eq, b, mb);
+                self.b.brif(eq, emit_esc2, &[], nxt_bb, &[]);
+            }
+
+            self.b.switch_to_block(check_print);
+            let c20 = self.b.iconst(Type::I8, 0x20);
+            let c7e = self.b.iconst(Type::I8, 0x7e);
+            let ge20 = self.b.icmp(IntCC::Uge, b, c20);
+            let le7e = self.b.icmp(IntCC::Ule, b, c7e);
+            let is_print = self.b.binary(BinaryOp::Band, ge20, le7e);
+            self.b.brif(is_print, emit_raw, &[], emit_hex, &[]);
+
+            self.b.switch_to_block(emit_esc2);
+            self.b.store(MemFlags::aligned(1), bslash, data, 0);
+            let ecv = self.b.use_var(esc_ch);
+            self.b.store(MemFlags::aligned(1), ecv, data, 1);
+            self.b.store(MemFlags::aligned(1), two8, slot, ed.end_off as i32);
+            self.b.jump(done_bb, &[]);
+
+            self.b.switch_to_block(emit_raw);
+            self.b.store(MemFlags::aligned(1), b, data, 0);
+            self.b.store(MemFlags::aligned(1), one8, slot, ed.end_off as i32);
+            self.b.jump(done_bb, &[]);
+
+            self.b.switch_to_block(emit_hex);
+            let ch_x = self.b.iconst(Type::I8, b'x' as u128);
+            let s4 = self.b.iconst(Type::I8, 4);
+            let m0f = self.b.iconst(Type::I8, 0x0f);
+            let c10 = self.b.iconst(Type::I8, 10);
+            let c0 = self.b.iconst(Type::I8, b'0' as u128);
+            let ca = self.b.iconst(Type::I8, (b'a' - 10) as u128);
+            let hi_n = self.b.binary(BinaryOp::Ushr, b, s4);
+            let lo_n = self.b.binary(BinaryOp::Band, b, m0f);
+            let hi_lt = self.b.icmp(IntCC::Ult, hi_n, c10);
+            let hi_d = self.b.binary(BinaryOp::Iadd, hi_n, c0);
+            let hi_a = self.b.binary(BinaryOp::Iadd, hi_n, ca);
+            let hi_c = self.b.select(hi_lt, hi_d, hi_a);
+            let lo_lt = self.b.icmp(IntCC::Ult, lo_n, c10);
+            let lo_d = self.b.binary(BinaryOp::Iadd, lo_n, c0);
+            let lo_a = self.b.binary(BinaryOp::Iadd, lo_n, ca);
+            let lo_c = self.b.select(lo_lt, lo_d, lo_a);
+            self.b.store(MemFlags::aligned(1), bslash, data, 0);
+            self.b.store(MemFlags::aligned(1), ch_x, data, 1);
+            self.b.store(MemFlags::aligned(1), hi_c, data, 2);
+            self.b.store(MemFlags::aligned(1), lo_c, data, 3);
+            self.b.store(MemFlags::aligned(1), four8, slot, ed.end_off as i32);
+            self.b.jump(done_bb, &[]);
+
+            self.b.switch_to_block(done_bb);
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
 
         if name == "find_map"
             && values.len() == 2

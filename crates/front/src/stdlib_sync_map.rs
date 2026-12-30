@@ -814,7 +814,7 @@ impl<'a> Lower<'a> {
         }))
     }
 
-    fn hash_map_layout(&mut self, ty: Ty) -> R<Option<HashMapLayout>> {
+    pub(super) fn hash_map_layout(&mut self, ty: Ty) -> R<Option<HashMapLayout>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
         }
@@ -3146,7 +3146,7 @@ impl<'a> Lower<'a> {
         self.world.ext_mono(impl_fn, args).map(|_| method)
     }
 
-    fn can_compute_hash_ty(&mut self, s_ty: Ty, k_ty: Ty) -> R<bool> {
+    pub(super) fn can_compute_hash_ty(&mut self, s_ty: Ty, k_ty: Ty) -> R<bool> {
         let Some(hasher_trait) = self.world.path_def("core::hash::Hasher") else {
             return Ok(false);
         };
@@ -3574,7 +3574,7 @@ impl<'a> Lower<'a> {
         (self.b.use_var(out_idx), self.b.use_var(out_tag))
     }
 
-    fn emit_hashmap_init(&mut self, hm: &HashMapLayout, ret_ty: Ty, cap_opt: Option<Value>, hb_val: V) -> R<Option<V>> {
+    pub(super) fn emit_hashmap_init(&mut self, hm: &HashMapLayout, ret_ty: Ty, cap_opt: Option<Value>, hb_val: V) -> R<Option<V>> {
         let lay = self.lay(ret_ty)?;
         let slot = self.slot(lay.size.max(1), lay.align)?;
         let hb_ptr = self.ptr_add(slot, hm.hb_off);
