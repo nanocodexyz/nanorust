@@ -7059,6 +7059,20 @@ impl<'a> Cx<'a> {
         }
     }
 
+    fn autoderef_step(&mut self, ty: Ty) -> Option<(Ty, bool)> {
+        if self.world.tys.kind(ty) != K::Param {
+            return self.world.deref_target(ty);
+        }
+        let deref = self.world.lang_def("deref")?;
+        if !self.param_bounds(ty).iter().any(|(bound, _)| *bound == deref) {
+            return None;
+        }
+        let assoc = self.world.trait_assoc_ty(deref, "Target")?;
+        let alias = self.world.tys.intern(K::Alias, assoc, 0, &[ty]);
+        let target = self.normalize(alias);
+        (target != alias).then_some((target, true))
+    }
+
     fn unary_deref_target(&mut self, ty: Ty, usage: PlaceUse) -> Option<(Ty, bool)> {
         if self.world.tys.kind(ty) != K::Param {
             return self.world.deref_target(ty);
@@ -11640,7 +11654,7 @@ impl<'a> Cx<'a> {
                 return Ok(output);
             }
             let zonked = self.resolve_vars(s);
-            if let Some((target, overloaded)) = self.world.deref_target(zonked)
+            if let Some((target, overloaded)) = self.autoderef_step(zonked)
                 && derefs < 7
             {
                 if overloaded {
@@ -14884,6 +14898,7 @@ impl<'a> Cx<'a> {
             "Output" => {
                 self.world.lang_def("future_trait") == Some(trait_def) || self.world.path_eq(trait_def, "core::future::future::Future")
             }
+            "Target" => self.world.lang_def("deref") == Some(trait_def),
             _ => false,
         };
         if !supported {
@@ -15000,6 +15015,22 @@ impl<'a> Cx<'a> {
         Ok(())
     }
 
+    fn local_proj_bounds(&mut self, def: u32) -> Vec<(Ty, u32, u32, Ty)> {
+        let mut projs = self.world.proj_bounds.get(&def).cloned().unwrap_or_default();
+        let parent = self.world.def_parent[def as usize];
+        if parent != NONE && self.world.kind(parent) == DefKind::Impl && self.world.kind(def) == DefKind::AssocFn {
+            self.world.load_ext_bounds_meta(parent);
+            if let Some(inherited) = self.world.proj_bounds.get(&parent) {
+                for entry in inherited {
+                    if !projs.contains(entry) {
+                        projs.push(*entry);
+                    }
+                }
+            }
+        }
+        projs
+    }
+
     fn apply_def_projections(&mut self, def: u32, generic: &[Ty], node: u32) -> R<()> {
         self.apply_def_projections_inner(def, generic, node, true)
     }
@@ -15011,7 +15042,8 @@ impl<'a> Cx<'a> {
             .or_else(|| self.world.path_def("core::future::future::Future"))
             .or_else(|| self.world.path_def("core::future::Future"));
         self.world.load_ext_bounds_meta(def);
-        if let Some(local_projs) = self.world.proj_bounds.get(&def).cloned() {
+        let local_projs = self.local_proj_bounds(def);
+        if !local_projs.is_empty() {
             let iter_def = self.world.lang_def("iterator");
             for _pass in 0..2 {
                 for (pred_self, trait_def, assoc_sym, eq_ty) in &local_projs {
@@ -15994,6 +16026,14 @@ impl<'a> Cx<'a> {
                 K::Ref | K::RefMut => {
                     derefs += 1;
                     current = self.world.tys.inner(s);
+                }
+                K::Param
+                    if derefs < 7
+                        && let Some((target, _)) = self.autoderef_step(s) =>
+                {
+                    self.adj_mut(base).overloaded |= 1 << derefs;
+                    derefs += 1;
+                    current = target;
                 }
                 K::Var | K::IntVar | K::FloatVar => return unsupported("field access on an uninferred type", expr),
                 _ => return unsupported("field access through Deref", expr),

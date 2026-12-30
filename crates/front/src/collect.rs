@@ -3669,18 +3669,30 @@ fn collect_static_callbacks(world: &mut World, items: &mut Items, owner: u32, fi
     while let Some(parent) = stack.pop() {
         for child in src.children(parent) {
             if src.kind(child) == N::ExprClosure {
-                if src.kind(parent) == N::ExprCall && !cfg_off(&src, items.cfg_for(file), parent) {
+                if matches!(src.kind(parent), N::ExprCall | N::FieldInit) && !cfg_off(&src, items.cfg_for(file), parent) {
                     let name = world.syms.intern(&format!("{{closure#{child}}}"));
                     let def = world.add_def(DefKind::Fn, name, owner, child);
                     items.def_file.insert(def, file);
                     items.const_fn_items.insert((file, child), def);
                     items.bodies.push(def);
                 }
-            } else if matches!(src.kind(child), N::ExprCall | N::ExprArray | N::ExprRef | N::ExprParen) {
+            } else if matches!(
+                src.kind(child),
+                N::ExprCall | N::ExprArray | N::ExprRef | N::ExprParen | N::ExprStruct | N::FieldInit | N::ExprTuple
+            ) {
                 stack.push(child);
             }
         }
     }
+}
+
+fn static_closure_field(world: &mut World, items: &Items, file: u32, node: u32, ty: Ty) -> Option<ConstVal> {
+    let def = *items.const_fn_items.get(&(file, node))?;
+    if ty.is_none() || world.tys.kind(ty) != K::FnPtr || world.tys.has_param(ty) {
+        return None;
+    }
+    world.def_ty[def as usize] = ty;
+    Some(ConstVal::Struct(def, Vec::new()))
 }
 
 fn static_callback(world: &mut World, items: &Items, file: u32, node: u32, callee: u32, index: usize) -> Option<ConstVal> {
@@ -4075,8 +4087,151 @@ fn try_eval_const_def(world: &mut World, items: &Items, def: u32, file: u32) -> 
     } else {
         return false;
     };
+    let Some(val) = finalize_const_value(world, items, def, val) else {
+        return false;
+    };
     std::sync::Arc::make_mut(&mut world.const_values).insert(def, val);
     true
+}
+
+fn finalize_const_value(world: &mut World, items: &Items, def: u32, val: ConstVal) -> Option<ConstVal> {
+    let val = inline_static_reads(world, items, def, val, 0)?;
+    let ty = world.def_ty[def as usize];
+    if ty.is_none() || world.tys.has_param(ty) {
+        return Some(val);
+    }
+    Some(promote_unsized_refs(world, def, val, ty, 0))
+}
+
+fn inline_static_reads(world: &mut World, items: &Items, current: u32, val: ConstVal, depth: u32) -> Option<ConstVal> {
+    if depth > CTFE_DEPTH_MAX {
+        return Some(val);
+    }
+    let each = |world: &mut World, vals: Vec<ConstVal>| -> Option<Vec<ConstVal>> {
+        vals.into_iter()
+            .map(|v| inline_static_reads(world, items, current, v, depth + 1))
+            .collect()
+    };
+    match val {
+        ConstVal::Ref(inner) if matches!(*inner, ConstVal::StaticRef(_)) => Some(ConstVal::Ref(inner)),
+        ConstVal::Ref(inner) => Some(ConstVal::Ref(Box::new(inline_static_reads(
+            world,
+            items,
+            current,
+            *inner,
+            depth + 1,
+        )?))),
+        ConstVal::Array(vals) => Some(ConstVal::Array(each(world, vals)?)),
+        ConstVal::Tuple(vals) => Some(ConstVal::Tuple(each(world, vals)?)),
+        ConstVal::Struct(def, vals) => Some(ConstVal::Struct(def, each(world, vals)?)),
+        ConstVal::Repeat(inner, count) => Some(ConstVal::Repeat(
+            Box::new(inline_static_reads(world, items, current, *inner, depth + 1)?),
+            count,
+        )),
+        ConstVal::StaticRef(sdef) => {
+            let ty = world.def_ty[sdef as usize];
+            let Some(&file) = items.def_file.get(&sdef) else {
+                return Some(ConstVal::StaticRef(sdef));
+            };
+            if sdef == current || ty.is_none() || !matches!(world.tys.kind(ty), K::Ref | K::FnPtr) {
+                return Some(ConstVal::StaticRef(sdef));
+            }
+            if !world.const_values.contains_key(&sdef) {
+                try_eval_const_def(world, items, sdef, file);
+            }
+            world.const_values.get(&sdef).cloned()
+        }
+        other => Some(other),
+    }
+}
+
+fn promotable_adt_ty(world: &mut World, def: u32) -> Option<Ty> {
+    let adt = if world.kind(def) == DefKind::Variant {
+        world.def_parent[def as usize]
+    } else {
+        def
+    };
+    if adt == NONE || !matches!(world.kind(adt), DefKind::Struct | DefKind::Enum | DefKind::Union) {
+        return None;
+    }
+    let count = world.def_params[adt as usize] as usize;
+    if count == 0 {
+        return Some(world.tys.adt(adt, &[]));
+    }
+    let kinds = world.param_kinds(adt)?;
+    if kinds.len() == count && kinds.iter().all(|&k| k == nanorust_export::schema::PARAM_LIFETIME) {
+        return Some(world.tys.adt(adt, &vec![Tys::REGION; count]));
+    }
+    None
+}
+
+fn promote_unsized_refs(world: &mut World, owner: u32, val: ConstVal, ty: Ty, depth: u32) -> ConstVal {
+    if depth > CTFE_DEPTH_MAX || ty.is_none() {
+        return val;
+    }
+    let kind = world.tys.kind(ty);
+    match val {
+        ConstVal::Ref(inner) if kind.is_ref() => {
+            let pointee = world.tys.inner(ty);
+            let pointee_kind = world.tys.kind(pointee);
+            match *inner {
+                ConstVal::Struct(sdef, fields) if pointee_kind == K::Dyn => {
+                    let Some(source) = promotable_adt_ty(world, sdef) else {
+                        return ConstVal::Ref(Box::new(ConstVal::Struct(sdef, fields)));
+                    };
+                    let promoted = promote_unsized_refs(world, owner, ConstVal::Struct(sdef, fields), source, depth + 1);
+                    let name = world.syms.intern("{promoted}");
+                    let parent = world.def_parent[owner as usize];
+                    let hidden = world.add_def(DefKind::Static, name, parent, NONE);
+                    world.def_ty[hidden as usize] = source;
+                    std::sync::Arc::make_mut(&mut world.const_values).insert(hidden, promoted);
+                    ConstVal::Ref(Box::new(ConstVal::StaticRef(hidden)))
+                }
+                ConstVal::StaticRef(sdef) => ConstVal::Ref(Box::new(ConstVal::StaticRef(sdef))),
+                other => ConstVal::Ref(Box::new(promote_unsized_refs(world, owner, other, pointee, depth + 1))),
+            }
+        }
+        ConstVal::Array(vals) if matches!(kind, K::Array | K::Slice) => {
+            let elem = world.tys.inner(ty);
+            ConstVal::Array(
+                vals.into_iter()
+                    .map(|v| promote_unsized_refs(world, owner, v, elem, depth + 1))
+                    .collect(),
+            )
+        }
+        ConstVal::Repeat(inner, count) if matches!(kind, K::Array | K::Slice) => {
+            let elem = world.tys.inner(ty);
+            ConstVal::Repeat(Box::new(promote_unsized_refs(world, owner, *inner, elem, depth + 1)), count)
+        }
+        ConstVal::Tuple(vals) if kind == K::Tuple && world.tys.args_of(ty).len() == vals.len() => {
+            let elems = world.tys.args_of(ty).to_vec();
+            ConstVal::Tuple(
+                vals.into_iter()
+                    .zip(elems)
+                    .map(|(v, t)| promote_unsized_refs(world, owner, v, t, depth + 1))
+                    .collect(),
+            )
+        }
+        ConstVal::Struct(sdef, vals) if kind == K::Adt => {
+            let adt = world.tys.a(ty);
+            world.load_adt(adt);
+            let args = world.tys.args_of(ty).to_vec();
+            let fields = world.def_fields[sdef as usize].clone();
+            if fields.len() != vals.len() {
+                return ConstVal::Struct(sdef, vals);
+            }
+            let promoted = vals
+                .into_iter()
+                .zip(fields)
+                .map(|(v, f)| {
+                    let fty = world.tys.subst(f.ty, &args);
+                    promote_unsized_refs(world, owner, v, fty, depth + 1)
+                })
+                .collect();
+            ConstVal::Struct(sdef, promoted)
+        }
+        other => other,
+    }
 }
 
 pub(crate) fn retry_eval_local_consts(world: &mut World, items: &Items, local_defs_end: u32) {
@@ -4545,6 +4700,8 @@ pub fn eval_const_with_self(
                 let fexpr = *src.children(child).last()?;
                 values[fidx] = Some(if src.kind(fexpr) == N::ExprPath && !src.has_children(fexpr) {
                     const_shorthand_callback(world, items, module, fields[fidx])?
+                } else if src.kind(fexpr) == N::ExprClosure {
+                    static_closure_field(world, items, file, fexpr, fields[fidx].ty)?
                 } else {
                     eval_const_with_self(world, items, file, module, self_ty, fexpr, depth + 1)?
                 });
@@ -5115,6 +5272,11 @@ pub fn eval_const_with_self(
                 Ty::NONE
             };
             let val = eval_const_with_self(world, items, def_file, def_mod, def_self, expr, depth + 1)?;
+            let val = if generic {
+                val
+            } else {
+                finalize_const_value(world, items, def, val)?
+            };
             if !generic {
                 std::sync::Arc::make_mut(&mut world.const_values).insert(def, val.clone());
             }

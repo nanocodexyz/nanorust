@@ -53,6 +53,7 @@ pub(super) struct BTreeRangeLayout {
     pub(super) back_height_off: u64,
     pub(super) back_idx_off: u64,
     pub(super) back_tag: Option<OptDirectTag>,
+    pub(super) is_set: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -773,13 +774,17 @@ impl<'a> Lower<'a> {
         }
         let adt = self.world.tys.a(ty);
         let path = self.world.path_small(adt);
-        if !matches!(
-            path.as_str(),
-            "alloc::collections::btree::map::Range" | "alloc::collections::btree::map::RangeMut"
-        ) {
-            return Ok(None);
-        }
-        let args = self.world.tys.args_of(ty).to_vec();
+        let (core_ty, base_off, is_set) = match path.as_str() {
+            "alloc::collections::btree::map::Range" | "alloc::collections::btree::map::RangeMut" => (ty, 0u64, false),
+            "alloc::collections::btree::set::Range" => {
+                let Some((off, map_range_ty)) = self.field_offset_by_name(ty, "iter")? else {
+                    return Ok(None);
+                };
+                (map_range_ty, off, true)
+            }
+            _ => return Ok(None),
+        };
+        let args = self.world.tys.args_of(core_ty).to_vec();
         if args.len() < 2 {
             return Ok(None);
         }
@@ -788,9 +793,10 @@ impl<'a> Lower<'a> {
         } else {
             (args[0], args[1])
         };
-        let Some((inner_off, leaf_range_ty)) = self.field_offset_by_name(ty, "inner")? else {
+        let Some((inner_rel, leaf_range_ty)) = self.field_offset_by_name(core_ty, "inner")? else {
             return Ok(None);
         };
+        let inner_off = base_off + inner_rel;
         let Some((front_off, opt_front_ty)) = self.field_offset_by_name(leaf_range_ty, "front")? else {
             return Ok(None);
         };
@@ -840,6 +846,7 @@ impl<'a> Lower<'a> {
             back_height_off: inner_off + back_off + back_some_off + bh_node_off + bnr_height_off,
             back_idx_off: inner_off + back_off + back_some_off + bh_idx_off,
             back_tag: Self::shift_opt_tag(back_raw_tag, inner_off + back_off),
+            is_set,
         }))
     }
 
@@ -3160,7 +3167,11 @@ impl<'a> Lower<'a> {
         let Some(&tuple_ty) = self.world.tys.args_of(ret_ty).first() else {
             return Ok(None);
         };
-        if self.world.tys.kind(tuple_ty) != K::Tuple || self.world.tys.args_of(tuple_ty).len() != 2 {
+        if rl.is_set {
+            if !self.world.tys.kind(tuple_ty).is_ref() {
+                return Ok(None);
+            }
+        } else if self.world.tys.kind(tuple_ty) != K::Tuple || self.world.tys.args_of(tuple_ty).len() != 2 {
             return Ok(None);
         }
 
@@ -3211,11 +3222,15 @@ impl<'a> Lower<'a> {
             self.b.store(MemFlags::aligned(8), nf_idx, range_ptr, rl.front_idx_off as i32);
             pair
         };
-        let tup_lay = self.lay(tuple_ty)?;
-        let tup_slot = self.slot(tup_lay.size.max(1), tup_lay.align.max(1))?;
-        self.b.store(MemFlags::aligned(8), kp, tup_slot, tup_lay.offsets[0] as i32);
-        self.b.store(MemFlags::aligned(8), vp, tup_slot, tup_lay.offsets[1] as i32);
-        let tup_val = self.canonical_owned(tup_slot, tuple_ty)?;
+        let tup_val = if rl.is_set {
+            V::Scalar(kp)
+        } else {
+            let tup_lay = self.lay(tuple_ty)?;
+            let tup_slot = self.slot(tup_lay.size.max(1), tup_lay.align.max(1))?;
+            self.b.store(MemFlags::aligned(8), kp, tup_slot, tup_lay.offsets[0] as i32);
+            self.b.store(MemFlags::aligned(8), vp, tup_slot, tup_lay.offsets[1] as i32);
+            self.canonical_owned(tup_slot, tuple_ty)?
+        };
         let sv = self.construct(ret_ty, some_v, &[tup_val])?;
         if let Some(d) = dest {
             self.store(d, sv, ret_ty)?;
@@ -5201,6 +5216,9 @@ impl<'a> Lower<'a> {
             match name.as_str() {
                 "pop_first" | "pop_last" if values.len() == 1 => {
                     return self.emit_btree_pop_edge(map_ptr, &bt, name == "pop_last", ret_ty);
+                }
+                "range" if values.len() == 2 => {
+                    return self.emit_btree_range_init(map_ptr, &bt, values[1].0, values[1].1, ret_ty, expr);
                 }
                 "intersection" if values.len() == 2 && values[1].1 == recv_ty => {
                     let Some(layout) = self.btree_intersection_layout(ret_ty)? else {

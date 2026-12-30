@@ -14744,6 +14744,28 @@ impl<'a> Lower<'a> {
         Ok(Some(V::Scalar(self.b.data_addr(did, 0))))
     }
 
+    pub(super) fn try_lower_int_limit_fn(&mut self, def: u32, values: &[(V, Ty)], ty: Ty, expr: u32) -> R<Option<V>> {
+        let kind = self.world.tys.kind(ty);
+        if !values.is_empty() || !kind.is_int() {
+            return Ok(None);
+        }
+        let want_max = match self.world.name(def) {
+            "max_value" => true,
+            "min_value" => false,
+            _ => return Ok(None),
+        };
+        let bits = self.lay(ty)?.size * 8;
+        let top = 1u128 << (bits - 1);
+        let bits_mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+        let raw = match (want_max, kind.is_signed()) {
+            (true, true) => top - 1,
+            (true, false) => bits_mask,
+            (false, true) => top,
+            (false, false) => 0,
+        };
+        self.const_val(&ConstVal::Int(raw), ty, expr).map(Some)
+    }
+
     fn lower_closure_expr(&mut self, expr: u32, closure_ty: Ty) -> R<V> {
         let id = self.world.tys.a(closure_ty);
         if (id as usize) < self.world.closures.len() && self.world.closures[id as usize].kind == crate::world::ClosureKind::Async {

@@ -772,6 +772,99 @@ impl<'a> Lower<'a> {
         self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, text, ret_ty).map(Some)
     }
 
+    fn try_lower_once_new(&mut self, ret_ty: Ty) -> R<Option<V>> {
+        if self.world.tys.kind(ret_ty) != K::Adt || self.world.path_small(self.world.tys.a(ret_ty)) != "std::sync::once::Once" {
+            return Ok(None);
+        }
+        let Some((inner_rel, inner_ty)) = self.field_offset_by_name(ret_ty, "inner")? else {
+            return Ok(None);
+        };
+        let Some((state_rel, _)) = self.field_offset_by_name(inner_ty, "state_and_queued")? else {
+            return Ok(None);
+        };
+        let lay = self.lay(ret_ty)?;
+        let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+        let zero8 = self.b.iconst(Type::I8, 0);
+        let size = self.b.iconst(Type::I64, lay.size.max(1) as u128);
+        self.b.memset(slot, zero8, size);
+        let incomplete = self.b.iconst(Type::I32, 3);
+        self.b.store(MemFlags::aligned(4), incomplete, slot, (inner_rel + state_rel) as i32);
+        self.canonical_owned(slot, ret_ty).map(Some)
+    }
+
+    #[inline(never)]
+    fn try_lower_vec_deque_eq(&mut self, values: &[(V, Ty)], expr: u32) -> R<Option<V>> {
+        let mut sides = [values[0], values[1]];
+        for side in &mut sides {
+            side.1 = self.world.normalize_deep(side.1);
+            while self.world.tys.kind(side.1).is_ref() && self.world.tys.kind(self.world.tys.inner(side.1)).is_ref() {
+                let target = self.scalar(side.0, side.1)?;
+                side.1 = self.world.normalize_deep(self.world.tys.inner(side.1));
+                side.0 = self.read(Place::Mem(target, None), side.1)?;
+            }
+            if !self.world.tys.kind(side.1).is_ref() {
+                return Ok(None);
+            }
+        }
+        let deque_ty = self.world.normalize_deep(self.world.tys.inner(sides[0].1));
+        let right_ty = self.world.normalize_deep(self.world.tys.inner(sides[1].1));
+        let Some((head_off, len_off, ptr_off, cap_off, elem_ty)) = self.vec_deque_field_offsets(deque_ty)? else {
+            return Ok(None);
+        };
+        if !self.uses_global_allocator(deque_ty) || self.vec_deque_field_offsets(right_ty)?.map(|offsets| offsets.4) != Some(elem_ty) {
+            return Ok(None);
+        }
+        let elem_lay = self.lay(elem_ty)?;
+        let left = self.scalar(sides[0].0, sides[0].1)?;
+        let right = self.scalar(sides[1].0, sides[1].1)?;
+        let left_len = self.b.load(Type::I64, MemFlags::aligned(8), left, len_off as i32);
+        let right_len = self.b.load(Type::I64, MemFlags::aligned(8), right, len_off as i32);
+        let out = self.b.create_block();
+        let equal = self.b.append_block_param(out, Type::I8);
+        let head = self.b.create_block();
+        let index = self.b.append_block_param(head, Type::I64);
+        let body = self.b.create_block();
+        let zero64 = self.b.iconst(Type::I64, 0);
+        let one64 = self.b.iconst(Type::I64, 1);
+        let no = self.b.iconst(Type::I8, 0);
+        let yes = self.b.iconst(Type::I8, 1);
+        let same_len = self.b.icmp(IntCC::Eq, left_len, right_len);
+        self.b.brif(same_len, head, &[zero64], out, &[no]);
+        self.b.switch_to_block(head);
+        let more = self.b.icmp(IntCC::Ult, index, left_len);
+        self.b.brif(more, body, &[], out, &[yes]);
+        self.b.switch_to_block(body);
+        let mut places = [None, None];
+        for (slot, base) in places.iter_mut().zip([left, right]) {
+            let buf = self.b.load(Type::Ptr, MemFlags::aligned(8), base, ptr_off as i32);
+            *slot = Some(if elem_lay.size == 0 {
+                buf
+            } else {
+                let deque_head = self.b.load(Type::I64, MemFlags::aligned(8), base, head_off as i32);
+                let cap = self.b.load(Type::I64, MemFlags::aligned(8), base, cap_off as i32);
+                let sum = self.b.binary(BinaryOp::Iadd, deque_head, index);
+                let wraps = self.b.icmp(IntCC::Uge, sum, cap);
+                let wrapped = self.b.binary(BinaryOp::Isub, sum, cap);
+                let phys = self.b.select(wraps, wrapped, sum);
+                let size = self.b.iconst(Type::I64, elem_lay.size as u128);
+                let byte_off = self.b.binary(BinaryOp::Imul, phys, size);
+                let byte_off = self.b.cast(CastOp::Bitcast, Type::Ptr, byte_off);
+                self.b.binary(BinaryOp::Iadd, buf, byte_off)
+            });
+        }
+        let (Some(left_elem), Some(right_elem)) = (places[0], places[1]) else {
+            return Ok(None);
+        };
+        let same = self.emit_value_eq(Place::Mem(left_elem, None), Place::Mem(right_elem, None), elem_ty, expr)?;
+        let next = self.b.create_block();
+        self.b.brif(same, next, &[], out, &[no]);
+        self.b.switch_to_block(next);
+        let advanced = self.b.binary(BinaryOp::Iadd, index, one64);
+        self.b.jump(head, &[advanced]);
+        self.b.switch_to_block(out);
+        Ok(Some(V::Scalar(equal)))
+    }
+
     pub(super) fn field_offset_by_name(&mut self, ty: Ty, field_name: &str) -> R<Option<(u64, Ty)>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
@@ -4797,6 +4890,13 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.try_lower_btree_call(def, values, ret_ty, expr)? {
             return Ok(Some(v));
         }
+        if name == "eq"
+            && values.len() == 2
+            && ret_ty == Tys::BOOL
+            && let Some(v) = self.try_lower_vec_deque_eq(values, expr)?
+        {
+            return Ok(Some(v));
+        }
         if name == "new_uninit"
             && values.is_empty()
             && let Some(ra) = self.rc_arc_layout(ret_ty)?
@@ -7032,6 +7132,12 @@ impl<'a> Lower<'a> {
             self.b.store(MemFlags::aligned(8), cap, vbase, dst_cap_off as i32);
             self.b.store(MemFlags::aligned(8), len, vbase, dst_len_off as i32);
             return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+        if name == "new"
+            && values.is_empty()
+            && let Some(v) = self.try_lower_once_new(ret_ty)?
+        {
+            return Ok(Some(v));
         }
         if name == "new"
             && values.len() == 1
@@ -11980,7 +12086,7 @@ impl<'a> Lower<'a> {
                         let old = self.b.atomic_rmw(op, AtomicOrdering::SeqCst, addr, v);
                         return Ok(Some(V::Scalar(old)));
                     }
-                    "try_update" if values.len() == 4 => {
+                    "try_update" | "fetch_update" if values.len() == 4 => {
                         return self.lower_atomic_try_update(addr, elem_ty, ir_ty, values, ret_ty, expr);
                     }
                     "update" if values.len() == 4 && ret_ty == elem_ty => {
