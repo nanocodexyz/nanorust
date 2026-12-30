@@ -7559,6 +7559,81 @@ impl<'a> Lower<'a> {
         Some((vec_ty, Some(branch)))
     }
 
+    fn emit_collect_into_vec(&mut self, iter: (V, Ty), elem_ty: Ty, vec_ty: Ty, expr: u32) -> R<Option<V>> {
+        let Some((ptr_off, cap_off, len_off, _)) = self.vec_field_offsets(vec_ty)? else {
+            return Ok(None);
+        };
+        let elem_lay = self.lay(elem_ty)?;
+        if elem_lay.size != 0
+            && (self.alloc_import("__rust_alloc").is_none()
+                || self.alloc_import("__rust_realloc").is_none()
+                || self.alloc_import("__rust_dealloc").is_none())
+        {
+            return Ok(None);
+        }
+        let vec_lay = self.lay(vec_ty)?;
+        let vec_slot = self.slot(vec_lay.size.max(1), vec_lay.align)?;
+        let dangling = self.b.iconst(Type::Ptr, elem_lay.align.max(1) as u128);
+        let zero = self.b.iconst(Type::I64, 0);
+        let one = self.b.iconst(Type::I64, 1);
+        self.b.store(MemFlags::aligned(8), dangling, vec_slot, ptr_off as i32);
+        self.b.store(MemFlags::aligned(8), zero, vec_slot, cap_off as i32);
+        self.b.store(MemFlags::aligned(8), zero, vec_slot, len_off as i32);
+        self.emit_consume_iter(iter, elem_ty, expr, |this, item| {
+            this.emit_vec_grow(vec_slot, ptr_off, cap_off, len_off, elem_ty, one)?;
+            let len = this.b.load(Type::I64, MemFlags::aligned(8), vec_slot, len_off as i32);
+            if elem_lay.size > 0 {
+                let ptr = this.b.load(Type::Ptr, MemFlags::aligned(8), vec_slot, ptr_off as i32);
+                let es = this.b.iconst(Type::I64, elem_lay.size as u128);
+                let off = this.b.binary(BinaryOp::Imul, len, es);
+                let off_p = this.b.cast(CastOp::Bitcast, Type::Ptr, off);
+                let dst = this.b.binary(BinaryOp::Iadd, ptr, off_p);
+                this.store(Place::Mem(dst, None), item, elem_ty)?;
+            }
+            let new_len = this.b.binary(BinaryOp::Iadd, len, one);
+            this.b.store(MemFlags::aligned(8), new_len, vec_slot, len_off as i32);
+            Ok(())
+        })?;
+        self.canonical_owned(vec_slot, vec_ty).map(Some)
+    }
+
+    fn try_lower_rc_arc_slice_from_iter(&mut self, iter: (V, Ty), ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let Some(ra) = self.rc_arc_layout(ret_ty)? else {
+            return Ok(None);
+        };
+        let Some(elem_ty) = ra.slice_elem_ty else {
+            return Ok(None);
+        };
+        if ra.is_system || ra.is_dyn {
+            return Ok(None);
+        }
+        let Some(vec_def) = self.world.prelude_def("Vec", true) else {
+            return Ok(None);
+        };
+        let vec_ty = if let Some(glob) = self.world.path_def("alloc::alloc::Global") {
+            let gty = self.world.tys.adt(glob, &[]);
+            self.world.tys.adt(vec_def, &[elem_ty, gty])
+        } else {
+            self.world.tys.adt(vec_def, &[elem_ty])
+        };
+        let (iter, iter_ty) = if self.iter_item_ty(iter.1)? == Some(elem_ty) {
+            iter
+        } else if let Some(tr) = self.world.prelude_def("IntoIterator", true)
+            && let Some(hash) = self.world.def_hash.get(&tr).copied()
+            && let Some(ity) = self.world.normalize(hash, iter.1, "IntoIter")
+            && self.iter_item_ty(ity)? == Some(elem_ty)
+            && let Some(value) = self.try_lower_into_iter_val(iter.0, iter.1, ity)?
+        {
+            (value, ity)
+        } else {
+            return Ok(None);
+        };
+        let Some(vec_val) = self.emit_collect_into_vec((iter, iter_ty), elem_ty, vec_ty, expr)? else {
+            return Ok(None);
+        };
+        self.try_lower_rc_arc_from(vec_val, vec_ty, ret_ty, expr)
+    }
+
     fn emit_consume_iter(
         &mut self,
         (iter, iter_ty): (V, Ty),
@@ -7626,6 +7701,13 @@ impl<'a> Lower<'a> {
             let zero = self.b.iconst(Type::I64, 0);
             self.b.store(MemFlags::aligned(8), zero, cursor, pos_off as i32);
             return self.canonical_owned(cursor, ret_ty).map(Some);
+        }
+        if name == "from_iter"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && let Some(v) = self.try_lower_rc_arc_slice_from_iter(values[0], ret_ty, expr)?
+        {
+            return Ok(Some(v));
         }
         if matches!(name.as_str(), "scan" | "chunk_by" | "sum") && !values.is_empty() {
             return self.try_lower_iter_fmt_method(def, values, ret_ty, expr);
@@ -8865,15 +8947,15 @@ impl<'a> Lower<'a> {
             && self.world.path_small(self.world.tys.a(ret_ty)) == "core::char::decode::DecodeUtf16"
             && let Some((in_off, in_ty)) = self.field_offset_by_name(ret_ty, "iter")?
             && let Some((buf_off, buf_ty)) = self.field_offset_by_name(ret_ty, "buf")?
-            && values[0].1 == in_ty
             && let Some(opt_def) = self.world.prelude_def("Option", true)
             && let Some(none_v) = self.adt_variant_by_name(opt_def, "None")
+            && let Some(iter_val) = self.try_lower_into_iter_val(values[0].0, values[0].1, in_ty)?
         {
             let lay = self.lay(ret_ty)?;
             let slot = self.slot(lay.size.max(1), lay.align)?;
             let ia = self.ptr_add(slot, in_off);
             let ba = self.ptr_add(slot, buf_off);
-            self.store(Place::Mem(ia, None), values[0].0, in_ty)?;
+            self.store(Place::Mem(ia, None), iter_val, in_ty)?;
             let nv = self.construct(buf_ty, none_v, &[])?;
             self.store(Place::Mem(ba, None), nv, buf_ty)?;
             return self.canonical_owned(slot, ret_ty).map(Some);
@@ -11061,6 +11143,13 @@ impl<'a> Lower<'a> {
                 self.drop_glue(iter_addr, recv_ty, pad)?;
             }
             return Ok(Some(V::Zst));
+        }
+        if name == "collect"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && let Some(v) = self.try_lower_rc_arc_slice_from_iter(values[0], ret_ty, expr)?
+        {
+            return Ok(Some(v));
         }
         if name == "collect"
             && values.len() == 1

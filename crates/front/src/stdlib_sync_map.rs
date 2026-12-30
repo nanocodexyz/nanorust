@@ -3459,7 +3459,21 @@ impl<'a> Lower<'a> {
                 return true;
             }
         }
-        false
+        self.borrow_trait_impl(k_ty, q_inner).is_some()
+    }
+
+    fn borrow_trait_impl(&mut self, k_ty: Ty, q_inner: Ty) -> Option<(u32, Vec<Ty>)> {
+        if self.world.tys.kind(k_ty) != K::Adt || self.world.tys.kind(q_inner) == K::Dyn {
+            return None;
+        }
+        let borrow_trait = self.world.path_def("core::borrow::Borrow")?;
+        let method = self.world.trait_method(borrow_trait, "borrow")?;
+        let (impl_fn, list) = self.world.resolve_trait_call(method, &[k_ty, q_inner])?;
+        let args = self.world.tys.tuple(&list);
+        if self.world.ext.def_src.contains_key(&impl_fn) && self.world.ext_mono(impl_fn, args).is_none() {
+            return None;
+        }
+        Some((impl_fn, list))
     }
 
     fn emit_borrow_eq(&mut self, k_ptr: Value, k_ty: Ty, q_val: V, q_ty: Ty, expr: u32) -> R<Option<Value>> {
@@ -3575,6 +3589,25 @@ impl<'a> Lower<'a> {
                 if let Some(eq_v) = self.try_inline_eq((V::Pair(sptr, slen), b_ref_ty), (qv, qt), false, expr)? {
                     return self.scalar(eq_v, Tys::BOOL).map(Some);
                 }
+            }
+        }
+        if let Some((impl_fn, list)) = self.borrow_trait_impl(k_ty, q_inner) {
+            let args = self.world.tys.tuple(&list);
+            let abi = self.abi_for(impl_fn, args, expr)?;
+            let borrowed = self.call_args(&abi, &[(V::Scalar(k_ptr), k_ref_ty)], qt)?;
+            if self.dead() {
+                return Ok(None);
+            }
+            if let Some(eq_v) = self.try_inline_eq((borrowed, qt), (qv, qt), false, expr)? {
+                return self.scalar(eq_v, Tys::BOOL).map(Some);
+            }
+            if let Some(peq) = self.world.lang_def("eq")
+                && let Some(eq_m) = self.world.trait_method(peq, "eq")
+            {
+                let eq_args = self.world.tys.tuple(&[q_inner, q_inner]);
+                let eq_abi = self.abi_for(eq_m, eq_args, expr)?;
+                let eq_v = self.call_args(&eq_abi, &[(borrowed, qt), (qv, qt)], Tys::BOOL)?;
+                return self.scalar(eq_v, Tys::BOOL).map(Some);
             }
         }
         Ok(None)
@@ -4744,6 +4777,15 @@ impl<'a> Lower<'a> {
             )
         {
             return self.lower_default_of_ty(ret_ty, expr);
+        }
+        if name == "new"
+            && values.is_empty()
+            && self
+                .weak_rc_arc_layout(ret_ty)?
+                .is_some_and(|ra| ra.slice_elem_ty.is_none() && !ra.is_dyn)
+        {
+            let sentinel = self.b.iconst(Type::Ptr, u64::MAX as u128);
+            return Ok(Some(V::Scalar(sentinel)));
         }
         if name == "default"
             && values.is_empty()

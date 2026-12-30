@@ -4122,6 +4122,8 @@ fn ensure_alloc_shim_file(sysroot: &SysrootPaths, cache_dir: &Path) -> Result<Pa
     Ok(path)
 }
 
+const MAIN_SRET_SLOT_BYTES: u32 = 4096;
+
 fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
     let Some(main_idx) = module
         .funcs
@@ -4130,14 +4132,26 @@ fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
     else {
         return;
     };
-    if !module.funcs[FuncId::new(main_idx)].sig.params.is_empty() {
-        return;
-    }
+    let sret_main = match module.funcs[FuncId::new(main_idx)].sig.params.as_slice() {
+        [] => false,
+        [param] if param.kind == nanorust_ir::ParamKind::Sret => true,
+        _ => return,
+    };
     let ret_tys: Vec<nanorust_ir::Type> = module.funcs[FuncId::new(main_idx)].sig.returns.iter().map(|p| p.ty).collect();
     if ret_tys.len() == 1 && ret_tys[0] == nanorust_ir::Type::I32 {
         return;
     }
-    if !(ret_tys.is_empty() || (ret_tys.len() == 1 && ret_tys[0] == nanorust_ir::Type::I8)) {
+    let tag_pair = ret_tys.len() == 2
+        && matches!(
+            ret_tys[0],
+            nanorust_ir::Type::I8 | nanorust_ir::Type::I16 | nanorust_ir::Type::I32 | nanorust_ir::Type::I64
+        );
+    let supported = if sret_main {
+        ret_tys.is_empty()
+    } else {
+        ret_tys.is_empty() || (ret_tys.len() == 1 && ret_tys[0] == nanorust_ir::Type::I8) || tag_pair
+    };
+    if !supported {
         return;
     }
     module.funcs[FuncId::new(main_idx)].name = "__nanorust_user_main".to_string();
@@ -4145,7 +4159,23 @@ fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
     let user_main_id = nanorust_ir::FuncId::new(main_idx);
     let wrapper_sig = nanorust_ir::Signature::new(&[], &[nanorust_ir::Type::I32]);
     let mut builder = nanorust_ir::FunctionBuilder::new(&wrapper_sig);
-    if ret_tys.is_empty() {
+    if sret_main {
+        let slot = builder.create_slot(MAIN_SRET_SLOT_BYTES, 16);
+        let out = builder.stack_addr(slot, 0);
+        builder.call(user_main_id, &[out], &[]);
+        let tag = builder.load(nanorust_ir::Type::I8, nanorust_ir::MemFlags::aligned(1), out, 0);
+        let zero8 = builder.iconst(nanorust_ir::Type::I8, 0);
+        let failed = builder.icmp(nanorust_ir::IntCC::Ne, tag, zero8);
+        let code32 = builder.cast(nanorust_ir::CastOp::Zext, nanorust_ir::Type::I32, failed);
+        builder.ret(&[code32]);
+    } else if tag_pair {
+        let tag_ty = ret_tys[0];
+        let rets = builder.call(user_main_id, &[], &[tag_ty, ret_tys[1]]);
+        let zero = builder.iconst(tag_ty, 0);
+        let failed = builder.icmp(nanorust_ir::IntCC::Ne, rets[0], zero);
+        let code32 = builder.cast(nanorust_ir::CastOp::Zext, nanorust_ir::Type::I32, failed);
+        builder.ret(&[code32]);
+    } else if ret_tys.is_empty() {
         builder.call(user_main_id, &[], &[]);
         let zero = builder.iconst(nanorust_ir::Type::I32, 0);
         builder.ret(&[zero]);

@@ -1473,6 +1473,26 @@ impl<'a> Lower<'a> {
         h
     }
 
+    fn ty_height(&self, ty: Ty, depth: u8) -> u8 {
+        if depth > 16 {
+            return 0;
+        }
+        let tys = &self.world.tys;
+        let deepest = match tys.kind(ty) {
+            K::Adt | K::FnDef | K::Alias | K::Closure | K::Tuple | K::FnPtr => {
+                tys.args_of(ty).iter().map(|&arg| self.ty_height(arg, depth + 1)).max().unwrap_or(0)
+            }
+            K::Array | K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice => self.ty_height(tys.inner(ty), depth + 1),
+            _ => 0,
+        };
+        deepest + 1
+    }
+
+    fn drop_glue_ordinal(&self, ty: Ty) -> u64 {
+        let outer_first = u64::from(u8::MAX - self.ty_height(ty, 0));
+        (outer_first << 56) | (self.stable_ty_hash(ty) >> 8)
+    }
+
     pub(super) fn stable_def_hash(&self, def: u32) -> u64 {
         if let Some(&hash) = self.world.def_hash.get(&def) {
             return (hash as u64) ^ ((hash >> 64) as u64);
@@ -1715,7 +1735,7 @@ impl<'a> Lower<'a> {
             };
             id
         } else {
-            let h = self.stable_ty_hash(ty);
+            let h = self.drop_glue_ordinal(ty);
             let sym = if unwind_variant {
                 format!("__front_drop_glue_u_{h:016x}")
             } else {

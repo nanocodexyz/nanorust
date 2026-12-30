@@ -11811,15 +11811,23 @@ impl<'a> Cx<'a> {
                             continue;
                         }
                         let mut generic = cand.trait_args.clone();
-                        if generic.is_empty() || generic.len() < 2 {
+                        let parametric = generic.len() >= 2;
+                        if !parametric {
                             generic = vec![recv_s, exp_s];
                         }
                         let msig = self.world.subst_ty(sig, &generic);
                         let m_args = self.world.tys.args_of(msig);
                         if m_args.len() >= 2 {
-                            let from_input = m_args[0];
+                            let mut from_input = m_args[0];
                             let snap = self.snapshot();
-                            if self.unify(from_input, recv_s) {
+                            let mut fits = true;
+                            if parametric {
+                                let impl_generic = self.fresh_args(cand.impl_def)?;
+                                let impl_self = self.world.tys.subst(cand.self_ty, &impl_generic);
+                                from_input = self.world.tys.subst(from_input, &impl_generic);
+                                fits = self.unify(impl_self, exp_s);
+                            }
+                            if fits && self.unify(from_input, recv_s) {
                                 let into_generic = vec![recv_s, exp_s];
                                 let tuple = self.world.tys.tuple(&into_generic);
                                 self.adj_mut(receiver).derefs = derefs;

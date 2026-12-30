@@ -4707,7 +4707,8 @@ impl<'a> Lower<'a> {
                 let place = Place::Mem(ptr, None);
                 if let Some(is_bor) = self.variant_test(place, ty, bor_v)? {
                     let (_, own_ftys) = self.field_layout(ty, own_v)?;
-                    if let Some(&own_ty) = own_ftys.first() {
+                    if let Some(&raw_own_ty) = own_ftys.first() {
+                        let own_ty = self.world.normalize_deep(raw_own_ty);
                         let dest = self.dest(ty)?;
                         let bor_bb = self.b.create_block();
                         let own_bb = self.b.create_block();
