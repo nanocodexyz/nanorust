@@ -7,6 +7,7 @@ use crate::{Error, R};
 use nanorust_ir::{AbiParam, CallConv, FunctionBuilder, Linkage, Signature, Visibility};
 use nanorust_ir::{AtomicOrdering, BinaryOp, CastOp, FloatCC, FuncId, IntCC, MemFlags, OverflowOp, RmwOp, Type, Value};
 type FsPathArg = (V, Option<(Value, Ty)>);
+type PathBytesArg = (Value, Value, Option<(Value, Ty)>);
 
 fn align_to_val(value: u64, align: u32) -> u64 {
     let a = align as u64;
@@ -16759,6 +16760,9 @@ impl<'a> Lower<'a> {
             {
                 return Ok(Some((p, l, None)));
             }
+            if self.world.tys.kind(inner) == K::Adt {
+                return self.extract_as_ref_path_bytes((cur_val, cur_ty), expr);
+            }
             return Ok(None);
         }
         let sp = self.spill(val, ty)?;
@@ -16770,7 +16774,23 @@ impl<'a> Lower<'a> {
             let drop_info = if self.needs_drop(ty)? { Some((sa, ty)) } else { None };
             return Ok(Some((p, l, drop_info)));
         }
+        if self.world.tys.kind(ty) == K::Adt {
+            return self.extract_as_ref_path_bytes((val, ty), expr);
+        }
         Ok(None)
+    }
+
+    fn extract_as_ref_path_bytes(&mut self, arg: (V, Ty), expr: u32) -> R<Option<PathBytesArg>> {
+        let Some(path_adt) = self.world.path_def("std::path::Path") else {
+            return Ok(None);
+        };
+        let path_ty = self.world.tys.adt(path_adt, &[]);
+        let Some((path_val, drop)) = self.fs_path_arg(arg, path_ty, expr)? else {
+            return Ok(None);
+        };
+        let path_ref = self.world.tys.reference(path_ty, false);
+        let (p, l) = self.pair(path_val, path_ref)?;
+        Ok(Some((p, l, drop)))
     }
 
     pub(super) fn drop_temp_arg(&mut self, info: Option<(Value, Ty)>) -> R<()> {
@@ -18683,7 +18703,7 @@ impl<'a> Lower<'a> {
         Ok(self.b.icmp(IntCC::Eq, actual, interrupted))
     }
 
-    fn try_lower_std_fs_path_env_method(
+    pub(super) fn try_lower_std_fs_path_env_method(
         &mut self,
         name: &str,
         values: &[(V, Ty)],

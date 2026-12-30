@@ -19186,7 +19186,7 @@ impl<'a> Lower<'a> {
         {
             let inner_ty = self.world.normalize_deep(self.world.tys.inner(recv_ty));
             let h_ty = self.world.normalize_deep(self.world.tys.inner(values[1].1));
-            if self.is_default_hasher(h_ty) {
+            if self.is_default_hasher(h_ty) && !self.hash_has_opaque_rc(inner_ty, 0)? {
                 let state_ptr = self.scalar(values[1].0, values[1].1)?;
                 if self.emit_hash_value(values[0].0, recv_ty, state_ptr, h_ty, expr)? {
                     return Ok(Some(V::Zst));
@@ -21224,7 +21224,7 @@ impl<'a> Lower<'a> {
             && self.world.name(self.world.tys.a(cur_ty)) == "Cow"
             && self.world.path_small(self.world.tys.a(cur_ty)) == "alloc::borrow::Cow"
         {
-            if matches!(target_kind, K::Slice | K::Str) {
+            if matches!(target_kind, K::Slice | K::Str) || self.is_path_like_unsized(target) {
                 let cow_ref_ty = self.world.tys.reference(cur_ty, false);
                 if let Some((ptr, len, _)) = self.extract_slice_pair(V::Scalar(addr), cow_ref_ty, cur_ty)? {
                     return Ok(Some(V::Pair(ptr, len)));

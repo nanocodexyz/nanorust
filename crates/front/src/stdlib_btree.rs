@@ -3548,6 +3548,9 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn try_lower_btree_clone(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<Option<V>> {
+        if let Some(v) = self.try_lower_iter_adapter_clone(ptr, ty, clone_def, expr)? {
+            return Ok(Some(v));
+        }
         let (src_map_ptr, dst_ty, bt, map_off) = if let Some(bt) = self.btree_map_layout(ty)? {
             (ptr, ty, bt, 0u64)
         } else if let Some((mo, _, bt)) = self.btree_set_layout(ty)? {

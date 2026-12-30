@@ -131,6 +131,7 @@ pub(super) struct StrSplitPredIterOffsets {
     pub(super) pred_off: u64,
     pub(super) pred_ty: Ty,
     pub(super) inclusive: bool,
+    pub(super) terminator: bool,
 }
 
 pub(super) struct StrSplitNCharIterOffsets {
@@ -947,6 +948,64 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    pub(super) fn try_lower_iter_adapter_clone(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<Option<V>> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return Ok(None);
+        }
+        let adt = self.world.tys.a(ty);
+        if !matches!(
+            self.world.path_small(adt).as_str(),
+            "core::str::iter::Chars"
+                | "core::str::iter::CharIndices"
+                | "core::str::iter::Bytes"
+                | "core::iter::adapters::map::Map"
+                | "core::iter::Map"
+                | "core::iter::adapters::rev::Rev"
+                | "core::iter::Rev"
+                | "core::iter::adapters::enumerate::Enumerate"
+                | "core::iter::Enumerate"
+                | "core::iter::adapters::skip::Skip"
+                | "core::iter::Skip"
+                | "core::iter::adapters::take::Take"
+                | "core::iter::Take"
+                | "core::iter::adapters::zip::Zip"
+                | "core::iter::Zip"
+                | "core::iter::adapters::cloned::Cloned"
+                | "core::iter::Cloned"
+                | "core::iter::adapters::copied::Copied"
+                | "core::iter::Copied"
+                | "core::iter::adapters::filter::Filter"
+                | "core::iter::Filter"
+        ) {
+            return Ok(None);
+        }
+        self.world.load_adt(adt);
+        let (lay, ftys) = self.field_layout(ty, NONE)?;
+        if ftys.is_empty() || lay.offsets.len() < ftys.len() {
+            return Ok(None);
+        }
+        let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+        for (index, &raw_fty) in ftys.iter().enumerate() {
+            let fty = self.world.normalize_deep(raw_fty);
+            let skip = match self.world.tys.kind(fty) {
+                K::FnDef => true,
+                K::Adt => self.world.path_small(self.world.tys.a(fty)) == "core::marker::PhantomData",
+                _ => false,
+            };
+            if skip {
+                continue;
+            }
+            let src = self.ptr_add(ptr, lay.offsets[index]);
+            let cloned = self.lower_clone_value(src, fty, clone_def, expr)?;
+            if self.dead() {
+                return Ok(Some(V::Zst));
+            }
+            let dst = self.ptr_add(slot, lay.offsets[index]);
+            self.store(Place::Mem(dst, None), cloned, fty)?;
+        }
+        self.canonical_owned(slot, ty).map(Some)
+    }
+
     pub(super) fn filter_iter_offsets(&mut self, ty: Ty) -> R<Option<FilterIterOffsets>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
@@ -1186,10 +1245,12 @@ impl<'a> Lower<'a> {
         }
         let adt = self.world.tys.a(ty);
         let p = self.world.path_small(adt);
-        let inclusive = if p == "core::str::iter::Split" {
-            false
+        let (inclusive, terminator) = if p == "core::str::iter::Split" {
+            (false, false)
         } else if p == "core::str::iter::SplitInclusive" {
-            true
+            (true, false)
+        } else if p == "core::str::iter::SplitTerminator" {
+            (false, true)
         } else {
             return Ok(None);
         };
@@ -1243,6 +1304,7 @@ impl<'a> Lower<'a> {
             pred_off: mc_off + ce_rel,
             pred_ty: ce_ty,
             inclusive,
+            terminator,
         }))
     }
 
@@ -2887,6 +2949,12 @@ impl<'a> Lower<'a> {
             {
                 return Ok(Some(elem));
             }
+            if tp == "std::path::Iter"
+                && let Some(os_def) = self.world.path_def("std::ffi::os_str::OsStr")
+            {
+                let os_ty = self.world.tys.adt(os_def, &[]);
+                return Ok(Some(self.world.tys.reference(os_ty, false)));
+            }
             if tp == "std::env::SplitPaths"
                 && let Some(pb_def) = self.world.path_def("std::path::PathBuf")
             {
@@ -3364,6 +3432,10 @@ impl<'a> Lower<'a> {
         let opt_def = self.world.tys.a(ret_ty);
         if let Some(v) = self.emit_env_vars_next(iter_addr, iter_ty, ret_ty, some_v, none_v)? {
             return Ok(Some(v));
+        }
+        if self.world.tys.kind(iter_ty) == K::Adt && self.world.path_small(self.world.tys.a(iter_ty)) == "std::path::Iter" {
+            let iter_ref = self.world.tys.reference(iter_ty, true);
+            return self.try_lower_std_fs_path_env_method("next", &[(V::Scalar(iter_addr), iter_ref)], iter_ref, iter_ty, ret_ty, expr);
         }
         if self.empty_iter_item(iter_ty).is_some() {
             return self.construct(ret_ty, none_v, &[]).map(Some);
@@ -5067,6 +5139,12 @@ impl<'a> Lower<'a> {
             if sp.inclusive {
                 let has_rem = self.b.icmp(IntCC::Ult, start, end);
                 self.b.brif(has_rem, emit_end_bb, &[], none_bb, &[]);
+            } else if sp.terminator {
+                let has_rem = self.b.icmp(IntCC::Ult, start, end);
+                let allow = self.b.load(Type::I8, MemFlags::aligned(1), iter_addr, sp.allow_trailing_off as i32);
+                let allow_set = self.b.icmp(IntCC::Ne, allow, zero8);
+                let emit_tail = self.b.binary(BinaryOp::Bor, has_rem, allow_set);
+                self.b.brif(emit_tail, emit_end_bb, &[], none_bb, &[]);
             } else {
                 self.b.jump(emit_end_bb, &[]);
             }
@@ -7682,7 +7760,45 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    pub(super) fn try_lower_path_error_leaf(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty) -> R<Option<V>> {
+        if values.len() != 1 {
+            return Ok(None);
+        }
+        let name = self.world.name(def).to_string();
+        if name == "is_separator" && values[0].1 == Tys::CHAR && ret_ty == Tys::BOOL && self.world.path(def) == "std::path::is_separator" {
+            let c = self.scalar(values[0].0, Tys::CHAR)?;
+            let slash = self.b.iconst(Type::I32, b'/' as u128);
+            let is_sep = self.b.icmp(IntCC::Eq, c, slash);
+            return Ok(Some(V::Scalar(is_sep)));
+        }
+        let recv_ty = values[0].1;
+        if name == "description"
+            && self.world.tys.kind(recv_ty) == K::Ref
+            && self.world.tys.kind(ret_ty) == K::Ref
+            && self.world.tys.inner(ret_ty) == Tys::STR
+            && self.world.path(def) == "core::error::Error::description"
+            && self.world.tys.kind(self.world.tys.inner(recv_ty)) != K::Dyn
+        {
+            let self_ty = self.world.tys.inner(recv_ty);
+            let overridden = match self.world.resolve_trait_call(def, &[self_ty]) {
+                Some((impl_fn, _)) => impl_fn != def,
+                None => false,
+            };
+            if !overridden {
+                let msg = b"description() is deprecated; use Display";
+                let data = self.data(msg.to_vec());
+                let ptr = self.b.data_addr(data, 0);
+                let len = self.b.iconst(Type::I64, msg.len() as u128);
+                return Ok(Some(V::Pair(ptr, len)));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn try_lower_iter_fmt_call(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        if let Some(v) = self.try_lower_path_error_leaf(def, values, ret_ty)? {
+            return Ok(Some(v));
+        }
         let name = self.world.name(def).to_string();
         if name == "new"
             && values.len() == 1
@@ -8417,6 +8533,10 @@ impl<'a> Lower<'a> {
 
             self.b.switch_to_block(done_bb);
             return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+
+        if let Some(v) = self.try_lower_path_error_leaf(def, values, ret_ty)? {
+            return Ok(Some(v));
         }
 
         if name == "find_map"
@@ -9404,12 +9524,17 @@ impl<'a> Lower<'a> {
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
 
-        if matches!(name.as_str(), "split" | "split_inclusive")
+        if matches!(name.as_str(), "split" | "split_inclusive" | "split_terminator")
             && values.len() == 2
             && rk.is_ref()
             && self.world.tys.inner(recv_ty) == Tys::STR
             && let Some(sp) = self.str_split_pred_iter_offsets(ret_ty)?
             && values[1].1 == sp.pred_ty
+            && match name.as_str() {
+                "split" => !sp.inclusive && !sp.terminator,
+                "split_inclusive" => sp.inclusive,
+                _ => sp.terminator,
+            }
         {
             let (hptr, hlen) = self.pair(values[0].0, recv_ty)?;
             let lay = self.lay(ret_ty)?;
@@ -9421,9 +9546,10 @@ impl<'a> Lower<'a> {
             self.b.memset(slot, zero8, sz_v);
             self.b.store(MemFlags::aligned(8), zero64, slot, sp.start_off as i32);
             self.b.store(MemFlags::aligned(8), hlen, slot, sp.end_off as i32);
-            let allow_v = if sp.inclusive { zero8 } else { one8 };
+            let no_trailing = sp.inclusive || sp.terminator;
+            let allow_v = if no_trailing { zero8 } else { one8 };
             self.b.store(MemFlags::aligned(1), allow_v, slot, sp.allow_trailing_off as i32);
-            let fin_v = if sp.inclusive {
+            let fin_v = if no_trailing {
                 let is_empty = self.b.icmp(IntCC::Eq, hlen, zero64);
                 self.b.select(is_empty, one8, zero8)
             } else {
@@ -11086,6 +11212,43 @@ impl<'a> Lower<'a> {
         if name == "collect"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::path::PathBuf"
+            && let Some(item_ty) = self.iter_item_ty(recv_ty)?
+            && self.world.tys.kind(item_ty) == K::Ref
+            && let item_inner = self.world.tys.inner(item_ty)
+            && (item_inner == Tys::STR
+                || (self.world.tys.kind(item_inner) == K::Adt
+                    && matches!(
+                        self.world.path_small(self.world.tys.a(item_inner)).as_str(),
+                        "std::path::Path" | "std::ffi::os_str::OsStr"
+                    )))
+            && let Some((ptr_off, _, _, _)) = self.vec_field_offsets(ret_ty)?
+        {
+            let lay = self.lay(ret_ty)?;
+            let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+            let zero8 = self.b.iconst(Type::I8, 0);
+            let sz = self.b.iconst(Type::I64, lay.size as u128);
+            self.b.memset(slot, zero8, sz);
+            let dangle = self.b.iconst(Type::Ptr, 1);
+            self.b.store(MemFlags::aligned(8), dangle, slot, ptr_off as i32);
+            let buf_ref = self.world.tys.reference(ret_ty, true);
+            self.emit_consume_iter(values[0], item_ty, expr, |this, item| {
+                this.try_lower_std_fs_path_env_method(
+                    "push",
+                    &[(V::Scalar(slot), buf_ref), (item, item_ty)],
+                    buf_ref,
+                    ret_ty,
+                    Tys::UNIT,
+                    expr,
+                )?
+                .ok_or(Error::Unsupported("PathBuf::push", expr))?;
+                Ok(())
+            })?;
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+        if name == "collect"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
             && matches!(
                 self.world.path_small(self.world.tys.a(ret_ty)).as_str(),
                 "alloc::collections::binary_heap::BinaryHeap" | "alloc::collections::BinaryHeap"
@@ -11244,9 +11407,9 @@ impl<'a> Lower<'a> {
                         let is_empty = self.b.icmp(IntCC::Eq, final_len, zero);
                         let free_bb = self.b.create_block();
                         let realloc_bb = self.b.create_block();
-                        self.b.brif(is_empty, free_bb, &[], realloc_bb, &[]);
                         let es = self.b.iconst(Type::I64, elem_lay.size as u128);
                         let al = self.b.iconst(Type::I64, elem_lay.align.max(1) as u128);
+                        self.b.brif(is_empty, free_bb, &[], realloc_bb, &[]);
                         self.b.switch_to_block(free_bb);
                         let old_bytes_f = self.b.binary(BinaryOp::Imul, final_cap, es);
                         let dealloc_fn = self.alloc_import("__rust_dealloc").expect("checked");

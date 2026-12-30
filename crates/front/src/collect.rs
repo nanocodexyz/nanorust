@@ -5167,6 +5167,22 @@ fn is_nonzero_wrapper(world: &mut World, items: &Items, module: u32, src: &Src, 
     )
 }
 
+fn nonzero_new_owner(world: &mut World, items: &Items, module: u32, src: &Src, path: u32) -> bool {
+    let segs = segments(src, path);
+    if segs.len() >= 2 {
+        return is_nonzero_wrapper(world, items, module, src, &segs[..segs.len() - 1]);
+    }
+    let kids = src.children(path);
+    if kids.len() >= 2
+        && src.kind(kids[0]) == N::TyPath
+        && let Some(&qpath) = src.children(kids[0]).first()
+    {
+        let qsegs = segments(src, qpath);
+        return !qsegs.is_empty() && is_nonzero_wrapper(world, items, module, src, &qsegs);
+    }
+    false
+}
+
 fn resolve_const_path_def(world: &mut World, items: &Items, module: u32, self_ty: Ty, src: &Src, path: u32, types_ns: bool) -> Option<u32> {
     let path_kids = src.children(path);
     if path_kids.len() >= 2 && src.kind(path_kids[0]).category() == nanorust_syntax::Category::Ty {
@@ -7993,6 +8009,21 @@ fn ctfe_expr_with_output(
                     }
                 }
                 return Some(CtfeCtrl::Val(inner));
+            }
+            if kids.len() == 2
+                && !segs.is_empty()
+                && seg_name(&src, segs[segs.len() - 1]) == "new"
+                && nonzero_new_owner(world, items, module, &src, path)
+            {
+                let ConstVal::Int(value) = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)? else {
+                    return None;
+                };
+                let (some_def, none_def) = (world.prelude_def("Some", false)?, world.prelude_def("None", false)?);
+                return Some(CtfeCtrl::Val(if value == 0 {
+                    ConstVal::Struct(none_def, Vec::new())
+                } else {
+                    ConstVal::Struct(some_def, vec![ConstVal::Int(value)])
+                }));
             }
             if segs.len() >= 2 && kids.len() == 2 {
                 let method = seg_name(&src, segs[segs.len() - 1]);

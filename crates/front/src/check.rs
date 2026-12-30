@@ -2613,7 +2613,11 @@ impl<'a> Cx<'a> {
             let raw_ty = self.t.ty[index];
             if !raw_ty.is_none() {
                 let ty = if self.world.tys.has_infer(raw_ty) {
-                    let z = self.zonk(raw_ty);
+                    let mut z = self.zonk(raw_ty);
+                    if self.has_unresolved(z) {
+                        self.refine_trait_path_args(self.t.base + index as u32)?;
+                        z = self.zonk(raw_ty);
+                    }
                     if self.has_unresolved(z) {
                         return unsupported("type annotations needed", self.t.base + index as u32);
                     }
@@ -12623,7 +12627,9 @@ impl<'a> Cx<'a> {
                         self.set_res(expr, Res::Combinator(tag));
                         return Ok(Some(h));
                     }
-                    if self.world.tys.kind(h).is_infer() {
+                    if self.world.tys.kind(h).is_infer()
+                        || (self.world.tys.kind(h) == K::Adt && self.is_ext(self.world.tys.a(h)) && self.has_unresolved(item))
+                    {
                         self.t.iter_chains.insert(expr, chain);
                         self.deferred_collects.push((expr, item, h));
                         return Ok(Some(h));
@@ -15667,6 +15673,30 @@ impl<'a> Cx<'a> {
         }
     }
 
+    fn refine_trait_path_args(&mut self, node: u32) -> R<()> {
+        let Res::Def(def) = self.t.res(node) else {
+            return Ok(());
+        };
+        let trait_def = self.world.def_parent[def as usize];
+        if trait_def == NONE || self.world.kind(trait_def) != DefKind::Trait {
+            return Ok(());
+        }
+        let args = self.t.args(node);
+        if args.is_none() {
+            return Ok(());
+        }
+        let count = self.world.def_params[trait_def as usize] as usize;
+        let raw: Vec<Ty> = self.world.tys.args_of(args).to_vec();
+        if count < 2 || raw.len() < count {
+            return Ok(());
+        }
+        let resolved: Vec<Ty> = raw[..count].iter().map(|&arg| self.resolve_vars(arg)).collect();
+        if resolved.iter().any(|&arg| self.has_unresolved(arg)) {
+            self.unify_unique_trait_impl(trait_def, &resolved)?;
+        }
+        Ok(())
+    }
+
     fn unify_unique_trait_impl(&mut self, trait_def: u32, args: &[Ty]) -> R<()> {
         self.unify_trait_args(trait_def, args, false)
     }
@@ -15692,7 +15722,7 @@ impl<'a> Cx<'a> {
             self.bound_args_match(trait_def, &prefix, &resolved);
             return Ok(());
         }
-        if self.world.tys.kind(self_ty) == K::Param && resolved.len() > 1 {
+        if matches!(self.world.tys.kind(self_ty), K::Param | K::Alias) && resolved.len() > 1 {
             let mut unique = None;
             for (bound, prefix) in self.param_bounds(self_ty) {
                 if bound != trait_def || prefix.len() != resolved.len() {
