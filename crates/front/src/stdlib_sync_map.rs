@@ -150,6 +150,7 @@ impl<'a> Lower<'a> {
                     | "std::process::ChildStdin"
                     | "std::process::ChildStdout"
                     | "std::process::ChildStderr"
+                    | "std::sys::process::unix::pidfd::PidFd"
             )
     }
 
@@ -397,6 +398,188 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn ensure_struct_owned_fd_niches(&mut self, ty: Ty, depth: u32) -> R<()> {
+        if depth > 4 || self.world.tys.kind(ty) != K::Adt {
+            return Ok(());
+        }
+        let adt = self.world.tys.a(ty);
+        if !self.world.load_adt(adt) {
+            return Ok(());
+        }
+        let args = self.world.tys.args_small(ty);
+        let n = self.world.def_fields[adt as usize].len();
+        let mut any_fixed = false;
+        for i in 0..n {
+            let raw_fty = self.world.def_fields[adt as usize][i].ty;
+            let fty = if args.is_empty() {
+                raw_fty
+            } else {
+                self.world.subst_ty(raw_fty, &args)
+            };
+            if self.world.tys.kind(fty) == K::Adt && self.is_owned_fd_option(fty) {
+                let lay_id = crate::layout::layout(self.world, fty)?;
+                if self.world.layouts[lay_id as usize].size != 4 {
+                    self.ensure_owned_fd_option_niche(fty)?;
+                    if self.world.layouts[lay_id as usize].size == 4 {
+                        any_fixed = true;
+                    }
+                }
+            } else if self.world.tys.kind(fty) == K::Adt {
+                let before = self.world.layouts.len();
+                self.ensure_struct_owned_fd_niches(fty, depth + 1)?;
+                if self.world.layouts.len() != before {
+                    any_fixed = true;
+                }
+            }
+        }
+        if any_fixed && let Some(id) = self.world.layout_id(ty) {
+            let _ = id;
+            self.world.set_layout_id(ty, NONE);
+        }
+        Ok(())
+    }
+
+    fn ensure_child_process_layout(&mut self, child_ty: Ty) -> R<()> {
+        if self.world.tys.kind(child_ty) != K::Adt {
+            return Ok(());
+        }
+        let child_adt = self.world.tys.a(child_ty);
+        if !self.world.load_adt(child_adt) {
+            return Ok(());
+        }
+        let child_fields = &self.world.def_fields[child_adt as usize];
+        if child_fields.len() != 4 {
+            return Ok(());
+        }
+        let handle_raw = child_fields[0].ty;
+        let args = self.world.tys.args_small(child_ty);
+        let handle_ty = if args.is_empty() {
+            handle_raw
+        } else {
+            self.world.subst_ty(handle_raw, &args)
+        };
+        if self.world.tys.kind(handle_ty) != K::Adt {
+            return Ok(());
+        }
+        let proc_adt = self.world.tys.a(handle_ty);
+        if !self.world.load_adt(proc_adt) {
+            return Ok(());
+        }
+        for i in 1..4 {
+            let raw_fty = self.world.def_fields[child_adt as usize][i].ty;
+            let fty = if args.is_empty() {
+                raw_fty
+            } else {
+                self.world.subst_ty(raw_fty, &args)
+            };
+            self.ensure_owned_fd_option_niche(fty)?;
+        }
+        let pargs = self.world.tys.args_small(handle_ty);
+        let proc_n = self.world.def_fields[proc_adt as usize].len();
+        let proc_raw_ftys: Vec<Ty> = (0..proc_n).map(|i| self.world.def_fields[proc_adt as usize][i].ty).collect();
+        let proc_ftys: Vec<Ty> = proc_raw_ftys
+            .iter()
+            .map(|&raw| if pargs.is_empty() { raw } else { self.world.subst_ty(raw, &pargs) })
+            .collect();
+        for &fty in &proc_ftys {
+            if self.is_owned_fd_option(fty) {
+                self.ensure_owned_fd_option_niche(fty)?;
+            }
+        }
+        let mut proc_field_lids = Vec::new();
+        for &fty in &proc_ftys {
+            proc_field_lids.push(crate::layout::layout(self.world, fty)?);
+        }
+        {
+            let mut off = 0u64;
+            let mut align = 1u32;
+            let mut offsets = vec![0u64; proc_field_lids.len()];
+            for (i, &lid) in proc_field_lids.iter().enumerate() {
+                let fl = &self.world.layouts[lid as usize];
+                let fa = fl.align;
+                off = (off + fa as u64 - 1) & !(fa as u64 - 1);
+                offsets[i] = off;
+                off += fl.size;
+                if fa > align {
+                    align = fa;
+                }
+            }
+            let size = (off + align as u64 - 1) & !(align as u64 - 1);
+            let proc_lid = crate::layout::layout(self.world, handle_ty)?;
+            let old = &self.world.layouts[proc_lid as usize];
+            if old.size != size {
+                let fixed = Layout {
+                    size,
+                    align,
+                    repr: Repr::Memory,
+                    offsets,
+                    variant: old.variant,
+                    tag: old.tag,
+                    variants: old.variants.clone(),
+                    flags: old.flags,
+                };
+                self.world.layouts[proc_lid as usize] = std::sync::Arc::new(fixed);
+            }
+        }
+        let proc_lid = crate::layout::layout(self.world, handle_ty)?;
+        let _ = proc_lid;
+        let mut child_field_lids = Vec::new();
+        child_field_lids.push(proc_lid);
+        for i in 1..4 {
+            let raw_fty = self.world.def_fields[child_adt as usize][i].ty;
+            let fty = if args.is_empty() {
+                raw_fty
+            } else {
+                self.world.subst_ty(raw_fty, &args)
+            };
+            child_field_lids.push(crate::layout::layout(self.world, fty)?);
+        }
+        {
+            let mut off = 0u64;
+            let mut align = 1u32;
+            let mut offsets = vec![0u64; 4];
+            for (i, &lid) in child_field_lids.iter().enumerate() {
+                let fl = &self.world.layouts[lid as usize];
+                let fa = fl.align;
+                off = (off + fa as u64 - 1) & !(fa as u64 - 1);
+                offsets[i] = off;
+                off += fl.size;
+                if fa > align {
+                    align = fa;
+                }
+            }
+            let size = (off + align as u64 - 1) & !(align as u64 - 1);
+            let child_lid = crate::layout::layout(self.world, child_ty)?;
+            let old = &self.world.layouts[child_lid as usize];
+            if old.size != size {
+                let fixed = Layout {
+                    size,
+                    align,
+                    repr: Repr::Memory,
+                    offsets,
+                    variant: old.variant,
+                    tag: old.tag,
+                    variants: old.variants.clone(),
+                    flags: old.flags,
+                };
+                self.world.layouts[child_lid as usize] = std::sync::Arc::new(fixed);
+            }
+        }
+        Ok(())
+    }
+
+    fn is_owned_fd_option(&self, ty: Ty) -> bool {
+        if self.world.tys.kind(ty) != K::Adt {
+            return false;
+        }
+        let def = self.world.tys.a(ty);
+        let args = self.world.tys.args_of(ty);
+        if args.len() != 1 {
+            return false;
+        }
+        self.world.name(def) == "Option" && self.is_owned_fd_type(args[0])
+    }
+
     pub(super) fn field_offset_by_name(&mut self, ty: Ty, field_name: &str) -> R<Option<(u64, Ty)>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
@@ -406,6 +589,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         self.ensure_sysroot_socket_layout(ty)?;
+        self.ensure_struct_owned_fd_niches(ty, 0)?;
         let (lay, ftys) = self.field_layout(ty, NONE)?;
         let Some(idx) = self.world.def_fields[adt as usize]
             .iter()
@@ -21760,6 +21944,14 @@ impl<'a> Lower<'a> {
                     return Ok(Some(values[0].0));
                 }
             }
+        }
+        if name == "spawn"
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+            && self.world.tys.args_of(ret_ty).len() == 2
+        {
+            let child_ty = self.world.tys.arg(ret_ty, 0);
+            self.ensure_child_process_layout(child_ty)?;
         }
         let _ = ret_ty;
         Ok(None)
