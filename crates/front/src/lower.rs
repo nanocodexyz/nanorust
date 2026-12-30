@@ -21484,7 +21484,90 @@ impl<'a> Lower<'a> {
         if sk == K::Ref && matches!(self.lay(inner_ty)?.repr, Repr::Scalar(_)) {
             return self.fmt_shared_debug_thunk_fn(inner_ty, node);
         }
+        if self.rwlock_offsets(inner_ty)?.is_some() {
+            return self.fmt_debug_lowered_thunk_fn(inner_ty, node);
+        }
         self.fmt_debug_leaf_thunk_fn(inner_ty, node)
+    }
+
+    fn fmt_debug_lowered_thunk_fn(&mut self, inner_ty: Ty, node: u32) -> R<Option<FuncId>> {
+        let Some(fmt_def) = self.world.path_def("core::fmt::Formatter") else {
+            return Ok(None);
+        };
+        let fmt_g: Vec<Ty> = self
+            .world
+            .param_kinds(fmt_def)
+            .map(|ks| {
+                ks.iter()
+                    .filter(|&&k| k == nanorust_export::schema::PARAM_LIFETIME)
+                    .map(|_| Tys::REGION)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fmt_inner = self.world.tys.adt(fmt_def, &fmt_g);
+        let fmt_ty = self.world.tys.reference(fmt_inner, true);
+        let Some(err_def) = self.world.path_def("core::fmt::Error") else {
+            return Ok(None);
+        };
+        let err_ty = self.world.tys.adt(err_def, &[]);
+        let Some(res_def) = self.world.prelude_def("Result", true) else {
+            return Ok(None);
+        };
+        let ret_ty = self.world.tys.adt(res_def, &[Tys::UNIT, err_ty]);
+        let ret_ir = match self.lay(ret_ty)?.repr {
+            Repr::Scalar(t) => ir_scalar(t),
+            _ => return Ok(None),
+        };
+        let tsig = Signature::new(&[Type::Ptr, Type::Ptr], &[ret_ir]);
+        let name = format!("__front_fmt_dbg_lowered_{:016x}", self.stable_ty_hash(inner_ty));
+        let thunk_id = self
+            .ctx
+            .get_or_declare_func(self.module, &name, tsig.clone(), Linkage::Local, Visibility::Default);
+        if self.module.func(thunk_id).body.is_some() {
+            return Ok(Some(thunk_id));
+        }
+        let mut new_scopes = ScopeArena {
+            items: Vec::new(),
+            marks: Vec::new(),
+            epoch: 0,
+        };
+        new_scopes.push_empty();
+        let saved_b = std::mem::replace(&mut self.b, FunctionBuilder::new(&tsig));
+        let saved_scopes = std::mem::replace(&mut self.scopes, new_scopes);
+        let saved_temps = std::mem::take(&mut self.temps);
+        let saved_chain = std::mem::take(&mut self.chain_cache);
+        let saved_pad = std::mem::take(&mut self.pad_cache);
+        let saved_resume = self.resume_chain.take();
+        let saved_cached = std::mem::take(&mut self.cached_scope_pad);
+        let saved_async = self.async_cx.take();
+        let entry = self.b.entry_block();
+        let ps = self.b.block_params(entry).to_vec();
+        let recv_ty = self.world.tys.reference(inner_ty, false);
+        let lowered = self.try_lower_debug_fmt((V::Scalar(ps[0]), recv_ty), (V::Scalar(ps[1]), fmt_ty), ret_ty, 0, node);
+        let built = match lowered {
+            Ok(Some(v)) => match self.scalar(v, ret_ty) {
+                Ok(rv) => {
+                    self.b.ret(&[rv]);
+                    Ok(true)
+                }
+                Err(e) => Err(e),
+            },
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        let finished_b = std::mem::replace(&mut self.b, saved_b);
+        self.scopes = saved_scopes;
+        self.temps = saved_temps;
+        self.chain_cache = saved_chain;
+        self.pad_cache = saved_pad;
+        self.resume_chain = saved_resume;
+        self.cached_scope_pad = saved_cached;
+        self.async_cx = saved_async;
+        if !built? {
+            return Ok(None);
+        }
+        self.module.funcs[thunk_id].body = Some(finished_b.finish());
+        Ok(Some(thunk_id))
     }
 
     fn fmt_debug_leaf_thunk_fn(&mut self, inner_ty: Ty, node: u32) -> R<Option<FuncId>> {
@@ -22744,6 +22827,108 @@ impl<'a> Lower<'a> {
         Ok(Some(abi))
     }
 
+    fn local_impl_binds(&mut self, imp: u32, mut binds: Vec<Ty>) -> Option<Vec<Ty>> {
+        let count = self.world.def_params[imp as usize] as usize;
+        if binds.len() > count {
+            return None;
+        }
+        binds.resize(count, Ty::NONE);
+        if let Some(kinds) = self.world.def_param_kinds.get(&imp) {
+            for (bind, &kind) in binds.iter_mut().zip(kinds) {
+                if bind.is_none() && kind == nanorust_export::schema::PARAM_LIFETIME {
+                    *bind = Tys::REGION;
+                }
+            }
+        }
+        binds.iter().all(|b| !b.is_none()).then_some(binds)
+    }
+
+    fn local_impl_bounds_hold(&mut self, imp: u32, binds: &[Ty], depth: u8) -> bool {
+        let Some(bounds) = self.world.bounds.get(&imp).cloned() else {
+            return true;
+        };
+        for (subject, trait_def, _) in bounds {
+            if self.world.kind(trait_def) != DefKind::Trait || self.world.ext.def_src.contains_key(&trait_def) {
+                continue;
+            }
+            let concrete = self.world.subst_ty(subject, binds);
+            let concrete = self.world.normalize_deep(concrete);
+            if concrete.is_none() || self.world.tys.has_param(concrete) {
+                continue;
+            }
+            if !self.local_trait_implemented(trait_def, concrete, depth) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn local_trait_implemented(&mut self, trait_def: u32, ty: Ty, depth: u8) -> bool {
+        if depth >= 4 {
+            return true;
+        }
+        let impls = self.world.trait_impls_for_owned(trait_def, ty);
+        for &imp in impls.iter() {
+            let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
+                continue;
+            };
+            let mut binds = Vec::new();
+            if !self.world.match_ty(impl_self, ty, &mut binds) {
+                continue;
+            }
+            let Some(binds) = self.local_impl_binds(imp, binds) else {
+                return true;
+            };
+            if self.local_impl_bounds_hold(imp, &binds, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn resolve_trait_call_by_bounds(&mut self, method: u32, args: &[Ty]) -> Option<(u32, Vec<Ty>)> {
+        let trait_def = self.world.def_parent[method as usize];
+        let trait_count = self.world.def_params[trait_def as usize] as usize;
+        if args.len() < trait_count || trait_count == 0 {
+            return None;
+        }
+        let (trait_args, own) = args.split_at(trait_count);
+        let sym = self.world.def_name[method as usize];
+        let impls = self.world.trait_impls_for_owned(trait_def, trait_args[0]);
+        let mut found: Vec<(u32, Vec<Ty>)> = Vec::new();
+        for &imp in impls.iter() {
+            let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
+                continue;
+            };
+            let mut binds = Vec::new();
+            if !self.world.match_ty(impl_self, trait_args[0], &mut binds) {
+                continue;
+            }
+            let impl_args = self.world.impl_trait.get(&imp).map(|(_, a)| a.clone()).unwrap_or_default();
+            if impl_args.len() + 1 != trait_args.len()
+                || !impl_args
+                    .iter()
+                    .zip(&trait_args[1..])
+                    .all(|(&pattern, &arg)| self.world.match_ty(pattern, arg, &mut binds))
+            {
+                continue;
+            }
+            let Some(binds) = self.local_impl_binds(imp, binds) else {
+                continue;
+            };
+            let Some(&item) = self.world.impl_items.get(&(imp, sym)) else {
+                continue;
+            };
+            if !self.local_impl_bounds_hold(imp, &binds, 0) {
+                continue;
+            }
+            let mut all = binds;
+            all.extend_from_slice(own);
+            found.push((item, all));
+        }
+        if found.len() == 1 { found.pop() } else { None }
+    }
+
     fn abi_for(&mut self, def: u32, args: Ty, node: u32) -> R<std::sync::Arc<FnAbi>> {
         let orig_def = def;
         let orig_args = if args.is_none() { Tys::UNIT } else { args };
@@ -22780,7 +22965,11 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
-            if let Some((rdef, rlist)) = self.world.resolve_trait_call(orig_def, &orig_list) {
+            let resolved = match self.world.resolve_trait_call(orig_def, &orig_list) {
+                Some(r) => Some(r),
+                None => self.resolve_trait_call_by_bounds(orig_def, &orig_list),
+            };
+            if let Some((rdef, rlist)) = resolved {
                 let rlist: Vec<Ty> = rlist.into_iter().map(|t| self.world.normalize_deep(t)).collect();
                 let rargs = self.world.tys.tuple(&rlist);
                 (rdef, rlist, rargs)

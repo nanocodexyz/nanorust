@@ -3793,10 +3793,12 @@ impl<'a> Lower<'a> {
         } else if sk == K::Adt {
             let adt = self.world.tys.a(inner_ty);
             let p = self.world.path_small(adt);
-            if (self.world.prelude_def("Option", true) == Some(adt) || self.is_std_range(inner_ty))
+            if (self.world.prelude_def("Option", true) == Some(adt) || self.is_std_range(inner_ty) || self.is_range_inclusive_ty(inner_ty))
                 && self.world.tys.args_of(inner_ty).len() == 1
             {
                 !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
+            } else if p == "std::sync::poison::rwlock::RwLock" && self.rwlock_offsets(inner_ty)?.is_some() {
+                true
             } else if self.world.prelude_def("Result", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 2 {
                 !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
                     && !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 1)), K::Slice | K::Str | K::Dyn)
@@ -3871,7 +3873,7 @@ impl<'a> Lower<'a> {
             let abi = self.abi_for(display, args, node)?;
             return Ok(Some(abi.func));
         }
-        if self.is_str_escape_display(inner_ty) {
+        if self.is_str_escape_display(inner_ty) || self.char_escape_debug_layout_ok(inner_ty)? {
             return self.fmt_thunk_fn(inner_ty, Some(display), node);
         }
         if let Some(ra) = self.rc_arc_layout(inner_ty)?
@@ -3962,6 +3964,8 @@ impl<'a> Lower<'a> {
             let res = if let Some(method) = display {
                 if self.is_str_escape_display(inner_ty) {
                     self.emit_escape_str_display_fmt(recv, fmt, ret_ty, node)
+                } else if self.char_escape_debug_layout_ok(inner_ty)? {
+                    self.try_lower_char_escape_debug_display(recv, fmt, ret_ty, node)
                 } else if self.world.tys.kind(inner_ty) == K::Adt
                     && self.world.path_small(self.world.tys.a(inner_ty)) == "alloc::borrow::Cow"
                 {
@@ -3993,7 +3997,7 @@ impl<'a> Lower<'a> {
             } else if self.world.tys.kind(inner_ty).is_int() {
                 self.debug_integer(recv, fmt, ret_ty, node).map(Some)
             } else {
-                self.try_lower_debug_fmt(recv, fmt, ret_ty, 0, node)
+                self.try_lower_debug_fmt_extra(recv, fmt, ret_ty, node)
             };
             let built = match res {
                 Ok(Some(v)) => match self.scalar(v, ret_ty) {

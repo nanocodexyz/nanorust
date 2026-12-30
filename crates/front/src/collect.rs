@@ -1201,7 +1201,8 @@ fn collect_in(
                     collect_lang_attr(world, &src, node, def, items.cfg_for(file));
                 }
                 items.pending.push((def, file));
-                if kind == N::ItemStatic && maybe_collect_lazylock_init(world, items, def, module, file, node).is_none() {
+                let lazy_init = kind == N::ItemStatic && maybe_collect_lazylock_init(world, items, def, module, file, node).is_some();
+                if !lazy_init {
                     collect_static_callbacks(world, items, def, file, node);
                 }
                 for local in collect_initializer_items(world, items, file, node, module, def) {
@@ -3697,7 +3698,9 @@ fn static_closure_field(world: &mut World, items: &Items, file: u32, node: u32, 
 
 fn static_callback(world: &mut World, items: &Items, file: u32, node: u32, callee: u32, index: usize) -> Option<ConstVal> {
     let def = *items.const_fn_items.get(&(file, node))?;
-    let callee_file = *items.def_file.get(&callee)?;
+    let Some(&callee_file) = items.def_file.get(&callee) else {
+        return static_ext_callback(world, def, callee, index);
+    };
     let src = items.files[callee_file as usize].src();
     let callee_node = world.def_node[callee as usize];
     let param = src
@@ -3721,6 +3724,39 @@ fn static_callback(world: &mut World, items: &Items, file: u32, node: u32, calle
     }
     world.def_ty[def as usize] = ty;
     Some(ConstVal::Struct(def, Vec::new()))
+}
+
+fn static_ext_callback(world: &mut World, def: u32, callee: u32, index: usize) -> Option<ConstVal> {
+    let sig = world.ext_def_ty(callee);
+    if sig.is_none() || world.tys.kind(sig) != K::FnPtr {
+        return None;
+    }
+    let ty = *world.tys.args_of(sig).get(index)?;
+    if world.tys.kind(ty) != K::FnPtr || world.tys.has_param(ty) {
+        return None;
+    }
+    world.def_ty[def as usize] = ty;
+    Some(ConstVal::Struct(def, Vec::new()))
+}
+
+fn ext_wake_ctor(world: &mut World, def: u32, args: &[ConstVal]) -> Option<ConstVal> {
+    if world.kind(def) != DefKind::AssocFn || world.name(def) != "new" {
+        return None;
+    }
+    let sig = world.ext_def_ty(def);
+    if sig.is_none() || world.tys.kind(sig) != K::FnPtr {
+        return None;
+    }
+    let ret = *world.tys.args_of(sig).last()?;
+    if world.tys.kind(ret) != K::Adt {
+        return None;
+    }
+    let adt = world.tys.a(ret);
+    if !world.path_eq(adt, "core::task::wake::RawWaker") && !world.path_eq(adt, "core::task::wake::RawWakerVTable") {
+        return None;
+    }
+    world.load_adt(adt);
+    (world.def_fields[adt as usize].len() == args.len()).then(|| ConstVal::Struct(adt, args.to_vec()))
 }
 
 fn lazy_initializer_path(world: &mut World, items: &Items, module: u32, src: &Src, path: u32, inner: Ty) -> Option<u32> {
@@ -4129,11 +4165,10 @@ fn inline_static_reads(world: &mut World, items: &Items, current: u32, val: Cons
             count,
         )),
         ConstVal::StaticRef(sdef) => {
-            let ty = world.def_ty[sdef as usize];
             let Some(&file) = items.def_file.get(&sdef) else {
                 return Some(ConstVal::StaticRef(sdef));
             };
-            if sdef == current || ty.is_none() || !matches!(world.tys.kind(ty), K::Ref | K::FnPtr) {
+            if sdef == current || !static_holds_pointer(world, items, sdef, file) {
                 return Some(ConstVal::StaticRef(sdef));
             }
             if !world.const_values.contains_key(&sdef) {
@@ -4143,6 +4178,18 @@ fn inline_static_reads(world: &mut World, items: &Items, current: u32, val: Cons
         }
         other => Some(other),
     }
+}
+
+fn static_holds_pointer(world: &World, items: &Items, sdef: u32, file: u32) -> bool {
+    let ty = world.def_ty[sdef as usize];
+    if !ty.is_none() {
+        return matches!(world.tys.kind(ty), K::Ref | K::FnPtr);
+    }
+    let src = items.files[file as usize].src();
+    src.children(world.def_node[sdef as usize])
+        .into_iter()
+        .find(|child| src.kind(*child).category() == nanorust_syntax::Category::Ty)
+        .is_some_and(|ty_node| matches!(src.kind(ty_node), N::TyRef | N::TyFnPtr))
 }
 
 fn promotable_adt_ty(world: &mut World, def: u32) -> Option<Ty> {
@@ -5080,6 +5127,11 @@ pub fn eval_const_with_self(
                     } else {
                         eval_const_with_self(world, items, file, module, self_ty, arg, depth + 1)?
                     });
+                }
+                if !items.def_file.contains_key(&def)
+                    && let Some(val) = ext_wake_ctor(world, def, &args)
+                {
+                    return Some(val);
                 }
                 let mut budget = CTFE_STEPS_MAX;
                 if world.kind(def) == DefKind::AssocFn {
@@ -8914,6 +8966,7 @@ fn bridge_ext_mod(
     file: u32,
     root: u32,
     module: u32,
+    inline_mods: &[String],
     dep_files: &mut std::collections::BTreeMap<std::path::PathBuf, SourceFile>,
     pending_impls: &mut Vec<(u32, u32, u32)>,
     pending_consts: &mut Vec<(u32, u32, u32, u32)>,
@@ -9064,12 +9117,15 @@ fn bridge_ext_mod(
             })
         };
         if has_inline {
+            let mut nested = inline_mods.to_vec();
+            nested.push(name_str.clone());
             bridge_ext_mod(
                 world,
                 items,
                 file,
                 node,
                 sub_mod,
+                &nested,
                 dep_files,
                 pending_impls,
                 pending_consts,
@@ -9079,14 +9135,15 @@ fn bridge_ext_mod(
             let parent_path = std::path::Path::new(&src_path);
             let loaded = parent_path.parent().and_then(|dir| {
                 let stem = parent_path.file_stem()?.to_str()?;
-                let candidates = if matches!(stem, "lib" | "main" | "mod") {
-                    [dir.join(format!("{name_str}.rs")), dir.join(&name_str).join("mod.rs")]
+                let mut base = if matches!(stem, "lib" | "main" | "mod") {
+                    dir.to_path_buf()
                 } else {
-                    [
-                        dir.join(stem).join(format!("{name_str}.rs")),
-                        dir.join(stem).join(&name_str).join("mod.rs"),
-                    ]
+                    dir.join(stem)
                 };
+                for seg in inline_mods {
+                    base = base.join(seg);
+                }
+                let candidates = [base.join(format!("{name_str}.rs")), base.join(&name_str).join("mod.rs")];
                 for cand in candidates {
                     if let Some(sf) = dep_files.remove(&cand) {
                         return Some(sf);
@@ -9106,6 +9163,7 @@ fn bridge_ext_mod(
                     child_file,
                     child_root,
                     sub_mod,
+                    &[],
                     dep_files,
                     pending_impls,
                     pending_consts,
@@ -9142,6 +9200,7 @@ pub fn bridge_ext_crate(
         root_file,
         root_node,
         crate_def,
+        &[],
         &mut dep_files,
         &mut pending_impls,
         &mut pending_consts,

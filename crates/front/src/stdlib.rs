@@ -9323,6 +9323,22 @@ impl<'a> Lower<'a> {
             let sa = self.place_addr(sp, values[0].1, expr)?;
             return self.canonical_owned(sa, ret_ty).map(Some);
         }
+        if name == "from_raw"
+            && path.starts_with("core::task::wake::")
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && (self.world.path_small(self.world.tys.a(ret_ty)) == "core::task::wake::Waker"
+                || self.world.path_small(self.world.tys.a(ret_ty)) == "core::task::wake::LocalWaker")
+            && self.world.tys.kind(values[0].1) == K::Adt
+            && self.world.path_small(self.world.tys.a(values[0].1)) == "core::task::wake::RawWaker"
+            && let Some((rw_off, _)) = self.adt_field_by_name(ret_ty, "waker")?
+        {
+            let lay = self.lay(ret_ty)?;
+            let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+            let dst = self.ptr_add(slot, rw_off);
+            self.store(Place::Mem(dst, None), values[0].0, values[0].1)?;
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
         if name == "from_waker"
             && path.starts_with("core::task::wake::")
             && values.len() == 1
@@ -31171,6 +31187,110 @@ impl<'a> Lower<'a> {
         Ok(V::Scalar(output))
     }
 
+    fn debug_field_value(&mut self, field: (V, Ty), (fmt_val, fmt_ty): (V, Ty), ret_ty: Ty, depth: u8, expr: u32) -> R<V> {
+        let inner_t = self.world.tys.inner(field.1);
+        if self.world.tys.kind(inner_t).is_int() {
+            return self.debug_integer(field, (fmt_val, fmt_ty), ret_ty, expr);
+        }
+        if let Some(v) = self.try_lower_debug_fmt(field, (fmt_val, fmt_ty), ret_ty, depth + 1, expr)? {
+            return Ok(v);
+        }
+        let Some(debug_trait) = self.world.path_def("core::fmt::Debug") else {
+            return unsupported("Debug trait is not available", expr);
+        };
+        let Some(debug_fmt_def) = self.world.trait_method(debug_trait, "fmt") else {
+            return unsupported("Debug::fmt is not available", expr);
+        };
+        let Some((impl_fn, rlist)) = self.world.resolve_trait_call(debug_fmt_def, &[inner_t]) else {
+            return unsupported("Debug impl for the locked value was not found", expr);
+        };
+        let rargs = self.world.tys.tuple(&rlist);
+        let abi = self.abi_for(impl_fn, rargs, expr)?;
+        self.call_args(&abi, &[field, (fmt_val, fmt_ty)], ret_ty)
+    }
+
+    fn debug_rwlock(
+        &mut self,
+        (recv_val, recv_ty): (V, Ty),
+        (fmt_val, fmt_ty): (V, Ty),
+        (ret_ty, err_v): (Ty, u32),
+        (rw, write_str): (&super::stdlib_sync_map::RwLockOffsets, &super::FnAbi),
+        depth: u8,
+        expr: u32,
+    ) -> R<V> {
+        let Repr::Scalar(result_sc) = self.lay(ret_ty)?.repr else {
+            return unsupported("RwLock debug result is not scalar", expr);
+        };
+        let addr = self.scalar(recv_val, recv_ty)?;
+        let join = self.b.create_block();
+        let output = self.b.append_block_param(join, super::ir_scalar(result_sc));
+        let head = self.emit_fmt_write_str(write_str, fmt_val, fmt_ty, "RwLock { data: ", ret_ty)?;
+        let head_sc = self.scalar(head, ret_ty)?;
+        let data_bb = self.b.create_block();
+        if let Some(is_err) = self.variant_test(Place::Imm(head_sc), ret_ty, err_v)? {
+            self.b.brif(is_err, join, &[head_sc], data_bb, &[]);
+        } else {
+            self.b.jump(data_bb, &[]);
+        }
+        self.b.switch_to_block(data_bb);
+        let state_ptr = self.ptr_add(addr, rw.inner_off + rw.state_off);
+        let state = self.b.load(Type::I32, MemFlags::aligned(4), state_ptr, 0);
+        let mask = self.b.iconst(Type::I32, 0x3fff_ffff);
+        let masked = self.b.binary(BinaryOp::Band, state, mask);
+        let locked_state = self.b.iconst(Type::I32, 0x3fff_ffff);
+        let is_locked = self.b.icmp(IntCC::Eq, masked, locked_state);
+        let locked_bb = self.b.create_block();
+        let value_bb = self.b.create_block();
+        let tail_bb = self.b.create_block();
+        let tail_param = self.b.append_block_param(tail_bb, super::ir_scalar(result_sc));
+        self.b.brif(is_locked, locked_bb, &[], value_bb, &[]);
+        self.b.switch_to_block(locked_bb);
+        let locked = self.emit_fmt_write_str(write_str, fmt_val, fmt_ty, "<locked>", ret_ty)?;
+        let locked_sc = self.scalar(locked, ret_ty)?;
+        self.b.jump(tail_bb, &[locked_sc]);
+        self.b.switch_to_block(value_bb);
+        let data_ptr = self.ptr_add(addr, rw.data_off);
+        let data_ref = self.world.tys.reference(rw.data_ty, false);
+        let shown = self.debug_field_value((V::Scalar(data_ptr), data_ref), (fmt_val, fmt_ty), ret_ty, depth, expr)?;
+        let shown_sc = self.scalar(shown, ret_ty)?;
+        self.b.jump(tail_bb, &[shown_sc]);
+        self.b.switch_to_block(tail_bb);
+        let after_data = tail_param;
+        let poison_bb = self.b.create_block();
+        if let Some(is_err) = self.variant_test(Place::Imm(after_data), ret_ty, err_v)? {
+            self.b.brif(is_err, join, &[after_data], poison_bb, &[]);
+        } else {
+            self.b.jump(poison_bb, &[]);
+        }
+        self.b.switch_to_block(poison_bb);
+        let mid = self.emit_fmt_write_str(write_str, fmt_val, fmt_ty, ", poisoned: ", ret_ty)?;
+        let mid_sc = self.scalar(mid, ret_ty)?;
+        let flag_bb = self.b.create_block();
+        if let Some(is_err) = self.variant_test(Place::Imm(mid_sc), ret_ty, err_v)? {
+            self.b.brif(is_err, join, &[mid_sc], flag_bb, &[]);
+        } else {
+            self.b.jump(flag_bb, &[]);
+        }
+        self.b.switch_to_block(flag_bb);
+        let flag_ptr = self.ptr_add(addr, rw.poison_off);
+        let flag = self.b.load(Type::I8, MemFlags::aligned(1), flag_ptr, 0);
+        let zero = self.b.iconst(Type::I8, 0);
+        let is_poisoned = self.b.icmp(IntCC::Ne, flag, zero);
+        let yes_bb = self.b.create_block();
+        let no_bb = self.b.create_block();
+        self.b.brif(is_poisoned, yes_bb, &[], no_bb, &[]);
+        self.b.switch_to_block(yes_bb);
+        let yes = self.emit_fmt_write_str(write_str, fmt_val, fmt_ty, "true, .. }", ret_ty)?;
+        let yes_sc = self.scalar(yes, ret_ty)?;
+        self.b.jump(join, &[yes_sc]);
+        self.b.switch_to_block(no_bb);
+        let no = self.emit_fmt_write_str(write_str, fmt_val, fmt_ty, "false, .. }", ret_ty)?;
+        let no_sc = self.scalar(no, ret_ty)?;
+        self.b.jump(join, &[no_sc]);
+        self.b.switch_to_block(join);
+        Ok(V::Scalar(output))
+    }
+
     pub(super) fn try_lower_debug_fmt(
         &mut self,
         (recv_val, recv_ty): (V, Ty),
@@ -32166,6 +32286,19 @@ impl<'a> Lower<'a> {
             let text = format!("PhantomData<{}>", self.world.ty_name(*target));
             let write_str_abi = self.abi_for(write_str_def, write_str_args, expr)?;
             return self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, &text, ret_ty).map(Some);
+        }
+        if let Some(rw) = self.rwlock_offsets(self_ty)? {
+            let write_str_abi = self.abi_for(write_str_def, write_str_args, expr)?;
+            return self
+                .debug_rwlock(
+                    (recv_val, recv_ty),
+                    (fmt_val, fmt_ty),
+                    (ret_ty, err_v),
+                    (&rw, &write_str_abi),
+                    depth,
+                    expr,
+                )
+                .map(Some);
         }
         if sk == K::Adt
             && matches!(

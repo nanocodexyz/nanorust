@@ -15380,7 +15380,7 @@ impl<'a> Cx<'a> {
                     return Some(args[0]);
                 }
                 "Chars" => return Some(Tys::CHAR),
-                "Bytes" => return Some(Tys::U8),
+                "Bytes" if self.world.path_small(def).contains("str::iter") => return Some(Tys::U8),
                 "Lines" | "Split" | "RSplit" | "SplitWhitespace" | "SplitAsciiWhitespace" => {
                     let p = self.world.path_small(def);
                     if p.contains("str::iter") {
