@@ -2713,10 +2713,19 @@ impl<'a> Lower<'a> {
         }
         let inner = self.world.tys.inner(ty);
         let ik = self.world.tys.kind(inner);
+        if ik.is_ptr() && self.lay(inner)?.size == self.lay(Tys::USIZE)?.size {
+            let p = self.scalar(val, ty)?;
+            let bits = self.read(Place::Mem(p, None), Tys::USIZE)?;
+            return self.emit_hasher_write_int(h_slot, h_ty, bits, Tys::USIZE, expr);
+        }
         if ik.is_int() {
             let p = self.scalar(val, ty)?;
             let iv = self.read(Place::Mem(p, None), inner)?;
             return self.emit_hasher_write_int(h_slot, h_ty, iv, inner, expr);
+        }
+        if let Some(bt) = self.btree_map_layout(inner)? {
+            let map = self.scalar(val, ty)?;
+            return self.emit_btree_hash(map, &bt, h_slot, h_ty, expr);
         }
         if ik == K::Bool {
             let p = self.scalar(val, ty)?;
@@ -2968,8 +2977,14 @@ impl<'a> Lower<'a> {
             inner = self.world.tys.inner(inner);
         }
         let ik = self.world.tys.kind(inner);
+        if ik.is_ptr() {
+            return Ok(self.lay(inner)?.size == self.lay(Tys::USIZE)?.size);
+        }
         if ik.is_int() || matches!(ik, K::Bool | K::Char | K::Str) || self.is_rc_arc_str(inner) {
             return Ok(true);
+        }
+        if let Some(bt) = self.btree_map_layout(inner)? {
+            return Ok(self.can_hash_inner_ty_depth(bt.k_ty, h_ty, depth + 1)? && self.can_hash_inner_ty_depth(bt.v_ty, h_ty, depth + 1)?);
         }
         if ik == K::Slice || ik == K::Array {
             return self.can_hash_inner_ty_depth(self.world.tys.inner(inner), h_ty, depth + 1);

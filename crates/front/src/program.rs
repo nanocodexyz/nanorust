@@ -5348,26 +5348,34 @@ fn collect_async_body_nodes(
     if matches!(
         kind,
         N::ExprCall | N::ExprMethod | N::ExprBinary | N::ExprTuple | N::ExprArray | N::ExprStruct | N::ExprAssign
-    ) {
-        let mut suffix_has_await = false;
-        let mut need_spill = vec![false; children.len()];
-        for idx in (0..children.len()).rev() {
-            if suffix_has_await {
-                let ck = src.kind(children[idx]);
-                if ck.category() == nanorust_syntax::Category::Expr {
-                    need_spill[idx] = true;
+    ) && let Some(last) = children.iter().rposition(|&child| subtree_has_await(src, child))
+    {
+        for &child in &children[..last] {
+            let value = if src.kind(child) == N::FieldInit {
+                let Some(&value) = src.children(child).last() else { continue };
+                value
+            } else if src.kind(child).category() == nanorust_syntax::Category::Expr {
+                child
+            } else {
+                continue;
+            };
+            let mut ty = t.ty(value);
+            if !ty.is_none() {
+                let adj = t.adj(value);
+                if matches!(kind, N::ExprCall | N::ExprMethod) && adj.autoref > 0 {
+                    for _ in 0..adj.derefs {
+                        let Some((inner, _)) = world.deref_target(ty) else {
+                            ty = Ty::NONE;
+                            break;
+                        };
+                        ty = world.normalize_deep(inner);
+                    }
+                    if ty.is_none() {
+                        continue;
+                    }
+                    ty = world.tys.reference(ty, adj.autoref == 2);
                 }
-            }
-            if subtree_has_await(src, children[idx]) {
-                suffix_has_await = true;
-            }
-        }
-        for (idx, &ch) in children.iter().enumerate() {
-            if need_spill[idx] {
-                let cty = t.ty(ch);
-                if !cty.is_none() {
-                    extra_slots.push((ch, cty));
-                }
+                extra_slots.push((value, ty));
             }
         }
     }

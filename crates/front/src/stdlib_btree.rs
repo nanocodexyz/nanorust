@@ -1163,6 +1163,9 @@ impl<'a> Lower<'a> {
         if q_inner == k_ty || (self.world.tys.kind(k_ty).is_ref() && self.world.tys.inner(k_ty) == q_inner) {
             return Ok(true);
         }
+        if q_inner == Tys::STR && self.is_rc_arc_str(k_ty) {
+            return Ok(true);
+        }
         if q_inner == Tys::STR
             && self.world.tys.kind(k_ty) == K::Adt
             && self.world.prelude_def("String", true) == Some(self.world.tys.a(k_ty))
@@ -1230,28 +1233,13 @@ impl<'a> Lower<'a> {
             }
             return Ok(None);
         }
-        if q_inner == Tys::STR
-            && self.world.tys.kind(k_ty) == K::Adt
-            && self.world.prelude_def("String", true) == Some(self.world.tys.a(k_ty))
-            && let Some((ptr_off, _, len_off, _)) = self.vec_field_offsets(k_ty)?
-        {
-            let k_data = self.b.load(Type::Ptr, MemFlags::aligned(8), k_ptr, ptr_off as i32);
-            let k_len = self.b.load(Type::I64, MemFlags::aligned(8), k_ptr, len_off as i32);
+        if q_inner == Tys::STR {
+            let key_ref = self.world.tys.reference(k_ty, false);
             let str_ref = self.world.tys.reference(Tys::STR, false);
-            if let Some(ord_v) = self.try_inline_cmp((V::Pair(k_data, k_len), str_ref), (qv, str_ref), ord_ty, expr)? {
-                return self.scalar(ord_v, ord_ty).map(Some);
-            }
-        }
-        if q_inner == Tys::STR
-            && self.world.tys.kind(k_ty) == K::Adt
-            && self.world.lang_def("owned_box") == Some(self.world.tys.a(k_ty))
-            && self.world.tys.args_of(k_ty).first().copied() == Some(Tys::STR)
-        {
-            let k_data = self.b.load(Type::Ptr, MemFlags::aligned(8), k_ptr, 0);
-            let k_len = self.b.load(Type::I64, MemFlags::aligned(8), k_ptr, 8);
-            let str_ref = self.world.tys.reference(Tys::STR, false);
-            if let Some(ord_v) = self.try_inline_cmp((V::Pair(k_data, k_len), str_ref), (qv, str_ref), ord_ty, expr)? {
-                return self.scalar(ord_v, ord_ty).map(Some);
+            if let Some((data, len)) = self.extract_str_ref_bytes(V::Scalar(k_ptr), key_ref)?
+                && let Some(ord) = self.try_inline_cmp((V::Pair(data, len), str_ref), (qv, str_ref), ord_ty, expr)?
+            {
+                return self.scalar(ord, ord_ty).map(Some);
             }
         }
         if self.world.tys.kind(q_inner) == K::Slice
@@ -1297,6 +1285,45 @@ impl<'a> Lower<'a> {
             return self.scalar(ordering, ord_ty).map(Some);
         }
         Ok(None)
+    }
+
+    pub(super) fn emit_btree_hash(&mut self, map: Value, bt: &BTreeLayout, hasher: Value, hasher_ty: Ty, expr: u32) -> R<bool> {
+        let len_addr = self.ptr_add(map, bt.length_off);
+        let len_ref = self.world.tys.reference(Tys::USIZE, false);
+        if !self.emit_hash_value(V::Scalar(len_addr), len_ref, hasher, hasher_ty, expr)? {
+            return Ok(false);
+        }
+        let len = self.b.load(Type::I64, MemFlags::aligned(8), len_addr, 0);
+        let zero = self.b.iconst(Type::I64, 0);
+        let empty = self.b.icmp(IntCC::Eq, len, zero);
+        let start = self.b.create_block();
+        let body = self.b.create_block();
+        let done = self.b.create_block();
+        let remaining = self.b.append_block_param(body, Type::I64);
+        self.b.brif(empty, done, &[], start, &[]);
+        self.b.switch_to_block(start);
+        let root = self.b.load(Type::Ptr, MemFlags::aligned(8), map, bt.root_node_off as i32);
+        let height = self.b.load(Type::I64, MemFlags::aligned(8), map, bt.root_height_off as i32);
+        let first = self.btree_first_leaf(root, height, bt);
+        let node = self.b.declare_var(Type::Ptr);
+        let idx = self.b.declare_var(Type::I64);
+        self.b.def_var(node, first);
+        self.b.def_var(idx, zero);
+        self.b.jump(body, &[len]);
+        self.b.switch_to_block(body);
+        let (key, val) = self.btree_advance_front(node, idx, bt);
+        for (ptr, ty) in [(key, bt.k_ty), (val, bt.v_ty)] {
+            let reference = self.world.tys.reference(ty, false);
+            if !self.emit_hash_value(V::Scalar(ptr), reference, hasher, hasher_ty, expr)? {
+                return unsupported("BTreeMap element hash", expr);
+            }
+        }
+        let one = self.b.iconst(Type::I64, 1);
+        let next = self.b.binary(BinaryOp::Isub, remaining, one);
+        let more = self.b.icmp(IntCC::Ne, next, zero);
+        self.b.brif(more, body, &[next], done, &[]);
+        self.b.switch_to_block(done);
+        Ok(true)
     }
 
     fn btree_first_leaf(&mut self, root: Value, height: Value, bt: &BTreeLayout) -> Value {

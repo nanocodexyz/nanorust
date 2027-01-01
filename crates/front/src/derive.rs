@@ -90,6 +90,9 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
         let has_zeroize_on_drop = traits.iter().any(|t| t.name == "ZeroizeOnDrop");
         let has_rlp_wrapper = traits.iter().any(|t| t.name == "RlpEncodableWrapper");
         let container_attrs = collect_item_attrs(source, file, cfg, node as u32);
+        let vis = src
+            .first_child_of_kind(node as u32, N::Vis)
+            .map_or("", |v| node_text(source, file, v));
         let mut generated = String::with_capacity(256);
         let mut clap_args_emitted = false;
         let mut clap_subcmd_emitted = false;
@@ -99,7 +102,7 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
             let (fields, detail) = parse_struct_fields_detail(source, file, &src, cfg, node as u32);
             for tr in &traits {
                 match tr.name.as_str() {
-                    "Serialize" => emit_serde_struct_ser(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "Serialize" => emit_serde_struct_ser(&mut generated, &name, &generics, &detail, &container_attrs, vis),
                     "Deserialize" => emit_serde_struct_de(&mut generated, &name, &generics, &detail, &container_attrs),
                     "SerializeDisplay" => emit_serde_with_serialize_display(&mut generated, &name, &generics),
                     "DeserializeFromStr" => emit_serde_with_deserialize_from_str(&mut generated, &name, &generics),
@@ -187,11 +190,8 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
             let variants = parse_enum_variants(source, file, &src, cfg, node as u32);
             for tr in &traits {
                 match tr.name.as_str() {
-                    "Serialize" => emit_serde_enum_ser(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "Serialize" => emit_serde_enum_ser(&mut generated, &name, &generics, &variants, &container_attrs, vis),
                     "Deserialize" => {
-                        let vis = src
-                            .first_child_of_kind(node as u32, N::Vis)
-                            .map_or("", |v| node_text(source, file, v));
                         emit_serde_enum_de(&mut generated, &name, &generics, &variants, &container_attrs, vis);
                     }
                     "SerializeDisplay" => emit_serde_with_serialize_display(&mut generated, &name, &generics),
@@ -2141,7 +2141,9 @@ fn parse_serde_variant(attrs: &[String]) -> SerdeVariant {
     out
 }
 
-fn serde_ser_header(generics: &GenericSpec, sc: &str, name: &str, custom_bound: Option<&str>) -> String {
+fn serde_ser_header(generics: &GenericSpec, ca: &SerdeContainer, name: &str, vis: &str) -> (String, &'static str) {
+    let sc = &ca.crate_path;
+    let custom_bound = ca.bound_ser.as_deref();
     let gen_str = if generics.raw_params.is_empty() {
         String::new()
     } else {
@@ -2173,10 +2175,21 @@ fn serde_ser_header(generics: &GenericSpec, sc: &str, name: &str, custom_bound: 
             preds.push(format!("{tp}: {sc}::Serialize"));
         }
     }
-    if preds.is_empty() {
-        format!("impl{gen_str} {sc}::Serialize for {name}{args_str}")
+    let bounds = if preds.is_empty() {
+        String::new()
     } else {
-        format!("impl{gen_str} {sc}::Serialize for {name}{args_str} where {}", preds.join(", "))
+        format!(" where {}", preds.join(", "))
+    };
+    if ca.remote.as_deref() == Some("Self") {
+        (
+            format!("impl{gen_str} {name}{args_str}{bounds} {{ {vis} fn serialize<__S: {sc}::Serializer>(__remote: &Self"),
+            "__remote",
+        )
+    } else {
+        (
+            format!("impl{gen_str} {sc}::Serialize for {name}{args_str}{bounds} {{ fn serialize<__S: {sc}::Serializer>(&self"),
+            "self",
+        )
     }
 }
 
@@ -2440,16 +2453,23 @@ fn emit_flat_map_serializer_helper(out: &mut String, sc: &str) {
     ));
 }
 
-fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail, container_attrs: &[String]) {
+fn emit_serde_struct_ser(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    detail: &FieldsDetail,
+    container_attrs: &[String],
+    vis: &str,
+) {
     let ca = parse_serde_container(container_attrs);
     let sc = &ca.crate_path;
-    let hdr = serde_ser_header(generics, sc, name, ca.bound_ser.as_deref());
+    let (hdr, object) = serde_ser_header(generics, &ca, name, vis);
     let wire_type_name = ca.rename_ser.as_deref().unwrap_or(clean_ident(name));
     let wire_type_lit = string_literal(wire_type_name);
     let mut body = String::new();
     if let Some(into_ty) = &ca.into_ty {
         body.push_str(&format!(
-            "let __v: {into_ty} = core::convert::Into::into(core::clone::Clone::clone(self)); {sc}::Serialize::serialize(&__v, __serializer)"
+            "let __v: {into_ty} = core::convert::Into::into(core::clone::Clone::clone({object})); {sc}::Serialize::serialize(&__v, __serializer)"
         ));
     } else if ca.transparent {
         match detail {
@@ -2457,9 +2477,9 @@ fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, d
                 if let Some((idx, f)) = fs.iter().enumerate().find(|(_, f)| !parse_serde_field(&f.attrs).skip_ser) {
                     let fa = parse_serde_field(&f.attrs);
                     if let Some(sfn) = fa.ser_with {
-                        body.push_str(&format!("{sfn}(&self.{idx}, __serializer)"));
+                        body.push_str(&format!("{sfn}(&{object}.{idx}, __serializer)"));
                     } else {
-                        body.push_str(&format!("{sc}::Serialize::serialize(&self.{idx}, __serializer)"));
+                        body.push_str(&format!("{sc}::Serialize::serialize(&{object}.{idx}, __serializer)"));
                     }
                 } else {
                     body.push_str("__serializer.serialize_unit()");
@@ -2470,9 +2490,9 @@ fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, d
                     let fname = f.name.as_deref().unwrap_or("_");
                     let fa = parse_serde_field(&f.attrs);
                     if let Some(sfn) = fa.ser_with {
-                        body.push_str(&format!("{sfn}(&self.{fname}, __serializer)"));
+                        body.push_str(&format!("{sfn}(&{object}.{fname}, __serializer)"));
                     } else {
-                        body.push_str(&format!("{sc}::Serialize::serialize(&self.{fname}, __serializer)"));
+                        body.push_str(&format!("{sc}::Serialize::serialize(&{object}.{fname}, __serializer)"));
                     }
                 } else {
                     body.push_str("__serializer.serialize_unit()");
@@ -2499,13 +2519,13 @@ fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, d
                     if let Some(sfn) = &fa.ser_with {
                         let w = emit_ser_with_wrapper(&mut body, *idx, &f.ty, sfn, generics, sc);
                         let expr = if let Some(wn) = w.strip_suffix("_PHANTOM") {
-                            format!("&{wn}(&self.{idx}, core::marker::PhantomData)")
+                            format!("&{wn}(&{object}.{idx}, core::marker::PhantomData)")
                         } else {
-                            format!("&{w}(&self.{idx})")
+                            format!("&{w}(&{object}.{idx})")
                         };
                         body.push_str(&format!("__serializer.serialize_newtype_struct({wire_type_lit}, {expr})"));
                     } else {
-                        body.push_str(&format!("__serializer.serialize_newtype_struct({wire_type_lit}, &self.{idx})"));
+                        body.push_str(&format!("__serializer.serialize_newtype_struct({wire_type_lit}, &{object}.{idx})"));
                     }
                 } else if active.is_empty() {
                     body.push_str(&format!("__serializer.serialize_unit_struct({wire_type_lit})"));
@@ -2518,16 +2538,16 @@ fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, d
                         let val_expr = if let Some(sfn) = &fa.ser_with {
                             let w = emit_ser_with_wrapper(&mut body, *idx, &f.ty, sfn, generics, sc);
                             if let Some(wn) = w.strip_suffix("_PHANTOM") {
-                                format!("&{wn}(&self.{idx}, core::marker::PhantomData)")
+                                format!("&{wn}(&{object}.{idx}, core::marker::PhantomData)")
                             } else {
-                                format!("&{w}(&self.{idx})")
+                                format!("&{w}(&{object}.{idx})")
                             }
                         } else {
-                            format!("&self.{idx}")
+                            format!("&{object}.{idx}")
                         };
                         if let Some(pred) = &fa.skip_ser_if {
                             body.push_str(&format!(
-                                "if !({pred})(&self.{idx}) {{ <__S::SerializeTupleStruct as {sc}::ser::SerializeTupleStruct>::serialize_field(&mut __state, {val_expr})?; }} "
+                                "if !({pred})(&{object}.{idx}) {{ <__S::SerializeTupleStruct as {sc}::ser::SerializeTupleStruct>::serialize_field(&mut __state, {val_expr})?; }} "
                             ));
                         } else {
                             body.push_str(&format!(
@@ -2556,11 +2576,11 @@ fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, d
                         if fa.flatten {
                             if let Some(pred) = &fa.skip_ser_if {
                                 body.push_str(&format!(
-                                    "if !({pred})(&self.{fname}) {{ {sc}::Serialize::serialize(&self.{fname}, __NrFlatSer::<_, __S::Error>(&mut __map, core::marker::PhantomData))?; }} "
+                                    "if !({pred})(&{object}.{fname}) {{ {sc}::Serialize::serialize(&{object}.{fname}, __NrFlatSer::<_, __S::Error>(&mut __map, core::marker::PhantomData))?; }} "
                                 ));
                             } else {
                                 body.push_str(&format!(
-                                    "{sc}::Serialize::serialize(&self.{fname}, __NrFlatSer::<_, __S::Error>(&mut __map, core::marker::PhantomData))?; "
+                                    "{sc}::Serialize::serialize(&{object}.{fname}, __NrFlatSer::<_, __S::Error>(&mut __map, core::marker::PhantomData))?; "
                                 ));
                             }
                         } else {
@@ -2569,16 +2589,16 @@ fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, d
                             let val_expr = if let Some(sfn) = &fa.ser_with {
                                 let w = emit_ser_with_wrapper(&mut body, *idx, &f.ty, sfn, generics, sc);
                                 if let Some(wn) = w.strip_suffix("_PHANTOM") {
-                                    format!("&{wn}(&self.{fname}, core::marker::PhantomData)")
+                                    format!("&{wn}(&{object}.{fname}, core::marker::PhantomData)")
                                 } else {
-                                    format!("&{w}(&self.{fname})")
+                                    format!("&{w}(&{object}.{fname})")
                                 }
                             } else {
-                                format!("&self.{fname}")
+                                format!("&{object}.{fname}")
                             };
                             if let Some(pred) = &fa.skip_ser_if {
                                 body.push_str(&format!(
-                                    "if !({pred})(&self.{fname}) {{ <__S::SerializeMap as {sc}::ser::SerializeMap>::serialize_entry(&mut __map, {wlit}, {val_expr})?; }} "
+                                    "if !({pred})(&{object}.{fname}) {{ <__S::SerializeMap as {sc}::ser::SerializeMap>::serialize_entry(&mut __map, {wlit}, {val_expr})?; }} "
                                 ));
                             } else {
                                 body.push_str(&format!(
@@ -2595,7 +2615,7 @@ fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, d
                         for (_, f, fa) in &parsed {
                             let fname = f.name.as_deref().unwrap_or("_");
                             if let Some(pred) = &fa.skip_ser_if {
-                                body.push_str(&format!("if !({pred})(&self.{fname}) {{ __len += 1; }} "));
+                                body.push_str(&format!("if !({pred})(&{object}.{fname}) {{ __len += 1; }} "));
                             } else {
                                 body.push_str("__len += 1; ");
                             }
@@ -2613,16 +2633,16 @@ fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, d
                         let val_expr = if let Some(sfn) = &fa.ser_with {
                             let w = emit_ser_with_wrapper(&mut body, *idx, &f.ty, sfn, generics, sc);
                             if let Some(wn) = w.strip_suffix("_PHANTOM") {
-                                format!("&{wn}(&self.{fname}, core::marker::PhantomData)")
+                                format!("&{wn}(&{object}.{fname}, core::marker::PhantomData)")
                             } else {
-                                format!("&{w}(&self.{fname})")
+                                format!("&{w}(&{object}.{fname})")
                             }
                         } else {
-                            format!("&self.{fname}")
+                            format!("&{object}.{fname}")
                         };
                         if let Some(pred) = &fa.skip_ser_if {
                             body.push_str(&format!(
-                                "if !({pred})(&self.{fname}) {{ <__S::SerializeStruct as {sc}::ser::SerializeStruct>::serialize_field(&mut __state, {wlit}, {val_expr})?; }} "
+                                "if !({pred})(&{object}.{fname}) {{ <__S::SerializeStruct as {sc}::ser::SerializeStruct>::serialize_field(&mut __state, {wlit}, {val_expr})?; }} "
                             ));
                         } else {
                             body.push_str(&format!(
@@ -2637,25 +2657,32 @@ fn emit_serde_struct_ser(out: &mut String, name: &str, generics: &GenericSpec, d
     }
     let body = qualify_serde_helpers(&body, name);
     out.push_str(&format!(
-        "{hdr} {{ fn serialize<__S: {sc}::Serializer>(&self, __serializer: __S) -> core::result::Result<__S::Ok, __S::Error> {{ use {sc}::ser::SerializeMap as _; use {sc}::ser::SerializeStruct as _; use {sc}::ser::SerializeTupleStruct as _; {body} }} }}\n"
+        "{hdr}, __serializer: __S) -> core::result::Result<__S::Ok, __S::Error> {{ use {sc}::ser::SerializeMap as _; use {sc}::ser::SerializeStruct as _; use {sc}::ser::SerializeTupleStruct as _; {body} }} }}\n"
     ));
 }
 
-fn emit_serde_enum_ser(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+fn emit_serde_enum_ser(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    variants: &[VariantSpec],
+    container_attrs: &[String],
+    vis: &str,
+) {
     let ca = parse_serde_container(container_attrs);
     let sc = &ca.crate_path;
-    let hdr = serde_ser_header(generics, sc, name, ca.bound_ser.as_deref());
+    let (hdr, object) = serde_ser_header(generics, &ca, name, vis);
     let wire_type_name = ca.rename_ser.as_deref().unwrap_or(clean_ident(name));
     let wire_type_lit = string_literal(wire_type_name);
     if let Some(into_ty) = &ca.into_ty {
         out.push_str(&format!(
-            "{hdr} {{ fn serialize<__S: {sc}::Serializer>(&self, __serializer: __S) -> core::result::Result<__S::Ok, __S::Error> {{ let __v: {into_ty} = core::convert::Into::into(core::clone::Clone::clone(self)); {sc}::Serialize::serialize(&__v, __serializer) }} }}\n"
+            "{hdr}, __serializer: __S) -> core::result::Result<__S::Ok, __S::Error> {{ let __v: {into_ty} = core::convert::Into::into(core::clone::Clone::clone({object})); {sc}::Serialize::serialize(&__v, __serializer) }} }}\n"
         ));
         return;
     }
     if variants.is_empty() {
         out.push_str(&format!(
-            "{hdr} {{ fn serialize<__S: {sc}::Serializer>(&self, _serializer: __S) -> core::result::Result<__S::Ok, __S::Error> {{ match *self {{}} }} }}\n"
+            "{hdr}, _serializer: __S) -> core::result::Result<__S::Ok, __S::Error> {{ match *{object} {{}} }} }}\n"
         ));
         return;
     }
@@ -3086,9 +3113,9 @@ fn emit_serde_enum_ser(out: &mut String, name: &str, generics: &GenericSpec, var
             }
         }
     }
-    let body = qualify_serde_helpers(&format!("{preamble} match self {{ {} }}", arms.join(", ")), name);
+    let body = qualify_serde_helpers(&format!("{preamble} match {object} {{ {} }}", arms.join(", ")), name);
     out.push_str(&format!(
-        "{hdr} {{ fn serialize<__S: {sc}::Serializer>(&self, __serializer: __S) -> core::result::Result<__S::Ok, __S::Error> {{ use {sc}::ser::SerializeMap as _; use {sc}::ser::SerializeStruct as _; use {sc}::ser::SerializeStructVariant as _; use {sc}::ser::SerializeTuple as _; use {sc}::ser::SerializeTupleVariant as _; {body} }} }}\n"
+        "{hdr}, __serializer: __S) -> core::result::Result<__S::Ok, __S::Error> {{ use {sc}::ser::SerializeMap as _; use {sc}::ser::SerializeStruct as _; use {sc}::ser::SerializeStructVariant as _; use {sc}::ser::SerializeTuple as _; use {sc}::ser::SerializeTupleVariant as _; {body} }} }}\n"
     ));
 }
 

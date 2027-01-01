@@ -1568,6 +1568,19 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    fn deque_into_iter_field(&mut self, ty: Ty) -> R<Option<(u64, Ty)>> {
+        if self.world.tys.kind(ty) != K::Adt
+            || !self
+                .world
+                .path_eq(self.world.tys.a(ty), "alloc::collections::vec_deque::into_iter::IntoIter")
+        {
+            return Ok(None);
+        }
+        let (layout, fields) = self.field_layout(ty, NONE)?;
+        let [deque] = &*fields else { return Ok(None) };
+        Ok(Some((layout.offsets[0], *deque)))
+    }
+
     pub(super) fn vec_into_iter_offsets(&mut self, ty: Ty) -> R<Option<VecIntoIterOffsets>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
@@ -2050,6 +2063,11 @@ impl<'a> Lower<'a> {
         if let Some(arr) = self.array_into_iter_offsets(ty)? {
             return Ok(Some(arr.elem_ty));
         }
+        if let Some((_, deque)) = self.deque_into_iter_field(ty)?
+            && let Some((_, _, _, _, elem)) = self.vec_deque_field_offsets(deque)?
+        {
+            return Ok(Some(elem));
+        }
         if let Some(vi) = self.vec_into_iter_offsets(ty)? {
             return Ok(Some(vi.elem_ty));
         }
@@ -2158,6 +2176,7 @@ impl<'a> Lower<'a> {
             || self.windows_iter_offsets(ty)?.is_some()
             || is_small_range
             || self.array_into_iter_offsets(ty)?.is_some()
+            || self.deque_into_iter_field(ty)?.is_some()
             || self.vec_into_iter_offsets(ty)?.is_some()
         {
             return Ok(true);
@@ -2202,6 +2221,11 @@ impl<'a> Lower<'a> {
             let e = self.b.load(Type::I64, MemFlags::aligned(8), addr, arr.end_off as i32);
             return Ok(self.b.binary(BinaryOp::Isub, e, s));
         }
+        if let Some((off, deque)) = self.deque_into_iter_field(ty)?
+            && let Some((_, len_off, _, _, _)) = self.vec_deque_field_offsets(deque)?
+        {
+            return Ok(self.b.load(Type::I64, MemFlags::aligned(8), addr, (off + len_off) as i32));
+        }
         if let Some(vi) = self.vec_into_iter_offsets(ty)? {
             let elem_lay = self.lay(vi.elem_ty)?;
             let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, vi.ptr_off as i32);
@@ -2231,6 +2255,7 @@ impl<'a> Lower<'a> {
             || self.range_int_offsets(ty)?.is_some()
             || self.range_inclusive_int_offsets(ty)?.is_some()
             || self.array_into_iter_offsets(ty)?.is_some()
+            || self.deque_into_iter_field(ty)?.is_some()
             || self.vec_into_iter_offsets(ty)?.is_some()
             || self.option_into_iter_offsets(ty)?.is_some()
             || self.owned_deque_iter(ty)?.is_some()
@@ -3787,6 +3812,11 @@ impl<'a> Lower<'a> {
         if src_ty == dst_ty {
             return Ok(Some(val));
         }
+        if let Some((_, deque)) = self.deque_into_iter_field(dst_ty)?
+            && deque == src_ty
+        {
+            return self.construct(dst_ty, NONE, &[val]).map(Some);
+        }
         if self.world.tys.kind(src_ty).is_ref()
             && let Some((_, _, elem_ty, mutable)) = self.slice_iter_offsets(dst_ty)?
         {
@@ -5099,6 +5129,24 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn try_lower_default_std(&mut self, ty: Ty, default_def: u32, expr: u32) -> R<Option<V>> {
+        if self.world.tys.kind(ty) == K::Tuple {
+            let fields = self.world.tys.args_small(ty);
+            let mut values = Vec::with_capacity(fields.len());
+            for &field in fields.iter() {
+                values.push(self.lower_default_value(field, default_def, expr)?);
+                if self.dead() {
+                    return Ok(Some(V::Zst));
+                }
+            }
+            return self.construct(ty, NONE, &values).map(Some);
+        }
+        if self
+            .weak_rc_arc_layout(ty)?
+            .is_some_and(|ra| ra.slice_elem_ty.is_none() && !ra.is_dyn)
+        {
+            let sentinel = self.b.iconst(Type::Ptr, u64::MAX as u128);
+            return Ok(Some(V::Scalar(sentinel)));
+        }
         if self.world.tys.kind(ty).is_ref() {
             let inner = self.world.tys.inner(ty);
             if inner == Tys::STR {
@@ -11375,6 +11423,7 @@ impl<'a> Lower<'a> {
                     | "next_if"
                     | "call_once"
                     | "retain"
+                    | "downcast"
                     | "downcast_ref"
                     | "is"
                     | "type_id"
@@ -15034,6 +15083,7 @@ impl<'a> Lower<'a> {
             && self.world.tys.kind(ret_ty) == K::Tuple
             && self.world.tys.args_of(ret_ty).len() == 2
             && (self.slice_iter_offsets(self.world.tys.inner(recv_ty))?.is_some()
+                || self.deque_into_iter_field(self.world.tys.inner(recv_ty))?.is_some()
                 || self.vec_into_iter_offsets(self.world.tys.inner(recv_ty))?.is_some())
             && let Some(opt_def) = self.world.prelude_def("Option", true)
             && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
@@ -18964,15 +19014,31 @@ impl<'a> Lower<'a> {
             }
         }
 
+        let owned = name == "downcast" && rk == K::Adt && self.world.lang_def("owned_box") == Some(self.world.tys.a(recv_ty));
+        let erased = if owned {
+            Some(self.world.tys.arg(recv_ty, 0))
+        } else if rk.is_ref() && matches!(name.as_str(), "downcast_ref" | "downcast_mut" | "is") {
+            Some(self.world.tys.inner(recv_ty))
+        } else {
+            None
+        };
         if !self.world.exported
             && values.len() == 1
-            && matches!(name.as_str(), "downcast_ref" | "downcast_mut" | "is")
-            && rk.is_ref()
-            && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Dyn
-            && let Some((principal, _)) = self.world.dyn_principal_trait(self.world.tys.a(self.world.tys.inner(recv_ty)))
+            && let Some(erased) = erased
+            && self.world.tys.kind(erased) == K::Dyn
+            && let Some((principal, _)) = self.world.dyn_principal_trait(self.world.tys.a(erased))
             && (self.world.path_eq(principal, "core::any::Any") || self.world.path_eq(principal, "core::error::Error"))
         {
-            let target_ty = if name == "is" {
+            let target_ty = if owned
+                && self.world.tys.kind(ret_ty) == K::Adt
+                && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+                && self.world.tys.arg(ret_ty, 1) == recv_ty
+                && let ok = self.world.tys.arg(ret_ty, 0)
+                && self.world.tys.kind(ok) == K::Adt
+                && self.world.tys.a(ok) == self.world.tys.a(recv_ty)
+            {
+                Some(self.world.tys.arg(ok, 0))
+            } else if name == "is" {
                 let cargs = self.node_args(expr);
                 if cargs.is_none() || self.world.tys.args_of(cargs).is_empty() {
                     None
@@ -19017,8 +19083,11 @@ impl<'a> Lower<'a> {
                     return Ok(Some(V::Scalar(eq)));
                 }
                 let opt_def = self.world.tys.a(ret_ty);
-                if let (Some(some_v), Some(none_v)) = (self.adt_variant_by_name(opt_def, "Some"), self.adt_variant_by_name(opt_def, "None"))
-                {
+                let (success, failure) = if owned { ("Ok", "Err") } else { ("Some", "None") };
+                if let (Some(some_v), Some(none_v)) = (
+                    self.adt_variant_by_name(opt_def, success),
+                    self.adt_variant_by_name(opt_def, failure),
+                ) {
                     let dest = self.dest(ret_ty)?;
                     let some_bb = self.b.create_block();
                     let none_bb = self.b.create_block();
@@ -19031,7 +19100,8 @@ impl<'a> Lower<'a> {
                     }
                     self.b.jump(join, &[]);
                     self.b.switch_to_block(none_bb);
-                    let nv = self.construct(ret_ty, none_v, &[])?;
+                    let payload = if owned { std::slice::from_ref(&values[0].0) } else { &[] };
+                    let nv = self.construct(ret_ty, none_v, payload)?;
                     if let Some(d) = dest {
                         self.store(d, nv, ret_ty)?;
                     }

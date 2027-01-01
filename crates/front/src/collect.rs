@@ -464,6 +464,9 @@ fn body_block(src: &Src, item_node: u32) -> Option<u32> {
         .children(item_node)
         .into_iter()
         .find(|&c| src.kind(c).category() == nanorust_syntax::Category::Expr)?;
+    if src.kind(item_node) == N::ExprClosure {
+        return Some(cur);
+    }
     loop {
         match src.kind(cur) {
             N::Block => return Some(cur),
@@ -665,6 +668,7 @@ fn collect_body_items_nested(
                 nested_statics.push((node, def, name));
                 if let Some(init_fn) = maybe_collect_lazylock_init(world, items, def, enclosing_def, file, node) {
                     collected_defs.push(init_fn);
+                    nested_fns.push((world.def_node[init_fn as usize], init_fn));
                 }
             }
             N::ItemImpl | N::ItemTrait => {
@@ -1281,8 +1285,14 @@ fn collect_in(
                     collect_lang_attr(world, &src, node, def, items.cfg_for(file));
                 }
                 items.pending.push((def, file));
-                let lazy_init = kind == N::ItemStatic && maybe_collect_lazylock_init(world, items, def, module, file, node).is_some();
-                if !lazy_init {
+                if kind == N::ItemStatic
+                    && let Some(init) = maybe_collect_lazylock_init(world, items, def, module, file, node)
+                {
+                    let closure = world.def_node[init as usize];
+                    for local in collect_body_items(world, items, file, closure, module, init) {
+                        item_nodes.push(local);
+                    }
+                } else {
                     for local in collect_static_callbacks(world, items, def, file, node) {
                         item_nodes.push(local);
                     }
@@ -4769,20 +4779,77 @@ fn scoped_const_call(world: &mut World, items: &Items, def: u32, file: u32, expr
     eval_const_fn(world, items, target, args, 1, &mut budget)
 }
 
+pub(crate) fn eval_body_const_call(
+    world: &mut World,
+    items: &Items,
+    file: u32,
+    module: u32,
+    self_ty: Ty,
+    expr: u32,
+    locals: &[(String, ConstVal)],
+) -> Option<ConstVal> {
+    let src = items.files[file as usize].src();
+    if src.kind(expr) != N::ExprCall {
+        return None;
+    }
+    let children = src.children(expr);
+    let callee = *children.first()?;
+    if src.kind(callee) != N::ExprPath {
+        return None;
+    }
+    let path = *src.children(callee).first()?;
+    let seg = *segments(&src, path).last()?;
+    seg_generic_args(&src, seg)?;
+    let def = resolve_const_path_def_in_file(world, items, file, module, self_ty, &src, path, false)?;
+    if world.kind(def) != DefKind::Fn {
+        return None;
+    }
+    let mut env = locals
+        .iter()
+        .map(|(name, value)| CtfeBinding {
+            name: name.clone(),
+            value: value.clone(),
+            ty: Ty::NONE,
+        })
+        .collect::<Vec<_>>();
+    let given = const_segment_args(world, items, file, module, self_ty, def, &src, seg, &env, 0)?;
+    let full = fill_const_type_args(world, items, def, given)?;
+    let mut bindings = Vec::new();
+    for (index, arg) in full.into_iter().enumerate() {
+        if world.tys.kind(arg) == K::ConstInt {
+            let binding = ctfe_const_param_binding(world, items, def, index as u32, arg)?;
+            bindings.push((binding.name, binding.value));
+        }
+    }
+    if bindings.is_empty() {
+        return None;
+    }
+    let mut budget = CTFE_STEPS_MAX;
+    let mut args = Vec::with_capacity(children.len() - 1);
+    for &child in &children[1..] {
+        args.push(ctfe_val(ctfe_expr(world, items, file, module, child, &mut env, 0, &mut budget)?)?);
+    }
+    eval_const_fn_with_consts(world, items, def, args, &bindings, 1, &mut budget)
+}
+
 fn eval_const_with_scope(world: &mut World, items: &Items, def: u32, file: u32, module: u32, self_ty: Ty, expr: u32) -> Option<ConstVal> {
     let scope = items.body_scopes.get(&def)?.clone();
     let mut env = Vec::new();
     for (sym, sdef, is_type) in scope {
-        if is_type || world.kind(sdef) != DefKind::Static {
+        if is_type {
             continue;
         }
+        let value = match world.kind(sdef) {
+            DefKind::Static => ConstVal::StaticRef(sdef),
+            DefKind::Const if sdef != def => {
+                let Some(value) = world.const_values.get(&sdef) else { continue };
+                value.clone()
+            }
+            _ => continue,
+        };
         let name = world.syms.str(sym).to_string();
         let ty = world.def_ty[sdef as usize];
-        env.push(CtfeBinding {
-            name,
-            value: ConstVal::StaticRef(sdef),
-            ty,
-        });
+        env.push(CtfeBinding { name, value, ty });
     }
     if env.is_empty() {
         return None;
@@ -6068,7 +6135,7 @@ pub fn eval_const_with_self(
                 }
                 let mut budget = CTFE_STEPS_MAX;
                 if world.kind(def) == DefKind::AssocFn {
-                    return ctfe_call_fn(world, items, def, args, receiver, depth + 1, &mut budget);
+                    return ctfe_call_fn(world, items, def, &mut args, receiver, depth + 1, &mut budget);
                 }
                 return eval_const_fn(world, items, def, args, depth + 1, &mut budget);
             }
@@ -6636,7 +6703,7 @@ fn resolve_const_path_def(world: &mut World, items: &Items, module: u32, self_ty
 }
 
 const CTFE_STEPS_MAX: u32 = 2_000_000;
-const CTFE_DEPTH_MAX: u32 = 64;
+const CTFE_DEPTH_MAX: u32 = 128;
 const CTFE_AGGREGATE_REPEAT_MAX: usize = 4096;
 
 enum CtfeCtrl {
@@ -7315,7 +7382,7 @@ fn ctfe_call_fn(
     world: &mut World,
     items: &Items,
     def: u32,
-    args: Vec<ConstVal>,
+    args: &mut [ConstVal],
     caller_self: Ty,
     depth: u32,
     budget: &mut u32,
@@ -7376,7 +7443,12 @@ fn ctfe_call_fn(
     } else {
         Vec::new()
     };
-    for ((pat, ty), value) in param_pats.into_iter().zip(args) {
+    let mut references = Vec::new();
+    for ((pat, ty), slot) in param_pats.into_iter().zip(args) {
+        let value = std::mem::replace(slot, ConstVal::Uninit);
+        if matches!(value, ConstVal::Ref(_)) && pat != NONE && src.kind(pat) == N::PatIdent {
+            references.push((slot, env.len()));
+        }
         if pat == NONE {
             let ty = if ty.is_none() && !world.tys.has_param(fn_self_ty) {
                 fn_self_ty
@@ -7395,6 +7467,9 @@ fn ctfe_call_fn(
     let previous = CTFE_SELF_TY.with(|cell| cell.replace(fn_self_ty));
     let result = ctfe_expr(world, items, file, module, body, &mut env, depth + 1, budget);
     CTFE_SELF_TY.with(|cell| cell.set(previous));
+    for (slot, index) in references {
+        std::mem::swap(slot, &mut env.get_mut(index)?.value);
+    }
     match result? {
         CtfeCtrl::Val(v) | CtfeCtrl::Ret(v) => Some(v),
         _ => None,
@@ -7533,6 +7608,9 @@ fn ctfe_field_slot<'a>(world: &World, value: &'a mut ConstVal, name: &str) -> Op
 }
 
 fn ctfe_array_slot<'a>(value: &'a mut ConstVal, index: usize, budget: &mut u32) -> Option<&'a mut ConstVal> {
+    if let ConstVal::Ref(inner) = value {
+        return ctfe_array_slot(inner, index, budget);
+    }
     if let ConstVal::Repeat(elem, count) = value {
         if index >= *count {
             return None;
@@ -7565,7 +7643,16 @@ fn ctfe_from_utf8(world: &mut World, mut input: ConstVal, budget: &mut u32) -> O
     while let ConstVal::Ref(inner) = input {
         input = *inner;
     }
-    let ConstVal::Bytes(bytes) = input else { return None };
+    let byte = |value: &ConstVal| match value {
+        ConstVal::Int(n) => u8::try_from(*n).ok(),
+        _ => None,
+    };
+    let bytes = match input {
+        ConstVal::Bytes(bytes) => bytes,
+        ConstVal::Array(elements) if elements.len() <= *budget as usize => elements.iter().map(byte).collect::<Option<Vec<_>>>()?,
+        ConstVal::Repeat(value, count) if count <= *budget as usize => vec![byte(&value)?; count],
+        _ => return None,
+    };
     *budget = budget.checked_sub(u32::try_from(bytes.len()).ok()?)?;
     match String::from_utf8(bytes) {
         Ok(text) => Some(ConstVal::Struct(world.prelude_def("Ok", false)?, vec![ConstVal::Str(text)])),
@@ -9411,7 +9498,7 @@ fn ctfe_expr_with_output(
                         world,
                         items,
                         mdef,
-                        margs,
+                        &mut margs,
                         method_self,
                         depth + 1,
                         budget,
@@ -9697,11 +9784,24 @@ fn ctfe_expr_with_output(
                     (types.len() == world.def_params[def as usize] as usize).then(|| world.tys.tuple(&types))
                 });
                 let saved = instance.map(|types| CTFE_INSTANCE.with(|cell| cell.replace((def, types))));
-                let result = ctfe_call_fn(world, items, def, args, receiver, depth + 1, budget);
+                let result = ctfe_call_fn(world, items, def, &mut args, receiver, depth + 1, budget);
                 if let Some(previous) = saved {
                     CTFE_INSTANCE.with(|cell| cell.set(previous));
                 }
-                return result.map(CtfeCtrl::Val);
+                let result = result?;
+                for (&node, value) in kids[1..].iter().zip(args) {
+                    if src.kind(node) == N::ExprRef
+                        && src.tok(src.lo(node) + 1) == T::KwMut
+                        && let Some(&place) = src.children(node).first()
+                        && src.kind(place) == N::ExprPath
+                        && let [seg] = &*segments(&src, *src.children(place).first()?)
+                        && let Some(slot) = ctfe_lookup_mut(env, seg_name(&src, *seg))
+                        && let ConstVal::Ref(mut data) = value
+                    {
+                        std::mem::swap(slot, &mut data);
+                    }
+                }
+                return Some(CtfeCtrl::Val(result));
             }
             if world.kind(def) == DefKind::Variant || (world.kind(def) == DefKind::Struct && world.def_ctor_fn.contains(def)) {
                 return Some(CtfeCtrl::Val(ConstVal::Struct(def, args)));

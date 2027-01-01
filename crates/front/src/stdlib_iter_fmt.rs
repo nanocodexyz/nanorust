@@ -15614,7 +15614,10 @@ impl<'a> Lower<'a> {
                 return Ok(None);
             };
             let rargs = self.world.tys.tuple(&rlist);
-            if self.world.ext.def_src.contains_key(&impl_fn) && self.world.ext_mono(impl_fn, rargs).is_none() {
+            if self.world.ext.def_src.contains_key(&impl_fn)
+                && !(self.ctx.allow_cold_mono && self.world.def_node[impl_fn as usize] != NONE)
+                && self.world.ext_mono(impl_fn, rargs).is_none()
+            {
                 return Ok(None);
             }
             Some((impl_fn, rargs))

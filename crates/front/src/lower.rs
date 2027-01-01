@@ -673,7 +673,7 @@ struct AsyncLowerCx {
     await_meta: Vec<(u32, u32, Value, Ty, Ty)>,
     resume_bbs: Vec<Block>,
     borrowed_addrs: FastMap<u32, Value>,
-    extra_addrs: FastMap<u32, Value>,
+    extra_addrs: FastMap<u32, (Value, Ty)>,
     owner_offsets: FastMap<Value, u64>,
     flags_off: u64,
     pinned_temp: Option<(u32, Value)>,
@@ -2279,16 +2279,20 @@ impl<'a> Lower<'a> {
         Ok(V::Mem(addr))
     }
 
-    fn hold_call_arg(&mut self, node: u32, value: V, ty: Ty, held: &mut Vec<Value>) -> R<V> {
-        let value = if let Some(addr) = self.async_cx.as_ref().and_then(|cx| cx.extra_addrs.get(&node).copied())
-            && self.node_ty(node) == ty
+    fn frame_operand(&mut self, node: u32, value: V, ty: Ty) -> R<V> {
+        if let Some((addr, slot_ty)) = self.async_cx.as_ref().and_then(|cx| cx.extra_addrs.get(&node).copied())
+            && slot_ty == ty
+            && self.t.adj(node).coerce == Coerce::None
             && !matches!(value, V::Zst)
         {
             self.store(Place::Mem(addr, None), value, ty)?;
-            V::Mem(addr)
-        } else {
-            value
-        };
+            return Ok(V::Mem(addr));
+        }
+        Ok(value)
+    }
+
+    fn hold_call_arg(&mut self, node: u32, value: V, ty: Ty, held: &mut Vec<Value>) -> R<V> {
+        let value = self.frame_operand(node, value, ty)?;
         self.hold_arg(value, ty, held)
     }
 
@@ -3656,7 +3660,7 @@ impl<'a> Lower<'a> {
                             let temp = crate::program::pinned_let_temp(self.world, &self.src, self.t, *stmt)
                                 .ok_or(Error::Unsupported("async pinned initializer", *stmt))?;
                             let cx = self.async_cx.as_mut().unwrap();
-                            let addr = cx.extra_addrs[stmt];
+                            let addr = cx.extra_addrs[stmt].0;
                             let previous = cx.pinned_temp.replace((temp, addr));
                             let value = self.operand(init)?;
                             self.async_cx.as_mut().unwrap().pinned_temp = previous;
@@ -3800,7 +3804,7 @@ impl<'a> Lower<'a> {
     }
 
     fn spill_pattern_input(&mut self, node: u32, value: V, ty: Ty) -> R<Place> {
-        if let Some(addr) = self.async_cx.as_ref().and_then(|cx| cx.extra_addrs.get(&node).copied()) {
+        if let Some(addr) = self.async_cx.as_ref().and_then(|cx| cx.extra_addrs.get(&node).map(|x| x.0)) {
             let place = Place::Mem(addr, None);
             self.store(place, value, ty)?;
             Ok(place)
@@ -4667,7 +4671,7 @@ impl<'a> Lower<'a> {
                 let value = if let Some(addr) = self.async_cx.as_ref().and_then(|a| {
                     a.borrowed_addrs.get(&expr).copied().or_else(|| {
                         (adj.coerce == Coerce::None && adj.autoref == 0 && adj.derefs == 0)
-                            .then(|| a.extra_addrs.get(&expr).copied())
+                            .then(|| a.extra_addrs.get(&expr).and_then(|&(addr, slot_ty)| (slot_ty == ty).then_some(addr)))
                             .flatten()
                     })
                 }) {
@@ -5505,7 +5509,7 @@ impl<'a> Lower<'a> {
                         }
                         return Ok(V::Zst);
                     }
-                    let value = if let Some(addr) = self.async_cx.as_ref().and_then(|cx| cx.extra_addrs.get(elem).copied()) {
+                    let value = if let Some(addr) = self.async_cx.as_ref().and_then(|cx| cx.extra_addrs.get(elem).map(|x| x.0)) {
                         let raw = self.node_ty(*elem);
                         let adjusted = self.adjusted_ty(*elem);
                         if adjusted != raw || self.t.adj(*elem).coerce != Coerce::None {
@@ -5619,6 +5623,7 @@ impl<'a> Lower<'a> {
                 self.world.load_adt(adt_def);
                 let count = self.world.def_fields[def as usize].len();
                 let mut values: Vec<Option<V>> = vec![None; count];
+                let mut held = Vec::new();
                 let mut base_node = None;
                 for init in &children[1..] {
                     if self.src.kind(*init) == N::StructBase {
@@ -5636,6 +5641,14 @@ impl<'a> Lower<'a> {
                     if self.dead() {
                         return Ok(V::Zst);
                     }
+                    let value = if self.async_cx.as_ref().is_some_and(|cx| cx.extra_addrs.contains_key(&value_node)) {
+                        let adjusted = self.adjusted_ty(value_node);
+                        let field_ty = self.coerced_ty(value_node, adjusted);
+                        let value = self.frame_operand(value_node, value, field_ty)?;
+                        self.hold_arg(value, field_ty, &mut held)?
+                    } else {
+                        value
+                    };
                     values[index as usize] = Some(value);
                 }
                 if let Some(base_expr) = base_node {
@@ -5661,6 +5674,7 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
+                self.release_held(&held);
                 if self.world.kind(def) == DefKind::Union {
                     let lay = self.lay(ty)?;
                     let addr = self.slot(lay.size.max(1), lay.align.max(1))?;
@@ -7937,12 +7951,19 @@ impl<'a> Lower<'a> {
             } else {
                 Tys::UNIT
             };
-            let init_abi = self.abi_for(init_fn, init_args, expr)?;
+            let initializer = if self.is_default_trait_method(init_fn)
+                && let Some(thunk) =
+                    self.try_lower_fn_item_to_fn_ptr_thunk(init_fn, &[self.world.tys.arg(ty, 0)], init_args, expr, false)?
+            {
+                thunk
+            } else {
+                self.abi_for(init_fn, init_args, expr)?.func
+            };
             let mut bytes = vec![0u8; size as usize];
             bytes[state_off as usize..state_off as usize + 4].copy_from_slice(&3u32.to_le_bytes());
             let relocs = vec![Reloc {
                 offset: data_off as u32,
-                target: SymbolRef::Func(init_abi.func),
+                target: SymbolRef::Func(initializer),
                 addend: 0,
             }];
             let name = crate::program::static_symbol(self.world, &self.ctx.crate_name, def);
@@ -8504,6 +8525,11 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(exit);
             return self.read(Place::Mem(out, None), ty);
         }
+        let default_def = self
+            .world
+            .path_def("core::default::Default")
+            .and_then(|t| self.world.trait_method(t, "default"))
+            .unwrap_or(default_def);
         let args = self.world.tys.tuple(&[ty]);
         let abi = self.abi_for(default_def, args, expr)?;
         self.call_args(&abi, &[], ty)
@@ -10111,7 +10137,7 @@ impl<'a> Lower<'a> {
                         return Ok(val);
                     }
                 }
-                if values.is_empty() && self.is_default_trait_method(def) && self.world.tys.kind(ty) == K::Array {
+                if values.is_empty() && self.is_default_trait_method(def) && matches!(self.world.tys.kind(ty), K::Array | K::Tuple) {
                     return self.lower_default_value(ty, def, expr);
                 }
                 if let Some(val) = self.try_lower_direct_std_fallback(def, values, ty, expr)? {
@@ -13960,9 +13986,9 @@ impl<'a> Lower<'a> {
             owner_offsets.insert(addr, off);
         }
         let mut extra_addrs = FastMap::default();
-        for (&enode, &(eoff, _)) in &frame.extra_offs {
+        for (&enode, &(eoff, ty)) in &frame.extra_offs {
             let addr = self.ptr_add(self_ptr, eoff);
-            extra_addrs.insert(enode, addr);
+            extra_addrs.insert(enode, (addr, ty));
             owner_offsets.insert(addr, eoff);
         }
         let flags_base = self.ptr_add(self_ptr, frame.flags_off);
@@ -14241,7 +14267,10 @@ impl<'a> Lower<'a> {
     fn is_std_poll_future(path: &str) -> bool {
         matches!(
             path,
-            "core::future::ready::Ready" | "core::future::pending::Pending" | "core::future::poll_fn::PollFn"
+            "core::future::ready::Ready"
+                | "core::future::pending::Pending"
+                | "core::future::poll_fn::PollFn"
+                | "core::panic::unwind_safe::AssertUnwindSafe"
         )
     }
 
@@ -14275,6 +14304,11 @@ impl<'a> Lower<'a> {
         if fk == K::Adt {
             let adt = self.world.tys.a(fut_ty);
             let p = self.world.path_small(adt);
+            if p == "core::panic::unwind_safe::AssertUnwindSafe" {
+                let (layout, fields) = self.field_layout(fut_ty, NONE)?;
+                let inner = self.ptr_add(fut_addr, layout.offsets[0]);
+                return self.emit_poll_future(inner, fields[0], cx_ptr, poll_ty, out_ty, expr);
+            }
             if p == "core::future::pending::Pending" {
                 let (_, _, _, pending_v, _) = self.async_poll_sig_types(fut_ty, out_ty, expr)?;
                 return self.construct(poll_ty, pending_v, &[]);
@@ -17055,7 +17089,7 @@ impl<'a> Lower<'a> {
         let result_map = tag == 63
             && self.world.tys.kind(collection_ty) == K::Adt
             && matches!(self.world.name(self.world.tys.a(collection_ty)), "BTreeMap" | "HashMap");
-        let vec_state = if matches!(tag, 41 | 63 | 64 | 68 | 71) && !result_string && !result_map {
+        let vec_state = if matches!(tag, 41 | 63 | 64 | 71) && !result_string && !result_map {
             let col_vec_ty = if tag == 41 {
                 ret_ty
             } else if tag == 71 {
@@ -17073,7 +17107,7 @@ impl<'a> Lower<'a> {
             } else {
                 self.world.tys.arg(ret_ty, 0)
             };
-            let col_elem_ty = if matches!(tag, 41 | 68 | 71) {
+            let col_elem_ty = if matches!(tag, 41 | 71) {
                 out_item_ty
             } else {
                 self.world.tys.arg(col_vec_ty, 0)
@@ -17125,26 +17159,20 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let part_right_state = if tag == 68 {
-            let (_, _, vec_ref, _, _, col_vec_ty, col_elem_ty, _) = *vec_state.as_ref().unwrap();
-            let new_def = self
+        let partition = if tag == 68 {
+            let target = self.world.tys.arg(ret_ty, 0);
+            let default = self
                 .world
-                .ext_methods(col_vec_ty, "new", false)
-                .first()
-                .map(|&(d, _)| d)
-                .ok_or(Error::Unsupported("Vec::new", expr))?;
-            let vec_val = if let Some(inlined) = self.try_vec_or_string_ctor(new_def, &[], col_vec_ty, expr)? {
-                inlined
-            } else if let Some(inlined) = self.try_lower_std_call(new_def, &[], col_vec_ty, expr)? {
-                inlined
-            } else {
-                let new_args = self.world.tys.tuple(&[col_elem_ty]);
-                let new_abi = self.abi_for(new_def, new_args, expr)?;
-                self.call_args(&new_abi, &[], col_vec_ty)?
-            };
-            let right_place = self.spill(vec_val, col_vec_ty)?;
-            let right_addr = self.place_addr(right_place, col_vec_ty, expr)?;
-            Some((right_place, right_addr, vec_ref))
+                .path_def("core::default::Default")
+                .and_then(|d| self.world.trait_method(d, "default"))
+                .ok_or(Error::Unsupported("partition Default", expr))?;
+            let left = self.lower_default_value(target, default, expr)?;
+            let left = self.spill(left, target)?;
+            let right = self.lower_default_value(target, default, expr)?;
+            let right = self.spill(right, target)?;
+            let left_addr = self.place_addr(left, target, expr)?;
+            let right_addr = self.place_addr(right, target, expr)?;
+            Some((target, left, right, left_addr, right_addr))
         } else {
             None
         };
@@ -18097,33 +18125,36 @@ impl<'a> Lower<'a> {
                     self.b.jump(exit, &[]);
                 }
                 68 => {
-                    let (_, left_addr, vec_ref, push_def, push_args, _, col_elem_ty, push_ret_ty) = *vec_state.as_ref().unwrap();
-                    let (_, right_addr, _) = *part_right_state.as_ref().unwrap();
+                    let (target, _, _, left, right) = partition.unwrap();
                     let elem_place = self.spill(cur_val, cur_ty)?;
                     let elem_addr = self.place_addr(elem_place, cur_ty, expr)?;
                     let iref = self.world.tys.reference(cur_ty, false);
                     let pred = self.eval_closure(args[0], &[(V::Scalar(elem_addr), iref)])?;
                     if !self.dead() {
                         let cond = self.scalar(pred, Tys::BOOL)?;
-                        let left_bb = self.b.create_block();
-                        let right_bb = self.b.create_block();
-                        self.b.brif(cond, left_bb, &[], right_bb, &[]);
-                        self.b.switch_to_block(left_bb);
-                        let lv = self.read(elem_place, cur_ty)?;
-                        let call_l = [(V::Scalar(left_addr), vec_ref), (lv, col_elem_ty)];
-                        if self.try_lower_std_method(push_def, &call_l, push_ret_ty, expr)?.is_none() {
-                            let push_abi = self.abi_for(push_def, push_args, expr)?;
-                            let _ = self.call_args(&push_abi, &call_l, push_ret_ty)?;
-                        }
-                        if !self.dead() {
-                            self.b.jump(header, &[]);
-                        }
-                        self.b.switch_to_block(right_bb);
-                        let rv = self.read(elem_place, cur_ty)?;
-                        let call_r = [(V::Scalar(right_addr), vec_ref), (rv, col_elem_ty)];
-                        if self.try_lower_std_method(push_def, &call_r, push_ret_ty, expr)?.is_none() {
-                            let push_abi = self.abi_for(push_def, push_args, expr)?;
-                            let _ = self.call_args(&push_abi, &call_r, push_ret_ty)?;
+                        let dst = self.b.select(cond, left, right);
+                        let receiver = (V::Scalar(dst), self.world.tys.reference(target, true));
+                        if self.world.tys.kind(target) == K::Adt && self.world.prelude_def("Vec", true) == Some(self.world.tys.a(target)) {
+                            let push = self
+                                .world
+                                .ext_methods(target, "push", true)
+                                .first()
+                                .map(|&(d, _)| d)
+                                .ok_or(Error::Unsupported("Vec::push", expr))?;
+                            let item = self.read(elem_place, cur_ty)?;
+                            self.try_lower_std_method(push, &[receiver, (item, cur_ty)], Tys::UNIT, expr)?
+                                .ok_or(Error::Unsupported("partition push", expr))?;
+                        } else {
+                            let extend = self
+                                .world
+                                .path_def("core::iter::traits::collect::Extend")
+                                .and_then(|d| self.world.trait_method(d, "extend"))
+                                .ok_or(Error::Unsupported("partition Extend", expr))?;
+                            let one = self.world.tys.array(cur_ty, 1);
+                            let args = self.world.tys.tuple(&[target, cur_ty, one]);
+                            let abi = self.abi_for(extend, args, expr)?;
+                            let singleton = self.read(Place::Mem(elem_addr, None), one)?;
+                            self.call_args(&abi, &[receiver, (singleton, one)], Tys::UNIT)?;
                         }
                         if !self.dead() {
                             self.b.jump(header, &[]);
@@ -18221,8 +18252,7 @@ impl<'a> Lower<'a> {
             51 => self.read(fold_place.unwrap(), ret_ty),
             52 | 60 => Ok(V::Zst),
             68 => {
-                let (left_place, _, _, _, _, col_vec_ty, _, _) = vec_state.unwrap();
-                let (right_place, _, _) = part_right_state.unwrap();
+                let (col_vec_ty, left_place, right_place, _, _) = partition.unwrap();
                 let lv = self.read(left_place, col_vec_ty)?;
                 let rv = self.read(right_place, col_vec_ty)?;
                 self.construct(ret_ty, NONE, &[lv, rv])
@@ -18282,7 +18312,7 @@ impl<'a> Lower<'a> {
         let children = self.src.children(expr);
         let rest: Vec<u32> = children.iter().copied().filter(|child| self.src.kind(*child) != N::Label).collect();
         let (pat, iter, body) = (rest[0], rest[1], rest[2]);
-        let async_for_slot = self.async_cx.as_ref().and_then(|a| a.extra_addrs.get(&expr).copied());
+        let async_for_slot = self.async_cx.as_ref().and_then(|a| a.extra_addrs.get(&expr).map(|x| x.0));
         if async_for_slot.is_none() && matches!(self.t.res(expr), Res::Combinator(60)) {
             return self.lower_iter_pipeline(60, expr, &[], Tys::UNIT, pat, body);
         }
@@ -25363,7 +25393,7 @@ impl<'a> Lower<'a> {
         let saved_outer_temps = std::mem::take(&mut self.temps);
         let prev_no = self.no_temps;
         self.no_temps = 0;
-        let frame_addr = self.async_cx.as_ref().and_then(|cx| cx.extra_addrs.get(&scrutinee).copied());
+        let frame_addr = self.async_cx.as_ref().and_then(|cx| cx.extra_addrs.get(&scrutinee).map(|x| x.0));
         let frame_temp = frame_addr.is_some() && !scrut_is_place && self.src.kind(scrut_inner) != N::ExprPath;
         let scrut_res = if (scrut_needs_drop || frame_temp) && !scrut_is_local && !scrut_place_nonmoving {
             self.operand(scrutinee).and_then(|val| {
