@@ -4639,7 +4639,19 @@ impl<'a> Cx<'a> {
                     self.adj_mut(pat).derefs = derefs;
                 }
                 let expected = cur;
-                let s = self.shallow(expected);
+                let mut s = self.shallow(expected);
+                if self.world.tys.kind(s) == K::Var {
+                    for index in 0..self.try_err_defaults.len() {
+                        let (target, source) = self.try_err_defaults[index];
+                        if self.shallow(target) == s {
+                            let tuple = self.shallow(source);
+                            if self.world.tys.kind(tuple) == K::Tuple && self.unify(s, tuple) {
+                                s = tuple;
+                                break;
+                            }
+                        }
+                    }
+                }
                 let count = if rest.is_some() {
                     if self.world.tys.kind(s) != K::Tuple {
                         return unsupported("rest pattern on an uninferred tuple", pat);
@@ -4654,7 +4666,11 @@ impl<'a> Cx<'a> {
                     let vars: Vec<Ty> = (0..count).map(|_| self.fresh(K::Var)).collect();
                     let tuple = self.world.tys.tuple(&vars);
                     if !self.unify(tuple, expected) {
-                        return self.mismatch(pat, expected, tuple);
+                        if self.world.tys.kind(s) == K::Alias && self.world.tys.has_infer(s) {
+                            self.deferred_projections.push((pat, tuple, expected));
+                        } else {
+                            return self.mismatch(pat, expected, tuple);
+                        }
                     }
                     vars
                 };
@@ -6411,7 +6427,10 @@ impl<'a> Cx<'a> {
                 }
                 let ty = self.check_expr(children[0], Expect::Cast(target))?;
                 let source = self.kind_of(ty);
-                if (source == K::Var && self.kind_of(target).is_numeric()) || ((infer_pointee || kind == K::Var) && source.is_ptr()) {
+                if (source == K::Var && self.kind_of(target).is_numeric())
+                    || ((infer_pointee || kind == K::Var) && source.is_ptr())
+                    || (self.kind_of(target) == K::Var && (source == K::Adt || source.is_ref()))
+                {
                     self.deferred_casts.push((expr, children[0]));
                 } else {
                     self.check_cast(expr, children[0], ty, target)?;
@@ -11759,6 +11778,7 @@ impl<'a> Cx<'a> {
                     self.src.ident(self.src.hi(r0) + 1),
                     "and_then" | "map" | "ok" | "or" | "or_else" | "filter"
                 )
+                && !self.world.tys.kind(exp_s).is_ref()
                 && let Some(opt_def) = self.world.prelude_def("Option", true)
             {
                 recv_expect = Expect::Has(self.world.tys.adt(opt_def, &[exp_s]));
@@ -17735,7 +17755,7 @@ impl<'a> Cx<'a> {
             }
             (f, t) if f.is_ptr() && t.is_int() => true,
             (K::Adt, K::Adt) if self.world.tys.a(fs) == self.world.tys.a(ts) => {
-                if self.pinned_future_output(fs, ts).is_some() {
+                if self.world.path_eq(self.world.tys.a(fs), "core::pin::Pin") {
                     return self.coerce(inner, fs, ts);
                 }
                 let first = self.world.tys.args_of(ts).first().copied();

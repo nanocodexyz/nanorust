@@ -838,6 +838,13 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    pub(super) fn hash_collection_layout(&mut self, ty: Ty) -> R<Option<(HashMapLayout, bool)>> {
+        if let Some(set) = self.hash_set_layout(ty)? {
+            return Ok(Some((set, true)));
+        }
+        Ok(self.hash_map_layout(ty)?.map(|map| (map, false)))
+    }
+
     pub(super) fn is_hash_map_or_set(&mut self, ty: Ty) -> R<bool> {
         Ok(self.hash_map_layout(ty)?.is_some() || self.hash_set_layout(ty)?.is_some())
     }
@@ -1012,12 +1019,7 @@ impl<'a> Lower<'a> {
         self.b.def_var(oi_var, next_oi);
         self.b.jump(rehash_hdr, &[]);
         self.b.switch_to_block(rehash_free);
-        let table_align = hm.kv_align.max(16);
-        let (old_ctrl_off, old_alloc_size) = self.emit_raw_table_sizes(old_n, hm.kv_size, table_align);
-        let old_off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, old_ctrl_off);
-        let old_base = self.b.binary(BinaryOp::Isub, old_ctrl, old_off_p);
-        let align_v = self.b.iconst(Type::I64, table_align as u128);
-        self.b.call(dealloc_fn, &[old_base, old_alloc_size, align_v], &[]);
+        self.emit_free_hash_table(hm, old_ctrl, old_n, dealloc_fn);
         self.b.jump(commit_grow_bb, &[]);
 
         self.b.switch_to_block(commit_grow_bb);
@@ -1031,38 +1033,61 @@ impl<'a> Lower<'a> {
         Ok(Some(()))
     }
 
-    fn emit_hashmap_reserve_for(
+    fn emit_free_hash_table(&mut self, hm: &HashMapLayout, ctrl: Value, buckets: Value, dealloc: FuncId) {
+        let table_align = hm.kv_align.max(16);
+        let (offset, size) = self.emit_raw_table_sizes(buckets, hm.kv_size, table_align);
+        let offset = self.b.cast(CastOp::Bitcast, Type::Ptr, offset);
+        let base = self.b.binary(BinaryOp::Isub, ctrl, offset);
+        let align = self.b.iconst(Type::I64, table_align as u128);
+        self.b.call(dealloc, &[base, size, align], &[]);
+    }
+
+    fn emit_hashmap_resize(
         &mut self,
         map_ptr: Value,
         hm: &HashMapLayout,
-        additional: Value,
+        additional: Option<Value>,
         alloc_fn: FuncId,
         dealloc_fn: FuncId,
         expr: u32,
     ) -> R<Option<()>> {
         let k_ref_ty = self.world.tys.reference(hm.k_ty, false);
         let hb_addr = self.ptr_add(map_ptr, hm.hb_off);
-        let growth = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hm.growth_off as i32);
         let zero64 = self.b.iconst(Type::I64, 0);
         let one64 = self.b.iconst(Type::I64, 1);
-        let need_grow = self.b.icmp(IntCC::Ugt, additional, growth);
-        let grow_bb = self.b.create_block();
-        let done_bb = self.b.create_block();
-        self.b.brif(need_grow, grow_bb, &[], done_bb, &[]);
-
-        self.b.switch_to_block(grow_bb);
-        self.b.set_cold(grow_bb);
-        let old_ctrl = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, hm.ctrl_off as i32);
         let old_mask = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hm.mask_off as i32);
+        let resize = if let Some(extra) = additional {
+            let growth = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hm.growth_off as i32);
+            self.b.icmp(IntCC::Ugt, extra, growth)
+        } else {
+            self.b.icmp(IntCC::Ne, old_mask, zero64)
+        };
+        let resize_bb = self.b.create_block();
+        let done_bb = self.b.create_block();
+        self.b.brif(resize, resize_bb, &[], done_bb, &[]);
+        self.b.switch_to_block(resize_bb);
+        self.b.set_cold(resize_bb);
+        let old_ctrl = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, hm.ctrl_off as i32);
         let cur_items = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hm.items_off as i32);
         let old_is_empty = self.b.icmp(IntCC::Eq, old_mask, zero64);
         let old_n = self.b.binary(BinaryOp::Iadd, old_mask, one64);
-        let target_items = self.b.binary(BinaryOp::Iadd, cur_items, additional);
-        let eight64 = self.b.iconst(Type::I64, 8);
-        let seven64 = self.b.iconst(Type::I64, 7);
-        let t8 = self.b.binary(BinaryOp::Imul, target_items, eight64);
-        let tdiv = self.b.binary(BinaryOp::Udiv, t8, seven64);
-        let min_cap = self.b.binary(BinaryOp::Iadd, tdiv, one64);
+        let target_items = if let Some(extra) = additional {
+            self.b.binary(BinaryOp::Iadd, cur_items, extra)
+        } else {
+            let empty = self.b.icmp(IntCC::Eq, cur_items, zero64);
+            let free = self.b.create_block();
+            let nonempty = self.b.create_block();
+            self.b.brif(empty, free, &[], nonempty, &[]);
+            self.b.switch_to_block(free);
+            self.emit_free_hash_table(hm, old_ctrl, old_n, dealloc_fn);
+            let empty_ctrl = self.emit_empty_ctrl_ptr();
+            self.b.store(MemFlags::aligned(8), empty_ctrl, map_ptr, hm.ctrl_off as i32);
+            self.b.store(MemFlags::aligned(8), zero64, map_ptr, hm.mask_off as i32);
+            self.b.store(MemFlags::aligned(8), zero64, map_ptr, hm.growth_off as i32);
+            self.b.jump(done_bb, &[]);
+            self.b.switch_to_block(nonempty);
+            cur_items
+        };
         let cap_var = self.b.declare_var(Type::I64);
         let four64 = self.b.iconst(Type::I64, 4);
         self.b.def_var(cap_var, four64);
@@ -1072,7 +1097,9 @@ impl<'a> Lower<'a> {
         self.b.jump(cap_hdr, &[]);
         self.b.switch_to_block(cap_hdr);
         let cur_cap = self.b.use_var(cap_var);
-        let too_small = self.b.icmp(IntCC::Ult, cur_cap, min_cap);
+        let mask = self.b.binary(BinaryOp::Isub, cur_cap, one64);
+        let capacity = self.emit_bucket_mask_to_capacity(mask);
+        let too_small = self.b.icmp(IntCC::Ult, capacity, target_items);
         self.b.brif(too_small, cap_body, &[], cap_done, &[]);
         self.b.switch_to_block(cap_body);
         let dbl_cap = self.b.binary(BinaryOp::Ishl, cur_cap, one64);
@@ -1081,6 +1108,12 @@ impl<'a> Lower<'a> {
 
         self.b.switch_to_block(cap_done);
         let new_n = self.b.use_var(cap_var);
+        if additional.is_none() {
+            let smaller = self.b.icmp(IntCC::Ult, new_n, old_n);
+            let shrink = self.b.create_block();
+            self.b.brif(smaller, shrink, &[], done_bb, &[]);
+            self.b.switch_to_block(shrink);
+        }
         let (new_ctrl, new_mask, init_growth) = self.emit_alloc_raw_table(alloc_fn, new_n, hm.kv_size, hm.kv_align);
         let new_growth_var = self.b.declare_var(Type::I64);
         self.b.def_var(new_growth_var, init_growth);
@@ -1134,12 +1167,7 @@ impl<'a> Lower<'a> {
         self.b.def_var(oi_var, next_oi);
         self.b.jump(rehash_hdr, &[]);
         self.b.switch_to_block(rehash_free);
-        let table_align = hm.kv_align.max(16);
-        let (old_ctrl_off, old_alloc_size) = self.emit_raw_table_sizes(old_n, hm.kv_size, table_align);
-        let old_off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, old_ctrl_off);
-        let old_base = self.b.binary(BinaryOp::Isub, old_ctrl, old_off_p);
-        let align_v = self.b.iconst(Type::I64, table_align as u128);
-        self.b.call(dealloc_fn, &[old_base, old_alloc_size, align_v], &[]);
+        self.emit_free_hash_table(hm, old_ctrl, old_n, dealloc_fn);
         self.b.jump(commit_grow_bb, &[]);
 
         self.b.switch_to_block(commit_grow_bb);
@@ -2849,10 +2877,11 @@ impl<'a> Lower<'a> {
             let bits = self.read(Place::Mem(p, None), Tys::USIZE)?;
             return self.emit_hasher_write_int(h_slot, h_ty, bits, Tys::USIZE, expr);
         }
-        if ik.is_int() {
+        if ik.is_int() || (ik == K::Adt && self.world.path_eq(self.world.tys.a(inner), "core::num::nonzero::NonZero")) {
+            let int_ty = if ik.is_int() { inner } else { self.world.tys.arg(inner, 0) };
             let p = self.scalar(val, ty)?;
-            let iv = self.read(Place::Mem(p, None), inner)?;
-            return self.emit_hasher_write_int(h_slot, h_ty, iv, inner, expr);
+            let iv = self.read(Place::Mem(p, None), int_ty)?;
+            return self.emit_hasher_write_int(h_slot, h_ty, iv, int_ty, expr);
         }
         if let Some(bt) = self.btree_map_layout(inner)? {
             let map = self.scalar(val, ty)?;
@@ -3130,7 +3159,7 @@ impl<'a> Lower<'a> {
         if ik == K::Adt
             && matches!(
                 self.world.path_small(self.world.tys.a(inner)).as_str(),
-                "core::mem::Discriminant" | "std::thread::id::ThreadId"
+                "core::mem::Discriminant" | "std::thread::id::ThreadId" | "core::num::nonzero::NonZero"
             )
         {
             return Ok(true);
@@ -7725,7 +7754,11 @@ impl<'a> Lower<'a> {
             if self.is_default_hasher(h_ty)
                 && (vk.is_int()
                     || matches!(vk, K::Bool | K::Char)
-                    || (vk == K::Adt && self.world.path_eq(self.world.tys.a(val_ty), "std::thread::id::ThreadId")))
+                    || (vk == K::Adt
+                        && matches!(
+                            self.world.path_small(self.world.tys.a(val_ty)).as_str(),
+                            "std::thread::id::ThreadId" | "core::num::nonzero::NonZero"
+                        )))
             {
                 let h_addr = self.scalar(values[1].0, values[1].1)?;
                 if self.emit_hash_value(values[0].0, recv_ty, h_addr, h_ty, expr)? {
@@ -8165,14 +8198,12 @@ impl<'a> Lower<'a> {
             && values.len() == 1
             && rk.is_ref()
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::net::tcp::TcpListener"
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::net::tcp::Incoming"
+            && self.incoming_stream(ret_ty).is_some()
+            && let Some((_, listener)) = self.field_offset_by_name(ret_ty, "listener")?
+            && listener == recv_ty
         {
-            let p = self.scalar(values[0].0, recv_ty)?;
-            let slot = self.slot(8, 8)?;
-            self.b.store(MemFlags::aligned(8), p, slot, 0);
-            return self.canonical_owned(slot, ret_ty).map(Some);
+            return self.construct(ret_ty, NONE, &[values[0].0]).map(Some);
         }
         if name == "accept"
             && values.len() == 1
@@ -12871,6 +12902,21 @@ impl<'a> Lower<'a> {
                 }
             }
 
+            if self.world.tys.kind(recv_ty) == K::RefMut
+                && ret_ty == Tys::UNIT
+                && ((name == "shrink_to_fit" && values.len() == 1)
+                    || (matches!(name.as_str(), "reserve" | "reserve_exact") && values.len() == 2 && values[1].1 == Tys::USIZE))
+                && let Some((table, _)) = self.hash_collection_layout(inner_ty)?
+                && self.can_compute_hash_ty(table.s_ty, table.k_ty)?
+                && let Some(alloc) = self.alloc_import("__rust_alloc")
+                && let Some(dealloc) = self.alloc_import("__rust_dealloc")
+            {
+                let ptr = self.scalar(values[0].0, recv_ty)?;
+                let additional = values.get(1).map(|&(v, ty)| self.scalar(v, ty)).transpose()?;
+                return Ok(self
+                    .emit_hashmap_resize(ptr, &table, additional, alloc, dealloc, expr)?
+                    .map(|()| V::Zst));
+            }
             if name == "capacity"
                 && values.len() == 1
                 && ret_ty == Tys::USIZE
@@ -13148,22 +13194,6 @@ impl<'a> Lower<'a> {
                         }
                         self.b.switch_to_block(done_bb);
                         return Ok(Some(V::Scalar(found)));
-                    }
-                    "reserve" | "reserve_exact" if values.len() == 2 && values[1].1 == Tys::USIZE && ret_ty == Tys::UNIT => {
-                        let Some(alloc_fn) = self.alloc_import("__rust_alloc") else {
-                            return Ok(None);
-                        };
-                        let Some(dealloc_fn) = self.alloc_import("__rust_dealloc") else {
-                            return Ok(None);
-                        };
-                        let additional = self.scalar(values[1].0, Tys::USIZE)?;
-                        if self
-                            .emit_hashmap_reserve_for(map_ptr, &hs, additional, alloc_fn, dealloc_fn, expr)?
-                            .is_none()
-                        {
-                            return Ok(None);
-                        }
-                        return Ok(Some(V::Zst));
                     }
                     "drain" if values.len() == 1 => return self.emit_hash_drain(map_ptr, &hs, ret_ty),
                     "iter" | "into_iter" if values.len() == 1 => {
@@ -13558,22 +13588,6 @@ impl<'a> Lower<'a> {
                             Some(d) => self.read(d, ret_ty).map(Some),
                             None => Ok(Some(V::Zst)),
                         };
-                    }
-                    "reserve" | "reserve_exact" if values.len() == 2 && values[1].1 == Tys::USIZE && ret_ty == Tys::UNIT => {
-                        let Some(alloc_fn) = self.alloc_import("__rust_alloc") else {
-                            return Ok(None);
-                        };
-                        let Some(dealloc_fn) = self.alloc_import("__rust_dealloc") else {
-                            return Ok(None);
-                        };
-                        let additional = self.scalar(values[1].0, Tys::USIZE)?;
-                        if self
-                            .emit_hashmap_reserve_for(map_ptr, &hm, additional, alloc_fn, dealloc_fn, expr)?
-                            .is_none()
-                        {
-                            return Ok(None);
-                        }
-                        return Ok(Some(V::Zst));
                     }
                     "clear" if values.len() == 1 && ret_ty == Tys::UNIT => {
                         let mask = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hm.mask_off as i32);
@@ -15295,6 +15309,26 @@ impl<'a> Lower<'a> {
         Ok(true)
     }
 
+    pub(super) fn hash_into_iter_layout(&mut self, src: Ty, dst: Ty) -> R<Option<(HashMapLayout, HashMapRawIterLayout)>> {
+        let Some(iter) = self.hash_map_iter_layout(dst)? else {
+            return Ok(None);
+        };
+        let kind = self.world.tys.kind(src);
+        let collection = if kind.is_ref() { self.world.tys.inner(src) } else { src };
+        let Some((table, is_set)) = self.hash_collection_layout(collection)? else {
+            return Ok(None);
+        };
+        let matches = matches!(
+            (kind, is_set, iter.kind),
+            (K::Adt, true, HashMapIterKind::SetIntoIter)
+                | (K::Ref, true, HashMapIterKind::SetIter)
+                | (K::Adt, false, HashMapIterKind::MapIntoIter)
+                | (K::Ref, false, HashMapIterKind::MapIter)
+                | (K::RefMut, false, HashMapIterKind::MapIterMut)
+        );
+        Ok((matches && table.k_ty == iter.k_ty && table.v_ty == iter.v_ty).then_some((table, iter)))
+    }
+
     pub(super) fn hash_map_iter_layout(&mut self, ty: Ty) -> R<Option<HashMapRawIterLayout>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
@@ -15572,7 +15606,13 @@ impl<'a> Lower<'a> {
         Ok(Some(dv))
     }
 
-    fn emit_hashmap_raw_iter_init(&mut self, map_ptr: Value, hm: &HashMapLayout, il: &HashMapRawIterLayout, ret_ty: Ty) -> R<Option<V>> {
+    pub(super) fn emit_hashmap_raw_iter_init(
+        &mut self,
+        map_ptr: Value,
+        hm: &HashMapLayout,
+        il: &HashMapRawIterLayout,
+        ret_ty: Ty,
+    ) -> R<Option<V>> {
         let lay = self.lay(ret_ty)?;
         let slot = self.slot(lay.size.max(1), lay.align)?;
         let zero8 = self.b.iconst(Type::I8, 0);
@@ -17163,11 +17203,7 @@ impl<'a> Lower<'a> {
 
     #[inline(never)]
     fn try_lower_hash_collect(&mut self, recv: (V, Ty), ret_ty: Ty, expr: u32) -> R<Option<V>> {
-        let (hm, is_set) = if let Some(hs) = self.hash_set_layout(ret_ty)? {
-            (hs, true)
-        } else if let Some(map) = self.hash_map_layout(ret_ty)? {
-            (map, false)
-        } else {
+        let Some((hm, is_set)) = self.hash_collection_layout(ret_ty)? else {
             return Ok(None);
         };
         if self.alloc_import("__rust_alloc").is_none() || self.alloc_import("__rust_dealloc").is_none() {

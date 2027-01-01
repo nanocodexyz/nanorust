@@ -28,6 +28,27 @@ enum FieldsDetail {
     Named(Vec<FieldDetail>),
 }
 
+impl FieldsDetail {
+    fn qualify_self(&mut self, name: &str, generics: &GenericSpec) {
+        let (Self::Named(fields) | Self::Tuple(fields)) = self else {
+            return;
+        };
+        for field in fields {
+            if !field.ty.contains("Self") {
+                continue;
+            }
+            let mut tokens = nanorust_syntax::Tokens::default();
+            nanorust_syntax::lex(&field.ty, nanorust_syntax::Edition::E2024, &mut tokens);
+            let owner = generic_type_expr(name, generics);
+            for (i, &kind) in tokens.kind.iter().enumerate().rev() {
+                if kind == T::KwSelfType {
+                    field.ty.replace_range(tokens.start[i] as usize..tokens.end[i] as usize, &owner);
+                }
+            }
+        }
+    }
+}
+
 struct VariantSpec {
     name: String,
     fields: FieldsShape,
@@ -99,7 +120,8 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
         let mut zc_try_emitted = false;
         let mut zc_zeros_emitted = false;
         if kind == N::ItemStruct {
-            let (fields, detail) = parse_struct_fields_detail(source, file, &src, cfg, node as u32);
+            let (fields, mut detail) = parse_struct_fields_detail(source, file, &src, cfg, node as u32);
+            detail.qualify_self(&name, &generics);
             for tr in &traits {
                 match tr.name.as_str() {
                     "Serialize" => emit_serde_struct_ser(&mut generated, &name, &generics, &detail, &container_attrs, vis),
@@ -187,7 +209,10 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
                 }
             }
         } else if kind == N::ItemEnum {
-            let variants = parse_enum_variants(source, file, &src, cfg, node as u32);
+            let mut variants = parse_enum_variants(source, file, &src, cfg, node as u32);
+            for variant in &mut variants {
+                variant.detail.qualify_self(&name, &generics);
+            }
             for tr in &traits {
                 match tr.name.as_str() {
                     "Serialize" => emit_serde_enum_ser(&mut generated, &name, &generics, &variants, &container_attrs, vis),

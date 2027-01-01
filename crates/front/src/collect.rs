@@ -670,6 +670,8 @@ fn collect_body_items_nested(
                 if let Some(init_fn) = maybe_collect_lazylock_init(world, items, def, enclosing_def, file, node) {
                     collected_defs.push(init_fn);
                     nested_fns.push((world.def_node[init_fn as usize], init_fn));
+                } else {
+                    modules.extend(collect_static_callbacks(world, items, def, file, node));
                 }
             }
             N::ItemImpl | N::ItemTrait => {

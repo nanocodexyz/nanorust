@@ -626,7 +626,7 @@ impl<'a> Lower<'a> {
         self.read(result, ret_ty).map(Some)
     }
 
-    fn emit_btree_subset(&mut self, left: Value, right: Value, bt: &BTreeLayout, expr: u32) -> R<Option<V>> {
+    fn emit_btree_set_relation(&mut self, left: Value, right: Value, bt: &BTreeLayout, disjoint: bool, expr: u32) -> R<Option<V>> {
         let Some(iter_def) = self.world.path_def("alloc::collections::btree::set::Iter") else {
             return Ok(None);
         };
@@ -666,7 +666,11 @@ impl<'a> Lower<'a> {
         let (found, _, _, _) = self
             .emit_btree_find(right, bt, key, item, expr)?
             .ok_or(Error::Unsupported("subset lookup", expr))?;
-        self.b.brif(found, step, &[], done, &[]);
+        if disjoint {
+            self.b.brif(found, done, &[], step, &[]);
+        } else {
+            self.b.brif(found, step, &[], done, &[]);
+        }
         self.b.switch_to_block(done);
         let zero = self.b.iconst(Type::I8, 0);
         Ok(Some(V::Scalar(self.b.icmp(IntCC::Eq, present, zero))))
@@ -4043,6 +4047,9 @@ impl<'a> Lower<'a> {
                     "alloc::io::buffered::bufwriter::BufWriter"
                         | "alloc::borrow::Cow"
                         | "std::thread::join_handle::JoinHandle"
+                        | "std::thread::id::ThreadId"
+                        | "std::sync::mpsc::Sender"
+                        | "std::sync::mpsc::SyncSender"
                         | "std::process::ExitStatus"
                         | "std::path::StripPrefixError"
                         | "core::io::error::ErrorKind"
@@ -4269,7 +4276,10 @@ impl<'a> Lower<'a> {
     }
 
     fn fmt_box_dyn_error_thunk(&mut self, inner_ty: Ty, is_debug: bool) -> R<Option<FuncId>> {
-        if self.world.tys.kind(inner_ty) != K::Adt || self.world.lang_def("owned_box") != Some(self.world.tys.a(inner_ty)) {
+        if self.world.exported
+            || self.world.tys.kind(inner_ty) != K::Adt
+            || self.world.lang_def("owned_box") != Some(self.world.tys.a(inner_ty))
+        {
             return Ok(None);
         }
         let Some(&box_inner) = self.world.tys.args_of(inner_ty).first() else {
@@ -5470,10 +5480,17 @@ impl<'a> Lower<'a> {
                 "range" if values.len() == 2 => {
                     return self.emit_btree_range_init(map_ptr, &bt, values[1].0, values[1].1, ret_ty, expr);
                 }
-                "is_subset" if values.len() == 2 && values[1].1 == recv_ty && ret_ty == Tys::BOOL => {
+                "append"
+                    if values.len() == 2 && ret_ty == Tys::UNIT && self.world.tys.kind(recv_ty) == K::RefMut && values[1].1 == recv_ty =>
+                {
                     let other = self.scalar(values[1].0, recv_ty)?;
                     let other_map = self.ptr_add(other, map_off);
-                    return self.emit_btree_subset(map_ptr, other_map, &bt, expr);
+                    return self.emit_btree_append(map_ptr, other_map, &bt, expr);
+                }
+                "is_subset" | "is_disjoint" if values.len() == 2 && values[1].1 == recv_ty && ret_ty == Tys::BOOL => {
+                    let other = self.scalar(values[1].0, recv_ty)?;
+                    let other_map = self.ptr_add(other, map_off);
+                    return self.emit_btree_set_relation(map_ptr, other_map, &bt, name == "is_disjoint", expr);
                 }
                 "union" if values.len() == 2 && values[1].1 == recv_ty => {
                     let Some(layout) = self.btree_union_layout(ret_ty)? else {
@@ -5609,40 +5626,14 @@ impl<'a> Lower<'a> {
                             }
                             return Ok(Some(V::Zst));
                         }
-                        if self.iter_item_ty(it_ty)?.is_none() {
-                            if let Some((mo2, _, bt2)) = self.btree_set_layout(it_ty)? {
-                                let p2 = self.spill(it_val, it_ty)?;
-                                let base2 = self.place_addr(p2, it_ty, expr)?;
-                                let mp2 = self.ptr_add(base2, mo2);
-                                if let Some(ii_def) = self
-                                    .world
-                                    .path_def("alloc::collections::btree::set::IntoIter")
-                                    .or_else(|| self.world.ext_def_by_path("alloc::collections::btree::set::IntoIter"))
-                                {
-                                    let args = self.world.tys.args_of(it_ty).to_vec();
-                                    let dst_it = self.world.tys.adt(ii_def, &args);
-                                    if let Some(iv) = self.emit_btree_iter_init(mp2, &bt2, dst_it, expr)? {
-                                        it_val = iv;
-                                        it_ty = dst_it;
-                                    }
-                                }
-                            } else if self.world.tys.kind(it_ty).is_ref() {
-                                let inner2 = self.world.tys.inner(it_ty);
-                                if let Some((mo2, _, bt2)) = self.btree_set_layout(inner2)?
-                                    && let Some(it_def) = self
-                                        .world
-                                        .path_def("alloc::collections::btree::set::Iter")
-                                        .or_else(|| self.world.ext_def_by_path("alloc::collections::btree::set::Iter"))
-                                {
-                                    let base2 = self.scalar(it_val, it_ty)?;
-                                    let mp2 = self.ptr_add(base2, mo2);
-                                    let dst_it = self.world.tys.adt(it_def, &[bt2.k_ty]);
-                                    if let Some(iv) = self.emit_btree_iter_init(mp2, &bt2, dst_it, expr)? {
-                                        it_val = iv;
-                                        it_ty = dst_it;
-                                    }
-                                }
-                            }
+                        if self.iter_item_ty(it_ty)?.is_none()
+                            && let Some(tr) = self.world.prelude_def("IntoIterator", true)
+                            && let Some(hash) = self.world.def_hash.get(&tr).copied()
+                            && let Some(dst) = self.world.normalize(hash, it_ty, "IntoIter")
+                            && let Some(iter) = self.try_lower_into_iter_val(it_val, it_ty, dst)?
+                        {
+                            it_val = iter;
+                            it_ty = dst;
                         }
                         if let Some(item_ty) = self.iter_item_ty(it_ty)? {
                             let direct_k = item_ty == bt.k_ty;

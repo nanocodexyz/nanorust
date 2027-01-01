@@ -567,9 +567,8 @@ fn hygienic_expansion(exp: nanorust_syntax::expand::Expansion, edition: nanorust
     resolve::resolve(&input, &resolve::NoExterns, &mut uses);
     let mut renames = BTreeMap::new();
     for usage in &uses {
-        if let Res::Local(actual) = usage.res
-            && let Some(&binding) = shadowed.get(&usage.token_lo)
-            && actual != binding
+        if let Some(&binding) = shadowed.get(&usage.token_lo)
+            && usage.res != Res::Local(binding)
         {
             renames.entry(binding).or_insert_with(|| {
                 let mut name = format!("__nr_binding_{binding}");
@@ -583,7 +582,11 @@ fn hygienic_expansion(exp: nanorust_syntax::expand::Expansion, edition: nanorust
     if renames.is_empty() {
         return text;
     }
-    let mut edits = renames.clone();
+    let mut edits = BTreeMap::new();
+    for (&binding, name) in &renames {
+        let token = binding + u32::from(kinds[binding as usize] == T::KwMut);
+        edits.insert(token, name.clone());
+    }
     for usage in uses {
         if let Res::Local(binding) = usage.res
             && let Some(name) = renames.get(&binding)

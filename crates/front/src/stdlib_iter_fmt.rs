@@ -3109,7 +3109,24 @@ impl<'a> Lower<'a> {
         Ok(None)
     }
 
+    pub(super) fn incoming_stream(&mut self, ty: Ty) -> Option<u32> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return None;
+        }
+        let path = match self.world.path_small(self.world.tys.a(ty)).as_str() {
+            "std::net::tcp::Incoming" => "std::net::tcp::TcpStream",
+            "std::os::unix::net::listener::Incoming" => "std::os::unix::net::stream::UnixStream",
+            _ => return None,
+        };
+        self.world.path_def(path)
+    }
+
     pub(super) fn iter_item_ty_extra(&mut self, ty: Ty) -> R<Option<Ty>> {
+        if let Some(inner) = self.shunt_inner(ty)
+            && let Some(item) = self.iter_item_ty(inner)?
+        {
+            return Ok(self.world.try_parts(item).map(|(value, _)| value));
+        }
         if let Some(item) = self.empty_iter_item(ty) {
             return Ok(Some(item));
         }
@@ -3335,10 +3352,8 @@ impl<'a> Lower<'a> {
             let err_ty = self.world.tys.adt(err_def, &[]);
             return Ok(Some(self.world.tys.adt(res_def, &[Tys::CHAR, err_ty])));
         }
-        if self.world.tys.kind(ty) == K::Adt
-            && self.world.path_small(self.world.tys.a(ty)) == "std::net::tcp::Incoming"
+        if let Some(ts_def) = self.incoming_stream(ty)
             && let Some(res_def) = self.world.prelude_def("Result", true)
-            && let Some(ts_def) = self.world.path_def("std::net::tcp::TcpStream")
             && let Some(err_def) = self
                 .world
                 .path_def("core::io::error::Error")
@@ -3632,6 +3647,9 @@ impl<'a> Lower<'a> {
         expr: u32,
     ) -> R<Option<V>> {
         let opt_def = self.world.tys.a(ret_ty);
+        if let Some(v) = self.emit_shunt_next(iter_addr, iter_ty, ret_ty, expr)? {
+            return Ok(Some(v));
+        }
         if let Some(v) = self.emit_env_vars_next(iter_addr, iter_ty, ret_ty, some_v, none_v)? {
             return Ok(Some(v));
         }
@@ -6387,8 +6405,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        if self.world.tys.kind(iter_ty) == K::Adt
-            && self.world.path_small(self.world.tys.a(iter_ty)) == "std::net::tcp::Incoming"
+        if self.incoming_stream(iter_ty).is_some()
             && let Some((lis_off, _)) = self.field_offset_by_name(iter_ty, "listener")?
             && let Some(res_def) = self.world.prelude_def("Result", true)
             && let Some(ok_v) = self.adt_variant_by_name(res_def, "Ok")
@@ -7764,12 +7781,12 @@ impl<'a> Lower<'a> {
         Ok(false)
     }
 
-    fn vec_collect_target(&mut self, ret_ty: Ty, item_ty: Ty) -> Option<(Ty, Option<CollectBranch>, bool)> {
+    fn collect_branch(&mut self, ret_ty: Ty) -> Option<CollectBranch> {
         if self.world.tys.kind(ret_ty) != K::Adt {
             return None;
         }
         let adt = self.world.tys.a(ret_ty);
-        let branch = if self.world.prelude_def("Option", true) == Some(adt) {
+        if self.world.prelude_def("Option", true) == Some(adt) {
             Some(CollectBranch {
                 success: self.adt_variant_by_name(adt, "Some")?,
                 failure: self.adt_variant_by_name(adt, "None")?,
@@ -7783,7 +7800,15 @@ impl<'a> Lower<'a> {
             })
         } else {
             None
-        };
+        }
+    }
+
+    fn vec_collect_target(&mut self, ret_ty: Ty, item_ty: Ty) -> Option<(Ty, Option<CollectBranch>, bool)> {
+        if self.world.tys.kind(ret_ty) != K::Adt {
+            return None;
+        }
+        let adt = self.world.tys.a(ret_ty);
+        let branch = self.collect_branch(ret_ty);
         let target = if branch.is_some() {
             self.world.tys.args_of(ret_ty).first().copied()?
         } else {
@@ -7818,6 +7843,161 @@ impl<'a> Lower<'a> {
             None => elem_ty,
         };
         (item_ty == expected).then_some((vec_ty, branch, boxed))
+    }
+
+    fn collect_failure(&mut self, src: Place, ty: Ty, branch: CollectBranch, dst: Ty, expr: u32) -> R<V> {
+        if let Some(error_ty) = branch.error_ty {
+            let field = self.project_field_any(src, ty, branch.failure, 0, expr)?;
+            let error = self.read(field, error_ty)?;
+            self.construct(dst, branch.failure, &[error])
+        } else {
+            self.construct(dst, branch.failure, &[])
+        }
+    }
+
+    fn shunt_inner(&mut self, ty: Ty) -> Option<Ty> {
+        if self.world.tys.kind(ty) != K::Adt || !self.world.path_eq(self.world.tys.a(ty), "core::iter::adapters::GenericShunt") {
+            return None;
+        }
+        let args = self.world.tys.args_of(ty);
+        args.get(args.len().checked_sub(2)?).copied()
+    }
+
+    fn emit_shunt_next(&mut self, addr: Value, ty: Ty, ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let Some(inner) = self.shunt_inner(ty) else {
+            return Ok(None);
+        };
+        let Some((iter_off, _)) = self.adt_field_by_name(ty, "iter")? else {
+            return Ok(None);
+        };
+        let Some((res_off, res_ref)) = self.adt_field_by_name(ty, "residual")? else {
+            return Ok(None);
+        };
+        let Some(item) = self.iter_item_ty(inner)? else { return Ok(None) };
+        let Some(branch) = self.collect_branch(item) else { return Ok(None) };
+        let Some(opt) = self.collect_branch(ret_ty) else { return Ok(None) };
+        let res_opt = self.world.tys.inner(res_ref);
+        let residual = self.world.tys.arg(res_opt, 0);
+        let next_ty = self.world.tys.adt(self.world.tys.a(ret_ty), &[item]);
+        let ptr = self.ptr_add(addr, iter_off);
+        let next = self
+            .emit_iter_next(ptr, inner, next_ty, expr)?
+            .ok_or(Error::Unsupported("fallible iterator", expr))?;
+        let next = self.spill(next, next_ty)?;
+        let more = self
+            .variant_test(next, next_ty, opt.success)?
+            .ok_or(Error::Unsupported("Option::Some", expr))?;
+        let inspect = self.b.create_block();
+        let done = self.b.create_block();
+        let success = self.b.create_block();
+        let failure = self.b.create_block();
+        let join = self.b.create_block();
+        let out = self.dest(ret_ty)?.ok_or(Error::Unsupported("iterator output", expr))?;
+        self.b.brif(more, inspect, &[], done, &[]);
+        self.b.switch_to_block(inspect);
+        let value = self.project_field_any(next, next_ty, opt.success, 0, expr)?;
+        let ok = self
+            .variant_test(value, item, branch.success)?
+            .ok_or(Error::Unsupported("fallible item", expr))?;
+        self.b.brif(ok, success, &[], failure, &[]);
+        self.b.switch_to_block(success);
+        let field = self.project_field_any(value, item, branch.success, 0, expr)?;
+        let item = self.read(field, self.world.tys.arg(item, 0))?;
+        let some = self.construct(ret_ty, opt.success, &[item])?;
+        self.store(out, some, ret_ty)?;
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(failure);
+        let item_ty = self.world.tys.arg(next_ty, 0);
+        let error = self.collect_failure(value, item_ty, branch, residual, expr)?;
+        let failed = self.construct(res_opt, opt.success, &[error])?;
+        let dest = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, res_off as i32);
+        if self.needs_drop(res_opt)? {
+            let pad = self.cleanup_pad()?;
+            self.drop_glue(dest, res_opt, pad)?;
+        }
+        self.store(Place::Mem(dest, None), failed, res_opt)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        let none = self.construct(ret_ty, opt.failure, &[])?;
+        self.store(out, none, ret_ty)?;
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(join);
+        self.read(out, ret_ty).map(Some)
+    }
+
+    fn try_user_collect(&mut self, iter: (V, Ty), ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let Some(branch) = self.collect_branch(ret_ty) else {
+            return Ok(None);
+        };
+        let dest_ty = self.world.tys.arg(ret_ty, 0);
+        if self.world.tys.kind(dest_ty) != K::Adt || self.world.ext.def_src.contains_key(&self.world.tys.a(dest_ty)) {
+            return Ok(None);
+        }
+        let Some(item) = self.iter_item_ty(iter.1)? else { return Ok(None) };
+        let Some((elem, residual)) = self.world.try_parts(item) else {
+            return Ok(None);
+        };
+        if self.world.tys.a(item) != self.world.tys.a(ret_ty) || self.world.try_parts(ret_ty) != Some((dest_ty, residual)) {
+            return Ok(None);
+        }
+        let Some(shunt) = self.world.path_def("core::iter::adapters::GenericShunt") else {
+            return Ok(None);
+        };
+        let shunt_ty = self.world.tys.adt(shunt, &[Tys::REGION, iter.1, residual]);
+        let Some(from_iter) = self.world.prelude_def("FromIterator", true) else {
+            return Ok(None);
+        };
+        let Some(method) = self.world.trait_method(from_iter, "from_iter") else {
+            return Ok(None);
+        };
+        let Some((implementation, args)) = self.world.resolve_trait_call(method, &[dest_ty, elem, shunt_ty]) else {
+            return Ok(None);
+        };
+        let args = self.world.tys.tuple(&args);
+        if !self.can_call_iter_impl(implementation, args) {
+            return Ok(None);
+        }
+        let abi = self.abi_for(implementation, args, expr)?;
+        let Some(option) = self.world.prelude_def("Option", true) else {
+            return Ok(None);
+        };
+        let res_ty = self.world.tys.adt(option, &[residual]);
+        let Some(opt) = self.collect_branch(res_ty) else { return Ok(None) };
+        let empty = self.construct(res_ty, opt.failure, &[])?;
+        let state = self.spill(empty, res_ty)?;
+        let addr = self.place_addr(state, res_ty, expr)?;
+        let shunt = self.construct(shunt_ty, NONE, &[iter.0, V::Scalar(addr)])?;
+        let depth = self.temps.len();
+        self.temps.push(super::Owned::Temp { addr, ty: res_ty });
+        let result = self.call_args(&abi, &[(shunt, shunt_ty)], dest_ty)?;
+        self.temps.truncate(depth);
+        let failed = self
+            .variant_test(state, res_ty, opt.success)?
+            .ok_or(Error::Unsupported("collection residual", expr))?;
+        let success = self.b.create_block();
+        let failure = self.b.create_block();
+        let join = self.b.create_block();
+        let out = self.dest(ret_ty)?.ok_or(Error::Unsupported("collection output", expr))?;
+        self.b.brif(failed, failure, &[], success, &[]);
+        self.b.switch_to_block(success);
+        let complete = self.construct(ret_ty, branch.success, &[result])?;
+        self.store(out, complete, ret_ty)?;
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(failure);
+        let field = self.project_field_any(state, res_ty, opt.success, 0, expr)?;
+        let error = self.collect_failure(field, residual, branch, ret_ty, expr)?;
+        self.store(out, error, ret_ty)?;
+        if self.needs_drop(dest_ty)? {
+            let partial = self.spill(result, dest_ty)?;
+            let ptr = self.place_addr(partial, dest_ty, expr)?;
+            self.temps.push(super::Owned::Temp { addr, ty: res_ty });
+            let pad = self.cleanup_pad()?;
+            self.temps.truncate(depth);
+            self.drop_glue(ptr, dest_ty, pad)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(join);
+        self.read(out, ret_ty).map(Some)
     }
 
     fn emit_collect_into_vec(&mut self, iter: (V, Ty), elem_ty: Ty, vec_ty: Ty, expr: u32) -> R<Option<V>> {
@@ -9344,7 +9524,7 @@ impl<'a> Lower<'a> {
             return false;
         };
         let rargs = self.world.tys.tuple(&rlist);
-        !self.world.ext.def_src.contains_key(&impl_fn) || self.world.ext_mono(impl_fn, rargs).is_some()
+        self.can_call_iter_impl(impl_fn, rargs)
     }
 
     #[inline(never)]
@@ -11398,6 +11578,12 @@ impl<'a> Lower<'a> {
                     self.world.tys.adt(vi_def, &[elem])
                 };
                 self.try_lower_into_iter_val(values[1].0, values[1].1, vi_ty)?.map(|iv| (iv, vi_ty))
+            } else if let Some(tr) = self.world.prelude_def("IntoIterator", true)
+                && let Some(hash) = self.world.def_hash.get(&tr).copied()
+                && let Some(dst) = self.world.normalize(hash, values[1].1, "IntoIter")
+                && self.iter_item_ty(dst)? == Some(it1)
+            {
+                self.try_lower_into_iter_val(values[1].0, values[1].1, dst)?.map(|v| (v, dst))
             } else {
                 None
             };
@@ -12765,13 +12951,7 @@ impl<'a> Lower<'a> {
                     let failed = self.b.create_block();
                     self.b.brif(present, append, &[], failed, &[]);
                     self.b.switch_to_block(failed);
-                    let failure = if let Some(error_ty) = branch.error_ty {
-                        let field = self.project_field_any(item_p, item_ty, branch.failure, 0, expr)?;
-                        let error = self.read(field, error_ty)?;
-                        self.construct(ret_ty, branch.failure, &[error])?
-                    } else {
-                        self.construct(ret_ty, branch.failure, &[])?
-                    };
+                    let failure = self.collect_failure(item_p, item_ty, branch, ret_ty, expr)?;
                     self.store(dest, failure, ret_ty)?;
                     if drop_iter
                         && let Some(error_ty) = branch.error_ty
@@ -12827,6 +13007,11 @@ impl<'a> Lower<'a> {
         }
 
         if name == "collect" && values.len() == 1 {
+            if self.world.lang_def("iterator") == Some(self.world.def_parent[def as usize])
+                && let Some(value) = self.try_user_collect(values[0], ret_ty, expr)?
+            {
+                return Ok(Some(value));
+            }
             let btree_ret_ty = if self.btree_map_layout(ret_ty)?.is_some() {
                 Some(ret_ty)
             } else if self.world.tys.kind(ret_ty) == K::Adt
@@ -18359,13 +18544,27 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let mid = self.world.tys.inner(recv_ty);
+        if self.world.tys.kind(mid) == K::Adt
+            && self.world.prelude_def("String", true) == Some(self.world.tys.a(mid))
+            && self.world.tys.kind(values[1].1) == K::Ref
+            && self.world.tys.inner(values[1].1) == Tys::STR
+            && let Some((ptr_off, cap_off, len_off, _)) = self.vec_field_offsets(mid)?
+            && let Some(ok_v) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "Ok")
+        {
+            let saddr = self.scalar(values[0].0, recv_ty)?;
+            let (buf, len) = self.pair(values[1].0, values[1].1)?;
+            self.emit_vec_extend_bytes(saddr, ptr_off, cap_off, len_off, buf, len)?;
+            return self.construct(ret_ty, ok_v, &[V::Zst]).map(Some);
+        }
         if self.world.tys.kind(mid) != K::RefMut || !matches!(self.lay(mid)?.repr, Repr::Scalar(_)) {
             return Ok(None);
         }
         let target = self.world.tys.inner(mid);
         let resolved = if self.world.tys.kind(target) == K::Adt && self.world.name(self.world.tys.a(target)) == "Formatter" {
             None
-        } else if self.world.tys.kind(target) == K::RefMut {
+        } else if self.world.tys.kind(target) == K::RefMut
+            || (self.world.tys.kind(target) == K::Adt && self.world.prelude_def("String", true) == Some(self.world.tys.a(target)))
+        {
             Some(None)
         } else if let Some(method) = self
             .world
