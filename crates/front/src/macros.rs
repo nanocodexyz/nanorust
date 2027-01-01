@@ -4300,15 +4300,22 @@ fn expand_json_macro(source: &str, file: &File, lo: usize, hi: usize) -> Option<
             }
             let mut colon = None;
             let mut depth = 0usize;
-            for (t, &k) in kinds.iter().enumerate().take(b).skip(a) {
+            let mut t = a;
+            while t < b {
+                let k = kinds[t];
                 if k.is_open() {
                     depth += 1;
                 } else if k.is_close() {
                     depth = depth.saturating_sub(1);
                 } else if depth == 0 && k == T::Colon {
+                    if t + 1 < b && kinds[t + 1] == T::Colon && file.tokens.end[t] == file.tokens.start[t + 1] {
+                        t += 2;
+                        continue;
+                    }
                     colon = Some(t);
                     break;
                 }
+                t += 1;
             }
             let colon = colon?;
             let key_txt = slice_text(source, file, a, colon);

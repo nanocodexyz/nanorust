@@ -555,7 +555,10 @@ fn hygienic_expansion(exp: nanorust_syntax::expand::Expansion, edition: nanorust
         let at = binding as usize;
         if exp.contexts[at] != 0
             && exp.contexts[usage.token_lo as usize] == 0
-            && (at >= 1 && kinds[at - 1] == T::KwLet || at >= 2 && kinds[at - 2] == T::KwLet && kinds[at - 1] == T::KwMut)
+            && matches!(
+                &kinds[..at],
+                [.., T::KwLet] | [.., T::KwLet, T::KwMut | T::KwRef] | [.., T::KwLet, T::KwRef, T::KwMut]
+            )
         {
             shadowed.insert(usage.token_lo, binding);
         }
@@ -582,11 +585,7 @@ fn hygienic_expansion(exp: nanorust_syntax::expand::Expansion, edition: nanorust
     if renames.is_empty() {
         return text;
     }
-    let mut edits = BTreeMap::new();
-    for (&binding, name) in &renames {
-        let token = binding + u32::from(kinds[binding as usize] == T::KwMut);
-        edits.insert(token, name.clone());
-    }
+    let mut edits = renames.clone();
     for usage in uses {
         if let Res::Local(binding) = usage.res
             && let Some(name) = renames.get(&binding)

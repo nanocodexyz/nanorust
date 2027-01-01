@@ -5,6 +5,12 @@ const BTREE_CAP: u64 = 2 * BTREE_B - 1;
 const BTREE_MIN_LEN: u64 = BTREE_B - 1;
 const BTREE_MID: u64 = 5;
 
+#[derive(Clone, Copy)]
+pub(super) enum BTreeComparison {
+    Equal { negate: bool },
+    Order(Ty),
+}
+
 enum BTreeInsert {
     ReturnOld(Ty),
     ReplaceValue,
@@ -3874,7 +3880,13 @@ impl<'a> Lower<'a> {
         self.canonical_owned(out_slot, dst_ty).map(Some)
     }
 
-    pub(super) fn try_lower_btree_eq(&mut self, lval: V, lty: Ty, rval: V, rty: Ty, negate: bool, expr: u32) -> R<Option<V>> {
+    pub(super) fn try_lower_btree_comparison(
+        &mut self,
+        (lval, lty): (V, Ty),
+        (rval, rty): (V, Ty),
+        comparison: BTreeComparison,
+        expr: u32,
+    ) -> R<Option<V>> {
         let li = self.world.tys.inner(lty);
         let ri = self.world.tys.inner(rty);
         if li != ri {
@@ -3898,18 +3910,31 @@ impl<'a> Lower<'a> {
         let zero8 = self.b.iconst(Type::I8, 0);
         let one8 = self.b.iconst(Type::I8, 1);
 
-        let eq_var = self.b.declare_var(Type::I8);
-        self.b.def_var(eq_var, zero8);
-        let same_len = self.b.icmp(IntCC::Eq, llen, rlen);
-        let check_empty = self.b.create_block();
+        let result = self.b.declare_var(Type::I8);
         let loop_init = self.b.create_block();
-        let ret_true = self.b.create_block();
+        let prefix = self.b.create_block();
         let done_bb = self.b.create_block();
-        self.b.brif(same_len, check_empty, &[], done_bb, &[]);
-
-        self.b.switch_to_block(check_empty);
-        let empty = self.b.icmp(IntCC::Eq, llen, zero64);
-        self.b.brif(empty, ret_true, &[], loop_init, &[]);
+        let (common, prefix_result) = match comparison {
+            BTreeComparison::Equal { .. } => {
+                self.b.def_var(result, zero8);
+                let same_len = self.b.icmp(IntCC::Eq, llen, rlen);
+                let check_empty = self.b.create_block();
+                self.b.brif(same_len, check_empty, &[], done_bb, &[]);
+                self.b.switch_to_block(check_empty);
+                (llen, one8)
+            }
+            BTreeComparison::Order(_) => {
+                let less = self.b.icmp(IntCC::Ult, llen, rlen);
+                let common = self.b.select(less, llen, rlen);
+                let greater = self.b.icmp(IntCC::Ugt, llen, rlen);
+                let minus_one = self.b.iconst(Type::I8, u8::MAX.into());
+                let ge = self.b.select(greater, one8, zero8);
+                let len_cmp = self.b.select(less, minus_one, ge);
+                (common, len_cmp)
+            }
+        };
+        let empty = self.b.icmp(IntCC::Eq, common, zero64);
+        self.b.brif(empty, prefix, &[], loop_init, &[]);
 
         self.b.switch_to_block(loop_init);
         let lroot = self.b.load(Type::Ptr, MemFlags::aligned(8), lp, bt.root_node_off as i32);
@@ -3928,7 +3953,7 @@ impl<'a> Lower<'a> {
         self.b.def_var(lidx_v, zero64);
         self.b.def_var(rnode_v, rfirst);
         self.b.def_var(ridx_v, zero64);
-        self.b.def_var(rem_v, llen);
+        self.b.def_var(rem_v, common);
 
         let head = self.b.create_block();
         let body = self.b.create_block();
@@ -3937,33 +3962,42 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(head);
         let rem = self.b.use_var(rem_v);
         let more = self.b.icmp(IntCC::Ugt, rem, zero64);
-        self.b.brif(more, body, &[], ret_true, &[]);
+        self.b.brif(more, body, &[], prefix, &[]);
 
         self.b.switch_to_block(body);
         let (lkp, lvp) = self.btree_advance_front(lnode_v, lidx_v, &bt);
         let (rkp, rvp) = self.btree_advance_front(rnode_v, ridx_v, &bt);
-        let keq = self.emit_value_eq(Place::Mem(lkp, None), Place::Mem(rkp, None), bt.k_ty, expr)?;
-        let next_check = self.b.create_block();
-        self.b.brif(keq, next_check, &[], done_bb, &[]);
-
-        self.b.switch_to_block(next_check);
-        if !is_set && bt.v_size > 0 {
-            let veq = self.emit_value_eq(Place::Mem(lvp, None), Place::Mem(rvp, None), bt.v_ty, expr)?;
-            let step_bb = self.b.create_block();
-            self.b.brif(veq, step_bb, &[], done_bb, &[]);
-            self.b.switch_to_block(step_bb);
+        let fields = [(lkp, rkp, bt.k_ty), (lvp, rvp, bt.v_ty)];
+        for (left, right, ty) in fields.into_iter().take(if is_set { 1 } else { 2 }) {
+            let lhs = Place::Mem(left, None);
+            let rhs = Place::Mem(right, None);
+            let equal = match comparison {
+                BTreeComparison::Equal { .. } => self.emit_value_eq(lhs, rhs, ty, expr)?,
+                BTreeComparison::Order(ord_ty) => {
+                    let order = self.emit_value_cmp(lhs, rhs, ty, ord_ty, expr)?;
+                    let raw = self.scalar(order, ord_ty)?;
+                    self.b.def_var(result, raw);
+                    self.b.icmp(IntCC::Eq, raw, zero8)
+                }
+            };
+            let next = self.b.create_block();
+            self.b.brif(equal, next, &[], done_bb, &[]);
+            self.b.switch_to_block(next);
         }
         let nrem = self.b.binary(BinaryOp::Isub, rem, one64);
         self.b.def_var(rem_v, nrem);
         self.b.jump(head, &[]);
 
-        self.b.switch_to_block(ret_true);
-        self.b.def_var(eq_var, one8);
+        self.b.switch_to_block(prefix);
+        self.b.def_var(result, prefix_result);
         self.b.jump(done_bb, &[]);
 
         self.b.switch_to_block(done_bb);
-        let res = self.b.use_var(eq_var);
-        let out = if negate { self.b.binary(BinaryOp::Bxor, res, one8) } else { res };
+        let value = self.b.use_var(result);
+        let out = match comparison {
+            BTreeComparison::Equal { negate: true } => self.b.binary(BinaryOp::Bxor, value, one8),
+            _ => value,
+        };
         Ok(Some(V::Scalar(out)))
     }
 

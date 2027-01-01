@@ -5580,6 +5580,10 @@ impl World {
         res
     }
 
+    pub(crate) fn is_control_flow(&self, def: u32) -> bool {
+        self.path_eq(def, "core::ops::control_flow::ControlFlow")
+    }
+
     pub fn try_parts(&mut self, ty: Ty) -> Option<(Ty, Ty)> {
         if self.tys.kind(ty) != K::Adt {
             return None;
@@ -5596,6 +5600,10 @@ impl World {
         if def == result && args.len() == 2 {
             let residual = self.tys.adt(result, &[never, args[1]]);
             return Some((args[0], residual));
+        }
+        if self.is_control_flow(def) && args.len() == 2 {
+            let residual = self.tys.adt(def, &[args[0], never]);
+            return Some((args[1], residual));
         }
         if self.path_small(def) == "core::task::poll::Poll" && args.len() == 1 {
             let inner = args[0];

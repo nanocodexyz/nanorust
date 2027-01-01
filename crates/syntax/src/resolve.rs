@@ -977,7 +977,7 @@ impl<'a> Resolver<'a> {
                         }
                     }
                 }
-                self.bind_stack.push((name, lo));
+                self.bind_stack.push((name, name_token));
                 for i in klo..khi {
                     let kid = self.child_stack[i];
                     self.bind_pattern(kid, module);

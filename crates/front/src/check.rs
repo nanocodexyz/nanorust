@@ -7072,6 +7072,9 @@ impl<'a> Cx<'a> {
                         } else if self.world.prelude_def("Result", true) == Some(rdef) {
                             let ev = self.fresh(K::Var);
                             Expect::Has(self.world.tys.adt(rdef, &[exp_ty, ev]))
+                        } else if self.world.is_control_flow(rdef) && self.world.tys.args_of(ret_s).len() == 2 {
+                            let break_ty = self.world.tys.arg(ret_s, 0);
+                            Expect::Has(self.world.tys.adt(rdef, &[break_ty, exp_ty]))
                         } else {
                             Expect::None
                         }
@@ -7105,6 +7108,12 @@ impl<'a> Cx<'a> {
                             let _ = self.unify(ret, res_ty);
                             self.try_err_defaults.push((err_var, err_ty));
                             ret = self.shallow(self.t.ret);
+                        } else if self.world.is_control_flow(s_def) {
+                            let cont = self.fresh(K::Var);
+                            let break_ty = self.world.tys.arg(s, 0);
+                            let flow = self.world.tys.adt(s_def, &[break_ty, cont]);
+                            let _ = self.unify(ret, flow);
+                            ret = self.shallow(self.t.ret);
                         }
                     }
                 } else if self.world.tys.kind(s) == K::Adt
@@ -7135,7 +7144,18 @@ impl<'a> Cx<'a> {
                         self.try_err_defaults.push((ret_err, inner_err));
                     }
                 }
-                if self.world.tys.kind(ret) == K::Adt
+                let source_flow = self.world.is_control_flow(self.world.tys.a(residual));
+                let target_flow = self.world.tys.kind(ret) == K::Adt && self.world.is_control_flow(self.world.tys.a(ret));
+                if source_flow || target_flow {
+                    if !source_flow
+                        || !target_flow
+                        || self.world.tys.args_of(ret).len() != 2
+                        || !self.unify(self.world.tys.arg(residual, 0), self.world.tys.arg(ret, 0))
+                    {
+                        return type_error("incompatible ControlFlow residual", expr);
+                    }
+                    s = self.resolve_vars(ty);
+                } else if self.world.tys.kind(ret) == K::Adt
                     && self.world.path_small(self.world.tys.a(ret)) == "core::task::poll::Poll"
                     && Some(self.world.tys.a(residual)) == res_def
                 {
@@ -9841,6 +9861,33 @@ impl<'a> Cx<'a> {
                 loop {
                     match self.src.kind(operand) {
                         N::ExprParen => {}
+                        N::ExprBlock => {
+                            let Some(block) = self.src.first_child(operand).filter(|&c| self.src.kind(c) == N::Block) else {
+                                break;
+                            };
+                            let Some(tail) = self
+                                .src
+                                .children(block)
+                                .into_iter()
+                                .rev()
+                                .find(|&stmt| !crate::collect::cfg_off(&self.src, self.items.cfg_for(self.t.file), stmt))
+                            else {
+                                break;
+                            };
+                            if self.src.kind(tail) != N::StmtExpr {
+                                break;
+                            }
+                            let Some(value) = self
+                                .src
+                                .children(tail)
+                                .into_iter()
+                                .find(|&c| self.src.kind(c).category() == Category::Expr)
+                            else {
+                                break;
+                            };
+                            operand = value;
+                            continue;
+                        }
                         N::ExprRef if raw_ref && !borrowed => borrowed = true,
                         _ => break,
                     }
@@ -13410,6 +13457,12 @@ impl<'a> Cx<'a> {
             && let Some(item_ty) = self.world.normalize(iterator_hash, base_ty_z, "Item")
         {
             (base_ty_z, self.world.normalize_deep(item_ty))
+        } else if matches!(self.world.tys.kind(base_ty_z), K::Alias | K::Param)
+            && let Some(iterator) = self.world.lang_def("iterator")
+            && self.implemented(iterator, &[base_ty_z], 0)?
+            && let Some(item) = self.iter_item_ty(base_ty_z, 0)
+        {
+            (base_ty_z, item)
         } else if self.world.tys.kind(base_ty_z) == K::Array {
             builtin_base = true;
             (base_ty_z, self.world.tys.inner(base_ty_z))
@@ -13650,6 +13703,17 @@ impl<'a> Cx<'a> {
                     return Ok(None);
                 }
                 let hint_ty = turbo.first().copied().unwrap_or_else(|| expect.ty());
+                if !turbo.is_empty()
+                    && let Expect::Has(target) = expect
+                    && self.world.tys.kind(hint_ty) == K::Adt
+                    && self.world.prelude_def("Result", true) == Some(self.world.tys.a(hint_ty))
+                    && self.has_unresolved(hint_ty)
+                {
+                    let snap = self.snapshot();
+                    if !self.unify(hint_ty, target) {
+                        self.rollback(snap);
+                    }
+                }
                 if !hint_ty.is_none() {
                     let h = self.normalize(hint_ty);
                     if let Some(tag) = self.resolve_collect_target(expr, item, h)? {
@@ -16987,6 +17051,17 @@ impl<'a> Cx<'a> {
     }
 
     fn infer_std_method_generics(&mut self, name: &str, method_parent: u32, self_ty: Ty, generic: &[Ty], args: &[u32]) {
+        if matches!(name, "strip_prefix" | "strip_suffix")
+            && self.world.tys.kind(self_ty) == K::Slice
+            && let [arg] = args
+            && !self.t.ty(*arg).is_none()
+            && let pat = self.shallow(self.t.ty(*arg))
+            && self.world.tys.kind(pat).is_ref()
+            && let inner = self.shallow(self.world.tys.inner(pat))
+            && matches!(self.world.tys.kind(inner), K::Array | K::Slice)
+        {
+            let _ = self.unify(self.world.tys.inner(self_ty), self.world.tys.inner(inner));
+        }
         if name == "unzip"
             && args.is_empty()
             && generic.len() >= 3
@@ -17530,11 +17605,14 @@ impl<'a> Cx<'a> {
             self.diverges = cond_diverges;
             return Ok(Tys::UNIT);
         };
-        if let Expect::Has(target) = expect {
-            self.diverges = false;
-            let then_ty = self.check_block(then, Expect::Has(target))?;
-            let then_diverges = self.diverges;
-            self.scopes.truncate(scope);
+        self.diverges = false;
+        let then_expect = if matches!(expect, Expect::Has(_)) { expect } else { Expect::None };
+        let then_ty = self.check_block(then, then_expect)?;
+        let then_diverges = self.diverges;
+        self.scopes.truncate(scope);
+        if let Expect::Has(target) = expect
+            && !(self.kind_of(target) == K::Var && self.kind_of(then_ty) == K::FnDef)
+        {
             self.coerce_branch(then, then_ty, target)?;
             self.diverges = false;
             let else_ty = self.check_expr(els, Expect::Has(target))?;
@@ -17545,10 +17623,6 @@ impl<'a> Cx<'a> {
             let else_never = self.kind_of(else_ty) == K::Never;
             return if then_never && else_never { Ok(Tys::NEVER) } else { Ok(target) };
         }
-        self.diverges = false;
-        let then_ty = self.check_block(then, Expect::None)?;
-        let then_diverges = self.diverges;
-        self.scopes.truncate(scope);
         let then_never = self.kind_of(then_ty) == K::Never;
         let else_expect = if then_never || self.is_coercible_ref(then_ty) {
             Expect::None

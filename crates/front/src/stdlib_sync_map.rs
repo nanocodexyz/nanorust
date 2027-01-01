@@ -11730,7 +11730,7 @@ impl<'a> Lower<'a> {
             }
         }
 
-        if name == "thread" && values.len() == 1 && rk.is_ref() && self.world.tys.kind(ret_ty).is_ref() {
+        if matches!(name.as_str(), "thread" | "is_finished") && values.len() == 1 && rk.is_ref() {
             let handle = self.world.tys.inner(recv_ty);
             if self.world.tys.kind(handle) == K::Adt
                 && matches!(
@@ -11740,7 +11740,24 @@ impl<'a> Lower<'a> {
             {
                 self.world.load_adt(self.world.tys.a(handle));
                 let (layout, fields) = self.field_layout(handle, NONE)?;
-                if let [inner] = &*fields
+                if name == "is_finished"
+                    && ret_ty == Tys::BOOL
+                    && let [inner] = &*fields
+                    && let Some((offset, packet)) = self.field_offset_by_name(*inner, "packet")?
+                    && let Some((_, _, strong_off, _, _, _, _, _)) = self.arc_layout(packet)?
+                {
+                    let ptr = self.scalar(values[0].0, recv_ty)?;
+                    let arc = self
+                        .b
+                        .load(Type::Ptr, MemFlags::aligned(8), ptr, (layout.offsets[0] + offset) as i32);
+                    let strong = self.ptr_add(arc, strong_off);
+                    let count = self.b.atomic_load(Type::I64, AtomicOrdering::Acquire, strong);
+                    let one = self.b.iconst(Type::I64, 1);
+                    return Ok(Some(V::Scalar(self.b.icmp(IntCC::Eq, count, one))));
+                }
+                if name == "thread"
+                    && self.world.tys.kind(ret_ty).is_ref()
+                    && let [inner] = &*fields
                     && let Some((offset, thread)) = self.field_offset_by_name(*inner, "thread")?
                     && self.world.tys.inner(ret_ty) == thread
                 {

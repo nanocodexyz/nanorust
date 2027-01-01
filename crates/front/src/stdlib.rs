@@ -1,3 +1,4 @@
+use super::stdlib_btree::BTreeComparison;
 use super::{Lower, Place, V};
 use crate::ty::{K, Ty, Tys};
 use crate::world::{DefKind, NONE, Repr};
@@ -11418,6 +11419,7 @@ impl<'a> Lower<'a> {
                     | "spawn"
                     | "spawn_scoped"
                     | "stack_size"
+                    | "is_finished"
                     | "notify_one"
                     | "notify_all"
                     | "load"
@@ -11450,6 +11452,8 @@ impl<'a> Lower<'a> {
                     | "hash"
                     | "is_some"
                     | "is_none"
+                    | "is_break"
+                    | "is_continue"
                     | "is_some_and"
                     | "take_if"
                     | "read_to_string"
@@ -11628,6 +11632,7 @@ impl<'a> Lower<'a> {
                     | "to_mut"
                     | "split_terminator"
                     | "into_string"
+                    | "into_encoded_bytes"
                     | "into_vec"
                     | "into_sorted_vec"
                     | "valid_up_to"
@@ -15149,23 +15154,24 @@ impl<'a> Lower<'a> {
             }
         }
 
-        if name == "checked_add"
+        if matches!(name.as_str(), "checked_add" | "saturating_add")
             && values.len() == 2
             && rk == K::Adt
             && self.world.path_eq(self.world.tys.a(recv_ty), "core::num::nonzero::NonZero")
             && self.world.tys.args_of(recv_ty) == [values[1].1]
             && self.world.tys.kind(values[1].1).is_int()
             && !self.world.tys.kind(values[1].1).is_signed()
-            && self.is_option_ty(ret_ty)
-            && self.world.tys.args_of(ret_ty) == [recv_ty]
+            && ((name == "checked_add" && self.is_option_ty(ret_ty) && self.world.tys.args_of(ret_ty) == [recv_ty])
+                || (name == "saturating_add" && ret_ty == recv_ty))
             && self.lay(ret_ty)?.size == self.lay(values[1].1)?.size
         {
             let a = self.scalar(values[0].0, recv_ty)?;
             let b = self.scalar(values[1].0, values[1].1)?;
             let sum = self.b.binary(BinaryOp::Iadd, a, b);
             let overflow = self.b.icmp(IntCC::Ult, sum, a);
-            let none = self.b.iconst(self.b.body.value_type(sum), 0);
-            return Ok(Some(V::Scalar(self.b.select(overflow, none, sum))));
+            let ir = self.b.body.value_type(sum);
+            let fallback = self.b.iconst(ir, if name == "checked_add" { 0 } else { ir.mask() });
+            return Ok(Some(V::Scalar(self.b.select(overflow, fallback, sum))));
         }
         if values.len() == 1
             && name == "get"
@@ -23174,15 +23180,26 @@ impl<'a> Lower<'a> {
             }
         }
 
-        if values.len() == 1 && matches!(name.as_str(), "is_some" | "is_none") && rk.is_ref() && ret_ty == Tys::BOOL {
+        if values.len() == 1 && rk.is_ref() && ret_ty == Tys::BOOL {
             let inner = self.world.tys.inner(recv_ty);
-            if self.world.tys.kind(inner) == K::Adt
-                && self.world.prelude_def("Option", true) == Some(self.world.tys.a(inner))
-                && let Some(vname) = self.adt_variant_by_name(self.world.tys.a(inner), if name == "is_some" { "Some" } else { "None" })
-            {
-                let addr = self.scalar(values[0].0, recv_ty)?;
-                if let Some(cond) = self.variant_test(Place::Mem(addr, None), inner, vname)? {
-                    return Ok(Some(V::Scalar(cond)));
+            if self.world.tys.kind(inner) == K::Adt {
+                let adt = self.world.tys.a(inner);
+                let variant = match name.as_str() {
+                    "is_some" | "is_none" if self.world.prelude_def("Option", true) == Some(adt) => {
+                        Some(if name == "is_some" { "Some" } else { "None" })
+                    }
+                    "is_break" | "is_continue" if self.world.is_control_flow(adt) => {
+                        Some(if name == "is_break" { "Break" } else { "Continue" })
+                    }
+                    _ => None,
+                };
+                if let Some(variant) = variant
+                    && let Some(vname) = self.adt_variant_by_name(adt, variant)
+                {
+                    let addr = self.scalar(values[0].0, recv_ty)?;
+                    if let Some(cond) = self.variant_test(Place::Mem(addr, None), inner, vname)? {
+                        return Ok(Some(V::Scalar(cond)));
+                    }
                 }
             }
         }
@@ -28205,14 +28222,14 @@ impl<'a> Lower<'a> {
         }
 
         if self.world.path_eq(adt, "std::ffi::os_str::OsString") && values.len() == 1 {
-            if name == "into_vec"
+            if matches!(name, "into_vec" | "into_encoded_bytes")
                 && let Some((in1_off, buf_ty)) = self.field_offset_by_name(recv_ty, "inner")?
                 && let Some((in2_off, vec_ty)) = self.field_offset_by_name(buf_ty, "inner")?
+                && vec_ty == ret_ty
             {
                 let place = self.spill(values[0].0, recv_ty)?;
                 let addr = self.place_addr(place, recv_ty, expr)?;
                 let vp = self.ptr_add(addr, in1_off + in2_off);
-                let _ = vec_ty;
                 return self.canonical_owned(vp, ret_ty).map(Some);
             }
             if name == "into_string"
@@ -29723,7 +29740,7 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(self.b.icmp(if negate { IntCC::Ne } else { IntCC::Eq }, a, b))));
             }
         }
-        if let Some(v) = self.try_lower_btree_eq(lval, lty, rval, rty, negate, expr)? {
+        if let Some(v) = self.try_lower_btree_comparison((lval, lty), (rval, rty), BTreeComparison::Equal { negate }, expr)? {
             return Ok(Some(v));
         }
         if let Some(v) = self.try_lower_hashmap_relation((lval, lty), (rval, rty), IntCC::Eq, negate, expr)? {
@@ -30828,6 +30845,9 @@ impl<'a> Lower<'a> {
         if li != ri {
             return Ok(None);
         }
+        if let Some(v) = self.try_lower_btree_comparison((lval, lty), (rval, rty), BTreeComparison::Order(ord_ty), expr)? {
+            return Ok(Some(v));
+        }
         if let Some(ra) = self.rc_arc_layout(li)? {
             let laddr = self.scalar(lval, lty)?;
             let raddr = self.scalar(rval, rty)?;
@@ -31359,6 +31379,16 @@ impl<'a> Lower<'a> {
         }
         if k == K::Adt {
             let def = self.world.tys.a(ty);
+            if self.world.path_eq(def, "alloc::collections::btree::map::BTreeMap")
+                && let &[key, value, ..] = self.world.tys.args_of(ty)
+            {
+                return self.is_inline_total_ord(key) && self.is_inline_total_ord(value);
+            }
+            if self.world.path_eq(def, "alloc::collections::btree::set::BTreeSet")
+                && let Some(&key) = self.world.tys.args_of(ty).first()
+            {
+                return self.is_inline_total_ord(key);
+            }
             if self.world.path_eq(def, "alloc::borrow::Cow")
                 && let Some(&borrowed) = self.world.tys.args_of(ty).last()
                 && matches!(self.world.tys.kind(borrowed), K::Str | K::Slice)
