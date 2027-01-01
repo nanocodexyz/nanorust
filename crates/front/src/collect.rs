@@ -2894,6 +2894,47 @@ impl TyCx<'_> {
         self.lower_ty_inner(world, node, &mut TyPosition::Return)
     }
 
+    fn segment_args(&self, world: &mut World, src: &Src, seg: u32, position: &mut TyPosition<'_>) -> R<Vec<Ty>> {
+        let mut args = Vec::new();
+        if let Some(generic) = seg_generic_args(src, seg) {
+            for arg in src.children(generic) {
+                if src.kind(arg) == N::Lifetime {
+                    continue;
+                }
+                if src.kind(arg) == N::ConstArg {
+                    if let Some(cty) = self.lower_const_arg(world, arg) {
+                        args.push(cty);
+                        continue;
+                    }
+                    return unsupported("generic argument kind", arg);
+                }
+                if src.kind(arg).category() != nanorust_syntax::Category::Ty {
+                    return unsupported("generic argument kind", arg);
+                }
+                let lowered = match self.lower_ty_inner(world, arg, position) {
+                    Ok(ty) => ty,
+                    Err(err) => match self.lower_const_arg(world, arg) {
+                        Some(cty) => cty,
+                        None => return Err(err),
+                    },
+                };
+                args.push(lowered);
+            }
+        }
+        Ok(args)
+    }
+
+    fn lower_assoc_path(&self, world: &mut World, src: &Src, mut receiver: Ty, segments: &[u32], position: &mut TyPosition<'_>) -> R<Ty> {
+        for &seg in segments {
+            let Some(alias) = resolve_assoc_ty_on_ty(world, self.owner, receiver, seg_name(src, seg)) else {
+                return unsupported("type path kind", seg);
+            };
+            let args = self.segment_args(world, src, seg, position)?;
+            receiver = apply_assoc_args(world, alias, &args);
+        }
+        Ok(receiver)
+    }
+
     fn lower_ty_inner(&self, world: &mut World, node: u32, position: &mut TyPosition<'_>) -> R<Ty> {
         let src = self.items.files[self.file as usize].src();
         match src.kind(node) {
@@ -2971,7 +3012,8 @@ impl TyCx<'_> {
                         } else {
                             (None, Vec::new())
                         };
-                        if !world.tys.has_param(qself) && trait_args.iter().all(|&a| !world.tys.has_param(a)) {
+                        let assoc_args = self.segment_args(world, &src, assoc_seg, position)?;
+                        if assoc_args.is_empty() && !world.tys.has_param(qself) && trait_args.iter().all(|&a| !world.tys.has_param(a)) {
                             let mut resolved_impl_ty: Option<Ty> = None;
                             let mut ambiguous = false;
                             for (&imp, &imp_self) in world.impl_self.iter() {
@@ -3007,17 +3049,20 @@ impl TyCx<'_> {
                         if let Some(td) = trait_def {
                             if let Some(assoc_def) = world.trait_assoc_ty(td, assoc_name) {
                                 let alias = intern_assoc_alias_with_args(world, assoc_def, qself, &trait_args);
+                                let alias = apply_assoc_args(world, alias, &assoc_args);
                                 return Ok(world.normalize_deep(alias));
                             }
                             for (st, st_args) in world.supertraits(td, &trait_args) {
                                 if let Some(assoc_def) = world.trait_assoc_ty(st, assoc_name) {
                                     let st_trait_args = if st_args.len() > 1 { &st_args[1..] } else { &[] };
                                     let alias = intern_assoc_alias_with_args(world, assoc_def, qself, st_trait_args);
+                                    let alias = apply_assoc_args(world, alias, &assoc_args);
                                     return Ok(world.normalize_deep(alias));
                                 }
                             }
                         }
                         if let Some(alias) = resolve_assoc_ty_on_ty(world, self.owner, qself, assoc_name) {
+                            let alias = apply_assoc_args(world, alias, &assoc_args);
                             return Ok(world.normalize_deep(alias));
                         }
                     }
@@ -3026,49 +3071,22 @@ impl TyCx<'_> {
                     return unsupported("unresolved type path", node);
                 };
                 let last = *segs.last().expect("segment");
-                let mut args = Vec::new();
-                if let Some(generic) = seg_generic_args(&src, last) {
-                    for arg in src.children(generic) {
-                        if src.kind(arg) == N::Lifetime {
-                            continue;
-                        }
-                        if src.kind(arg) == N::ConstArg {
-                            if let Some(cty) = self.lower_const_arg(world, arg) {
-                                args.push(cty);
-                                continue;
-                            }
-                            return unsupported("generic argument kind", arg);
-                        }
-                        if src.kind(arg).category() != nanorust_syntax::Category::Ty {
-                            return unsupported("generic argument kind", arg);
-                        }
-                        let lowered = match self.lower_ty_inner(world, arg, position) {
-                            Ok(ty) => ty,
-                            Err(err) => match self.lower_const_arg(world, arg) {
-                                Some(cty) => cty,
-                                None => return Err(err),
-                            },
-                        };
-                        args.push(lowered);
-                    }
-                }
+                let args = if matches!(res, PathRes::Param(_) | PathRes::SelfTy) {
+                    Vec::new()
+                } else {
+                    self.segment_args(world, &src, last, position)?
+                };
                 match res {
                     PathRes::Prim(kind) => Ok(Tys::prim(kind)),
                     PathRes::Param(index) => {
-                        let mut cur = world.tys.param(index);
-                        for &seg in &segs[1..] {
-                            let assoc_name = seg_name(&src, seg);
-                            let Some(alias) = resolve_assoc_ty_on_ty(world, self.owner, cur, assoc_name) else {
-                                return unsupported("type path kind", node);
-                            };
-                            cur = alias;
-                        }
-                        Ok(cur)
+                        let receiver = world.tys.param(index);
+                        self.lower_assoc_path(world, &src, receiver, &segs[1..], position)
                     }
                     PathRes::SelfTy if !self.self_ty.is_none() => {
                         if segs.len() == 1 {
                             return Ok(self.self_ty);
                         }
+                        let first_args = self.segment_args(world, &src, segs[1], position)?;
                         let first_name = seg_name(&src, segs[1]);
                         let first_sym = world.syms.intern(first_name);
                         let mut cur_opt: Option<Ty> = None;
@@ -3081,6 +3099,14 @@ impl TyCx<'_> {
                                 {
                                     let t = world.def_ty[assoc_def as usize];
                                     if !t.is_none() && t != Tys::ERROR {
+                                        if !first_args.is_empty() {
+                                            let mut binds = (0..world.def_params[enc as usize])
+                                                .map(|index| world.tys.param(index))
+                                                .collect::<Vec<_>>();
+                                            binds.extend_from_slice(&first_args);
+                                            let value = world.subst_ty(t, &binds);
+                                            return self.lower_assoc_path(world, &src, value, &segs[2..], position);
+                                        }
                                         cur_opt = Some(t);
                                     }
                                 }
@@ -3226,17 +3252,11 @@ impl TyCx<'_> {
                                 cur_opt = resolve_assoc_ty_on_ty(world, self.owner, self.self_ty, first_name);
                             }
                         }
-                        let Some(mut cur) = cur_opt else {
+                        let Some(cur) = cur_opt else {
                             return unsupported("type path kind", node);
                         };
-                        for &seg in &segs[2..] {
-                            let assoc_name = seg_name(&src, seg);
-                            let Some(alias) = resolve_assoc_ty_on_ty(world, self.owner, cur, assoc_name) else {
-                                return unsupported("type path kind", node);
-                            };
-                            cur = alias;
-                        }
-                        Ok(cur)
+                        let receiver = apply_assoc_args(world, cur, &first_args);
+                        self.lower_assoc_path(world, &src, receiver, &segs[2..], position)
                     }
                     PathRes::Def(def)
                         if matches!(world.kind(def), DefKind::Struct | DefKind::Enum | DefKind::Union)
@@ -10169,15 +10189,7 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
     {
         return Ok(());
     }
-    let is_trait_assoc = world.kind(def) == DefKind::AssocTy
-        && world.def_parent[def as usize] != NONE
-        && world.kind(world.def_parent[def as usize]) == DefKind::Trait;
-    let params = if is_trait_assoc {
-        let parent = world.def_parent[def as usize];
-        items.params.get(&parent).cloned().unwrap_or_default()
-    } else {
-        items.params.get(&def).cloned().unwrap_or_default()
-    };
+    let params = items.params.get(&def).cloned().unwrap_or_default();
     let parent_is_trait = world.def_parent[def as usize] != NONE && world.kind(world.def_parent[def as usize]) == DefKind::Trait;
     let self_ty = if world.kind(def) == DefKind::Trait || parent_is_trait {
         world.tys.param(0)
@@ -10322,6 +10334,15 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
     Ok(())
 }
 
+fn apply_assoc_args(world: &mut World, alias: Ty, args: &[Ty]) -> Ty {
+    if args.is_empty() || world.tys.kind(alias) != K::Alias {
+        return alias;
+    }
+    let mut prefix = world.tys.args_of(alias).to_vec();
+    prefix.extend_from_slice(args);
+    world.tys.intern(K::Alias, world.tys.a(alias), 0, &prefix)
+}
+
 fn intern_assoc_alias_with_args(world: &mut World, assoc_def: u32, self_ty: Ty, trait_args: &[Ty]) -> Ty {
     if trait_args.is_empty() {
         return intern_assoc_alias(world, assoc_def, self_ty);
@@ -10398,6 +10419,9 @@ fn propagate_trait_assoc_bounds(world: &mut World, def: u32, self_ty: Ty, trait_
     let mut add_bounds: Vec<(Ty, u32, Vec<Ty>)> = Vec::new();
     let mut add_projs: Vec<(Ty, u32, u32, Ty)> = Vec::new();
     for assoc_def in assoc_defs {
+        if world.def_params[assoc_def as usize] > world.def_params[trait_def as usize] {
+            continue;
+        }
         let alias_ty = intern_assoc_alias_with_args(world, assoc_def, self_ty, trait_args);
         if let Some(blist) = world.bounds.get(&assoc_def).cloned() {
             for (_, b_trait, b_args) in blist {

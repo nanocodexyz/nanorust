@@ -1651,6 +1651,24 @@ impl<'a> Cx<'a> {
                 }
             }
             None => {
+                if head_k == K::Adt
+                    && self.world.tys.has_infer(zonked[0])
+                    && self.world.trait_impls_by_adt.contains_key(&(parent, self.world.tys.a(zonked[0])))
+                {
+                    let snapshot = self.snapshot();
+                    if self.unify_unique_trait_impl(parent, &zonked).is_ok() {
+                        let receiver = self.resolve_vars(zonked[0]);
+                        if receiver != zonked[0] {
+                            let resolved = zonked.iter().map(|&arg| self.resolve_vars(arg)).collect::<Vec<_>>();
+                            if let Some(value) = self.world.normalize_assoc(assoc, &resolved)
+                                && value != ty
+                            {
+                                return self.normalize(value);
+                            }
+                        }
+                    }
+                    self.rollback(snapshot);
+                }
                 if is_iter_item
                     && let Some(item) = self.iter_item_ty(zonked[0], 0)
                     && item != ty
@@ -1822,7 +1840,7 @@ impl<'a> Cx<'a> {
                 if !self.world.match_ty(impl_self, self_ty, &mut binds) {
                     continue;
                 }
-                if let Some(sub) = self.world.local_assoc_value(imp, assoc_sym, binds) {
+                if let Some(sub) = self.world.local_assoc_value(imp, assoc_sym, binds, &[]) {
                     match unique {
                         None => unique = Some(sub),
                         Some(prev) if prev == sub => {}
@@ -6033,6 +6051,12 @@ impl<'a> Cx<'a> {
         if self.src.kind(node) == N::ExprParen {
             return self.eval_repeat_int(self.src.first_child(node)?, env, budget);
         }
+        if self.src.kind(node) == N::ExprCast && self.shallow(self.t.ty(node)) == Tys::USIZE {
+            let parts = self.src.children(node);
+            if self.src.kind(parts[1]) == N::TyInfer && self.kind_of(self.t.ty(parts[0])).is_int() {
+                return self.eval_repeat_int(parts[0], env, budget);
+            }
+        }
         if self.src.kind(node) == N::ExprBinary && self.t.ty(node) == Tys::USIZE {
             if self.t.res(node) != Res::Builtin {
                 return None;
@@ -9191,6 +9215,20 @@ impl<'a> Cx<'a> {
         if !self.unify(pattern, self_ty) {
             return unsupported("associated item of a different instantiation", node);
         }
+        let parent = self.world.def_parent[def as usize];
+        if self.world.tys.has_param(self_ty)
+            && let Some((trait_def, patterns)) = self.world.impl_trait.get(&parent).cloned()
+            && !patterns.is_empty()
+        {
+            let mut bounds = self.param_bounds(self_ty).into_iter().filter(|(td, _)| *td == trait_def);
+            if let Some((_, bound)) = bounds.next()
+                && bounds.all(|(_, other)| bound == other)
+            {
+                let mut prefix = vec![self_ty];
+                prefix.extend(patterns.into_iter().map(|pattern| self.world.subst_ty(pattern, &args)));
+                self.bound_args_match(trait_def, &bound, &prefix);
+            }
+        }
         Ok(args)
     }
 
@@ -10009,7 +10047,7 @@ impl<'a> Cx<'a> {
                 let parent = self.world.def_parent[def as usize];
                 if parent != NONE
                     && self.world.kind(parent) == DefKind::Trait
-                    && self.world.name(def) == "from"
+                    && matches!(self.world.name(def), "from" | "try_from")
                     && generic.len() >= 2
                     && generic.iter().any(|&g| self.has_unresolved(g))
                 {
@@ -15387,6 +15425,7 @@ impl<'a> Cx<'a> {
         } else {
             &inherent_buf[..inherent_len]
         };
+        let mut trait_modes = 3u8;
         let mut deferred_inherent: Option<(u32, u8)> = None;
         for mode in 0..3u8 {
             let receiver = match mode {
@@ -15468,6 +15507,20 @@ impl<'a> Cx<'a> {
                 None
             };
             if let Some(method) = picked {
+                if mode != 0
+                    && skind == K::Adt
+                    && self.world.trait_impls_by_method.get(&name).is_some_and(|impls| {
+                        impls.iter().any(|imp| {
+                            self.world.impl_self.get(imp).is_some_and(|&pattern| {
+                                self.world.tys.kind(pattern) == K::Adt && self.world.tys.a(pattern) == self.world.tys.a(s)
+                            })
+                        })
+                    })
+                {
+                    deferred_inherent = Some((method, mode));
+                    trait_modes = mode;
+                    break;
+                }
                 if turbo_empty && (skind.is_int() || skind.is_float()) && self.is_ext(method) {
                     let sig = self.world.ext_def_ty(method);
                     if !sig.is_none() && self.world.tys.kind(sig) == K::FnPtr {
@@ -15490,7 +15543,7 @@ impl<'a> Cx<'a> {
         }
         type TraitMethodHit = (u32, u32, Option<Vec<Ty>>);
         let mut trait_methods_opt: Option<Vec<TraitMethodHit>> = None;
-        for mode in 0..3u8 {
+        for mode in 0..trait_modes {
             let receiver = match mode {
                 0 => s,
                 1 => self.world.tys.reference(s, false),

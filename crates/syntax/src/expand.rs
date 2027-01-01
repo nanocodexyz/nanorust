@@ -2353,6 +2353,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 invocations.sort_by_key(|invocation| (invocation.path_lo, std::cmp::Reverse(invocation.replace_hi)));
             }
             let mut covered_until = 0u32;
+            let mut pending_tails = Vec::new();
             for invocation in &invocations {
                 if invocation.path_lo < covered_until {
                     continue;
@@ -2655,6 +2656,14 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                                 .is_some_and(|token| matches!(token.kind, T::OpenParen | T::OpenBracket))
                     });
                 let had_semi = invocation.statement && tokens.kind[after - 1] == T::Semi;
+                if invocation.statement
+                    && !had_semi
+                    && after < count
+                    && tokens.kind[after] != T::CloseBrace
+                    && output.last().is_some_and(|token| !matches!(token.kind, T::Semi | T::CloseBrace))
+                {
+                    pending_tails.push((chosen.len(), tokens.start[after] as usize));
+                }
                 if (had_semi || forwarded_statement) && needs_semicolon(&rendered, edition) {
                     rendered.push_str(" ;");
                     output.push(Tok {
@@ -2689,6 +2698,14 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 let stop = tokens.end[invocation.replace_hi as usize - 1] as usize;
                 chosen.push((start, stop, rendered, toks_origins));
                 covered_until = invocation.replace_hi;
+            }
+            if !pending_tails.is_empty() {
+                let deferred: BTreeSet<usize> = pending_tails
+                    .into_iter()
+                    .filter(|&(index, after)| chosen.get(index + 1).is_some_and(|next| next.0 == after))
+                    .map(|(index, _)| chosen[index].0)
+                    .collect();
+                chosen.retain(|edit| !deferred.contains(&edit.0));
             }
         }
         if chosen.is_empty() {

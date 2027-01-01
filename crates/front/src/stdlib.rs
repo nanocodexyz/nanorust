@@ -9322,6 +9322,24 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(out)));
             }
         }
+        if name == "neg"
+            && let &[(arg, input)] = values
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.path_eq(self.world.tys.a(ret_ty), "core::num::nonzero::NonZero")
+            && let &[inner] = self.world.tys.args_of(ret_ty)
+            && self.world.tys.kind(inner).is_signed()
+        {
+            let value = if input == ret_ty {
+                arg
+            } else if self.world.tys.kind(input) == K::Ref && self.world.tys.inner(input) == ret_ty {
+                let ptr = self.scalar(arg, input)?;
+                self.read(Place::Mem(ptr, None), ret_ty)?
+            } else {
+                return Ok(None);
+            };
+            let value = self.scalar(value, ret_ty)?;
+            return self.negate_signed(value, self.world.tys.kind(inner), expr).map(Some);
+        }
         if (path.starts_with("core::ops::arith::") || path.starts_with("core::ops::bit::") || path == "core::ops::Not::not")
             && !values.is_empty()
         {

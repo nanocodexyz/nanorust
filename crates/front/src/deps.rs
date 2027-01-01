@@ -4387,6 +4387,8 @@ impl World {
             let assoc_sym = self.def_name[assoc as usize];
             let mut local_specific = None;
             let mut local_blanket = None;
+            let own_count = self.def_params[assoc as usize].saturating_sub(self.def_params[trait_def as usize]) as usize;
+            let (trait_args, assoc_args) = args.split_at(args.len().checked_sub(own_count)?);
             for &imp in &*self.trait_impls_for_owned(trait_def, self_ty) {
                 let Some(impl_self) = self.impl_self.get(&imp).copied() else {
                     continue;
@@ -4396,13 +4398,18 @@ impl World {
                     continue;
                 }
                 let mut impl_args = self.impl_trait.get(&imp).map(|(_, a)| a.clone()).unwrap_or_default();
-                if impl_args.is_empty() && args.len() == 2 && self.trait_defaults_rhs_to_self(trait_def) {
+                if impl_args.is_empty() && trait_args.len() == 2 && self.trait_defaults_rhs_to_self(trait_def) {
                     impl_args.push(impl_self);
                 }
-                if impl_args.len() + 1 != args.len() || !impl_args.iter().zip(&args[1..]).all(|(a, b)| self.match_ty(*a, *b, &mut binds)) {
+                if impl_args.len() + 1 != trait_args.len()
+                    || !impl_args
+                        .iter()
+                        .zip(&trait_args[1..])
+                        .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
+                {
                     continue;
                 }
-                if let Some(subst) = self.local_assoc_value(imp, assoc_sym, binds) {
+                if let Some(subst) = self.local_assoc_value(imp, assoc_sym, binds, assoc_args) {
                     if self.tys.kind(impl_self) == K::Param {
                         local_blanket = Some(subst);
                     } else {
@@ -5850,7 +5857,7 @@ impl World {
         Some((self.tys.tuple(inputs), output))
     }
 
-    pub(crate) fn local_assoc_value(&mut self, imp: u32, name: u32, mut binds: Vec<Ty>) -> Option<Ty> {
+    pub(crate) fn local_assoc_value(&mut self, imp: u32, name: u32, mut binds: Vec<Ty>, assoc_args: &[Ty]) -> Option<Ty> {
         let item = *self.impl_items.get(&(imp, name))?;
         let raw = self.def_ty[item as usize];
         if raw.is_none() || binds.len() > self.def_params[imp as usize] as usize {
@@ -5868,6 +5875,7 @@ impl World {
         if !self.fill_local_impl_binds(imp, &mut binds) {
             return None;
         }
+        binds.extend_from_slice(assoc_args);
         Some(self.subst_ty(raw, &binds))
     }
 

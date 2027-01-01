@@ -9070,6 +9070,17 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    pub(super) fn negate_signed(&mut self, value: Value, kind: K, expr: u32) -> R<V> {
+        assert!(kind.is_signed());
+        if self.world.overflow_checks {
+            let ir = int_ir(kind);
+            let min = self.b.iconst(ir, (1u128 << (ir.bits() - 1)) & ir.mask());
+            let overflow = self.b.icmp(IntCC::Eq, value, min);
+            self.panic_if(overflow, "panic_const_neg_overflow", expr, &[])?;
+        }
+        Ok(V::Scalar(self.b.unary(UnaryOp::Ineg, value)))
+    }
+
     fn unary(&mut self, expr: u32, ty: Ty) -> R<V> {
         let inner = self.src.children(expr)[0];
         match self.src.tok(self.src.lo(expr)) {
@@ -9115,6 +9126,11 @@ impl<'a> Lower<'a> {
                         return Ok(V::Zst);
                     }
                     let args = self.node_args(expr);
+                    if self.is_std_ext_def(def)
+                        && let Some(result) = self.try_lower_std_call_with_args(def, args, &[(value, inner_ty)], ty, expr)?
+                    {
+                        return Ok(result);
+                    }
                     let abi = self.abi_for(def, args, expr)?;
                     return self.call_args(&abi, &[(value, inner_ty)], ty);
                 }
@@ -9134,13 +9150,7 @@ impl<'a> Lower<'a> {
                 if kind.is_float() {
                     return Ok(V::Scalar(self.b.unary(UnaryOp::Fneg, value)));
                 }
-                if self.world.overflow_checks {
-                    let ir = int_ir(kind);
-                    let min = self.b.iconst(ir, (1u128 << (ir.bits() - 1)) & ir.mask());
-                    let overflow = self.b.icmp(IntCC::Eq, value, min);
-                    self.panic_if(overflow, "panic_const_neg_overflow", expr, &[])?;
-                }
-                Ok(V::Scalar(self.b.unary(UnaryOp::Ineg, value)))
+                self.negate_signed(value, kind, expr)
             }
             T::Bang => {
                 if let Res::Def(def) = self.t.res(expr)
