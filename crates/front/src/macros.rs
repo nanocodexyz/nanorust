@@ -967,7 +967,7 @@ fn slice_text<'a>(source: &'a str, file: &File, start: usize, end: usize) -> &'a
     source[s..e].trim()
 }
 
-fn thread_local_decl_start(kinds: &[T], mut i: usize, hi: usize) -> Option<usize> {
+fn item_after_attrs(kinds: &[T], mut i: usize, hi: usize) -> Option<usize> {
     while i < hi {
         match kinds[i] {
             T::DocOuterLine | T::DocOuterBlock => i += 1,
@@ -988,7 +988,7 @@ fn expand_thread_local(source: &str, file: &File, lo: usize, hi: usize) -> Optio
     let ends = &file.tokens.end;
     let mut count = 0usize;
     while i < hi {
-        i = thread_local_decl_start(kinds, i, hi)?;
+        i = item_after_attrs(kinds, i, hi)?;
         if i >= hi {
             break;
         }
@@ -1061,7 +1061,7 @@ fn expand_thread_local_item(source: &str, file: &File, lo: usize, hi: usize, spa
     let ends = &file.tokens.end;
     let mut count = 0usize;
     while i < hi {
-        i = thread_local_decl_start(kinds, i, hi)?;
+        i = item_after_attrs(kinds, i, hi)?;
         if i >= hi {
             break;
         }
@@ -4150,13 +4150,7 @@ fn expand_bitflags(source: &str, file: &File, lo: usize, hi: usize, cfg: Option<
     let mut count = 0usize;
     while i < hi {
         let attrs_start = i;
-        while i < hi && kinds[i] == T::Pound {
-            i += 1;
-            if i < hi && kinds[i] == T::OpenBracket {
-                let c = matching_close(kinds, i, hi)?;
-                i = c + 1;
-            }
-        }
+        i = item_after_attrs(kinds, i, hi)?;
         let attrs_txt = if i > attrs_start {
             slice_text(source, file, attrs_start, i)
         } else {
@@ -4202,8 +4196,11 @@ fn expand_bitflags(source: &str, file: &File, lo: usize, hi: usize, cfg: Option<
         while ci < body_close {
             let ca_start = ci;
             let mut enabled = true;
-            while ci < body_close && kinds[ci] == T::Pound {
+            while ci < body_close && matches!(kinds[ci], T::Pound | T::DocOuterLine | T::DocOuterBlock) {
                 ci += 1;
+                if kinds[ci - 1] != T::Pound {
+                    continue;
+                }
                 if ci < body_close && kinds[ci] == T::OpenBracket {
                     let c = matching_close(kinds, ci, body_close)?;
                     if let Some(cfg) = cfg

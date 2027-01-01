@@ -1183,10 +1183,11 @@ impl<'a> Lower<'a> {
         {
             return Ok(true);
         }
-        Ok(self.world.tys.kind(q_inner) == K::Slice
+        Ok((self.world.tys.kind(q_inner) == K::Slice
             && self.world.tys.kind(k_ty) == K::Adt
             && self.world.lang_def("owned_box") == Some(self.world.tys.a(k_ty))
             && self.world.tys.args_of(k_ty).first().copied() == Some(q_inner))
+            || self.borrow_trait_impl(k_ty, q_inner).is_some())
     }
 
     fn btree_cmp_key(&mut self, k_ptr: Value, k_ty: Ty, q_val: V, mut q_ty: Ty, expr: u32) -> R<Option<Value>> {
@@ -1275,6 +1276,25 @@ impl<'a> Lower<'a> {
             if let Some(ord_v) = self.try_inline_cmp((V::Pair(k_data, k_len), slice_ref), (qv, slice_ref), ord_ty, expr)? {
                 return self.scalar(ord_v, ord_ty).map(Some);
             }
+        }
+        if let Some((method, list)) = self.borrow_trait_impl(k_ty, q_inner) {
+            let args = self.world.tys.tuple(&list);
+            let abi = self.abi_for(method, args, expr)?;
+            let key_ref = self.world.tys.reference(k_ty, false);
+            let borrowed = self.call_args(&abi, &[(V::Scalar(k_ptr), key_ref)], q_ty)?;
+            let ordering = if let Some(ord) = self.try_inline_cmp((borrowed, q_ty), (qv, q_ty), ord_ty, expr)? {
+                ord
+            } else {
+                let ord = self
+                    .world
+                    .path_def("core::cmp::Ord")
+                    .and_then(|tr| self.world.trait_method(tr, "cmp"))
+                    .ok_or(Error::Unsupported("borrowed key ordering", expr))?;
+                let args = self.world.tys.tuple(&[q_inner]);
+                let abi = self.abi_for(ord, args, expr)?;
+                self.call_args(&abi, &[(borrowed, q_ty), (qv, q_ty)], ord_ty)?
+            };
+            return self.scalar(ordering, ord_ty).map(Some);
         }
         Ok(None)
     }
@@ -3922,7 +3942,8 @@ impl<'a> Lower<'a> {
 
     pub(super) fn fmt_debug_thunk_fn(&mut self, inner_ty: Ty, node: u32) -> R<Option<FuncId>> {
         let sk = self.world.tys.kind(inner_ty);
-        let supported = if self.btree_map_layout(inner_ty)?.is_some()
+        let supported = if self.is_nul_error(inner_ty)
+            || self.btree_map_layout(inner_ty)?.is_some()
             || self.btree_set_layout(inner_ty)?.is_some()
             || self.btree_iter_layout(inner_ty)?.is_some()
             || self.weak_rc_arc_layout(inner_ty)?.is_some()

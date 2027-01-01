@@ -174,6 +174,7 @@ enum CachedConstVal {
     Struct(u32, Vec<CachedConstVal>),
     Ref(Box<CachedConstVal>),
     StaticRef(u32),
+    FieldAddr(Box<CachedConstVal>, u32),
     StdInit(CachedStdInit),
     RawBytes(Vec<u8>),
     Uninit,
@@ -582,6 +583,11 @@ fn hash_const_val(world: &World, val: &ConstVal, h: &mut Hasher128, depth: u32) 
         ConstVal::Ref(inner) => {
             h.mix_u8(11);
             hash_const_val(world, inner, h, depth + 1);
+        }
+        ConstVal::FieldAddr(base, field) => {
+            h.mix_u8(16);
+            h.mix_u32(*field);
+            hash_const_val(world, base, h, depth + 1);
         }
         ConstVal::StaticRef(def) => {
             h.mix_u8(15);
@@ -1135,6 +1141,7 @@ impl<'a> CaptureCx<'a> {
                 CachedConstVal::Struct(di, fs.iter().map(|f| self.capture_const(f)).collect())
             }
             ConstVal::Ref(x) => CachedConstVal::Ref(Box::new(self.capture_const(x))),
+            ConstVal::FieldAddr(base, field) => CachedConstVal::FieldAddr(Box::new(self.capture_const(base)), *field),
             ConstVal::StaticRef(def) => CachedConstVal::StaticRef(self.intern_def(*def)),
             ConstVal::StdInit(init) => CachedConstVal::StdInit(match init {
                 StdInitKind::Once => CachedStdInit::Once,
@@ -1478,6 +1485,7 @@ fn materialize_const(val: &CachedConstVal, defs: &[u32]) -> ConstVal {
         CachedConstVal::Tuple(xs) => ConstVal::Tuple(xs.iter().map(|x| materialize_const(x, defs)).collect()),
         CachedConstVal::Struct(di, fs) => ConstVal::Struct(defs[*di as usize], fs.iter().map(|f| materialize_const(f, defs)).collect()),
         CachedConstVal::Ref(x) => ConstVal::Ref(Box::new(materialize_const(x, defs))),
+        CachedConstVal::FieldAddr(base, field) => ConstVal::FieldAddr(Box::new(materialize_const(base, defs)), *field),
         CachedConstVal::StaticRef(di) => ConstVal::StaticRef(defs[*di as usize]),
         CachedConstVal::StdInit(init) => ConstVal::StdInit(match init {
             CachedStdInit::Once => StdInitKind::Once,
@@ -1978,6 +1986,11 @@ impl CachedConstVal {
                 w.u8(10);
                 x.encode(w);
             }
+            CachedConstVal::FieldAddr(base, field) => {
+                w.u8(15);
+                w.u32(*field);
+                base.encode(w);
+            }
             CachedConstVal::StaticRef(di) => {
                 w.u8(14);
                 w.u32(*di);
@@ -2056,6 +2069,10 @@ impl CachedConstVal {
             }
             10 => CachedConstVal::Ref(Box::new(Self::decode(r)?)),
             14 => CachedConstVal::StaticRef(r.u32()?),
+            15 => {
+                let field = r.u32()?;
+                CachedConstVal::FieldAddr(Box::new(Self::decode(r)?), field)
+            }
             11 => CachedConstVal::StdInit(match r.u8()? {
                 0 => CachedStdInit::Once,
                 1 => CachedStdInit::OnceLock,

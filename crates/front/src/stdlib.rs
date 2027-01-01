@@ -4132,7 +4132,7 @@ impl<'a> Lower<'a> {
 
     pub(super) fn lower_tls_ref_cell(
         &mut self,
-        (key, init, key_ty): (u32, u32, Ty),
+        (source, key_ty): (Option<(u32, u32)>, Ty),
         (borrow_off, value_off, elem_ty): (u64, u64, Ty),
         name: &str,
         arg: u32,
@@ -4140,6 +4140,7 @@ impl<'a> Lower<'a> {
         expr: u32,
     ) -> R<V> {
         let cell_ty = self.world.tys.arg(key_ty, 0);
+        let callback = matches!(name, "with_borrow" | "with_borrow_mut");
         let shared = name == "with_borrow";
         let guard_path = if shared { "core::cell::Ref" } else { "core::cell::RefMut" };
         let Some(guard_def) = self.world.path_def(guard_path) else {
@@ -4151,7 +4152,7 @@ impl<'a> Lower<'a> {
         };
         let arg_ty = self.adjusted_ty(arg);
         let arg_ty = self.coerced_ty(arg, arg_ty);
-        if !shared && arg_ty != elem_ty {
+        if !callback && arg_ty != elem_ty {
             return unsupported("thread-local value type", expr);
         }
         let arg_val = self.operand(arg)?;
@@ -4161,7 +4162,9 @@ impl<'a> Lower<'a> {
         let mut held = Vec::new();
         let arg_val = self.hold_arg(arg_val, arg_ty, &mut held)?;
         let mut initialized = None;
-        let cell = if name == "set" {
+        let cell = if let Some((key, _)) = source
+            && name == "set"
+        {
             let (base, cell) = self.tls_storage(key, cell_ty)?;
             self.tls_require_live(cell, cell_ty, expr)?;
             let flag = self.b.load(Type::I8, MemFlags::aligned(1), base, 0);
@@ -4177,7 +4180,11 @@ impl<'a> Lower<'a> {
             initialized = Some(done);
             cell
         } else {
-            let ptr = self.lower_tls_static(key, init, key_ty, expr)?;
+            let ptr = if let Some((key, init)) = source {
+                self.lower_tls_static(key, init, key_ty, expr)?
+            } else {
+                self.expr(self.src.children(expr)[0])?
+            };
             let cell = self.scalar(ptr, key_ty)?;
             self.tls_require_live(cell, cell_ty, expr)?;
             cell
@@ -4187,8 +4194,8 @@ impl<'a> Lower<'a> {
         let guard = self.ref_cell_guard(borrow, value, (gv, gb, is_mut), guard_ty, expr)?;
         self.release_held(&held);
         self.temps.push(super::Owned::Temp { addr: guard, ty: guard_ty });
-        let result = if shared {
-            let ref_ty = self.world.tys.reference(elem_ty, false);
+        let result = if callback {
+            let ref_ty = self.world.tys.reference(elem_ty, !shared);
             let drop_env = self.world.tys.kind(arg_ty) == K::Closure
                 && self.world.closures[self.world.tys.a(arg_ty) as usize].kind != crate::world::ClosureKind::FnOnce
                 && self.needs_drop(arg_ty)?;
@@ -4449,7 +4456,22 @@ impl<'a> Lower<'a> {
             .ok_or(Error::Unsupported("RefCell clone layout", expr))
     }
 
+    pub(super) fn is_nul_error(&self, ty: Ty) -> bool {
+        self.world.tys.kind(ty) == K::Adt && self.world.path_eq(self.world.tys.a(ty), "alloc::ffi::c_str::NulError")
+    }
+
     pub(super) fn try_lower_clone_std(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<Option<V>> {
+        if self.is_nul_error(ty) {
+            let (layout, fields) = self.field_layout(ty, NONE)?;
+            let [position, bytes] = &*fields else {
+                return unsupported("NulError layout", expr);
+            };
+            let index = self.ptr_add(ptr, layout.offsets[0]);
+            let data = self.ptr_add(ptr, layout.offsets[1]);
+            let pos = self.read(Place::Mem(index, None), *position)?;
+            let copy = self.lower_clone_value(data, *bytes, clone_def, expr)?;
+            return self.construct(ty, self.world.tys.a(ty), &[pos, copy]).map(Some);
+        }
         if let Some(offsets) = self.ref_cell_offsets(ty)? {
             return self.clone_ref_cell(ptr, ty, offsets, expr).map(Some);
         }
@@ -10007,6 +10029,20 @@ impl<'a> Lower<'a> {
                 .starts_with("core::sync::atomic::")
         {
             return Ok(Some(values[0].0));
+        }
+        if name == "from_bytes_with_nul_unchecked"
+            && let [(bytes, src)] = *values
+            && self.world.tys.kind(src) == K::Ref
+            && let slice = self.world.tys.inner(src)
+            && self.world.tys.kind(slice) == K::Slice
+            && self.world.tys.inner(slice) == Tys::U8
+            && self.world.tys.kind(ret_ty) == K::Ref
+            && let dst = self.world.tys.inner(ret_ty)
+            && self.world.tys.kind(dst) == K::Adt
+            && self.world.path_eq(self.world.tys.a(dst), "core::ffi::c_str::CStr")
+        {
+            let (ptr, len) = self.pair(bytes, src)?;
+            return Ok(Some(V::Pair(ptr, len)));
         }
         if name == "from_ptr"
             && values.len() == 1
@@ -26097,9 +26133,11 @@ impl<'a> Lower<'a> {
                                     || (self.world.tys.kind(out_inner) == K::Dyn && self.lay(t_ty)?.size == self.lay(out_ref_ty)?.size));
                             let is_rc_arc_deref = !is_mut && self.rc_arc_layout(t_ty)?.is_some_and(|ra| ra.elem_ty == out_inner);
                             let is_cow_deref = !is_mut
-                                && (matches!(self.world.tys.kind(out_inner), K::Slice | K::Str) || self.is_path_like_unsized(out_inner))
                                 && self.world.tys.kind(t_ty) == K::Adt
-                                && self.world.path_small(self.world.tys.a(t_ty)) == "alloc::borrow::Cow";
+                                && self.world.path_eq(self.world.tys.a(t_ty), "alloc::borrow::Cow")
+                                && (matches!(self.world.tys.kind(out_inner), K::Slice | K::Str)
+                                    || self.is_path_like_unsized(out_inner)
+                                    || !self.is_truly_unsized(out_inner)?);
                             let can_deref = is_ref_deref
                                 || is_path_or_os_deref
                                 || is_box_deref
@@ -26342,9 +26380,11 @@ impl<'a> Lower<'a> {
                             && self.world.tys.args_of(t_ty).first().copied() == Some(out_inner)
                             && matches!(self.lay(t_ty)?.repr, Repr::Scalar(_) | Repr::Pair(_, _));
                         let is_cow_deref = !is_mut
-                            && (matches!(self.world.tys.kind(out_inner), K::Slice | K::Str) || self.is_path_like_unsized(out_inner))
                             && self.world.tys.kind(t_ty) == K::Adt
-                            && self.world.path_small(self.world.tys.a(t_ty)) == "alloc::borrow::Cow";
+                            && self.world.path_eq(self.world.tys.a(t_ty), "alloc::borrow::Cow")
+                            && (matches!(self.world.tys.kind(out_inner), K::Slice | K::Str)
+                                || self.is_path_like_unsized(out_inner)
+                                || !self.is_truly_unsized(out_inner)?);
                         let can_deref = is_ref_deref
                             || is_path_or_os_deref
                             || is_box_deref
@@ -29806,7 +29846,7 @@ impl<'a> Lower<'a> {
             let out = self.b.icmp(cc, lv, rv);
             return Ok(Some(V::Scalar(out)));
         }
-        if li == ri && self.world.tys.kind(li) == K::Tuple {
+        if li == ri && (self.world.tys.kind(li) == K::Tuple || self.is_nul_error(li)) {
             let (lay, ftys) = self.field_layout(li, NONE)?;
             if ftys.is_empty() {
                 let bit = if negate { 0u128 } else { 1u128 };
@@ -33862,7 +33902,7 @@ impl<'a> Lower<'a> {
             };
         }
 
-        if sk == K::Tuple {
+        if sk == K::Tuple || self.is_nul_error(self_ty) {
             let (lay, ftys) = self.field_layout(self_ty, NONE)?;
             if ftys.iter().any(|&t| matches!(self.world.tys.kind(t), K::Slice | K::Str | K::Dyn)) {
                 return Ok(None);
@@ -33875,7 +33915,8 @@ impl<'a> Lower<'a> {
             let dest = self.dest(ret_ty)?;
             let join = self.b.create_block();
 
-            let r_open = self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, "(", ret_ty)?;
+            let open = if self.is_nul_error(self_ty) { "NulError(" } else { "(" };
+            let r_open = self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, open, ret_ty)?;
             let open_p = self.spill(r_open, ret_ty)?;
             let err_open = self.b.create_block();
             let mut next_bb = self.b.create_block();

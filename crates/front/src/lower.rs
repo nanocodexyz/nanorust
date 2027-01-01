@@ -6165,10 +6165,46 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    fn const_field_addr(&mut self, base: &ConstVal, field: u32, ty: Ty, expr: u32) -> R<(nanorust_ir::DataId, i32, Option<u64>)> {
+        let kind = self.world.tys.kind(ty);
+        let pointee = if kind.is_ref() || kind.is_ptr() {
+            self.world.tys.inner(ty)
+        } else if kind == K::Adt && self.world.path_eq(self.world.tys.a(ty), "core::ptr::non_null::NonNull") {
+            self.world.tys.arg(ty, 0)
+        } else {
+            return unsupported("const field address requires a pointer", expr);
+        };
+        let ConstVal::Struct(def, fields) = base else {
+            return unsupported("const field address base", expr);
+        };
+        let len = match self.lay(ty)?.repr {
+            Repr::Scalar(_) => None,
+            Repr::Pair(_, _) if self.world.tys.kind(pointee) == K::Slice => match fields.get(field as usize) {
+                Some(ConstVal::Array(values)) => Some(values.len() as u64),
+                Some(ConstVal::Repeat(_, count)) => Some(*count as u64),
+                _ => return unsupported("const field slice source", expr),
+            },
+            _ => return unsupported("const field pointer metadata", expr),
+        };
+        let source = crate::collect::promotable_adt_ty(self.world, *def).ok_or(Error::Unsupported("const field address type", expr))?;
+        let offset = self
+            .lay(source)?
+            .offsets
+            .get(field as usize)
+            .and_then(|n| i32::try_from(*n).ok())
+            .ok_or(Error::Unsupported("const field address offset", expr))?;
+        Ok((self.const_val_static_data(base, source, expr)?, offset, len))
+    }
+
     fn const_val(&mut self, val: &ConstVal, ty: Ty, expr: u32) -> R<V> {
         let kind = self.world.tys.kind(ty);
         if kind == K::Adt {
             let def = self.world.tys.a(ty);
+            if self.world.path_eq(def, "core::alloc::layout::Layout") && matches!(val, ConstVal::Struct(id, _) if *id == def) {
+                let data = self.const_val_static_data(val, ty, expr)?;
+                let ptr = self.b.data_addr(data, 0);
+                return self.read(Place::Mem(ptr, None), ty);
+            }
             if self.world.path_eq(def, "core::ptr::non_null::NonNull")
                 && let Some(&inner) = self.world.tys.args_of(ty).first()
                 && let ConstVal::Int(value) = val
@@ -6339,6 +6375,14 @@ impl<'a> Lower<'a> {
                     vals.push(self.const_val(field, fty, expr)?);
                 }
                 self.construct(ty, *def, &vals)
+            }
+            ConstVal::FieldAddr(base, field) => {
+                let (data, offset, len) = self.const_field_addr(base, *field, ty, expr)?;
+                let ptr = self.b.data_addr(data, offset);
+                Ok(match len {
+                    Some(count) => V::Pair(ptr, self.b.iconst(Type::I64, u128::from(count))),
+                    None => V::Scalar(ptr),
+                })
             }
             ConstVal::Ref(inner) => {
                 if !kind.is_ref() {
@@ -6883,6 +6927,18 @@ impl<'a> Lower<'a> {
                         buf[t_off..t_off + sz].copy_from_slice(&le[..sz]);
                     }
                 }
+                Ok(())
+            }
+            ConstVal::FieldAddr(base, field) => {
+                let (data, offset, len) = self.const_field_addr(base, *field, ty, expr)?;
+                if let Some(count) = len {
+                    buf[off + 8..off + 16].copy_from_slice(&count.to_le_bytes());
+                }
+                relocs.push(Reloc {
+                    offset: base_off,
+                    target: SymbolRef::Data(data),
+                    addend: i64::from(offset),
+                });
                 Ok(())
             }
             ConstVal::Ref(inner) => {
@@ -8339,6 +8395,7 @@ impl<'a> Lower<'a> {
         match self.world.tys.kind(ty) {
             K::Bool | K::Char | K::F32 | K::F64 | K::Never | K::Ref | K::Ptr | K::PtrMut | K::FnPtr => true,
             k if k.is_int() => true,
+            K::Adt => self.world.path_eq(self.world.tys.a(ty), "core::ptr::non_null::NonNull"),
             K::Array => self.is_bitwise_copy(self.world.tys.inner(ty)),
             K::Tuple => self.world.tys.args_of(ty).iter().all(|&a| self.is_bitwise_copy(a)),
             _ => false,
@@ -12521,7 +12578,19 @@ impl<'a> Lower<'a> {
         let Res::Def(def) = self.t.res(expr) else {
             return unsupported("method resolution", expr);
         };
-        if ((children.len() == 2 && matches!(self.world.name(def), "set" | "replace" | "with_borrow"))
+        if children.len() == 2
+            && matches!(self.world.name(def), "with_borrow" | "with_borrow_mut")
+            && matches!(self.t.res(children[0]), Res::Local(_))
+            && let key_ty = self.node_ty(children[0])
+            && self.world.tys.kind(key_ty) == K::Adt
+            && self.world.path_def("std::thread::LocalKey") == Some(self.world.tys.a(key_ty))
+            && let Some(offsets) = self.ref_cell_offsets(self.world.tys.arg(key_ty, 0))?
+            && self.is_std_ext_def(def)
+        {
+            let name = self.world.name(def).to_string();
+            return self.lower_tls_ref_cell((None, key_ty), offsets, &name, children[1], ty, expr);
+        }
+        if ((children.len() == 2 && matches!(self.world.name(def), "set" | "replace" | "with_borrow" | "with_borrow_mut"))
             || (children.len() == 1 && self.world.name(def) == "take"))
             && let Res::Def(key) = self.t.res(children[0])
             && let Some(&init) = self.world.tls_statics.get(&key)
@@ -12539,7 +12608,7 @@ impl<'a> Lower<'a> {
             if children.len() == 2
                 && let Some(offsets) = self.ref_cell_offsets(cell_ty)?
             {
-                return self.lower_tls_ref_cell((key, init, key_ty), offsets, &name, children[1], ty, expr);
+                return self.lower_tls_ref_cell((Some((key, init)), key_ty), offsets, &name, children[1], ty, expr);
             }
         }
         let mut values = Vec::new();

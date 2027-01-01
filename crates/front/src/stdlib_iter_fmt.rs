@@ -7686,6 +7686,9 @@ impl<'a> Lower<'a> {
 
     fn can_inline_cmp_ty(&mut self, ty: Ty) -> R<bool> {
         let k = self.world.tys.kind(ty);
+        if k == K::Array {
+            return self.can_inline_cmp_ty(self.world.tys.inner(ty));
+        }
         if k.is_int() || matches!(k, K::Bool | K::Char) {
             return Ok(true);
         }

@@ -207,6 +207,7 @@ pub struct Cx<'a> {
     deferred_cmps: Vec<(u32, &'static str, &'static str, &'static str, Ty, Ty)>,
     deferred_collects: Vec<(u32, Ty, Ty)>,
     deferred_bounds: Vec<(u32, Ty)>,
+    deferred_coercions: Vec<(u32, Ty, Ty)>,
     borrowed_vec_extends: Vec<(u32, Ty, Ty)>,
     try_err_defaults: Vec<(Ty, Ty)>,
     try_ok_defaults: Vec<Ty>,
@@ -477,6 +478,7 @@ pub struct CheckScratch {
     deferred_cmps: Vec<(u32, &'static str, &'static str, &'static str, Ty, Ty)>,
     deferred_collects: Vec<(u32, Ty, Ty)>,
     deferred_bounds: Vec<(u32, Ty)>,
+    deferred_coercions: Vec<(u32, Ty, Ty)>,
     borrowed_vec_extends: Vec<(u32, Ty, Ty)>,
     try_err_defaults: Vec<(Ty, Ty)>,
     try_ok_defaults: Vec<Ty>,
@@ -550,6 +552,7 @@ impl<'a> Cx<'a> {
         scratch.deferred_cmps.clear();
         scratch.deferred_collects.clear();
         scratch.deferred_bounds.clear();
+        scratch.deferred_coercions.clear();
         scratch.borrowed_vec_extends.clear();
         scratch.try_err_defaults.clear();
         scratch.try_ok_defaults.clear();
@@ -625,6 +628,7 @@ impl<'a> Cx<'a> {
             deferred_cmps: scratch.deferred_cmps,
             deferred_collects: scratch.deferred_collects,
             deferred_bounds: scratch.deferred_bounds,
+            deferred_coercions: scratch.deferred_coercions,
             borrowed_vec_extends: scratch.borrowed_vec_extends,
             try_err_defaults: scratch.try_err_defaults,
             try_ok_defaults: scratch.try_ok_defaults,
@@ -681,6 +685,7 @@ impl<'a> Cx<'a> {
             deferred_cmps: std::mem::take(&mut self.deferred_cmps),
             deferred_collects: std::mem::take(&mut self.deferred_collects),
             deferred_bounds: std::mem::take(&mut self.deferred_bounds),
+            deferred_coercions: std::mem::take(&mut self.deferred_coercions),
             borrowed_vec_extends: std::mem::take(&mut self.borrowed_vec_extends),
             try_err_defaults: std::mem::take(&mut self.try_err_defaults),
             try_ok_defaults: std::mem::take(&mut self.try_ok_defaults),
@@ -2719,6 +2724,10 @@ impl<'a> Cx<'a> {
             }
         }
         self.infer_deferred_bounds()?;
+        for (node, actual, expected) in std::mem::take(&mut self.deferred_coercions) {
+            let expected = self.resolve_vars(expected);
+            self.coerce_inner(node, actual, expected)?;
+        }
         for index in 0..self.borrowed_vec_extends.len() {
             let (expr, elem, item) = self.borrowed_vec_extends[index];
             let elem = self.resolve_vars(elem);
@@ -3198,6 +3207,20 @@ impl<'a> Cx<'a> {
     }
 
     pub fn coerce(&mut self, node: u32, actual: Ty, expected: Ty) -> R<()> {
+        if !expected.is_none() && self.world.tys.has_alias(expected) && self.world.tys.has_infer(expected) {
+            let snapshot = self.snapshot();
+            let result = self.coerce_inner(node, actual, expected);
+            if matches!(result, Err(Error::Type(..))) && self.has_unresolved(expected) {
+                self.rollback(snapshot);
+                self.deferred_coercions.push((node, actual, expected));
+                return Ok(());
+            }
+            return result;
+        }
+        self.coerce_inner(node, actual, expected)
+    }
+
+    fn coerce_inner(&mut self, node: u32, actual: Ty, expected: Ty) -> R<()> {
         if expected.is_none() {
             return Ok(());
         }
@@ -10926,18 +10949,20 @@ impl<'a> Cx<'a> {
     }
 
     #[inline]
-    fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
+    fn snapshot(&self) -> (usize, usize, usize, usize, usize, usize) {
         (
             self.var_trail.len(),
             self.var_parent.len(),
             self.borrowed_vec_extends.len(),
             self.deferred_collects.len(),
             self.deferred_bounds.len(),
+            self.deferred_coercions.len(),
         )
     }
 
     #[inline(always)]
-    fn rollback(&mut self, snapshot: (usize, usize, usize, usize, usize)) {
+    fn rollback(&mut self, snapshot: (usize, usize, usize, usize, usize, usize)) {
+        self.deferred_coercions.truncate(snapshot.5);
         self.deferred_bounds.truncate(snapshot.4);
         self.deferred_collects.truncate(snapshot.3);
         self.borrowed_vec_extends.truncate(snapshot.2);
@@ -12049,6 +12074,23 @@ impl<'a> Cx<'a> {
                         }
                     }
                     if let Some(elem) = range_elem {
+                        let resolved = self.resolve_vars(elem);
+                        if self.has_unresolved(resolved)
+                            && self.world.tys.kind(s) == K::Adt
+                            && let Some(&key) = self.world.tys.args_of(s).first()
+                            && !self.has_unresolved(key)
+                            && (matches!(self.world.name(self.world.tys.a(s)), "BTreeMap" | "BTreeSet")
+                                || self
+                                    .world
+                                    .bounds
+                                    .get(&method)
+                                    .is_some_and(|bounds| bounds.iter().any(|(_, tr, _)| self.world.path_eq(*tr, "core::borrow::Borrow"))))
+                        {
+                            let snapshot = self.snapshot();
+                            if !self.unify(key, resolved) {
+                                self.rollback(snapshot);
+                            }
+                        }
                         for &g in &generic {
                             let gs = self.shallow(g);
                             if self.world.tys.kind(gs) == K::Var {
@@ -12810,6 +12852,18 @@ impl<'a> Cx<'a> {
         (node, raw)
     }
 
+    fn unproven_iterator_ref(&mut self, ty: Ty) -> bool {
+        if self.world.tys.kind(ty) != K::RefMut {
+            return false;
+        }
+        let inner = self.world.tys.inner(ty);
+        matches!(self.world.tys.kind(inner), K::Param | K::Alias)
+            && self
+                .world
+                .lang_def("iterator")
+                .is_some_and(|iter| !self.param_bounds(inner).iter().any(|(bound, _)| *bound == iter))
+    }
+
     fn check_iter_chain(&mut self, base: u32, raw_stages: &[(String, Vec<u32>, u32)], require_closure_stage: bool) -> R<Option<IterChain>> {
         let has_closure_stage = raw_stages.iter().any(|(n, _, _)| {
             matches!(
@@ -12825,12 +12879,7 @@ impl<'a> Cx<'a> {
         if self.world.tys.kind(base_ty_z).is_infer() {
             return Ok(None);
         }
-        if self.world.tys.kind(base_ty_z) == K::RefMut
-            && let inner = self.world.tys.inner(base_ty_z)
-            && matches!(self.world.tys.kind(inner), K::Param | K::Alias)
-            && let Some(iter) = self.world.lang_def("iterator")
-            && !self.param_bounds(inner).iter().any(|(bound, _)| *bound == iter)
-        {
+        if self.unproven_iterator_ref(base_ty_z) {
             return Ok(None);
         }
         let mut builtin_base = false;
@@ -13795,6 +13844,9 @@ impl<'a> Cx<'a> {
             "any" | "all" | "find" | "position" | "find_map" | "fold" | "for_each" | "max_by" | "min_by" | "max_by_key" | "min_by_key"
         ) {
             let iter_ty = self.resolve_vars(s);
+            if self.unproven_iterator_ref(iter_ty) {
+                return Ok(None);
+            }
             if let Some(iterator_hash) = self.world.ext.lang.get("iterator").copied()
                 && let Some(item_ty) = self.world.normalize(iterator_hash, iter_ty, "Item")
             {
@@ -15510,6 +15562,9 @@ impl<'a> Cx<'a> {
                     if args.is_empty() {
                         let raw_sub = self.world.tys.subst(raw, &generic);
                         let subject = self.resolve_vars(raw_sub);
+                        if self.world.tys.kind(subject) == K::Array && self.world.tys.has_infer(subject) {
+                            self.unify_trait_args(trait_def, &[subject], true)?;
+                        }
                         if self.world.tys.kind(subject) == K::IntVar
                             && !self.implemented(trait_def, &[Tys::I32], 0)?
                             && self.implemented(trait_def, &[Tys::USIZE], 0)?
@@ -16394,7 +16449,11 @@ impl<'a> Cx<'a> {
                         && impl_args.as_slice() == [impl_self, self.world.tys.inner(impl_self)]
                         && (self.world.path_eq(trait_def, "core::borrow::Borrow")
                             || self.world.path_eq(trait_def, "core::borrow::BorrowMut"));
-                    if !identity && !forwarding {
+                    let concrete = self.world.def_params[imp_def as usize] == 0
+                        && !self.world.tys.has_param(impl_self)
+                        && !self.world.tys.has_infer_or_error(impl_self)
+                        && impl_args.len() == resolved.len();
+                    if !identity && !forwarding && !concrete {
                         return Ok(());
                     }
                 }

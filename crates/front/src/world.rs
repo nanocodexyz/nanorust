@@ -487,6 +487,7 @@ pub enum ConstVal {
     Struct(u32, Vec<ConstVal>),
     Ref(Box<ConstVal>),
     StaticRef(u32),
+    FieldAddr(Box<ConstVal>, u32),
     StdInit(StdInitKind),
     RawBytes(Vec<u8>),
     Uninit,
@@ -1707,6 +1708,12 @@ impl World {
             ConstVal::Ref(inner) => {
                 out.push('R');
                 self.encode_nrx_const_val(inner, out, depth + 1)
+            }
+            ConstVal::FieldAddr(base, field) => {
+                out.push('D');
+                push_u32_str(out, *field);
+                out.push(';');
+                self.encode_nrx_const_val(base, out, depth + 1)
             }
             ConstVal::StaticRef(def) => {
                 out.push('G');

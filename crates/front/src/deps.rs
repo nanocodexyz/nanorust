@@ -2687,7 +2687,7 @@ impl World {
         }
         for rec_id in self.ext.nrx_meta_indexed_recs..total {
             let rec = self.ext.recs[rec_id];
-            if Self::is_sysroot_krate(rec.krate()) {
+            if Self::is_sysroot_krate(rec.krate()) && rec.meta(schema::META_CFG_LIST).is_none() {
                 continue;
             }
             let n = rec.rows(S::MonoDef);
@@ -3757,6 +3757,16 @@ impl World {
                 Some(ConstVal::Struct(def, fields))
             }
             b'R' => Some(ConstVal::Ref(Box::new(self.decode_nrx_const_val(rec_id, cur, depth + 1)?))),
+            b'D' => {
+                let field = cur.read_u32()?;
+                if !cur.eat(b';') {
+                    return None;
+                }
+                Some(ConstVal::FieldAddr(
+                    Box::new(self.decode_nrx_const_val(rec_id, cur, depth + 1)?),
+                    field,
+                ))
+            }
             b'G' => Some(ConstVal::StaticRef(self.decode_nrx_def_ref(rec_id, cur)?)),
             b'Z' => match cur.next_byte()? {
                 b'0' => Some(ConstVal::StdInit(StdInitKind::Once)),
@@ -4170,7 +4180,10 @@ impl World {
                 let assoc = assoc as usize;
                 if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
                     let flags = rec.u8(S::AssocFlags, assoc);
-                    if flags & schema::ASSOC_HAS_VALUE == 0 && Self::is_sysroot_krate(rec.krate()) {
+                    if flags & schema::ASSOC_HAS_VALUE == 0
+                        && Self::is_sysroot_krate(rec.krate())
+                        && rec.meta(schema::META_CFG_LIST).is_none()
+                    {
                         return None;
                     }
                     let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
@@ -5923,8 +5936,19 @@ impl World {
     }
 
     fn match_impl_trait_arg(&mut self, pattern: Ty, arg: Ty, binds: &mut Vec<Ty>) -> bool {
-        if self.tys.kind(pattern) == K::Alias && binds.iter().all(|ty| !ty.is_none()) {
-            let projected = self.subst_ty(pattern, binds);
+        if self.tys.has_alias(pattern) {
+            let partial;
+            let subst = if binds.iter().any(|ty| ty.is_none()) {
+                partial = binds
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &ty)| if ty.is_none() { self.tys.param(index as u32) } else { ty })
+                    .collect::<Vec<_>>();
+                partial.as_slice()
+            } else {
+                binds.as_slice()
+            };
+            let projected = self.subst_ty(pattern, subst);
             if !self.tys.has_param(projected) && !self.tys.has_infer(projected) {
                 return self.normalize_deep(projected) == arg;
             }

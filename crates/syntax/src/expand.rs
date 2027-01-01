@@ -2465,6 +2465,14 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 };
                 let (definition, crate_path, definition_edition) = match (local, library) {
                     (Some(local), _) => (DefRef::Rules(&local.rules), "crate".to_string(), edition),
+                    (None, Some(found))
+                        if name == "bitflags"
+                            && found.name == name
+                            && found.krate != "crate"
+                            && tokens.kind[invocation.open as usize + 1..invocation.close as usize].contains(&T::KwStruct) =>
+                    {
+                        continue;
+                    }
                     (None, Some(found)) if found.krate == "core" && found.name == "offset_of" => {
                         (DefRef::Builtin("offset_of"), "::core".to_string(), found.edition)
                     }

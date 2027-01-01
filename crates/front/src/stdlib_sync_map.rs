@@ -41,6 +41,7 @@ pub(super) enum HashMapIterKind {
     MapIntoIter,
     SetIter,
     SetIntoIter,
+    SetDrain,
 }
 
 pub(super) struct HashMapRawIterLayout {
@@ -3181,7 +3182,7 @@ impl<'a> Lower<'a> {
         self.borrow_trait_impl(k_ty, q_inner).is_some()
     }
 
-    fn borrow_trait_impl(&mut self, k_ty: Ty, q_inner: Ty) -> Option<(u32, Vec<Ty>)> {
+    pub(super) fn borrow_trait_impl(&mut self, k_ty: Ty, q_inner: Ty) -> Option<(u32, Vec<Ty>)> {
         if self.world.tys.kind(k_ty) != K::Adt || self.world.tys.kind(q_inner) == K::Dyn {
             return None;
         }
@@ -12869,6 +12870,7 @@ impl<'a> Lower<'a> {
                         }
                         return Ok(Some(V::Zst));
                     }
+                    "drain" if values.len() == 1 => return self.emit_hash_drain(map_ptr, &hs, ret_ty),
                     "iter" | "into_iter" if values.len() == 1 => {
                         if let Some(il) = self.hash_map_iter_layout(ret_ty)? {
                             return self.emit_hashmap_raw_iter_init(map_ptr, &hs, &il, ret_ty);
@@ -13442,39 +13444,7 @@ impl<'a> Lower<'a> {
                             None => Ok(Some(V::Zst)),
                         };
                     }
-                    "drain" if values.len() == 1 => {
-                        if let Some(il) = self.hash_map_iter_layout(ret_ty)?
-                            && il.kind == HashMapIterKind::MapDrain
-                            && let Some(dv) = self.emit_hashmap_raw_iter_init(map_ptr, &hm, &il, ret_ty)?
-                        {
-                            let mask = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hm.mask_off as i32);
-                            let zero64 = self.b.iconst(Type::I64, 0);
-                            let one64 = self.b.iconst(Type::I64, 1);
-                            let has_tbl = self.b.icmp(IntCC::Ne, mask, zero64);
-                            let clr_bb = self.b.create_block();
-                            let done_bb = self.b.create_block();
-                            self.b.brif(has_tbl, clr_bb, &[], done_bb, &[]);
-                            self.b.switch_to_block(clr_bb);
-                            let ctrl = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, hm.ctrl_off as i32);
-                            let empty_b = self.b.iconst(Type::I8, 0xff);
-                            let width: u64 = if il.current_group_size == 2 { 16 } else { 8 };
-                            let n = self.b.binary(BinaryOp::Iadd, mask, one64);
-                            let w_v = self.b.iconst(Type::I64, width as u128);
-                            let first_clr = self.b.icmp(IntCC::Ult, n, w_v);
-                            let first_len = self.b.select(first_clr, n, w_v);
-                            self.b.memset(ctrl, empty_b, first_len);
-                            let n_p = self.b.cast(CastOp::Bitcast, Type::Ptr, n);
-                            let tail_ptr = self.b.binary(BinaryOp::Iadd, ctrl, n_p);
-                            let sixteen = self.b.iconst(Type::I64, 16);
-                            self.b.memset(tail_ptr, empty_b, sixteen);
-                            let growth = self.emit_bucket_mask_to_capacity(mask);
-                            self.b.store(MemFlags::aligned(8), growth, map_ptr, hm.growth_off as i32);
-                            self.b.store(MemFlags::aligned(8), zero64, map_ptr, hm.items_off as i32);
-                            self.b.jump(done_bb, &[]);
-                            self.b.switch_to_block(done_bb);
-                            return Ok(Some(dv));
-                        }
-                    }
+                    "drain" if values.len() == 1 => return self.emit_hash_drain(map_ptr, &hm, ret_ty),
                     "iter" | "iter_mut" | "into_iter" | "keys" | "values" | "values_mut" if values.len() == 1 => {
                         if let Some(il) = self.hash_map_iter_layout(ret_ty)? {
                             return self.emit_hashmap_raw_iter_init(map_ptr, &hm, &il, ret_ty);
@@ -15060,6 +15030,7 @@ impl<'a> Lower<'a> {
             "std::collections::hash::map::Drain" => (HashMapIterKind::MapDrain, ty, 0u64),
             "std::collections::hash::map::IntoIter" => (HashMapIterKind::MapIntoIter, ty, 0u64),
             "std::collections::hash::set::Iter" => (HashMapIterKind::SetIter, ty, 0u64),
+            "std::collections::hash::set::Drain" => (HashMapIterKind::SetDrain, ty, 0u64),
             "std::collections::hash::set::IntoIter" => (HashMapIterKind::SetIntoIter, ty, 0u64),
             _ => return Ok(None),
         };
@@ -15079,7 +15050,7 @@ impl<'a> Lower<'a> {
                 };
                 (base_off + b_off + k_off + mi_off + ri_off, ri_ty, None)
             }
-            HashMapIterKind::SetIntoIter => {
+            HashMapIterKind::SetIntoIter | HashMapIterKind::SetDrain => {
                 let Some((b_off, hb_set_ii_ty)) = self.field_offset_by_name(map_iter_ty, "base")? else {
                     return Ok(None);
                 };
@@ -15092,11 +15063,16 @@ impl<'a> Lower<'a> {
                 let Some((it_rel, ri_ty)) = self.field_offset_by_name(rii_ty, "iter")? else {
                     return Ok(None);
                 };
-                let Some((al_rel, al_ty)) = self.field_offset_by_name(rii_ty, "allocation")? else {
-                    return Ok(None);
-                };
                 let rii_base = base_off + b_off + mi_off + rii_off;
-                (rii_base + it_rel, ri_ty, Some((rii_base + al_rel, al_ty)))
+                let allocation = if kind == HashMapIterKind::SetIntoIter {
+                    let Some((al_rel, al_ty)) = self.field_offset_by_name(rii_ty, "allocation")? else {
+                        return Ok(None);
+                    };
+                    Some((rii_base + al_rel, al_ty))
+                } else {
+                    None
+                };
+                (rii_base + it_rel, ri_ty, allocation)
             }
             HashMapIterKind::MapIntoIter => {
                 let Some((b_off, hb_map_ii_ty)) = self.field_offset_by_name(map_iter_ty, "base")? else {
@@ -15198,7 +15174,7 @@ impl<'a> Lower<'a> {
             HashMapIterKind::MapValues => self.world.tys.reference(il.v_ty, false),
             HashMapIterKind::MapValuesMut => self.world.tys.reference(il.v_ty, true),
             HashMapIterKind::MapDrain | HashMapIterKind::MapIntoIter => self.world.tys.tuple(&[il.k_ty, il.v_ty]),
-            HashMapIterKind::SetIntoIter => il.k_ty,
+            HashMapIterKind::SetIntoIter | HashMapIterKind::SetDrain => il.k_ty,
         }
     }
 
@@ -15247,6 +15223,43 @@ impl<'a> Lower<'a> {
         self.b.jump(hdr, &[]);
         self.b.switch_to_block(done);
         self.b.use_var(mask_var)
+    }
+
+    fn emit_hash_drain(&mut self, map_ptr: Value, hm: &HashMapLayout, ret_ty: Ty) -> R<Option<V>> {
+        let Some(il) = self.hash_map_iter_layout(ret_ty)? else {
+            return Ok(None);
+        };
+        if !matches!(il.kind, HashMapIterKind::MapDrain | HashMapIterKind::SetDrain) {
+            return Ok(None);
+        }
+        let Some(dv) = self.emit_hashmap_raw_iter_init(map_ptr, hm, &il, ret_ty)? else {
+            return Ok(None);
+        };
+        let mask = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hm.mask_off as i32);
+        let zero64 = self.b.iconst(Type::I64, 0);
+        let one64 = self.b.iconst(Type::I64, 1);
+        let has_tbl = self.b.icmp(IntCC::Ne, mask, zero64);
+        let clr_bb = self.b.create_block();
+        let done_bb = self.b.create_block();
+        self.b.brif(has_tbl, clr_bb, &[], done_bb, &[]);
+        self.b.switch_to_block(clr_bb);
+        let ctrl = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, hm.ctrl_off as i32);
+        let empty_b = self.b.iconst(Type::I8, 0xff);
+        let width: u64 = if il.current_group_size == 2 { 16 } else { 8 };
+        let n = self.b.binary(BinaryOp::Iadd, mask, one64);
+        let w_v = self.b.iconst(Type::I64, width as u128);
+        let first_clr = self.b.icmp(IntCC::Ult, n, w_v);
+        let first_len = self.b.select(first_clr, n, w_v);
+        self.b.memset(ctrl, empty_b, first_len);
+        let n_p = self.b.cast(CastOp::Bitcast, Type::Ptr, n);
+        let tail_ptr = self.b.binary(BinaryOp::Iadd, ctrl, n_p);
+        self.b.memset(tail_ptr, empty_b, w_v);
+        let growth = self.emit_bucket_mask_to_capacity(mask);
+        self.b.store(MemFlags::aligned(8), growth, map_ptr, hm.growth_off as i32);
+        self.b.store(MemFlags::aligned(8), zero64, map_ptr, hm.items_off as i32);
+        self.b.jump(done_bb, &[]);
+        self.b.switch_to_block(done_bb);
+        Ok(Some(dv))
     }
 
     fn emit_hashmap_raw_iter_init(&mut self, map_ptr: Value, hm: &HashMapLayout, il: &HashMapRawIterLayout, ret_ty: Ty) -> R<Option<V>> {
@@ -15403,7 +15416,7 @@ impl<'a> Lower<'a> {
 
         self.b.switch_to_block(load_grp_bb);
         let new_cg = self.emit_build_ctrl_bitmask(next_ctrl, w_v, il.current_group_size);
-        if il.kind == HashMapIterKind::MapDrain {
+        if matches!(il.kind, HashMapIterKind::MapDrain | HashMapIterKind::SetDrain) {
             let empty_b = self.b.iconst(Type::I8, 0xff);
             self.b.memset(next_ctrl, empty_b, w_v);
         }
@@ -15452,7 +15465,7 @@ impl<'a> Lower<'a> {
                 let kv_ty = self.world.tys.tuple(&[il.k_ty, il.v_ty]);
                 self.read(Place::Mem(bptr, None), kv_ty)?
             }
-            HashMapIterKind::SetIntoIter => {
+            HashMapIterKind::SetIntoIter | HashMapIterKind::SetDrain => {
                 let k_ptr = self.ptr_add(bptr, il.k_off);
                 self.read(Place::Mem(k_ptr, None), il.k_ty)?
             }

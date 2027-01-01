@@ -5009,7 +5009,7 @@ fn static_holds_pointer(world: &World, items: &Items, sdef: u32, file: u32) -> b
         .is_some_and(|ty_node| matches!(src.kind(ty_node), N::TyRef | N::TyFnPtr))
 }
 
-fn promotable_adt_ty(world: &mut World, def: u32) -> Option<Ty> {
+pub(crate) fn promotable_adt_ty(world: &mut World, def: u32) -> Option<Ty> {
     let adt = if world.kind(def) == DefKind::Variant {
         world.def_parent[def as usize]
     } else {
@@ -5956,10 +5956,8 @@ pub fn eval_const_with_self(
                     return float_from_bits(K::from_prim_name(owner)?, value);
                 }
                 if method == "new_unchecked" && is_nonzero_wrapper(world, items, module, &src, &segs[..segs.len() - 1]) {
-                    let ConstVal::Int(value) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
-                        return None;
-                    };
-                    return (value != 0).then_some(ConstVal::Int(value));
+                    let value = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)?;
+                    return const_nonzero(value);
                 }
                 if method == "new" {
                     if owner.starts_with("Atomic") || matches!(owner, "Cell" | "UnsafeCell" | "ManuallyDrop") {
@@ -6303,6 +6301,14 @@ fn const_duration_val(world: &mut World, secs: u64, nanos: u32) -> Option<ConstV
     let f0 = wrap_const_int_for_ty(world, fields[0].ty, u128::from(secs), 0)?;
     let f1 = wrap_const_int_for_ty(world, fields[1].ty, u128::from(nanos), 0)?;
     Some(ConstVal::Struct(dur_def, vec![f0, f1]))
+}
+
+fn const_nonzero(value: ConstVal) -> Option<ConstVal> {
+    match value {
+        ConstVal::Int(n) if n != 0 => Some(value),
+        ConstVal::FieldAddr(..) => Some(value),
+        _ => None,
+    }
 }
 
 fn is_nonzero_wrapper(world: &mut World, items: &Items, module: u32, src: &Src, owner: &[u32]) -> bool {
@@ -7420,17 +7426,22 @@ fn ctfe_place<'a>(
     }
 }
 
+fn ctfe_pointed_field(base: ConstVal, index: u32) -> Option<ConstVal> {
+    let ConstVal::Struct(_, fields) = base else { return None };
+    fields.into_iter().nth(index as usize)
+}
+
+fn ctfe_field_index(world: &World, def: u32, name: &str) -> Option<usize> {
+    if let Ok(index) = name.parse::<usize>() {
+        return Some(index);
+    }
+    let sym = world.syms.get(name)?;
+    world.def_fields[def as usize].iter().position(|field| field.name == sym)
+}
+
 fn ctfe_field_slot<'a>(world: &World, value: &'a mut ConstVal, name: &str) -> Option<&'a mut ConstVal> {
     match value {
-        ConstVal::Struct(def, values) => {
-            let index = if let Ok(index) = name.parse::<usize>() {
-                index
-            } else {
-                let sym = world.syms.get(name)?;
-                world.def_fields[*def as usize].iter().position(|field| field.name == sym)?
-            };
-            values.get_mut(index)
-        }
+        ConstVal::Struct(def, values) => values.get_mut(ctfe_field_index(world, *def, name)?),
         ConstVal::Tuple(values) => values.get_mut(name.parse::<usize>().ok()?),
         _ => None,
     }
@@ -8030,6 +8041,42 @@ thread_local! {
     static CTFE_EXPECTED_TY: std::cell::Cell<Ty> = const { std::cell::Cell::new(Ty::NONE) };
 }
 
+fn ctfe_type_arg(world: &mut World, items: &Items, file: u32, module: u32, node: u32) -> Option<Ty> {
+    let (def, args) = CTFE_INSTANCE.with(|cell| cell.get());
+    let owner = if def != NONE
+        && items.def_file.get(&def) == Some(&file)
+        && let body = world.def_node[def as usize]
+        && body != NONE
+        && (items.files[file as usize].src().ast.first_descendant(body)..=body).contains(&node)
+    {
+        if world.kind(def) == DefKind::AssocConst {
+            world.def_parent[def as usize]
+        } else {
+            def
+        }
+    } else {
+        NONE
+    };
+    let cx = TyCx {
+        items,
+        module,
+        self_ty: CTFE_SELF_TY.with(|cell| cell.get()),
+        params: items.params.get(&owner).cloned().unwrap_or_default(),
+        file,
+        body_scope: &[],
+        owner,
+    };
+    let raw = cx.lower_ty(world, node).ok()?;
+    let ty = if owner == NONE {
+        raw
+    } else {
+        let subst = world.tys.args_small(args);
+        world.subst_ty(raw, &subst)
+    };
+    let ty = world.normalize_deep(ty);
+    (!world.tys.has_infer_or_error(ty) && !world.tys.has_param(ty)).then_some(ty)
+}
+
 fn const_val_to_const_ty(world: &mut World, val: &ConstVal) -> Option<Ty> {
     match val {
         ConstVal::Int(v) => Some(world.tys.const_int_u128(*v)),
@@ -8447,11 +8494,12 @@ fn ctfe_expr_with_output(
                 (T::Bang, ConstVal::Int(v)) => Some(CtfeCtrl::Val(ConstVal::Int(!v))),
                 (T::And, v) => Some(CtfeCtrl::Val(ConstVal::Ref(Box::new(v)))),
                 (T::Star, ConstVal::Ref(v)) => Some(CtfeCtrl::Val(*v)),
+                (T::Star, ConstVal::FieldAddr(base, field)) => ctfe_pointed_field(*base, field).map(CtfeCtrl::Val),
                 (T::Star, v) => Some(CtfeCtrl::Val(v)),
                 _ => None,
             }
         }
-        N::ExprRef => {
+        N::ExprRef if src.children(node).first().is_none_or(|&inner| src.kind(inner) != N::ExprField) => {
             let inner = src.children(node).first().copied()?;
             let val = ctfe_val(ctfe_expr(world, items, file, module, inner, env, depth + 1, budget)?)?;
             Some(CtfeCtrl::Val(ConstVal::Ref(Box::new(val))))
@@ -8747,6 +8795,7 @@ fn ctfe_expr_with_output(
             loop {
                 match base {
                     ConstVal::Ref(inner) => base = *inner,
+                    ConstVal::FieldAddr(value, field) => base = ctfe_pointed_field(*value, field)?,
                     ConstVal::StaticRef(sdef) => {
                         if let Some(sv) = world.const_values.get(&sdef).cloned() {
                             base = sv;
@@ -8794,6 +8843,19 @@ fn ctfe_expr_with_output(
             } else {
                 return None;
             };
+            if kids.len() == 1
+                && matches!(name, "size" | "align")
+                && let ConstVal::Struct(def, fields) = &recv
+                && world.path_eq(*def, "core::alloc::layout::Layout")
+            {
+                return Some(CtfeCtrl::Val(fields.get(usize::from(name == "align"))?.clone()));
+            }
+            if let ConstVal::FieldAddr(base, field) = recv {
+                if kids.len() == 1 && matches!(name, "as_ptr" | "cast" | "cast_mut" | "cast_const") {
+                    return Some(CtfeCtrl::Val(ConstVal::FieldAddr(base, field)));
+                }
+                recv = ctfe_pointed_field(*base, field)?;
+            }
             if name == "to_bits"
                 && kids.len() == 1
                 && let ConstVal::Float(bits) = recv
@@ -9214,7 +9276,9 @@ fn ctfe_expr_with_output(
                 }
             }
         }
-        N::ExprField => {
+        N::ExprField | N::ExprRef => {
+            let borrow = src.kind(node) == N::ExprRef;
+            let node = if borrow { *src.children(node).first()? } else { node };
             let kids = src.children(node);
             let recv_node = *kids.first()?;
             let mut recv = ctfe_val(ctfe_expr(world, items, file, module, recv_node, env, depth + 1, budget)?)?;
@@ -9226,6 +9290,15 @@ fn ctfe_expr_with_output(
                 return None;
             }
             let name = src.ident(tok);
+            if borrow
+                && let ConstVal::Struct(def, values) = &recv
+                && world.kind(*def) == DefKind::Struct
+                && let Some(field) = ctfe_field_index(world, *def, name)
+                && matches!(values.get(field), Some(ConstVal::Array(_) | ConstVal::Repeat(_, _)))
+                && promotable_adt_ty(world, *def).is_some()
+            {
+                return Some(CtfeCtrl::Val(ConstVal::FieldAddr(Box::new(recv), field as u32)));
+            }
             if let ConstVal::StaticRef(def) = recv {
                 let file = *items.def_file.get(&def)?;
                 let src = items.files[file as usize].src();
@@ -9240,7 +9313,8 @@ fn ctfe_expr_with_output(
                 {
                     return None;
                 }
-                if src.kind(init) == N::ExprStruct
+                if !borrow
+                    && src.kind(init) == N::ExprStruct
                     && let Some(field) = src.children(init).into_iter().find(|&child| {
                         src.kind(child) == N::FieldInit
                             && src.ident(src.after_attrs(child)) == name
@@ -9257,8 +9331,8 @@ fn ctfe_expr_with_output(
                     eval_const_with_self(world, items, file, module_of(world, def), Ty::NONE, init, depth + 1)?
                 };
             }
-            let slot = ctfe_field_slot(world, &mut recv, name)?;
-            Some(CtfeCtrl::Val(slot.clone()))
+            let value = ctfe_field_slot(world, &mut recv, name)?.clone();
+            Some(CtfeCtrl::Val(if borrow { ConstVal::Ref(Box::new(value)) } else { value }))
         }
         N::ExprCall => {
             let kids = src.children(node);
@@ -9276,47 +9350,29 @@ fn ctfe_expr_with_output(
                 if matches!(last, "null" | "null_mut") {
                     return Some(CtfeCtrl::Val(ConstVal::Int(0)));
                 }
-                if matches!(last, "size_of" | "align_of" | "needs_drop")
+                if matches!(last, "size_of" | "align_of" | "needs_drop" | "new")
                     && let Some(ga) = seg_generic_args(&src, *segs.last()?)
-                    && let Some(&targ) = src.children(ga).first()
+                    && let [targ] = *src.children(ga).as_slice()
+                    && let Some(ty) = ctfe_type_arg(world, items, file, module, targ)
                 {
-                    let (def, args) = CTFE_INSTANCE.with(|cell| cell.get());
-                    let owner = if def != NONE
-                        && items.def_file.get(&def) == Some(&file)
-                        && let node = world.def_node[def as usize]
-                        && (src.ast.first_descendant(node)..=node).contains(&targ)
-                    {
-                        world.def_parent[def as usize]
-                    } else {
-                        NONE
-                    };
-                    let tycx = TyCx {
-                        items,
-                        module,
-                        self_ty: CTFE_SELF_TY.with(|cell| cell.get()),
-                        params: items.params.get(&owner).cloned().unwrap_or_default(),
-                        file,
-                        body_scope: &[],
-                        owner,
-                    };
-                    if let Ok(raw) = tycx.lower_ty(world, targ)
-                        && let ty = if owner == NONE {
-                            raw
-                        } else {
-                            let subst = world.tys.args_small(args);
-                            world.subst_ty(raw, &subst)
-                        }
-                        && ty != Tys::ERROR
-                        && !world.tys.has_param(ty)
-                    {
-                        if last == "needs_drop" {
-                            let element = if world.tys.kind(ty) == K::Slice { world.tys.inner(ty) } else { ty };
-                            return Some(CtfeCtrl::Val(ConstVal::Bool(world.needs_drop_depth(element, 0).ok()?)));
-                        }
+                    if last == "needs_drop" {
+                        let element = if world.tys.kind(ty) == K::Slice { world.tys.inner(ty) } else { ty };
+                        return Some(CtfeCtrl::Val(ConstVal::Bool(world.needs_drop_depth(element, 0).ok()?)));
+                    }
+                    if last != "new" {
                         let lid = crate::layout::layout(world, ty).ok()?;
                         let lay = &world.layouts[lid as usize];
                         let v = if last == "size_of" { lay.size as u128 } else { lay.align as u128 };
                         return Some(CtfeCtrl::Val(ConstVal::Int(v)));
+                    }
+                    if segs.len() > 1
+                        && let Some(PathRes::Def(layout)) = resolve_module_path(world, items, module, &src, &segs[..segs.len() - 1], 0)
+                        && world.path_eq(layout, "core::alloc::layout::Layout")
+                    {
+                        let lid = crate::layout::layout(world, ty).ok()?;
+                        let lay = &world.layouts[lid as usize];
+                        let fields = vec![ConstVal::Int(lay.size.into()), ConstVal::Int(lay.align.into())];
+                        return Some(CtfeCtrl::Val(ConstVal::Struct(layout, fields)));
                     }
                 }
                 if segs.len() >= 2 && last == "uninit" && seg_name(&src, segs[segs.len() - 2]) == "MaybeUninit" {
@@ -9391,10 +9447,8 @@ fn ctfe_expr_with_output(
                     return Some(CtfeCtrl::Val(float_from_bits(kind, value)?));
                 }
                 if method == "new_unchecked" && is_nonzero_wrapper(world, items, module, &src, &segs[..segs.len() - 1]) {
-                    let ConstVal::Int(value) = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)? else {
-                        return None;
-                    };
-                    return (value != 0).then_some(CtfeCtrl::Val(ConstVal::Int(value)));
+                    let value = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)?;
+                    return const_nonzero(value).map(CtfeCtrl::Val);
                 }
                 if method == "new" {
                     if owner.starts_with("Atomic") || matches!(owner, "Cell" | "UnsafeCell" | "ManuallyDrop") {
@@ -9496,7 +9550,20 @@ fn ctfe_expr_with_output(
                 if !sig.is_none() && world.tys.kind(sig) == K::FnPtr {
                     *output = *world.tys.args_of(sig).last()?;
                 }
-                return Some(CtfeCtrl::Val(ctfe_call_fn(world, items, def, args, receiver, depth + 1, budget)?));
+                let instance = segs.last().and_then(|&seg| seg_generic_args(&src, seg)).and_then(|ga| {
+                    let types = src
+                        .children(ga)
+                        .into_iter()
+                        .map(|node| ctfe_type_arg(world, items, file, module, node))
+                        .collect::<Option<Vec<_>>>()?;
+                    (types.len() == world.def_params[def as usize] as usize).then(|| world.tys.tuple(&types))
+                });
+                let saved = instance.map(|types| CTFE_INSTANCE.with(|cell| cell.replace((def, types))));
+                let result = ctfe_call_fn(world, items, def, args, receiver, depth + 1, budget);
+                if let Some(previous) = saved {
+                    CTFE_INSTANCE.with(|cell| cell.set(previous));
+                }
+                return result.map(CtfeCtrl::Val);
             }
             if world.kind(def) == DefKind::Variant || (world.kind(def) == DefKind::Struct && world.def_ctor_fn.contains(def)) {
                 return Some(CtfeCtrl::Val(ConstVal::Struct(def, args)));
