@@ -11443,6 +11443,8 @@ impl<'a> Lower<'a> {
                     | "is_some_and"
                     | "take_if"
                     | "read_to_string"
+                    | "fill_buf"
+                    | "consume"
                     | "read_vectored"
                     | "read_buf"
                     | "read_buf_exact"
@@ -20585,32 +20587,12 @@ impl<'a> Lower<'a> {
                 self.b.store(MemFlags::aligned(4), ns, left, nanos as i32);
                 return Ok(Some(V::Zst));
             }
-            let some = self
-                .adt_variant_by_name(self.world.tys.a(ret_ty), "Some")
-                .ok_or(Error::Unsupported("Option::Some", expr))?;
-            let none = self
-                .adt_variant_by_name(self.world.tys.a(ret_ty), "None")
-                .ok_or(Error::Unsupported("Option::None", expr))?;
-            let result = self.dest(ret_ty)?.ok_or(Error::Unsupported("duration result", expr))?;
-            let ok = self.b.create_block();
-            let err = self.b.create_block();
-            let done = self.b.create_block();
-            self.b.brif(overflow, err, &[], ok, &[]);
-            self.b.switch_to_block(err);
-            let absent = self.construct(ret_ty, none, &[])?;
-            self.store(result, absent, ret_ty)?;
-            self.b.jump(done, &[]);
-            self.b.switch_to_block(ok);
             let lay = self.lay(recv_ty)?;
             let ptr = self.slot(lay.size, lay.align)?;
             self.b.store(MemFlags::aligned(8), seconds, ptr, secs as i32);
             self.b.store(MemFlags::aligned(4), ns, ptr, nanos as i32);
             let sum = self.canonical_owned(ptr, recv_ty)?;
-            let present = self.construct(ret_ty, some, &[sum])?;
-            self.store(result, present, ret_ty)?;
-            self.b.jump(done, &[]);
-            self.b.switch_to_block(done);
-            return self.read(result, ret_ty).map(Some);
+            return self.checked_option_result(ret_ty, sum, overflow, expr).map(Some);
         }
         if name == "checked_pow"
             && values.len() == 2
@@ -24226,6 +24208,30 @@ impl<'a> Lower<'a> {
             return Ok(Some(v));
         }
         self.try_lower_sync_map_str_cmp_method(def, values, ret_ty, expr)
+    }
+
+    pub(super) fn checked_option_result(&mut self, ret_ty: Ty, value: V, overflow: Value, expr: u32) -> R<V> {
+        let some = self
+            .adt_variant_by_name(self.world.tys.a(ret_ty), "Some")
+            .ok_or(Error::Unsupported("Option::Some", expr))?;
+        let none = self
+            .adt_variant_by_name(self.world.tys.a(ret_ty), "None")
+            .ok_or(Error::Unsupported("Option::None", expr))?;
+        let result = self.dest(ret_ty)?.ok_or(Error::Unsupported("checked result", expr))?;
+        let ok = self.b.create_block();
+        let err = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.brif(overflow, err, &[], ok, &[]);
+        self.b.switch_to_block(err);
+        let absent = self.construct(ret_ty, none, &[])?;
+        self.store(result, absent, ret_ty)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(ok);
+        let present = self.construct(ret_ty, some, &[value])?;
+        self.store(result, present, ret_ty)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.read(result, ret_ty)
     }
 
     fn lower_formatter_option(&mut self, name: &str, (value, reference): (V, Ty), ret_ty: Ty, expr: u32) -> R<Option<V>> {

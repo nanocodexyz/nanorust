@@ -13024,7 +13024,7 @@ fn partition_lazy_skeleton(world: &mut World, items: &mut Items, all_pending: Ve
         }
     }
     let mut alias_targets: FastMap<u32, Vec<u32>> = FastMap::default();
-    for (&(_, alias_sym), &(ufile, ref segs)) in &items.uses {
+    for (&(_, alias_sym), &(ufile, ref segs)) in items.use_paths() {
         if let Some(&last_seg) = segs.last() {
             let src = items.files[ufile as usize].src();
             let target_name = crate::collect::seg_name(&src, last_seg);
@@ -13048,7 +13048,7 @@ fn partition_lazy_skeleton(world: &mut World, items: &mut Items, all_pending: Ve
     }
     let mut mod_uses_crates: FastMap<u32, Vec<u32>> = FastMap::default();
     let mut crate_pub_uses: FastMap<u32, Vec<u32>> = FastMap::default();
-    for (&(mod_def, _), &(ufile, ref segs)) in &items.uses {
+    for (&(mod_def, _), &(ufile, ref segs)) in items.use_paths() {
         if let Some(&first_seg) = segs.first() {
             let src = items.files[ufile as usize].src();
             if let Some(sym) = world.syms.get(crate::collect::seg_name(&src, first_seg))

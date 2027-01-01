@@ -11140,12 +11140,17 @@ impl<'a> Lower<'a> {
                 return self.read(cur_p, ret_ty).map(Some);
             }
         }
-        if matches!(name.as_str(), "mul" | "div" | "saturating_mul")
+        let checked_scale = matches!(name.as_str(), "checked_mul" | "checked_div");
+        if (checked_scale || matches!(name.as_str(), "mul" | "div" | "saturating_mul"))
             && values.len() == 2
             && rk == K::Adt
             && self.world.path_small(self.world.tys.a(recv_ty)) == "core::time::Duration"
             && values[1].1 == Tys::U32
-            && ret_ty == recv_ty
+            && if checked_scale {
+                self.is_option_ty(ret_ty) && self.world.tys.args_of(ret_ty) == [recv_ty]
+            } else {
+                ret_ty == recv_ty
+            }
             && let Some((secs_off, _)) = self.field_offset_by_name(recv_ty, "secs")?
             && let Some((nanos_off, _)) = self.field_offset_by_name(recv_ty, "nanos")?
         {
@@ -11157,36 +11162,54 @@ impl<'a> Lower<'a> {
             let rhs32 = self.scalar(values[1].0, Tys::U32)?;
             let rhs64 = self.b.cast(CastOp::Zext, Type::I64, rhs32);
             let bil = self.b.iconst(Type::I64, 1_000_000_000);
-            let (out_secs, out_nanos32) = if name != "div" {
+            let mut failure = None;
+            let (out_secs, out_nanos32) = if matches!(name.as_str(), "div" | "checked_div") {
+                let divisor = if checked_scale {
+                    let zero = self.b.iconst(Type::I64, 0);
+                    let one = self.b.iconst(Type::I64, 1);
+                    let invalid = self.b.icmp(IntCC::Eq, rhs64, zero);
+                    failure = Some(invalid);
+                    self.b.select(invalid, one, rhs64)
+                } else {
+                    rhs64
+                };
+                let seconds = self.b.binary(BinaryOp::Udiv, secs, divisor);
+                let rem_s = self.b.binary(BinaryOp::Urem, secs, divisor);
+                let rem_ns = self.b.binary(BinaryOp::Imul, rem_s, bil);
+                let tot_ns = self.b.binary(BinaryOp::Iadd, rem_ns, nanos64);
+                let nanos = self.b.binary(BinaryOp::Udiv, tot_ns, divisor);
+                (seconds, self.b.cast(CastOp::Trunc, Type::I32, nanos))
+            } else {
                 let total_nanos = self.b.binary(BinaryOp::Imul, nanos64, rhs64);
                 let extra_secs = self.b.binary(BinaryOp::Udiv, total_nanos, bil);
                 let rem_nanos = self.b.binary(BinaryOp::Urem, total_nanos, bil);
                 let nanos = self.b.cast(CastOp::Trunc, Type::I32, rem_nanos);
-                if name == "saturating_mul" {
+                if name == "mul" {
+                    let product = self.b.binary(BinaryOp::Imul, secs, rhs64);
+                    (self.b.binary(BinaryOp::Iadd, product, extra_secs), nanos)
+                } else {
                     let (product, mul_overflow) = self.b.overflow(OverflowOp::Umul, secs, rhs64);
                     let (sum, add_overflow) = self.b.overflow(OverflowOp::Uadd, product, extra_secs);
                     let overflow = self.b.binary(BinaryOp::Bor, mul_overflow, add_overflow);
-                    let max_secs = self.b.iconst(Type::I64, u64::MAX as u128);
-                    let max_nanos = self.b.iconst(Type::I32, 999_999_999);
-                    (self.b.select(overflow, max_secs, sum), self.b.select(overflow, max_nanos, nanos))
-                } else {
-                    let product = self.b.binary(BinaryOp::Imul, secs, rhs64);
-                    (self.b.binary(BinaryOp::Iadd, product, extra_secs), nanos)
+                    if checked_scale {
+                        failure = Some(overflow);
+                        (sum, nanos)
+                    } else {
+                        let max_secs = self.b.iconst(Type::I64, u64::MAX as u128);
+                        let max_nanos = self.b.iconst(Type::I32, 999_999_999);
+                        (self.b.select(overflow, max_secs, sum), self.b.select(overflow, max_nanos, nanos))
+                    }
                 }
-            } else {
-                let os = self.b.binary(BinaryOp::Udiv, secs, rhs64);
-                let rem_s = self.b.binary(BinaryOp::Urem, secs, rhs64);
-                let rem_ns = self.b.binary(BinaryOp::Imul, rem_s, bil);
-                let tot_ns = self.b.binary(BinaryOp::Iadd, rem_ns, nanos64);
-                let on64 = self.b.binary(BinaryOp::Udiv, tot_ns, rhs64);
-                let on = self.b.cast(CastOp::Trunc, Type::I32, on64);
-                (os, on)
             };
-            let lay = self.lay(ret_ty)?;
+            let lay = self.lay(recv_ty)?;
             let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
             self.b.store(MemFlags::aligned(8), out_secs, slot, secs_off as i32);
             self.b.store(MemFlags::aligned(4), out_nanos32, slot, nanos_off as i32);
-            return self.canonical_owned(slot, ret_ty).map(Some);
+            let value = self.canonical_owned(slot, recv_ty)?;
+            if let Some(failed) = failure {
+                return self.checked_option_result(ret_ty, value, failed, expr).map(Some);
+            }
+            return Ok(Some(value));
         }
         if name == "to_ascii_uppercase" && values.len() == 1 {
             let ct = if rk.is_ref() { self.world.tys.inner(recv_ty) } else { recv_ty };

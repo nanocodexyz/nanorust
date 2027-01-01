@@ -13726,6 +13726,46 @@ impl<'a> Lower<'a> {
                 _ => {}
             }
         }
+        if rk == K::RefMut
+            && matches!(name.as_str(), "fill_buf" | "consume")
+            && let reader = self.world.tys.inner(recv_ty)
+            && self.world.tys.kind(reader) == K::Ref
+            && let slice = self.world.tys.inner(reader)
+            && self.world.tys.kind(slice) == K::Slice
+            && self.world.tys.inner(slice) == Tys::U8
+        {
+            let addr = self.scalar(values[0].0, recv_ty)?;
+            let place = Place::Mem(addr, None);
+            let bytes = self.read(place, reader)?;
+            if name == "fill_buf"
+                && values.len() == 1
+                && self.world.tys.kind(ret_ty) == K::Adt
+                && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+                && self.world.tys.args_of(ret_ty).first() == Some(&reader)
+            {
+                let ok = self
+                    .adt_variant_by_name(self.world.tys.a(ret_ty), "Ok")
+                    .ok_or(Error::Unsupported("read result", expr))?;
+                return self.construct(ret_ty, ok, &[bytes]).map(Some);
+            }
+            if name == "consume" && values.len() == 2 && values[1].1 == Tys::USIZE && ret_ty == Tys::UNIT {
+                let (ptr, len) = self.pair(bytes, reader)?;
+                let amount = self.scalar(values[1].0, Tys::USIZE)?;
+                let valid = self.b.icmp(IntCC::Ule, amount, len);
+                let good = self.b.create_block();
+                let bad = self.b.create_block();
+                self.b.brif(valid, good, &[], bad, &[]);
+                self.b.switch_to_block(bad);
+                self.b.set_cold(bad);
+                self.panic_bounds_check_call(amount, len, expr)?;
+                self.b.switch_to_block(good);
+                let offset = self.b.cast(CastOp::Bitcast, Type::Ptr, amount);
+                let start = self.b.binary(BinaryOp::Iadd, ptr, offset);
+                let remaining = self.b.binary(BinaryOp::Isub, len, amount);
+                self.store(place, V::Pair(start, remaining), reader)?;
+                return Ok(Some(V::Zst));
+            }
+        }
         if name == "fill_buf"
             && values.len() == 1
             && rk == K::RefMut

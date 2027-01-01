@@ -115,11 +115,14 @@ pub struct GlobImport {
     private: bool,
 }
 
+pub type UsePath = (u32, Vec<u32>);
+
 #[derive(Default)]
 pub struct Items {
     pub files: Vec<SourceFile>,
     pub def_file: FastMap<u32, u32>,
-    pub uses: FastMap<(u32, u32), (u32, Vec<u32>)>,
+    pub uses: std::collections::BTreeMap<(u32, u32), Vec<UsePath>>,
+    pub use_count: usize,
     pub extern_aliases: FastMap<(u32, u32), u32>,
     pub globs: FastMap<u32, Vec<GlobImport>>,
     pub pub_uses: Vec<(u32, u32, u32, Vec<u32>)>,
@@ -144,6 +147,10 @@ pub struct Items {
 }
 
 impl Items {
+    pub fn use_paths(&self) -> impl Iterator<Item = (&(u32, u32), &UsePath)> {
+        self.uses.iter().flat_map(|(key, paths)| paths.iter().map(move |path| (key, path)))
+    }
+
     pub fn cfg_for(&self, file: u32) -> Option<&[CfgEntry]> {
         self.file_cfg.get(&file).map(|cfg| cfg.as_ref()).or(self.cfg.as_deref())
     }
@@ -219,7 +226,7 @@ pub fn module_of(world: &World, mut def: u32) -> u32 {
 pub fn lookup_in(world: &mut World, items: &Items, module: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
     if depth == 0 {
         let gen_key = (
-            items.uses.len() + items.extern_aliases.len(),
+            items.use_count + items.extern_aliases.len(),
             items.globs.len(),
             world.types_ns.len() + world.values_ns.len(),
         );
@@ -269,10 +276,12 @@ fn lookup_local_visited(
     if types && let Some(&krate) = items.extern_aliases.get(&(module, name)) {
         return extern_root(world, krate);
     }
-    if let Some((file, segs)) = items.uses.get(&(module, name)) {
-        let src = items.files[*file as usize].src();
-        if let Some(found) = resolve_use_path(world, items, module, &src, segs, types, depth + 1) {
-            return Some(found);
+    if let Some(paths) = items.uses.get(&(module, name)) {
+        for (file, segs) in paths.iter().rev() {
+            let src = items.files[*file as usize].src();
+            if let Some(found) = resolve_use_path(world, items, module, &src, segs, types, depth + 1) {
+                return Some(found);
+            }
         }
     }
     if let Some(globs) = items.globs.get(&module) {
@@ -342,9 +351,15 @@ fn resolve_use_path(world: &mut World, items: &Items, module: u32, src: &Src, se
             if let Some(found) = member(world, items, parent, name, types, depth) {
                 return Some(found);
             }
+            if types
+                && prefix.is_empty()
+                && let Some(&root) = world.workspace_crates.get(&name)
+            {
+                return Some(root);
+            }
         }
     }
-    extern_path(world, src, segs)
+    extern_path(world, src, segs).filter(|&d| reexport_kind_matches_ns(world, d, types))
 }
 
 pub fn extern_path(world: &mut World, src: &Src, segs: &[u32]) -> Option<u32> {
@@ -1861,16 +1876,17 @@ fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, modul
                 segments: segs,
                 private,
             });
-        } else if alias == "_" {
-            let anon = format!("__anon_use_{}", items.uses.len());
-            let sym = world.syms.intern(&anon);
-            items.uses.insert((module, sym), (file, segs));
         } else {
-            let sym = world.syms.intern(&alias);
-            if is_pub {
+            let sym = if alias == "_" {
+                world.syms.intern(&format!("__anon_use_{}", items.use_count))
+            } else {
+                world.syms.intern(&alias)
+            };
+            if is_pub && alias != "_" {
                 items.pub_uses.push((module, sym, file, segs.clone()));
             }
-            items.uses.insert((module, sym), (file, segs));
+            items.uses.entry((module, sym)).or_default().push((file, segs));
+            items.use_count += 1;
         }
     }
 }
@@ -1896,33 +1912,6 @@ fn reexport_kind_matches_ns(world: &World, def: u32, types: bool) -> bool {
     }
 }
 
-fn resolve_reexport_path(world: &mut World, items: &Items, module: u32, src: &Src, segs: &[u32], types: bool) -> Option<u32> {
-    if types
-        && segs
-            .last()
-            .is_some_and(|&seg| matches!(seg_name(src, seg), "crate" | "self" | "super"))
-    {
-        return match resolve_module_path(world, items, module, src, segs, 0) {
-            Some(PathRes::Def(def) | PathRes::Module(def)) => Some(def),
-            _ => None,
-        };
-    }
-    if let Some((last, prefix)) = segs.split_last() {
-        let parent = if prefix.is_empty() {
-            Some(PathRes::Module(module))
-        } else {
-            resolve_module_path(world, items, module, src, prefix, 0)
-        };
-        if let Some(PathRes::Module(parent) | PathRes::Def(parent)) = parent {
-            let name = world.syms.intern(seg_name(src, *last));
-            if let Some(found) = member(world, items, parent, name, types, 0) {
-                return Some(found);
-            }
-        }
-    }
-    extern_path(world, src, segs).filter(|&d| reexport_kind_matches_ns(world, d, types))
-}
-
 pub fn materialize_pub_reexports(world: &mut World, items: &Items, local_defs_end: u32) {
     if items.pub_uses.is_empty() && items.pub_globs.is_empty() {
         return;
@@ -1935,13 +1924,13 @@ pub fn materialize_pub_reexports(world: &mut World, items: &Items, local_defs_en
             }
             let src = items.files[file as usize].src();
             if !world.types_ns.contains_key(&(module, alias_sym))
-                && let Some(target) = resolve_reexport_path(world, items, module, &src, segs, true)
+                && let Some(target) = resolve_use_path(world, items, module, &src, segs, true, 0)
             {
                 std::sync::Arc::make_mut(&mut world.types_ns).insert((module, alias_sym), target);
                 changed = true;
             }
             if !world.values_ns.contains_key(&(module, alias_sym))
-                && let Some(target) = resolve_reexport_path(world, items, module, &src, segs, false)
+                && let Some(target) = resolve_use_path(world, items, module, &src, segs, false, 0)
             {
                 std::sync::Arc::make_mut(&mut world.values_ns).insert((module, alias_sym), target);
                 changed = true;

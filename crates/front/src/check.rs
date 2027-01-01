@@ -1227,6 +1227,21 @@ impl<'a> Cx<'a> {
                     for (param_ty, trait_def, sym, eq_ty) in list {
                         if param_ty == zonked[0] && sym == assoc_sym {
                             if trait_def == parent || iter_def == Some(trait_def) {
+                                if zonked.len() > 1
+                                    && self.world.def_params[trait_def as usize] as usize == zonked.len()
+                                    && !zonked[1..].iter().any(|&arg| self.world.tys.has_infer(arg))
+                                    && let Some(bounds) = self.world.bounds.get(&scope)
+                                {
+                                    let mut declared = bounds
+                                        .iter()
+                                        .filter(|(subject, td, _)| *subject == param_ty && *td == trait_def)
+                                        .peekable();
+                                    if declared.peek().is_some()
+                                        && !declared.any(|(_, _, args)| args.is_empty() || args.as_slice() == &zonked[1..])
+                                    {
+                                        continue;
+                                    }
+                                }
                                 return self.normalize(eq_ty);
                             }
                             let mut stack = vec![trait_def];
@@ -5218,6 +5233,19 @@ impl<'a> Cx<'a> {
                         let projected = self.normalize(alias);
                         if let Some((method, pattern)) = self.assoc_fn_candidates(projected, name, path)? {
                             return Ok(ValueRes::Assoc(method, pattern, projected));
+                        }
+                        self.world.load_ext_bounds_meta(assoc);
+                        let mut constant = None;
+                        for (bound, _) in self.param_bounds(alias) {
+                            if let Some(item) = self.world.trait_assoc_const(bound, name_text) {
+                                if constant.is_some_and(|previous| previous != item) {
+                                    return type_error("ambiguous associated constant", path);
+                                }
+                                constant = Some(item);
+                            }
+                        }
+                        if let Some(item) = constant {
+                            return Ok(ValueRes::Assoc(item, Ty::NONE, projected));
                         }
                         return unsupported("qualified path", path);
                     }
@@ -9250,7 +9278,7 @@ impl<'a> Cx<'a> {
                 return Ok(prefix);
             }
         }
-        if matches!(kind, K::Param | K::Alias) && count > 1 {
+        if count > 1 && (matches!(kind, K::Param | K::Alias) || self.world.tys.has_param(self_ty)) {
             let mut bounds = self
                 .param_bounds(self_ty)
                 .into_iter()
@@ -12279,8 +12307,8 @@ impl<'a> Cx<'a> {
                     let out_r = self.resolve_vars(output);
                     let s_r = self.resolve_vars(s);
                     self.unify_unique_trait_impl(from_trait, &[out_r, s_r])?;
-                    if self.has_unresolved(s_r)
-                        && self.has_unresolved(out_r)
+                    if self.has_unresolved(out_r)
+                        && (self.has_unresolved(s_r) || self.world.tys.kind(s_r) == K::Adt)
                         && self.world.path_def("core::convert::Into") == Some(method_parent)
                     {
                         self.deferred_bounds.push(DeferredBound::From {
@@ -15969,6 +15997,20 @@ impl<'a> Cx<'a> {
                     picks.push((m, None, td));
                 }
             }
+            if picks.len() > 1 && (skind == K::Alias || skind.is_ref() && self.world.tys.kind(self.world.tys.inner(s)) == K::Alias) {
+                let mut visible = picks.iter().filter(|(_, _, td)| {
+                    let trait_def = *td;
+                    trait_def != NONE
+                        && (self.local_uses.iter().any(|&(_, def, types)| types && def == trait_def)
+                            || self.module_imports_trait(trait_def))
+                });
+                if let Some(pick) = visible.next().cloned()
+                    && visible.next().is_none()
+                {
+                    picks.clear();
+                    picks.push(pick);
+                }
+            }
             if picks.len() > 1 {
                 return unsupported("several applicable methods of that name", expr);
             }
@@ -17061,7 +17103,15 @@ impl<'a> Cx<'a> {
         }
         let self_ty = resolved[0];
         if self.world.tys.kind(self_ty).is_infer() {
-            return Ok(());
+            let [_, source] = resolved.as_slice() else { return Ok(()) };
+            let local_conversion = matches!(self.world.tys.kind(self_ty), K::IntVar | K::FloatVar)
+                && self.world.tys.kind(*source) == K::Adt
+                && !self.is_ext(self.world.tys.a(*source))
+                && !self.has_unresolved(*source)
+                && self.world.path_eq(trait_def, "core::convert::From");
+            if !local_conversion {
+                return Ok(());
+            }
         }
         if self.world.tys.kind(self_ty) == K::Dyn
             && let Some((principal, mut prefix)) = self.world.dyn_principal_trait(self.world.tys.a(self_ty))

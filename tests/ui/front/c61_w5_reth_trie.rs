@@ -118,6 +118,21 @@ impl From<&Chunk<'_>> for Document {
 }
 pub fn document(n: u8) -> u8 { let doc: Document = Chunk(&n).into(); doc.0 }
 
+use core::ops::Mul;
+mod traits {
+    pub trait First { fn value(&self) -> u8; }
+    pub trait Second { fn value(&self) -> u16; }
+    pub trait Product: core::ops::Mul<Self, Output = Self> + Sized {}
+}
+use traits::First;
+pub trait Shapes {
+    type Unit: traits::First + traits::Second + traits::Product + Mul<Self::Other, Output = Self::Other>;
+    type Other;
+}
+pub fn scale<T: Shapes>(a: T::Unit, b: T::Unit) -> T::Unit { a * b }
+pub fn pick<T: Shapes>(n: T::Unit) -> u8 { n.value() }
+pub fn borrowed<T: Shapes>(n: &T::Unit) -> u8 { n.value() }
+
 pub struct Source<T>(pub T);
 pub struct Dest<T>(pub T);
 pub struct Input<T>(pub T);
