@@ -2206,10 +2206,10 @@ impl<'a> Lower<'a> {
         if let Some((_, _, inner_ty)) = self.enumerate_iter_offsets(ty)? {
             return self.can_emit_iter_len(inner_ty);
         }
-        Ok(false)
+        Ok(self.can_local_exact_iter_len(ty))
     }
 
-    pub(super) fn emit_iter_len(&mut self, addr: Value, ty: Ty) -> R<Value> {
+    pub(super) fn emit_iter_len(&mut self, addr: Value, ty: Ty, expr: u32) -> R<Value> {
         if let Some((off, deque)) = self.owned_deque_iter(ty)?
             && let Some((_, len, _, _, _)) = self.vec_deque_field_offsets(deque)?
         {
@@ -2231,8 +2231,8 @@ impl<'a> Lower<'a> {
         if let Some((first_off, first_ty, second_off, second_ty, _)) = self.vec_deque_iter_offsets(ty)? {
             let first = self.ptr_add(addr, first_off);
             let second = self.ptr_add(addr, second_off);
-            let a = self.emit_iter_len(first, first_ty)?;
-            let b = self.emit_iter_len(second, second_ty)?;
+            let a = self.emit_iter_len(first, first_ty, expr)?;
+            let b = self.emit_iter_len(second, second_ty, expr)?;
             return Ok(self.b.binary(BinaryOp::Iadd, a, b));
         }
         if let Some(arr) = self.array_into_iter_offsets(ty)? {
@@ -2264,9 +2264,10 @@ impl<'a> Lower<'a> {
         }
         if let Some((inner_off, _, inner_ty)) = self.enumerate_iter_offsets(ty)? {
             let inner_addr = self.ptr_add(addr, inner_off);
-            return self.emit_iter_len(inner_addr, inner_ty);
+            return self.emit_iter_len(inner_addr, inner_ty, expr);
         }
-        unreachable!("can_emit_iter_len verified")
+        self.try_local_exact_iter_len(addr, ty, expr)?
+            .ok_or(Error::Unsupported("exact iterator length", expr))
     }
 
     pub(super) fn can_emit_iter_next_back(&mut self, ty: Ty) -> R<bool> {
@@ -2291,8 +2292,16 @@ impl<'a> Lower<'a> {
         if let Some(rv) = self.rev_iter_offsets(ty)? {
             return Ok(self.iter_item_ty(rv.inner_ty)?.is_some());
         }
+        if let Some(fl) = self.flatten_iter_offsets(ty)? {
+            return Ok(self.can_emit_iter_next_back(fl.outer_ty)?
+                && self.can_emit_iter_next_back(fl.inner_ty)?
+                && self.iter_item_ty(ty)?.is_some());
+        }
         if let Some(ch) = self.chain_iter_offsets(ty)? {
             return Ok(self.can_emit_iter_next_back(ch.a_ty)? && self.can_emit_iter_next_back(ch.b_ty)?);
+        }
+        if let Some(m) = self.inspect_iter_offsets(ty)? {
+            return self.can_emit_iter_next_back(m.iter_ty);
         }
         if let Some(m) = self.map_iter_offsets(ty)? {
             return self.can_emit_iter_next_back(m.iter_ty);
@@ -2318,6 +2327,9 @@ impl<'a> Lower<'a> {
         }
         if let Some(sn) = self.splitn_str_offsets(iter_ty)? {
             return self.emit_splitn_str_next(iter_addr, &sn, ret_ty, expr);
+        }
+        if let Some(inspect) = self.inspect_iter_offsets(iter_ty)? {
+            return self.emit_inspect_next(iter_addr, inspect, ret_ty, expr, false);
         }
         if let Some((off, deque)) = self.owned_deque_iter(iter_ty)?
             && let Some(offsets) = self.vec_deque_field_offsets(deque)?
@@ -2884,149 +2896,8 @@ impl<'a> Lower<'a> {
             }
         }
 
-        if let Some(fl) = self.flatten_iter_offsets(iter_ty)?
-            && let Some(outer_item_ty) = self.iter_item_ty(fl.outer_ty)?
-            && self.can_into_iter(outer_item_ty, fl.inner_ty)?
-            && self.iter_item_ty(fl.inner_ty)?.is_some()
-        {
-            let outer_opt_ty = self.world.tys.adt(opt_def, &[outer_item_ty]);
-            let fuse_addr = self.ptr_add(iter_addr, fl.iter_off);
-            let front_addr = self.ptr_add(iter_addr, fl.front_off);
-            let back_addr = self.ptr_add(iter_addr, fl.back_off);
-            let fuse_place = Place::Mem(fuse_addr, None);
-            let front_place = Place::Mem(front_addr, None);
-            let back_place = Place::Mem(back_addr, None);
-            let dest = self.dest(ret_ty)?;
-            let loop_bb = self.b.create_block();
-            let front_step = self.b.create_block();
-            let front_yield = self.b.create_block();
-            let front_empty = self.b.create_block();
-            let pull_outer = self.b.create_block();
-            let outer_step = self.b.create_block();
-            let outer_some = self.b.create_block();
-            let outer_none = self.b.create_block();
-            let try_back = self.b.create_block();
-            let back_step = self.b.create_block();
-            let back_yield = self.b.create_block();
-            let back_empty = self.b.create_block();
-            let ret_none = self.b.create_block();
-            let join = self.b.create_block();
-            self.b.jump(loop_bb, &[]);
-
-            self.b.switch_to_block(loop_bb);
-            let has_front = self
-                .variant_test(front_place, fl.inner_opt_ty, some_v)?
-                .ok_or(Error::Unsupported("Option::Some", expr))?;
-            self.b.brif(has_front, front_step, &[], pull_outer, &[]);
-
-            self.b.switch_to_block(front_step);
-            let fu_p = self.project_field_any(front_place, fl.inner_opt_ty, some_v, 0, expr)?;
-            let fu_addr = self.place_addr(fu_p, fl.inner_ty, expr)?;
-            let Some(fres) = self.emit_iter_next(fu_addr, fl.inner_ty, ret_ty, expr)? else {
-                return unsupported("flatten front iter next", expr);
-            };
-            let fres_place = self.spill(fres, ret_ty)?;
-            let f_is_some = self
-                .variant_test(fres_place, ret_ty, some_v)?
-                .ok_or(Error::Unsupported("Option::Some", expr))?;
-            self.b.brif(f_is_some, front_yield, &[], front_empty, &[]);
-
-            self.b.switch_to_block(front_yield);
-            let fout = self.read(fres_place, ret_ty)?;
-            if let Some(d) = dest {
-                self.store(d, fout, ret_ty)?;
-            }
-            self.b.jump(join, &[]);
-
-            self.b.switch_to_block(front_empty);
-            if self.needs_drop(fl.inner_ty)? {
-                self.drop_glue(front_addr, fl.inner_opt_ty, None)?;
-            }
-            let empty_u = self.construct(fl.inner_opt_ty, none_v, &[])?;
-            self.store(front_place, empty_u, fl.inner_opt_ty)?;
-            self.b.jump(pull_outer, &[]);
-
-            self.b.switch_to_block(pull_outer);
-            let has_outer = self
-                .variant_test(fuse_place, fl.fuse_opt_ty, some_v)?
-                .ok_or(Error::Unsupported("Option::Some", expr))?;
-            self.b.brif(has_outer, outer_step, &[], try_back, &[]);
-
-            self.b.switch_to_block(outer_step);
-            let oi_p = self.project_field_any(fuse_place, fl.fuse_opt_ty, some_v, 0, expr)?;
-            let oi_addr = self.place_addr(oi_p, fl.outer_ty, expr)?;
-            let ores = self
-                .emit_iter_next(oi_addr, fl.outer_ty, outer_opt_ty, expr)?
-                .expect("flatten outer verified");
-            let ores_place = self.spill(ores, outer_opt_ty)?;
-            let o_is_some = self
-                .variant_test(ores_place, outer_opt_ty, some_v)?
-                .ok_or(Error::Unsupported("Option::Some", expr))?;
-            self.b.brif(o_is_some, outer_some, &[], outer_none, &[]);
-
-            self.b.switch_to_block(outer_some);
-            let oitem_p = self.project_field_any(ores_place, outer_opt_ty, some_v, 0, expr)?;
-            let oitem_v = self.read(oitem_p, outer_item_ty)?;
-            let new_inner = self
-                .try_lower_into_iter_val(oitem_v, outer_item_ty, fl.inner_ty)?
-                .expect("flatten into_iter verified");
-            let wrapped = self.construct(fl.inner_opt_ty, some_v, &[new_inner])?;
-            self.store(front_place, wrapped, fl.inner_opt_ty)?;
-            self.b.jump(loop_bb, &[]);
-
-            self.b.switch_to_block(outer_none);
-            if self.needs_drop(fl.outer_ty)? {
-                self.drop_glue(fuse_addr, fl.fuse_opt_ty, None)?;
-            }
-            let empty_o = self.construct(fl.fuse_opt_ty, none_v, &[])?;
-            self.store(fuse_place, empty_o, fl.fuse_opt_ty)?;
-            self.b.jump(try_back, &[]);
-
-            self.b.switch_to_block(try_back);
-            let has_back = self
-                .variant_test(back_place, fl.inner_opt_ty, some_v)?
-                .ok_or(Error::Unsupported("Option::Some", expr))?;
-            self.b.brif(has_back, back_step, &[], ret_none, &[]);
-
-            self.b.switch_to_block(back_step);
-            let bu_p = self.project_field_any(back_place, fl.inner_opt_ty, some_v, 0, expr)?;
-            let bu_addr = self.place_addr(bu_p, fl.inner_ty, expr)?;
-            let bres = self
-                .emit_iter_next(bu_addr, fl.inner_ty, ret_ty, expr)?
-                .expect("flatten back verified");
-            let bres_place = self.spill(bres, ret_ty)?;
-            let b_is_some = self
-                .variant_test(bres_place, ret_ty, some_v)?
-                .ok_or(Error::Unsupported("Option::Some", expr))?;
-            self.b.brif(b_is_some, back_yield, &[], back_empty, &[]);
-
-            self.b.switch_to_block(back_yield);
-            let bout = self.read(bres_place, ret_ty)?;
-            if let Some(d) = dest {
-                self.store(d, bout, ret_ty)?;
-            }
-            self.b.jump(join, &[]);
-
-            self.b.switch_to_block(back_empty);
-            if self.needs_drop(fl.inner_ty)? {
-                self.drop_glue(back_addr, fl.inner_opt_ty, None)?;
-            }
-            let empty_b = self.construct(fl.inner_opt_ty, none_v, &[])?;
-            self.store(back_place, empty_b, fl.inner_opt_ty)?;
-            self.b.jump(ret_none, &[]);
-
-            self.b.switch_to_block(ret_none);
-            let nval = self.construct(ret_ty, none_v, &[])?;
-            if let Some(d) = dest {
-                self.store(d, nval, ret_ty)?;
-            }
-            self.b.jump(join, &[]);
-
-            self.b.switch_to_block(join);
-            return match dest {
-                Some(d) => self.read(d, ret_ty).map(Some),
-                None => Ok(Some(V::Zst)),
-            };
+        if let Some(value) = self.emit_flatten_step(iter_addr, iter_ty, ret_ty, (some_v, none_v), false, expr)? {
+            return Ok(Some(value));
         }
 
         let boxed_dyn = self.world.tys.kind(iter_ty) == K::Adt
@@ -3145,9 +3016,171 @@ impl<'a> Lower<'a> {
         Ok(None)
     }
 
+    fn emit_flatten_step(
+        &mut self,
+        iter_addr: Value,
+        iter_ty: Ty,
+        ret_ty: Ty,
+        variants: (u32, u32),
+        reverse: bool,
+        expr: u32,
+    ) -> R<Option<V>> {
+        if let Some(mut fl) = self.flatten_iter_offsets(iter_ty)?
+            && let Some(outer_item_ty) = self.iter_item_ty(fl.outer_ty)?
+            && self.can_into_iter(outer_item_ty, fl.inner_ty)?
+            && self.iter_item_ty(fl.inner_ty)?.is_some()
+        {
+            if reverse {
+                std::mem::swap(&mut fl.front_off, &mut fl.back_off);
+            }
+            let opt_def = self.world.tys.a(ret_ty);
+            let (some_v, none_v) = variants;
+            let step = if reverse { Self::emit_iter_next_back } else { Self::emit_iter_next };
+            let outer_opt_ty = self.world.tys.adt(opt_def, &[outer_item_ty]);
+            let fuse_addr = self.ptr_add(iter_addr, fl.iter_off);
+            let front_addr = self.ptr_add(iter_addr, fl.front_off);
+            let back_addr = self.ptr_add(iter_addr, fl.back_off);
+            let fuse_place = Place::Mem(fuse_addr, None);
+            let front_place = Place::Mem(front_addr, None);
+            let back_place = Place::Mem(back_addr, None);
+            let dest = self.dest(ret_ty)?;
+            let loop_bb = self.b.create_block();
+            let front_step = self.b.create_block();
+            let front_yield = self.b.create_block();
+            let front_empty = self.b.create_block();
+            let pull_outer = self.b.create_block();
+            let outer_step = self.b.create_block();
+            let outer_some = self.b.create_block();
+            let outer_none = self.b.create_block();
+            let try_back = self.b.create_block();
+            let back_step = self.b.create_block();
+            let back_yield = self.b.create_block();
+            let back_empty = self.b.create_block();
+            let ret_none = self.b.create_block();
+            let join = self.b.create_block();
+            self.b.jump(loop_bb, &[]);
+
+            self.b.switch_to_block(loop_bb);
+            let has_front = self
+                .variant_test(front_place, fl.inner_opt_ty, some_v)?
+                .ok_or(Error::Unsupported("Option::Some", expr))?;
+            self.b.brif(has_front, front_step, &[], pull_outer, &[]);
+
+            self.b.switch_to_block(front_step);
+            let fu_p = self.project_field_any(front_place, fl.inner_opt_ty, some_v, 0, expr)?;
+            let fu_addr = self.place_addr(fu_p, fl.inner_ty, expr)?;
+            let Some(fres) = step(self, fu_addr, fl.inner_ty, ret_ty, expr)? else {
+                return unsupported("flatten front iter next", expr);
+            };
+            let fres_place = self.spill(fres, ret_ty)?;
+            let f_is_some = self
+                .variant_test(fres_place, ret_ty, some_v)?
+                .ok_or(Error::Unsupported("Option::Some", expr))?;
+            self.b.brif(f_is_some, front_yield, &[], front_empty, &[]);
+
+            self.b.switch_to_block(front_yield);
+            let fout = self.read(fres_place, ret_ty)?;
+            if let Some(d) = dest {
+                self.store(d, fout, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+
+            self.b.switch_to_block(front_empty);
+            if self.needs_drop(fl.inner_ty)? {
+                self.drop_glue(front_addr, fl.inner_opt_ty, None)?;
+            }
+            let empty_u = self.construct(fl.inner_opt_ty, none_v, &[])?;
+            self.store(front_place, empty_u, fl.inner_opt_ty)?;
+            self.b.jump(pull_outer, &[]);
+
+            self.b.switch_to_block(pull_outer);
+            let has_outer = self
+                .variant_test(fuse_place, fl.fuse_opt_ty, some_v)?
+                .ok_or(Error::Unsupported("Option::Some", expr))?;
+            self.b.brif(has_outer, outer_step, &[], try_back, &[]);
+
+            self.b.switch_to_block(outer_step);
+            let oi_p = self.project_field_any(fuse_place, fl.fuse_opt_ty, some_v, 0, expr)?;
+            let oi_addr = self.place_addr(oi_p, fl.outer_ty, expr)?;
+            let ores = step(self, oi_addr, fl.outer_ty, outer_opt_ty, expr)?.expect("flatten outer verified");
+            let ores_place = self.spill(ores, outer_opt_ty)?;
+            let o_is_some = self
+                .variant_test(ores_place, outer_opt_ty, some_v)?
+                .ok_or(Error::Unsupported("Option::Some", expr))?;
+            self.b.brif(o_is_some, outer_some, &[], outer_none, &[]);
+
+            self.b.switch_to_block(outer_some);
+            let oitem_p = self.project_field_any(ores_place, outer_opt_ty, some_v, 0, expr)?;
+            let oitem_v = self.read(oitem_p, outer_item_ty)?;
+            let new_inner = self
+                .try_lower_into_iter_val(oitem_v, outer_item_ty, fl.inner_ty)?
+                .expect("flatten into_iter verified");
+            let wrapped = self.construct(fl.inner_opt_ty, some_v, &[new_inner])?;
+            self.store(front_place, wrapped, fl.inner_opt_ty)?;
+            self.b.jump(loop_bb, &[]);
+
+            self.b.switch_to_block(outer_none);
+            if self.needs_drop(fl.outer_ty)? {
+                self.drop_glue(fuse_addr, fl.fuse_opt_ty, None)?;
+            }
+            let empty_o = self.construct(fl.fuse_opt_ty, none_v, &[])?;
+            self.store(fuse_place, empty_o, fl.fuse_opt_ty)?;
+            self.b.jump(try_back, &[]);
+
+            self.b.switch_to_block(try_back);
+            let has_back = self
+                .variant_test(back_place, fl.inner_opt_ty, some_v)?
+                .ok_or(Error::Unsupported("Option::Some", expr))?;
+            self.b.brif(has_back, back_step, &[], ret_none, &[]);
+
+            self.b.switch_to_block(back_step);
+            let bu_p = self.project_field_any(back_place, fl.inner_opt_ty, some_v, 0, expr)?;
+            let bu_addr = self.place_addr(bu_p, fl.inner_ty, expr)?;
+            let bres = step(self, bu_addr, fl.inner_ty, ret_ty, expr)?.expect("flatten back verified");
+            let bres_place = self.spill(bres, ret_ty)?;
+            let b_is_some = self
+                .variant_test(bres_place, ret_ty, some_v)?
+                .ok_or(Error::Unsupported("Option::Some", expr))?;
+            self.b.brif(b_is_some, back_yield, &[], back_empty, &[]);
+
+            self.b.switch_to_block(back_yield);
+            let bout = self.read(bres_place, ret_ty)?;
+            if let Some(d) = dest {
+                self.store(d, bout, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+
+            self.b.switch_to_block(back_empty);
+            if self.needs_drop(fl.inner_ty)? {
+                self.drop_glue(back_addr, fl.inner_opt_ty, None)?;
+            }
+            let empty_b = self.construct(fl.inner_opt_ty, none_v, &[])?;
+            self.store(back_place, empty_b, fl.inner_opt_ty)?;
+            self.b.jump(ret_none, &[]);
+
+            self.b.switch_to_block(ret_none);
+            let nval = self.construct(ret_ty, none_v, &[])?;
+            if let Some(d) = dest {
+                self.store(d, nval, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+
+            self.b.switch_to_block(join);
+            return match dest {
+                Some(d) => self.read(d, ret_ty).map(Some),
+                None => Ok(Some(V::Zst)),
+            };
+        }
+
+        Ok(None)
+    }
+
     pub(super) fn emit_iter_next_back(&mut self, iter_addr: Value, iter_ty: Ty, ret_ty: Ty, expr: u32) -> R<Option<V>> {
         if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty)) {
             return Ok(None);
+        }
+        if let Some(inspect) = self.inspect_iter_offsets(iter_ty)? {
+            return self.emit_inspect_next(iter_addr, inspect, ret_ty, expr, true);
         }
         if let Some((off, deque)) = self.owned_deque_iter(iter_ty)?
             && let Some(offsets) = self.vec_deque_field_offsets(deque)?
@@ -3164,6 +3197,9 @@ impl<'a> Lower<'a> {
             .adt_variant_by_name(opt_def, "None")
             .ok_or(Error::Unsupported("Option::None", expr))?;
 
+        if self.flatten_iter_offsets(iter_ty)?.is_some() && self.can_emit_iter_next_back(iter_ty)? {
+            return self.emit_flatten_step(iter_addr, iter_ty, ret_ty, (some_v, none_v), true, expr);
+        }
         if let Some((ptr_off, end_off, elem_ty, _)) = self.slice_iter_offsets(iter_ty)? {
             let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), iter_addr, ptr_off as i32);
             let end_or_len = self.b.load(Type::Ptr, MemFlags::aligned(8), iter_addr, end_off as i32);
@@ -3452,7 +3488,7 @@ impl<'a> Lower<'a> {
                         let join = self.b.create_block();
                         self.b.brif(is_some, some_bb, &[], none_bb, &[]);
                         self.b.switch_to_block(some_bb);
-                        let rem = self.emit_iter_len(inner_addr, inner_ty)?;
+                        let rem = self.emit_iter_len(inner_addr, inner_ty, expr)?;
                         let cnt = self.b.load(Type::I64, MemFlags::aligned(8), iter_addr, count_off as i32);
                         let idx = self.b.binary(BinaryOp::Iadd, cnt, rem);
                         let item_p = self.project_field_any(inner_place, inner_opt_ty, some_v, 0, expr)?;
@@ -3893,9 +3929,9 @@ impl<'a> Lower<'a> {
             return self.canonical_owned(slot, dst_ty).map(Some);
         }
         if let Some(vi) = self.vec_into_iter_offsets(dst_ty)? {
-            let (ptr, cap, len) = if self.owned_box_slice(src_ty, vi.elem_ty) {
+            let source = if self.owned_box_slice(src_ty, vi.elem_ty) {
                 let (ptr, len) = self.pair(val, src_ty)?;
-                (ptr, len, len)
+                Some((ptr, len, len))
             } else if let Some((ptr_off, cap_off, len_off, elem)) = self.vec_field_offsets(src_ty)?
                 && elem == vi.elem_ty
             {
@@ -3904,27 +3940,29 @@ impl<'a> Lower<'a> {
                 let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), vaddr, ptr_off as i32);
                 let cap = self.b.load(Type::I64, MemFlags::aligned(8), vaddr, cap_off as i32);
                 let len = self.b.load(Type::I64, MemFlags::aligned(8), vaddr, len_off as i32);
-                (ptr, cap, len)
+                Some((ptr, cap, len))
             } else {
-                return Ok(None);
+                None
             };
-            let elem_lay = self.lay(vi.elem_ty)?;
-            let end = if elem_lay.size == 0 {
-                let lp = self.b.cast(CastOp::Bitcast, Type::Ptr, len);
-                self.b.binary(BinaryOp::Iadd, ptr, lp)
-            } else {
-                let es = self.b.iconst(Type::I64, elem_lay.size as u128);
-                let bytes = self.b.binary(BinaryOp::Imul, len, es);
-                let bp = self.b.cast(CastOp::Bitcast, Type::Ptr, bytes);
-                self.b.binary(BinaryOp::Iadd, ptr, bp)
-            };
-            let lay = self.lay(dst_ty)?;
-            let slot = self.slot(lay.size.max(1), lay.align)?;
-            self.b.store(MemFlags::aligned(8), ptr, slot, vi.buf_off as i32);
-            self.b.store(MemFlags::aligned(8), cap, slot, vi.cap_off as i32);
-            self.b.store(MemFlags::aligned(8), ptr, slot, vi.ptr_off as i32);
-            self.b.store(MemFlags::aligned(8), end, slot, vi.end_off as i32);
-            return self.canonical_owned(slot, dst_ty).map(Some);
+            if let Some((ptr, cap, len)) = source {
+                let elem_lay = self.lay(vi.elem_ty)?;
+                let end = if elem_lay.size == 0 {
+                    let lp = self.b.cast(CastOp::Bitcast, Type::Ptr, len);
+                    self.b.binary(BinaryOp::Iadd, ptr, lp)
+                } else {
+                    let es = self.b.iconst(Type::I64, elem_lay.size as u128);
+                    let bytes = self.b.binary(BinaryOp::Imul, len, es);
+                    let bp = self.b.cast(CastOp::Bitcast, Type::Ptr, bytes);
+                    self.b.binary(BinaryOp::Iadd, ptr, bp)
+                };
+                let lay = self.lay(dst_ty)?;
+                let slot = self.slot(lay.size.max(1), lay.align)?;
+                self.b.store(MemFlags::aligned(8), ptr, slot, vi.buf_off as i32);
+                self.b.store(MemFlags::aligned(8), cap, slot, vi.cap_off as i32);
+                self.b.store(MemFlags::aligned(8), ptr, slot, vi.ptr_off as i32);
+                self.b.store(MemFlags::aligned(8), end, slot, vi.end_off as i32);
+                return self.canonical_owned(slot, dst_ty).map(Some);
+            }
         }
         if let Some((table, iter)) = self.hash_into_iter_layout(src_ty, dst_ty)? {
             let ptr = if self.world.tys.kind(src_ty).is_ref() {
@@ -4540,6 +4578,12 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn try_lower_clone_std(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<Option<V>> {
+        if self.world.tys.kind(ty) == K::Adt
+            && self.world.path_eq(self.world.tys.a(ty), "core::mem::manually_drop::ManuallyDrop")
+            && let &[inner] = self.world.tys.args_of(ty)
+        {
+            return self.lower_clone_value(ptr, inner, clone_def, expr).map(Some);
+        }
         if self.world.tys.kind(ty) == K::Adt
             && self.world.path_eq(self.world.tys.a(ty), "std::sync::once_lock::OnceLock")
             && let Some((once_off, once_ty)) = self.field_offset_by_name(ty, "once")?
@@ -5174,6 +5218,9 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn try_lower_default_std(&mut self, ty: Ty, default_def: u32, expr: u32) -> R<Option<V>> {
+        if self.is_default_hasher(ty) {
+            return self.new_default_hasher(ty);
+        }
         if self.world.tys.kind(ty) == K::Tuple {
             let fields = self.world.tys.args_small(ty);
             let mut values = Vec::with_capacity(fields.len());
@@ -8623,6 +8670,16 @@ impl<'a> Lower<'a> {
         }
         let name = self.world.name(def).to_string();
         let path = self.world.path_small(def);
+        if path == "core::iter::adapters::zip::zip"
+            && let &[left, right] = values
+            && let Some((_, _, _, _, a_ty, b_ty)) = self.zip_iter_offsets(ret_ty)?
+            && ((self.tra_iter_item_ty(a_ty)?.is_some() && self.tra_iter_item_ty(b_ty)?.is_some())
+                || (self.iter_item_ty(a_ty)?.is_some() && self.iter_item_ty(b_ty)?.is_some()))
+        {
+            let a = self.emit_join_into_iter(left, a_ty, expr)?;
+            let b = self.emit_join_into_iter(right, b_ty, expr)?;
+            return self.try_lower_std_method(def, &[(a, a_ty), (b, b_ty)], ret_ty, expr);
+        }
         if path == "core::convert::identity"
             && let &[(value, _)] = values
         {
@@ -8732,8 +8789,9 @@ impl<'a> Lower<'a> {
         if name == "new"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path_eq(self.world.tys.a(ret_ty), "core::io::io_slice::IoSlice")
-            && self.world.tys.kind(values[0].1) == K::Ref
+            && ((self.world.path_eq(self.world.tys.a(ret_ty), "core::io::io_slice::IoSlice") && self.world.tys.kind(values[0].1) == K::Ref)
+                || (self.world.path_eq(self.world.tys.a(ret_ty), "core::io::io_slice::IoSliceMut")
+                    && self.world.tys.kind(values[0].1) == K::RefMut))
             && let bytes = self.world.tys.inner(values[0].1)
             && self.world.tys.kind(bytes) == K::Slice
             && self.world.tys.inner(bytes) == Tys::U8
@@ -9344,6 +9402,23 @@ impl<'a> Lower<'a> {
         {
             return Ok(Some(val));
         }
+        if path == "core::mem::transmute_copy" && values.len() == 1 && self.world.tys.kind(values[0].1).is_ref() {
+            let (source, reference) = values[0];
+            let (size, align, _) = self.lay_basic(ret_ty)?;
+            if size == 0 {
+                return Ok(Some(V::Zst));
+            }
+            let (available, _, _) = self.lay_basic(self.world.tys.inner(reference))?;
+            if size > available {
+                self.emit_panic_msg(None, "cannot transmute_copy if Dst is larger than Src", expr)?;
+                return Ok(Some(V::Zst));
+            }
+            let src = self.scalar(source, reference)?;
+            let dst = self.slot(size, align)?;
+            let len = self.b.iconst(Type::I64, size as u128);
+            self.b.memcpy(dst, src, len);
+            return self.canonical_owned(dst, ret_ty).map(Some);
+        }
         if (path == "core::intrinsics::transmute" || path == "core::mem::transmute") && values.len() == 1 {
             let src_ty = values[0].1;
             let src_lay = self.lay(src_ty)?;
@@ -9461,7 +9536,10 @@ impl<'a> Lower<'a> {
             let value = self.scalar(value, ret_ty)?;
             return self.negate_signed(value, self.world.tys.kind(inner), expr).map(Some);
         }
-        if (path.starts_with("core::ops::arith::") || path.starts_with("core::ops::bit::") || path == "core::ops::Not::not")
+        if (path.starts_with("core::ops::arith::")
+            || path.starts_with("core::ops::bit::")
+            || path == "core::ops::Not::not"
+            || path.starts_with("core::num::wrapping::") && name.ends_with("_assign"))
             && !values.is_empty()
         {
             if name == "not" && values.len() == 1 {
@@ -9597,7 +9675,14 @@ impl<'a> Lower<'a> {
                 )
             {
                 let lhs_ty = self.world.tys.inner(values[0].1);
-                let lk = self.world.tys.kind(lhs_ty);
+                let lk = if self.world.tys.kind(lhs_ty) == K::Adt
+                    && self.world.path_eq(self.world.tys.a(lhs_ty), "core::num::wrapping::Wrapping")
+                    && !matches!(name.as_str(), "div_assign" | "rem_assign")
+                {
+                    self.world.tys.kind(self.world.tys.arg(lhs_ty, 0))
+                } else {
+                    self.world.tys.kind(lhs_ty)
+                };
                 let rk = self.world.tys.kind(values[1].1);
                 if lk.is_int()
                     && let Repr::Scalar(sc) = self.lay(lhs_ty)?.repr
@@ -11227,6 +11312,7 @@ impl<'a> Lower<'a> {
                     | "zip"
                     | "skip"
                     | "filter"
+                    | "inspect"
                     | "take"
                     | "copied"
                     | "split"
@@ -11471,6 +11557,7 @@ impl<'a> Lower<'a> {
                     | "rsplit"
                     | "rsplitn"
                     | "match_indices"
+                    | "rmatch_indices"
                     | "trim_matches"
                     | "starts_with"
                     | "ends_with"
@@ -11501,6 +11588,8 @@ impl<'a> Lower<'a> {
                     | "values_mut"
                     | "hash_one"
                     | "all"
+                    | "any"
+                    | "sum"
                     | "fold"
                     | "for_each"
                     | "poll"
@@ -11612,6 +11701,7 @@ impl<'a> Lower<'a> {
                     | "replace"
                     | "write_volatile"
                     | "next_if"
+                    | "next_if_eq"
                     | "call_once"
                     | "retain"
                     | "downcast"
@@ -14866,6 +14956,14 @@ impl<'a> Lower<'a> {
             && ret_ty == Tys::UNIT
         {
             let inner = self.world.tys.inner(recv_ty);
+            if let Some(element) = self.global_box_inner(inner)? {
+                let dst = self.scalar(values[0].0, recv_ty)?;
+                let src = self.scalar(values[1].0, values[1].1)?;
+                let dst = self.b.load(Type::Ptr, MemFlags::aligned(8), dst, 0);
+                let src = self.b.load(Type::Ptr, MemFlags::aligned(8), src, 0);
+                self.clone_element(dst, src, element, expr)?;
+                return Ok(Some(V::Zst));
+            }
             if self.world.tys.kind(inner) == K::Array {
                 let dst = self.scalar(values[0].0, recv_ty)?;
                 let src = self.scalar(values[1].0, values[1].1)?;
@@ -15387,7 +15485,7 @@ impl<'a> Lower<'a> {
             && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
         {
             let addr = self.scalar(values[0].0, recv_ty)?;
-            let len = self.emit_iter_len(addr, self.world.tys.inner(recv_ty))?;
+            let len = self.emit_iter_len(addr, self.world.tys.inner(recv_ty), expr)?;
             let opt_ty = self.world.tys.arg(ret_ty, 1);
             let some_len = self.construct(opt_ty, some_v, &[V::Scalar(len)])?;
             return self.construct(ret_ty, NONE, &[V::Scalar(len), some_len]).map(Some);
@@ -18125,57 +18223,17 @@ impl<'a> Lower<'a> {
                         }
                         return Ok(Some(V::Zst));
                     }
-                    "iter" | "into_iter"
-                        if values.len() == 1
-                            && self.world.tys.kind(ret_ty) == K::Adt
-                            && self.world.path_small(self.world.tys.a(ret_ty)) == "alloc::collections::vec_deque::iter::Iter"
-                            && let Some((i1_off, i1_ty)) = self.field_offset_by_name(ret_ty, "i1")?
-                            && let Some((i2_off, i2_ty)) = self.field_offset_by_name(ret_ty, "i2")?
-                            && let Some((p1_off, e1_off, _, _)) = self.slice_iter_offsets(i1_ty)?
-                            && let Some((p2_off, e2_off, _, _)) = self.slice_iter_offsets(i2_ty)? =>
+                    "iter" | "iter_mut" | "into_iter" if values.len() == 1 && self.vec_deque_into_iter_ok(recv_ty, ret_ty)? => {
+                        return self.deque_slice_iter(values[0], ret_ty, None);
+                    }
+                    "range" | "range_mut"
+                        if values.len() == 2
+                            && self.vec_deque_into_iter_ok(recv_ty, ret_ty)?
+                            && self.world.tys.kind(values[1].1) == K::Adt
+                            && (self.world.tys.args_of(values[1].1) == [Tys::USIZE]
+                                || self.world.lang_def("RangeFull") == Some(self.world.tys.a(values[1].1))) =>
                     {
-                        let head = self.b.load(Type::I64, MemFlags::aligned(8), addr, head_off as i32);
-                        let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
-                        let cap = self.b.load(Type::I64, MemFlags::aligned(8), addr, cap_off as i32);
-                        let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
-                        let zero64 = self.b.iconst(Type::I64, 0);
-                        let sum = self.b.binary(BinaryOp::Iadd, head, len);
-                        let wraps = self.b.icmp(IntCC::Ugt, sum, cap);
-                        let s1_end_idx = self.b.select(wraps, cap, sum);
-                        let wrap_len = self.b.binary(BinaryOp::Isub, sum, cap);
-                        let s2_len = self.b.select(wraps, wrap_len, zero64);
-                        let es = self.b.iconst(Type::I64, elem_lay.size as u128);
-                        let (s1_ptr, s1_end, s2_ptr, s2_end) = if elem_lay.size == 0 {
-                            let s1_len = self.b.binary(BinaryOp::Isub, s1_end_idx, head);
-                            let s1_lp = self.b.cast(CastOp::Bitcast, Type::Ptr, s1_len);
-                            let s2_lp = self.b.cast(CastOp::Bitcast, Type::Ptr, s2_len);
-                            (
-                                ptr,
-                                self.b.binary(BinaryOp::Iadd, ptr, s1_lp),
-                                ptr,
-                                self.b.binary(BinaryOp::Iadd, ptr, s2_lp),
-                            )
-                        } else {
-                            let h_off = self.b.binary(BinaryOp::Imul, head, es);
-                            let e1_off_b = self.b.binary(BinaryOp::Imul, s1_end_idx, es);
-                            let e2_off_b = self.b.binary(BinaryOp::Imul, s2_len, es);
-                            let hp = self.b.cast(CastOp::Bitcast, Type::Ptr, h_off);
-                            let e1p = self.b.cast(CastOp::Bitcast, Type::Ptr, e1_off_b);
-                            let e2p = self.b.cast(CastOp::Bitcast, Type::Ptr, e2_off_b);
-                            (
-                                self.b.binary(BinaryOp::Iadd, ptr, hp),
-                                self.b.binary(BinaryOp::Iadd, ptr, e1p),
-                                ptr,
-                                self.b.binary(BinaryOp::Iadd, ptr, e2p),
-                            )
-                        };
-                        let lay = self.lay(ret_ty)?;
-                        let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
-                        self.b.store(MemFlags::aligned(8), s1_ptr, slot, (i1_off + p1_off) as i32);
-                        self.b.store(MemFlags::aligned(8), s1_end, slot, (i1_off + e1_off) as i32);
-                        self.b.store(MemFlags::aligned(8), s2_ptr, slot, (i2_off + p2_off) as i32);
-                        self.b.store(MemFlags::aligned(8), s2_end, slot, (i2_off + e2_off) as i32);
-                        return self.canonical_owned(slot, ret_ty).map(Some);
+                        return self.deque_slice_iter(values[0], ret_ty, Some((values[1], expr)));
                     }
                     "make_contiguous" if values.len() == 1 && rk == K::RefMut && self.world.tys.kind(ret_ty) == K::RefMut => {
                         let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
@@ -18242,44 +18300,11 @@ impl<'a> Lower<'a> {
                             && let Some((rem_off, _)) = self.field_offset_by_name(ret_ty, "remaining")? =>
                     {
                         let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
-                        let zero64 = self.b.iconst(Type::I64, 0);
-                        let r_ty = values[1].1;
-                        let bounds = if self.world.tys.kind(r_ty) == K::Adt {
-                            let rp = self.world.path_small(self.world.tys.a(r_ty));
-                            match rp.as_str() {
-                                "core::ops::range::RangeFull" => Some((zero64, len)),
-                                "core::ops::range::RangeTo" => {
-                                    let p = self.spill(values[1].0, r_ty)?;
-                                    let a = self.place_addr(p, r_ty, expr)?;
-                                    self.field_offset_by_name(r_ty, "end")?
-                                        .map(|(eo, _)| (zero64, self.b.load(Type::I64, MemFlags::aligned(8), a, eo as i32)))
-                                }
-                                "core::ops::range::RangeFrom" => {
-                                    let p = self.spill(values[1].0, r_ty)?;
-                                    let a = self.place_addr(p, r_ty, expr)?;
-                                    self.field_offset_by_name(r_ty, "start")?
-                                        .map(|(so, _)| (self.b.load(Type::I64, MemFlags::aligned(8), a, so as i32), len))
-                                }
-                                "core::ops::range::Range" => {
-                                    let p = self.spill(values[1].0, r_ty)?;
-                                    let a = self.place_addr(p, r_ty, expr)?;
-                                    if let (Some((so, _)), Some((eo, _))) =
-                                        (self.field_offset_by_name(r_ty, "start")?, self.field_offset_by_name(r_ty, "end")?)
-                                    {
-                                        Some((
-                                            self.b.load(Type::I64, MemFlags::aligned(8), a, so as i32),
-                                            self.b.load(Type::I64, MemFlags::aligned(8), a, eo as i32),
-                                        ))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some((start, end)) = bounds {
+                        if self.world.tys.kind(values[1].1) == K::Adt
+                            && (self.world.tys.args_of(values[1].1) == [Tys::USIZE]
+                                || self.world.lang_def("RangeFull") == Some(self.world.tys.a(values[1].1)))
+                        {
+                            let (start, end) = self.checked_range_indices(len, values[1], expr)?;
                             let dlen = self.b.binary(BinaryOp::Isub, end, start);
                             let tlen = self.b.binary(BinaryOp::Isub, len, end);
                             self.b.store(MemFlags::aligned(8), start, addr, len_off as i32);
@@ -18402,6 +18427,13 @@ impl<'a> Lower<'a> {
                         if values[1].1 == opt_ty || self.iter_item_ty(values[1].1)? == Some(elem_ty) {
                             return self.emit_vec_deque_extend(addr, offsets, values[1], opt_ty, some_v, expr);
                         }
+                        if let Some((iter_ty, item_ty)) = self.world.for_types(values[1].1)
+                            && item_ty == elem_ty
+                            && self.iter_item_ty(iter_ty)? == Some(elem_ty)
+                            && let Some(iter) = self.try_lower_into_iter_val(values[1].0, values[1].1, iter_ty)?
+                        {
+                            return self.emit_vec_deque_extend(addr, offsets, (iter, iter_ty), opt_ty, some_v, expr);
+                        }
                     }
                     "remove"
                         if values.len() == 2
@@ -18492,8 +18524,18 @@ impl<'a> Lower<'a> {
                             };
                         }
                     }
-                    "front" | "front_mut" | "back" | "back_mut"
+                    "shrink_to_fit"
                         if values.len() == 1
+                            && rk == K::RefMut
+                            && ret_ty == Tys::UNIT
+                            && self.uses_global_allocator(inner_ty)
+                            && self.emit_vec_deque_resize(addr, offsets, true)? =>
+                    {
+                        return Ok(Some(V::Zst));
+                    }
+                    "front" | "front_mut" | "back" | "back_mut" | "get" | "get_mut"
+                        if (values.len() == 1
+                            || (values.len() == 2 && matches!(name.as_str(), "get" | "get_mut") && values[1].1 == Tys::USIZE))
                             && self.world.tys.kind(ret_ty) == K::Adt
                             && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty)) =>
                     {
@@ -18503,7 +18545,12 @@ impl<'a> Lower<'a> {
                         {
                             let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
                             let zero = self.b.iconst(Type::I64, 0);
-                            let is_empty = self.b.icmp(IntCC::Eq, len, zero);
+                            let index = if values.len() == 2 {
+                                self.scalar(values[1].0, Tys::USIZE)?
+                            } else {
+                                zero
+                            };
+                            let is_empty = self.b.icmp(IntCC::Uge, index, len);
                             let dest = self.dest(ret_ty)?;
                             let none_bb = self.b.create_block();
                             let some_bb = self.b.create_block();
@@ -18516,17 +18563,14 @@ impl<'a> Lower<'a> {
                                 ptr
                             } else {
                                 let head = self.b.load(Type::I64, MemFlags::aligned(8), addr, head_off as i32);
-                                let phys = if matches!(name.as_str(), "front" | "front_mut") {
-                                    head
-                                } else {
-                                    let cap = self.b.load(Type::I64, MemFlags::aligned(8), addr, cap_off as i32);
+                                let cap = self.b.load(Type::I64, MemFlags::aligned(8), addr, cap_off as i32);
+                                let logical = if matches!(name.as_str(), "back" | "back_mut") {
                                     let one = self.b.iconst(Type::I64, 1);
-                                    let last = self.b.binary(BinaryOp::Isub, len, one);
-                                    let sum = self.b.binary(BinaryOp::Iadd, head, last);
-                                    let wraps = self.b.icmp(IntCC::Uge, sum, cap);
-                                    let wrapped = self.b.binary(BinaryOp::Isub, sum, cap);
-                                    self.b.select(wraps, wrapped, sum)
+                                    self.b.binary(BinaryOp::Isub, len, one)
+                                } else {
+                                    index
                                 };
+                                let phys = self.deque_index(head, logical, cap);
                                 let es = self.b.iconst(Type::I64, elem_lay.size as u128);
                                 let off = self.b.binary(BinaryOp::Imul, phys, es);
                                 let off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, off);
@@ -19058,6 +19102,21 @@ impl<'a> Lower<'a> {
                 && self.world.tys.kind(ret_ty) == K::Adt
                 && self.world.prelude_def("String", true) == Some(self.world.tys.a(ret_ty))
             {
+                if let Some(target) = self
+                    .world
+                    .tys
+                    .args_of(inner)
+                    .iter()
+                    .copied()
+                    .find(|&ty| self.world.tys.kind(ty) != K::Region)
+                    && !self.is_truly_unsized(target)?
+                    && let addr = self.scalar(rval, rty)?
+                    && let Some(value) = self.try_inline_deref(addr, inner, target)?
+                    && let target_ref = self.world.tys.reference(target, false)
+                    && let Some(v) = self.try_lower_display_to_string((value, target_ref), ret_ty, expr)?
+                {
+                    return Ok(Some(v));
+                }
                 let cow_def = self.world.tys.a(inner);
                 self.world.load_adt(cow_def);
                 if let Some(bor_v) = self.adt_variant_by_name(cow_def, "Borrowed")
@@ -21063,8 +21122,7 @@ impl<'a> Lower<'a> {
         {
             let e1 = self.world.tys.inner(self.world.tys.inner(recv_ty));
             let e2 = self.world.tys.inner(self.world.tys.inner(values[1].1));
-            if e1 == e2 && (self.world.tys.kind(e1).is_int() || e1 == Tys::CHAR || e1 == Tys::BOOL) {
-                let elay = self.lay(e1)?;
+            if e1 == e2 {
                 let (hp, hl) = self.pair(values[0].0, recv_ty)?;
                 let (np, nl) = self.pair(values[1].0, values[1].1)?;
                 let enough = self.b.icmp(IntCC::Uge, hl, nl);
@@ -21075,7 +21133,10 @@ impl<'a> Lower<'a> {
                 let done_bb = self.b.create_block();
                 self.b.brif(enough, cmp_bb, &[], done_bb, &[]);
                 self.b.switch_to_block(cmp_bb);
-                let eq = self.emit_memcmp_eq(hp, nl, np, nl, elay.size, false);
+                let eq = self
+                    .try_inline_eq((V::Pair(hp, nl), recv_ty), (V::Pair(np, nl), values[1].1), false, expr)?
+                    .ok_or(Error::Unsupported("slice prefix equality", expr))?;
+                let eq = self.scalar(eq, Tys::BOOL)?;
                 self.b.def_var(res_var, eq);
                 self.b.jump(done_bb, &[]);
                 self.b.switch_to_block(done_bb);
@@ -21457,22 +21518,24 @@ impl<'a> Lower<'a> {
             if r_in == want_in {
                 return Ok(Some(rval));
             }
-            if let Some(ra) = self.rc_arc_layout(r_in)?
-                && ra.slice_elem_ty.is_some()
-                && (ra.elem_ty == want_in
-                    || (ra.slice_elem_ty == Some(Tys::U8)
-                        && ((self.world.tys.kind(want_in) == K::Slice && self.world.tys.inner(want_in) == Tys::U8)
-                            || (self.world.tys.kind(want_in) == K::Adt
-                                && matches!(
-                                    self.world.path_small(self.world.tys.a(want_in)).as_str(),
-                                    "std::ffi::os_str::OsStr" | "std::path::Path"
-                                )))))
+            if self.world.tys.kind(ret_ty) == K::Ref
+                && let Some(ra) = self.rc_arc_layout(r_in)?
             {
-                let addr = self.scalar(rval, rty)?;
-                let inner_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
-                let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, 8);
-                let data_ptr = self.ptr_add(inner_ptr, ra.data_off);
-                return Ok(Some(V::Pair(data_ptr, len)));
+                if ra.elem_ty == want_in {
+                    let addr = self.scalar(rval, rty)?;
+                    return self.try_inline_sync_guard_deref(addr, r_in, want_in);
+                }
+                if ra.slice_elem_ty == Some(Tys::U8)
+                    && ((self.world.tys.kind(want_in) == K::Slice && self.world.tys.inner(want_in) == Tys::U8)
+                        || (self.world.tys.kind(want_in) == K::Adt
+                            && matches!(
+                                self.world.path_small(self.world.tys.a(want_in)).as_str(),
+                                "std::ffi::os_str::OsStr" | "std::path::Path"
+                            )))
+                {
+                    let addr = self.scalar(rval, rty)?;
+                    return self.try_inline_sync_guard_deref(addr, r_in, ra.elem_ty);
+                }
             }
             if self.world.tys.kind(r_in) == K::Adt
                 && self.world.lang_def("owned_box") == Some(self.world.tys.a(r_in))
@@ -26271,7 +26334,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn deque_index(&mut self, head: Value, index: Value, cap: Value) -> Value {
+    pub(super) fn deque_index(&mut self, head: Value, index: Value, cap: Value) -> Value {
         let sum = self.b.binary(BinaryOp::Iadd, head, index);
         let wraps = self.b.icmp(IntCC::Uge, sum, cap);
         let wrapped = self.b.binary(BinaryOp::Isub, sum, cap);
@@ -26492,6 +26555,11 @@ impl<'a> Lower<'a> {
     }
 
     fn emit_vec_deque_grow_one(&mut self, addr: Value, head_off: u64, len_off: u64, ptr_off: u64, cap_off: u64, elem_ty: Ty) -> R<bool> {
+        self.emit_vec_deque_resize(addr, (head_off, len_off, ptr_off, cap_off, elem_ty), false)
+    }
+
+    fn emit_vec_deque_resize(&mut self, addr: Value, offsets: (u64, u64, u64, u64, Ty), shrink: bool) -> R<bool> {
+        let (head_off, len_off, ptr_off, cap_off, elem_ty) = offsets;
         let elem_lay = self.lay(elem_ty)?;
         if elem_lay.size == 0 {
             return Ok(true);
@@ -26501,23 +26569,47 @@ impl<'a> Lower<'a> {
         };
         let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
         let cap = self.b.load(Type::I64, MemFlags::aligned(8), addr, cap_off as i32);
-        let need_grow = self.b.icmp(IntCC::Uge, len, cap);
-        let grow_bb = self.b.create_block();
+        let resize = self.b.icmp(if shrink { IntCC::Ult } else { IntCC::Uge }, len, cap);
+        let resize_bb = self.b.create_block();
         let done_bb = self.b.create_block();
-        self.b.brif(need_grow, grow_bb, &[], done_bb, &[]);
+        self.b.brif(resize, resize_bb, &[], done_bb, &[]);
 
-        self.b.switch_to_block(grow_bb);
+        self.b.switch_to_block(resize_bb);
         let zero = self.b.iconst(Type::I64, 0);
-        let four = self.b.iconst(Type::I64, 4);
-        let two = self.b.iconst(Type::I64, 2);
         let es = self.b.iconst(Type::I64, elem_lay.size as u128);
         let align = self.b.iconst(Type::I64, elem_lay.align.max(1) as u128);
-        let cap_is_zero = self.b.icmp(IntCC::Eq, cap, zero);
-        let doubled = self.b.binary(BinaryOp::Imul, cap, two);
-        let new_cap = self.b.select(cap_is_zero, four, doubled);
+        let old_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
+        let new_cap = if shrink {
+            let empty = self.b.icmp(IntCC::Eq, len, zero);
+            let release = self.b.create_block();
+            let compact = self.b.create_block();
+            self.b.brif(empty, release, &[], compact, &[]);
+            self.b.switch_to_block(release);
+            let bytes = self.b.binary(BinaryOp::Imul, cap, es);
+            self.b.call(dealloc_fn, &[old_ptr, bytes, align], &[]);
+            let dangling = self.b.iconst(Type::Ptr, elem_lay.align.max(1) as u128);
+            self.b.store(MemFlags::aligned(8), dangling, addr, ptr_off as i32);
+            self.b.store(MemFlags::aligned(8), zero, addr, cap_off as i32);
+            self.b.store(MemFlags::aligned(8), zero, addr, head_off as i32);
+            self.b.jump(done_bb, &[]);
+            self.b.switch_to_block(compact);
+            len
+        } else {
+            let four = self.b.iconst(Type::I64, 4);
+            let two = self.b.iconst(Type::I64, 2);
+            let cap_is_zero = self.b.icmp(IntCC::Eq, cap, zero);
+            let doubled = self.b.binary(BinaryOp::Imul, cap, two);
+            self.b.select(cap_is_zero, four, doubled)
+        };
         let new_bytes = self.b.binary(BinaryOp::Imul, new_cap, es);
         let new_ptr = self.b.call(alloc_fn, &[new_bytes, align], &[Type::Ptr])[0];
-        let old_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
+        if shrink {
+            let null = self.b.iconst(Type::Ptr, 0);
+            let failed = self.b.icmp(IntCC::Eq, new_ptr, null);
+            let copy = self.b.create_block();
+            self.b.brif(failed, done_bb, &[], copy, &[]);
+            self.b.switch_to_block(copy);
+        }
         let head = self.b.load(Type::I64, MemFlags::aligned(8), addr, head_off as i32);
 
         let has_elems = self.b.icmp(IntCC::Ugt, len, zero);
@@ -28026,7 +28118,7 @@ impl<'a> Lower<'a> {
                         None => Ok(Some(V::Zst)),
                     };
                 }
-                "map" | "and_then" | "unwrap_or_else" | "ok_or_else" if values.len() == 2 => {
+                "map" | "and_then" | "or_else" | "unwrap_or_else" | "ok_or_else" if values.len() == 2 => {
                     let (mut callable, mut callable_ty) = values[1];
                     while self.world.tys.kind(callable_ty).is_ref() {
                         callable = V::Mem(self.scalar(callable, callable_ty)?);
@@ -28073,9 +28165,20 @@ impl<'a> Lower<'a> {
                                 self.b.jump(join, &[]);
                             }
                         }
-                        "unwrap_or_else" => {
+                        "unwrap_or_else" | "or_else" => {
+                            let out = if name == "or_else" {
+                                if self.needs_drop(values[1].1)? {
+                                    let callback = self.spill(values[1].0, values[1].1)?;
+                                    let address = self.place_addr(callback, values[1].1, expr)?;
+                                    let pad = self.cleanup_pad()?;
+                                    self.drop_glue(address, values[1].1, pad)?;
+                                }
+                                self.construct(ret_ty, some_v, &[v])?
+                            } else {
+                                v
+                            };
                             if let Some(d) = dest {
-                                self.store(d, v, ret_ty)?;
+                                self.store(d, out, ret_ty)?;
                             }
                             self.b.jump(join, &[]);
                         }
@@ -28102,7 +28205,7 @@ impl<'a> Lower<'a> {
                             }
                             self.b.jump(join, &[]);
                         }
-                        "unwrap_or_else" => {
+                        "unwrap_or_else" | "or_else" => {
                             let dv = self.call_callable_val(callable, callable_ty, &[], ret_ty, expr)?;
                             if !self.dead() {
                                 if let Some(d) = dest {

@@ -2643,6 +2643,20 @@ impl<'a> Lower<'a> {
         self.world.tys.kind(ty) == K::Adt && self.world.path_eq(self.world.tys.a(ty), "std::hash::random::DefaultHasher")
     }
 
+    pub(super) fn new_default_hasher(&mut self, ret_ty: Ty) -> R<Option<V>> {
+        let lay = self.lay(ret_ty)?;
+        if lay.size >= 8 {
+            let slot = self.slot(lay.size, lay.align.max(8))?;
+            let zero8 = self.b.iconst(Type::I8, 0);
+            let sz = self.b.iconst(Type::I64, lay.size as u128);
+            self.b.memset(slot, zero8, sz);
+            let basis = self.b.iconst(Type::I64, 0xcbf29ce484222325);
+            self.b.store(MemFlags::aligned(8), basis, slot, 0);
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+        Ok(None)
+    }
+
     fn emit_build_hasher(&mut self, hb_addr: Value, s_ty: Ty, expr: u32) -> R<Option<(Value, Ty)>> {
         if self.world.tys.kind(s_ty) == K::Adt
             && matches!(
@@ -3818,14 +3832,26 @@ impl<'a> Lower<'a> {
         false
     }
 
-    fn try_local_exact_iter_len(&mut self, addr: Value, ty: Ty, expr: u32) -> R<Option<Value>> {
+    pub(super) fn can_local_exact_iter_len(&mut self, ty: Ty) -> bool {
+        let Some(exact) = self.world.prelude_def("ExactSizeIterator", true) else {
+            return false;
+        };
+        let Some(len) = self.world.trait_method(exact, "len") else {
+            return false;
+        };
+        self.local_exact_iter_bounds(ty, exact, len, 0)
+    }
+
+    pub(super) fn try_local_exact_iter_len(&mut self, addr: Value, ty: Ty, expr: u32) -> R<Option<Value>> {
         let Some(exact) = self.world.prelude_def("ExactSizeIterator", true) else {
             return Ok(None);
         };
         let Some(len) = self.world.trait_method(exact, "len") else {
             return Ok(None);
         };
-        if !self.local_exact_iter_bounds(ty, exact, len, 0) {
+        let adt = self.world.tys.a(ty);
+        let dependency = self.world.ext.def_src.contains_key(&adt) && !self.is_std_ext_def(adt);
+        if !dependency && !self.local_exact_iter_bounds(ty, exact, len, 0) {
             return Ok(None);
         }
         let Some((implementation, args)) = self.world.resolve_trait_call(len, &[ty]) else {
@@ -3850,7 +3876,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         };
         let args = self.world.tys.tuple(&args);
-        if size_hint == hint || (self.world.ext.def_src.contains_key(&size_hint) && self.world.ext_mono(size_hint, args).is_none()) {
+        if size_hint == hint || !self.can_call_iter_impl(size_hint, args) {
             return Ok(None);
         }
         let Some(option) = self.world.prelude_def("Option", true) else {
@@ -3955,7 +3981,7 @@ impl<'a> Lower<'a> {
             return Ok(present.map(|value| self.b.cast(CastOp::Zext, Type::I64, value)));
         }
         if self.vec_deque_iter_offsets(inner)?.is_some() || self.slice_iter_offsets(inner)?.is_some() {
-            return self.emit_iter_len(addr, inner).map(Some);
+            return self.emit_iter_len(addr, inner, expr).map(Some);
         }
         if let Some(arr) = self.array_into_iter_offsets(inner)? {
             let s = self.b.load(Type::I64, MemFlags::aligned(8), addr, arr.start_off as i32);
@@ -5718,21 +5744,8 @@ impl<'a> Lower<'a> {
                 return self.canonical_owned(slot, ret_ty).map(Some);
             }
         }
-        if matches!(name.as_str(), "new" | "default")
-            && values.is_empty()
-            && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::hash::random::DefaultHasher"
-        {
-            let lay = self.lay(ret_ty)?;
-            if lay.size >= 8 {
-                let slot = self.slot(lay.size, lay.align.max(8))?;
-                let zero8 = self.b.iconst(Type::I8, 0);
-                let sz = self.b.iconst(Type::I64, lay.size as u128);
-                self.b.memset(slot, zero8, sz);
-                let basis = self.b.iconst(Type::I64, 0xcbf29ce484222325);
-                self.b.store(MemFlags::aligned(8), basis, slot, 0);
-                return self.canonical_owned(slot, ret_ty).map(Some);
-            }
+        if matches!(name.as_str(), "new" | "default") && values.is_empty() && self.is_default_hasher(ret_ty) {
+            return self.new_default_hasher(ret_ty);
         }
         if ((matches!(name.as_str(), "from" | "into") && values.len() == 1) || (name == "new" && values.len() == 2))
             && self.world.tys.kind(values[0].1) == K::Adt
@@ -12492,7 +12505,11 @@ impl<'a> Lower<'a> {
                 && self.world.tys.kind(writer) == K::Adt
                 && matches!(
                     self.world.path_small(self.world.tys.a(writer)).as_str(),
-                    "std::fs::File" | "std::io::pipe::PipeWriter" | "std::net::tcp::TcpStream" | "std::os::unix::net::stream::UnixStream"
+                    "std::process::ChildStdin"
+                        | "std::fs::File"
+                        | "std::io::pipe::PipeWriter"
+                        | "std::net::tcp::TcpStream"
+                        | "std::os::unix::net::stream::UnixStream"
                 )
                 && self.world.tys.kind(ret_ty) == K::Adt
                 && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))

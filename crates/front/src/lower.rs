@@ -526,6 +526,7 @@ impl ScopeArena {
         if start == self.items.len() {
             Vec::new()
         } else {
+            self.epoch = self.epoch.wrapping_add(1);
             self.items.split_off(start)
         }
     }
@@ -545,7 +546,11 @@ pub(crate) struct FieldPath {
 }
 
 impl FieldPath {
-    fn push(mut self, field: u32) -> Option<Self> {
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        &self.fields[..self.len as usize]
+    }
+
+    pub(crate) fn push(mut self, field: u32) -> Option<Self> {
         if (self.len as usize) < self.fields.len() {
             self.fields[self.len as usize] = field;
             self.len += 1;
@@ -565,7 +570,7 @@ impl FieldPath {
         out
     }
 
-    fn starts_with(&self, prefix: &Self) -> bool {
+    pub(crate) fn starts_with(&self, prefix: &Self) -> bool {
         if prefix.len > self.len {
             return false;
         }
@@ -732,7 +737,7 @@ pub struct Lower<'a> {
     cached_scope_pad: (u32, usize, Option<Block>),
     in_unwind_cleanup: bool,
     async_cx: Option<Box<AsyncLowerCx>>,
-    captured_fields: Vec<((u32, u32), u32)>,
+    captured_fields: Vec<((u32, FieldPath), u32)>,
 }
 
 pub fn unescape_bytes(text: &str) -> Option<Vec<u8>> {
@@ -2291,6 +2296,15 @@ impl<'a> Lower<'a> {
         Ok(value)
     }
 
+    fn hold_constructor_field(&mut self, node: u32, value: V, held: &mut Vec<Value>) -> R<V> {
+        if !self.async_cx.as_ref().is_some_and(|cx| cx.extra_addrs.contains_key(&node)) {
+            return Ok(value);
+        }
+        let adjusted = self.adjusted_ty(node);
+        let field_ty = self.coerced_ty(node, adjusted);
+        self.hold_call_arg(node, value, field_ty, held)
+    }
+
     fn hold_call_arg(&mut self, node: u32, value: V, ty: Ty, held: &mut Vec<Value>) -> R<V> {
         let value = self.frame_operand(node, value, ty)?;
         self.hold_arg(value, ty, held)
@@ -2575,7 +2589,9 @@ impl<'a> Lower<'a> {
                     }
                 }
                 N::ExprCall => {
-                    if matches!(self.t.res(node), Res::Closure(_) | Res::FnTraitCall)
+                    if matches!(self.t.res(node), Res::Mac(5 | 11)) {
+                        taken_operand = self.src.first_two_children(node).1;
+                    } else if matches!(self.t.res(node), Res::Closure(_) | Res::FnTraitCall)
                         && let Some(target) = self.src.first_child(node)
                     {
                         self.mark_taken(target);
@@ -4036,24 +4052,12 @@ impl<'a> Lower<'a> {
     fn apply_coerce(&mut self, expr: u32, value: V, ty: Ty) -> R<V> {
         match self.t.adj(expr).coerce {
             Coerce::Unsize => {
-                if self.world.tys.kind(ty) == K::Adt {
-                    let pointee = self.world.tys.arg(ty, 0);
-                    let len = match self.world.tys.kind(pointee) {
-                        K::Array => u128::from(self.world.tys.b(pointee)),
-                        K::ArrayConst => {
-                            let len_ty = self.world.normalize_deep(Ty(self.world.tys.b(pointee)));
-                            if self.world.tys.kind(len_ty) != K::ConstInt {
-                                return unsupported("unsize coercion source", expr);
-                            }
-                            self.world.tys.const_int_val(len_ty)
-                        }
-                        _ => return unsupported("unsize coercion source", expr),
-                    };
-                    let ptr = self.scalar(value, ty)?;
-                    let len = self.b.iconst(Type::I64, len);
-                    return Ok(V::Pair(ptr, len));
-                }
-                let pointee = self.world.tys.inner(ty);
+                let pointer = self.unpin_pointer(ty);
+                let pointee = if self.world.tys.kind(pointer) == K::Adt {
+                    self.world.tys.arg(pointer, 0)
+                } else {
+                    self.world.tys.inner(pointer)
+                };
                 let len = match self.world.tys.kind(pointee) {
                     K::Array => u128::from(self.world.tys.b(pointee)),
                     K::ArrayConst => {
@@ -4194,7 +4198,7 @@ impl<'a> Lower<'a> {
         self.apply_coerce(expr, read_val, cur_ty)
     }
 
-    fn lower_slice_range_place(&mut self, place: Place, base_ty: Ty, elem: Ty, len: Value, range: (V, Ty), expr: u32) -> R<Place> {
+    fn checked_range_indices(&mut self, len: Value, range: (V, Ty), expr: u32) -> R<(Value, Value)> {
         let (range_val, range_ty) = range;
         let def = self.world.tys.a(range_ty);
         let zero = self.b.iconst(Type::I64, 0);
@@ -4234,6 +4238,12 @@ impl<'a> Lower<'a> {
         let ok1 = self.b.icmp(IntCC::Ule, start, end);
         let ok2 = self.b.icmp(IntCC::Ule, end, len);
         let ok = self.b.binary(BinaryOp::Band, ok1, ok2);
+        let ok = if self.world.lang_def("RangeToInclusive") == Some(def) || self.world.lang_def("RangeInclusive") == Some(def) {
+            let no_overflow = self.b.icmp(IntCC::Ne, end, zero);
+            self.b.binary(BinaryOp::Band, ok, no_overflow)
+        } else {
+            ok
+        };
         let good = self.b.create_block();
         let bad = self.b.create_block();
         self.b.brif(ok, good, &[], bad, &[]);
@@ -4241,6 +4251,11 @@ impl<'a> Lower<'a> {
         self.b.set_cold(bad);
         self.panic_bounds_check_call(end, len, expr)?;
         self.b.switch_to_block(good);
+        Ok((start, end))
+    }
+
+    fn lower_slice_range_place(&mut self, place: Place, base_ty: Ty, elem: Ty, len: Value, range: (V, Ty), expr: u32) -> R<Place> {
+        let (start, end) = self.checked_range_indices(len, range, expr)?;
         let new_len = self.b.binary(BinaryOp::Isub, end, start);
         let lay = self.lay(elem)?;
         let base_addr = self.place_addr(place, base_ty, expr)?;
@@ -4345,18 +4360,18 @@ impl<'a> Lower<'a> {
     }
 
     fn register_captured_field(&mut self, local: u32) {
-        let Some((root, index)) = self.t.capture_field(self.src, local) else {
+        let Some((root, prefix)) = self.t.capture_field(self.src, local) else {
             return;
         };
-        self.captured_fields.push(((root, index), local));
+        self.captured_fields.push(((root, prefix), local));
         let mut suffixes = Vec::new();
         for &(owner, path) in &self.partial_prefixes {
-            if owner == root && path.len > 0 && path.fields[0] == index {
+            if owner == root && path.starts_with(&prefix) {
                 let mut suffix = FieldPath {
-                    len: path.len - 1,
+                    len: path.len - prefix.len,
                     ..FieldPath::default()
                 };
-                suffix.fields[..suffix.len as usize].copy_from_slice(&path.fields[1..path.len as usize]);
+                suffix.fields[..suffix.len as usize].copy_from_slice(&path.fields[prefix.len as usize..path.len as usize]);
                 suffixes.push(suffix);
             }
         }
@@ -5679,14 +5694,7 @@ impl<'a> Lower<'a> {
                     if self.dead() {
                         return Ok(V::Zst);
                     }
-                    let value = if self.async_cx.as_ref().is_some_and(|cx| cx.extra_addrs.contains_key(&value_node)) {
-                        let adjusted = self.adjusted_ty(value_node);
-                        let field_ty = self.coerced_ty(value_node, adjusted);
-                        let value = self.frame_operand(value_node, value, field_ty)?;
-                        self.hold_arg(value, field_ty, &mut held)?
-                    } else {
-                        value
-                    };
+                    let value = self.hold_constructor_field(value_node, value, &mut held)?;
                     values[index as usize] = Some(value);
                 }
                 if let Some(base_expr) = base_node {
@@ -7020,6 +7028,22 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             ConstVal::Ref(inner) => {
+                if kind == K::Ptr && matches!(self.world.tys.kind(self.world.tys.inner(ty)), K::U8 | K::I8) {
+                    let len = match inner.as_ref() {
+                        ConstVal::Array(elements) => elements.len(),
+                        ConstVal::Repeat(_, len) => *len,
+                        ConstVal::Bytes(_) => return self.write_const_static_bytes(inner, ty, buf, base_off, relocs, expr),
+                        _ => return unsupported("const static byte pointer", expr),
+                    };
+                    let array = self.world.tys.array(self.world.tys.inner(ty), len as u32);
+                    let data = self.const_val_static_data(inner, array, expr)?;
+                    relocs.push(Reloc {
+                        offset: base_off,
+                        target: SymbolRef::Data(data),
+                        addend: 0,
+                    });
+                    return Ok(());
+                }
                 if !kind.is_ref() {
                     return unsupported("const static ref for non-ref type", expr);
                 }
@@ -10232,6 +10256,7 @@ impl<'a> Lower<'a> {
                 let Res::Def(ctor) = self.t.res(callee) else {
                     return unsupported("constructor call", expr);
                 };
+                let mut held = Vec::new();
                 let mut vbuf = [V::Zst; 8];
                 let mut vlen = 0usize;
                 let mut vheap: Option<Vec<V>> = None;
@@ -10240,6 +10265,7 @@ impl<'a> Lower<'a> {
                     if self.dead() {
                         return Ok(V::Zst);
                     }
+                    let value = self.hold_constructor_field(*arg, value, &mut held)?;
                     if let Some(v) = vheap.as_mut() {
                         v.push(value);
                     } else if vlen < vbuf.len() {
@@ -10252,6 +10278,7 @@ impl<'a> Lower<'a> {
                         vheap = Some(v);
                     }
                 }
+                self.release_held(&held);
                 let slice = match vheap.as_deref() {
                     Some(v) => v,
                     None => &vbuf[..vlen],
@@ -11403,6 +11430,14 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn unpin_pointer(&self, ty: Ty) -> Ty {
+        if self.world.tys.kind(ty) == K::Adt && self.world.path_eq(self.world.tys.a(ty), "core::pin::Pin") {
+            self.world.tys.arg(ty, 0)
+        } else {
+            ty
+        }
+    }
+
     fn coerced_ty(&mut self, expr: u32, ty: Ty) -> Ty {
         match self.t.adj(expr).coerce {
             Coerce::RefToPtr if self.world.tys.kind(ty).is_ref() => {
@@ -11410,20 +11445,22 @@ impl<'a> Lower<'a> {
                 self.world.tys.ptr(self.world.tys.inner(ty), mutable)
             }
             Coerce::Unsize => {
-                if self.world.tys.kind(ty) == K::Adt {
-                    let def = self.world.tys.a(ty);
-                    let mut args = self.world.tys.args_of(ty).to_vec();
-                    if let Some(first) = args.first_mut() {
-                        let elem = self.world.tys.inner(*first);
-                        *first = self.world.tys.slice(elem);
-                        return self.world.tys.adt(def, &args);
-                    }
+                let pointer = self.unpin_pointer(ty);
+                let unsized_ptr = if self.world.tys.kind(pointer) == K::Adt {
+                    let def = self.world.tys.a(pointer);
+                    let mut args = self.world.tys.args_of(pointer).to_vec();
+                    args[0] = self.world.tys.slice(self.world.tys.inner(args[0]));
+                    self.world.tys.adt(def, &args)
+                } else {
+                    let pointee = self.world.tys.inner(pointer);
+                    let slice = self.world.tys.slice(self.world.tys.inner(pointee));
+                    self.world.tys.reference(slice, self.world.tys.kind(pointer) == K::RefMut)
+                };
+                if ty == pointer {
+                    unsized_ptr
+                } else {
+                    self.world.tys.adt(self.world.tys.a(ty), &[unsized_ptr])
                 }
-                let pointee = self.world.tys.inner(ty);
-                let elem = self.world.tys.inner(pointee);
-                let slice = self.world.tys.slice(elem);
-                let mutable = self.world.tys.kind(ty) == K::RefMut;
-                self.world.tys.reference(slice, mutable)
             }
             Coerce::UnsizeDyn(target) => self.sub(target),
             _ => ty,
@@ -14746,14 +14783,6 @@ impl<'a> Lower<'a> {
     fn eval_env_const_str(&self, def: u32) -> Option<ConstVal> {
         let path = self.world.path_small(def);
         match path.as_str() {
-            "std::env::consts::OS" => Some(ConstVal::Str(std::env::consts::OS.to_string())),
-            "std::env::consts::ARCH" => Some(ConstVal::Str(std::env::consts::ARCH.to_string())),
-            "std::env::consts::FAMILY" => Some(ConstVal::Str(std::env::consts::FAMILY.to_string())),
-            "std::env::consts::DLL_PREFIX" => Some(ConstVal::Str(std::env::consts::DLL_PREFIX.to_string())),
-            "std::env::consts::DLL_SUFFIX" => Some(ConstVal::Str(std::env::consts::DLL_SUFFIX.to_string())),
-            "std::env::consts::DLL_EXTENSION" => Some(ConstVal::Str(std::env::consts::DLL_EXTENSION.to_string())),
-            "std::env::consts::EXE_SUFFIX" => Some(ConstVal::Str(std::env::consts::EXE_SUFFIX.to_string())),
-            "std::env::consts::EXE_EXTENSION" => Some(ConstVal::Str(std::env::consts::EXE_EXTENSION.to_string())),
             "std::path::MAIN_SEPARATOR" => Some(ConstVal::Char(std::path::MAIN_SEPARATOR as u32)),
             "std::path::MAIN_SEPARATOR_STR" => Some(ConstVal::Str(std::path::MAIN_SEPARATOR_STR.to_string())),
             p if (p.starts_with("std::process::") || p.starts_with("std::sys::process::")) && p.ends_with("::SUCCESS") => {
@@ -17331,10 +17360,10 @@ impl<'a> Lower<'a> {
         } else {
             ret_ty
         };
-        let result_string = tag == 63
+        let result_string = matches!(tag, 63 | 64)
             && self.world.tys.kind(collection_ty) == K::Adt
             && self.world.prelude_def("String", true) == Some(self.world.tys.a(collection_ty));
-        let result_assoc = if tag == 63 && self.world.tys.kind(collection_ty) == K::Adt {
+        let result_assoc = if matches!(tag, 63 | 64) && self.world.tys.kind(collection_ty) == K::Adt {
             match self.world.name(self.world.tys.a(collection_ty)) {
                 "BTreeMap" | "HashMap" => Some(43),
                 "BTreeSet" | "HashSet" => Some(62),
@@ -17870,15 +17899,12 @@ impl<'a> Lower<'a> {
         }
 
         if !self.dead() {
-            let push_tag = if tag == 63 {
+            let push_tag = if matches!(tag, 63 | 64) {
                 let item_adt = self.world.tys.a(cur_ty);
+                let (success, failure) = if tag == 63 { ("Ok", "Err") } else { ("Some", "None") };
                 let ok_v = self
-                    .adt_variant_by_name(item_adt, "Ok")
-                    .ok_or(Error::Unsupported("Result::Ok", expr))?;
-                let err_v = self
-                    .adt_variant_by_name(item_adt, "Err")
-                    .ok_or(Error::Unsupported("Result::Err", expr))?;
-                let err_ty = self.world.tys.arg(ret_ty, 1);
+                    .adt_variant_by_name(item_adt, success)
+                    .ok_or(Error::Unsupported("collection success variant", expr))?;
                 let ip = self.spill(cur_val, cur_ty)?;
                 let is_ok = self.variant_test(ip, cur_ty, ok_v)?;
                 let ok_bb = self.b.create_block();
@@ -17889,13 +17915,21 @@ impl<'a> Lower<'a> {
                     self.b.jump(ok_bb, &[]);
                 }
                 self.b.switch_to_block(err_bb);
-                let err_f = self.project_field(ip, cur_ty, err_v, 0, expr)?;
-                let err_val = self.read(err_f, err_ty)?;
                 let ret_adt = self.world.tys.a(ret_ty);
                 let ret_err_v = self
-                    .adt_variant_by_name(ret_adt, "Err")
-                    .ok_or(Error::Unsupported("Result::Err", expr))?;
-                let ev = self.construct(ret_ty, ret_err_v, &[err_val])?;
+                    .adt_variant_by_name(ret_adt, failure)
+                    .ok_or(Error::Unsupported("collection failure variant", expr))?;
+                let ev = if tag == 63 {
+                    let err_v = self
+                        .adt_variant_by_name(item_adt, failure)
+                        .ok_or(Error::Unsupported("Result::Err", expr))?;
+                    let err_ty = self.world.tys.arg(ret_ty, 1);
+                    let err_f = self.project_field(ip, cur_ty, err_v, 0, expr)?;
+                    let err_val = self.read(err_f, err_ty)?;
+                    self.construct(ret_ty, ret_err_v, &[err_val])?
+                } else {
+                    self.construct(ret_ty, ret_err_v, &[])?
+                };
                 if let Some(d) = dest {
                     self.store(d, ev, ret_ty)?;
                 }
@@ -17946,49 +17980,6 @@ impl<'a> Lower<'a> {
                     if !self.dead() {
                         self.b.jump(header, &[]);
                     }
-                }
-                64 => {
-                    let (_, vec_addr, vec_ref, push_def, push_args, col_vec_ty, col_elem_ty, push_ret_ty) = *vec_state.as_ref().unwrap();
-                    let item_adt = self.world.tys.a(cur_ty);
-                    let some_v_in = self
-                        .adt_variant_by_name(item_adt, "Some")
-                        .ok_or(Error::Unsupported("Option::Some", expr))?;
-                    let ip = self.spill(cur_val, cur_ty)?;
-                    let is_some = self.variant_test(ip, cur_ty, some_v_in)?;
-                    let some_bb = self.b.create_block();
-                    let none_bb = self.b.create_block();
-                    if let Some(cond) = is_some {
-                        self.b.brif(cond, some_bb, &[], none_bb, &[]);
-                    } else {
-                        self.b.jump(some_bb, &[]);
-                    }
-                    self.b.switch_to_block(some_bb);
-                    let sf = self.project_field(ip, cur_ty, some_v_in, 0, expr)?;
-                    let sval = self.read(sf, col_elem_ty)?;
-                    let call_vals = [(V::Scalar(vec_addr), vec_ref), (sval, col_elem_ty)];
-                    if self.try_lower_std_method(push_def, &call_vals, push_ret_ty, expr)?.is_none() {
-                        let push_abi = self.abi_for(push_def, push_args, expr)?;
-                        let _ = self.call_args(&push_abi, &call_vals, push_ret_ty)?;
-                    }
-                    if !self.dead() {
-                        self.b.jump(header, &[]);
-                    }
-                    self.b.switch_to_block(none_bb);
-                    let ret_adt = self.world.tys.a(ret_ty);
-                    let ret_none_v = self
-                        .adt_variant_by_name(ret_adt, "None")
-                        .ok_or(Error::Unsupported("Option::None", expr))?;
-                    let nv = self.construct(ret_ty, ret_none_v, &[])?;
-                    if let Some(d) = dest {
-                        self.store(d, nv, ret_ty)?;
-                    }
-                    if self.needs_drop(col_vec_ty)? {
-                        let pad = self.cleanup_pad()?;
-                        self.drop_glue(vec_addr, col_vec_ty, pad)?;
-                    }
-                    let one = self.b.iconst(Type::I8, 1);
-                    self.b.def_var(collect_failed.unwrap(), one);
-                    self.b.jump(exit, &[]);
                 }
                 42 => {
                     let (_, saddr, sref, push_def, is_char) = *str_state.as_ref().unwrap();
@@ -18382,13 +18373,22 @@ impl<'a> Lower<'a> {
                         let cond = self.scalar(pred, Tys::BOOL)?;
                         let dst = self.b.select(cond, left, right);
                         let receiver = (V::Scalar(dst), self.world.tys.reference(target, true));
-                        if self.world.tys.kind(target) == K::Adt && self.world.prelude_def("Vec", true) == Some(self.world.tys.a(target)) {
+                        let push_name = if self.world.tys.kind(target) == K::Adt
+                            && self.world.prelude_def("Vec", true) == Some(self.world.tys.a(target))
+                        {
+                            Some("push")
+                        } else if self.vec_deque_field_offsets(target)?.is_some_and(|offsets| offsets.4 == cur_ty) {
+                            Some("push_back")
+                        } else {
+                            None
+                        };
+                        if let Some(name) = push_name {
                             let push = self
                                 .world
-                                .ext_methods(target, "push", true)
+                                .ext_methods(target, name, true)
                                 .first()
                                 .map(|&(d, _)| d)
-                                .ok_or(Error::Unsupported("Vec::push", expr))?;
+                                .ok_or(Error::Unsupported("partition insertion method", expr))?;
                             let item = self.read(elem_place, cur_ty)?;
                             self.try_lower_std_method(push, &[receiver, (item, cur_ty)], Tys::UNIT, expr)?
                                 .ok_or(Error::Unsupported("partition push", expr))?;
@@ -21848,7 +21848,8 @@ impl<'a> Lower<'a> {
         if target_kind == K::Slice
             && self.world.tys.inner(target) == Tys::U8
             && self.world.tys.kind(cur_ty) == K::Adt
-            && self.world.path_eq(self.world.tys.a(cur_ty), "core::io::io_slice::IoSlice")
+            && (self.world.path_eq(self.world.tys.a(cur_ty), "core::io::io_slice::IoSliceMut")
+                || !mutable && self.world.path_eq(self.world.tys.a(cur_ty), "core::io::io_slice::IoSlice"))
             && let Repr::Pair(ptr, len) = self.lay(cur_ty)?.repr
             && ptr.prim.ir() == Type::Ptr
             && len.prim.ir() == Type::I64
