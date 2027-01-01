@@ -690,7 +690,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                 return unsupported("layout of a type whose fields did not lower", NONE);
             }
             let adt_repr = world.def_adt_repr.get(&def).copied().or_else(|| {
-                is_shared_pointer_header(world, def).then_some(AdtRepr {
+                (is_shared_pointer_header(world, def) || world.path_eq(def, "std::sync::poison::mutex::Mutex")).then_some(AdtRepr {
                     is_c: true,
                     ..AdtRepr::default()
                 })

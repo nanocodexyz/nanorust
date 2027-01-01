@@ -2459,6 +2459,128 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    pub(super) fn try_lower_bound_method(&mut self, name: &str, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let (recv, recv_ty) = values[0];
+        if name == "cloned"
+            && values.len() == 1
+            && self.world.tys.kind(recv_ty) == K::Adt
+            && self.world.path_eq(self.world.tys.a(recv_ty), "core::ops::range::Bound")
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.tys.a(ret_ty) == self.world.tys.a(recv_ty)
+            && let [ref_ty] = *self.world.tys.args_of(recv_ty)
+            && self.world.tys.kind(ref_ty) == K::Ref
+            && let inner = self.world.tys.inner(ref_ty)
+            && self.world.tys.args_of(ret_ty) == [inner]
+            && self.world.tys.kind(inner).is_scalar_prim()
+        {
+            let place = self.spill(recv, recv_ty)?;
+            return self.convert_bound(place, recv_ty, ret_ty, true, expr);
+        }
+        if !self.world.tys.kind(recv_ty).is_ref() {
+            return Ok(None);
+        }
+        let tuple = self.world.tys.inner(recv_ty);
+        if self.world.tys.kind(tuple) != K::Tuple {
+            return Ok(None);
+        }
+        let [lo, hi] = *self.world.tys.args_of(tuple) else {
+            return Ok(None);
+        };
+        if lo != hi || self.world.tys.kind(lo) != K::Adt || !self.world.path_eq(self.world.tys.a(lo), "core::ops::range::Bound") {
+            return Ok(None);
+        }
+        let elem = self.world.tys.arg(lo, 0);
+        if name == "contains"
+            && values.len() == 2
+            && ret_ty == Tys::BOOL
+            && self.world.tys.kind(elem).is_int()
+            && self.world.tys.kind(values[1].1).is_ref()
+            && self.world.tys.inner(values[1].1) == elem
+        {
+            let base = self.scalar(recv, recv_ty)?;
+            let ptr = self.scalar(values[1].0, values[1].1)?;
+            let value = self.read(Place::Mem(ptr, None), elem)?;
+            let item = self.scalar(value, elem)?;
+            let signed = self.world.tys.kind(elem).is_signed();
+            let yes = self.b.iconst(Type::I8, 1);
+            let mut result = yes;
+            for index in 0..2 {
+                let field = self.project_field(Place::Mem(base, None), tuple, NONE, index, expr)?;
+                let bound = self.btree_bound(field, lo, expr)?.ok_or(Error::Unsupported("range bound", expr))?;
+                let check = self.b.create_block();
+                let join = self.b.create_block();
+                let valid = self.b.append_block_param(join, Type::I8);
+                self.b.brif(bound.unbounded, join, &[yes], check, &[]);
+                self.b.switch_to_block(check);
+                let limit = self.read(bound.payload, elem)?;
+                let limit = self.scalar(limit, elem)?;
+                let (a, b) = if index == 0 { (limit, item) } else { (item, limit) };
+                let strict = self.b.icmp(if signed { IntCC::Slt } else { IntCC::Ult }, a, b);
+                let inclusive = self.b.icmp(if signed { IntCC::Sle } else { IntCC::Ule }, a, b);
+                let ok = self.b.select(bound.excluded, strict, inclusive);
+                self.b.jump(join, &[ok]);
+                self.b.switch_to_block(join);
+                result = self.b.binary(BinaryOp::Band, result, valid);
+            }
+            return Ok(Some(V::Scalar(result)));
+        }
+        if matches!(name, "start_bound" | "end_bound")
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.tys.a(ret_ty) == self.world.tys.a(lo)
+            && let [out] = *self.world.tys.args_of(ret_ty)
+            && self.world.tys.kind(out) == K::Ref
+            && self.world.tys.inner(out) == elem
+        {
+            let ptr = self.scalar(recv, recv_ty)?;
+            let field = self.project_field(Place::Mem(ptr, None), tuple, NONE, u32::from(name == "end_bound"), expr)?;
+            return self.convert_bound(field, lo, ret_ty, false, expr);
+        }
+        Ok(None)
+    }
+
+    fn convert_bound(&mut self, place: Place, source: Ty, target: Ty, cloned: bool, expr: u32) -> R<Option<V>> {
+        let def = self.world.tys.a(source);
+        let Some(bound) = self.btree_bound(place, source, expr)? else {
+            return Ok(None);
+        };
+        let dest = self.dest(target)?.ok_or(Error::Unsupported("range bound destination", expr))?;
+        let done = self.b.create_block();
+        let empty = self.b.create_block();
+        let payload = self.b.create_block();
+        self.b.brif(bound.unbounded, empty, &[], payload, &[]);
+        self.b.switch_to_block(empty);
+        let unbounded = self
+            .adt_variant_by_name(def, "Unbounded")
+            .ok_or(Error::Unsupported("range bound variant", expr))?;
+        let output = self.construct(target, unbounded, &[])?;
+        self.store(dest, output, target)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(payload);
+        let value = if cloned {
+            let reference = self.read(bound.payload, bound.ty)?;
+            let ptr = self.scalar(reference, bound.ty)?;
+            self.read(Place::Mem(ptr, None), self.world.tys.inner(bound.ty))?
+        } else {
+            V::Scalar(self.place_addr(bound.payload, bound.ty, expr)?)
+        };
+        let exc = self.b.create_block();
+        let inc = self.b.create_block();
+        self.b.brif(bound.excluded, exc, &[], inc, &[]);
+        for (block, name) in [(exc, "Excluded"), (inc, "Included")] {
+            self.b.switch_to_block(block);
+            let variant = self
+                .adt_variant_by_name(def, name)
+                .ok_or(Error::Unsupported("range bound variant", expr))?;
+            let output = self.construct(target, variant, &[value])?;
+            self.store(dest, output, target)?;
+            self.b.jump(done, &[]);
+        }
+        self.b.switch_to_block(done);
+        self.read(dest, target).map(Some)
+    }
+
     fn btree_bound(&mut self, place: Place, ty: Ty, expr: u32) -> R<Option<BTreeBound>> {
         let def = self.world.tys.a(ty);
         let Some(inc) = self.adt_variant_by_name(def, "Included") else {
@@ -4086,6 +4208,9 @@ impl<'a> Lower<'a> {
                         | "std::sync::mpsc::SyncSender"
                         | "std::process::ExitStatus"
                         | "std::path::StripPrefixError"
+                        | "core::fmt::Alignment"
+                        | "core::num::error::IntErrorKind"
+                        | "core::fmt::Error"
                         | "core::io::error::ErrorKind"
                         | "std::io::error::ErrorKind"
                         | "core::net::ip_addr::IpAddr"
@@ -4098,6 +4223,7 @@ impl<'a> Lower<'a> {
                         | "std::ffi::os_str::OsString"
                         | "core::num::error::ParseIntError"
                         | "core::num::error::TryFromIntError"
+                        | "alloc::collections::TryReserveError"
                         | "core::str::error::Utf8Error"
                         | "std::env::VarError"
                 )
@@ -4153,7 +4279,10 @@ impl<'a> Lower<'a> {
             let abi = self.abi_for(display, args, node)?;
             return Ok(Some(abi.func));
         }
-        if self.is_str_escape_display(inner_ty) || self.char_escape_debug_layout_ok(inner_ty)? || self.global_box_inner(inner_ty)?.is_some()
+        if self.is_str_escape_display(inner_ty)
+            || self.char_escape_debug_layout_ok(inner_ty)?
+            || self.global_box_inner(inner_ty)?.is_some()
+            || self.world.tys.kind(inner_ty) == K::Adt && self.world.path_eq(self.world.tys.a(inner_ty), "std::sync::poison::PoisonError")
         {
             return self.fmt_thunk_fn(inner_ty, Some(display), node);
         }
@@ -4245,6 +4374,15 @@ impl<'a> Lower<'a> {
             let res = if let Some(method) = display {
                 if self.is_str_escape_display(inner_ty) {
                     self.emit_escape_str_display_fmt(recv, fmt, ret_ty, node)
+                } else if self.world.tys.kind(inner_ty) == K::Adt
+                    && self.world.path_eq(self.world.tys.a(inner_ty), "std::sync::poison::PoisonError")
+                {
+                    if let Some(abi) = self.fmt_write_str_abi(self.world.tys.inner(fmt_ty), node)? {
+                        self.emit_fmt_write_str(&abi, fmt.0, fmt.1, "poisoned lock: another task failed inside", ret_ty)
+                            .map(Some)
+                    } else {
+                        Ok(None)
+                    }
                 } else if self.char_escape_debug_layout_ok(inner_ty)? {
                     self.try_lower_char_escape_debug_display(recv, fmt, ret_ty, node)
                 } else if self.global_box_inner(inner_ty)?.is_some() {

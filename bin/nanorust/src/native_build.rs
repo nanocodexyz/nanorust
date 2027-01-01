@@ -8035,6 +8035,21 @@ fn emit_native_nrx_parts(
         b.push_u128(NrxS::Meta, u128::from(list));
     }
     nanorust_front::program::export_const_ir(&mut b, module, world, items, &def_map, &emitted_concrete_fns);
+    if let Some(edition) = items.files.first().and_then(|file| file.file.edition) {
+        while b.rows(NrxS::Meta) < nrx_schema::META_EDITION {
+            let empty = b.list(&[]);
+            b.push_u128(NrxS::Meta, u128::from(empty));
+        }
+        b.push_u128(
+            NrxS::Meta,
+            match edition {
+                Edition::E2015 => 2015,
+                Edition::E2018 => 2018,
+                Edition::E2021 => 2021,
+                Edition::E2024 => 2024,
+            },
+        );
+    }
     b.finish_reusable(crate_name, stable_crate_id, out);
 }
 

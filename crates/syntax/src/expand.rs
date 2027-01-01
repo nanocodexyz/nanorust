@@ -395,16 +395,7 @@ fn match_seq(
                 if at >= end && *fragment != Fragment::Vis {
                     return None;
                 }
-                let stop = if *fragment == Fragment::Expr
-                    && at + 1 < end
-                    && matches!(input.tokens.kind[at], T::Str | T::RawStr)
-                    && input.tokens.kind[at + 1] == T::OpenParen
-                    && input.tok(at + 1).text == INVISIBLE_OPEN_TEXT
-                {
-                    at + 1
-                } else {
-                    fragment_end(&input.tokens, &input.source, input.edition, at, *fragment, ast)?
-                };
+                let stop = fragment_end(&input.tokens, &input.source, input.edition, at, *fragment, ast)?;
                 if stop > end {
                     return None;
                 }
@@ -598,7 +589,7 @@ fn stmt_needs_semi(tokens: &Tokens, start: usize, end: usize) -> bool {
     if tokens.kind[head] == T::KwLet {
         return true;
     }
-    tokens.kind[end - 1] != T::CloseBrace
+    tokens.kind[end - 1] != T::CloseBrace && tokens.kind.get(end) == Some(&T::Semi)
 }
 
 fn transcribe(
@@ -798,6 +789,24 @@ pub struct Expansion {
 enum Definition {
     Rules(Vec<Rule>),
     Builtin(String),
+}
+
+fn is_hex_decoder(definition: &Definition) -> bool {
+    let Definition::Rules(rules) = definition else { return false };
+    let [rule] = rules.as_slice() else { return false };
+    let [Matcher::Repeat(fields, separator, b'*')] = rule.matcher.as_slice() else {
+        return false;
+    };
+    if !separator.is_empty() || !matches!(fields.as_slice(), [Matcher::Var(_, Fragment::Literal)]) {
+        return false;
+    }
+    let [Transcriber::Token(keyword), Transcriber::Group(T::OpenBrace, body)] = rule.transcriber.as_slice() else {
+        return false;
+    };
+    keyword.kind == T::KwConst
+        && body
+            .iter()
+            .any(|item| matches!(item, Transcriber::Token(tok) if tok.text == "decode"))
 }
 
 #[derive(Clone, Debug)]
@@ -2351,6 +2360,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
             }
             let mut imports: Vec<(String, Vec<String>)> = Vec::new();
             let mut import_scopes: Vec<u32> = Vec::new();
+            let mut import_positions = Vec::new();
             if !invocations.is_empty() {
                 if !parents_built {
                     parents(&ast, &mut parent);
@@ -2368,6 +2378,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                         }
                         use_imports(&stream, at + 1, ast.hi[node] as usize - 1, &mut Vec::new(), &mut imports);
                         import_scopes.resize(imports.len(), scope);
+                        import_positions.resize(imports.len(), lo as u32);
                     }
                 }
                 invocations.sort_by_key(|invocation| (invocation.path_lo, std::cmp::Reverse(invocation.replace_hi)));
@@ -2433,6 +2444,29 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                         }
                     }
                 }
+                let local = local.or_else(|| {
+                    if segments.len() != 1 || invocation.leading_colon {
+                        return None;
+                    }
+                    for &scope in &enclosing {
+                        let end = if scope == u32::MAX {
+                            tokens.kind.len() as u32
+                        } else {
+                            ast.hi[scope as usize]
+                        };
+                        for (index, (alias, path)) in imports.iter().enumerate() {
+                            if alias != name || import_scopes[index] != scope || path.len() != 1 {
+                                continue;
+                            }
+                            if let Some(definition) = macros.iter().rev().find(|definition| {
+                                definition.scope_end == end && definition.name == path[0] && definition.defined <= import_positions[index]
+                            }) {
+                                return Some(definition);
+                            }
+                        }
+                    }
+                    None
+                });
                 let library = if local.is_some() {
                     None
                 } else if invocation.leading_colon
@@ -2489,6 +2523,17 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 };
                 let (definition, crate_path, definition_edition) = match (local, library) {
                     (Some(local), _) => (DefRef::Rules(&local.rules), "crate".to_string(), edition),
+                    (None, Some(found))
+                        if name == "hex"
+                            && found.name == name
+                            && found.krate != "crate"
+                            && is_hex_decoder(&found.definition)
+                            && tokens.kind[invocation.open as usize + 1..invocation.close as usize]
+                                .iter()
+                                .all(|kind| matches!(kind, T::Str | T::RawStr)) =>
+                    {
+                        continue;
+                    }
                     (None, Some(found))
                         if name == "bitflags"
                             && found.name == name

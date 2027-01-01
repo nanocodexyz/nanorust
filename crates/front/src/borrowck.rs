@@ -1525,8 +1525,9 @@ impl<'a> Builder<'a> {
                 if let Res::Local(id) = self.res_of(pat) {
                     self.record_local(id);
                     let loc = self.t.locals[id as usize];
-                    if loc.by_ref != 0 {
-                        let mutable = loc.by_ref == 2;
+                    let by_ref = self.t.adj(pat).autoref;
+                    if by_ref != 0 {
+                        let mutable = by_ref == 2;
                         if let Some(info) = place_opt {
                             if !mutable && info.derefs_shared_ref && info.outer_ref_local != NONE {
                                 self.push_op(Op::SetOrigin {

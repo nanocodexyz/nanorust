@@ -564,6 +564,7 @@ impl<'a> P<'a> {
                     self.bump();
                     kind = self.dot_suffix(mark, lo)?;
                 }
+                T::OpenParen if self.text(self.pos) == crate::expand::INVISIBLE_OPEN_TEXT.as_bytes() => return Ok(kind),
                 T::OpenParen if r & STMT == 0 || requires_semi(kind) => {
                     if self.next_k() == T::CloseParen {
                         self.pos += 2;

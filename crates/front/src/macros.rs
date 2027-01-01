@@ -342,7 +342,15 @@ fn expand_inner(
         if edits.is_empty() {
             break;
         }
-        let (next, need_more) = apply_edits(&current, edits);
+        let (mut next, mut need_more) = apply_edits(&current, edits);
+        if only_fns.is_none()
+            && current.contains("cfg_if")
+            && next.contains("macro_use")
+            && let Some(expanded) = expand_macro_use_mods(&next, path, edition, cfg, menv)
+        {
+            next = expanded;
+            need_more = true;
+        }
         let mut next_file = File::default();
         if next_file.parse(&next, edition).is_some() {
             break;
@@ -776,7 +784,7 @@ fn collect_edits(
         let span_start = file.tokens.start[lo] as usize;
         let span_end = file.tokens.end[hi - 1] as usize;
         if kind == N::ItemMacCall {
-            if (name == "cfg_if" || name == "cfg_select") && item_cfg_disabled {
+            if item_cfg_disabled {
                 let full_start = file.tokens.start[orig_lo] as usize;
                 edits.push((full_start, span_end, String::new()));
                 continue;
@@ -1467,6 +1475,9 @@ fn expand_one(
             Some(format!("{col}u32"))
         }
         "file" => Some(string_literal(path)),
+        "cfg" if matches!(prefix, "rustversion::" | "::rustversion::") => {
+            Some(eval_release_selector(source, file, tok_start, tok_end)?.to_string())
+        }
         "cfg" => {
             let cfg = cfg?;
             let val = eval_cfg_tokens(source, file, tok_start, tok_end, cfg)?;
@@ -4557,6 +4568,63 @@ fn is_simple_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else { return false };
     (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn eval_release_selector(source: &str, file: &File, start: usize, mut end: usize) -> Option<bool> {
+    const STABLE_RUST_RELEASE: (u16, u16) = (101, 0);
+    let kinds = &file.tokens.kind;
+    if start < end && kinds[end - 1] == T::Comma {
+        end -= 1;
+    }
+    if start >= end {
+        return None;
+    }
+    let name = slice_text(source, file, start, start + 1);
+    if start + 1 == end {
+        return match name {
+            "stable" => Some(true),
+            "nightly" | "beta" => Some(false),
+            _ => None,
+        };
+    }
+    if kinds[start + 1] != T::OpenParen || matching_close(kinds, start + 1, end)? != end - 1 {
+        return None;
+    }
+    let lo = start + 2;
+    let hi = end - 1;
+    match name {
+        "since" | "before" | "stable" => {
+            let release = slice_text(source, file, lo, hi).trim_end_matches(',').trim();
+            let mut parts = release.strip_prefix("1.")?.split('.');
+            let minor = parts.next()?.trim().parse::<u16>().ok()?;
+            let patch = parts.next().map(|part| part.trim().parse::<u16>()).transpose().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            let bound = (minor, patch.unwrap_or(0));
+            Some(match name {
+                "since" => STABLE_RUST_RELEASE >= bound,
+                "before" => STABLE_RUST_RELEASE < bound,
+                _ => STABLE_RUST_RELEASE == (minor, patch.unwrap_or(STABLE_RUST_RELEASE.1)),
+            })
+        }
+        "not" => Some(!eval_release_selector(source, file, lo, hi)?),
+        "all" | "any" => {
+            let mut value = name == "all";
+            for (a, b) in split_top_level(kinds, lo, hi, T::Comma) {
+                if a < b {
+                    let part = eval_release_selector(source, file, a, b)?;
+                    if name == "all" {
+                        value &= part;
+                    } else {
+                        value |= part;
+                    }
+                }
+            }
+            Some(value)
+        }
+        _ => None,
+    }
 }
 
 fn eval_cfg_tokens(source: &str, file: &File, start: usize, mut end: usize, cfg: &[(String, Option<String>)]) -> Option<bool> {

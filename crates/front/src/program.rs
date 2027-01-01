@@ -5113,7 +5113,8 @@ fn export_opaque_futures(world: &mut World, module: &mut Module, crate_name: &st
         if info.kind != crate::world::ClosureKind::Async || owner == NONE || world.opaque_owner.get(&opaque) != Some(&owner) {
             continue;
         }
-        let name = format!("{}::__async_block_{id}_poll", cold_fn_symbol(crate_name, world, owner, &[]));
+        let ord = world.closure_local_ord(id);
+        let name = format!("{}::__async_block_{ord}_poll", cold_fn_symbol(crate_name, world, owner, &[]));
         providers.insert(format!("{name}_drop"), (opaque, true));
         providers.insert(name, (opaque, false));
     }
@@ -5540,6 +5541,7 @@ fn populate_async_meta(world: &mut World, items: &Items, checked_map: &[Option<T
         let local_ids: Vec<u32> = (0..t.locals.len() as u32).collect();
         let output_ty = world.async_output.get(&def).copied().unwrap_or(t.ret);
         let meta = crate::world::AsyncBodyMeta {
+            block_ord: None,
             owner_def: def,
             body_node: t.body,
             param_count: t.locals.iter().take_while(|l| l.node < src.first(t.body)).count(),
@@ -5766,6 +5768,7 @@ fn populate_async_block_meta(world: &mut World, items: &Items, t: &Typeck, cid: 
         }
     }
     let meta = crate::world::AsyncBodyMeta {
+        block_ord: Some(world.closure_local_ord(cid)),
         owner_def: t.def,
         body_node: info.body,
         param_count: cap_count,
@@ -9035,14 +9038,12 @@ fn encode_nrx_ty_text_cl(world: &World, ty: Ty, out: &mut String, depth: u8, cl:
         K::Closure => {
             if let Some(info) = world.closures.get(a as usize) {
                 if info.parent_def != NONE && !world.ext.def_src.contains_key(&info.parent_def) {
-                    let local_ord = world.closures[..a as usize]
-                        .iter()
-                        .filter(|c| c.parent_def == info.parent_def)
-                        .count() as u32;
+                    let local_ord = world.closure_local_ord(a);
                     let kind_code: u32 = match info.kind {
                         crate::world::ClosureKind::Fn => 0,
                         crate::world::ClosureKind::FnMut => 1,
                         crate::world::ClosureKind::FnOnce => 2,
+                        crate::world::ClosureKind::Async if world.async_block_meta.contains_key(&a) => 4,
                         crate::world::ClosureKind::Async => 3,
                     };
                     out.push('L');
@@ -9103,6 +9104,35 @@ fn encode_nrx_ty_text_cl(world: &World, ty: Ty, out: &mut String, depth: u8, cl:
                         }
                     }
                     out.push(')');
+                    if kind_code == 4 {
+                        let meta = &world.async_block_meta[&a];
+                        let _ = write!(out, "{}:", meta.local_tys.len());
+                        for &ty in &meta.local_tys {
+                            if !encode_nrx_ty_text_cl(world, ty, out, depth + 1, cl) {
+                                return false;
+                            }
+                        }
+                        let _ = write!(out, "{}:", meta.awaits.len());
+                        for site in &meta.awaits {
+                            let _ = write!(out, "{}:", site.borrowed.len());
+                            for &(_, ty) in &site.borrowed {
+                                if !encode_nrx_ty_text_cl(world, ty, out, depth + 1, cl) {
+                                    return false;
+                                }
+                            }
+                            if !encode_nrx_ty_text_cl(world, site.fut_ty, out, depth + 1, cl)
+                                || !encode_nrx_ty_text_cl(world, site.out_ty, out, depth + 1, cl)
+                            {
+                                return false;
+                            }
+                        }
+                        let _ = write!(out, "{}:", meta.extra_slots.len());
+                        for &(_, ty) in &meta.extra_slots {
+                            if !encode_nrx_ty_text_cl(world, ty, out, depth + 1, cl) {
+                                return false;
+                            }
+                        }
+                    }
                 } else if let Some(&(size, _align)) = cl.get(&ty) {
                     out.push('a');
                     let _ = write!(out, "{size}");
@@ -9338,6 +9368,9 @@ fn store_async_meta_nrx(world: &mut World) {
             sym.push('~');
         }
         ok &= encode_nrx_ty_text_cl(world, meta.output_ty, &mut sym, 0, &closure_layouts);
+        if let Some(ord) = meta.block_ord {
+            let _ = write!(sym, "~{ord}");
+        }
         if !ok {
             continue;
         }
@@ -9493,7 +9526,14 @@ fn bridge_external_rlib_crates(
     for (rec_id, root_path) in candidates {
         let dep_cfg = exported_cfg(world.ext.recs[rec_id as usize])?;
         let cfg = dep_cfg.as_deref().or(cfg);
-        let edition = detect_crate_edition(&root_path);
+        let edition = match world.ext.recs[rec_id as usize].meta(schema::META_EDITION) {
+            Some(2015) => nanorust_syntax::Edition::E2015,
+            Some(2018) => nanorust_syntax::Edition::E2018,
+            Some(2021) => nanorust_syntax::Edition::E2021,
+            Some(2024) => nanorust_syntax::Edition::E2024,
+            Some(_) => return Err(Error::Unsupported("exported crate edition", NONE)),
+            None => detect_crate_edition(&root_path),
+        };
         let mut rs_paths: Vec<std::path::PathBuf> = Vec::new();
         if let Some(root_dir) = root_path.parent() {
             let mut stack = vec![root_dir.to_path_buf()];
@@ -11745,6 +11785,7 @@ fn populate_async_meta_for_def(world: &mut World, items: &Items, def: u32, t: &T
     let local_ids: Vec<u32> = (0..t.locals.len() as u32).collect();
     let output_ty = world.async_output.get(&def).copied().unwrap_or(t.ret);
     let meta = crate::world::AsyncBodyMeta {
+        block_ord: None,
         owner_def: def,
         body_node: t.body,
         param_count: t.locals.iter().take_while(|l| l.node < src.first(t.body)).count(),
@@ -15534,6 +15575,13 @@ fn world_ty_head_key(world: &World, crate_name: &str, ty: Ty) -> Option<String> 
 }
 
 pub fn export_static_symbol(builder: &mut ExportBuilder, module: &Module, world: &World, crate_name: &str, def: u32, row: u32) {
+    if world.foreign_defs.contains(&def)
+        && let Some(symbol) = world.extern_symbols.get(&def)
+    {
+        let key = builder.str(symbol);
+        builder.set(ExportSection::DefExtra, row, key as u128);
+        return;
+    }
     let symbol = static_symbol(world, crate_name, def);
     if let Some(data) = module.data_by_name(&symbol)
         && module.datas[data].linkage == Linkage::Export

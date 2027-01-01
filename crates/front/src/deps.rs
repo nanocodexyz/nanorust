@@ -3198,6 +3198,7 @@ impl World {
         };
         let local_ids: Vec<u32> = (0..local_tys.len() as u32).collect();
         let meta = crate::world::AsyncBodyMeta {
+            block_ord: next_u32(&mut pi),
             owner_def,
             body_node: 0,
             param_count: param_count as usize,
@@ -3217,6 +3218,37 @@ impl World {
         }
     }
 
+    fn load_assoc_predicates(&mut self, def: u32, rec_id: u16, row: u32) {
+        let rec = self.ext.recs[rec_id as usize];
+        let generics = rec.def_generics(row);
+        if generics == NONE {
+            return;
+        }
+        let mut bounds = Vec::new();
+        for item in rec.list(rec.u32(S::GenPreds, generics as usize)) {
+            let (tag, pred) = untag(item);
+            let pred = pred as usize;
+            if tag != schema::TAG_PRED
+                || rec.u8(S::PredKind, pred) != schema::Pred::Trait as u8
+                || rec.u32(S::PredTerm, pred) != schema::POLARITY_POSITIVE
+            {
+                continue;
+            }
+            let trait_row = rec.u32(S::PredDef, pred);
+            if trait_row != NONE
+                && let Some(bound) = self.def_for_hash(rec.def_hash(trait_row))
+                && let Some(args) = self.rec_args_for_def(rec_id, bound, rec.u32(S::PredList, pred))
+                && let &[subject, ref rest @ ..] = args.as_slice()
+                && (subject == self.tys.param(0) || (self.tys.kind(subject) == K::Alias && self.tys.a(subject) == def))
+            {
+                bounds.push((subject, bound, rest.to_vec()));
+            }
+        }
+        if !bounds.is_empty() {
+            Arc::make_mut(&mut self.bounds).insert(def, bounds);
+        }
+    }
+
     pub fn load_ext_bounds_meta(&mut self, def: u32) {
         if !self.ext.ext_bounds_loaded.insert(def) {
             return;
@@ -3225,6 +3257,9 @@ impl World {
             return;
         };
         let Some(payload) = self.nrx_meta_payload(rec_id, row, b'b') else {
+            if self.kind(def) == DefKind::AssocTy {
+                self.load_assoc_predicates(def, rec_id, row);
+            }
             return;
         };
         let mut cur = NrxDec::new(payload.as_bytes());
@@ -3592,7 +3627,7 @@ impl World {
                     0 => crate::world::ClosureKind::Fn,
                     1 => crate::world::ClosureKind::FnMut,
                     2 => crate::world::ClosureKind::FnOnce,
-                    3 => crate::world::ClosureKind::Async,
+                    3 | 4 => crate::world::ClosureKind::Async,
                     _ => return None,
                 };
                 if !cur.eat(b',') {
@@ -3666,6 +3701,47 @@ impl World {
                 if !cur.eat(b')') {
                     return None;
                 }
+                let frame = if kind_code == 4 {
+                    let count = |c: &mut NrxDec<'_>| {
+                        let n = c.read_u32()?;
+                        (c.eat(b':') && n as usize <= c.bytes.len() - c.pos).then_some(n)
+                    };
+                    let locals = count(cur)?;
+                    let local_tys = (0..locals)
+                        .map(|_| self.decode_nrx_ty(rec_id, cur, depth + 1))
+                        .collect::<Option<Vec<_>>>()?;
+                    let mut awaits = Vec::new();
+                    for _ in 0..count(cur)? {
+                        let mut borrowed = Vec::new();
+                        for _ in 0..count(cur)? {
+                            borrowed.push((0, self.decode_nrx_ty(rec_id, cur, depth + 1)?));
+                        }
+                        awaits.push(crate::world::AsyncAwaitMeta {
+                            expr: 0,
+                            inner: 0,
+                            fut_ty: self.decode_nrx_ty(rec_id, cur, depth + 1)?,
+                            out_ty: self.decode_nrx_ty(rec_id, cur, depth + 1)?,
+                            borrowed,
+                        });
+                    }
+                    let mut extra_slots = Vec::new();
+                    for _ in 0..count(cur)? {
+                        extra_slots.push((0, self.decode_nrx_ty(rec_id, cur, depth + 1)?));
+                    }
+                    Some(crate::world::AsyncBodyMeta {
+                        block_ord: Some(local_ord),
+                        owner_def: self.nrx_rec_local_def(rec_id, parent_rel)?,
+                        body_node: 0,
+                        param_count: captures.len(),
+                        local_tys,
+                        local_ids: (0..locals).collect(),
+                        awaits,
+                        extra_slots,
+                        output_ty: ret,
+                    })
+                } else {
+                    None
+                };
                 let krate = self.ext.recs[rec_id as usize].krate();
                 let sym = format!("__nr_oc_{krate}::{parent_rel}::{local_ord}");
                 let cid = if let Some(&existing) = self.ext.ext_closure_by_sym.get(sym.as_str()) {
@@ -3687,6 +3763,9 @@ impl World {
                     self.ext.ext_closure_by_sym.insert(sym.into(), id);
                     id
                 };
+                if let Some(frame) = frame {
+                    Arc::make_mut(&mut self.async_block_meta).entry(cid).or_insert(frame);
+                }
                 Some(self.tys.closure(cid, &cargs))
             }
             _ => None,
@@ -3968,6 +4047,17 @@ impl World {
             return found;
         }
         self.trait_candidates_keyed(ty, name, trait_filter, true)
+    }
+
+    pub(crate) fn imported_blanket(&mut self, trait_def: u32) -> Option<(u32, Ty)> {
+        let hash = *self.def_hash.get(&trait_def)?;
+        let rows = self.blanket_rows(hash);
+        let &[(rec, row)] = rows.as_ref() else {
+            return None;
+        };
+        let bound = self.impl_self_and_args(rec, row)?;
+        self.load_ext_bounds_meta(bound.0);
+        Some((bound.0, bound.1))
     }
 
     fn blanket_rows(&mut self, trait_hash: u128) -> Rc<[(u16, u32)]> {
@@ -5823,7 +5913,7 @@ impl World {
         )
     }
 
-    pub(crate) fn callable_signature(&mut self, mut ty: Ty) -> Option<(Ty, Ty)> {
+    pub(crate) fn callable_fn_pointer(&mut self, mut ty: Ty) -> Option<Ty> {
         while self.tys.kind(ty).is_ref() {
             ty = self.tys.inner(ty);
         }
@@ -5847,7 +5937,11 @@ impl World {
             }
             _ => return None,
         };
-        let sig = self.normalize_deep(sig);
+        Some(self.normalize_deep(sig))
+    }
+
+    pub(crate) fn callable_signature(&mut self, ty: Ty) -> Option<(Ty, Ty)> {
+        let sig = self.callable_fn_pointer(ty)?;
         let parts = self.tys.args_small(sig);
         let (&output, inputs) = parts.split_last()?;
         Some((self.tys.tuple(inputs), output))

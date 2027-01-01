@@ -519,6 +519,7 @@ pub struct AsyncAwaitMeta {
 
 #[derive(Clone, Debug)]
 pub struct AsyncBodyMeta {
+    pub block_ord: Option<u32>,
     pub owner_def: u32,
     pub body_node: u32,
     pub param_count: usize,
@@ -1917,8 +1918,12 @@ impl World {
         if idx >= self.closures.len() {
             return id;
         }
-        let parent = self.closures[idx].parent_def;
-        self.closures[..idx].iter().filter(|c| c.parent_def == parent).count() as u32
+        let info = &self.closures[idx];
+        self.closures[..idx]
+            .iter()
+            .filter(|c| c.parent_def == info.parent_def)
+            .take_while(|c| c.node != info.node || info.node == NONE)
+            .count() as u32
     }
 
     pub fn ty_name(&self, ty: Ty) -> String {
