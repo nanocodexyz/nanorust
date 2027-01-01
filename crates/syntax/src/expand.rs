@@ -875,7 +875,10 @@ impl Library {
 
     pub fn add_local_source(&mut self, module: &str, source: &str, edition: Edition, cfg: &[(&str, Option<&str>)]) -> usize {
         let configured;
-        let source = if source.contains("cfg_attr") || (source.contains("macro_export") && source.contains("cfg")) {
+        let source = if source.contains("cfg_attr")
+            || (source.contains("macro_export") && source.contains("cfg"))
+            || (source.contains("cfg_if") && source.contains("macro_rules"))
+        {
             let options = Options {
                 edition,
                 file_name: "",
@@ -2746,6 +2749,94 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
     })
 }
 
+pub fn cfg_if_body(
+    source: &str,
+    tokens: &Tokens,
+    mut at: usize,
+    end: usize,
+    wrap: bool,
+    eval: impl Fn(usize, usize) -> bool,
+) -> Option<String> {
+    let kinds = &tokens.kind;
+    let close = |open: usize| {
+        let mut depth = 0usize;
+        (open..end).find(|&i| {
+            if kinds[i].is_open() {
+                depth += 1;
+            } else if kinds[i].is_close() {
+                depth = depth.saturating_sub(1);
+            }
+            depth == 0
+        })
+    };
+    while at < end {
+        let take = if kinds[at] == T::KwIf {
+            if at + 5 >= end
+                || kinds[at + 1..at + 3] != [T::Pound, T::OpenBracket]
+                || &source[tokens.start[at + 3] as usize..tokens.end[at + 3] as usize] != "cfg"
+                || kinds[at + 4] != T::OpenParen
+            {
+                return None;
+            }
+            let pred_end = close(at + 4)?;
+            let matched = eval(at + 5, pred_end);
+            at = close(at + 2)? + 1;
+            matched
+        } else {
+            true
+        };
+        if at >= end || kinds[at] != T::OpenBrace {
+            return None;
+        }
+        let last = close(at)?;
+        if take {
+            let lo = if wrap { tokens.start[at] } else { tokens.end[at] };
+            let hi = if wrap { tokens.end[last] } else { tokens.start[last] };
+            return Some(source[lo as usize..hi as usize].to_owned());
+        }
+        at = last + 1;
+        if at < end {
+            if kinds[at] != T::KwElse {
+                return None;
+            }
+            at += 1;
+        }
+    }
+    Some(if wrap { "{}".to_owned() } else { String::new() })
+}
+
+fn macro_branch_edits(text: &str, tokens: &Tokens, ast: &Ast, options: &Options) -> Vec<(usize, usize, String)> {
+    let mut edits = Vec::new();
+    let stream = Stream {
+        source: text,
+        tokens,
+        origins: &[],
+    };
+    for (node, &kind) in ast.kind.iter().enumerate() {
+        if kind != N::ItemMacCall {
+            continue;
+        }
+        let lo = crate::spans::skip_outer_attrs(tokens, ast.lo[node], ast.hi[node]) as usize;
+        let hi = ast.hi[node] as usize;
+        let Some(bang) = (lo + 1..hi).find(|&i| tokens.kind[i] == T::Bang) else {
+            continue;
+        };
+        if stream.tok(bang - 1).text != "cfg_if" || bang + 1 >= hi || !tokens.kind[bang + 1].is_open() {
+            continue;
+        }
+        let start = tokens.start[lo] as usize;
+        let end = tokens.end[hi - 1] as usize;
+        if text[start..end].contains("macro_rules")
+            && let Some(body) = cfg_if_body(text, tokens, bang + 2, stream.close(bang + 1), false, |from, to| {
+                from < to && cfg_true(&stream, from, to, options.cfg).is_some_and(|(active, _)| active)
+            })
+        {
+            edits.push((start, end, body));
+        }
+    }
+    edits
+}
+
 fn expand_cfg_attrs(source: &str, options: &Options) -> String {
     let mut text = source.to_owned();
     let mut tokens = Tokens::default();
@@ -2756,16 +2847,13 @@ fn expand_cfg_attrs(source: &str, options: &Options) -> String {
         if ast.error.is_some() {
             break;
         }
-        let Some(edits) = strip_cfg(&text, &tokens, &ast, &mut Vec::new(), &mut false, options) else {
+        let edits = strip_cfg(&text, &tokens, &ast, &mut Vec::new(), &mut false, options)
+            .unwrap_or_else(|| macro_branch_edits(&text, &tokens, &ast, options));
+        if edits.is_empty() {
             break;
-        };
-        let mut expanded = false;
-        for (start, end, replacement) in edits.into_iter().rev() {
-            expanded |= !replacement.is_empty();
-            text.replace_range(start..end, &replacement);
         }
-        if !expanded {
-            break;
+        for (start, end, replacement) in edits.into_iter().rev() {
+            text.replace_range(start..end, &replacement);
         }
     }
     text

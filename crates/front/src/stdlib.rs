@@ -6811,7 +6811,9 @@ impl<'a> Lower<'a> {
                 self.b.store(MemFlags::aligned(16), v0, slot, 0);
                 self.read(Place::Mem(slot, None), ret_ty).map(Some)
             }
-            "_mm256_or_si256" | "_mm256_add_epi8" | "_mm256_cmpeq_epi8" | "_mm256_cmpgt_epi8" if values.len() == 2 => {
+            "_mm256_or_si256" | "_mm256_add_epi8" | "_mm256_adds_epu8" | "_mm256_min_epu8" | "_mm256_cmpeq_epi8" | "_mm256_cmpgt_epi8"
+                if values.len() == 2 =>
+            {
                 let ap = self.spill(values[0].0, values[0].1)?;
                 let aa = self.place_addr(ap, values[0].1, expr)?;
                 let bp = self.spill(values[1].0, values[1].1)?;
@@ -6819,6 +6821,8 @@ impl<'a> Lower<'a> {
                 let op = match name {
                     "_mm256_or_si256" => VectorOp::Or,
                     "_mm256_add_epi8" => VectorOp::Add,
+                    "_mm256_adds_epu8" => VectorOp::AddSatU,
+                    "_mm256_min_epu8" => VectorOp::MinU,
                     "_mm256_cmpeq_epi8" => VectorOp::CmpEq,
                     _ => VectorOp::CmpGtS,
                 };
@@ -7831,17 +7835,21 @@ impl<'a> Lower<'a> {
                 }
                 self.read(Place::Mem(dst, None), ret_ty).map(Some)
             }
-            "_mm512_castsi256_si512" if values.len() == 1 => {
+            "_mm512_castsi128_si512" | "_mm512_castsi256_si512" if values.len() == 1 => {
                 let ap = self.spill(values[0].0, values[0].1)?;
                 let src = self.place_addr(ap, values[0].1, expr)?;
                 let lay = self.lay(ret_ty)?;
                 let dst = self.slot(lay.size.max(64), lay.align.max(16))?;
                 let z = self.b.iconst(Type::I8, 0);
                 let zero = self.b.splat(Lanes::I8x16, z);
-                for offset in [0, 16] {
-                    let v = self.b.load(Type::V128, MemFlags::aligned(16), src, offset);
+                let src_bytes = self.lay(values[0].1)?.size as i32;
+                for offset in [0, 16, 32, 48] {
+                    let v = if offset < src_bytes {
+                        self.b.load(Type::V128, MemFlags::aligned(16), src, offset)
+                    } else {
+                        zero
+                    };
                     self.b.store(MemFlags::aligned(16), v, dst, offset);
-                    self.b.store(MemFlags::aligned(16), zero, dst, 32 + offset);
                 }
                 self.read(Place::Mem(dst, None), ret_ty).map(Some)
             }
@@ -8525,6 +8533,11 @@ impl<'a> Lower<'a> {
         }
         let name = self.world.name(def).to_string();
         let path = self.world.path_small(def);
+        if path == "core::convert::identity"
+            && let &[(value, _)] = values
+        {
+            return Ok(Some(value));
+        }
         if name == "default"
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt

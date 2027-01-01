@@ -2,7 +2,7 @@ use super::super::{FMT_ALTERNATE, FnAbi, ir_scalar};
 use super::{K, Lower, Place, Repr, Ty, Tys, V};
 use crate::{R, unsupported};
 use nanorust_asm::{Block, Constraint, Operand, Piece};
-use nanorust_ir::{BinaryOp, CastOp, IntCC, Lanes, MemFlags, Type, Value, VectorShiftOp};
+use nanorust_ir::{BinaryOp, CastOp, IntCC, Lanes, MemFlags, Type, Value, VectorShiftOp, X86Op};
 
 impl Lower<'_> {
     pub(super) fn try_lower_x86_simd(
@@ -14,14 +14,46 @@ impl Lower<'_> {
         expr: u32,
     ) -> R<Option<V>> {
         let (instruction, inputs) = match name {
-            "_mm256_slli_epi64" | "_mm256_srli_epi64" if matches!(values.len(), 1 | 2) => {
-                let count = self.x86_control_imm(expr, generic, values.get(1), 255)?;
-                let op = if name == "_mm256_slli_epi64" {
-                    VectorShiftOp::Shl
-                } else {
-                    VectorShiftOp::ShrU
+            "_mm_crc32_u8" | "_mm_crc32_u16" | "_mm_crc32_u32" | "_mm_crc32_u64" if values.len() == 2 => {
+                let op = match name {
+                    "_mm_crc32_u8" => X86Op::Crc32U8,
+                    "_mm_crc32_u16" => X86Op::Crc32U16,
+                    "_mm_crc32_u32" => X86Op::Crc32U32,
+                    _ => X86Op::Crc32U64,
                 };
-                return self.x86_shift_qwords(values[0], op, count, ret_ty, expr).map(Some);
+                let mut crc = self.scalar(values[0].0, values[0].1)?;
+                let data = self.scalar(values[1].0, values[1].1)?;
+                if op == X86Op::Crc32U64 {
+                    crc = self.b.cast(CastOp::Trunc, Type::I32, crc);
+                }
+                let mut result = self.b.x86(op, &[crc, data], 0);
+                if op == X86Op::Crc32U64 {
+                    result = self.b.cast(CastOp::Zext, Type::I64, result);
+                }
+                return Ok(Some(V::Scalar(result)));
+            }
+            "_mm_blendv_epi8" if values.len() == 3 => {
+                let a = self.load_v128(values[0].0, values[0].1, expr)?;
+                let b = self.load_v128(values[1].0, values[1].1, expr)?;
+                let mask = self.load_v128(values[2].0, values[2].1, expr)?;
+                let result = self.b.x86(X86Op::Pblendvb, &[a, b, mask], 0);
+                return self.store_v128(result, ret_ty).map(Some);
+            }
+            "_mm_insert_epi32" if matches!(values.len(), 2 | 3) => {
+                let index = self.x86_control_imm(expr, generic, values.get(2), 3)?;
+                let vector = self.load_v128(values[0].0, values[0].1, expr)?;
+                let word = self.scalar(values[1].0, values[1].1)?;
+                let result = self.b.insert_lane(Lanes::I32x4, vector, word, index as u8);
+                return self.store_v128(result, ret_ty).map(Some);
+            }
+            "_mm256_slli_epi16" | "_mm256_slli_epi64" | "_mm256_srli_epi64" if matches!(values.len(), 1 | 2) => {
+                let count = self.x86_control_imm(expr, generic, values.get(1), 255)?;
+                let (lanes, op) = match name {
+                    "_mm256_slli_epi16" => (Lanes::I16x8, VectorShiftOp::Shl),
+                    "_mm256_slli_epi64" => (Lanes::I64x2, VectorShiftOp::Shl),
+                    _ => (Lanes::I64x2, VectorShiftOp::ShrU),
+                };
+                return self.x86_shift_256(values[0], lanes, op, count, ret_ty, expr).map(Some);
             }
             "_mm256_i64gather_epi64" if matches!(values.len(), 2 | 3) => {
                 let scale = self.x86_control_imm(expr, generic, values.get(2), 8)?;
@@ -55,10 +87,14 @@ impl Lower<'_> {
             "_mm512_aesenc_epi128" if values.len() == 2 => ("vaesenc zmm0, zmm0, zmm1".into(), values),
             "_mm512_aesenclast_epi128" if values.len() == 2 => ("vaesenclast zmm0, zmm0, zmm1".into(), values),
             "_mm512_shuffle_epi8" if values.len() == 2 => ("vpshufb zmm0, zmm0, zmm1".into(), values),
-            "_mm_ternarylogic_epi32" | "_mm512_ternarylogic_epi32" | "_mm512_ternarylogic_epi64" if matches!(values.len(), 3 | 4) => {
+            "_mm512_permutexvar_epi64" if values.len() == 2 => ("vpermq zmm0, zmm0, zmm1".into(), values),
+            "_mm_ternarylogic_epi32" | "_mm_ternarylogic_epi64" | "_mm512_ternarylogic_epi32" | "_mm512_ternarylogic_epi64"
+                if matches!(values.len(), 3 | 4) =>
+            {
                 let imm = self.x86_control_imm(expr, generic, values.get(3), 255)?;
                 let op = match name {
                     "_mm_ternarylogic_epi32" => "vpternlogd xmm0, xmm1, xmm2",
+                    "_mm_ternarylogic_epi64" => "vpternlogq xmm0, xmm1, xmm2",
                     "_mm512_ternarylogic_epi32" => "vpternlogd zmm0, zmm1, zmm2",
                     _ => "vpternlogq zmm0, zmm1, zmm2",
                 };
@@ -69,7 +105,7 @@ impl Lower<'_> {
         self.x86_vector_asm(&instruction, inputs, ret_ty, expr).map(Some)
     }
 
-    fn x86_shift_qwords(&mut self, input: (V, Ty), op: VectorShiftOp, count: u32, ret_ty: Ty, expr: u32) -> R<V> {
+    fn x86_shift_256(&mut self, input: (V, Ty), lanes: Lanes, op: VectorShiftOp, count: u32, ret_ty: Ty, expr: u32) -> R<V> {
         let src = self.spill(input.0, input.1)?;
         let src = self.place_addr(src, input.1, expr)?;
         let lay = self.lay(ret_ty)?;
@@ -77,7 +113,7 @@ impl Lower<'_> {
         let amount = self.b.iconst(Type::I32, u128::from(count));
         for offset in [0, 16] {
             let v = self.b.load(Type::V128, MemFlags::aligned(16), src, offset);
-            let result = self.b.vector_shift(op, Lanes::I64x2, v, amount);
+            let result = self.b.vector_shift(op, lanes, v, amount);
             self.b.store(MemFlags::aligned(16), result, dst, offset);
         }
         Ok(V::Mem(dst))

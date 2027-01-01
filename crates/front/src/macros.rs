@@ -4867,62 +4867,9 @@ fn expand_cfg_if_item(
         Some(c) => c,
         None => default_host_cfg(),
     };
-    let kinds = &file.tokens.kind;
-    let mut cur = start;
-    while cur < end {
-        if kinds[cur] == T::KwIf {
-            cur += 1;
-            if cur + 4 >= end || kinds[cur] != T::Pound || kinds[cur + 1] != T::OpenBracket {
-                return None;
-            }
-            let attr_close = matching_close(kinds, cur + 1, end)?;
-            if slice_text(source, file, cur + 2, cur + 3) != "cfg" || kinds[cur + 3] != T::OpenParen {
-                return None;
-            }
-            let pred_close = matching_close(kinds, cur + 3, attr_close)?;
-            let matched = eval_cfg_tokens(source, file, cur + 4, pred_close, cfg_list).unwrap_or(false);
-            let body_open = attr_close + 1;
-            if body_open >= end || kinds[body_open] != T::OpenBrace {
-                return None;
-            }
-            let body_close = matching_close(kinds, body_open, end)?;
-            if matched {
-                let s = if wrap_braces {
-                    file.tokens.start[body_open] as usize
-                } else {
-                    file.tokens.end[body_open] as usize
-                };
-                let e = if wrap_braces {
-                    file.tokens.end[body_close] as usize
-                } else {
-                    file.tokens.start[body_close] as usize
-                };
-                return Some(source[s..e].to_string());
-            }
-            cur = body_close + 1;
-            if cur < end && kinds[cur] == T::KwElse {
-                cur += 1;
-                if cur < end && kinds[cur] == T::OpenBrace {
-                    let else_close = matching_close(kinds, cur, end)?;
-                    let s = if wrap_braces {
-                        file.tokens.start[cur] as usize
-                    } else {
-                        file.tokens.end[cur] as usize
-                    };
-                    let e = if wrap_braces {
-                        file.tokens.end[else_close] as usize
-                    } else {
-                        file.tokens.start[else_close] as usize
-                    };
-                    return Some(source[s..e].to_string());
-                }
-                continue;
-            }
-            return Some(if wrap_braces { "{}".to_string() } else { String::new() });
-        }
-        return None;
-    }
-    Some(if wrap_braces { "{}".to_string() } else { String::new() })
+    nanorust_syntax::expand::cfg_if_body(source, &file.tokens, start, end, wrap_braces, |lo, hi| {
+        eval_cfg_tokens(source, file, lo, hi, cfg_list).unwrap_or(false)
+    })
 }
 
 fn expand_cfg_select_item(

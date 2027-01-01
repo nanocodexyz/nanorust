@@ -3825,6 +3825,15 @@ impl<'a> Cx<'a> {
                 && let Some(&item) = self.src.children(stmt).first()
             {
                 match self.src.kind(item) {
+                    N::ItemExternCrate => {
+                        let cfg = self.items.cfg_for(self.t.file);
+                        if !crate::collect::cfg_off(&self.src, cfg, stmt)
+                            && !crate::collect::cfg_off(&self.src, cfg, item)
+                            && let Some((name, root)) = crate::collect::extern_binding(self.world, &self.src, item, self.tycx.module)
+                        {
+                            self.local_uses.push((name, root, true));
+                        }
+                    }
                     N::ItemMod => {
                         let cfg = self.items.cfg_for(self.t.file);
                         if crate::collect::cfg_off(&self.src, cfg, stmt) || crate::collect::cfg_off(&self.src, cfg, item) {
@@ -4091,7 +4100,7 @@ impl<'a> Cx<'a> {
                                 }
                             }
                         }
-                        N::ItemMod | N::ItemImpl | N::ItemTrait | N::ItemMacroRules | N::ItemMacro => {}
+                        N::ItemExternCrate | N::ItemMod | N::ItemImpl | N::ItemTrait | N::ItemMacroRules | N::ItemMacro => {}
                         _ => return unsupported("item inside a body", *stmt),
                     }
                 }

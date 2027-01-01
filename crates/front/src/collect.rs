@@ -1731,31 +1731,40 @@ fn collect_extern_alias(world: &mut World, items: &mut Items, file: u32, node: u
         let binding = world.syms.intern(src.ident(alias));
         items.extern_aliases.insert((module, binding), name);
     }
+    if let Some((alias_sym, tdef)) = extern_binding(world, &src, node, module) {
+        if module == world.crate_root_of(module) {
+            std::sync::Arc::make_mut(&mut world.workspace_crates)
+                .entry(alias_sym)
+                .or_insert(tdef);
+        }
+        add_child(world, module, alias_sym, tdef, true);
+    }
+}
+
+pub(crate) fn extern_binding(world: &mut World, src: &Src, node: u32, module: u32) -> Option<(u32, u32)> {
     let lo = src.lo(node);
     let hi = src.hi(node);
-    let Some(crate_tok) = (lo..hi).find(|&t| src.tok(t) == T::KwCrate) else {
-        return;
-    };
+    let crate_tok = (lo..hi).find(|&t| src.tok(t) == T::KwCrate)?;
     let name_tok = crate_tok + 1;
     if name_tok >= hi {
-        return;
+        return None;
     }
     let orig_name = if src.tok(name_tok) == T::KwSelfValue {
         "self".to_string()
     } else if src.tok(name_tok).is_ident_like() {
         src.ident(name_tok).to_string()
     } else {
-        return;
+        return None;
     };
     let alias_name = if name_tok + 2 < hi && src.tok(name_tok + 1) == T::KwAs {
         let at = name_tok + 2;
         if src.tok(at) == T::KwUnderscore {
-            return;
+            return None;
         }
         if src.tok(at).is_ident_like() {
             src.ident(at).to_string()
         } else {
-            return;
+            return None;
         }
     } else {
         orig_name.clone()
@@ -1785,14 +1794,7 @@ fn collect_extern_alias(world: &mut World, items: &mut Items, file: u32, node: u
             found.and_then(|(rec_id, root_row)| world.def_for_rec_def(rec_id, root_row))
         }
     };
-    if let Some(tdef) = target_def {
-        if module == world.crate_root_of(module) {
-            std::sync::Arc::make_mut(&mut world.workspace_crates)
-                .entry(alias_sym)
-                .or_insert(tdef);
-        }
-        add_child(world, module, alias_sym, tdef, true);
-    }
+    Some((alias_sym, target_def?))
 }
 
 fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, module: u32) {

@@ -6275,27 +6275,7 @@ impl<'a> Lower<'a> {
                 return Ok(V::Scalar(self.b.iconst(Type::I8, *value & 0xff)));
             }
             if self.x86_integer_vector(ty).is_some() {
-                let layout = self.lay(ty)?;
-                let size = layout.size as usize;
-                let bytes = match val {
-                    ConstVal::Int(bits) if size == 16 => bits.to_le_bytes().to_vec(),
-                    ConstVal::Array(items) if !items.is_empty() && size.is_multiple_of(items.len()) => {
-                        let width = size / items.len();
-                        if !matches!(width, 1 | 2 | 4 | 8 | 16) {
-                            return unsupported("integer vector lane width", expr);
-                        }
-                        let mut bytes = Vec::with_capacity(size);
-                        for item in items {
-                            let ConstVal::Int(bits) = item else {
-                                return unsupported("integer vector constant", expr);
-                            };
-                            bytes.extend_from_slice(&bits.to_le_bytes()[..width]);
-                        }
-                        bytes
-                    }
-                    _ => return unsupported("integer vector constant", expr),
-                };
-                let data = self.data_aligned(bytes, layout.align);
+                let data = self.const_val_static_data(val, ty, expr)?;
                 let ptr = self.b.data_addr(data, 0);
                 return self.read(Place::Mem(ptr, None), ty);
             }
@@ -6845,6 +6825,25 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let off = base_off as usize;
+        if self.x86_integer_vector(ty).is_some()
+            && let ConstVal::Array(items) = val
+        {
+            let size = lay.size as usize;
+            if items.is_empty() || !size.is_multiple_of(items.len()) {
+                return unsupported("integer vector lane count", expr);
+            }
+            let width = size / items.len();
+            if !matches!(width, 1 | 2 | 4 | 8 | 16) {
+                return unsupported("integer vector lane width", expr);
+            }
+            for (lane, item) in buf[off..off + size].chunks_exact_mut(width).zip(items) {
+                let ConstVal::Int(bits) = item else {
+                    return unsupported("integer vector constant", expr);
+                };
+                lane.copy_from_slice(&bits.to_le_bytes()[..width]);
+            }
+            return Ok(());
+        }
         match val {
             ConstVal::Int(v) => {
                 let sz = lay.size as usize;
@@ -23378,15 +23377,16 @@ impl<'a> Lower<'a> {
             let Some(binds) = self.local_impl_binds(imp, binds) else {
                 continue;
             };
-            let Some(&item) = self.world.impl_items.get(&(imp, sym)) else {
-                continue;
-            };
             if !self.local_impl_bounds_hold(imp, &binds, 0) {
                 continue;
             }
-            let mut all = binds;
-            all.extend_from_slice(own);
-            found.push((item, all));
+            if let Some(&item) = self.world.impl_items.get(&(imp, sym)) {
+                let mut all = binds;
+                all.extend_from_slice(own);
+                found.push((item, all));
+            } else if self.items.is_some_and(|items| items.bodies.contains(&method)) {
+                found.push((method, args.to_vec()));
+            }
         }
         if found.len() == 1 { found.pop() } else { None }
     }
