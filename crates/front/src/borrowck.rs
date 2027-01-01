@@ -362,6 +362,7 @@ impl CopyCache {
             | K::FnPtr
             | K::Region
             | K::ConstInt
+            | K::ConstExpr
             | K::IntVar
             | K::FloatVar
             | K::Error
@@ -464,7 +465,7 @@ impl CopyCache {
                         let mut ok = true;
                         for (idx, &arg) in args.iter().enumerate() {
                             let ak = world.tys.kind(arg);
-                            if matches!(ak, K::Region | K::ConstInt) {
+                            if matches!(ak, K::Region | K::ConstInt | K::ConstExpr) {
                                 continue;
                             }
                             let needs_copy = bounds.iter().any(|&(bty, btd, _)| {
@@ -484,7 +485,7 @@ impl CopyCache {
                 let kinds = world.def_param_kinds.get(&def).map(Vec::as_slice);
                 for (idx, &arg) in args.iter().enumerate() {
                     let ak = world.tys.kind(arg);
-                    if matches!(ak, K::Region | K::ConstInt) {
+                    if matches!(ak, K::Region | K::ConstInt | K::ConstExpr) {
                         continue;
                     }
                     // Const and lifetime generic arguments are not owned values that need `Copy`.

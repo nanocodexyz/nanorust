@@ -14,6 +14,17 @@ pub const FRAME_BYTES_MAX: u64 = FRAME_HEAD_BYTES + BATCH_BYTES_MAX + BATCH_RECO
 pub const LOOKUP_MANIFESTS_MAX: usize = BATCH_RECORDS_MAX / 2;
 pub const BATCH_PREFIX: &str = "/v1/batch/";
 pub const STATS_PATH: &str = "/v1/stats";
+pub const STATUS_PATH: &str = "/v1/status";
+pub const VERIFY_AND_PIN_PATH: &str = "/v1/verify-and-pin";
+pub const PURGE_PATH: &str = "/v1/purge";
+pub const SHARD_SELECT_PATH: &str = "/v1/shard/select";
+pub const PREPARE_INPUTS_MAX: usize = 4096;
+pub const VERIFY_AND_PIN_DIGESTS_MAX: usize = 4096;
+pub const SESSION_PIN_TTL_MS_DEFAULT: u64 = 300_000;
+pub const SESSION_PIN_TTL_MS_MAX: u64 = 3_600_000;
+pub const DEFAULT_NAMESPACE: &str = "default";
+pub const NAMESPACE_BYTES_MAX: usize = 64;
+pub const SESSION_ID_BYTES_MAX: usize = 128;
 
 const _: () = assert!(BATCH_INLINE_BYTES_MAX <= BATCH_BYTES_MAX);
 const _: () = assert!(BATCH_RECORDS_MAX <= u32::MAX as usize);
@@ -84,10 +95,11 @@ pub enum Route {
     Fetch,
     Missing,
     Upload,
+    Prepare,
 }
 
 impl Route {
-    pub const ALL: [Route; 4] = [Route::Lookup, Route::Fetch, Route::Missing, Route::Upload];
+    pub const ALL: [Route; 5] = [Route::Lookup, Route::Fetch, Route::Missing, Route::Upload, Route::Prepare];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -95,6 +107,7 @@ impl Route {
             Route::Fetch => "fetch",
             Route::Missing => "missing",
             Route::Upload => "upload",
+            Route::Prepare => "prepare",
         }
     }
 }
@@ -460,4 +473,419 @@ pub fn answers(wants: &[Object], records: &[Record]) -> bool {
 
 pub fn answers_borrowed(wants: &[Object], records: &[BorrowedRecord<'_>]) -> bool {
     wants.len() == records.len() && wants.iter().zip(records).all(|(want, record)| *want == record.object)
+}
+
+pub fn is_valid_namespace(ns: &str) -> bool {
+    !ns.is_empty() && ns.len() <= NAMESPACE_BYTES_MAX && ns.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+pub fn is_valid_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= SESSION_ID_BYTES_MAX
+        && session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
+}
+
+fn json_escape_into(text: &str, out: &mut String) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
+fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.len().is_multiple_of(2) {
+        return Err("odd hex length".to_string());
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = match pair[0] {
+            b'0'..=b'9' => pair[0] - b'0',
+            b'a'..=b'f' => pair[0] - b'a' + 10,
+            _ => return Err("invalid hex byte".to_string()),
+        };
+        let lo = match pair[1] {
+            b'0'..=b'9' => pair[1] - b'0',
+            b'a'..=b'f' => pair[1] - b'a' + 10,
+            _ => return Err("invalid hex byte".to_string()),
+        };
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn parse_u64_field(value: &crate::json::Value, key: &str) -> Option<u64> {
+    match value.get(key) {
+        Some(crate::json::Value::Number(num)) => num.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_bool_field(value: &crate::json::Value, key: &str) -> Option<bool> {
+    match value.get(key) {
+        Some(crate::json::Value::Bool(flag)) => Some(*flag),
+        _ => None,
+    }
+}
+
+fn parse_digest_list(value: &crate::json::Value, key: &str, max_items: usize) -> Result<Vec<Digest>, String> {
+    let Some(field) = value.get(key) else {
+        return Ok(Vec::new());
+    };
+    let crate::json::Value::List(items) = field else {
+        return Err(format!("{key} must be an array"));
+    };
+    if items.len() > max_items {
+        return Err(format!("{key} has {} digests, max {max_items}", items.len()));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(hex) = item.text() else {
+            return Err(format!("{key} entries must be hex strings"));
+        };
+        if !crate::remote::is_canonical_hex(hex) {
+            return Err(format!("invalid digest in {key}: {hex}"));
+        }
+        let digest = Digest::from_hex(hex).ok_or_else(|| format!("invalid digest in {key}: {hex}"))?;
+        out.push(digest);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrepareRequest {
+    pub session_id: String,
+    pub namespace: String,
+    pub known_cache_epoch: Option<String>,
+    pub action_key: Option<Digest>,
+    pub input_blobs: Vec<Digest>,
+    pub pin_ttl_ms: u64,
+}
+
+impl PrepareRequest {
+    pub fn encode_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("{");
+        out.push_str("\"session_id\":");
+        json_escape_into(&self.session_id, &mut out);
+        out.push_str(",\"namespace\":");
+        json_escape_into(&self.namespace, &mut out);
+        if let Some(epoch) = &self.known_cache_epoch {
+            out.push_str(",\"known_cache_epoch\":");
+            json_escape_into(epoch, &mut out);
+        }
+        if let Some(key) = &self.action_key {
+            let _ = write!(out, ",\"action_key\":\"{}\"", key.hex());
+        }
+        out.push_str(",\"input_blobs\":[");
+        for (i, d) in self.input_blobs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{}\"", d.hex());
+        }
+        let _ = write!(out, "],\"pin_ttl_ms\":{}}}", self.pin_ttl_ms);
+        out
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "prepare request is not UTF-8".to_string())?;
+        let val = crate::json::parse(text)?;
+        let session_id = val
+            .get("session_id")
+            .and_then(crate::json::Value::text)
+            .ok_or_else(|| "missing session_id".to_string())?
+            .to_string();
+        if !is_valid_session_id(&session_id) {
+            return Err("invalid session_id".to_string());
+        }
+        let namespace = val
+            .get("namespace")
+            .and_then(crate::json::Value::text)
+            .unwrap_or(DEFAULT_NAMESPACE)
+            .to_string();
+        if !is_valid_namespace(&namespace) {
+            return Err("invalid namespace".to_string());
+        }
+        let known_cache_epoch = val
+            .get("known_cache_epoch")
+            .and_then(crate::json::Value::text)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let action_key = match val.get("action_key") {
+            None | Some(crate::json::Value::Null) => None,
+            Some(crate::json::Value::Text(hex)) => {
+                if !crate::remote::is_canonical_hex(hex) {
+                    return Err(format!("invalid action_key: {hex}"));
+                }
+                Some(Digest::from_hex(hex).ok_or_else(|| "invalid action_key".to_string())?)
+            }
+            _ => return Err("action_key must be a string".to_string()),
+        };
+        let input_blobs = parse_digest_list(&val, "input_blobs", PREPARE_INPUTS_MAX)?;
+        let pin_ttl_ms = parse_u64_field(&val, "pin_ttl_ms")
+            .unwrap_or(SESSION_PIN_TTL_MS_DEFAULT)
+            .clamp(1_000, SESSION_PIN_TTL_MS_MAX);
+        Ok(Self {
+            session_id,
+            namespace,
+            known_cache_epoch,
+            action_key,
+            input_blobs,
+            pin_ttl_ms,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrepareResponse {
+    pub hit: bool,
+    pub cache_epoch: String,
+    pub epoch_mismatch: bool,
+    pub matched_action_key: Option<Digest>,
+    pub action_bytes: Option<Vec<u8>>,
+    pub manifests: Vec<Digest>,
+    pub missing_blobs: Vec<Digest>,
+    pub probed_inputs: bool,
+    pub pinned_count: usize,
+    pub lease_created: bool,
+    pub ttl_ms: u64,
+}
+
+impl PrepareResponse {
+    pub fn encode_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("{");
+        let _ = write!(out, "\"hit\":{},\"cache_epoch\":", self.hit);
+        json_escape_into(&self.cache_epoch, &mut out);
+        let _ = write!(out, ",\"epoch_mismatch\":{}", self.epoch_mismatch);
+        match &self.matched_action_key {
+            Some(key) => {
+                let _ = write!(out, ",\"matched_action_key\":\"{}\"", key.hex());
+            }
+            None => out.push_str(",\"matched_action_key\":null"),
+        }
+        match &self.action_bytes {
+            Some(bytes) => {
+                let _ = write!(out, ",\"action_hex\":\"{}\"", bytes_to_hex(bytes));
+            }
+            None => out.push_str(",\"action_hex\":null"),
+        }
+        out.push_str(",\"manifests\":[");
+        for (i, d) in self.manifests.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{}\"", d.hex());
+        }
+        out.push_str("],\"missing_blobs\":[");
+        for (i, d) in self.missing_blobs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{}\"", d.hex());
+        }
+        let _ = write!(
+            out,
+            "],\"probed_inputs\":{},\"pinned_count\":{},\"lease_created\":{},\"ttl_ms\":{}}}",
+            self.probed_inputs, self.pinned_count, self.lease_created, self.ttl_ms
+        );
+        out
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "prepare response is not UTF-8".to_string())?;
+        let val = crate::json::parse(text)?;
+        let hit = parse_bool_field(&val, "hit").ok_or_else(|| "missing hit".to_string())?;
+        let cache_epoch = val
+            .get("cache_epoch")
+            .and_then(crate::json::Value::text)
+            .ok_or_else(|| "missing cache_epoch".to_string())?
+            .to_string();
+        let epoch_mismatch = parse_bool_field(&val, "epoch_mismatch").unwrap_or(false);
+        let matched_action_key = val
+            .get("matched_action_key")
+            .and_then(crate::json::Value::text)
+            .and_then(Digest::from_hex);
+        let action_bytes = match val.get("action_hex").and_then(crate::json::Value::text) {
+            Some(hex) => Some(hex_to_bytes(hex)?),
+            None => None,
+        };
+        let manifests = parse_digest_list(&val, "manifests", LOOKUP_MANIFESTS_MAX)?;
+        let missing_blobs = parse_digest_list(&val, "missing_blobs", PREPARE_INPUTS_MAX)?;
+        let probed_inputs = parse_bool_field(&val, "probed_inputs").unwrap_or(false);
+        let pinned_count = parse_u64_field(&val, "pinned_count").unwrap_or(0) as usize;
+        let lease_created = parse_bool_field(&val, "lease_created").unwrap_or(false);
+        let ttl_ms = parse_u64_field(&val, "ttl_ms").unwrap_or(0);
+        Ok(Self {
+            hit,
+            cache_epoch,
+            epoch_mismatch,
+            matched_action_key,
+            action_bytes,
+            manifests,
+            missing_blobs,
+            probed_inputs,
+            pinned_count,
+            lease_created,
+            ttl_ms,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyAndPinRequest {
+    pub session_id: String,
+    pub namespace: String,
+    pub known_cache_epoch: Option<String>,
+    pub digests: Vec<Digest>,
+    pub pin_ttl_ms: u64,
+}
+
+impl VerifyAndPinRequest {
+    pub fn encode_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("{");
+        out.push_str("\"session_id\":");
+        json_escape_into(&self.session_id, &mut out);
+        out.push_str(",\"namespace\":");
+        json_escape_into(&self.namespace, &mut out);
+        if let Some(epoch) = &self.known_cache_epoch {
+            out.push_str(",\"known_cache_epoch\":");
+            json_escape_into(epoch, &mut out);
+        }
+        out.push_str(",\"digests\":[");
+        for (i, d) in self.digests.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{}\"", d.hex());
+        }
+        let _ = write!(out, "],\"pin_ttl_ms\":{}}}", self.pin_ttl_ms);
+        out
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "verify-and-pin request is not UTF-8".to_string())?;
+        let val = crate::json::parse(text)?;
+        let session_id = val
+            .get("session_id")
+            .and_then(crate::json::Value::text)
+            .ok_or_else(|| "missing session_id".to_string())?
+            .to_string();
+        if !is_valid_session_id(&session_id) {
+            return Err("invalid session_id".to_string());
+        }
+        let namespace = val
+            .get("namespace")
+            .and_then(crate::json::Value::text)
+            .unwrap_or(DEFAULT_NAMESPACE)
+            .to_string();
+        if !is_valid_namespace(&namespace) {
+            return Err("invalid namespace".to_string());
+        }
+        let known_cache_epoch = val
+            .get("known_cache_epoch")
+            .and_then(crate::json::Value::text)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let digests = parse_digest_list(&val, "digests", VERIFY_AND_PIN_DIGESTS_MAX)?;
+        let pin_ttl_ms = parse_u64_field(&val, "pin_ttl_ms")
+            .unwrap_or(SESSION_PIN_TTL_MS_DEFAULT)
+            .clamp(1_000, SESSION_PIN_TTL_MS_MAX);
+        Ok(Self {
+            session_id,
+            namespace,
+            known_cache_epoch,
+            digests,
+            pin_ttl_ms,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifyAndPinResponse {
+    pub cache_epoch: String,
+    pub epoch_mismatch: bool,
+    pub lease_created: bool,
+    pub ttl_ms: u64,
+    pub pinned_count: usize,
+    pub missing_digests: Vec<Digest>,
+    pub unpinned_digests: Vec<Digest>,
+}
+
+impl VerifyAndPinResponse {
+    pub fn encode_json(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("{\"cache_epoch\":");
+        json_escape_into(&self.cache_epoch, &mut out);
+        let _ = write!(
+            out,
+            ",\"epoch_mismatch\":{},\"lease_created\":{},\"ttl_ms\":{},\"pinned_count\":{},\"missing_digests\":[",
+            self.epoch_mismatch, self.lease_created, self.ttl_ms, self.pinned_count
+        );
+        for (i, d) in self.missing_digests.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{}\"", d.hex());
+        }
+        out.push_str("],\"unpinned_digests\":[");
+        for (i, d) in self.unpinned_digests.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{}\"", d.hex());
+        }
+        out.push_str("]}");
+        out
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "verify-and-pin response is not UTF-8".to_string())?;
+        let val = crate::json::parse(text)?;
+        let cache_epoch = val
+            .get("cache_epoch")
+            .and_then(crate::json::Value::text)
+            .ok_or_else(|| "missing cache_epoch".to_string())?
+            .to_string();
+        let epoch_mismatch = parse_bool_field(&val, "epoch_mismatch").unwrap_or(false);
+        let lease_created = parse_bool_field(&val, "lease_created").unwrap_or(false);
+        let ttl_ms = parse_u64_field(&val, "ttl_ms").unwrap_or(0);
+        let pinned_count = parse_u64_field(&val, "pinned_count").unwrap_or(0) as usize;
+        let missing_digests = parse_digest_list(&val, "missing_digests", VERIFY_AND_PIN_DIGESTS_MAX)?;
+        let unpinned_digests = parse_digest_list(&val, "unpinned_digests", VERIFY_AND_PIN_DIGESTS_MAX)?;
+        Ok(Self {
+            cache_epoch,
+            epoch_mismatch,
+            lease_created,
+            ttl_ms,
+            pinned_count,
+            missing_digests,
+            unpinned_digests,
+        })
+    }
 }

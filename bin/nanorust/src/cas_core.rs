@@ -26,6 +26,11 @@ pub const HOT_CACHE_SLOTS_PER_SHARD_DEFAULT: usize = 512;
 pub const HOT_CACHE_ENTRY_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub const HOT_CACHE_BYTES_DEFAULT: u64 = 256 * 1024 * 1024;
 pub const SLAB_BYTES_MAX: usize = 4 * 1024 * 1024;
+pub const CACHE_EPOCH_NAMESPACES_MAX: usize = 256;
+pub const CACHE_EPOCH_NAMESPACES_DEFAULT: usize = 64;
+pub const SESSION_PIN_SESSIONS_MAX: usize = 4096;
+pub const SESSION_PIN_SESSIONS_DEFAULT: usize = 1024;
+pub const SESSION_PIN_DIGESTS_PER_SESSION_MAX: usize = 8192;
 
 const NONE_IDX: u32 = u32::MAX;
 const ZERO_DIGEST: Digest = Digest([0u8; 32]);
@@ -294,6 +299,14 @@ impl CasConfig {
         assert!(self.flight_slots_per_shard_max <= FLIGHT_SLOTS_PER_SHARD_MAX);
         assert!(self.lease_slots_per_shard_max <= LEASE_SLOTS_PER_SHARD_MAX);
         assert!(self.fresh_slots_per_shard_max <= FRESH_SLOTS_PER_SHARD_MAX);
+    }
+
+    pub fn cache_epoch_namespaces_max(&self) -> usize {
+        CACHE_EPOCH_NAMESPACES_DEFAULT
+    }
+
+    pub fn session_pin_sessions_max(&self) -> usize {
+        SESSION_PIN_SESSIONS_DEFAULT
     }
 }
 
@@ -655,6 +668,7 @@ impl ManifestShard {
 struct ObjectNode {
     key: ObjectKey,
     bytes: u64,
+    pin_count: u32,
     prev: u32,
     next: u32,
     occupied: bool,
@@ -669,6 +683,7 @@ impl ObjectNode {
                 secondary: ZERO_DIGEST,
             },
             bytes: 0,
+            pin_count: 0,
             prev: NONE_IDX,
             next: NONE_IDX,
             occupied: false,
@@ -817,14 +832,36 @@ impl ObjectShard {
         Some(self.nodes[idx as usize].bytes)
     }
 
+    pub fn pin(&mut self, key: &ObjectKey) -> bool {
+        let Some((_, idx)) = self.find_table_pos(key) else {
+            return false;
+        };
+        let node = &mut self.nodes[idx as usize];
+        node.pin_count = node.pin_count.saturating_add(1);
+        true
+    }
+
+    pub fn unpin(&mut self, key: &ObjectKey) -> bool {
+        let Some((_, idx)) = self.find_table_pos(key) else {
+            return false;
+        };
+        let node = &mut self.nodes[idx as usize];
+        node.pin_count = node.pin_count.saturating_sub(1);
+        true
+    }
+
     pub fn evict_one(&mut self) -> Option<EvictedObject> {
-        let victim = self.tail;
+        let mut cursor = self.tail;
+        while cursor != NONE_IDX && self.nodes[cursor as usize].pin_count > 0 {
+            cursor = self.nodes[cursor as usize].prev;
+        }
+        let victim = cursor;
         if victim == NONE_IDX {
             return None;
         }
         let key = self.nodes[victim as usize].key;
         let bytes = self.nodes[victim as usize].bytes;
-        let (table_pos, found_idx) = self.find_table_pos(&key).expect("lru tail in object table");
+        let (table_pos, found_idx) = self.find_table_pos(&key).expect("lru victim in object table");
         assert_eq!(found_idx, victim);
         self.table_remove_at(table_pos);
         self.unlink_lru(victim);
@@ -875,7 +912,12 @@ impl ObjectShard {
         while self.entries >= self.entries_max as u64 || (self.bytes.saturating_add(size_bytes) > target_budget && self.entries > 0) {
             match self.evict_one() {
                 Some(removed) => evicted.push(removed),
-                None => return Err(Refusal::Full),
+                None => {
+                    if self.entries >= self.entries_max as u64 {
+                        return Err(Refusal::Full);
+                    }
+                    break;
+                }
             }
         }
         let idx = if self.free_head != NONE_IDX {
@@ -890,6 +932,7 @@ impl ObjectShard {
         self.nodes[idx as usize] = ObjectNode {
             key,
             bytes: size_bytes,
+            pin_count: 0,
             prev: NONE_IDX,
             next: NONE_IDX,
             occupied: true,
@@ -1928,6 +1971,178 @@ pub fn shard_budget_bytes(total_max_bytes: u64) -> u64 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheEpochTable {
+    max_namespaces: usize,
+    counter: u64,
+    epochs: std::collections::BTreeMap<String, String>,
+}
+
+impl CacheEpochTable {
+    pub fn new(max_namespaces: usize) -> Self {
+        assert!(max_namespaces <= CACHE_EPOCH_NAMESPACES_MAX);
+        Self {
+            max_namespaces: max_namespaces.max(1),
+            counter: 1,
+            epochs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn make_epoch(&mut self, namespace: &str, seed_ns: u64) -> String {
+        let seq = self.counter;
+        self.counter = self.counter.saturating_add(1);
+        let mut hasher = crate::sha256::Sha256::new();
+        hasher.field("nr-cache-epoch-v1", namespace.as_bytes());
+        hasher.field("seq", &seq.to_le_bytes());
+        hasher.field("seed", &seed_ns.to_le_bytes());
+        let hex = hasher.finish().hex();
+        format!("ep-{seq:08x}-{}", &hex[..16])
+    }
+
+    pub fn get_or_create(&mut self, namespace: &str, seed_ns: u64) -> (String, bool) {
+        if let Some(existing) = self.epochs.get(namespace) {
+            return (existing.clone(), false);
+        }
+        if self.epochs.len() >= self.max_namespaces
+            && let Some(oldest) = self.epochs.keys().next().cloned()
+            && oldest != crate::batch::DEFAULT_NAMESPACE
+        {
+            self.epochs.remove(&oldest);
+        }
+        let fresh = self.make_epoch(namespace, seed_ns);
+        self.epochs.insert(namespace.to_string(), fresh.clone());
+        (fresh, true)
+    }
+
+    pub fn rotate(&mut self, namespace: &str, seed_ns: u64) -> (Option<String>, String) {
+        let previous = self.epochs.get(namespace).cloned();
+        let mut fresh = self.make_epoch(namespace, seed_ns);
+        if previous.as_deref() == Some(fresh.as_str()) {
+            fresh = self.make_epoch(namespace, seed_ns.wrapping_add(1));
+        }
+        self.epochs.insert(namespace.to_string(), fresh.clone());
+        (previous, fresh)
+    }
+
+    pub fn encode_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = format!("counter={}\n", self.counter);
+        for (ns, epoch) in &self.epochs {
+            let _ = writeln!(out, "{ns} {epoch}");
+        }
+        out
+    }
+
+    pub fn decode_text(text: &str, max_namespaces: usize) -> Self {
+        let mut table = Self::new(max_namespaces);
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("counter=") {
+                if let Ok(counter) = rest.trim().parse::<u64>() {
+                    table.counter = counter.max(1);
+                }
+                continue;
+            }
+            if let Some((ns, epoch)) = line.split_once(' ')
+                && crate::batch::is_valid_namespace(ns)
+                && !epoch.trim().is_empty()
+                && table.epochs.len() < table.max_namespaces
+            {
+                table.epochs.insert(ns.to_string(), epoch.trim().to_string());
+            }
+        }
+        table
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionPinEntry {
+    expires_at_ms: u64,
+    ttl_ms: u64,
+    pinned: std::collections::BTreeSet<Digest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionPinTable {
+    max_sessions: usize,
+    sessions: std::collections::BTreeMap<String, SessionPinEntry>,
+}
+
+impl SessionPinTable {
+    pub fn new(max_sessions: usize) -> Self {
+        assert!(max_sessions <= SESSION_PIN_SESSIONS_MAX);
+        Self {
+            max_sessions: max_sessions.max(1),
+            sessions: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn reap_expired(&mut self, now_ms: u64) -> Vec<Digest> {
+        let expired: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.expires_at_ms <= now_ms)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut unpinned = Vec::new();
+        for id in expired {
+            if let Some(entry) = self.sessions.remove(&id) {
+                unpinned.extend(entry.pinned);
+            }
+        }
+        unpinned
+    }
+
+    pub fn touch_or_create(&mut self, session_id: &str, now_ms: u64, ttl_ms: u64) -> (bool, u64, Vec<Digest>) {
+        let mut released = self.reap_expired(now_ms);
+        let bounded_ttl = ttl_ms.clamp(1_000, crate::batch::SESSION_PIN_TTL_MS_MAX);
+        let expires_at_ms = now_ms.saturating_add(bounded_ttl);
+        if let Some(entry) = self.sessions.get_mut(session_id) {
+            entry.expires_at_ms = expires_at_ms;
+            entry.ttl_ms = bounded_ttl;
+            return (false, bounded_ttl, released);
+        }
+        if self.sessions.len() >= self.max_sessions
+            && let Some(oldest_id) = self
+                .sessions
+                .iter()
+                .min_by_key(|(id, entry)| (entry.expires_at_ms, (*id).clone()))
+                .map(|(id, _)| id.clone())
+            && let Some(evicted) = self.sessions.remove(&oldest_id)
+        {
+            released.extend(evicted.pinned);
+        }
+        self.sessions.insert(
+            session_id.to_string(),
+            SessionPinEntry {
+                expires_at_ms,
+                ttl_ms: bounded_ttl,
+                pinned: std::collections::BTreeSet::new(),
+            },
+        );
+        (true, bounded_ttl, released)
+    }
+
+    pub fn pin_digest(&mut self, session_id: &str, digest: Digest) -> Option<bool> {
+        let entry = self.sessions.get_mut(session_id)?;
+        if entry.pinned.contains(&digest) {
+            return Some(false);
+        }
+        if entry.pinned.len() >= SESSION_PIN_DIGESTS_PER_SESSION_MAX {
+            return None;
+        }
+        entry.pinned.insert(digest);
+        Some(true)
+    }
+
+    pub fn clear_all(&mut self) -> Vec<Digest> {
+        let mut released = Vec::new();
+        for (_, entry) in std::mem::take(&mut self.sessions) {
+            released.extend(entry.pinned);
+        }
+        released
+    }
+}
+
 pub struct CasCore {
     config: CasConfig,
     manifests: Box<[ManifestShard]>,
@@ -1936,6 +2151,8 @@ pub struct CasCore {
     flights: Box<[FlightShard]>,
     leases: Box<[LeaseShard]>,
     fresh: Box<[FreshnessShard]>,
+    cache_epochs: CacheEpochTable,
+    session_pins: SessionPinTable,
     total_entries: u64,
     total_bytes: u64,
 }
@@ -1970,6 +2187,8 @@ impl CasCore {
             .map(|_| FreshnessShard::new(config.fresh_slots_per_shard_max))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let cache_epochs = CacheEpochTable::new(config.cache_epoch_namespaces_max());
+        let session_pins = SessionPinTable::new(config.session_pin_sessions_max());
         CasCore {
             config,
             manifests,
@@ -1978,6 +2197,8 @@ impl CasCore {
             flights,
             leases,
             fresh,
+            cache_epochs,
+            session_pins,
             total_entries: 0,
             total_bytes: 0,
         }
@@ -2001,6 +2222,18 @@ impl CasCore {
 
     pub fn config(&self) -> CasConfig {
         self.config
+    }
+
+    pub fn cache_epoch(&mut self, namespace: &str, seed_ns: u64) -> String {
+        self.cache_epochs.get_or_create(namespace, seed_ns).0
+    }
+
+    pub fn rotate_cache_epoch(&mut self, namespace: &str, seed_ns: u64) -> (Option<String>, String) {
+        self.cache_epochs.rotate(namespace, seed_ns)
+    }
+
+    pub fn session_pins_mut(&mut self) -> &mut SessionPinTable {
+        &mut self.session_pins
     }
 
     pub fn lookup_manifests_into(&self, pre_key: &Digest, out: &mut [Digest]) -> Option<(usize, bool)> {

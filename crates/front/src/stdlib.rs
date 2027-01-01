@@ -5250,7 +5250,7 @@ impl<'a> Lower<'a> {
         if !a1.is_none() {
             for &a in self.world.tys.args_of(a1) {
                 if self.world.tys.kind(a) == K::ConstInt {
-                    return Some(self.world.tys.a(a));
+                    return Some(self.world.tys.const_int_val(a) as u32);
                 }
             }
         }
@@ -5260,7 +5260,7 @@ impl<'a> Lower<'a> {
             if !a2.is_none() {
                 for &a in self.world.tys.args_of(a2) {
                     if self.world.tys.kind(a) == K::ConstInt {
-                        return Some(self.world.tys.a(a));
+                        return Some(self.world.tys.const_int_val(a) as u32);
                     }
                 }
             }

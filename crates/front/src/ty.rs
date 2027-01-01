@@ -93,7 +93,37 @@ pub enum K {
     Alias,
     ConstInt,
     ArrayConst,
+    ConstExpr,
 }
+
+pub const CONST_OP_ADD: u32 = 1;
+pub const CONST_OP_SUB: u32 = 2;
+pub const CONST_OP_MUL: u32 = 3;
+pub const CONST_OP_DIV: u32 = 4;
+pub const CONST_OP_REM: u32 = 5;
+pub const CONST_OP_SHL: u32 = 6;
+pub const CONST_OP_SHR: u32 = 7;
+pub const CONST_OP_BITAND: u32 = 8;
+pub const CONST_OP_BITOR: u32 = 9;
+pub const CONST_OP_BITXOR: u32 = 10;
+pub const CONST_OP_EQ: u32 = 11;
+pub const CONST_OP_NE: u32 = 12;
+pub const CONST_OP_LT: u32 = 13;
+pub const CONST_OP_LE: u32 = 14;
+pub const CONST_OP_GT: u32 = 15;
+pub const CONST_OP_GE: u32 = 16;
+pub const CONST_OP_AND: u32 = 17;
+pub const CONST_OP_OR: u32 = 18;
+pub const CONST_OP_MIN: u32 = 19;
+pub const CONST_OP_MAX: u32 = 20;
+pub const CONST_OP_DIV_CEIL: u32 = 21;
+pub const CONST_OP_NEG: u32 = 22;
+pub const CONST_OP_NOT: u32 = 23;
+pub const CONST_OP_BOOL_NOT: u32 = 24;
+pub const CONST_OP_IF: u32 = 25;
+pub const CONST_OP_CAST: u32 = 26;
+pub const CONST_OP_ASSOC: u32 = 27;
+pub const CONST_OP_ASSOC_NAME: u32 = 28;
 
 impl K {
     pub fn is_int(self) -> bool {
@@ -422,6 +452,8 @@ pub struct Tys {
     pub opaque_defs: FastSet<u32>,
     pub ext_closure_defs: FastSet<u32>,
     pub coroutine_defs: FastSet<u32>,
+    pub const_wide: Vec<u128>,
+    const_wide_map: nanorust_ir::FastMap<u128, u32>,
     scratch: Option<Box<ScratchTys>>,
 }
 
@@ -441,6 +473,8 @@ impl Clone for Tys {
             opaque_defs: self.opaque_defs.clone(),
             ext_closure_defs: self.ext_closure_defs.clone(),
             coroutine_defs: self.coroutine_defs.clone(),
+            const_wide: self.const_wide.clone(),
+            const_wide_map: self.const_wide_map.clone(),
             scratch: None,
         }
     }
@@ -470,6 +504,8 @@ impl Default for Tys {
             opaque_defs: FastSet::default(),
             ext_closure_defs: FastSet::default(),
             coroutine_defs: FastSet::default(),
+            const_wide: Vec::new(),
+            const_wide_map: nanorust_ir::FastMap::default(),
             scratch: None,
         };
         for kind in [
@@ -603,6 +639,13 @@ impl Tys {
                 }
                 K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => self.flags_of(Ty(a)),
                 K::ArrayConst => self.flags_of(Ty(a)) | self.flags_of(Ty(b)),
+                K::ConstExpr => {
+                    if matches!(a, CONST_OP_ASSOC | CONST_OP_ASSOC_NAME) {
+                        FLAG_ALIAS
+                    } else {
+                        0
+                    }
+                }
                 K::Dyn => FLAG_DYN,
                 _ => 0,
             };
@@ -793,9 +836,108 @@ impl Tys {
         self.intern(K::ConstInt, value, 0, &[])
     }
 
+    pub fn const_int_u128(&mut self, value: u128) -> Ty {
+        if value <= u128::from(u32::MAX) {
+            return self.intern(K::ConstInt, value as u32, 0, &[]);
+        }
+        let idx = match self.const_wide_map.entry(value) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let idx = self.const_wide.len() as u32;
+                self.const_wide.push(value);
+                *e.insert(idx)
+            }
+        };
+        self.intern(K::ConstInt, idx, 1, &[])
+    }
+
+    #[inline]
+    pub fn const_int_val(&self, ty: Ty) -> u128 {
+        assert_eq!(self.kind(ty), K::ConstInt, "expected ConstInt");
+        if self.b(ty) == 0 {
+            u128::from(self.a(ty))
+        } else {
+            self.const_wide[self.a(ty) as usize]
+        }
+    }
+
+    #[inline]
+    pub fn const_int_usize(&self, ty: Ty) -> Option<u32> {
+        (self.kind(ty) == K::ConstInt)
+            .then(|| u32::try_from(self.const_int_val(ty)).ok())
+            .flatten()
+    }
+
+    pub fn const_expr(&mut self, op: u32, extra: u32, args: &[Ty]) -> Ty {
+        if op == CONST_OP_IF && args.len() == 3 && self.kind(args[0]) == K::ConstInt {
+            return if self.const_int_val(args[0]) != 0 { args[1] } else { args[2] };
+        }
+        if !matches!(op, CONST_OP_ASSOC | CONST_OP_ASSOC_NAME) && args.iter().all(|&a| self.kind(a) == K::ConstInt) {
+            let folded = match (op, args) {
+                (CONST_OP_ADD, &[l, r]) => Some(self.const_int_val(l).wrapping_add(self.const_int_val(r))),
+                (CONST_OP_SUB, &[l, r]) => Some(self.const_int_val(l).wrapping_sub(self.const_int_val(r))),
+                (CONST_OP_MUL, &[l, r]) => Some(self.const_int_val(l).wrapping_mul(self.const_int_val(r))),
+                (CONST_OP_DIV, &[l, r]) => {
+                    let rv = self.const_int_val(r);
+                    (rv != 0).then(|| self.const_int_val(l) / rv)
+                }
+                (CONST_OP_REM, &[l, r]) => {
+                    let rv = self.const_int_val(r);
+                    (rv != 0).then(|| self.const_int_val(l) % rv)
+                }
+                (CONST_OP_SHL, &[l, r]) => Some(self.const_int_val(l).wrapping_shl(self.const_int_val(r) as u32)),
+                (CONST_OP_SHR, &[l, r]) => Some(self.const_int_val(l).wrapping_shr(self.const_int_val(r) as u32)),
+                (CONST_OP_BITAND, &[l, r]) => Some(self.const_int_val(l) & self.const_int_val(r)),
+                (CONST_OP_BITOR, &[l, r]) => Some(self.const_int_val(l) | self.const_int_val(r)),
+                (CONST_OP_BITXOR, &[l, r]) => Some(self.const_int_val(l) ^ self.const_int_val(r)),
+                (CONST_OP_EQ, &[l, r]) => Some(u128::from(self.const_int_val(l) == self.const_int_val(r))),
+                (CONST_OP_NE, &[l, r]) => Some(u128::from(self.const_int_val(l) != self.const_int_val(r))),
+                (CONST_OP_LT, &[l, r]) => Some(u128::from(self.const_int_val(l) < self.const_int_val(r))),
+                (CONST_OP_LE, &[l, r]) => Some(u128::from(self.const_int_val(l) <= self.const_int_val(r))),
+                (CONST_OP_GT, &[l, r]) => Some(u128::from(self.const_int_val(l) > self.const_int_val(r))),
+                (CONST_OP_GE, &[l, r]) => Some(u128::from(self.const_int_val(l) >= self.const_int_val(r))),
+                (CONST_OP_AND, &[l, r]) => Some(u128::from(self.const_int_val(l) != 0 && self.const_int_val(r) != 0)),
+                (CONST_OP_OR, &[l, r]) => Some(u128::from(self.const_int_val(l) != 0 || self.const_int_val(r) != 0)),
+                (CONST_OP_MIN, &[l, r]) => Some(self.const_int_val(l).min(self.const_int_val(r))),
+                (CONST_OP_MAX, &[l, r]) => Some(self.const_int_val(l).max(self.const_int_val(r))),
+                (CONST_OP_DIV_CEIL, &[l, r]) => {
+                    let rv = self.const_int_val(r);
+                    (rv != 0).then(|| self.const_int_val(l).div_ceil(rv))
+                }
+                (CONST_OP_NEG, &[v]) => Some(self.const_int_val(v).wrapping_neg()),
+                (CONST_OP_NOT, &[v]) => Some(!self.const_int_val(v)),
+                (CONST_OP_BOOL_NOT, &[v]) => Some(u128::from(self.const_int_val(v) == 0)),
+                (CONST_OP_CAST, &[v]) => {
+                    let raw = self.const_int_val(v);
+                    let casted = match extra as u8 {
+                        x if x == K::Bool as u8 => u128::from(raw != 0),
+                        x if x == K::Char as u8 => u128::from(raw as u32),
+                        x if x == K::U8 as u8 => u128::from(raw as u8),
+                        x if x == K::U16 as u8 => u128::from(raw as u16),
+                        x if x == K::U32 as u8 => u128::from(raw as u32),
+                        x if x == K::U64 as u8 || x == K::Usize as u8 => u128::from(raw as u64),
+                        x if x == K::U128 as u8 => raw,
+                        x if x == K::I8 as u8 => (raw as i8) as i128 as u128,
+                        x if x == K::I16 as u8 => (raw as i16) as i128 as u128,
+                        x if x == K::I32 as u8 => (raw as i32) as i128 as u128,
+                        x if x == K::I64 as u8 || x == K::Isize as u8 => (raw as i64) as i128 as u128,
+                        x if x == K::I128 as u8 => raw,
+                        _ => raw,
+                    };
+                    Some(casted)
+                }
+                _ => None,
+            };
+            if let Some(val) = folded {
+                return self.const_int_u128(val);
+            }
+        }
+        self.intern(K::ConstExpr, op, extra, args)
+    }
+
     pub fn array_const(&mut self, elem: Ty, len_ty: Ty) -> Ty {
-        if self.kind(len_ty) == K::ConstInt {
-            return self.array(elem, self.a(len_ty));
+        if let Some(n) = self.const_int_usize(len_ty) {
+            return self.array(elem, n);
         }
         self.intern(K::ArrayConst, elem.0, len_ty.0, &[])
     }
@@ -905,6 +1047,37 @@ impl Tys {
                     return ty;
                 }
                 self.array_const(inner, len)
+            }
+            K::ConstExpr => {
+                let count = self.args_of(ty).len();
+                let (a, b) = (self.a(ty), self.b(ty));
+                if count <= 8 {
+                    let mut buf = [Ty::NONE; 8];
+                    let mut changed = false;
+                    for (index, slot) in buf.iter_mut().enumerate().take(count) {
+                        let arg = self.arg(ty, index);
+                        let sub = self.subst(arg, args);
+                        changed |= sub != arg;
+                        *slot = sub;
+                    }
+                    if !changed {
+                        return ty;
+                    }
+                    self.const_expr(a, b, &buf[..count])
+                } else {
+                    let mut out = Vec::with_capacity(count);
+                    let mut changed = false;
+                    for index in 0..count {
+                        let arg = self.arg(ty, index);
+                        let sub = self.subst(arg, args);
+                        changed |= sub != arg;
+                        out.push(sub);
+                    }
+                    if !changed {
+                        return ty;
+                    }
+                    self.const_expr(a, b, &out)
+                }
             }
             K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => {
                 let count = self.args_of(ty).len();

@@ -679,7 +679,23 @@ impl World {
                 h
             }
             K::Param => fp_mix(fp_mix(FP_SEED, 19), self.tys.a(ty) as u64),
-            K::ConstInt => fp_mix(fp_mix(FP_SEED, 25), self.tys.a(ty) as u64),
+            K::ConstInt => fp_mix128(fp_mix(FP_SEED, 25), self.tys.const_int_val(ty)),
+            K::ConstExpr => {
+                let op = self.tys.a(ty);
+                let b = self.tys.b(ty);
+                let args = self.tys.args_of(ty);
+                let mut h = fp_mix(fp_mix(fp_mix(FP_SEED, 26), op as u64), args.len() as u64);
+                if op == crate::ty::CONST_OP_ASSOC {
+                    let def_hash = *self.def_hash.get(&b)?;
+                    h = fp_mix128(h, def_hash);
+                } else {
+                    h = fp_mix(h, b as u64);
+                }
+                for &arg in args {
+                    h = fp_mix(h, self.ty_fp_rec(arg, depth + 1)?);
+                }
+                h
+            }
             K::Dyn => fp_mix(FP_SEED, 20),
             K::Alias => {
                 let def_hash = *self.def_hash.get(&self.tys.a(ty))?;
@@ -1717,8 +1733,7 @@ impl World {
         let rec = self.ext.recs[rec_id as usize];
         let ck = rec.u8(S::ConstKind, id as usize);
         if ck == schema::Const::Leaf as u8 {
-            let v = u32::try_from(rec.u128(S::ConstValue, id as usize)).ok()?;
-            return Some(self.tys.const_int(v));
+            return Some(self.tys.const_int_u128(rec.u128(S::ConstValue, id as usize)));
         }
         if ck == schema::Const::Param as u8 {
             let idx = rec.u32(S::ConstA, id as usize);
@@ -1727,24 +1742,18 @@ impl World {
         if ck == schema::Const::Unevaluated as u8 {
             let cdef_row = rec.u32(S::ConstA, id as usize);
             if let Some(cdef) = self.def_for_rec_def(rec_id, cdef_row) {
-                if let Some(crate::world::ConstVal::Int(n)) = self.const_values.get(&cdef).cloned().or_else(|| self.ext_const_val(cdef))
-                    && let Ok(v) = u32::try_from(n)
-                {
-                    return Some(self.tys.const_int(v));
+                if let Some(crate::world::ConstVal::Int(n)) = self.const_values.get(&cdef).cloned().or_else(|| self.ext_const_val(cdef)) {
+                    return Some(self.tys.const_int_u128(n));
                 }
                 if let Some((mrec_id, mc_row)) = self.ext_const_mir(cdef) {
                     let mrec = self.ext.recs[mrec_id as usize];
-                    if mrec.u8(S::McKind, mc_row as usize) == schema::MC_INT
-                        && let Ok(v) = u32::try_from(mrec.u128(S::McValue, mc_row as usize))
-                    {
-                        return Some(self.tys.const_int(v));
+                    if mrec.u8(S::McKind, mc_row as usize) == schema::MC_INT {
+                        return Some(self.tys.const_int_u128(mrec.u128(S::McValue, mc_row as usize)));
                     }
                 }
             }
-            if let Some(n) = self.eval_rec_anon_const(rec_id, cdef_row, 0)
-                && let Ok(v) = u32::try_from(n)
-            {
-                return Some(self.tys.const_int(v));
+            if let Some(n) = self.eval_rec_anon_const(rec_id, cdef_row, 0) {
+                return Some(self.tys.const_int_u128(n));
             }
             let mut path = String::new();
             rec.def_path(cdef_row, &mut path);
@@ -1802,7 +1811,7 @@ impl World {
             schema::MC_INT => Some(rec.u128(S::McValue, row)),
             schema::MC_TY => {
                 let cty = self.rec_const(rec_id, rec.u32(S::McA, row))?;
-                (self.tys.kind(cty) == K::ConstInt).then(|| self.tys.a(cty) as u128)
+                (self.tys.kind(cty) == K::ConstInt).then(|| self.tys.const_int_val(cty))
             }
             schema::MC_UNEVALUATED => {
                 let def_row = rec.u32(S::McA, row);
@@ -1966,11 +1975,7 @@ impl World {
             schema::Ty::Array => {
                 let inner = self.rec_ty(rec_id, a)?;
                 let cty = self.rec_const(rec_id, b)?;
-                if self.tys.kind(cty) == K::ConstInt {
-                    self.tys.array(inner, self.tys.a(cty))
-                } else {
-                    self.tys.array_const(inner, cty)
-                }
+                self.tys.array_const(inner, cty)
             }
             schema::Ty::Adt => {
                 let def = self.def_for_rec_def(rec_id, a)?;
@@ -2157,6 +2162,23 @@ impl World {
                     return ty;
                 }
                 self.tys.array_const(inner, len)
+            }
+            K::ConstExpr => {
+                let old_args = self.tys.args_of(ty).to_vec();
+                let mut new_args = Vec::with_capacity(old_args.len());
+                let mut changed = false;
+                for a in old_args {
+                    let na = self.subst_ty(a, args);
+                    if na != a {
+                        changed = true;
+                    }
+                    new_args.push(na);
+                }
+                if !changed {
+                    return ty;
+                }
+                let (a, b) = (self.tys.a(ty), self.tys.b(ty));
+                self.tys.const_expr(a, b, &new_args)
             }
             K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure | K::Alias => {
                 let old_args = self.tys.args_of(ty).to_vec();
@@ -3388,11 +3410,45 @@ impl World {
                 Some(self.tys.param(idx))
             }
             b'k' => {
-                let val = cur.read_u32()?;
+                let val = cur.read_u128()?;
                 if !cur.eat(b';') {
                     return None;
                 }
-                Some(self.tys.const_int(val))
+                Some(self.tys.const_int_u128(val))
+            }
+            b'Z' | b'Y' | b'W' => {
+                let tag = cur.bytes[cur.pos - 1];
+                let (op, extra) = if tag == b'Y' {
+                    (crate::ty::CONST_OP_ASSOC, self.decode_nrx_def_ref(rec_id, cur)?)
+                } else if tag == b'W' {
+                    let s = cur.read_len_str()?;
+                    (crate::ty::CONST_OP_ASSOC_NAME, self.syms.intern(s))
+                } else {
+                    let op = cur.read_u32()?;
+                    if !cur.eat(b':') {
+                        return None;
+                    }
+                    let extra = cur.read_u32()?;
+                    (op, extra)
+                };
+                if !cur.eat(b'(') {
+                    return None;
+                }
+                let n = cur.read_u32()? as usize;
+                if !cur.eat(b':') {
+                    return None;
+                }
+                let mut args = Vec::with_capacity(n);
+                for i in 0..n {
+                    if i > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    args.push(self.decode_nrx_ty(rec_id, cur, depth + 1)?);
+                }
+                if !cur.eat(b')') {
+                    return None;
+                }
+                Some(self.tys.const_expr(op, extra, &args))
             }
             b'x' => {
                 let def = self.decode_nrx_def_ref(rec_id, cur)?;
@@ -4404,6 +4460,29 @@ impl World {
                 }
                 self.tys.array_const(inner, len)
             }
+            K::ConstExpr => {
+                let (op, extra) = (self.tys.a(ty), self.tys.b(ty));
+                let orig = self.tys.args_small(ty);
+                let mut norm_args = Vec::with_capacity(orig.len());
+                let mut changed = false;
+                for &arg in orig.iter() {
+                    let na = self.normalize_deep_inner(arg, depth + 1);
+                    changed |= na != arg;
+                    norm_args.push(na);
+                }
+                if matches!(op, crate::ty::CONST_OP_ASSOC | crate::ty::CONST_OP_ASSOC_NAME)
+                    && let Some(&recv) = norm_args.first()
+                    && self.tys.kind(recv) != K::Param
+                    && let Some(folded) = self.normalize_assoc_const(op, extra, recv)
+                    && folded != ty
+                {
+                    return self.normalize_deep_inner(folded, depth + 1);
+                }
+                if !changed {
+                    return ty;
+                }
+                self.tys.const_expr(op, extra, &norm_args)
+            }
             K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Closure | K::Alias => {
                 let (a, b) = (self.tys.a(ty), self.tys.b(ty));
                 let orig = self.tys.args_small(ty);
@@ -4455,6 +4534,111 @@ impl World {
             }
             _ => ty,
         }
+    }
+
+    fn const_val_to_ty(&mut self, val: &crate::world::ConstVal) -> Option<Ty> {
+        match val {
+            crate::world::ConstVal::Int(v) => Some(self.tys.const_int_u128(*v)),
+            crate::world::ConstVal::Bool(b) => Some(self.tys.const_int(u32::from(*b))),
+            crate::world::ConstVal::Char(c) => Some(self.tys.const_int(*c)),
+            _ => None,
+        }
+    }
+
+    fn normalize_assoc_const(&mut self, op: u32, extra: u32, recv: Ty) -> Option<Ty> {
+        let (trait_filter, sym) = if op == crate::ty::CONST_OP_ASSOC {
+            if (extra as usize) >= self.def_kind.len() {
+                return None;
+            }
+            let parent = self.def_parent[extra as usize];
+            let sym = self.def_name[extra as usize];
+            let tf = (parent != NONE && self.kind(parent) == DefKind::Trait).then_some(parent);
+            if tf.is_none() {
+                if let Some(val) = self.const_values.get(&extra).cloned().or_else(|| self.ext_const_val(extra))
+                    && let Some(ty) = self.const_val_to_ty(&val)
+                {
+                    return Some(ty);
+                }
+                if let Some(&expr_ty) = self.const_exprs.get(&extra) {
+                    if parent != NONE
+                        && let Some(&imp_self) = self.impl_self.get(&parent)
+                    {
+                        if imp_self == recv {
+                            return Some(expr_ty);
+                        }
+                        let mut binds = Vec::new();
+                        if self.match_ty(imp_self, recv, &mut binds) {
+                            return Some(self.subst_ty(expr_ty, &binds));
+                        }
+                    }
+                    if !self.tys.has_param(expr_ty) {
+                        return Some(expr_ty);
+                    }
+                }
+            }
+            (tf, sym)
+        } else {
+            (None, extra)
+        };
+        if trait_filter.is_none()
+            && let Some((_, val)) = crate::collect::prim_assoc_const(self.tys.kind(recv), self.syms.str(sym))
+            && let Some(ty) = self.const_val_to_ty(&val)
+        {
+            return Some(ty);
+        }
+        let mut impls: Vec<u32> = if let Some(td) = trait_filter {
+            self.trait_impls.get(&td).cloned().unwrap_or_default()
+        } else {
+            let mut list = Vec::new();
+            if self.tys.kind(recv) == K::Adt
+                && let Some(inh) = self.inherent.get(&self.tys.a(recv))
+            {
+                list.extend_from_slice(inh);
+            }
+            let mut rest: Vec<u32> = self.impl_self.keys().copied().collect();
+            rest.sort_unstable();
+            list.extend(rest);
+            list
+        };
+        impls.sort_unstable();
+        impls.dedup();
+        for imp in impls {
+            let Some(&item) = self.impl_items.get(&(imp, sym)) else {
+                continue;
+            };
+            if self.kind(item) != DefKind::AssocConst {
+                continue;
+            }
+            let Some(&imp_self) = self.impl_self.get(&imp) else {
+                continue;
+            };
+            let mut binds = Vec::new();
+            if imp_self != recv && !self.match_ty(imp_self, recv, &mut binds) {
+                continue;
+            }
+            if !self.tys.has_param(imp_self)
+                && let Some(val) = self.const_values.get(&item).cloned().or_else(|| self.ext_const_val(item))
+                && let Some(ty) = self.const_val_to_ty(&val)
+            {
+                return Some(ty);
+            }
+            if let Some(&expr_ty) = self.const_exprs.get(&item) {
+                return Some(self.subst_ty(expr_ty, &binds));
+            }
+        }
+        if op == crate::ty::CONST_OP_ASSOC {
+            if let Some(val) = self.const_values.get(&extra).cloned().or_else(|| self.ext_const_val(extra))
+                && let Some(ty) = self.const_val_to_ty(&val)
+            {
+                return Some(ty);
+            }
+            if let Some(&expr_ty) = self.const_exprs.get(&extra)
+                && !self.tys.has_param(expr_ty)
+            {
+                return Some(expr_ty);
+            }
+        }
+        None
     }
 
     pub fn index_output(&mut self, base: Ty, index: Ty) -> Option<Ty> {
@@ -5389,6 +5573,24 @@ impl World {
         if kind != self.tys.kind(concrete) {
             return false;
         }
+        if kind == K::ConstInt {
+            return self.tys.const_int_val(pattern) == self.tys.const_int_val(concrete);
+        }
+        if kind == K::ConstExpr {
+            if self.tys.a(pattern) != self.tys.a(concrete) || self.tys.b(pattern) != self.tys.b(concrete) {
+                return false;
+            }
+            let count = self.tys.args_of(pattern).len();
+            if count != self.tys.args_of(concrete).len() {
+                return false;
+            }
+            for i in 0..count {
+                if !self.match_ty(self.tys.arg(pattern, i), self.tys.arg(concrete, i), binds) {
+                    return false;
+                }
+            }
+            return true;
+        }
         if self.tys.a(pattern) != self.tys.a(concrete)
             && !matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array)
             && !(kind == K::Adt && self.ext_defs_same_path(self.tys.a(pattern), self.tys.a(concrete)))
@@ -6051,7 +6253,18 @@ impl World {
         if kind0.is_scalar_prim()
             || matches!(
                 kind0,
-                K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::FnDef | K::FnPtr | K::Str | K::Slice | K::Never | K::Region | K::ConstInt
+                K::Ref
+                    | K::RefMut
+                    | K::Ptr
+                    | K::PtrMut
+                    | K::FnDef
+                    | K::FnPtr
+                    | K::Str
+                    | K::Slice
+                    | K::Never
+                    | K::Region
+                    | K::ConstInt
+                    | K::ConstExpr
             )
         {
             return Some(false);
@@ -6247,6 +6460,19 @@ impl<'a> NrxDec<'a> {
                 break;
             }
             val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+            self.pos += 1;
+        }
+        (self.pos > start).then_some(val)
+    }
+
+    fn read_u128(&mut self) -> Option<u128> {
+        let start = self.pos;
+        let mut val = 0u128;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            val = val.checked_mul(10)?.checked_add((b - b'0') as u128)?;
             self.pos += 1;
         }
         (self.pos > start).then_some(val)

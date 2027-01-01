@@ -3979,11 +3979,11 @@ impl<'a> Lower<'a> {
                     let len = match self.world.tys.kind(pointee) {
                         K::Array => u128::from(self.world.tys.b(pointee)),
                         K::ArrayConst => {
-                            let len_ty = Ty(self.world.tys.b(pointee));
+                            let len_ty = self.world.normalize_deep(Ty(self.world.tys.b(pointee)));
                             if self.world.tys.kind(len_ty) != K::ConstInt {
                                 return unsupported("unsize coercion source", expr);
                             }
-                            u128::from(self.world.tys.a(len_ty))
+                            self.world.tys.const_int_val(len_ty)
                         }
                         _ => return unsupported("unsize coercion source", expr),
                     };
@@ -3992,12 +3992,19 @@ impl<'a> Lower<'a> {
                     return Ok(V::Pair(ptr, len));
                 }
                 let pointee = self.world.tys.inner(ty);
-                if self.world.tys.kind(pointee) != K::Array {
-                    return unsupported("unsize coercion source", expr);
-                }
-                let len = self.world.tys.b(pointee);
+                let len = match self.world.tys.kind(pointee) {
+                    K::Array => u128::from(self.world.tys.b(pointee)),
+                    K::ArrayConst => {
+                        let len_ty = self.world.normalize_deep(Ty(self.world.tys.b(pointee)));
+                        if self.world.tys.kind(len_ty) != K::ConstInt {
+                            return unsupported("unsize coercion source", expr);
+                        }
+                        self.world.tys.const_int_val(len_ty)
+                    }
+                    _ => return unsupported("unsize coercion source", expr),
+                };
                 let ptr = self.scalar(value, ty)?;
-                let len = self.b.iconst(Type::I64, len as u128);
+                let len = self.b.iconst(Type::I64, len);
                 Ok(V::Pair(ptr, len))
             }
             Coerce::UnsizeDyn(target_ty) => {
@@ -4952,6 +4959,10 @@ impl<'a> Lower<'a> {
                         } else if let Some(val) = self
                             .try_eval_generic_assoc_const(resolved_def, cargs, 0)
                             .or_else(|| self.try_eval_same_file_const(resolved_def))
+                            .or_else(|| {
+                                self.items
+                                    .and_then(|items| crate::collect::eval_const_def_with_expected(self.world, items, resolved_def, ty))
+                            })
                         {
                             self.const_val(&val, ty, expr)
                         } else if let Some(val) = self.try_lower_promoted_fn_const(resolved_def, cargs, ty, expr)? {
@@ -4971,13 +4982,15 @@ impl<'a> Lower<'a> {
                     _ => unsupported("path value kind (constants need const eval)", expr),
                 },
                 Res::ConstParam(index) => {
-                    let c = *self.subst.get(index as usize).unwrap_or(&Ty::NONE);
+                    let c = self.world.normalize_deep(*self.subst.get(index as usize).unwrap_or(&Ty::NONE));
                     if self.world.tys.kind(c) != K::ConstInt {
                         return unsupported("const generic value not concrete", expr);
                     }
-                    let v = self.world.tys.a(c) as u128;
+                    let v = self.world.tys.const_int_val(c);
                     if ty == Tys::BOOL {
                         Ok(V::Scalar(self.b.iconst(Type::I8, v & 1)))
+                    } else if ty == Tys::CHAR {
+                        self.const_val(&ConstVal::Char(v as u32), ty, expr)
                     } else {
                         self.const_val(&ConstVal::Int(v), ty, expr)
                     }
@@ -6480,9 +6493,9 @@ impl<'a> Lower<'a> {
                     Some(ConstVal::Struct(def, Vec::new()))
                 }
                 Res::ConstParam(index) => {
-                    let c = *self.subst.get(index as usize).unwrap_or(&Ty::NONE);
+                    let c = self.world.normalize_deep(*self.subst.get(index as usize).unwrap_or(&Ty::NONE));
                     if self.world.tys.kind(c) == K::ConstInt {
-                        Some(ConstVal::Int(self.world.tys.a(c) as u128))
+                        Some(ConstVal::Int(self.world.tys.const_int_val(c)))
                     } else {
                         None
                     }
@@ -7771,7 +7784,12 @@ impl<'a> Lower<'a> {
             init: Some(DataInit::Zeros(size)),
         });
         self.ctx.statics.insert(def, id);
-        let init = match self.world.const_values.get(&def).cloned() {
+        let ty = self.world.normalize_deep(ty);
+        let const_val = self.world.const_values.get(&def).cloned().or_else(|| {
+            self.items
+                .and_then(|items| crate::collect::eval_const_def_with_expected(self.world, items, def, ty))
+        });
+        let init = match const_val {
             Some(ConstVal::Int(0)) | Some(ConstVal::Bool(false)) | Some(ConstVal::Char(0)) | Some(ConstVal::Uninit) => {
                 DataInit::Zeros(size)
             }
@@ -14446,6 +14464,19 @@ impl<'a> Lower<'a> {
         } else {
             self.subst.clone()
         };
+        if let Some(&expr_ty) = self.world.const_exprs.get(&cdef) {
+            let sub = self.world.subst_ty(expr_ty, &subst_args);
+            let folded = self.world.normalize_deep(sub);
+            if self.world.tys.kind(folded) == K::ConstInt {
+                let v = self.world.tys.const_int_val(folded);
+                let cty = self.world.def_ty[cdef as usize];
+                return Some(match self.world.tys.kind(cty) {
+                    K::Bool => ConstVal::Bool(v != 0),
+                    K::Char => ConstVal::Char(v as u32),
+                    _ => ConstVal::Int(v),
+                });
+            }
+        }
         if let Some(items) = self.items
             && subst_args.iter().any(|&arg| self.world.tys.kind(arg) == K::ConstInt)
             && let Some(value) = crate::collect::eval_const_instance(self.world, items, cdef, &subst_args)

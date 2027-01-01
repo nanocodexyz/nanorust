@@ -748,9 +748,9 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
         K::FloatVar => Layout::scalar(Scalar::int(Prim::F64, false)),
         K::ArrayConst => {
             let elem = world.tys.inner(ty);
-            let len_ty = Ty(world.tys.b(ty));
+            let len_ty = world.normalize_deep(Ty(world.tys.b(ty)));
             if world.tys.kind(len_ty) == K::ConstInt {
-                let len = world.tys.a(len_ty) as u64;
+                let len = world.tys.const_int_val(len_ty) as u64;
                 let elem_id = layout(world, elem)?;
                 let elem_lay = world.layouts[elem_id as usize].clone();
                 let size = elem_lay

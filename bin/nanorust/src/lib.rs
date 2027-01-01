@@ -1,6 +1,7 @@
 pub mod batch;
 pub mod cas_core;
 pub mod compare;
+pub mod delta;
 pub mod flight;
 pub mod journal;
 pub mod json;
@@ -14,3 +15,4 @@ pub mod retain;
 pub mod roots;
 pub mod sha256;
 pub mod shard;
+pub mod thin_stub;

@@ -205,6 +205,20 @@ pub fn peek_blob_uncompressed_len(path: &Path) -> io::Result<u64> {
     }
 }
 
+pub fn hash_file_parallel_pread(path: &Path, max_threads: usize) -> io::Result<(Digest, u64)> {
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let digest = nanorust::delta::hash_file_parallel_pread(&file, len, max_threads)?;
+    Ok((digest, len))
+}
+
+pub fn hash_file_striped_parallel_pread(path: &Path, stripe_bytes: u64, max_threads: usize) -> io::Result<(Digest, Vec<Digest>, u64)> {
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let (root, leaves) = nanorust::delta::hash_file_striped_parallel_pread(&file, len, stripe_bytes, max_threads)?;
+    Ok((root, leaves, len))
+}
+
 pub fn hash_blob_file(path: &Path) -> io::Result<(Digest, u64)> {
     let mut file = fs::File::open(path)?;
     if file_starts_with_lz4(&mut file)? {
@@ -213,7 +227,13 @@ pub fn hash_blob_file(path: &Path) -> io::Result<(Digest, u64)> {
         let decoded = nanorust::lz4::decompress_frame(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
         Ok((nanorust::sha256::digest(&decoded), decoded.len() as u64))
     } else {
-        hash_reader(file)
+        let len = file.metadata()?.len();
+        if len >= 2 * 1024 * 1024 {
+            let digest = nanorust::delta::hash_file_parallel_pread(&file, len, nanorust::delta::DEFAULT_MAX_THREADS)?;
+            Ok((digest, len))
+        } else {
+            hash_reader(file)
+        }
     }
 }
 
@@ -442,6 +462,166 @@ impl Store {
         write_immutable_atomic(&destination, &encoded, 0o444)?;
         self.note_stored_bytes(encoded.len() as u64);
         Ok(digest)
+    }
+
+    pub fn hardlink_blob_readonly(&self, digest: &Digest, destination: &Path) -> io::Result<bool> {
+        let source = self.layout.blob(digest);
+        let mut file = fs::File::open(&source)?;
+        if file_starts_with_lz4(&mut file)? {
+            return Ok(false);
+        }
+        drop(file);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::hard_link(&source, destination) {
+            Ok(()) => Ok(true),
+            Err(err) if hard_link_unsupported(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn write_pointer_stub(&self, path: &Path, stub: &nanorust::thin_stub::PointerStub) -> Result<(), StoreError> {
+        let mode = if stub.is_executable { 0o755 } else { 0o644 };
+        write_atomic(path, &stub.encode(), mode)
+    }
+
+    pub fn write_exec_stub(&self, path: &Path, stub: &nanorust::thin_stub::ExecStub) -> Result<(), StoreError> {
+        let encoded = stub
+            .encode()
+            .map_err(|err| StoreError::Io(path.to_path_buf(), io::Error::new(io::ErrorKind::InvalidInput, err.to_string())))?;
+        write_atomic(path, &encoded, 0o755)
+    }
+
+    pub fn materialize_blob_preserving_mtime(
+        &self,
+        digest: &Digest,
+        expected_size: u64,
+        destination: &Path,
+        is_executable: bool,
+        mtime: Option<SystemTime>,
+    ) -> io::Result<u64> {
+        let source_path = self.layout.blob(digest);
+        let mut source = fs::File::open(&source_path)?;
+        let mode = if is_executable { 0o755 } else { 0o644 };
+        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+        let (temporary, mut dst_file) = create_temp_file(parent, "hydrate", mode)?;
+        let result = (|| -> io::Result<u64> {
+            let len = if file_starts_with_lz4(&mut source)? {
+                let mut frame = Vec::new();
+                source.read_to_end(&mut frame)?;
+                let decoded =
+                    nanorust::lz4::decompress_frame(&frame).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+                if decoded.len() as u64 != expected_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("blob size mismatch: expected {expected_size}, got {}", decoded.len()),
+                    ));
+                }
+                let actual = nanorust::sha256::digest(&decoded);
+                if actual != *digest {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("blob digest mismatch: expected {digest}, got {actual}"),
+                    ));
+                }
+                dst_file.write_all(&decoded)?;
+                decoded.len() as u64
+            } else {
+                let meta = source.metadata()?;
+                if meta.len() != expected_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("blob size mismatch: expected {expected_size}, got {}", meta.len()),
+                    ));
+                }
+                let actual = nanorust::delta::hash_file_parallel_pread(&source, meta.len(), nanorust::delta::DEFAULT_MAX_THREADS)?;
+                if actual != *digest {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("blob digest mismatch: expected {digest}, got {actual}"),
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                let copied = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if try_reflink(&source, meta.dev(), &dst_file) {
+                        meta.len()
+                    } else {
+                        use std::io::Seek as _;
+                        source.seek(io::SeekFrom::Start(0))?;
+                        io::copy(&mut source, &mut dst_file)?
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let copied = {
+                    use std::io::Seek as _;
+                    source.seek(io::SeekFrom::Start(0))?;
+                    io::copy(&mut source, &mut dst_file)?
+                };
+                copied
+            };
+            dst_file.set_permissions(fs::Permissions::from_mode(mode))?;
+            if let Some(orig_mtime) = mtime {
+                let times = fs::FileTimes::new().set_modified(orig_mtime);
+                dst_file.set_times(times)?;
+            }
+            drop(dst_file);
+            fs::rename(&temporary, destination)?;
+            Ok(len)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+
+    pub fn hydrate_stub(&self, path: &Path, remote: Option<&crate::http::Mirror>) -> io::Result<bool> {
+        let Some(info) = nanorust::thin_stub::inspect_path(path)? else {
+            return Ok(false);
+        };
+        if !self.has_blob(&info.digest)
+            && let Some(mirror) = remote
+        {
+            let fetched = mirror
+                .fetch_any(self, &nanorust::remote::Object::Blob(info.digest))
+                .map_err(io::Error::other)?;
+            if !fetched {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("stub blob {} not found in local or remote store", info.digest),
+                ));
+            }
+        }
+        let orig_mtime = fs::metadata(path).ok().and_then(|meta| meta.modified().ok());
+        self.materialize_blob_preserving_mtime(&info.digest, info.size_bytes, path, info.is_executable, orig_mtime)?;
+        Ok(true)
+    }
+
+    pub fn hydrate_exec_for_run(&self, target_path: &Path, remote: Option<&crate::http::Mirror>) -> io::Result<PathBuf> {
+        let Some(info) = nanorust::thin_stub::inspect_path(target_path)? else {
+            return Ok(target_path.to_path_buf());
+        };
+        match self.hydrate_stub(target_path, remote) {
+            Ok(_) => Ok(target_path.to_path_buf()),
+            Err(err) if matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem) => {
+                let staged = self.layout.tmp().join(temporary_name("exec-hydrate"));
+                self.materialize_blob_preserving_mtime(&info.digest, info.size_bytes, &staged, true, None)?;
+                Ok(staged)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn hydrate_path_recursive(&self, root: &Path, remote: Option<&crate::http::Mirror>) -> io::Result<usize> {
+        let stubs = nanorust::thin_stub::collect_stubs_recursive(root)?;
+        let mut count = 0usize;
+        for (path, _) in stubs {
+            if self.hydrate_stub(&path, remote)? {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 }
 

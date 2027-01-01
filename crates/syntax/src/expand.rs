@@ -733,6 +733,7 @@ struct Invocation {
     statement: bool,
     expression: bool,
     asm_input: bool,
+    leading_colon: bool,
 }
 
 fn asm_input_macros(stream: &Stream, node: u32, mut at: usize, end: usize, out: &mut Vec<Invocation>) {
@@ -759,6 +760,7 @@ fn asm_input_macros(stream: &Stream, node: u32, mut at: usize, end: usize, out: 
             statement: false,
             expression: false,
             asm_input: true,
+            leading_colon: false,
         });
         at = close + 1;
     }
@@ -809,6 +811,8 @@ pub struct Library {
     by_name: BTreeMap<String, Vec<usize>>,
     macro_prelude: BTreeMap<String, usize>,
     reexports: BTreeMap<String, BTreeMap<String, usize>>,
+    crate_reexports: BTreeMap<(String, String), Vec<MacroImport>>,
+    crate_reexport_names: BTreeSet<String>,
     modules: BTreeMap<String, String>,
     module_visibility: BTreeMap<String, bool>,
     imports: BTreeMap<String, Vec<MacroImport>>,
@@ -832,6 +836,28 @@ fn single_rule(stream: &Stream, matcher_open: usize) -> Option<Vec<Rule>> {
 
 fn in_module(from: &str, module: &str) -> bool {
     module.is_empty() || from == module || from.strip_prefix(module).is_some_and(|tail| tail.starts_with("::"))
+}
+
+fn use_keyword_offset(kinds: &[T]) -> Option<usize> {
+    match kinds {
+        [T::KwUse, ..] => Some(0),
+        [T::KwPub, T::KwUse, ..] => Some(1),
+        [T::KwPub, T::OpenParen, ..] => {
+            let mut depth = 0u32;
+            for (idx, &k) in kinds.iter().enumerate().skip(1) {
+                if k.is_open() {
+                    depth += 1;
+                } else if k.is_close() {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (kinds.get(idx + 1) == Some(&T::KwUse)).then_some(idx + 1);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 impl Library {
@@ -882,10 +908,41 @@ impl Library {
                 self.macro_prelude.insert(item.name.clone(), index);
             }
         }
+        let edges = self
+            .crate_reexports
+            .get(&(krate.to_string(), String::new()))
+            .cloned()
+            .unwrap_or_default();
+        for edge in edges {
+            if edge.alias == "*" {
+                if let Some((target_krate, target_mod)) = Self::resolve_reexport_prefix(krate, "", &edge.target) {
+                    let matching: Vec<(String, usize)> = self
+                        .macros
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| {
+                            item.exported
+                                && item.krate == target_krate
+                                && (target_mod.is_empty() || item.module == target_mod)
+                                && names.is_none_or(|selected| selected.contains(&item.name))
+                        })
+                        .map(|(index, item)| (item.name.clone(), index))
+                        .collect();
+                    for (name, index) in matching {
+                        self.macro_prelude.entry(name).or_insert(index);
+                    }
+                }
+            } else if names.is_none_or(|selected| selected.contains(&edge.alias))
+                && let Some(found) = self.find(Some(krate), "", &edge.alias)
+            {
+                let id = found.id;
+                self.macro_prelude.entry(edge.alias).or_insert(id);
+            }
+        }
     }
 
     pub fn any_invoked_in(&self, text: &str) -> bool {
-        if self.macros.is_empty() {
+        if self.macros.is_empty() && self.crate_reexports.is_empty() {
             return false;
         }
         let bytes = text.as_bytes();
@@ -903,6 +960,7 @@ impl Library {
             if start < end {
                 if self.by_name.contains_key(&text[start..end])
                     || self.reexports.contains_key(&text[start..end])
+                    || self.crate_reexport_names.contains(&text[start..end])
                     || self.aliases.contains(&text[start..end])
                 {
                     return true;
@@ -913,7 +971,9 @@ impl Library {
             }
             offset = bang + 1;
         }
-        text.contains("use") && text.contains("as") && self.reexports.keys().any(|name| text.contains(name))
+        text.contains("use")
+            && text.contains("as")
+            && (self.reexports.keys().any(|name| text.contains(name)) || self.crate_reexport_names.iter().any(|name| text.contains(name)))
     }
 
     fn add_source_inner(
@@ -925,7 +985,8 @@ impl Library {
         cfg: Option<&[(&str, Option<&str>)]>,
     ) -> usize {
         let index_imports = krate == "crate" && !self.modules.is_empty() && (source.contains("use") || source.contains("mod"));
-        if !source.contains("macro") && !index_imports {
+        let index_reexports = krate != "crate" && source.contains("use");
+        if !source.contains("macro") && !index_imports && !index_reexports {
             return 0;
         }
         let mut tokens = Tokens::default();
@@ -1080,7 +1141,145 @@ impl Library {
         {
             self.index_local_rules(&stream, module, edition, cfg, &local_rules);
         }
+        if index_reexports {
+            self.index_crate_reexports(krate, module, &stream, edition, cfg);
+        }
         added
+    }
+
+    fn index_crate_reexports(
+        &mut self,
+        krate: &str,
+        module: &str,
+        stream: &Stream,
+        edition: Edition,
+        cfg: Option<&[(&str, Option<&str>)]>,
+    ) {
+        let tokens = stream.tokens;
+        let mut ast = Ast::default();
+        parse(tokens, stream.source, edition, &mut ast);
+        if ast.error.is_some() {
+            return;
+        }
+        let stripped = if let Some(cfg) = cfg {
+            let options = Options {
+                edition,
+                file_name: "",
+                crate_name: "",
+                cfg,
+                env: None,
+                library: None,
+                read: None,
+            };
+            strip_cfg(stream.source, tokens, &ast, &mut Vec::new(), &mut false, &options).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut pending = vec![(ast.root(), module.to_string())];
+        let mut children = Vec::new();
+        while let Some((scope, path)) = pending.pop() {
+            ast.children(scope, &mut children);
+            for &node in &children {
+                let i = node as usize;
+                if !matches!(ast.kind[i], N::ItemMod | N::ItemUse) {
+                    continue;
+                }
+                let lo = ast.lo[i];
+                let hi = ast.hi[i];
+                let start = tokens.start[lo as usize] as usize;
+                if stripped
+                    .iter()
+                    .any(|&(from, to, _)| from <= start && tokens.end[hi as usize - 1] as usize <= to)
+                {
+                    continue;
+                }
+                let at = crate::spans::skip_outer_attrs(tokens, lo, hi) as usize;
+                let end = hi as usize - 1;
+                match ast.kind[i] {
+                    N::ItemMod => {
+                        let Some(kw) = (at..end).find(|&j| tokens.kind[j] == T::KwMod) else {
+                            continue;
+                        };
+                        if kw == at || tokens.kind[end] != T::CloseBrace {
+                            continue;
+                        }
+                        let name = stream.tok(kw + 1).text;
+                        let child = if path.is_empty() { name } else { format!("{path}::{name}") };
+                        pending.push((node, child));
+                    }
+                    N::ItemUse => {
+                        if !matches!(&tokens.kind[at..end], [T::KwPub, T::KwUse, ..]) {
+                            continue;
+                        }
+                        let mut imports = Vec::new();
+                        use_imports(stream, at + 2, end, &mut Vec::new(), &mut imports);
+                        for (alias, target) in imports {
+                            if alias == "_" || target.is_empty() {
+                                continue;
+                            }
+                            if !self.crates.contains(krate) {
+                                self.crates.insert(krate.to_string());
+                            }
+                            if alias != "*" {
+                                self.crate_reexport_names.insert(alias.clone());
+                                if target.last() != Some(&alias) {
+                                    self.aliases.insert(alias.clone());
+                                }
+                            }
+                            self.crate_reexports
+                                .entry((krate.to_string(), path.clone()))
+                                .or_default()
+                                .push(MacroImport {
+                                    alias,
+                                    target,
+                                    public: true,
+                                });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn resolve_reexport_prefix(krate: &str, module: &str, target: &[String]) -> Option<(String, String)> {
+        let (head, tail) = target.split_first()?;
+        match head.as_str() {
+            "crate" => Some((krate.to_string(), tail.join("::"))),
+            "self" => {
+                let mut path = module.to_string();
+                for seg in tail {
+                    if !path.is_empty() {
+                        path.push_str("::");
+                    }
+                    path.push_str(seg);
+                }
+                Some((krate.to_string(), path))
+            }
+            "super" => {
+                let mut parent = module;
+                let mut segs = target;
+                while let Some((h, rest)) = segs.split_first() {
+                    if h != "super" {
+                        break;
+                    }
+                    if parent.is_empty() {
+                        return None;
+                    }
+                    parent = parent.rsplit_once("::").map_or("", |(prefix, _)| prefix);
+                    segs = rest;
+                }
+                let mut path = parent.to_string();
+                for seg in segs {
+                    if !path.is_empty() {
+                        path.push_str("::");
+                    }
+                    path.push_str(seg);
+                }
+                Some((krate.to_string(), path))
+            }
+            other => Some((other.to_string(), tail.join("::"))),
+        }
     }
 
     fn index_local_rules(
@@ -1151,12 +1350,10 @@ impl Library {
                         }
                     }
                     N::ItemUse => {
-                        let use_at = match &tokens.kind[at..end] {
-                            [T::KwUse, ..] => at,
-                            [T::KwPub, T::OpenParen, T::KwCrate, T::CloseParen, T::KwUse, ..] => at + 4,
-                            [T::KwPub, T::OpenParen, T::KwIn, T::KwCrate, T::CloseParen, T::KwUse, ..] => at + 5,
-                            _ => continue,
+                        let Some(offset) = use_keyword_offset(&tokens.kind[at..end]) else {
+                            continue;
                         };
+                        let use_at = at + offset;
                         let mut imports = Vec::new();
                         use_imports(stream, use_at + 1, end, &mut Vec::new(), &mut imports);
                         for (alias, target) in imports {
@@ -1361,52 +1558,94 @@ impl Library {
     }
 
     fn find(&self, krate: Option<&str>, module: &str, name: &str) -> Option<&LibraryMacro> {
+        let mut seen = BTreeSet::new();
+        self.find_with_seen(krate, module, name, &mut seen)
+    }
+
+    fn find_with_seen(
+        &self,
+        krate: Option<&str>,
+        module: &str,
+        name: &str,
+        seen: &mut BTreeSet<(String, String, String)>,
+    ) -> Option<&LibraryMacro> {
         if krate == Some("crate")
             && let Some(&idx) = self.reexports.get(name).and_then(|modules| modules.get(module))
         {
             return Some(&self.macros[idx]);
         }
-        let indices = self.by_name.get(name)?;
-        let exact = |krate: &str, module: &str| {
-            indices
-                .iter()
-                .map(|&idx| &self.macros[idx])
-                .find(|candidate| candidate.krate == krate && candidate.module == module)
-        };
-        match krate {
-            None => exact("crate", "")
-                .or_else(|| self.macro_prelude.get(name).map(|&index| &self.macros[index]))
-                .or_else(|| LIBRARY_CRATES.iter().find_map(|krate| exact(krate, ""))),
-            Some(krate) => exact(krate, module)
-                .or_else(|| {
-                    if module.is_empty() {
-                        None
-                    } else {
-                        let suffix = format!("::{module}");
+        if let Some(indices) = self.by_name.get(name) {
+            let exact = |krate: &str, module: &str| {
+                indices
+                    .iter()
+                    .map(|&idx| &self.macros[idx])
+                    .find(|candidate| candidate.krate == krate && candidate.module == module)
+            };
+            let direct = match krate {
+                None => exact("crate", "")
+                    .or_else(|| self.macro_prelude.get(name).map(|&index| &self.macros[index]))
+                    .or_else(|| LIBRARY_CRATES.iter().find_map(|krate| exact(krate, ""))),
+                Some(krate) => exact(krate, module)
+                    .or_else(|| {
+                        if module.is_empty() {
+                            None
+                        } else {
+                            let suffix = format!("::{module}");
+                            indices
+                                .iter()
+                                .map(|&idx| &self.macros[idx])
+                                .find(|candidate| candidate.krate == krate && candidate.module.ends_with(&suffix))
+                        }
+                    })
+                    .or_else(|| exact(krate, ""))
+                    .or_else(|| {
                         indices
                             .iter()
                             .map(|&idx| &self.macros[idx])
-                            .find(|candidate| candidate.krate == krate && candidate.module.ends_with(&suffix))
-                    }
-                })
-                .or_else(|| exact(krate, ""))
-                .or_else(|| {
-                    indices
-                        .iter()
-                        .map(|&idx| &self.macros[idx])
-                        .find(|candidate| candidate.krate == krate)
-                })
-                .or_else(|| {
-                    if LIBRARY_CRATES.contains(&krate) {
-                        indices
-                            .iter()
-                            .map(|&idx| &self.macros[idx])
-                            .find(|candidate| LIBRARY_CRATES.contains(&candidate.krate.as_str()))
-                    } else {
-                        None
-                    }
-                }),
+                            .find(|candidate| candidate.krate == krate)
+                    })
+                    .or_else(|| {
+                        if LIBRARY_CRATES.contains(&krate) {
+                            indices
+                                .iter()
+                                .map(|&idx| &self.macros[idx])
+                                .find(|candidate| LIBRARY_CRATES.contains(&candidate.krate.as_str()))
+                        } else {
+                            None
+                        }
+                    }),
+            };
+            if direct.is_some() {
+                return direct;
+            }
         }
+        let k = krate?;
+        if k == "crate" {
+            return None;
+        }
+        if !seen.insert((k.to_string(), module.to_string(), name.to_string())) {
+            return None;
+        }
+        let edges = self.crate_reexports.get(&(k.to_string(), module.to_string()))?;
+        for edge in edges {
+            if edge.alias == name
+                && let Some((item, prefix)) = edge.target.split_last()
+                && !prefix.is_empty()
+                && let Some((target_krate, target_mod)) = Self::resolve_reexport_prefix(k, module, prefix)
+                && let Some(found) = self.find_with_seen(Some(&target_krate), &target_mod, item, seen)
+            {
+                return Some(found);
+            }
+        }
+        for edge in edges {
+            if edge.alias == "*"
+                && let Some((target_krate, target_mod)) = Self::resolve_reexport_prefix(k, module, &edge.target)
+                && let Some(found) = self.find_with_seen(Some(&target_krate), &target_mod, name, seen)
+            {
+                return Some(found);
+            }
+        }
+        None
     }
 
     pub fn len(&self) -> usize {
@@ -1418,7 +1657,7 @@ impl Library {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.macros.is_empty()
+        self.macros.is_empty() && self.crate_reexports.is_empty()
     }
 }
 
@@ -2055,7 +2294,13 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                             let open = bang as usize + 1;
                             asm_input_macros(&stream, node, open + 1, stream.close(open), &mut invocations);
                         }
-                        if segments.is_empty() || (!single_ident_path(&tokens, path_lo, bang) && options.library.is_none()) {
+                        let leading_colon =
+                            tokens.kind[path_lo as usize] == T::Colon && tokens.kind.get(path_lo as usize + 1) == Some(&T::Colon);
+                        if segments.is_empty()
+                            || (!single_ident_path(&tokens, path_lo, bang)
+                                && options.library.is_none()
+                                && !matches!(segments[0].as_str(), "crate" | "self" | "super"))
+                        {
                             continue;
                         }
                         let open = bang + 1;
@@ -2075,6 +2320,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                             statement: kind == N::StmtMac,
                             expression: kind == N::ExprMac,
                             asm_input: false,
+                            leading_colon,
                         });
                     }
                     _ => {}
@@ -2126,7 +2372,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 };
                 let mut enclosing = Vec::new();
                 let mut module = String::new();
-                if local.is_none() && (segments.len() == 1 || file_module.is_some()) {
+                if local.is_none() && !invocation.leading_colon {
                     let mut up = parent[invocation.node as usize];
                     while up != u32::MAX {
                         match ast.kind[up as usize] {
@@ -2165,6 +2411,13 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 }
                 let library = if local.is_some() {
                     None
+                } else if invocation.leading_colon
+                    && segments.len() >= 2
+                    && options.library.is_some_and(|library| library.has_crate(segments[0]))
+                {
+                    options
+                        .library
+                        .and_then(|library| library.find(Some(segments[0]), &segments[1..segments.len() - 1].join("::"), name))
                 } else if let Some(base) = file_module {
                     options
                         .library
@@ -2192,6 +2445,21 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                     options
                         .library
                         .and_then(|library| library.find(Some(segments[0]), &segments[1..segments.len() - 1].join("::"), name))
+                } else if let Some((krate, base_mod, mod_name)) = imported_macro(&imports, &import_scopes, &enclosing, segments[0]) {
+                    let mut full_mod = base_mod;
+                    if !mod_name.is_empty() {
+                        if !full_mod.is_empty() {
+                            full_mod.push_str("::");
+                        }
+                        full_mod.push_str(&mod_name);
+                    }
+                    for seg in &segments[1..segments.len() - 1] {
+                        if !full_mod.is_empty() {
+                            full_mod.push_str("::");
+                        }
+                        full_mod.push_str(seg);
+                    }
+                    options.library.and_then(|library| library.find(Some(&krate), &full_mod, name))
                 } else {
                     None
                 };

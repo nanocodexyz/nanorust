@@ -30,12 +30,44 @@ struct CachedDef {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CachedTyNode {
-    Simple { kind: u8, a: u32, b: u32, args: Vec<u32> },
-    WithInner { kind: u8, inner: u32, b: u32 },
-    ArrayConst { elem: u32, len: u32 },
-    WithDef { kind: u8, def_idx: u32, b: u32, args: Vec<u32> },
-    Closure { rel_id: u32, args: Vec<u32> },
-    Dyn { preds: Vec<(u8, u128, Vec<u32>, Option<u32>)> },
+    Simple {
+        kind: u8,
+        a: u32,
+        b: u32,
+        args: Vec<u32>,
+    },
+    WithInner {
+        kind: u8,
+        inner: u32,
+        b: u32,
+    },
+    ArrayConst {
+        elem: u32,
+        len: u32,
+    },
+    WithDef {
+        kind: u8,
+        def_idx: u32,
+        b: u32,
+        args: Vec<u32>,
+    },
+    Closure {
+        rel_id: u32,
+        args: Vec<u32>,
+    },
+    Dyn {
+        preds: Vec<(u8, u128, Vec<u32>, Option<u32>)>,
+    },
+    ConstInt {
+        value: u128,
+    },
+    ConstExpr {
+        op: u32,
+        extra: u32,
+        def_idx: u32,
+        sym: String,
+        args: Vec<u32>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -367,6 +399,7 @@ fn kind_from_u8(v: u8) -> Option<K> {
         37 => K::Alias,
         38 => K::ConstInt,
         39 => K::ArrayConst,
+        40 => K::ConstExpr,
         _ => return None,
     })
 }
@@ -400,9 +433,29 @@ fn hash_ty_structural(world: &World, ty: Ty, h: &mut Hasher128, depth: u32) {
             h.mix_u32(world.tys.b(ty));
             hash_ty_structural(world, world.tys.inner(ty), h, depth + 1);
         }
+        K::ConstInt => {
+            h.mix_u128(world.tys.const_int_val(ty));
+        }
         K::ArrayConst => {
             hash_ty_structural(world, world.tys.inner(ty), h, depth + 1);
             hash_ty_structural(world, Ty(world.tys.b(ty)), h, depth + 1);
+        }
+        K::ConstExpr => {
+            let op = world.tys.a(ty);
+            let b = world.tys.b(ty);
+            h.mix_u32(op);
+            if op == crate::ty::CONST_OP_ASSOC {
+                hash_def_identity(world, b, h);
+            } else if op == crate::ty::CONST_OP_ASSOC_NAME {
+                h.mix_str(world.syms.str(b));
+            } else {
+                h.mix_u32(b);
+            }
+            let args = world.tys.args_of(ty);
+            h.mix_u32(args.len() as u32);
+            for &arg in args {
+                hash_ty_structural(world, arg, h, depth + 1);
+            }
         }
         K::Adt | K::FnDef | K::Alias | K::Foreign => {
             hash_def_identity(world, world.tys.a(ty), h);
@@ -961,10 +1014,36 @@ impl<'a> CaptureCx<'a> {
                     b: self.world.tys.b(ty),
                 }
             }
+            K::ConstInt => CachedTyNode::ConstInt {
+                value: self.world.tys.const_int_val(ty),
+            },
             K::ArrayConst => {
                 let elem = self.intern_ty(self.world.tys.inner(ty))?;
                 let len = self.intern_ty(Ty(self.world.tys.b(ty)))?;
                 CachedTyNode::ArrayConst { elem, len }
+            }
+            K::ConstExpr => {
+                let op = self.world.tys.a(ty);
+                let b = self.world.tys.b(ty);
+                let (extra, def_idx, sym) = if op == crate::ty::CONST_OP_ASSOC {
+                    (0, self.intern_def(b), String::new())
+                } else if op == crate::ty::CONST_OP_ASSOC_NAME {
+                    (0, NONE, self.world.syms.str(b).to_string())
+                } else {
+                    (b, NONE, String::new())
+                };
+                let raw_args = self.world.tys.args_of(ty).to_vec();
+                let mut args = Vec::with_capacity(raw_args.len());
+                for a in raw_args {
+                    args.push(self.intern_ty(a)?);
+                }
+                CachedTyNode::ConstExpr {
+                    op,
+                    extra,
+                    def_idx,
+                    sym,
+                    args,
+                }
             }
             K::Adt | K::FnDef | K::Alias | K::Foreign => {
                 let def_idx = self.intern_def(self.world.tys.a(ty));
@@ -1464,10 +1543,31 @@ pub fn try_replay_verdict(cache: &ItemVerdictCache, world: &mut World, items: &I
                 let it = if *inner == NONE { Ty::NONE } else { *tys.get(*inner as usize)? };
                 world.tys.intern(k, it.0, *b, &[])
             }
+            CachedTyNode::ConstInt { value } => world.tys.const_int_u128(*value),
             CachedTyNode::ArrayConst { elem, len } => {
                 let et = *tys.get(*elem as usize)?;
                 let lt = *tys.get(*len as usize)?;
                 world.tys.array_const(et, lt)
+            }
+            CachedTyNode::ConstExpr {
+                op,
+                extra,
+                def_idx,
+                sym,
+                args,
+            } => {
+                let b = if *op == crate::ty::CONST_OP_ASSOC {
+                    *defs.get(*def_idx as usize)?
+                } else if *op == crate::ty::CONST_OP_ASSOC_NAME {
+                    world.syms.intern(sym)
+                } else {
+                    *extra
+                };
+                let mut margs = Vec::with_capacity(args.len());
+                for &ai in args {
+                    margs.push(if ai == NONE { Ty::NONE } else { *tys.get(ai as usize)? });
+                }
+                world.tys.const_expr(*op, b, &margs)
             }
             CachedTyNode::WithDef { kind, def_idx, b, args } => {
                 let k = kind_from_u8(*kind)?;
@@ -2042,6 +2142,24 @@ impl ItemVerdict {
                         }
                     }
                 }
+                CachedTyNode::ConstInt { value } => {
+                    w.u8(6);
+                    w.u128(*value);
+                }
+                CachedTyNode::ConstExpr {
+                    op,
+                    extra,
+                    def_idx,
+                    sym,
+                    args,
+                } => {
+                    w.u8(7);
+                    w.u32(*op);
+                    w.u32(*extra);
+                    w.u32(*def_idx);
+                    w.str(sym);
+                    w.u32_vec(args);
+                }
             }
         }
         w.u32_vec(&c.ty);
@@ -2332,6 +2450,14 @@ impl ItemVerdict {
                     }
                     CachedTyNode::Dyn { preds }
                 }
+                6 => CachedTyNode::ConstInt { value: r.u128()? },
+                7 => CachedTyNode::ConstExpr {
+                    op: r.u32()?,
+                    extra: r.u32()?,
+                    def_idx: r.u32()?,
+                    sym: r.str()?,
+                    args: r.u32_vec()?,
+                },
                 _ => return None,
             };
             tys.push(tn);

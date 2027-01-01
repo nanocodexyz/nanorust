@@ -3,6 +3,76 @@ use crate::sha256::{Digest, Sha256};
 use nanorust_sim_core::{Canary, armed};
 
 pub const SHARDS_MAX: usize = 256;
+pub const SPEED_SCORE_BASE: u64 = 1000;
+pub const LOAD_CONGESTION_MILLI: u64 = 250;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerProfile {
+    pub id: String,
+    pub speed_score: u32,
+    pub rtt_ms: u32,
+    pub active_jobs: u32,
+    pub max_slots: u32,
+    pub healthy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RankedWorker {
+    pub index: usize,
+    pub id: String,
+    pub predicted_completion_us: u64,
+    pub load_factor_milli: u64,
+    pub affinity_score: u64,
+}
+
+pub fn load_factor_milli(active_jobs: u32, max_slots: u32) -> u64 {
+    let slots = u64::from(max_slots.max(1));
+    let active = u64::from(active_jobs);
+    if active < slots {
+        1000u64.saturating_add(active.saturating_mul(LOAD_CONGESTION_MILLI) / slots)
+    } else {
+        active.saturating_add(1).saturating_mul(1000) / slots
+    }
+}
+
+pub fn predicted_completion_us(worker: &WorkerProfile, estimated_work_ms: u64) -> u64 {
+    let work_us = estimated_work_ms.max(1).saturating_mul(1000);
+    let speed = u64::from(worker.speed_score.max(1));
+    let base_exec_us = work_us.saturating_mul(SPEED_SCORE_BASE) / speed;
+    let load = load_factor_milli(worker.active_jobs, worker.max_slots);
+    let loaded_exec_us = base_exec_us.saturating_mul(load) / 1000;
+    let rtt_us = u64::from(worker.rtt_ms).saturating_mul(1000);
+    rtt_us.saturating_add(loaded_exec_us)
+}
+
+pub fn rank_workers(workers: &[WorkerProfile], estimated_work_ms: u64, affinity_key: Option<&Digest>) -> Vec<RankedWorker> {
+    let mut ranked: Vec<RankedWorker> = workers
+        .iter()
+        .enumerate()
+        .filter(|(_, worker)| worker.healthy)
+        .map(|(index, worker)| RankedWorker {
+            index,
+            id: worker.id.clone(),
+            predicted_completion_us: predicted_completion_us(worker, estimated_work_ms),
+            load_factor_milli: load_factor_milli(worker.active_jobs, worker.max_slots),
+            affinity_score: affinity_key.map_or(0, |key| score(&worker.id, key)),
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.predicted_completion_us
+            .cmp(&b.predicted_completion_us)
+            .then_with(|| workers[a.index].rtt_ms.cmp(&workers[b.index].rtt_ms))
+            .then_with(|| b.affinity_score.cmp(&a.affinity_score))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    ranked
+}
+
+pub fn select_worker(workers: &[WorkerProfile], estimated_work_ms: u64, affinity_key: Option<&Digest>) -> Option<usize> {
+    rank_workers(workers, estimated_work_ms, affinity_key)
+        .first()
+        .map(|entry| entry.index)
+}
 
 pub fn parse_list(text: &str) -> Vec<String> {
     let mut out: Vec<String> = text

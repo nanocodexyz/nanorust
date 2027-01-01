@@ -1325,64 +1325,136 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
     Ok(0)
 }
 
-fn macro_exports(node: &DagNode, files: &[(PathBuf, String)], cfg: &[(String, Option<String>)]) -> Arc<str> {
+fn collect_pub_macro_reexports(
+    text: &str,
+    edition: Edition,
+    cfg: &[(String, Option<String>)],
+    dep_macro_crates: &BTreeSet<String>,
+    exports: &mut String,
+) {
     use nanorust_syntax::{N, T};
-    if node.kind != TargetKind::Lib || !files.iter().any(|(_, text)| text.contains("macro_export")) {
+    if dep_macro_crates.is_empty() {
+        return;
+    }
+    let mentions_dep = dep_macro_crates.iter().any(|k| text.contains(k.as_str()));
+    if !mentions_dep {
+        return;
+    }
+    let expanded;
+    let source = if text.contains("macro_rules") {
+        let pairs = cfg.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect::<Vec<_>>();
+        let options = nanorust_syntax::expand::Options {
+            edition,
+            file_name: "",
+            crate_name: "",
+            cfg: &pairs,
+            env: None,
+            library: None,
+            read: None,
+        };
+        if let Ok(exp) = nanorust_syntax::expand::expand_with(text, &options) {
+            expanded = exp.source;
+            expanded.as_str()
+        } else {
+            text
+        }
+    } else {
+        text
+    };
+    let Ok(file) = nanorust_front::program::parse_edition("", source.to_string(), edition) else {
+        return;
+    };
+    let src = file.src();
+    for item in src.children(file.file.ast.root()) {
+        if src.kind(item) != N::ItemUse || nanorust_front::collect::cfg_off(&src, Some(cfg), item) {
+            continue;
+        }
+        let at = nanorust_syntax::spans::skip_outer_attrs(src.tokens, src.lo(item), src.hi(item)) as usize;
+        if src.tokens.kind.get(at) != Some(&T::KwPub) || src.tokens.kind.get(at + 1) != Some(&T::KwUse) {
+            continue;
+        }
+        let lo = src.tokens.start[at] as usize;
+        let hi = src.tokens.end[src.hi(item) as usize - 1] as usize;
+        let slice = &source[lo..hi];
+        if dep_macro_crates.iter().any(|k| slice.contains(k.as_str())) {
+            exports.push_str(slice);
+            exports.push('\n');
+        }
+    }
+}
+
+fn macro_exports(
+    node: &DagNode,
+    files: &[(PathBuf, String)],
+    cfg: &[(String, Option<String>)],
+    dep_macro_crates: &BTreeSet<String>,
+) -> Arc<str> {
+    use nanorust_syntax::{N, T};
+    if node.kind != TargetKind::Lib {
+        return Arc::default();
+    }
+    let has_local_export = files.iter().any(|(_, text)| text.contains("macro_export"));
+    if !has_local_export && dep_macro_crates.is_empty() {
         return Arc::default();
     }
     let mut exports = String::new();
-    let mut pending = vec![node.root.clone()];
-    let mut seen = BTreeSet::new();
-    while let Some(path) = pending.pop() {
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let Ok(index) = files.binary_search_by(|(p, _)| p.cmp(&path)) else {
-            continue;
-        };
-        let text = &files[index].1;
-        if !text.contains("macro_export") && !text.contains("mod") {
-            continue;
-        }
-        let Ok(file) = nanorust_front::program::parse_edition("", text.clone(), node.edition) else {
-            continue;
-        };
-        let src = file.src();
-        let mut dir = path.parent().unwrap_or(&node.manifest_dir).to_owned();
-        if path != node.root
-            && let Some(stem) = path.file_stem()
-            && stem != "mod"
-        {
-            dir.push(stem);
-        }
-        let mut scopes = vec![(file.file.ast.root(), dir)];
-        while let Some((scope, dir)) = scopes.pop() {
-            for item in src.children(scope) {
-                if nanorust_front::collect::cfg_off(&src, Some(cfg), item) {
-                    continue;
-                }
-                if src.kind(item) == N::ItemMacroRules && src.attrs_contain(item, "macro_export") {
-                    let lo = src.tokens.start[src.lo(item) as usize] as usize;
-                    let hi = src.tokens.end[src.hi(item) as usize - 1] as usize;
-                    exports.push_str(&text[lo..hi]);
-                    exports.push('\n');
-                } else if src.kind(item) == N::ItemMod
-                    && let Some(token) = src.keyword_ident(item, T::KwMod)
-                {
-                    let name = src.ident(token);
-                    if src.tok(token + 1) == T::Semi {
-                        let flat = dir.join(format!("{name}.rs"));
-                        if files.binary_search_by(|(p, _)| p.cmp(&flat)).is_ok() {
-                            pending.push(flat);
+    if has_local_export {
+        let mut pending = vec![node.root.clone()];
+        let mut seen = BTreeSet::new();
+        while let Some(path) = pending.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let Ok(index) = files.binary_search_by(|(p, _)| p.cmp(&path)) else {
+                continue;
+            };
+            let text = &files[index].1;
+            if !text.contains("macro_export") && !text.contains("mod") {
+                continue;
+            }
+            let Ok(file) = nanorust_front::program::parse_edition("", text.clone(), node.edition) else {
+                continue;
+            };
+            let src = file.src();
+            let mut dir = path.parent().unwrap_or(&node.manifest_dir).to_owned();
+            if path != node.root
+                && let Some(stem) = path.file_stem()
+                && stem != "mod"
+            {
+                dir.push(stem);
+            }
+            let mut scopes = vec![(file.file.ast.root(), dir)];
+            while let Some((scope, dir)) = scopes.pop() {
+                for item in src.children(scope) {
+                    if nanorust_front::collect::cfg_off(&src, Some(cfg), item) {
+                        continue;
+                    }
+                    if src.kind(item) == N::ItemMacroRules && src.attrs_contain(item, "macro_export") {
+                        let lo = src.tokens.start[src.lo(item) as usize] as usize;
+                        let hi = src.tokens.end[src.hi(item) as usize - 1] as usize;
+                        exports.push_str(&text[lo..hi]);
+                        exports.push('\n');
+                    } else if src.kind(item) == N::ItemMod
+                        && let Some(token) = src.keyword_ident(item, T::KwMod)
+                    {
+                        let name = src.ident(token);
+                        if src.tok(token + 1) == T::Semi {
+                            let flat = dir.join(format!("{name}.rs"));
+                            if files.binary_search_by(|(p, _)| p.cmp(&flat)).is_ok() {
+                                pending.push(flat);
+                            } else {
+                                pending.push(dir.join(name).join("mod.rs"));
+                            }
                         } else {
-                            pending.push(dir.join(name).join("mod.rs"));
+                            scopes.push((item, dir.join(name)));
                         }
-                    } else {
-                        scopes.push((item, dir.join(name)));
                     }
                 }
             }
         }
+    }
+    if let Ok(index) = files.binary_search_by(|(p, _)| p.cmp(&node.root)) {
+        collect_pub_macro_reexports(&files[index].1, node.edition, cfg, dep_macro_crates, &mut exports);
     }
     exports.into()
 }
@@ -1438,7 +1510,19 @@ fn compile_unit(
     }
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let macro_exports = macro_exports(node, &source_files, &cfg);
+    let mut dep_macro_crates = BTreeSet::new();
+    for &id in &node.deps {
+        if compiled[id].as_ref().is_some_and(|u| !u.macro_exports.is_empty()) {
+            let dep_name = &all_nodes[id].crate_name;
+            dep_macro_crates.insert(dep_name.clone());
+            for (alias, target) in &node.dep_aliases {
+                if target == dep_name {
+                    dep_macro_crates.insert(alias.clone());
+                }
+            }
+        }
+    }
+    let macro_exports = macro_exports(node, &source_files, &cfg, &dep_macro_crates);
     let mut key_hasher = Hasher::new();
     key_hasher.field("v", b"nanorust-native-v39");
     key_hasher.field("compiler_exe", compiler_exe_fingerprint().as_bytes());
@@ -1483,7 +1567,7 @@ fn compile_unit(
     for (_, dep_id) in &dep_entries {
         if let Some(du) = compiled[*dep_id].as_ref() {
             key_hasher.field("dep_nrx", du.nrx_hash.as_bytes());
-            if node.deps.contains(dep_id) && !du.macro_exports.is_empty() {
+            if !du.macro_exports.is_empty() {
                 key_hasher.field("macro_crate", all_nodes[*dep_id].crate_name.as_bytes());
                 key_hasher.field("macro_edition", format!("{:?}", all_nodes[*dep_id].edition).as_bytes());
                 key_hasher.field("macro_exports", du.macro_exports.as_bytes());
@@ -1580,18 +1664,23 @@ fn compile_unit(
         }
     }
     let mut macro_imports = Vec::new();
-    for &id in &node.deps {
+    let mut seen_macro_imports = BTreeSet::new();
+    for &(_, id) in &dep_entries {
         let Some(unit) = &compiled[id] else { continue };
         if unit.macro_exports.is_empty() {
             continue;
         }
         let dep = &all_nodes[id];
-        if !node.dep_aliases.values().any(|name| name == &dep.crate_name) {
+        let is_direct = node.deps.contains(&id);
+        let aliased_only = is_direct && node.dep_aliases.values().any(|name| name == &dep.crate_name);
+        if !aliased_only && seen_macro_imports.insert(dep.crate_name.as_str()) {
             macro_imports.push((dep.crate_name.as_str(), dep.edition, unit.macro_exports.as_ref()));
         }
-        for (alias, name) in &aliases {
-            if name == &dep.crate_name {
-                macro_imports.push((alias.as_str(), dep.edition, unit.macro_exports.as_ref()));
+        if is_direct {
+            for (alias, name) in &aliases {
+                if name == &dep.crate_name && seen_macro_imports.insert(alias.as_str()) {
+                    macro_imports.push((alias.as_str(), dep.edition, unit.macro_exports.as_ref()));
+                }
             }
         }
     }
@@ -6666,7 +6755,10 @@ fn emit_native_nrx_into(
     for def in 0..world.def_kind.len() as u32 {
         if world.ext.def_src.contains_key(&def)
             || world.def_node[def as usize] == FRONT_NONE
-            || !matches!(world.kind(def), FrontDefKind::Struct | FrontDefKind::Enum | FrontDefKind::Union)
+            || !matches!(
+                world.kind(def),
+                FrontDefKind::Struct | FrontDefKind::Enum | FrontDefKind::Union | FrontDefKind::TyAlias
+            )
         {
             continue;
         }

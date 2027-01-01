@@ -1259,6 +1259,49 @@ impl Mirror {
         Ok(true)
     }
 
+    pub fn prepare_action(
+        &self,
+        pre_key: &nanorust::sha256::Digest,
+        req: &nanorust::batch::PrepareRequest,
+    ) -> Result<nanorust::batch::PrepareResponse, String> {
+        let shard = self.shard(pre_key);
+        let body = req.encode_json();
+        let raw = self.batch_call(shard, nanorust::batch::Route::Prepare, pre_key, body.as_bytes())?;
+        nanorust::batch::PrepareResponse::decode_json(&raw)
+    }
+
+    pub fn verify_and_pin(
+        &self,
+        route_key: &nanorust::sha256::Digest,
+        req: &nanorust::batch::VerifyAndPinRequest,
+    ) -> Result<nanorust::batch::VerifyAndPinResponse, String> {
+        let shard = self.shard(route_key);
+        let body = req.encode_json();
+        let response = self.call(shard, "POST", nanorust::batch::VERIFY_AND_PIN_PATH, body.as_bytes())?;
+        match response.status {
+            200 => nanorust::batch::VerifyAndPinResponse::decode_json(&response.body),
+            status => Err(format!(
+                "remote answered {status} for {}: {}",
+                nanorust::batch::VERIFY_AND_PIN_PATH,
+                String::from_utf8_lossy(&response.body).trim()
+            )),
+        }
+    }
+
+    pub fn purge_cache(&self, route_key: &nanorust::sha256::Digest, namespace: &str) -> Result<String, String> {
+        let shard = self.shard(route_key);
+        let body = format!("{{\"namespace\":\"{namespace}\"}}");
+        let response = self.call(shard, "POST", nanorust::batch::PURGE_PATH, body.as_bytes())?;
+        match response.status {
+            200 => Ok(String::from_utf8_lossy(&response.body).into_owned()),
+            status => Err(format!(
+                "remote answered {status} for {}: {}",
+                nanorust::batch::PURGE_PATH,
+                String::from_utf8_lossy(&response.body).trim()
+            )),
+        }
+    }
+
     pub fn fetch_any(&self, store: &crate::store::Store, object: &Object) -> Result<bool, String> {
         let first = nanorust::shard::owner(&nanorust::shard::key_of(object), &self.urls);
         let order = std::iter::once(first).chain((0..self.shards.len()).filter(|index| *index != first));

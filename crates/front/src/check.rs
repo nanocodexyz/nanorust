@@ -768,7 +768,7 @@ impl<'a> Cx<'a> {
             K::ArrayConst => {
                 self.occurs(root, self.world.tys.inner(ty), depth + 1) || self.occurs(root, Ty(self.world.tys.b(ty)), depth + 1)
             }
-            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure | K::Alias => {
+            K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure | K::Alias | K::ConstExpr => {
                 let count = self.world.tys.args_of(ty).len();
                 for i in 0..count {
                     let arg = self.world.tys.arg(ty, i);
@@ -935,7 +935,15 @@ impl<'a> Cx<'a> {
                 let (ia, ib) = (tys.inner(a), tys.inner(b));
                 self.unify(ia, ib)
             }
-            K::ConstInt => tys.a(a) == tys.a(b),
+            K::ConstInt => tys.const_int_val(a) == tys.const_int_val(b),
+            K::ConstExpr => {
+                if tys.a(a) != tys.a(b) || tys.b(a) != tys.b(b) {
+                    return false;
+                }
+                let aa = tys.args_of(a).to_vec();
+                let ab = tys.args_of(b).to_vec();
+                aa.len() == ab.len() && aa.into_iter().zip(ab).all(|(x, y)| self.unify(x, y))
+            }
             K::Alias => {
                 let da = tys.a(a);
                 let db = tys.a(b);
@@ -1796,6 +1804,23 @@ impl<'a> Cx<'a> {
                 }
                 self.world.tys.array_const(inner, len)
             }
+            K::ConstExpr => {
+                let count = self.world.tys.args_of(ty).len();
+                let (a, b) = (self.world.tys.a(ty), self.world.tys.b(ty));
+                let mut out = Vec::with_capacity(count);
+                let mut changed = false;
+                for index in 0..count {
+                    let arg = self.world.tys.arg(ty, index);
+                    let r = self.resolve_vars_depth(arg, depth + 1);
+                    changed |= r != arg;
+                    out.push(r);
+                }
+                if !changed {
+                    return ty;
+                }
+                let rebuilt = self.world.tys.const_expr(a, b, &out);
+                self.world.normalize_deep(rebuilt)
+            }
             K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure | K::Alias => {
                 let count = self.world.tys.args_of(ty).len();
                 if count == 0 {
@@ -1879,6 +1904,20 @@ impl<'a> Cx<'a> {
                     return ty;
                 }
                 self.world.tys.array_const(inner, len)
+            }
+            K::ConstExpr => {
+                let count = self.world.tys.args_of(ty).len();
+                let (a, b) = (self.world.tys.a(ty), self.world.tys.b(ty));
+                let mut out = Vec::with_capacity(count);
+                let mut changed = false;
+                for index in 0..count {
+                    let arg = self.world.tys.arg(ty, index);
+                    let z = self.zonk(arg);
+                    changed |= z != arg;
+                    out.push(z);
+                }
+                let rebuilt = if changed { self.world.tys.const_expr(a, b, &out) } else { ty };
+                self.world.normalize_deep(rebuilt)
             }
             K::Adt | K::FnDef | K::Tuple | K::FnPtr | K::Closure | K::Alias => {
                 let count = self.world.tys.args_of(ty).len();
@@ -3777,10 +3816,27 @@ impl<'a> Cx<'a> {
                         found_len = u32::try_from(v).ok();
                     }
                 }
-                let Some(value) = found_len else {
-                    return unsupported("array length that is not a literal", node);
-                };
-                Ok(self.world.tys.array(inner, value))
+                if let Some(value) = found_len {
+                    return Ok(self.world.tys.array(inner, value));
+                }
+                let mut sym_env: Vec<(String, Ty)> = Vec::new();
+                for &(lsym, litem) in &self.local_consts {
+                    if let Some((_, lval)) = self.t.body_consts.get(&litem) {
+                        let cty = match lval {
+                            crate::world::ConstVal::Int(v) => Some(self.world.tys.const_int_u128(*v)),
+                            crate::world::ConstVal::Bool(b) => Some(self.world.tys.const_int(u32::from(*b))),
+                            crate::world::ConstVal::Char(c) => Some(self.world.tys.const_int(*c)),
+                            _ => None,
+                        };
+                        if let Some(cty) = cty {
+                            sym_env.push((self.world.syms.str(lsym).to_string(), cty));
+                        }
+                    }
+                }
+                if let Some(len_ty) = self.tycx.lower_const_arg_with_env(self.world, len, &mut sym_env) {
+                    return Ok(self.world.tys.array_const(inner, len_ty));
+                }
+                unsupported("array length that is not a literal", node)
             }
             N::TyTuple => {
                 let mut elems = Vec::new();
@@ -3852,8 +3908,21 @@ impl<'a> Cx<'a> {
                     if ak == N::Lifetime {
                         continue;
                     }
-                    if ak.category() == Category::Ty {
-                        lowered.push(self.lower_body_ty(arg)?);
+                    if ak == N::ConstArg {
+                        if let Some(cty) = self.lower_body_const_arg(arg) {
+                            lowered.push(cty);
+                        } else {
+                            return unsupported("partially inferred type", node);
+                        }
+                    } else if ak.category() == Category::Ty {
+                        let ty = match self.lower_body_ty(arg) {
+                            Ok(t) => t,
+                            Err(err) => match self.lower_body_const_arg(arg) {
+                                Some(cty) => cty,
+                                None => return Err(err),
+                            },
+                        };
+                        lowered.push(ty);
                     } else {
                         return unsupported("partially inferred type", node);
                     }
@@ -3879,14 +3948,19 @@ impl<'a> Cx<'a> {
                     let _ = self.unify(fresh[idx], ty);
                 }
                 for &idx in type_indices.iter().skip(supplied) {
-                    if let Some(default) = self.world.param_default(def, idx) {
-                        let resolved = self.world.tys.subst(default, &fresh[..idx]);
+                    let default = if self.is_ext(def) {
+                        self.world.param_default(def, idx)
+                    } else {
+                        crate::collect::local_param_default(self.world, self.items, def, idx)
+                    };
+                    if let Some(default) = default {
+                        let resolved = self.world.subst_ty(default, &fresh[..idx]);
                         fresh[idx] = resolved;
                     }
                 }
                 if self.world.kind(def) == DefKind::TyAlias {
                     self.t.read_defs.push(def);
-                    let target = self.world.ext_def_ty(def);
+                    let target = crate::collect::ensure_ty_alias_lowered(self.world, self.items, def).unwrap_or(Ty::NONE);
                     if target.is_none() {
                         return unsupported("partially inferred type", node);
                     }
@@ -4270,7 +4344,7 @@ impl<'a> Cx<'a> {
                             let _ = self.unify(len_ty, want);
                             (inner, Some(elems.len()))
                         } else if self.world.tys.kind(len_ty) == K::ConstInt {
-                            (inner, Some(self.world.tys.a(len_ty) as usize))
+                            (inner, Some(self.world.tys.const_int_val(len_ty) as usize))
                         } else {
                             (inner, None)
                         }
@@ -4498,7 +4572,7 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
-                let target = self.world.ext_def_ty(def);
+                let target = crate::collect::ensure_ty_alias_lowered(self.world, self.items, def).unwrap_or(Ty::NONE);
                 if target.is_none() || target == Tys::ERROR {
                     return unsupported("type alias used before it is lowered", path);
                 }
@@ -4833,11 +4907,7 @@ impl<'a> Cx<'a> {
                     return Ok(ValueRes::Def(method, *last));
                 }
                 DefKind::TyAlias => {
-                    let aliased = if self.is_ext(parent) {
-                        self.world.ext_def_ty(parent)
-                    } else {
-                        self.world.def_ty[parent as usize]
-                    };
+                    let aliased = crate::collect::ensure_ty_alias_lowered(self.world, self.items, parent).unwrap_or(Ty::NONE);
                     if aliased.is_none() || aliased == Tys::ERROR {
                         return unsupported("type alias used before it is lowered", path);
                     }
@@ -4851,23 +4921,34 @@ impl<'a> Cx<'a> {
                             }
                         }
                     }
+                    let has_explicit = !explicit.is_empty();
                     let mut given = explicit.into_iter();
                     if self.is_ext(parent) {
                         let kinds = self.world.param_kinds(parent).unwrap_or_default();
-                        for k in kinds {
+                        for (index, k) in kinds.into_iter().enumerate() {
                             if k == nanorust_export::schema::PARAM_LIFETIME {
                                 subst.push(Tys::REGION);
+                            } else if let Some(arg) = given.next() {
+                                subst.push(arg);
+                            } else if has_explicit && let Some(default) = self.world.param_default(parent, index) {
+                                subst.push(self.world.subst_ty(default, &subst));
                             } else {
-                                subst.push(given.next().unwrap_or_else(|| self.fresh(K::Var)));
+                                subst.push(self.fresh(K::Var));
                             }
                         }
                     } else {
                         let names = self.items.params.get(&parent).cloned().unwrap_or_default();
-                        for p in &names {
+                        for (index, p) in names.iter().enumerate() {
                             if self.world.syms.str(*p).starts_with('\'') {
                                 subst.push(Tys::REGION);
+                            } else if let Some(arg) = given.next() {
+                                subst.push(arg);
+                            } else if has_explicit
+                                && let Some(default) = crate::collect::local_param_default(self.world, self.items, parent, index)
+                            {
+                                subst.push(self.world.subst_ty(default, &subst));
                             } else {
-                                subst.push(given.next().unwrap_or_else(|| self.fresh(K::Var)));
+                                subst.push(self.fresh(K::Var));
                             }
                         }
                     }
@@ -5224,6 +5305,24 @@ impl<'a> Cx<'a> {
         Ok(args)
     }
 
+    fn lower_body_const_arg(&mut self, arg: u32) -> Option<Ty> {
+        let mut sym_env: Vec<(String, Ty)> = Vec::new();
+        for &(lsym, litem) in &self.local_consts {
+            if let Some((_, lval)) = self.t.body_consts.get(&litem) {
+                let cty = match lval {
+                    crate::world::ConstVal::Int(v) => Some(self.world.tys.const_int_u128(*v)),
+                    crate::world::ConstVal::Bool(b) => Some(self.world.tys.const_int(u32::from(*b))),
+                    crate::world::ConstVal::Char(c) => Some(self.world.tys.const_int(*c)),
+                    _ => None,
+                };
+                if let Some(cty) = cty {
+                    sym_env.push((self.world.syms.str(lsym).to_string(), cty));
+                }
+            }
+        }
+        self.tycx.lower_const_arg_with_env(self.world, arg, &mut sym_env)
+    }
+
     fn lower_generic_args(&mut self, generic: u32) -> R<Vec<Ty>> {
         let mut given = Vec::new();
         for arg in self.src.children(generic) {
@@ -5235,43 +5334,23 @@ impl<'a> Cx<'a> {
                 continue;
             }
             if self.src.kind(arg) == N::ConstArg {
-                let inner_expr = self.src.children(arg).first().copied().unwrap_or(arg);
-                let mut value = inner_expr;
-                while matches!(self.src.kind(value), N::ExprBlock | N::Block | N::StmtExpr | N::ExprParen) {
-                    let children = self.src.children(value);
-                    let &[inner] = children.as_slice() else { break };
-                    value = inner;
-                }
-                if self.src.kind(value) == N::ExprPath {
-                    let pnode = self.src.children(value).first().copied().unwrap_or(value);
-                    let psegs = segments(&self.src, pnode);
-                    if psegs.len() == 1
-                        && let Some(sym) = self.world.syms.get(seg_name(&self.src, psegs[0]))
-                        && let Some(index) = self.tycx.params.iter().position(|p| *p == sym)
-                    {
-                        given.push(self.world.tys.param(index as u32));
-                        continue;
-                    }
-                }
-                if let Some(cv) = crate::collect::eval_const(self.world, self.items, self.t.file, self.tycx.module, inner_expr, 0) {
-                    match cv {
-                        crate::world::ConstVal::Int(v) if u32::try_from(v).is_ok() => {
-                            given.push(self.world.tys.const_int(v as u32));
-                            continue;
-                        }
-                        crate::world::ConstVal::Bool(b) => {
-                            given.push(self.world.tys.const_int(u32::from(b)));
-                            continue;
-                        }
-                        _ => {}
-                    }
+                if let Some(cty) = self.lower_body_const_arg(arg) {
+                    given.push(cty);
+                    continue;
                 }
                 return unsupported("non-type generic argument", arg);
             }
             if self.src.kind(arg).category() != Category::Ty {
                 return unsupported("non-type generic argument", arg);
             }
-            given.push(self.lower_body_ty(arg)?);
+            let ty = match self.lower_body_ty(arg) {
+                Ok(t) => t,
+                Err(err) => match self.lower_body_const_arg(arg) {
+                    Some(cty) => cty,
+                    None => return Err(err),
+                },
+            };
+            given.push(ty);
         }
         Ok(given)
     }
@@ -5293,7 +5372,7 @@ impl<'a> Cx<'a> {
                 return unsupported("method turbofish", expr);
             };
             let is_const = match self.world.tys.kind(arg) {
-                K::ConstInt => true,
+                K::ConstInt | K::ConstExpr => true,
                 K::Param => {
                     let params = self.world.def_param_kinds.get(&self.t.def);
                     params.and_then(|ks| ks.get(self.world.tys.a(arg) as usize)) == Some(&nanorust_export::schema::PARAM_CONST)
@@ -5623,10 +5702,15 @@ impl<'a> Cx<'a> {
                     let param = self.world.tys.param(index);
                     return Ok(self.world.tys.array_const(elem_ty, param));
                 }
-                let Some(len) = self.eval_repeat_count(count) else {
-                    return unsupported("array repeat count must be a representable constant usize", count);
-                };
-                Ok(self.world.tys.array(elem_ty, len))
+                if let Some(len) = self.eval_repeat_count(count) {
+                    return Ok(self.world.tys.array(elem_ty, len));
+                }
+                if let Some(len_ty) = self.lower_body_const_arg(count)
+                    && self.world.tys.kind(len_ty) != K::ConstInt
+                {
+                    return Ok(self.world.tys.array_const(elem_ty, len_ty));
+                }
+                unsupported("array repeat count must be a representable constant usize", count)
             }
             N::ExprUnary => self.check_unary(expr, expect, usage),
             N::ExprBinary => self.check_binary(expr, expect),
@@ -8565,7 +8649,7 @@ impl<'a> Cx<'a> {
         let parent = self.world.def_parent[def as usize];
         let kind = self.world.tys.kind(self_ty);
         let mut prefix = vec![self_ty];
-        if !matches!(kind, K::Param | K::Alias) || parent == NONE || self.world.kind(parent) != DefKind::Trait {
+        if parent == NONE || self.world.kind(parent) != DefKind::Trait {
             return Ok(prefix);
         }
         let count = self.world.def_params[parent as usize] as usize;
@@ -8576,7 +8660,7 @@ impl<'a> Cx<'a> {
             let given = self.lower_generic_args(generic)?;
             if given.len() + 1 == count && !given.iter().any(|&ty| self.has_unresolved(ty)) {
                 prefix.extend(given);
-                if !self.implemented(parent, &prefix, 0)? {
+                if matches!(kind, K::Param | K::Alias) && !self.implemented(parent, &prefix, 0)? {
                     return type_error("trait bound not satisfied", expr);
                 }
                 return Ok(prefix);
@@ -8662,15 +8746,8 @@ impl<'a> Cx<'a> {
                                         } else {
                                             arg
                                         };
-                                        if let Some(v) = crate::collect::eval_const_usize(
-                                            self.world,
-                                            self.items,
-                                            self.tycx.file,
-                                            self.tycx.module,
-                                            cnode,
-                                            0,
-                                        ) {
-                                            explicit.push(self.world.tys.const_int(v));
+                                        if let Some(cty) = self.lower_body_const_arg(cnode) {
+                                            explicit.push(cty);
                                         } else {
                                             explicit.push(self.fresh(K::Var));
                                         }
@@ -9060,10 +9137,14 @@ impl<'a> Cx<'a> {
         }
         match self.world.tys.kind(ty) {
             K::Param => self.world.tys.a(ty) == target,
-            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array | K::ArrayConst => {
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
                 self.ty_contains_param_idx(self.world.tys.inner(ty), target, depth + 1)
             }
-            K::Adt | K::Tuple | K::FnPtr | K::FnDef | K::Alias | K::Closure => self
+            K::ArrayConst => {
+                self.ty_contains_param_idx(self.world.tys.inner(ty), target, depth + 1)
+                    || self.ty_contains_param_idx(Ty(self.world.tys.b(ty)), target, depth + 1)
+            }
+            K::Adt | K::Tuple | K::FnPtr | K::FnDef | K::Alias | K::Closure | K::ConstExpr => self
                 .world
                 .tys
                 .args_of(ty)

@@ -7198,6 +7198,14 @@ fn emit_nrx_record_with_rlib_into(
                 collect_foreign_defs_in_ty(world, world.tys.inner(ty), total_defs, seen_tys, out);
                 collect_foreign_defs_in_ty(world, Ty(world.tys.b(ty)), total_defs, seen_tys, out);
             }
+            K::ConstExpr => {
+                if world.tys.a(ty) == crate::ty::CONST_OP_ASSOC {
+                    let d = world.tys.b(ty);
+                    if (d as usize) < total_defs && world.ext.def_src.contains_key(&d) {
+                        out.insert(d);
+                    }
+                }
+            }
             K::Adt | K::Alias | K::FnDef | K::Foreign => {
                 let d = world.tys.a(ty);
                 if (d as usize) < total_defs && world.ext.def_src.contains_key(&d) {
@@ -8442,8 +8450,36 @@ fn encode_nrx_ty_text_cl(world: &World, ty: Ty, out: &mut String, depth: u8, cl:
         }
         K::ConstInt => {
             out.push('k');
-            let _ = write!(out, "{a}");
+            let _ = write!(out, "{}", world.tys.const_int_val(ty));
             out.push(';');
+        }
+        K::ConstExpr => {
+            let args = world.tys.args_of(ty);
+            if a == crate::ty::CONST_OP_ASSOC {
+                out.push('Y');
+                if !encode_nrx_def_text(world, b, out) {
+                    return false;
+                }
+            } else if a == crate::ty::CONST_OP_ASSOC_NAME {
+                let s = world.syms.str(b);
+                out.push('W');
+                let _ = write!(out, "{}:{s}", s.len());
+            } else {
+                out.push('Z');
+                let _ = write!(out, "{a}:{b}");
+            }
+            out.push('(');
+            let _ = write!(out, "{}", args.len());
+            out.push(':');
+            for (i, &arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !encode_nrx_ty_text_cl(world, arg, out, depth + 1, cl) {
+                    return false;
+                }
+            }
+            out.push(')');
         }
         K::Foreign => {
             out.push('x');
@@ -10381,7 +10417,7 @@ fn export_generic_arg(
         K::ConstInt => {
             let empty_list = builder.list(&[]);
             let usize_ty = builder.ty(schema::Ty::Uint, schema::INT_ISIZE, 0, 0, empty_list);
-            let k = builder.konst(schema::Const::Leaf, usize_ty, 0, empty_list, world.tys.a(arg) as u128);
+            let k = builder.konst(schema::Const::Leaf, usize_ty, 0, empty_list, world.tys.const_int_val(arg));
             schema::tagged(schema::TAG_CONST, k)
         }
         _ => schema::tagged(schema::TAG_TY, export_ty(world, builder, def_map, erased_region, arg, memo)),
@@ -10444,7 +10480,7 @@ pub fn export_ty(
             let usize_ty = builder.ty(schema::Ty::Uint, schema::INT_ISIZE, 0, 0, empty_list);
             let len_ty = Ty(world.tys.b(ty));
             let len_k = match world.tys.kind(len_ty) {
-                K::ConstInt => builder.konst(schema::Const::Leaf, usize_ty, 0, empty_list, world.tys.a(len_ty) as u128),
+                K::ConstInt => builder.konst(schema::Const::Leaf, usize_ty, 0, empty_list, world.tys.const_int_val(len_ty)),
                 K::Param => {
                     let idx = world.tys.a(len_ty);
                     let pname = builder.str(&format!("N{idx}"));

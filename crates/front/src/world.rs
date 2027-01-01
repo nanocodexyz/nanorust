@@ -627,6 +627,7 @@ pub struct World {
     pub bounds: BoundsMap,
     pub proj_bounds: ProjBoundsMap,
     pub const_values: std::sync::Arc<FastMap<u32, ConstVal>>,
+    pub const_exprs: std::sync::Arc<FastMap<u32, Ty>>,
     pub closures: Vec<ClosureInfo>,
     pub closures_by_parent: FastMap<u32, Vec<u32>>,
     pub extern_closure_symbols: std::sync::Arc<FastMap<u32, String>>,
@@ -1277,7 +1278,7 @@ impl World {
             return false;
         }
         match self.tys.kind(ty) {
-            K::Dyn | K::Foreign | K::ConstInt | K::ArrayConst | K::Closure => true,
+            K::Dyn | K::Foreign | K::ConstInt | K::ArrayConst | K::ConstExpr | K::Closure => true,
             K::FnPtr if self.tys.b(ty) != 0 => true,
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => self.ty_needs_nrx_meta(self.tys.inner(ty), depth + 1),
             K::Tuple | K::Adt | K::FnDef | K::FnPtr | K::Alias => {
@@ -1437,9 +1438,35 @@ impl World {
                 out.push(';');
             }
             K::ConstInt => {
-                out.push('k');
-                push_u32_str(out, a);
-                out.push(';');
+                use std::fmt::Write as _;
+                let _ = write!(out, "k{};", self.tys.const_int_val(ty));
+            }
+            K::ConstExpr => {
+                use std::fmt::Write as _;
+                let args = self.tys.args_of(ty);
+                if a == crate::ty::CONST_OP_ASSOC {
+                    out.push('Y');
+                    if !self.encode_nrx_def_ref(b, out) {
+                        return false;
+                    }
+                } else if a == crate::ty::CONST_OP_ASSOC_NAME {
+                    let s = self.syms.str(b);
+                    let _ = write!(out, "W{}:{s}", s.len());
+                } else {
+                    let _ = write!(out, "Z{a}:{b}");
+                }
+                out.push('(');
+                push_u32_str(out, args.len() as u32);
+                out.push(':');
+                for (i, &arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !self.encode_nrx_ty(arg, out, depth + 1) {
+                        return false;
+                    }
+                }
+                out.push(')');
             }
             K::Foreign => {
                 out.push('x');
@@ -1773,7 +1800,10 @@ impl World {
                 let _ = write!(out, "; {}]", tys.b(ty));
             }
             K::ConstInt => {
-                let _ = write!(out, "{}", tys.a(ty));
+                let _ = write!(out, "{}", tys.const_int_val(ty));
+            }
+            K::ConstExpr => {
+                let _ = write!(out, "{{const#{}}}", ty.0);
             }
             K::ArrayConst => {
                 out.push('[');
@@ -1901,6 +1931,7 @@ impl World {
             dyn_preds,
             new_syms,
             loaded_adts: Vec::new(),
+            const_wide: self.tys.const_wide.clone(),
         }
     }
 
@@ -1962,6 +1993,7 @@ impl World {
             dyn_preds,
             new_syms,
             loaded_adts,
+            const_wide: self.tys.const_wide.clone(),
         }
     }
 
@@ -2021,6 +2053,34 @@ impl World {
         let kind = delta.kind[rel];
         let raw_a = delta.a[rel];
         let raw_b = delta.b[rel];
+        if kind == K::ConstInt {
+            let interned = if raw_b == 0 {
+                self.tys.const_int(raw_a)
+            } else {
+                let val = delta.const_wide[raw_a as usize];
+                self.tys.const_int_u128(val)
+            };
+            memo[rel] = interned;
+            return interned;
+        }
+        if kind == K::ConstExpr {
+            let new_b = if raw_a == crate::ty::CONST_OP_ASSOC {
+                self.translate_def_from_delta(delta, raw_b)
+            } else if raw_a == crate::ty::CONST_OP_ASSOC_NAME {
+                self.translate_sym_from_delta(delta, raw_b)
+            } else {
+                raw_b
+            };
+            let s0 = delta.args_start[rel] as usize;
+            let s1 = delta.args_start[rel + 1] as usize;
+            let mut new_args = Vec::with_capacity(s1 - s0);
+            for &arg in &delta.args[s0..s1] {
+                new_args.push(self.translate_ty_from_delta_with_closures(delta, closures, arg, memo));
+            }
+            let interned = self.tys.const_expr(raw_a, new_b, &new_args);
+            memo[rel] = interned;
+            return interned;
+        }
         if kind == K::Dyn {
             let interned = if raw_a >= delta.base_dyns {
                 let drel = (raw_a - delta.base_dyns) as usize;
@@ -2105,6 +2165,7 @@ pub struct WorkerWorldDelta {
     pub dyn_preds: Vec<Vec<crate::deps::DynPred>>,
     pub new_syms: Vec<Box<str>>,
     pub loaded_adts: Vec<u128>,
+    pub const_wide: Vec<u128>,
 }
 
 impl WorkerWorldDelta {
@@ -2124,6 +2185,7 @@ impl WorkerWorldDelta {
             dyn_preds: Vec::new(),
             new_syms: Vec::new(),
             loaded_adts: Vec::new(),
+            const_wide: Vec::new(),
         }
     }
 
@@ -2145,6 +2207,9 @@ impl WorkerWorldDelta {
         }
         if !slice.new_syms.is_empty() {
             self.new_syms.append(&mut slice.new_syms);
+        }
+        if slice.const_wide.len() > self.const_wide.len() {
+            self.const_wide = slice.const_wide;
         }
     }
 }
@@ -2203,6 +2268,7 @@ pub struct WorldSnapshot {
     bounds: BoundsMap,
     proj_bounds: ProjBoundsMap,
     const_values: std::sync::Arc<FastMap<u32, ConstVal>>,
+    const_exprs: std::sync::Arc<FastMap<u32, Ty>>,
     closures: Vec<ClosureInfo>,
     closures_by_parent: FastMap<u32, Vec<u32>>,
     extern_closure_symbols: std::sync::Arc<FastMap<u32, String>>,
@@ -2317,6 +2383,7 @@ impl WorldSnapshot {
             bounds: world.bounds.clone(),
             proj_bounds: world.proj_bounds.clone(),
             const_values: world.const_values.clone(),
+            const_exprs: world.const_exprs.clone(),
             closures: world.closures.clone(),
             closures_by_parent: world.closures_by_parent.clone(),
             extern_closure_symbols: world.extern_closure_symbols.clone(),
@@ -2426,6 +2493,7 @@ impl WorldSnapshot {
             bounds: self.bounds.clone(),
             proj_bounds: self.proj_bounds.clone(),
             const_values: self.const_values.clone(),
+            const_exprs: self.const_exprs.clone(),
             closures: self.closures.clone(),
             closures_by_parent: self.closures_by_parent.clone(),
             extern_closure_symbols: self.extern_closure_symbols.clone(),
@@ -2602,6 +2670,7 @@ impl World {
             bounds: std::sync::Arc::clone(&self.bounds),
             proj_bounds: std::sync::Arc::clone(&self.proj_bounds),
             const_values: std::sync::Arc::clone(&self.const_values),
+            const_exprs: std::sync::Arc::clone(&self.const_exprs),
             closures: if with_closures { self.closures.clone() } else { Vec::new() },
             closures_by_parent: if with_closures && with_lower_caches {
                 self.closures_by_parent.clone()

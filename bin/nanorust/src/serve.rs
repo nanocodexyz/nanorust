@@ -4,11 +4,12 @@ use crate::http::{Mirror, object_path, store_object_verified};
 use crate::store::Store;
 use nanorust::batch::{self, BorrowedRecord, BorrowedStatus, Route, Slot};
 use nanorust::cas_core::{
-    EvictedObject, FLIGHT_SLOTS_PER_SHARD_DEFAULT, FRESH_SLOTS_PER_SHARD_DEFAULT, FlightKey, FlightShard, FlightStep, FreshnessShard,
-    HOT_CACHE_BYTES_DEFAULT, HOT_CACHE_ENTRY_BYTES_MAX, HOT_CACHE_SLOTS_PER_SHARD_DEFAULT, HotCacheShard, INDEX_SLOTS_PER_SHARD_DEFAULT,
-    LEASE_SLOTS_PER_SHARD_DEFAULT, LeaseShard, MANIFEST_RING_PER_KEY_MAX, ManifestEntry, ManifestShard, OBJECT_SLOTS_PER_SHARD_DEFAULT,
-    ObjectKey, ObjectKind, ObjectShard, PutOutcome, Refusal, SHARD_COUNT, SHARD_MASK, SLAB_BYTES_MAX, hot_cache_shard_budget_bytes,
-    shard_budget_bytes, shard_of_digest,
+    CACHE_EPOCH_NAMESPACES_DEFAULT, CacheEpochTable, EvictedObject, FLIGHT_SLOTS_PER_SHARD_DEFAULT, FRESH_SLOTS_PER_SHARD_DEFAULT,
+    FlightKey, FlightShard, FlightStep, FreshnessShard, HOT_CACHE_BYTES_DEFAULT, HOT_CACHE_ENTRY_BYTES_MAX,
+    HOT_CACHE_SLOTS_PER_SHARD_DEFAULT, HotCacheShard, INDEX_SLOTS_PER_SHARD_DEFAULT, LEASE_SLOTS_PER_SHARD_DEFAULT, LeaseShard,
+    MANIFEST_RING_PER_KEY_MAX, ManifestEntry, ManifestShard, OBJECT_SLOTS_PER_SHARD_DEFAULT, ObjectKey, ObjectKind, ObjectShard,
+    PutOutcome, Refusal, SESSION_PIN_SESSIONS_DEFAULT, SHARD_COUNT, SHARD_MASK, SLAB_BYTES_MAX, SessionPinTable,
+    hot_cache_shard_budget_bytes, shard_budget_bytes, shard_of_digest,
 };
 use nanorust::meet::{self, Answer, Ask, Verb};
 use nanorust::remote::{self, Object};
@@ -324,6 +325,29 @@ impl Stats {
             }
         }
     }
+
+    fn write_status_json_into(&self, uptime_secs: u64, namespace: &str, cache_epoch: &str, out: &mut Vec<u8>) {
+        use std::io::Write as _;
+        out.clear();
+        let entries = self.entries.load(Ordering::Relaxed);
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        let hits = self.hits.load(Ordering::Relaxed);
+        let misses = self.misses.load(Ordering::Relaxed);
+        match &self.identity {
+            Some(identity) => {
+                let _ = writeln!(
+                    out,
+                    "{{\"namespace\":\"{namespace}\",\"cache_epoch\":\"{cache_epoch}\",\"entries\":{entries},\"bytes\":{bytes},\"hits\":{hits},\"misses\":{misses},\"uptime_secs\":{uptime_secs},\"node\":\"{identity}\"}}"
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "{{\"namespace\":\"{namespace}\",\"cache_epoch\":\"{cache_epoch}\",\"entries\":{entries},\"bytes\":{bytes},\"hits\":{hits},\"misses\":{misses},\"uptime_secs\":{uptime_secs}}}"
+                );
+            }
+        }
+    }
 }
 
 struct Forward {
@@ -604,6 +628,8 @@ struct Server {
     flight_shards: Box<[FlightWaitShard]>,
     fresh_shards: Box<[Mutex<FreshnessShard>]>,
     lease_shards: Box<[Mutex<LeaseShard>]>,
+    cache_epochs: Mutex<CacheEpochTable>,
+    session_pins: Mutex<SessionPinTable>,
     disk_indexed: AtomicBool,
     #[cfg(target_os = "linux")]
     reactor: Option<Reactor>,
@@ -1472,6 +1498,420 @@ impl Server {
         }
     }
 
+    fn epoch_file_path(&self) -> PathBuf {
+        self.store.layout.root.join("cache_epochs.txt")
+    }
+
+    fn persist_epochs(&self, encoded: &str) {
+        let _ = crate::store::write_atomic(&self.epoch_file_path(), encoded.as_bytes(), 0o644);
+    }
+
+    fn current_epoch(&self, namespace: &str) -> String {
+        let (epoch, encoded) = {
+            let mut guard = self.cache_epochs.lock().unwrap_or_else(|p| p.into_inner());
+            let (ep, created) = guard.get_or_create(namespace, now_ns());
+            let enc = created.then(|| guard.encode_text());
+            (ep, enc)
+        };
+        if let Some(text) = encoded {
+            self.persist_epochs(&text);
+        }
+        epoch
+    }
+
+    fn rotate_epoch(&self, namespace: &str) -> (Option<String>, String) {
+        let (prev, next, encoded) = {
+            let mut guard = self.cache_epochs.lock().unwrap_or_else(|p| p.into_inner());
+            let (prev, next) = guard.rotate(namespace, now_ns());
+            let enc = guard.encode_text();
+            (prev, next, enc)
+        };
+        self.persist_epochs(&encoded);
+        (prev, next)
+    }
+
+    fn unpin_object_blobs(&self, digests: &[Digest]) {
+        for digest in digests {
+            let Some(key) = ObjectKey::from_object(&Object::Blob(*digest)) else {
+                continue;
+            };
+            let mut shard = self.object_shards[key.shard()].write().unwrap_or_else(|p| p.into_inner());
+            shard.unpin(&key);
+        }
+    }
+
+    fn touch_session_lease(&self, session_id: &str, ttl_ms: u64) -> (bool, u64) {
+        let elapsed_ms = u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (created, bounded_ttl, released) = {
+            let mut guard = self.session_pins.lock().unwrap_or_else(|p| p.into_inner());
+            guard.touch_or_create(session_id, elapsed_ms, ttl_ms)
+        };
+        if !released.is_empty() {
+            self.unpin_object_blobs(&released);
+        }
+        (created, bounded_ttl)
+    }
+
+    fn pin_blob_for_session(&self, session_id: &str, digest: Digest) -> bool {
+        let added = {
+            let mut guard = self.session_pins.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pin_digest(session_id, digest)
+        };
+        match added {
+            Some(true) => {
+                if let Some(key) = ObjectKey::from_object(&Object::Blob(digest)) {
+                    let mut shard = self.object_shards[key.shard()].write().unwrap_or_else(|p| p.into_inner());
+                    let _ = shard.pin(&key);
+                }
+                true
+            }
+            Some(false) => true,
+            None => false,
+        }
+    }
+
+    fn read_action_payload(&self, key: &Digest) -> Option<Vec<u8>> {
+        let obj = Object::Action(*key);
+        if let Some(cached) = self.hot_cache_get(&obj) {
+            self.touch_object_lru(&obj);
+            return Some(cached.to_vec());
+        }
+        let mut out = Vec::new();
+        if self.read_object_append(&obj, &mut out).is_ok() {
+            self.hot_cache_put(&obj, &out);
+            self.touch_object_lru(&obj);
+            self.store.touch_action(key);
+            return Some(out);
+        }
+        None
+    }
+
+    fn prepare_action(&self, pre_key: &Digest, slabs: &mut WorkerSlabs) -> ReplyHead {
+        self.stats.lookups.fetch_add(1, Ordering::Relaxed);
+        let req = match batch::PrepareRequest::decode_json(&slabs.req.body) {
+            Ok(req) => req,
+            Err(error) => return reply_text(&mut slabs.resp_body, 400, &format!("{error}\n")),
+        };
+        let (lease_created, ttl_ms) = self.touch_session_lease(&req.session_id, req.pin_ttl_ms);
+        let cache_epoch = self.current_epoch(&req.namespace);
+        let epoch_mismatch = req
+            .known_cache_epoch
+            .as_deref()
+            .is_some_and(|known| !known.is_empty() && known != cache_epoch);
+
+        self.refresh(pre_key, &mut slabs.evict_scratch);
+        self.manifests_newest_into(pre_key, &mut slabs.manifest_scratch, &mut slabs.manifest_list);
+        let manifests = slabs.manifest_list.clone();
+
+        let mut matched: Option<(Digest, Vec<u8>)> = None;
+        if let Some(key) = req.action_key
+            && let Some(bytes) = self.read_action_payload(&key)
+        {
+            matched = Some((key, bytes));
+        }
+        if matched.is_none() {
+            for manifest in &manifests {
+                let candidate = nanorust::key::action_key(pre_key, manifest);
+                if let Some(bytes) = self.read_action_payload(&candidate) {
+                    matched = Some((candidate, bytes));
+                    break;
+                }
+            }
+        }
+
+        if let Some((matched_key, action_bytes)) = matched {
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+            self.stats.lookup_hits.fetch_add(1, Ordering::Relaxed);
+            let mut pinned_count = 0usize;
+            if let Some(out_blobs) = nanorust::key::action_blobs(&action_bytes) {
+                let mut seen = BTreeSet::new();
+                for digest in out_blobs {
+                    if seen.insert(digest)
+                        && self.object_size_fast(&Object::Blob(digest)).is_some()
+                        && self.pin_blob_for_session(&req.session_id, digest)
+                    {
+                        pinned_count += 1;
+                    }
+                }
+            }
+            let response = batch::PrepareResponse {
+                hit: true,
+                cache_epoch,
+                epoch_mismatch,
+                matched_action_key: Some(matched_key),
+                action_bytes: Some(action_bytes),
+                manifests,
+                missing_blobs: Vec::new(),
+                probed_inputs: false,
+                pinned_count,
+                lease_created,
+                ttl_ms,
+            };
+            let json = response.encode_json();
+            return reply_typed(&mut slabs.resp_body, 200, "application/json", json.as_bytes());
+        }
+
+        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        let mut seen = BTreeSet::new();
+        let mut missing_blobs = Vec::new();
+        let mut pinned_count = 0usize;
+        for digest in req.input_blobs {
+            if !seen.insert(digest) {
+                continue;
+            }
+            if self.object_size_fast(&Object::Blob(digest)).is_some() {
+                if self.pin_blob_for_session(&req.session_id, digest) {
+                    pinned_count += 1;
+                }
+            } else {
+                missing_blobs.push(digest);
+            }
+        }
+        let response = batch::PrepareResponse {
+            hit: false,
+            cache_epoch,
+            epoch_mismatch,
+            matched_action_key: None,
+            action_bytes: None,
+            manifests,
+            missing_blobs,
+            probed_inputs: true,
+            pinned_count,
+            lease_created,
+            ttl_ms,
+        };
+        let json = response.encode_json();
+        reply_typed(&mut slabs.resp_body, 200, "application/json", json.as_bytes())
+    }
+
+    fn verify_and_pin(&self, slabs: &mut WorkerSlabs) -> ReplyHead {
+        if slabs.req.method != "POST" {
+            return reply_text(&mut slabs.resp_body, 405, "");
+        }
+        let req = match batch::VerifyAndPinRequest::decode_json(&slabs.req.body) {
+            Ok(req) => req,
+            Err(error) => return reply_text(&mut slabs.resp_body, 400, &format!("{error}\n")),
+        };
+        let (lease_created, ttl_ms) = self.touch_session_lease(&req.session_id, req.pin_ttl_ms);
+        let cache_epoch = self.current_epoch(&req.namespace);
+        let epoch_mismatch = req
+            .known_cache_epoch
+            .as_deref()
+            .is_some_and(|known| !known.is_empty() && known != cache_epoch);
+        if epoch_mismatch {
+            let response = batch::VerifyAndPinResponse {
+                cache_epoch,
+                epoch_mismatch: true,
+                lease_created,
+                ttl_ms,
+                pinned_count: 0,
+                missing_digests: Vec::new(),
+                unpinned_digests: Vec::new(),
+            };
+            let json = response.encode_json();
+            return reply_typed(&mut slabs.resp_body, 200, "application/json", json.as_bytes());
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut missing_digests = Vec::new();
+        let mut unpinned_digests = Vec::new();
+        let mut pinned_count = 0usize;
+        for digest in req.digests {
+            if !seen.insert(digest) {
+                continue;
+            }
+            if self.object_size_fast(&Object::Blob(digest)).is_none() {
+                missing_digests.push(digest);
+            } else if self.pin_blob_for_session(&req.session_id, digest) {
+                pinned_count += 1;
+            } else {
+                unpinned_digests.push(digest);
+            }
+        }
+        let response = batch::VerifyAndPinResponse {
+            cache_epoch,
+            epoch_mismatch: false,
+            lease_created,
+            ttl_ms,
+            pinned_count,
+            missing_digests,
+            unpinned_digests,
+        };
+        let json = response.encode_json();
+        reply_typed(&mut slabs.resp_body, 200, "application/json", json.as_bytes())
+    }
+
+    fn purge(&self, role: Role, slabs: &mut WorkerSlabs) -> ReplyHead {
+        if slabs.req.method != "POST" {
+            return reply_text(&mut slabs.resp_body, 405, "");
+        }
+        if self.read_only {
+            return reply_text(&mut slabs.resp_body, 403, "read-only\n");
+        }
+        if role != Role::Write {
+            return reply_text(&mut slabs.resp_body, 403, "read-only token\n");
+        }
+        let (namespace, clear_objects) = if slabs.req.body.is_empty() {
+            (batch::DEFAULT_NAMESPACE.to_string(), false)
+        } else {
+            let Ok(text) = std::str::from_utf8(&slabs.req.body) else {
+                return reply_text(&mut slabs.resp_body, 400, "purge body is not UTF-8\n");
+            };
+            let val = match nanorust::json::parse(text) {
+                Ok(val) => val,
+                Err(err) => return reply_text(&mut slabs.resp_body, 400, &format!("{err}\n")),
+            };
+            let ns = val
+                .get("namespace")
+                .and_then(nanorust::json::Value::text)
+                .unwrap_or(batch::DEFAULT_NAMESPACE)
+                .to_string();
+            if !batch::is_valid_namespace(&ns) {
+                return reply_text(&mut slabs.resp_body, 400, "invalid namespace\n");
+            }
+            let clear = matches!(val.get("clear_objects"), Some(nanorust::json::Value::Bool(true)));
+            (ns, clear)
+        };
+        let (previous_epoch, cache_epoch) = self.rotate_epoch(&namespace);
+        let mut purged_objects = 0u64;
+        if clear_objects {
+            let released = {
+                let mut pins = self.session_pins.lock().unwrap_or_else(|p| p.into_inner());
+                pins.clear_all()
+            };
+            if !released.is_empty() {
+                self.unpin_object_blobs(&released);
+            }
+            for shard in &self.hot_cache_shards {
+                let mut guard = shard.write().unwrap_or_else(|p| p.into_inner());
+                let keys: Vec<ObjectKey> = guard.iter_keys().collect();
+                for k in keys {
+                    let _ = guard.remove(&k);
+                }
+            }
+            for shard in &self.object_shards {
+                let mut guard = shard.write().unwrap_or_else(|p| p.into_inner());
+                while let Some(item) = guard.evict_one() {
+                    self.stats.entries.fetch_sub(1, Ordering::Relaxed);
+                    self.stats.bytes.fetch_sub(item.bytes, Ordering::Relaxed);
+                    let obj = item.key.to_object();
+                    let _ = fs::remove_file(object_path(&self.store, &obj));
+                    if item.key.kind == ObjectKind::Manifest {
+                        let m_shard = shard_of_digest(&item.key.primary);
+                        let mut mguard = self.manifest_shards[m_shard].write().unwrap_or_else(|p| p.into_inner());
+                        mguard.remove_manifest(&item.key.primary, &item.key.secondary);
+                    }
+                    purged_objects += 1;
+                }
+            }
+        }
+        let prev_json = match previous_epoch {
+            Some(prev) => format!("\"{prev}\""),
+            None => "null".to_string(),
+        };
+        let body = format!(
+            "{{\"namespace\":\"{namespace}\",\"previous_epoch\":{prev_json},\"cache_epoch\":\"{cache_epoch}\",\"purged_objects\":{purged_objects}}}
+"
+        );
+        reply_typed(&mut slabs.resp_body, 200, "application/json", body.as_bytes())
+    }
+
+    fn shard_select(&self, slabs: &mut WorkerSlabs) -> ReplyHead {
+        if slabs.req.method != "POST" {
+            return reply_text(&mut slabs.resp_body, 405, "");
+        }
+        let Ok(text) = std::str::from_utf8(&slabs.req.body) else {
+            return reply_text(&mut slabs.resp_body, 400, "shard select body is not UTF-8\n");
+        };
+        let val = match nanorust::json::parse(text) {
+            Ok(val) => val,
+            Err(err) => return reply_text(&mut slabs.resp_body, 400, &format!("{err}\n")),
+        };
+        let estimated_work_ms = match val.get("estimated_work_ms") {
+            Some(nanorust::json::Value::Number(num)) => num.parse::<u64>().unwrap_or(1000),
+            _ => 1000,
+        };
+        let affinity_key = match val.get("affinity_key") {
+            None | Some(nanorust::json::Value::Null) => None,
+            Some(nanorust::json::Value::Text(hex)) => match Digest::from_hex(hex) {
+                Some(digest) => Some(digest),
+                None => return reply_text(&mut slabs.resp_body, 400, "invalid affinity_key\n"),
+            },
+            _ => return reply_text(&mut slabs.resp_body, 400, "affinity_key must be a string\n"),
+        };
+        let Some(nanorust::json::Value::List(items)) = val.get("workers") else {
+            return reply_text(&mut slabs.resp_body, 400, "missing workers array\n");
+        };
+        if items.is_empty() || items.len() > shard::SHARDS_MAX {
+            return reply_text(&mut slabs.resp_body, 400, "workers count out of range\n");
+        }
+        let mut workers = Vec::with_capacity(items.len());
+        let mut ids = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(id) = item.get("id").and_then(nanorust::json::Value::text) else {
+                return reply_text(&mut slabs.resp_body, 400, "worker missing id\n");
+            };
+            let speed_score = match item.get("speed_score") {
+                Some(nanorust::json::Value::Number(num)) => num.parse::<u32>().unwrap_or(1000),
+                _ => 1000,
+            };
+            let rtt_ms = match item.get("rtt_ms") {
+                Some(nanorust::json::Value::Number(num)) => num.parse::<u32>().unwrap_or(1),
+                _ => 1,
+            };
+            let active_jobs = match item.get("active_jobs") {
+                Some(nanorust::json::Value::Number(num)) => num.parse::<u32>().unwrap_or(0),
+                _ => 0,
+            };
+            let max_slots = match item.get("max_slots") {
+                Some(nanorust::json::Value::Number(num)) => num.parse::<u32>().unwrap_or(1),
+                _ => 1,
+            };
+            let healthy = match item.get("healthy") {
+                Some(nanorust::json::Value::Bool(flag)) => *flag,
+                _ => true,
+            };
+            ids.push(id.to_string());
+            workers.push(shard::WorkerProfile {
+                id: id.to_string(),
+                speed_score,
+                rtt_ms,
+                active_jobs,
+                max_slots,
+                healthy,
+            });
+        }
+        let ranked = shard::rank_workers(&workers, estimated_work_ms, affinity_key.as_ref());
+        let cas_owner = affinity_key.as_ref().map(|key| ids[shard::owner(key, &ids)].clone());
+        use std::fmt::Write as _;
+        let mut out = String::from("{");
+        match ranked.first() {
+            Some(best) => {
+                let _ = write!(out, "\"selected\":\"{}\"", best.id);
+            }
+            None => out.push_str("\"selected\":null"),
+        }
+        match cas_owner {
+            Some(owner) => {
+                let _ = write!(out, ",\"cas_owner\":\"{owner}\"");
+            }
+            None => out.push_str(",\"cas_owner\":null"),
+        }
+        out.push_str(",\"ranked\":[");
+        for (i, entry) in ranked.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"id\":\"{}\",\"predicted_completion_us\":{},\"load_factor_milli\":{},\"affinity_score\":{}}}",
+                entry.id, entry.predicted_completion_us, entry.load_factor_milli, entry.affinity_score
+            );
+        }
+        out.push_str("]}\n");
+        reply_typed(&mut slabs.resp_body, 200, "application/json", out.as_bytes())
+    }
+
     fn lookup(&self, pre_key: &Digest, slabs: &mut WorkerSlabs) -> ReplyHead {
         self.stats.lookups.fetch_add(1, Ordering::Relaxed);
         self.refresh(pre_key, &mut slabs.evict_scratch);
@@ -1524,6 +1964,7 @@ impl Server {
                 reply_text(&mut slabs.resp_body, 403, "read-only\n")
             }
             ("POST", Route::Upload) => self.upload(role, family, slabs),
+            ("POST", Route::Prepare) => self.prepare_action(family, slabs),
             _ => reply_text(&mut slabs.resp_body, 405, ""),
         }
     }
@@ -1859,6 +2300,34 @@ impl Server {
                 }
                 _ => reply_text(&mut slabs.resp_body, 405, ""),
             };
+        }
+        if slabs.req.path == batch::STATUS_PATH || slabs.req.path.starts_with("/v1/status?") {
+            return match slabs.req.method.as_str() {
+                "GET" => {
+                    let namespace = slabs
+                        .req
+                        .path
+                        .split_once("?namespace=")
+                        .map_or(batch::DEFAULT_NAMESPACE, |(_, ns)| ns);
+                    if !batch::is_valid_namespace(namespace) {
+                        return reply_text(&mut slabs.resp_body, 400, "invalid namespace\n");
+                    }
+                    let epoch = self.current_epoch(namespace);
+                    self.stats
+                        .write_status_json_into(self.clock.elapsed().as_secs(), namespace, &epoch, &mut slabs.resp_body);
+                    reply_slab(200, Some("application/json"))
+                }
+                _ => reply_text(&mut slabs.resp_body, 405, ""),
+            };
+        }
+        if slabs.req.path == batch::VERIFY_AND_PIN_PATH {
+            return self.verify_and_pin(slabs);
+        }
+        if slabs.req.path == batch::PURGE_PATH {
+            return self.purge(role, slabs);
+        }
+        if slabs.req.path == batch::SHARD_SELECT_PATH {
+            return self.shard_select(slabs);
         }
         if let Some((pre_key, key)) = meet::parse_path(&slabs.req.path) {
             return self.lease(role, &pre_key, &key, slabs);
@@ -2264,6 +2733,15 @@ pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
         .map(|_| Mutex::new(LeaseShard::new(LEASE_SLOTS_PER_SHARD_DEFAULT)))
         .collect::<Vec<_>>()
         .into_boxed_slice();
+    let epoch_file = store.layout.root.join("cache_epochs.txt");
+    let mut epoch_table = match fs::read_to_string(&epoch_file) {
+        Ok(text) => CacheEpochTable::decode_text(&text, CACHE_EPOCH_NAMESPACES_DEFAULT),
+        Err(_) => CacheEpochTable::new(CACHE_EPOCH_NAMESPACES_DEFAULT),
+    };
+    let (_, epoch_created) = epoch_table.get_or_create(batch::DEFAULT_NAMESPACE, now_ns());
+    if epoch_created || !epoch_file.is_file() {
+        let _ = crate::store::write_atomic(&epoch_file, epoch_table.encode_text().as_bytes(), 0o644);
+    }
     #[cfg(target_os = "linux")]
     let reactor = Reactor::new().ok();
     say!(
@@ -2300,6 +2778,8 @@ pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
         flight_shards,
         fresh_shards,
         lease_shards,
+        cache_epochs: Mutex::new(epoch_table),
+        session_pins: Mutex::new(SessionPinTable::new(SESSION_PIN_SESSIONS_DEFAULT)),
         disk_indexed: AtomicBool::new(!has_existing),
         #[cfg(target_os = "linux")]
         reactor,
