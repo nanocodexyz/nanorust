@@ -485,6 +485,7 @@ pub enum ConstVal {
     Repeat(Box<ConstVal>, usize),
     Tuple(Vec<ConstVal>),
     Struct(u32, Vec<ConstVal>),
+    Function(Ty),
     Ref(Box<ConstVal>),
     StaticRef(u32),
     FieldAddr(Box<ConstVal>, u32),
@@ -1768,6 +1769,10 @@ impl World {
                 out.push(':');
                 push_hex_bytes(out, b);
                 true
+            }
+            ConstVal::Function(ty) => {
+                out.push('H');
+                self.encode_nrx_ty(*ty, out, depth + 1)
             }
             ConstVal::Uninit => {
                 out.push('X');

@@ -740,7 +740,7 @@ struct Invocation {
     leading_colon: bool,
 }
 
-fn asm_input_macros(stream: &Stream, node: u32, mut at: usize, end: usize, out: &mut Vec<Invocation>) {
+fn eager_input_macros(stream: &Stream, node: u32, mut at: usize, end: usize, out: &mut Vec<Invocation>) {
     let kinds = &stream.tokens.kind;
     while at + 2 < end {
         if !kinds[at].is_ident_like() || kinds[at + 1] != T::Bang || !kinds[at + 2].is_open() {
@@ -2319,12 +2319,14 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                             }
                             at += 1;
                         }
-                        if segments.last().is_some_and(|s| matches!(s.as_str(), "asm" | "naked_asm"))
+                        let asm = segments.last().is_some_and(|s| matches!(s.as_str(), "asm" | "naked_asm"))
                             && (segments.len() == 1
-                                || segments.len() == 3 && matches!(segments[0].as_str(), "core" | "std") && segments[1] == "arch")
-                        {
+                                || segments.len() == 3 && matches!(segments[0].as_str(), "core" | "std") && segments[1] == "arch");
+                        let concat = segments.last().is_some_and(|s| s == "concat")
+                            && (segments.len() == 1 || segments.len() == 2 && matches!(segments[0].as_str(), "core" | "std"));
+                        if asm || concat {
                             let open = bang as usize + 1;
-                            asm_input_macros(&stream, node, open + 1, stream.close(open), &mut invocations);
+                            eager_input_macros(&stream, node, open + 1, stream.close(open), &mut invocations);
                         }
                         let leading_colon =
                             tokens.kind[path_lo as usize] == T::Colon && tokens.kind.get(path_lo as usize + 1) == Some(&T::Colon);

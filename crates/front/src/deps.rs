@@ -3901,6 +3901,10 @@ impl World {
                 b'5' => Some(ConstVal::StdInit(StdInitKind::BTreeMapEmpty)),
                 _ => None,
             },
+            b'H' => {
+                let ty = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                (self.tys.kind(ty) == K::FnDef).then_some(ConstVal::Function(ty))
+            }
             b'X' => Some(ConstVal::Uninit),
             _ => None,
         }

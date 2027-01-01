@@ -885,6 +885,42 @@ fn collect_edits(
     edits
 }
 
+fn x86_feature_probe(name: &str) -> Option<String> {
+    let (leaf, register, bit, state) = match name {
+        "pclmulqdq" => (1, "ecx", 1, 0),
+        "ssse3" => (1, "ecx", 9, 0),
+        "fma" => (1, "ecx", 12, 6),
+        "sse4.1" => (1, "ecx", 19, 0),
+        "sse4.2" => (1, "ecx", 20, 0),
+        "popcnt" => (1, "ecx", 23, 0),
+        "aes" => (1, "ecx", 25, 0),
+        "avx" => (1, "ecx", 28, 6),
+        "bmi1" => (7, "ebx", 3, 0),
+        "avx2" => (7, "ebx", 5, 6),
+        "bmi2" => (7, "ebx", 8, 0),
+        "avx512f" => (7, "ebx", 16, 230),
+        "avx512dq" => (7, "ebx", 17, 230),
+        "adx" => (7, "ebx", 19, 0),
+        "sha" => (7, "ebx", 29, 0),
+        "avx512bw" => (7, "ebx", 30, 230),
+        "avx512vl" => (7, "ebx", 31, 230),
+        "vaes" => (7, "ecx", 9, 6),
+        "vpclmulqdq" => (7, "ecx", 10, 6),
+        _ => return None,
+    };
+    let arch = "::core::arch::x86_64";
+    let mut probe = format!(
+        "(unsafe {{ {arch}::__cpuid(0).eax >= {leaf}u32 && ({arch}::__cpuid_count({leaf}u32, 0u32).{register} & (1u32 << {bit}u32)) != 0u32"
+    );
+    if state != 0 {
+        probe.push_str(&format!(
+            " && ({arch}::__cpuid(1).ecx & 0x1c000000u32) == 0x1c000000u32 && ({arch}::_xgetbv(0u32) & {state}u64) == {state}u64"
+        ));
+    }
+    probe.push_str(" })");
+    Some(probe)
+}
+
 fn macro_name(source: &str, file: &File, lo: usize, bang: usize) -> String {
     let mut last = String::new();
     for tok in lo..bang {
@@ -1487,7 +1523,13 @@ fn expand_one(
             let feat = inner.trim();
             let feat = feat.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
             let has = cfg.is_some_and(|c| c.iter().any(|(k, v)| k == "target_feature" && v.as_deref() == Some(feat)));
-            Some(if has { "true".to_string() } else { "false".to_string() })
+            if has {
+                Some("true".to_string())
+            } else if cfg.is_some_and(|c| c.iter().any(|(k, v)| k == "target_arch" && v.as_deref() == Some("x86_64"))) {
+                Some(x86_feature_probe(feat).unwrap_or_else(|| "false".to_string()))
+            } else {
+                Some("false".to_string())
+            }
         }
         "concat" => {
             let joined = eval_concat_tokens_env(source, file, tok_start, tok_end, path, menv)?;

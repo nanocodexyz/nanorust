@@ -172,6 +172,7 @@ enum CachedConstVal {
     Repeat(Box<CachedConstVal>, usize),
     Tuple(Vec<CachedConstVal>),
     Struct(u32, Vec<CachedConstVal>),
+    Function(u32),
     Ref(Box<CachedConstVal>),
     StaticRef(u32),
     FieldAddr(Box<CachedConstVal>, u32),
@@ -613,6 +614,10 @@ fn hash_const_val(world: &World, val: &ConstVal, h: &mut Hasher128, depth: u32) 
         ConstVal::RawBytes(raw) => {
             h.mix_u8(13);
             h.mix_bytes(raw);
+        }
+        ConstVal::Function(ty) => {
+            h.mix_u8(17);
+            hash_ty_structural(world, *ty, h, depth + 1);
         }
         ConstVal::Uninit => h.mix_u8(14),
     }
@@ -1125,35 +1130,36 @@ impl<'a> CaptureCx<'a> {
         Some(idx)
     }
 
-    fn capture_const(&mut self, val: &ConstVal) -> CachedConstVal {
-        match val {
+    fn capture_const(&mut self, val: &ConstVal) -> Option<CachedConstVal> {
+        Some(match val {
+            ConstVal::Function(ty) => CachedConstVal::Function(self.intern_ty(*ty)?),
             ConstVal::Int(v) => CachedConstVal::Int(*v),
             ConstVal::Float(v) => CachedConstVal::Float(*v),
             ConstVal::Bool(b) => CachedConstVal::Bool(*b),
             ConstVal::Char(c) => CachedConstVal::Char(*c),
             ConstVal::Str(s) => CachedConstVal::Str(s.clone()),
             ConstVal::Bytes(b) => CachedConstVal::Bytes(b.clone()),
-            ConstVal::Array(xs) => CachedConstVal::Array(xs.iter().map(|x| self.capture_const(x)).collect()),
-            ConstVal::Repeat(x, n) => CachedConstVal::Repeat(Box::new(self.capture_const(x)), *n),
-            ConstVal::Tuple(xs) => CachedConstVal::Tuple(xs.iter().map(|x| self.capture_const(x)).collect()),
+            ConstVal::Array(xs) => CachedConstVal::Array(xs.iter().map(|x| self.capture_const(x)).collect::<Option<_>>()?),
+            ConstVal::Repeat(x, n) => CachedConstVal::Repeat(Box::new(self.capture_const(x)?), *n),
+            ConstVal::Tuple(xs) => CachedConstVal::Tuple(xs.iter().map(|x| self.capture_const(x)).collect::<Option<_>>()?),
             ConstVal::Struct(def, fs) => {
                 let di = self.intern_def(*def);
-                CachedConstVal::Struct(di, fs.iter().map(|f| self.capture_const(f)).collect())
+                CachedConstVal::Struct(di, fs.iter().map(|f| self.capture_const(f)).collect::<Option<_>>()?)
             }
-            ConstVal::Ref(x) => CachedConstVal::Ref(Box::new(self.capture_const(x))),
-            ConstVal::FieldAddr(base, field) => CachedConstVal::FieldAddr(Box::new(self.capture_const(base)), *field),
+            ConstVal::Ref(x) => CachedConstVal::Ref(Box::new(self.capture_const(x)?)),
+            ConstVal::FieldAddr(base, field) => CachedConstVal::FieldAddr(Box::new(self.capture_const(base)?), *field),
             ConstVal::StaticRef(def) => CachedConstVal::StaticRef(self.intern_def(*def)),
             ConstVal::StdInit(init) => CachedConstVal::StdInit(match init {
                 StdInitKind::Once => CachedStdInit::Once,
                 StdInitKind::OnceLock => CachedStdInit::OnceLock,
-                StdInitKind::Mutex(v) => CachedStdInit::Mutex(Box::new(self.capture_const(v))),
-                StdInitKind::RwLock(v) => CachedStdInit::RwLock(Box::new(self.capture_const(v))),
+                StdInitKind::Mutex(v) => CachedStdInit::Mutex(Box::new(self.capture_const(v)?)),
+                StdInitKind::RwLock(v) => CachedStdInit::RwLock(Box::new(self.capture_const(v)?)),
                 StdInitKind::VecEmpty => CachedStdInit::VecEmpty,
                 StdInitKind::BTreeMapEmpty => CachedStdInit::BTreeMapEmpty,
             }),
             ConstVal::RawBytes(b) => CachedConstVal::RawBytes(b.clone()),
             ConstVal::Uninit => CachedConstVal::Uninit,
-        }
+        })
     }
 }
 
@@ -1332,7 +1338,7 @@ fn record_verdict_inner(
         let (cty, cval) = &tc.body_consts[&k];
         let rk = cap.rel_node(k)?;
         let ity = cap.intern_ty(*cty)?;
-        let cv = cap.capture_const(cval);
+        let cv = cap.capture_const(cval)?;
         body_consts.push((rk, ity, cv));
     }
     let mut batch_keys: Vec<u32> = tc.batch_arrays.keys().copied().collect();
@@ -1472,26 +1478,29 @@ fn record_verdict_inner(
     Some(())
 }
 
-fn materialize_const(val: &CachedConstVal, defs: &[u32]) -> ConstVal {
+fn materialize_const(val: &CachedConstVal, defs: &[u32], tys: &[Ty]) -> ConstVal {
     match val {
+        CachedConstVal::Function(index) => ConstVal::Function(tys[*index as usize]),
         CachedConstVal::Int(v) => ConstVal::Int(*v),
         CachedConstVal::Float(v) => ConstVal::Float(*v),
         CachedConstVal::Bool(b) => ConstVal::Bool(*b),
         CachedConstVal::Char(c) => ConstVal::Char(*c),
         CachedConstVal::Str(s) => ConstVal::Str(s.clone()),
         CachedConstVal::Bytes(b) => ConstVal::Bytes(b.clone()),
-        CachedConstVal::Array(xs) => ConstVal::Array(xs.iter().map(|x| materialize_const(x, defs)).collect()),
-        CachedConstVal::Repeat(x, n) => ConstVal::Repeat(Box::new(materialize_const(x, defs)), *n),
-        CachedConstVal::Tuple(xs) => ConstVal::Tuple(xs.iter().map(|x| materialize_const(x, defs)).collect()),
-        CachedConstVal::Struct(di, fs) => ConstVal::Struct(defs[*di as usize], fs.iter().map(|f| materialize_const(f, defs)).collect()),
-        CachedConstVal::Ref(x) => ConstVal::Ref(Box::new(materialize_const(x, defs))),
-        CachedConstVal::FieldAddr(base, field) => ConstVal::FieldAddr(Box::new(materialize_const(base, defs)), *field),
+        CachedConstVal::Array(xs) => ConstVal::Array(xs.iter().map(|x| materialize_const(x, defs, tys)).collect()),
+        CachedConstVal::Repeat(x, n) => ConstVal::Repeat(Box::new(materialize_const(x, defs, tys)), *n),
+        CachedConstVal::Tuple(xs) => ConstVal::Tuple(xs.iter().map(|x| materialize_const(x, defs, tys)).collect()),
+        CachedConstVal::Struct(di, fs) => {
+            ConstVal::Struct(defs[*di as usize], fs.iter().map(|f| materialize_const(f, defs, tys)).collect())
+        }
+        CachedConstVal::Ref(x) => ConstVal::Ref(Box::new(materialize_const(x, defs, tys))),
+        CachedConstVal::FieldAddr(base, field) => ConstVal::FieldAddr(Box::new(materialize_const(base, defs, tys)), *field),
         CachedConstVal::StaticRef(di) => ConstVal::StaticRef(defs[*di as usize]),
         CachedConstVal::StdInit(init) => ConstVal::StdInit(match init {
             CachedStdInit::Once => StdInitKind::Once,
             CachedStdInit::OnceLock => StdInitKind::OnceLock,
-            CachedStdInit::Mutex(v) => StdInitKind::Mutex(Box::new(materialize_const(v, defs))),
-            CachedStdInit::RwLock(v) => StdInitKind::RwLock(Box::new(materialize_const(v, defs))),
+            CachedStdInit::Mutex(v) => StdInitKind::Mutex(Box::new(materialize_const(v, defs, tys))),
+            CachedStdInit::RwLock(v) => StdInitKind::RwLock(Box::new(materialize_const(v, defs, tys))),
             CachedStdInit::VecEmpty => StdInitKind::VecEmpty,
             CachedStdInit::BTreeMapEmpty => StdInitKind::BTreeMapEmpty,
         }),
@@ -1739,7 +1748,7 @@ pub fn try_replay_verdict(cache: &ItemVerdictCache, world: &mut World, items: &I
     }
     let mut body_consts = FastMap::default();
     for (rk, ti, cv) in &c.body_consts {
-        body_consts.insert(base + *rk, (get_ty(*ti)?, materialize_const(cv, &defs)));
+        body_consts.insert(base + *rk, (get_ty(*ti)?, materialize_const(cv, &defs, &tys)));
     }
     let mut batch_arrays = FastMap::default();
     for (rk, raw) in &c.batch_arrays {
@@ -2016,6 +2025,10 @@ impl CachedConstVal {
                 w.u8(12);
                 w.bytes(b);
             }
+            CachedConstVal::Function(ty) => {
+                w.u8(16);
+                w.u32(*ty);
+            }
             CachedConstVal::Uninit => w.u8(13),
         }
     }
@@ -2084,6 +2097,7 @@ impl CachedConstVal {
             }),
             12 => CachedConstVal::RawBytes(r.bytes()?),
             13 => CachedConstVal::Uninit,
+            16 => CachedConstVal::Function(r.u32()?),
             _ => return None,
         })
     }

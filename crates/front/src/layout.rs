@@ -1981,15 +1981,18 @@ pub fn compute_async_frame(
             align = align.max(lay.align);
         }
         borrowed_offs.push(borrowed);
+    }
+    let await_base = offset;
+    for aw in &meta.awaits {
         let f_sub = world.subst_ty(aw.fut_ty, args);
         let f_ty = world.normalize_deep(f_sub);
         let o_sub = world.subst_ty(aw.out_ty, args);
         let o_ty = world.normalize_deep(o_sub);
         let lid = layout(world, f_ty)?;
         let (sz, al) = (world.layouts[lid as usize].size, world.layouts[lid as usize].align.max(1));
-        offset = align_to(offset, al);
-        await_offs.push((aw.expr, aw.inner, offset, f_ty, o_ty));
-        offset += sz;
+        let slot = align_to(await_base, al);
+        await_offs.push((aw.expr, aw.inner, slot, f_ty, o_ty));
+        offset = offset.max(slot + sz);
         align = align.max(al);
     }
     let mut extra_offs = nanorust_ir::FastMap::default();

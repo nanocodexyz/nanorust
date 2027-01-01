@@ -107,7 +107,8 @@ pub(super) struct BTreeUnionLayout {
     pub(super) iter: BTreeIterLayout,
 }
 
-pub(super) struct BTreeIntersectionLayout {
+pub(super) struct BTreeSearchLayout {
+    difference: bool,
     inner_off: u64,
     inner_ty: Ty,
     search: u32,
@@ -682,12 +683,15 @@ impl<'a> Lower<'a> {
         Ok(Some(V::Scalar(self.b.icmp(IntCC::Eq, present, zero))))
     }
 
-    pub(super) fn btree_intersection_layout(&mut self, ty: Ty) -> R<Option<BTreeIntersectionLayout>> {
-        if self.world.tys.kind(ty) != K::Adt
-            || self.world.path_small(self.world.tys.a(ty)) != "alloc::collections::btree::set::Intersection"
-        {
+    pub(super) fn btree_search_layout(&mut self, ty: Ty) -> R<Option<BTreeSearchLayout>> {
+        if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
         }
+        let difference = match self.world.path_small(self.world.tys.a(ty)).as_str() {
+            "alloc::collections::btree::set::Intersection" => false,
+            "alloc::collections::btree::set::Difference" => true,
+            _ => return Ok(None),
+        };
         let Some((inner_off, inner_ty)) = self.field_offset_by_name(ty, "inner")? else {
             return Ok(None);
         };
@@ -715,7 +719,8 @@ impl<'a> Lower<'a> {
         if iter.bt.k_ty != bt.k_ty || !self.btree_can_cmp_key(bt.k_ty, bt.k_ty)? {
             return Ok(None);
         }
-        Ok(Some(BTreeIntersectionLayout {
+        Ok(Some(BTreeSearchLayout {
+            difference,
             inner_off,
             inner_ty,
             search,
@@ -727,13 +732,7 @@ impl<'a> Lower<'a> {
         }))
     }
 
-    pub(super) fn emit_btree_intersection_next(
-        &mut self,
-        addr: Value,
-        layout: &BTreeIntersectionLayout,
-        ret_ty: Ty,
-        expr: u32,
-    ) -> R<Option<V>> {
+    pub(super) fn emit_btree_search_next(&mut self, addr: Value, layout: &BTreeSearchLayout, ret_ty: Ty, expr: u32) -> R<Option<V>> {
         let item_ty = self.btree_iter_item_ty(&layout.iter);
         if self.world.tys.kind(ret_ty) != K::Adt
             || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty))
@@ -767,7 +766,7 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(step);
         let next = self
             .emit_btree_iter_step(iter_ptr, &layout.iter, false, ret_ty, expr)?
-            .ok_or(Error::Unsupported("set intersection iterator", expr))?;
+            .ok_or(Error::Unsupported("set search iterator", expr))?;
         let option = self.spill(next, ret_ty)?;
         let present = self
             .variant_test(option, ret_ty, some)?
@@ -778,8 +777,12 @@ impl<'a> Lower<'a> {
         let key_ref = self.read(key, item_ty)?;
         let (found, _, _, _) = self
             .emit_btree_find(map_ptr, &layout.bt, key_ref, item_ty, expr)?
-            .ok_or(Error::Unsupported("set intersection lookup", expr))?;
-        self.b.brif(found, done, &[], step, &[]);
+            .ok_or(Error::Unsupported("set search lookup", expr))?;
+        if layout.difference {
+            self.b.brif(found, step, &[], done, &[]);
+        } else {
+            self.b.brif(found, done, &[], step, &[]);
+        }
         self.b.switch_to_block(done);
         self.read(option, ret_ty).map(Some)
     }
@@ -4279,7 +4282,8 @@ impl<'a> Lower<'a> {
             let abi = self.abi_for(display, args, node)?;
             return Ok(Some(abi.func));
         }
-        if self.is_str_escape_display(inner_ty)
+        if self.is_case_iter(inner_ty)
+            || self.is_str_escape_display(inner_ty)
             || self.char_escape_debug_layout_ok(inner_ty)?
             || self.global_box_inner(inner_ty)?.is_some()
             || self.world.tys.kind(inner_ty) == K::Adt && self.world.path_eq(self.world.tys.a(inner_ty), "std::sync::poison::PoisonError")
@@ -4372,7 +4376,9 @@ impl<'a> Lower<'a> {
             let recv = (V::Scalar(ps[0]), recv_ty);
             let fmt = (V::Scalar(ps[1]), fmt_ty);
             let res = if let Some(method) = display {
-                if self.is_str_escape_display(inner_ty) {
+                if self.is_case_iter(inner_ty) {
+                    self.case_display(recv, fmt, ret_ty, node)
+                } else if self.is_str_escape_display(inner_ty) {
                     self.emit_escape_str_display_fmt(recv, fmt, ret_ty, node)
                 } else if self.world.tys.kind(inner_ty) == K::Adt
                     && self.world.path_eq(self.world.tys.a(inner_ty), "std::sync::poison::PoisonError")
@@ -5197,10 +5203,10 @@ impl<'a> Lower<'a> {
         }
         if name == "next"
             && values.len() == 1
-            && let Some(layout) = self.btree_intersection_layout(inner_ty)?
+            && let Some(layout) = self.btree_search_layout(inner_ty)?
         {
             let ptr = self.scalar(values[0].0, recv_ty)?;
-            return self.emit_btree_intersection_next(ptr, &layout, ret_ty, expr);
+            return self.emit_btree_search_next(ptr, &layout, ret_ty, expr);
         }
         if let Some(il) = self.btree_iter_layout(inner_ty)? {
             let iter_ptr = self.scalar(values[0].0, recv_ty)?;
@@ -5699,24 +5705,27 @@ impl<'a> Lower<'a> {
                     let inner = self.construct(layout.inner, NONE, &[left, right, empty])?;
                     return self.construct(ret_ty, NONE, &[inner]).map(Some);
                 }
-                "intersection" if values.len() == 2 && values[1].1 == recv_ty => {
-                    let Some(layout) = self.btree_intersection_layout(ret_ty)? else {
+                "intersection" | "difference" if values.len() == 2 && values[1].1 == recv_ty => {
+                    let Some(layout) = self.btree_search_layout(ret_ty)? else {
                         return Ok(None);
                     };
                     if self.world.tys.inner(layout.set_ref_ty) != inner_ty {
                         return Ok(None);
                     }
                     let other = self.scalar(values[1].0, values[1].1)?;
-                    let other_map = self.ptr_add(other, map_off);
-                    let left_len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
-                    let right_len = self.b.load(Type::I64, MemFlags::aligned(8), other_map, bt.length_off as i32);
-                    let swap = self.b.icmp(IntCC::Ugt, left_len, right_len);
-                    let small_map = self.b.select(swap, other_map, map_ptr);
-                    let large = self.b.select(swap, recv_base, other);
-                    let Some(iter) = self.emit_btree_iter_init(small_map, &bt, layout.iter_ty, expr)? else {
+                    let (source, target) = if layout.difference {
+                        (map_ptr, other)
+                    } else {
+                        let other_map = self.ptr_add(other, map_off);
+                        let left_len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
+                        let right_len = self.b.load(Type::I64, MemFlags::aligned(8), other_map, bt.length_off as i32);
+                        let swap = self.b.icmp(IntCC::Ugt, left_len, right_len);
+                        (self.b.select(swap, other_map, map_ptr), self.b.select(swap, recv_base, other))
+                    };
+                    let Some(iter) = self.emit_btree_iter_init(source, &bt, layout.iter_ty, expr)? else {
                         return Ok(None);
                     };
-                    let search = self.construct(layout.inner_ty, layout.search, &[iter, V::Scalar(large)])?;
+                    let search = self.construct(layout.inner_ty, layout.search, &[iter, V::Scalar(target)])?;
                     return self.construct(ret_ty, NONE, &[search]).map(Some);
                 }
                 "len" if values.len() == 1 && ret_ty == Tys::USIZE => {
