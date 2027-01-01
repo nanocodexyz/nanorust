@@ -3324,8 +3324,10 @@ impl<'a> Builder<'a> {
             let field = self.t.capture_field(self.src, cap.local);
             let local = field.map_or(cap.local, |(root, _)| root);
             let mut place = Place::local(local);
-            if let Some((_, index)) = field {
-                place.push(Proj::Field(index));
+            if let Some((_, path)) = field {
+                for &index in path.as_slice() {
+                    place.push(Proj::Field(index));
+                }
             }
             match cap.mode {
                 CaptureMode::ByValue => {
@@ -4680,7 +4682,7 @@ pub(crate) fn closure_move_from_shared(world: &World, src: Src<'_>, t: &Typeck, 
     None
 }
 
-pub(crate) fn closure_field_moves(world: &World, src: Src<'_>, t: &Typeck, body: u32) -> Vec<(u32, u32)> {
+pub(crate) fn closure_field_moves(world: &World, src: Src<'_>, t: &Typeck, body: u32) -> Vec<(u32, Vec<u32>)> {
     let cache = CopyCache::new(world);
     let mut builder = Builder::new(world, src, None, t, &cache, t.def, Vec::new());
     if src.kind(body) == N::Block {
@@ -4692,10 +4694,17 @@ pub(crate) fn closure_field_moves(world: &World, src: Src<'_>, t: &Typeck, body:
     for block in builder.blocks {
         for op in block.ops {
             if let Op::Move { place, .. } = op
-                && let [Proj::Field(index), rest @ ..] = place.slice()
-                && rest.iter().all(|p| matches!(p, Proj::Field(_)))
+                && !place.slice().is_empty()
+                && let Some(path) = place
+                    .slice()
+                    .iter()
+                    .map(|p| match p {
+                        Proj::Field(index) => Some(*index),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
             {
-                moves.push((place.local, *index));
+                moves.push((place.local, path));
             }
         }
     }

@@ -2996,8 +2996,12 @@ fn lower_and_finish_impl(
             continue;
         }
         let is_checked = checked_map.get(def as usize).and_then(|o| o.as_ref()).is_some();
-        if lazy_mode && (def < local_defs_end || whole_workspace_lazy) && !is_checked && !world.foreign_defs.contains(&def) {
-            continue;
+        if !is_checked && !world.foreign_defs.contains(&def) {
+            let parent = world.def_parent[def as usize];
+            let nested_dep = def >= local_defs_end && parent != NONE && matches!(world.kind(parent), DefKind::Fn | DefKind::AssocFn);
+            if nested_dep || (lazy_mode && (def < local_defs_end || whole_workspace_lazy)) {
+                continue;
+            }
         }
         let sig_ty = world.def_ty[def as usize];
         let (sig, args, ret) = match fn_abi(&mut world, sig_ty) {
@@ -11549,6 +11553,7 @@ fn collect_ws_dep_body_items(world: &mut World, items: &mut Items, start_body_id
                     let def = world.add_def(def_kind, name, module, node);
                     items.def_file.insert(def, file);
                     if kind == N::ItemStruct {
+                        items.body_struct_names.insert((file, name));
                         let src = items.files[file as usize].src();
                         let tuple_like = src.children(node).iter().any(|c| src.kind(*c) == N::TupleField);
                         let unit = !src
@@ -12836,7 +12841,7 @@ fn is_deferrable_complex_fn(world: &World, items: &Items, def: u32, file: u32) -
     !src.has_token(node, T::KwConst, 8)
 }
 
-fn ty_has_closure(world: &World, ty: Ty, depth: u8) -> bool {
+pub(crate) fn ty_has_closure(world: &World, ty: Ty, depth: u8) -> bool {
     if ty.is_none() || depth > 16 {
         return false;
     }

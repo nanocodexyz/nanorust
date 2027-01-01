@@ -2232,23 +2232,21 @@ impl World {
         }
     }
 
+    pub(crate) fn dyn_auto_bound(&self, hash: u128) -> bool {
+        self.ext.marker_hashes[..self.ext.marker_hashes_len].contains(&hash)
+            || self.ext.def_of_hash.get(&hash).is_some_and(|&def| {
+                self.path_eq(def, "core::panic::unwind_safe::UnwindSafe") || self.path_eq(def, "core::panic::unwind_safe::RefUnwindSafe")
+            })
+    }
+
+    fn dyn_principal_predicate(&self, dyn_id: u32) -> Option<&DynPred> {
+        self.dyn_preds_of(dyn_id)?
+            .iter()
+            .find(|(kind, hash, _, _)| *kind == 0 && !self.dyn_auto_bound(*hash))
+    }
+
     pub fn dyn_principal_trait(&mut self, dyn_id: u32) -> Option<(u32, Vec<Ty>)> {
-        let auto_hashes = [
-            self.ext.lang.get("send").copied(),
-            self.ext.lang.get("sync").copied(),
-            self.ext.lang.get("unpin").copied(),
-            self.ext.lang.get("freeze").copied(),
-            self.ext.lang.get("sized").copied(),
-        ];
-        let mut found: Option<(u128, Vec<Ty>)> = None;
-        for (pkind, pdef_hash, pargs, _) in self.dyn_preds_of(dyn_id)? {
-            if *pkind != 0 || auto_hashes.contains(&Some(*pdef_hash)) {
-                continue;
-            }
-            found = Some((*pdef_hash, pargs.clone()));
-            break;
-        }
-        let (pdef_hash, pargs) = found?;
+        let (_, pdef_hash, pargs, _) = self.dyn_principal_predicate(dyn_id)?.clone();
         if let Some(def) = self.def_for_hash(pdef_hash) {
             return Some((def, pargs));
         }
@@ -2452,11 +2450,18 @@ impl World {
 
     pub fn supertraits(&mut self, trait_def: u32, args: &[Ty]) -> Vec<(u32, Vec<Ty>)> {
         let mut out: Vec<(u32, Vec<Ty>)> = Vec::new();
-        let mut queue: Vec<(u32, Vec<Ty>)> = vec![(trait_def, args.to_vec())];
-        let mut head = 0usize;
-        while head < queue.len() && out.len() < 32 {
-            let (cur, cur_args) = queue[head].clone();
-            head += 1;
+        const SUPERTRAIT_DEPTH_MAX: usize = 64;
+        let mut queue = std::collections::VecDeque::from([(trait_def, args.to_vec(), 0)]);
+        while let Some((cur, cur_args, depth)) = queue.pop_front() {
+            if depth >= SUPERTRAIT_DEPTH_MAX {
+                break;
+            }
+            let mut enqueue = |parent, prefix: Vec<Ty>| {
+                if parent != trait_def && !out.iter().any(|(def, known)| *def == parent && *known == prefix) {
+                    out.push((parent, prefix.clone()));
+                    queue.push_back((parent, prefix, depth + 1));
+                }
+            };
             if let Some(local_bounds) = self.bounds.get(&cur).cloned() {
                 for (bty, super_def, bargs) in local_bounds {
                     if bty == self.tys.param(0) && super_def != cur {
@@ -2465,10 +2470,7 @@ impl World {
                         for a in bargs {
                             sargs.push(self.tys.subst(a, &cur_args));
                         }
-                        if !out.iter().any(|(d, _)| *d == super_def) {
-                            out.push((super_def, sargs.clone()));
-                            queue.push((super_def, sargs));
-                        }
+                        enqueue(super_def, sargs);
                     }
                 }
             }
@@ -2496,7 +2498,7 @@ impl World {
                 let Some(super_def) = self.def_for_hash(pdef_hash) else {
                     continue;
                 };
-                if super_def == cur || out.iter().any(|(d, _)| *d == super_def) {
+                if super_def == cur {
                     continue;
                 }
                 let Some(pargs) = self.rec_args_for_def(rec_id, super_def, rec.u32(S::PredList, pid)) else {
@@ -2506,8 +2508,7 @@ impl World {
                     continue;
                 }
                 let sargs: Vec<Ty> = pargs.iter().map(|&a| self.tys.subst(a, &cur_args)).collect();
-                out.push((super_def, sargs.clone()));
-                queue.push((super_def, sargs));
+                enqueue(super_def, sargs);
             }
         }
         out
@@ -3869,19 +3870,7 @@ impl World {
             K::FnPtr => tag(12, self.tys.args_of(ty).len() as u128),
             K::Dyn => {
                 let dyn_id = self.tys.a(ty);
-                let auto_hashes = [
-                    self.ext.lang.get("send").copied(),
-                    self.ext.lang.get("sync").copied(),
-                    self.ext.lang.get("unpin").copied(),
-                    self.ext.lang.get("freeze").copied(),
-                    self.ext.lang.get("sized").copied(),
-                ];
-                let principal = self.dyn_preds_of(dyn_id).and_then(|preds| {
-                    preds
-                        .iter()
-                        .find(|(pkind, pdef_hash, _, _)| *pkind == 0 && !auto_hashes.contains(&Some(*pdef_hash)))
-                        .map(|(_, h, _, _)| *h)
-                });
+                let principal = self.dyn_principal_predicate(dyn_id).map(|(_, hash, _, _)| *hash);
                 match principal {
                     Some(h) => tag(14, h as u64 as u128),
                     None => tag(15, 0),
@@ -4427,7 +4416,7 @@ impl World {
                     || !impl_args
                         .iter()
                         .zip(&trait_args[1..])
-                        .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
+                        .all(|(a, b)| self.match_impl_trait_arg(*a, *b, &mut binds))
                 {
                     continue;
                 }
@@ -5136,30 +5125,14 @@ impl World {
                 } else {
                     &[]
                 };
-                if let Some(&item) = self.impl_items.get(&(imp, assoc_sym)) {
-                    let target = self.def_ty[item as usize];
-                    if !target.is_none() {
-                        let count = self.def_params[imp as usize] as usize;
-                        let kinds = self.param_kinds(imp).unwrap_or_default();
-                        binds.resize(count.max(binds.len()), Ty::NONE);
-                        for (index, bind) in binds.iter_mut().enumerate() {
-                            if bind.is_none() && (kinds.is_empty() || kinds.get(index) == Some(&schema::PARAM_LIFETIME)) {
-                                *bind = Tys::REGION;
-                            }
-                        }
-                        if !binds.iter().any(|b| b.is_none()) {
-                            binds.extend_from_slice(gat_args);
-                            return Some(self.tys.subst(target, &binds));
-                        }
-                    }
+                if let Some(value) = self.local_assoc_value(imp, assoc_sym, binds, gat_args) {
+                    return Some(value);
                 }
             }
         }
         for blanket in [false, true] {
-            let mut found_specific: Option<Ty> = None;
-            let mut specific_ambig = false;
-            let mut found_param: Option<Ty> = None;
-            let mut param_ambig = false;
+            let mut selected = None;
+            let mut ambiguous = false;
             let trait_lo = trait_hash as u64;
             let (blanket_rc, self_pool, s, e) = if blanket {
                 (Some(self.blanket_rows(trait_hash)), None, 0, 0)
@@ -5195,6 +5168,7 @@ impl World {
                 if !self.match_ty(self_ty, ty, &mut binds) {
                     continue;
                 }
+                let mut generic_input = false;
                 let gat_args: &[Ty] = if !trait_args.is_empty() {
                     let impl_list = rec.u32(S::ImplList, row as usize);
                     let Some(impl_args) = self
@@ -5213,6 +5187,7 @@ impl World {
                     {
                         continue;
                     }
+                    generic_input = impl_args[1..].iter().any(|&arg| self.tys.kind(arg) == K::Param);
                     &trait_args[trait_param_count..]
                 } else {
                     &[]
@@ -5242,32 +5217,23 @@ impl World {
                         continue;
                     }
                 }
+                let rank = (self.tys.kind(self_ty) != K::Param, !generic_input);
                 let mut full_binds = binds;
                 full_binds.extend_from_slice(gat_args);
                 let Some(next_ty) = self.impl_assoc_type((rec_id, row), assoc, &full_binds) else {
                     continue;
                 };
-                if self.tys.kind(self_ty) == K::Param {
-                    if let Some(prev) = found_param {
-                        if prev != next_ty {
-                            param_ambig = true;
-                        }
-                    } else {
-                        found_param = Some(next_ty);
+                match selected {
+                    Some((best, prev)) if best == rank => ambiguous |= prev != next_ty,
+                    Some((best, _)) if best > rank => {}
+                    _ => {
+                        selected = Some((rank, next_ty));
+                        ambiguous = false;
                     }
-                } else if let Some(prev) = found_specific {
-                    if prev != next_ty {
-                        specific_ambig = true;
-                    }
-                } else {
-                    found_specific = Some(next_ty);
                 }
             }
-            if found_specific.is_some() {
-                return if specific_ambig { None } else { found_specific };
-            }
-            if found_param.is_some() {
-                return if param_ambig { None } else { found_param };
+            if let Some((_, value)) = selected {
+                return (!ambiguous).then_some(value);
             }
         }
         let is_into_future = self.ext.lang.get("into_future").copied() == Some(trait_hash)
@@ -6069,7 +6035,7 @@ impl World {
             };
             let projected = self.subst_ty(pattern, subst);
             if !self.tys.has_param(projected) && !self.tys.has_infer(projected) {
-                return self.normalize_deep(projected) == arg;
+                return self.normalize_deep(projected) == self.normalize_deep(arg);
             }
         }
         self.match_ty(pattern, arg, binds)
@@ -6095,7 +6061,7 @@ impl World {
                 continue;
             };
             let mut binds = Vec::new();
-            if !self.match_ty(impl_self, self_ty, &mut binds) {
+            if !self.match_impl_trait_arg(impl_self, self_ty, &mut binds) {
                 continue;
             }
             let mut impl_args = self.impl_trait.get(&imp).map(|(_, args)| args.clone()).unwrap_or_default();
@@ -6200,9 +6166,6 @@ impl World {
                     dedup.push(item);
                 }
             }
-            if dedup.len() > 1 && dedup.iter().any(|item| !item.3) {
-                dedup.retain(|item| !item.3);
-            }
             if dedup.len() > 1 {
                 let mut best: Vec<usize> = Vec::new();
                 for i in 0..dedup.len() {
@@ -6218,7 +6181,7 @@ impl World {
                             let mut b = Vec::with_capacity(8);
                             dedup[j].2.iter().zip(&dedup[i].2).all(|(p, c)| self.match_ty(*p, *c, &mut b))
                         };
-                        i_matches_j && !j_matches_i
+                        i_matches_j && (!j_matches_i || dedup[i].3 && !dedup[j].3)
                     });
                     if !dominated {
                         best.push(i);

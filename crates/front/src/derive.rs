@@ -1,6 +1,7 @@
 use nanorust_syntax::builtin::{ArgRef, Piece, parse_template, string_literal, unescape};
 use nanorust_syntax::{File, N, T};
 
+#[derive(Clone)]
 struct GenericSpec {
     raw_params: Vec<String>,
     lifetime_params: Vec<String>,
@@ -124,6 +125,18 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
             detail.qualify_self(&name, &generics);
             for tr in &traits {
                 match tr.name.as_str() {
+                    "JsonSchema" => {
+                        if let Some(provider) = derive_provider(&src, tr, node as u32) {
+                            emit_json_schema(
+                                &mut generated,
+                                &provider,
+                                &name,
+                                &generics,
+                                &container_attrs,
+                                SchemaItem::Struct(&detail),
+                            );
+                        }
+                    }
                     "Serialize" => emit_serde_struct_ser(&mut generated, &name, &generics, &detail, &container_attrs, vis),
                     "Deserialize" => emit_serde_struct_de(&mut generated, &name, &generics, &detail, &container_attrs),
                     "SerializeDisplay" => emit_serde_with_serialize_display(&mut generated, &name, &generics),
@@ -215,6 +228,18 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
             }
             for tr in &traits {
                 match tr.name.as_str() {
+                    "JsonSchema" => {
+                        if let Some(provider) = derive_provider(&src, tr, node as u32) {
+                            emit_json_schema(
+                                &mut generated,
+                                &provider,
+                                &name,
+                                &generics,
+                                &container_attrs,
+                                SchemaItem::Enum(&variants),
+                            );
+                        }
+                    }
                     "Serialize" => emit_serde_enum_ser(&mut generated, &name, &generics, &variants, &container_attrs, vis),
                     "Deserialize" => {
                         emit_serde_enum_de(&mut generated, &name, &generics, &variants, &container_attrs, vis);
@@ -481,6 +506,7 @@ fn push_derive_list(list_str: &str, out: &mut Vec<DeriveEntry>) {
                 | "PartialOrd"
                 | "Ord"
                 | "Default"
+                | "JsonSchema"
                 | "Serialize"
                 | "Deserialize"
                 | "Error"
@@ -714,23 +740,20 @@ fn parse_generics(source: &str, file: &File, node: u32) -> GenericSpec {
 }
 
 fn parse_named_field(source: &str, file: &File, cfg: Option<&[(String, Option<String>)]>, field_node: u32) -> Option<FieldDetail> {
-    let lo = file.ast.lo[field_node as usize] as usize;
-    let hi = file.ast.hi[field_node as usize] as usize;
-    let mut attr_hi = lo;
+    let src = crate::syn::Src {
+        source,
+        tokens: &file.tokens,
+        ast: &file.ast,
+    };
+    let hi = src.hi(field_node) as usize;
     let mut attrs = Vec::new();
-    for ch in children_of(file, field_node) {
-        if file.ast.kind[ch as usize] == N::Attr {
-            let txt = node_text(source, file, ch);
-            let inner = txt.trim_start_matches("#[").trim_end_matches(']').trim();
-            expand_attr_inners(inner, cfg, &mut attrs);
-            let ahi = file.ast.hi[ch as usize] as usize;
-            if ahi > attr_hi {
-                attr_hi = ahi;
-            }
-        }
+    for ch in src.children_of_kind(field_node, N::Attr) {
+        let txt = node_text(source, file, ch);
+        let inner = txt.trim_start_matches("#[").trim_end_matches(']').trim();
+        expand_attr_inners(inner, cfg, &mut attrs);
     }
-    let colon = (attr_hi..hi).find(|&t| file.tokens.kind[t] == T::Colon)?;
-    if colon <= attr_hi || !file.tokens.kind[colon - 1].is_ident_like() {
+    let colon = src.after_attrs(field_node) as usize + 1;
+    if colon >= hi || file.tokens.kind[colon] != T::Colon || !file.tokens.kind[colon - 1].is_ident_like() {
         return None;
     }
     let name = tok_text(source, file, colon - 1).to_string();
@@ -1979,6 +2002,135 @@ fn parse_ser_de_nested(item: &str, key: &str) -> Option<(Option<String>, Option<
         }
     }
     Some((ser, de))
+}
+
+fn derive_provider(src: &crate::syn::Src, entry: &DeriveEntry, node: u32) -> Option<String> {
+    if let Some((provider, _)) = entry.raw.rsplit_once("::") {
+        return Some(provider.trim().to_string());
+    }
+    fn provider(src: &crate::syn::Src, tree: u32, prefix: &str, name: &str) -> Option<String> {
+        let mut path = prefix.to_string();
+        if let Some(p) = src.first_child_of_kind(tree, N::Path) {
+            for seg in crate::collect::segments(src, p) {
+                if !path.is_empty() {
+                    path.push_str("::");
+                }
+                path.push_str(crate::collect::seg_name(src, seg));
+            }
+        }
+        let nested = src.children_of_kind(tree, N::UseTree);
+        if nested.is_empty() {
+            let (owner, leaf) = path.rsplit_once("::")?;
+            return (leaf == name).then(|| owner.to_string());
+        }
+        nested.into_iter().find_map(|child| provider(src, child, &path, name))
+    }
+    let mut scope = src.ast.root();
+    while let Some(module) = src
+        .children_of_kind(scope, N::ItemMod)
+        .into_iter()
+        .find(|&m| src.lo(m) < src.lo(node) && src.hi(m) >= src.hi(node))
+    {
+        scope = module;
+    }
+    src.children_of_kind(scope, N::ItemUse).into_iter().find_map(|item| {
+        let tree = src.first_child_of_kind(item, N::UseTree)?;
+        provider(src, tree, "", &entry.name)
+    })
+}
+
+fn json_schema_object(path: &str, fields: &[FieldDetail], attrs: &SerdeContainer) -> String {
+    let mut body = format!("let mut __object = {path}::struct_object({});", attrs.deny_unknown_fields);
+    match &attrs.default {
+        FieldDefault::None => {}
+        FieldDefault::Default => body.push_str("let __defaults = Self::default();"),
+        FieldDefault::Path(f) => body.push_str(&format!("let __defaults = {f}();")),
+    }
+    let mut flattened = String::new();
+    for field in fields {
+        let fa = parse_serde_field(&field.attrs);
+        if fa.skip_de && fa.skip_ser {
+            continue;
+        }
+        let ty = &field.ty;
+        if fa.flatten {
+            flattened.push_str(&format!(".flatten({path}::flattened::<{ty}>(__generator))"));
+            continue;
+        }
+        let member = field.name.as_deref().expect("named field");
+        let key = fa.rename_de.unwrap_or_else(|| attrs.rename_all_de.apply_to_field(member));
+        let mut schema = format!("__generator.subschema_for::<{ty}>()");
+        if fa.skip_de {
+            schema = format!("{path}::read_only({schema})");
+        } else if fa.skip_ser {
+            schema = format!("{path}::write_only({schema})");
+        }
+        let default = match fa.default {
+            _ if fa.skip_ser => None,
+            FieldDefault::Default => Some(format!("<{ty} as core::default::Default>::default()")),
+            FieldDefault::Path(f) => Some(format!("{f}()")),
+            FieldDefault::None if !matches!(attrs.default, FieldDefault::None) => Some(format!("__defaults.{member}")),
+            FieldDefault::None => None,
+        };
+        let has_default = default.is_some();
+        if let Some(value) = default {
+            let mut val = format!("Some({path}::default_value(&__value))");
+            if let Some(skip) = fa.skip_ser_if {
+                val = format!("if {skip}(&__value) {{ None }} else {{ {val} }}");
+            }
+            schema = format!("{path}::with_default({schema}, {{ let __value: {ty} = {value}; {val} }})");
+        }
+        body.push_str(&format!(
+            "{path}::insert_property::<{ty}>(&mut __object, {key:?}, {has_default}, {schema});"
+        ));
+    }
+    format!("{body} {path}::Schema::Object(__object){flattened}")
+}
+
+enum SchemaItem<'a> {
+    Struct(&'a FieldsDetail),
+    Enum(&'a [VariantSpec]),
+}
+
+fn emit_json_schema(out: &mut String, provider: &str, name: &str, generics: &GenericSpec, attrs: &[String], item: SchemaItem<'_>) {
+    let ca = parse_serde_container(attrs);
+    let path = format!("{provider}::__private::json_schema");
+    let body = match item {
+        SchemaItem::Struct(FieldsDetail::Named(fields)) if !ca.transparent => json_schema_object(&path, fields, &ca),
+        SchemaItem::Enum(variants)
+            if !ca.untagged && ca.tag.is_none() && variants.iter().all(|v| matches!(v.detail, FieldsDetail::Unit)) =>
+        {
+            let names = variants
+                .iter()
+                .filter_map(|v| {
+                    let va = parse_serde_variant(&v.attrs);
+                    (!va.skip_de).then(|| format!("{:?}", va.rename_de.unwrap_or_else(|| ca.rename_all_de.apply_to_variant(&v.name))))
+                })
+                .collect::<Vec<_>>();
+            format!("{path}::string_enum(&[{}])", names.join(", "))
+        }
+        _ => return,
+    };
+    let trait_path = format!("{path}::JsonSchema");
+    let header = impl_header(generics, &trait_path, name, &trait_path);
+    let base = ca.rename_de.as_deref().unwrap_or(clean_ident(name));
+    let mut schema_name = format!("let mut __name = {base:?}.to_owned();");
+    if ca.rename_de.is_none() {
+        for (i, ty) in generics.type_params.iter().enumerate() {
+            let sep = if i == 0 { "_for_" } else { "_and_" };
+            schema_name.push_str(&format!(
+                "__name.push_str({sep:?}); __name.push_str(&<{ty} as {trait_path}>::schema_name());"
+            ));
+        }
+    }
+    schema_name.push_str("__name");
+    out.push_str(&format!(
+        "{header} {{
+        fn schema_name() -> std::string::String {{ {schema_name} }}
+        fn schema_id() -> std::borrow::Cow<'static, str> {{ std::borrow::Cow::Borrowed(std::any::type_name::<Self>()) }}
+        fn json_schema(__generator: &mut {path}::SchemaGenerator) -> {path}::Schema {{ {body} }}
+    }}"
+    ));
 }
 
 fn parse_serde_container(attrs: &[String]) -> SerdeContainer {
@@ -6888,12 +7040,24 @@ fn emit_derive_more_into_iter_struct(out: &mut String, name: &str, generics: &Ge
     };
     let target = self_ty_str(name, generics);
     let acc = field_access_expr(detail, idx);
-    let ty = &field.ty;
-    let preds = vec![format!("{ty}: core::iter::IntoIterator")];
-    let hdr = build_impl_header(generics, &[], "core::iter::IntoIterator", &target, &preds);
-    out.push_str(&format!(
-        "{hdr} {{ type Item = <{ty} as core::iter::IntoIterator>::Item; type IntoIter = <{ty} as core::iter::IntoIterator>::IntoIter; fn into_iter(self) -> Self::IntoIter {{ core::iter::IntoIterator::into_iter(self.{acc}) }} }}\n"
-    ));
+    let modes = [("owned", "", ""), ("ref", "&'__iter ", "&"), ("ref_mut", "&'__iter mut ", "&mut ")];
+    let selected = |mode| has_attr_flag(&field.attrs, "into_iterator", mode);
+    let explicit = modes.iter().any(|&(mode, _, _)| selected(mode));
+    for (mode, reference, borrow) in modes {
+        if !selected(mode) && (explicit || mode != "owned") {
+            continue;
+        }
+        let mut params = generics.clone();
+        if !reference.is_empty() {
+            params.raw_params.insert(0, "'__iter".to_string());
+        }
+        let ty = format!("{reference}{}", field.ty);
+        let preds = [format!("{ty}: core::iter::IntoIterator")];
+        let hdr = build_impl_header(&params, &[], "core::iter::IntoIterator", &format!("{reference}{target}"), &preds);
+        out.push_str(&format!(
+            "{hdr} {{ type Item = <{ty} as core::iter::IntoIterator>::Item; type IntoIter = <{ty} as core::iter::IntoIterator>::IntoIter; fn into_iter(self) -> Self::IntoIter {{ core::iter::IntoIterator::into_iter({borrow}self.{acc}) }} }}\n"
+        ));
+    }
 }
 
 fn emit_derive_more_fmt_struct(out: &mut String, trait_name: &str, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
