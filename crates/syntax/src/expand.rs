@@ -874,16 +874,11 @@ impl Library {
     }
 
     pub fn add_local_source(&mut self, module: &str, source: &str, edition: Edition, cfg: &[(&str, Option<&str>)]) -> usize {
-        self.add_source_inner("crate", module, source, edition, Some(cfg))
-    }
-
-    pub fn add_local_file(&mut self, file: &str, module: &str, source: &str, edition: Edition, cfg: &[(&str, Option<&str>)]) {
-        self.modules.insert(file.to_owned(), module.to_owned());
         let configured;
-        let source = if source.contains("cfg_attr") {
+        let source = if source.contains("cfg_attr") || (source.contains("macro_export") && source.contains("cfg")) {
             let options = Options {
                 edition,
-                file_name: file,
+                file_name: "",
                 crate_name: "",
                 cfg,
                 env: None,
@@ -895,6 +890,11 @@ impl Library {
         } else {
             source
         };
+        self.add_source_inner("crate", module, source, edition, Some(cfg))
+    }
+
+    pub fn add_local_file(&mut self, file: &str, module: &str, source: &str, edition: Edition, cfg: &[(&str, Option<&str>)]) {
+        self.modules.insert(file.to_owned(), module.to_owned());
         self.add_local_source(module, source, edition, cfg);
     }
 
@@ -2759,14 +2759,12 @@ fn expand_cfg_attrs(source: &str, options: &Options) -> String {
         let Some(edits) = strip_cfg(&text, &tokens, &ast, &mut Vec::new(), &mut false, options) else {
             break;
         };
-        let mut changed = false;
+        let mut expanded = false;
         for (start, end, replacement) in edits.into_iter().rev() {
-            if !replacement.is_empty() {
-                text.replace_range(start..end, &replacement);
-                changed = true;
-            }
+            expanded |= !replacement.is_empty();
+            text.replace_range(start..end, &replacement);
         }
-        if !changed || !text.contains("cfg_attr") {
+        if !expanded {
             break;
         }
     }

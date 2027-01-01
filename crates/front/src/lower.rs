@@ -4671,7 +4671,11 @@ impl<'a> Lower<'a> {
                 let value = if let Some(addr) = self.async_cx.as_ref().and_then(|a| {
                     a.borrowed_addrs.get(&expr).copied().or_else(|| {
                         (adj.coerce == Coerce::None && adj.autoref == 0 && adj.derefs == 0)
-                            .then(|| a.extra_addrs.get(&expr).and_then(|&(addr, slot_ty)| (slot_ty == ty).then_some(addr)))
+                            .then(|| {
+                                a.extra_addrs
+                                    .get(&expr)
+                                    .and_then(|&(addr, slot_ty)| (slot_ty == ty).then_some(addr))
+                            })
                             .flatten()
                     })
                 }) {
@@ -8453,7 +8457,12 @@ impl<'a> Lower<'a> {
         match self.world.tys.kind(ty) {
             K::Bool | K::Char | K::F32 | K::F64 | K::Never | K::Ref | K::Ptr | K::PtrMut | K::FnPtr => true,
             k if k.is_int() => true,
-            K::Adt => self.world.path_eq(self.world.tys.a(ty), "core::ptr::non_null::NonNull"),
+            K::Adt => {
+                let def = self.world.tys.a(ty);
+                self.world.path_eq(def, "core::ptr::non_null::NonNull")
+                    || (self.world.path_eq(def, "core::num::wrapping::Wrapping")
+                        && matches!(self.world.tys.args_of(ty), &[elem] if self.is_bitwise_copy(elem)))
+            }
             K::Array => self.is_bitwise_copy(self.world.tys.inner(ty)),
             K::Tuple => self.world.tys.args_of(ty).iter().all(|&a| self.is_bitwise_copy(a)),
             _ => false,
@@ -14768,12 +14777,15 @@ impl<'a> Lower<'a> {
         } else {
             self.subst.clone()
         };
-        if let Some(&expr_ty) = self.world.const_exprs.get(&cdef) {
+        if let Some(expr_ty) = self.world.const_expr_for(cdef) {
             let sub = self.world.subst_ty(expr_ty, &subst_args);
             let folded = self.world.normalize_deep(sub);
             if self.world.tys.kind(folded) == K::ConstInt {
                 let v = self.world.tys.const_int_val(folded);
-                let cty = self.world.def_ty[cdef as usize];
+                let cty = self.world.ext_def_ty(cdef);
+                if cty.is_none() {
+                    return None;
+                }
                 return Some(match self.world.tys.kind(cty) {
                     K::Bool => ConstVal::Bool(v != 0),
                     K::Char => ConstVal::Char(v as u32),
@@ -20860,12 +20872,15 @@ impl<'a> Lower<'a> {
                 | "wrapping_abs"
                 | "unsigned_abs"
                 | "signum"
+                | "is_negative"
+                | "is_positive"
                 | "is_power_of_two"
                 | "trailing_zeros"
                 | "leading_zeros"
                 | "trailing_ones"
                 | "leading_ones"
                 | "count_ones"
+                | "count_zeros"
                 | "swap_bytes"
                 | "from_le"
                 | "to_le"
@@ -20986,6 +21001,12 @@ impl<'a> Lower<'a> {
                             };
                             return Ok(Some(V::Scalar(self.b.cast(CastOp::Bitcast, Type::I64, a))));
                         }
+                        "is_negative" | "is_positive" if rk.is_int() && rk.is_signed() && dk == K::Bool => {
+                            let value = self.scalar(values[0].0, values[0].1)?;
+                            let zero = self.b.iconst(self.b.body.value_type(value), 0);
+                            let condition = if name == "is_negative" { IntCC::Slt } else { IntCC::Sgt };
+                            return Ok(Some(V::Scalar(self.b.icmp(condition, value, zero))));
+                        }
                         "signum" if rk.is_int() && rk.is_signed() && dk == rk => {
                             let a = self.scalar(values[0].0, values[0].1)?;
                             let ir = self.b.body.value_type(a);
@@ -21036,7 +21057,7 @@ impl<'a> Lower<'a> {
                             let is_z = self.b.icmp(IntCC::Eq, masked, zero);
                             return Ok(Some(V::Scalar(self.b.binary(BinaryOp::Band, nz, is_z))));
                         }
-                        "trailing_zeros" | "leading_zeros" | "trailing_ones" | "leading_ones" | "count_ones"
+                        "trailing_zeros" | "leading_zeros" | "trailing_ones" | "leading_ones" | "count_ones" | "count_zeros"
                             if dk == K::U32
                                 && (rk.is_int()
                                     || (rk == K::Adt
@@ -21044,7 +21065,7 @@ impl<'a> Lower<'a> {
                         {
                             let mut a = self.scalar(values[0].0, values[0].1)?;
                             let ir = self.b.body.value_type(a);
-                            if matches!(name.as_str(), "trailing_ones" | "leading_ones") {
+                            if matches!(name.as_str(), "trailing_ones" | "leading_ones" | "count_zeros") {
                                 let all_ones = self.b.iconst(ir, u128::MAX);
                                 a = self.b.binary(BinaryOp::Bxor, a, all_ones);
                             }

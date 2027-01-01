@@ -42,7 +42,6 @@ pub(super) enum HashMapIterKind {
     MapIntoIter,
     SetIter,
     SetIntoIter,
-    SetDrain,
 }
 
 pub(super) struct HashMapRawIterLayout {
@@ -131,6 +130,77 @@ pub(super) struct MutexOffsets {
 }
 
 impl<'a> Lower<'a> {
+    pub(super) fn is_float_method(name: &str) -> bool {
+        matches!(
+            name,
+            "ln" | "log2"
+                | "log10"
+                | "exp"
+                | "is_normal"
+                | "is_subnormal"
+                | "recip"
+                | "to_degrees"
+                | "to_radians"
+                | "to_int_unchecked"
+                | "abs_sub"
+                | "acos"
+                | "acosh"
+                | "asin"
+                | "asinh"
+                | "atan"
+                | "atanh"
+                | "cbrt"
+                | "cosh"
+                | "div_euclid"
+                | "exp2"
+                | "exp_m1"
+                | "hypot"
+                | "ln_1p"
+                | "log"
+                | "rem_euclid"
+                | "sin_cos"
+                | "sinh"
+                | "tanh"
+                | "sin"
+                | "cos"
+                | "tan"
+                | "sqrt"
+                | "round"
+                | "floor"
+                | "ceil"
+                | "powi"
+                | "powf"
+                | "atan2"
+                | "abs"
+                | "to_bits"
+                | "classify"
+                | "is_nan"
+                | "is_finite"
+                | "is_infinite"
+                | "min"
+                | "max"
+                | "clamp"
+                | "total_cmp"
+                | "mul_add"
+                | "trunc"
+                | "fract"
+                | "round_ties_even"
+                | "is_sign_negative"
+                | "is_sign_positive"
+                | "copysign"
+                | "signum"
+        )
+    }
+
+    fn float_libcall(&mut self, symbol: &str, ty: Type, args: &[Value]) -> Value {
+        let symbol = if ty == Type::F32 { format!("{symbol}f") } else { symbol.to_owned() };
+        let sig = Signature::new(&[ty, ty][..args.len()], &[ty]);
+        let func = self
+            .ctx
+            .get_or_declare_func(self.module, &symbol, sig, Linkage::Import, Visibility::Default);
+        self.b.call(func, args, &[ty])[0]
+    }
+
     pub(super) fn is_owned_fd_type(&self, ty: Ty) -> bool {
         self.world.tys.kind(ty) == K::Adt
             && matches!(
@@ -8717,41 +8787,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        if matches!(
-            name.as_str(),
-            "ln" | "log2"
-                | "log10"
-                | "exp"
-                | "sin"
-                | "cos"
-                | "tan"
-                | "sqrt"
-                | "round"
-                | "floor"
-                | "ceil"
-                | "powi"
-                | "powf"
-                | "atan2"
-                | "abs"
-                | "to_bits"
-                | "classify"
-                | "is_nan"
-                | "is_finite"
-                | "is_normal"
-                | "is_infinite"
-                | "min"
-                | "max"
-                | "clamp"
-                | "total_cmp"
-                | "mul_add"
-                | "trunc"
-                | "fract"
-                | "round_ties_even"
-                | "is_sign_negative"
-                | "is_sign_positive"
-                | "copysign"
-                | "signum"
-        ) {
+        if Self::is_float_method(&name) {
             let f_ty = if rk.is_ref() { self.world.tys.inner(recv_ty) } else { recv_ty };
             let fk = self.world.tys.kind(f_ty);
             if matches!(fk, K::F32 | K::F64) {
@@ -8764,75 +8800,107 @@ impl<'a> Lower<'a> {
                 } else {
                     self.scalar(values[0].0, recv_ty)?
                 };
-                if values.len() == 1
-                    && matches!(
-                        name.as_str(),
-                        "ln" | "log2" | "log10" | "exp" | "sin" | "cos" | "tan" | "sqrt" | "round" | "floor" | "ceil"
-                    )
-                    && ret_ty == f_ty
-                {
-                    let cname = match (name.as_str(), is_f32) {
-                        ("ln", false) => "log",
-                        ("ln", true) => "logf",
-                        ("log2", false) => "log2",
-                        ("log2", true) => "log2f",
-                        ("log10", false) => "log10",
-                        ("log10", true) => "log10f",
-                        ("exp", false) => "exp",
-                        ("exp", true) => "expf",
-                        ("sin", false) => "sin",
-                        ("sin", true) => "sinf",
-                        ("cos", false) => "cos",
-                        ("cos", true) => "cosf",
-                        ("tan", false) => "tan",
-                        ("tan", true) => "tanf",
-                        ("sqrt", false) => "sqrt",
-                        ("sqrt", true) => "sqrtf",
-                        ("round", false) => "round",
-                        ("round", true) => "roundf",
-                        ("floor", false) => "floor",
-                        ("floor", true) => "floorf",
-                        ("ceil", false) => "ceil",
-                        _ => "ceilf",
+                if values.len() == 1 && name == "to_int_unchecked" && self.world.tys.kind(ret_ty).is_int() {
+                    let kind = self.world.tys.kind(ret_ty);
+                    let op = if kind.is_signed() { CastOp::FtoSSat } else { CastOp::FtoUSat };
+                    return Ok(Some(V::Scalar(self.b.cast(op, super::int_ir(kind), fv))));
+                }
+                if values.len() == 1 && matches!(name.as_str(), "is_normal" | "is_subnormal") && ret_ty == Tys::BOOL {
+                    let bits = self.b.cast(CastOp::Bitcast, ir_i, fv);
+                    let mask = self.b.iconst(ir_i, if is_f32 { 0x7fff_ffff } else { 0x7fff_ffff_ffff_ffff });
+                    let magnitude = self.b.binary(BinaryOp::Band, bits, mask);
+                    let min_normal = self.b.iconst(ir_i, if is_f32 { 0x0080_0000 } else { 0x0010_0000_0000_0000 });
+                    let (lo, hi) = if name == "is_normal" {
+                        (
+                            min_normal,
+                            self.b.iconst(ir_i, if is_f32 { 0x7f80_0000 } else { 0x7ff0_0000_0000_0000 }),
+                        )
+                    } else {
+                        (self.b.iconst(ir_i, 1), min_normal)
                     };
-                    let f = self.ctx.get_or_declare_func(
-                        self.module,
-                        cname,
-                        Signature::new(&[ir_f], &[ir_f]),
-                        Linkage::Import,
-                        Visibility::Default,
-                    );
-                    return Ok(Some(V::Scalar(self.b.call(f, &[fv], &[ir_f])[0])));
+                    let above = self.b.icmp(IntCC::Uge, magnitude, lo);
+                    let below = self.b.icmp(IntCC::Ult, magnitude, hi);
+                    return Ok(Some(V::Scalar(self.b.binary(BinaryOp::Band, above, below))));
+                }
+                if values.len() == 1
+                    && name == "sin_cos"
+                    && self.world.tys.kind(ret_ty) == K::Tuple
+                    && self.world.tys.args_of(ret_ty) == [f_ty, f_ty]
+                {
+                    let sin = self.float_libcall("sin", ir_f, &[fv]);
+                    let cos = self.float_libcall("cos", ir_f, &[fv]);
+                    return self.construct(ret_ty, NONE, &[V::Scalar(sin), V::Scalar(cos)]).map(Some);
+                }
+                if values.len() == 1 && ret_ty == f_ty {
+                    let symbol = match name.as_str() {
+                        "ln" => Some("log"),
+                        "exp_m1" => Some("expm1"),
+                        "ln_1p" => Some("log1p"),
+                        "log2" | "log10" | "exp" | "exp2" | "sin" | "cos" | "tan" | "sqrt" | "round" | "floor" | "ceil" | "acos"
+                        | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cbrt" | "cosh" | "sinh" | "tanh" => Some(name.as_str()),
+                        "recip" => {
+                            let one = if is_f32 { self.b.f32const(1.0) } else { self.b.f64const(1.0) };
+                            return Ok(Some(V::Scalar(self.b.binary(BinaryOp::Fdiv, one, fv))));
+                        }
+                        "to_degrees" | "to_radians" => {
+                            let factor = match (name.as_str(), is_f32) {
+                                ("to_degrees", true) => self.b.f32const(1.0_f32.to_degrees()),
+                                ("to_degrees", false) => self.b.f64const(1.0_f64.to_degrees()),
+                                (_, true) => self.b.f32const(1.0_f32.to_radians()),
+                                (_, false) => self.b.f64const(1.0_f64.to_radians()),
+                            };
+                            return Ok(Some(V::Scalar(self.b.binary(BinaryOp::Fmul, fv, factor))));
+                        }
+                        _ => None,
+                    };
+                    if let Some(symbol) = symbol {
+                        return Ok(Some(V::Scalar(self.float_libcall(symbol, ir_f, &[fv]))));
+                    }
                 }
                 if values.len() == 2 && name == "powi" && values[1].1 == Tys::I32 && ret_ty == f_ty {
                     let n = self.scalar(values[1].0, Tys::I32)?;
                     let nf = self.b.cast(CastOp::StoF, ir_f, n);
-                    let cname = if is_f32 { "powf" } else { "pow" };
-                    let f = self.ctx.get_or_declare_func(
-                        self.module,
-                        cname,
-                        Signature::new(&[ir_f, ir_f], &[ir_f]),
-                        Linkage::Import,
-                        Visibility::Default,
-                    );
-                    return Ok(Some(V::Scalar(self.b.call(f, &[fv, nf], &[ir_f])[0])));
+                    return Ok(Some(V::Scalar(self.float_libcall("pow", ir_f, &[fv, nf]))));
                 }
-                if values.len() == 2 && matches!(name.as_str(), "powf" | "atan2") && values[1].1 == f_ty && ret_ty == f_ty {
+                if values.len() == 2
+                    && values[1].1 == f_ty
+                    && ret_ty == f_ty
+                    && matches!(
+                        name.as_str(),
+                        "powf" | "atan2" | "hypot" | "abs_sub" | "log" | "div_euclid" | "rem_euclid"
+                    )
+                {
                     let y = self.scalar(values[1].0, f_ty)?;
-                    let cname = match (name.as_str(), is_f32) {
-                        ("atan2", true) => "atan2f",
-                        ("atan2", false) => "atan2",
-                        (_, true) => "powf",
-                        (_, false) => "pow",
+                    let out = match name.as_str() {
+                        "powf" => self.float_libcall("pow", ir_f, &[fv, y]),
+                        "atan2" | "hypot" => self.float_libcall(&name, ir_f, &[fv, y]),
+                        "abs_sub" => self.float_libcall("fdim", ir_f, &[fv, y]),
+                        "log" => {
+                            let x_log = self.float_libcall("log", ir_f, &[fv]);
+                            let y_log = self.float_libcall("log", ir_f, &[y]);
+                            self.b.binary(BinaryOp::Fdiv, x_log, y_log)
+                        }
+                        _ => {
+                            let zero = if is_f32 { self.b.f32const(0.0) } else { self.b.f64const(0.0) };
+                            let rem = self.b.binary(BinaryOp::Frem, fv, y);
+                            let negative = self.b.fcmp(FloatCC::Olt, rem, zero);
+                            if name == "rem_euclid" {
+                                let abs = self.b.unary(nanorust_ir::UnaryOp::Fabs, y);
+                                let adjusted = self.b.binary(BinaryOp::Fadd, rem, abs);
+                                self.b.select(negative, adjusted, rem)
+                            } else {
+                                let div = self.b.binary(BinaryOp::Fdiv, fv, y);
+                                let q = self.b.unary(nanorust_ir::UnaryOp::Ftrunc, div);
+                                let one = if is_f32 { self.b.f32const(1.0) } else { self.b.f64const(1.0) };
+                                let positive = self.b.fcmp(FloatCC::Ogt, y, zero);
+                                let sub = self.b.binary(BinaryOp::Fsub, q, one);
+                                let add = self.b.binary(BinaryOp::Fadd, q, one);
+                                let adjusted = self.b.select(positive, sub, add);
+                                self.b.select(negative, adjusted, q)
+                            }
+                        }
                     };
-                    let f = self.ctx.get_or_declare_func(
-                        self.module,
-                        cname,
-                        Signature::new(&[ir_f, ir_f], &[ir_f]),
-                        Linkage::Import,
-                        Visibility::Default,
-                    );
-                    return Ok(Some(V::Scalar(self.b.call(f, &[fv, y], &[ir_f])[0])));
+                    return Ok(Some(V::Scalar(out)));
                 }
                 if values.len() == 1 && name == "abs" && ret_ty == f_ty {
                     let bits = self.b.cast(CastOp::Bitcast, ir_i, fv);
@@ -9866,7 +9934,7 @@ impl<'a> Lower<'a> {
             self.store(Place::Mem(bp, None), none_back, fl.inner_opt_ty)?;
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
-        if matches!(name.as_str(), "swap_bytes" | "reverse_bits") && values.len() == 1 {
+        if matches!(name.as_str(), "swap_bytes" | "from_be" | "to_be" | "reverse_bits") && values.len() == 1 {
             let it_ty = if rk.is_ref() { self.world.tys.inner(recv_ty) } else { recv_ty };
             let ik = self.world.tys.kind(it_ty);
             if ik.is_int()
@@ -9880,7 +9948,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.scalar(values[0].0, recv_ty)?
                 };
-                if name == "swap_bytes" {
+                if name != "reverse_bits" {
                     let swapped = match ir_t {
                         Type::I8 => a,
                         Type::I16 => {
@@ -11958,6 +12026,13 @@ impl<'a> Lower<'a> {
                         let v = self.scalar(values[1].0, elem_ty)?;
                         self.b.atomic_store(AtomicOrdering::SeqCst, v, addr);
                         return Ok(Some(V::Zst));
+                    }
+                    "fetch_nand"
+                        if values.len() == 3 && values[1].1 == elem_ty && ret_ty == elem_ty && self.world.tys.kind(elem_ty).is_int() =>
+                    {
+                        let operand = self.scalar(values[1].0, elem_ty)?;
+                        let old = self.b.atomic_rmw(RmwOp::Nand, AtomicOrdering::SeqCst, addr, operand);
+                        return Ok(Some(V::Scalar(old)));
                     }
                     "swap" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor" | "fetch_min" | "fetch_max"
                         if values.len() == 3 && values[1].1 == elem_ty && ret_ty == elem_ty =>
@@ -15190,7 +15265,6 @@ impl<'a> Lower<'a> {
             "std::collections::hash::map::IntoIter" => (HashMapIterKind::MapIntoIter, ty, 0u64),
             "std::collections::hash::set::Drain" => (HashMapIterKind::SetDrain, ty, 0u64),
             "std::collections::hash::set::Iter" => (HashMapIterKind::SetIter, ty, 0u64),
-            "std::collections::hash::set::Drain" => (HashMapIterKind::SetDrain, ty, 0u64),
             "std::collections::hash::set::IntoIter" => (HashMapIterKind::SetIntoIter, ty, 0u64),
             _ => return Ok(None),
         };
@@ -15225,7 +15299,7 @@ impl<'a> Lower<'a> {
                 };
                 (base_off + b_off + k_off + mi_off + ri_off, ri_ty, None)
             }
-            HashMapIterKind::SetIntoIter | HashMapIterKind::SetDrain => {
+            HashMapIterKind::SetIntoIter => {
                 let Some((b_off, hb_set_ii_ty)) = self.field_offset_by_name(map_iter_ty, "base")? else {
                     return Ok(None);
                 };

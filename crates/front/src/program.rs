@@ -5165,7 +5165,11 @@ fn has_opaque_return(world: &World, def: u32) -> bool {
 }
 
 fn ty_contains_owned_opaque(world: &World, ty: Ty, owner: u32) -> bool {
-    if world.tys.kind(ty) == K::Adt {
+    let kind = world.tys.kind(ty);
+    if kind.is_ref() || kind.is_ptr() || matches!(kind, K::Array | K::ArrayConst | K::Slice) {
+        return ty_contains_owned_opaque(world, world.tys.inner(ty), owner);
+    }
+    if kind == K::Adt {
         let d = world.tys.a(ty);
         if world.kind(d) == DefKind::Opaque
             && !world.async_fns.contains(&owner)

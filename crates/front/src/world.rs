@@ -988,7 +988,7 @@ impl World {
         if self.skip_nrx_meta {
             return;
         }
-        let clen = self.const_values.len();
+        let clen = self.const_values.len() + self.const_exprs.len();
         let olen = self.opaque_concrete.len();
         let local_dlen = self.def_kind.len().saturating_sub(self.ext.def_src.len());
         if clen == self.nrx_meta_consts_len && olen == self.nrx_meta_opaques_len && local_dlen == self.nrx_meta_defs_len {
@@ -1014,6 +1014,16 @@ impl World {
                         self.push_nrx_canon_path(def, &mut sym);
                         sym.push('=');
                         if self.encode_nrx_const_val(val, &mut sym, 0) {
+                            updates.push((def, Tys::NEVER, sym));
+                        }
+                    } else if !self.monos.contains_key(&(def, Tys::NEVER))
+                        && let Some(&expr) = self.const_exprs.get(&def)
+                        && self.tys.has_param(expr)
+                    {
+                        let mut sym = String::from("__nr_m:e:");
+                        self.push_nrx_canon_path(def, &mut sym);
+                        sym.push('=');
+                        if self.encode_nrx_ty(expr, &mut sym, 0) {
                             updates.push((def, Tys::NEVER, sym));
                         }
                     }

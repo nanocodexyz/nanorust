@@ -4203,7 +4203,6 @@ impl<'a> Lower<'a> {
         expr: u32,
     ) -> R<V> {
         let cell_ty = self.world.tys.arg(key_ty, 0);
-        let callback = matches!(name, "with_borrow" | "with_borrow_mut");
         let shared = name == "with_borrow";
         let callback = shared || name == "with_borrow_mut";
         let guard_path = if shared { "core::cell::Ref" } else { "core::cell::RefMut" };
@@ -8526,6 +8525,37 @@ impl<'a> Lower<'a> {
         }
         let name = self.world.name(def).to_string();
         let path = self.world.path_small(def);
+        if name == "default"
+            && values.is_empty()
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.path_eq(self.world.tys.a(ret_ty), "core::fmt::Error")
+        {
+            return self.construct(ret_ty, self.world.tys.a(ret_ty), &[]).map(Some);
+        }
+        if name == "default"
+            && values.is_empty()
+            && ((path.starts_with("core::array::") && self.world.tys.kind(ret_ty) == K::Array)
+                || (path.starts_with("core::default::") && self.world.tys.kind(ret_ty).is_scalar_prim()))
+            && let Some(default_trait) = self.world.path_def("core::default::Default")
+            && let Some(method) = self.world.trait_method(default_trait, "default")
+        {
+            return self.lower_default_value(ret_ty, method, expr).map(Some);
+        }
+        if name == "slice_from_raw_parts"
+            && path.starts_with("core::ptr::non_null::")
+            && let &[(data, pointer), (len, Tys::USIZE)] = values
+            && self.world.tys.kind(pointer) == K::Adt
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.tys.a(pointer) == self.world.tys.a(ret_ty)
+            && self.world.path_eq(self.world.tys.a(pointer), "core::ptr::non_null::NonNull")
+            && let &[slice] = self.world.tys.args_of(ret_ty)
+            && self.world.tys.kind(slice) == K::Slice
+            && self.world.tys.args_of(pointer) == [self.world.tys.inner(slice)]
+        {
+            let data = self.scalar(data, pointer)?;
+            let len = self.scalar(len, Tys::USIZE)?;
+            return Ok(Some(V::Pair(data, len)));
+        }
         if name == "map_split" && path.starts_with("core::cell::") && values.len() == 2 && self.world.tys.kind(ret_ty) == K::Tuple {
             return self.split_ref_guard(values[0], values[1], ret_ty, expr);
         }
@@ -10935,8 +10965,8 @@ impl<'a> Lower<'a> {
         {
             return Ok(Some(val));
         }
-        if !values.is_empty()
-            && matches!(
+        let named_method = Self::is_float_method(&name)
+            || matches!(
                 name.as_str(),
                 "push"
                     | "pop"
@@ -11047,25 +11077,6 @@ impl<'a> Lower<'a> {
                     | "into_key"
                     | "rev"
                     | "display"
-                    | "ln"
-                    | "log2"
-                    | "log10"
-                    | "exp"
-                    | "sin"
-                    | "sqrt"
-                    | "round"
-                    | "floor"
-                    | "ceil"
-                    | "powi"
-                    | "powf"
-                    | "abs"
-                    | "to_bits"
-                    | "classify"
-                    | "is_nan"
-                    | "is_finite"
-                    | "is_normal"
-                    | "is_infinite"
-                    | "total_cmp"
                     | "trim"
                     | "trim_start"
                     | "trim_end"
@@ -11083,6 +11094,10 @@ impl<'a> Lower<'a> {
                     | "reverse_bits"
                     | "align"
                     | "checked_div"
+                    | "checked_div_euclid"
+                    | "checked_rem_euclid"
+                    | "to_be"
+                    | "from_be"
                     | "checked_neg"
                     | "pow"
                     | "rem_euclid"
@@ -11243,6 +11258,7 @@ impl<'a> Lower<'a> {
                     | "fetch_add"
                     | "fetch_sub"
                     | "fetch_and"
+                    | "fetch_nand"
                     | "fetch_or"
                     | "fetch_xor"
                     | "fetch_min"
@@ -11609,7 +11625,9 @@ impl<'a> Lower<'a> {
                     | "rewind"
                     | "source"
                     | "unwrap_or_clone"
-            )
+            );
+        if !values.is_empty()
+            && named_method
             && let Some(v) = self.try_lower_std_method(def, values, ret_ty, expr)?
         {
             return Ok(Some(v));
@@ -14085,6 +14103,16 @@ impl<'a> Lower<'a> {
                 let operation = if name == "copy_from" { "copy" } else { "copy_nonoverlapping" };
                 return self.lower_ptr_transfer(operation, &[*src, *dst, *count], ret_ty);
             }
+        }
+        if rk.is_ptr()
+            && name == "len"
+            && values.len() == 1
+            && ret_ty == Tys::USIZE
+            && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Slice
+            && path.starts_with("core::ptr::")
+        {
+            let (_, len) = self.pair(values[0].0, recv_ty)?;
+            return Ok(Some(V::Scalar(len)));
         }
         if rk.is_ptr() && matches!(name.as_str(), "copy_to" | "copy_to_nonoverlapping") && path.starts_with("core::ptr::") {
             return self.lower_ptr_transfer(&name, values, ret_ty);
@@ -20354,14 +20382,6 @@ impl<'a> Lower<'a> {
                     None => Ok(Some(V::Zst)),
                 };
             }
-        }
-        if name == "exp2" && values.len() == 1 && recv_ty == Tys::F64 && ret_ty == Tys::F64 {
-            let x = self.scalar(values[0].0, Tys::F64)?;
-            let sig = Signature::new(&[Type::F64], &[Type::F64]);
-            let f = self
-                .ctx
-                .get_or_declare_func(self.module, "exp2", sig, Linkage::Import, Visibility::Default);
-            return Ok(Some(V::Scalar(self.b.call(f, &[x], &[Type::F64])[0])));
         }
         if name == "start"
             && values.len() == 1
@@ -30191,7 +30211,13 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(out)));
             }
         }
-        if li == ri && self.world.tys.kind(li) == K::Adt && self.world.path_small(self.world.tys.a(li)) == "core::cmp::Ordering" {
+        if li == ri
+            && self.world.tys.kind(li) == K::Adt
+            && matches!(
+                self.world.path_small(self.world.tys.a(li)).as_str(),
+                "core::cmp::Ordering" | "core::sync::atomic::Ordering"
+            )
+        {
             let laddr = self.scalar(lval, lty)?;
             let raddr = self.scalar(rval, rty)?;
             let lv = self.b.load(Type::I8, MemFlags::aligned(1), laddr, 0);

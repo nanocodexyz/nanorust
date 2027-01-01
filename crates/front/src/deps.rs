@@ -2460,7 +2460,7 @@ impl World {
                 for (bty, super_def, bargs) in local_bounds {
                     if bty == self.tys.param(0) && super_def != cur {
                         let mut sargs = Vec::with_capacity(bargs.len() + 1);
-                        sargs.push(cur_args.first().copied().unwrap_or(Ty::NONE));
+                        sargs.push(cur_args.first().copied().unwrap_or_else(|| self.tys.param(0)));
                         for a in bargs {
                             sargs.push(self.tys.subst(a, &cur_args));
                         }
@@ -2761,6 +2761,20 @@ impl World {
         let row = *self.ext.nrx_rec_path_to_def.get(&rec_id)?.get(rel_path)?;
         let hash = self.ext.recs[rec_id as usize].def_hash(row);
         self.def_for_hash(hash)
+    }
+
+    pub fn const_expr_for(&mut self, def: u32) -> Option<Ty> {
+        if let Some(&expr) = self.const_exprs.get(&def) {
+            return Some(expr);
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&def)?;
+        let payload = self.nrx_meta_payload(rec_id, row, b'e')?;
+        let mut cur = NrxDec::new(payload.as_bytes());
+        let expr = self.decode_nrx_ty(rec_id, &mut cur, 0)?;
+        if !expr.is_scratch() {
+            Arc::make_mut(&mut self.const_exprs).insert(def, expr);
+        }
+        Some(expr)
     }
 
     pub fn ext_const_val(&mut self, def: u32) -> Option<crate::world::ConstVal> {
@@ -4713,6 +4727,18 @@ impl World {
             }
         }
         if op == crate::ty::CONST_OP_ASSOC {
+            if trait_filter.is_some()
+                && self.ext.def_src.contains_key(&extra)
+                && let Some((item, args)) = self.resolve_trait_call(extra, &[recv])
+                && item != extra
+            {
+                if let Some(value) = self.ext_const_val(item) {
+                    return self.const_val_to_ty(&value);
+                }
+                if let Some(expr) = self.const_expr_for(item) {
+                    return Some(self.subst_ty(expr, &args));
+                }
+            }
             if let Some(val) = self.const_values.get(&extra).cloned().or_else(|| self.ext_const_val(extra))
                 && let Some(ty) = self.const_val_to_ty(&val)
             {
