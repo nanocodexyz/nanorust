@@ -2,7 +2,7 @@ use nanorust_syntax::builtin::{ArgRef, Count, Piece, concat_piece, parse_templat
 use nanorust_syntax::{Edition, File, N, T};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub type FileReader<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
@@ -122,22 +122,24 @@ pub fn expand_only_parsed(
     (current, file)
 }
 
-fn load_macro_use_mod_text(base_dir: &Path, mod_name: &str, reader: FileReader<'_>) -> Option<String> {
-    let c1 = base_dir.join(format!("{mod_name}.rs"));
-    if let Some(s) = c1.to_str()
-        && let Some(bytes) = reader(s)
-        && let Ok(text) = String::from_utf8(bytes)
-    {
-        return Some(text);
+fn macro_module_dir(file: &Path) -> PathBuf {
+    let parent = file.parent().unwrap_or(Path::new(""));
+    match file.file_stem().and_then(OsStr::to_str) {
+        Some("lib" | "main" | "mod") | None => parent.to_owned(),
+        Some(stem) => parent.join(stem),
     }
-    let c2 = base_dir.join(mod_name).join("mod.rs");
-    if let Some(s) = c2.to_str()
-        && let Some(bytes) = reader(s)
-        && let Ok(text) = String::from_utf8(bytes)
-    {
-        return Some(text);
+}
+
+fn load_macro_use_mod_text(file: &Path, name: &str, explicit: Option<&str>, reader: FileReader<'_>) -> Option<(PathBuf, String)> {
+    let read = |candidate: PathBuf| {
+        let text = String::from_utf8(reader(candidate.to_str()?)?).ok()?;
+        Some((candidate, text))
+    };
+    if let Some(rel) = explicit {
+        return read(file.parent()?.join(rel));
     }
-    None
+    let dir = macro_module_dir(file);
+    read(dir.join(format!("{name}.rs"))).or_else(|| read(dir.join(name).join("mod.rs")))
 }
 
 fn normalize_nested_path_macro_rep(source: &str) -> Option<String> {
@@ -203,25 +205,24 @@ pub(crate) fn expand_macro_use_mods(
     if let Some(reader) = menv.read_file
         && let Some(parent) = Path::new(path).parent()
     {
-        let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        const MAX_MACRO_SCOPE_DEPTH: usize = 32;
         let mut loaded_keys = BTreeSet::new();
-        let mut add_mods_from = |dir: &Path, text: &str, lib: &mut nanorust_syntax::expand::Library| {
+        let mut add_mods_from = |file: &Path, text: &str, lib: &mut nanorust_syntax::expand::Library| {
             let before = Path::new(path)
-                .strip_prefix(dir)
+                .strip_prefix(macro_module_dir(file))
                 .ok()
                 .and_then(|p| p.iter().next())
                 .and_then(|p| Path::new(p).file_stem())
                 .and_then(OsStr::to_str);
             let mut pending = crate::program::macro_use_modules(text, edition, cfg, before)
                 .into_iter()
-                .map(|name| (dir.to_path_buf(), name))
+                .map(|child| (file.to_owned(), child, 0))
                 .collect::<Vec<_>>();
-            while let Some((parent, name)) = pending.pop() {
-                let subdir = parent.join(&name);
-                if !loaded_keys.insert(subdir.clone()) {
+            while let Some((parent, (name, explicit), depth)) = pending.pop() {
+                if depth == MAX_MACRO_SCOPE_DEPTH || !loaded_keys.insert((parent.clone(), name.clone())) {
                     continue;
                 }
-                let Some(mod_text) = load_macro_use_mod_text(&parent, &name, reader) else {
+                let Some((child_file, mod_text)) = load_macro_use_mod_text(&parent, &name, explicit.as_deref(), reader) else {
                     continue;
                 };
                 if mod_text.contains("macro_rules!") {
@@ -229,16 +230,10 @@ pub(crate) fn expand_macro_use_mods(
                     lib.add_local_source("", n.as_deref().unwrap_or(&mod_text), edition, &cfg_pairs);
                 }
                 for child in crate::program::macro_use_modules(&mod_text, edition, cfg, None) {
-                    pending.push((subdir.clone(), child));
+                    pending.push((child_file.clone(), child, depth + 1));
                 }
             }
         };
-        let own_dir = if matches!(stem, "lib" | "main" | "mod") {
-            parent.to_path_buf()
-        } else {
-            parent.join(stem)
-        };
-        const MAX_MACRO_SCOPE_DEPTH: usize = 32;
         let manifest_dir = menv.env.and_then(|env| env.get("CARGO_MANIFEST_DIR")).map(Path::new);
         let mut ancestors = Vec::new();
         for dir in parent.ancestors().take(MAX_MACRO_SCOPE_DEPTH) {
@@ -261,7 +256,7 @@ pub(crate) fn expand_macro_use_mods(
                 } else if let Some(bytes) = reader(cs)
                     && let Ok(text) = String::from_utf8(bytes)
                 {
-                    ancestors.push((dir, cand, text));
+                    ancestors.push((cand, text));
                     hit_root |= is_root;
                 }
             }
@@ -269,8 +264,8 @@ pub(crate) fn expand_macro_use_mods(
                 break;
             }
         }
-        for (dir, cand, text) in ancestors.into_iter().rev() {
-            add_mods_from(dir, &text, &mut macro_lib);
+        for (cand, text) in ancestors.into_iter().rev() {
+            add_mods_from(&cand, &text, &mut macro_lib);
             if !text.contains("macro_rules!") {
                 continue;
             }
@@ -295,7 +290,7 @@ pub(crate) fn expand_macro_use_mods(
             let normalized = normalize_nested_path_macro_rep(rules);
             macro_lib.add_local_source("", normalized.as_deref().unwrap_or(rules), edition, &cfg_pairs);
         }
-        add_mods_from(&own_dir, working, &mut macro_lib);
+        add_mods_from(Path::new(path), working, &mut macro_lib);
     }
     macro_lib.retain_textual_macros();
     let has_lib_hit = !macro_lib.is_empty() && macro_lib.any_invoked_in(working);

@@ -7299,7 +7299,7 @@ fn emit_native_nrx_parts(
             || world.def_node[def as usize] == FRONT_NONE
             || !matches!(
                 world.kind(def),
-                FrontDefKind::Struct | FrontDefKind::Enum | FrontDefKind::Union | FrontDefKind::TyAlias
+                FrontDefKind::Struct | FrontDefKind::Enum | FrontDefKind::Union | FrontDefKind::TyAlias | FrontDefKind::Trait
             )
         {
             continue;

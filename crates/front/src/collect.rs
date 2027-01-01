@@ -1631,22 +1631,24 @@ fn collect_lang_attr(world: &mut World, src: &Src, node: u32, def: u32, cfg: Opt
     }
 }
 
+pub(crate) fn mod_path_attr(src: &Src, node: u32, cfg: Option<&[(String, Option<String>)]>) -> Option<String> {
+    src.children(node)
+        .into_iter()
+        .filter(|&child| src.kind(child) == N::Attr)
+        .find_map(|child| attr_string_value(src, child, "path").or_else(|| cfg_attr_string_value(src, child, "path", cfg)))
+}
+
 fn mod_load_target(src: &Src, node: u32, src_path: &str, name: &str, cfg: Option<&[(String, Option<String>)]>) -> (String, String) {
-    for child in src.children(node) {
-        if src.kind(child) != N::Attr {
-            continue;
-        }
-        if let Some(rel) = attr_string_value(src, child, "path").or_else(|| cfg_attr_string_value(src, child, "path", cfg)) {
-            let parent_dir = std::path::Path::new(src_path).parent().unwrap_or_else(|| std::path::Path::new(""));
-            let joined = parent_dir.join(&rel);
-            if rel.ends_with(".rs")
-                && let Some(stem) = joined.file_stem().and_then(|s| s.to_str())
-            {
-                let target_dir = joined.parent().unwrap_or_else(|| std::path::Path::new(""));
-                return (target_dir.join("mod.rs").to_string_lossy().into_owned(), stem.to_string());
-            } else if !rel.is_empty() {
-                return (joined.join("mod.rs").to_string_lossy().into_owned(), "mod".to_string());
-            }
+    if let Some(rel) = mod_path_attr(src, node, cfg) {
+        let parent_dir = std::path::Path::new(src_path).parent().unwrap_or_else(|| std::path::Path::new(""));
+        let joined = parent_dir.join(&rel);
+        if rel.ends_with(".rs")
+            && let Some(stem) = joined.file_stem().and_then(|s| s.to_str())
+        {
+            let target_dir = joined.parent().unwrap_or_else(|| std::path::Path::new(""));
+            return (target_dir.join("mod.rs").to_string_lossy().into_owned(), stem.to_string());
+        } else if !rel.is_empty() {
+            return (joined.join("mod.rs").to_string_lossy().into_owned(), "mod".to_string());
         }
     }
     (src_path.to_string(), name.to_string())
@@ -2179,7 +2181,7 @@ pub fn local_param_default(world: &mut World, items: &Items, def: u32, param_ind
                     let expr_node = src
                         .children(param)
                         .into_iter()
-                        .find(|&c| src.lo(c) > eq_tok && src.kind(c).category() == nanorust_syntax::Category::Expr)?;
+                        .find(|&c| src.lo(c) > eq_tok && src.kind(c) == N::ConstArg)?;
                     let module = module_of(world, def);
                     let cx = TyCx {
                         items,
@@ -10010,13 +10012,15 @@ fn implicit_type_param(world: &mut World, owner: u32) -> Ty {
 
 fn fill_trait_defaults(world: &mut World, items: &Items, trait_def: u32, receiver: Ty, args: &mut Vec<Ty>) {
     let count = world.def_params[trait_def as usize] as usize;
-    if receiver.is_none() || args.len() + 1 >= count || !items.def_file.contains_key(&trait_def) {
+    if receiver.is_none() || args.len() + 1 >= count {
         return;
     }
     let mut prefix = vec![receiver];
     prefix.extend_from_slice(args);
     while prefix.len() < count {
-        let Some(default) = local_param_default(world, items, trait_def, prefix.len()) else {
+        let Some(default) =
+            local_param_default(world, items, trait_def, prefix.len()).or_else(|| world.param_default(trait_def, prefix.len()))
+        else {
             break;
         };
         let value = world.subst_ty(default, &prefix);

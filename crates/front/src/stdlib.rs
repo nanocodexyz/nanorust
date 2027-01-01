@@ -11382,6 +11382,7 @@ impl<'a> Lower<'a> {
                     | "splitn"
                     | "step_by"
                     | "split_at"
+                    | "split_at_unchecked"
                     | "as_micros"
                     | "as_secs_f32"
                     | "subsec_millis"
@@ -11462,6 +11463,7 @@ impl<'a> Lower<'a> {
                     | "options"
                     | "column"
                     | "split_at_mut"
+                    | "split_at_mut_unchecked"
                     | "as_flattened"
                     | "as_flattened_mut"
                     | "into_boxed_slice"
@@ -11561,6 +11563,7 @@ impl<'a> Lower<'a> {
                     | "wrapping_byte_sub"
                     | "byte_offset"
                     | "wrapping_byte_offset"
+                    | "wrapping_offset"
                     | "try_reserve"
                     | "try_reserve_exact"
                     | "alternate"
@@ -19672,7 +19675,7 @@ impl<'a> Lower<'a> {
                             return Ok(Some(V::Scalar(out)));
                         }
                     }
-                    "add" | "wrapping_add" | "sub" | "wrapping_sub" | "offset"
+                    "add" | "wrapping_add" | "sub" | "wrapping_sub" | "offset" | "wrapping_offset"
                         if values.len() == 2 && self.world.tys.kind(ret_ty).is_ptr() =>
                     {
                         let count = self.scalar(values[1].0, values[1].1)?;
@@ -23525,7 +23528,10 @@ impl<'a> Lower<'a> {
         }
 
         if values.len() == 2
-            && matches!(name.as_str(), "split_at" | "split_at_mut")
+            && matches!(
+                name.as_str(),
+                "split_at" | "split_at_mut" | "split_at_unchecked" | "split_at_mut_unchecked"
+            )
             && values[1].1 == Tys::USIZE
             && rk.is_ref()
             && (self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Slice || self.world.tys.inner(recv_ty) == Tys::STR)
@@ -23541,14 +23547,16 @@ impl<'a> Lower<'a> {
             let elem_lay = self.lay(elem_ty)?;
             let (ptr, len) = self.pair(values[0].0, recv_ty)?;
             let mid = self.scalar(values[1].0, Tys::USIZE)?;
-            let ok = self.b.icmp(IntCC::Ule, mid, len);
-            let ok_bb = self.b.create_block();
-            let fail_bb = self.b.create_block();
-            self.b.brif(ok, ok_bb, &[], fail_bb, &[]);
-            self.b.switch_to_block(fail_bb);
-            self.b.set_cold(fail_bb);
-            self.emit_panic_msg(None, "mid > len", expr)?;
-            self.b.switch_to_block(ok_bb);
+            if matches!(name.as_str(), "split_at" | "split_at_mut") {
+                let ok = self.b.icmp(IntCC::Ule, mid, len);
+                let ok_bb = self.b.create_block();
+                let fail_bb = self.b.create_block();
+                self.b.brif(ok, ok_bb, &[], fail_bb, &[]);
+                self.b.switch_to_block(fail_bb);
+                self.b.set_cold(fail_bb);
+                self.emit_panic_msg(None, "mid > len", expr)?;
+                self.b.switch_to_block(ok_bb);
+            }
             let rptr = if elem_lay.size == 0 {
                 ptr
             } else {

@@ -21031,7 +21031,13 @@ impl<'a> Lower<'a> {
                             let a = self.scalar(values[0].0, values[0].1)?;
                             return Ok(Some(V::Scalar(a)));
                         }
-                        "wrapping_neg" if rk.is_int() && dk == rk => {
+                        "wrapping_neg"
+                            if values[0].1 == ret_ty
+                                && (rk.is_int()
+                                    || (rk == K::Adt
+                                        && self.world.path_eq(self.world.tys.a(ret_ty), "core::num::nonzero::NonZero")
+                                        && matches!(self.world.tys.args_of(ret_ty), &[inner] if self.world.tys.kind(inner).is_signed()))) =>
+                        {
                             let a = self.scalar(values[0].0, values[0].1)?;
                             let ir = self.b.body.value_type(a);
                             let zero = self.b.iconst(ir, 0);

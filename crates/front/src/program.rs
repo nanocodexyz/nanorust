@@ -405,7 +405,10 @@ fn expand_inline_stringify(source: &str) -> Option<String> {
 }
 
 pub fn collect_macro_use_modules(source: &str) -> Vec<String> {
-    let mut out = macro_use_modules(source, nanorust_syntax::Edition::E2024, None, None);
+    let mut out: Vec<_> = macro_use_modules(source, nanorust_syntax::Edition::E2024, None, None)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     out.sort();
     out.dedup();
     out
@@ -416,7 +419,7 @@ pub(crate) fn macro_use_modules(
     edition: nanorust_syntax::Edition,
     cfg: Option<&[(String, Option<String>)]>,
     before: Option<&str>,
-) -> Vec<String> {
+) -> Vec<(String, Option<String>)> {
     use nanorust_syntax::{N, T};
     if !source.contains("macro_use") {
         return Vec::new();
@@ -443,7 +446,7 @@ pub(crate) fn macro_use_modules(
             break;
         }
         if src.tok(token + 1) == T::Semi && src.attrs_contain(node, "macro_use") {
-            out.push(name.to_string());
+            out.push((name.to_string(), crate::collect::mod_path_attr(&src, node, cfg)));
         }
     }
     out
