@@ -7764,36 +7764,60 @@ impl<'a> Lower<'a> {
         Ok(false)
     }
 
-    fn vec_collect_target(&mut self, ret_ty: Ty, item_ty: Ty) -> Option<(Ty, Option<CollectBranch>)> {
+    fn vec_collect_target(&mut self, ret_ty: Ty, item_ty: Ty) -> Option<(Ty, Option<CollectBranch>, bool)> {
         if self.world.tys.kind(ret_ty) != K::Adt {
             return None;
         }
         let adt = self.world.tys.a(ret_ty);
-        let (success, failure, error_ty) = if self.world.prelude_def("Option", true) == Some(adt) {
-            ("Some", "None", None)
+        let branch = if self.world.prelude_def("Option", true) == Some(adt) {
+            Some(CollectBranch {
+                success: self.adt_variant_by_name(adt, "Some")?,
+                failure: self.adt_variant_by_name(adt, "None")?,
+                error_ty: None,
+            })
         } else if self.world.prelude_def("Result", true) == Some(adt) {
-            ("Ok", "Err", Some(*self.world.tys.args_of(ret_ty).get(1)?))
+            Some(CollectBranch {
+                success: self.adt_variant_by_name(adt, "Ok")?,
+                failure: self.adt_variant_by_name(adt, "Err")?,
+                error_ty: Some(*self.world.tys.args_of(ret_ty).get(1)?),
+            })
         } else {
-            return Some((ret_ty, None));
+            None
         };
-        let vec_ty = *self.world.tys.args_of(ret_ty).first()?;
-        if self.world.tys.kind(vec_ty) != K::Adt || self.world.prelude_def("Vec", true) != Some(self.world.tys.a(vec_ty)) {
+        let target = if branch.is_some() {
+            self.world.tys.args_of(ret_ty).first().copied()?
+        } else {
+            ret_ty
+        };
+        if self.world.tys.kind(target) != K::Adt {
             return None;
         }
+        let boxed = self.world.lang_def("owned_box") == Some(self.world.tys.a(target));
+        let vec_def = self.world.prelude_def("Vec", true)?;
+        let vec_ty = if boxed {
+            let slice = *self.world.tys.args_of(target).first()?;
+            if self.world.tys.kind(slice) != K::Slice || !self.uses_global_allocator(target) {
+                return None;
+            }
+            let elem = self.world.tys.inner(slice);
+            if let Some(glob) = self.world.path_def("alloc::alloc::Global") {
+                let gty = self.world.tys.adt(glob, &[]);
+                self.world.tys.adt(vec_def, &[elem, gty])
+            } else {
+                self.world.tys.adt(vec_def, &[elem])
+            }
+        } else if self.world.tys.a(target) == vec_def {
+            target
+        } else {
+            return None;
+        };
         let elem_ty = *self.world.tys.args_of(vec_ty).first()?;
-        let expected = match error_ty {
-            Some(err) => self.world.tys.adt(adt, &[elem_ty, err]),
-            None => self.world.tys.adt(adt, &[elem_ty]),
+        let expected = match branch {
+            Some(CollectBranch { error_ty: Some(err), .. }) => self.world.tys.adt(adt, &[elem_ty, err]),
+            Some(_) => self.world.tys.adt(adt, &[elem_ty]),
+            None => elem_ty,
         };
-        if item_ty != expected {
-            return None;
-        }
-        let branch = CollectBranch {
-            success: self.adt_variant_by_name(adt, success)?,
-            failure: self.adt_variant_by_name(adt, failure)?,
-            error_ty,
-        };
-        Some((vec_ty, Some(branch)))
+        (item_ty == expected).then_some((vec_ty, branch, boxed))
     }
 
     fn emit_collect_into_vec(&mut self, iter: (V, Ty), elem_ty: Ty, vec_ty: Ty, expr: u32) -> R<Option<V>> {
@@ -8016,7 +8040,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn try_lower_result_map_err_by_ref(&mut self, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+    fn try_lower_result_map_by_ref(&mut self, map_error: bool, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
         let (recv_ty, op_ty) = (values[0].1, values[1].1);
         let Some(res_def) = self.world.prelude_def("Result", true) else {
             return Ok(None);
@@ -8032,44 +8056,42 @@ impl<'a> Lower<'a> {
         if !matches!(self.world.tys.kind(callee), K::Closure | K::FnDef | K::FnPtr) {
             return Ok(None);
         }
-        let (Some(&t_ty), Some(&e_ty), Some(&out_e)) = (
-            self.world.tys.args_of(recv_ty).first(),
-            self.world.tys.args_of(recv_ty).get(1),
-            self.world.tys.args_of(ret_ty).get(1),
-        ) else {
-            return Ok(None);
-        };
         let (Some(ok_v), Some(err_v)) = (self.adt_variant_by_name(res_def, "Ok"), self.adt_variant_by_name(res_def, "Err")) else {
             return Ok(None);
         };
+        let index = usize::from(map_error);
+        let (map_variant, pass_variant) = if map_error { (err_v, ok_v) } else { (ok_v, err_v) };
+        let mapped_input = self.world.tys.arg(recv_ty, index);
+        let mapped_output = self.world.tys.arg(ret_ty, index);
+        let passed_input = self.world.tys.arg(recv_ty, 1 - index);
         let place = self.spill(values[0].0, recv_ty)?;
         let op_place = self.spill(values[1].0, op_ty)?;
         let op_addr = self.place_addr(op_place, op_ty, expr)?;
         let dest = self.dest(ret_ty)?;
-        let ok_bb = self.b.create_block();
-        let err_bb = self.b.create_block();
+        let pass = self.b.create_block();
+        let apply = self.b.create_block();
         let join = self.b.create_block();
-        if let Some(is_ok) = self.variant_test(place, recv_ty, ok_v)? {
-            self.b.brif(is_ok, ok_bb, &[], err_bb, &[]);
+        if let Some(cond) = self.variant_test(place, recv_ty, map_variant)? {
+            self.b.brif(cond, apply, &[], pass, &[]);
         } else {
-            self.b.jump(ok_bb, &[]);
+            self.b.jump(apply, &[]);
         }
-        self.b.switch_to_block(ok_bb);
-        let ok_place = self.project_field_any(place, recv_ty, ok_v, 0, expr)?;
-        let ok_val = self.read(ok_place, t_ty)?;
-        let passed = self.construct(ret_ty, ok_v, &[ok_val])?;
+        self.b.switch_to_block(pass);
+        let field = self.project_field_any(place, recv_ty, pass_variant, 0, expr)?;
+        let value = self.read(field, passed_input)?;
+        let passed = self.construct(ret_ty, pass_variant, &[value])?;
         if let Some(d) = dest {
             self.store(d, passed, ret_ty)?;
         }
         self.b.jump(join, &[]);
-        self.b.switch_to_block(err_bb);
-        let err_place = self.project_field_any(place, recv_ty, err_v, 0, expr)?;
-        let err_val = self.read(err_place, e_ty)?;
-        let mapped = self.call_iter_fn(op_addr, op_ty, &[(err_val, e_ty)], out_e, expr)?;
+        self.b.switch_to_block(apply);
+        let field = self.project_field_any(place, recv_ty, map_variant, 0, expr)?;
+        let value = self.read(field, mapped_input)?;
+        let mapped = self.call_iter_fn(op_addr, op_ty, &[(value, mapped_input)], mapped_output, expr)?;
         if !self.dead() {
-            let failed = self.construct(ret_ty, err_v, &[mapped])?;
+            let wrapped = self.construct(ret_ty, map_variant, &[mapped])?;
             if let Some(d) = dest {
-                self.store(d, failed, ret_ty)?;
+                self.store(d, wrapped, ret_ty)?;
             }
             self.b.jump(join, &[]);
         }
@@ -9619,9 +9641,9 @@ impl<'a> Lower<'a> {
         {
             return Ok(Some(v));
         }
-        if name == "map_err"
+        if (name == "map_err" || name == "map")
             && values.len() == 2
-            && let Some(v) = self.try_lower_result_map_err_by_ref(values, ret_ty, expr)?
+            && let Some(v) = self.try_lower_result_map_by_ref(name == "map_err", values, ret_ty, expr)?
         {
             return Ok(Some(v));
         }
@@ -12409,121 +12431,6 @@ impl<'a> Lower<'a> {
         if name == "collect"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.lang_def("owned_box") == Some(self.world.tys.a(ret_ty))
-            && let Some(&box_in) = self.world.tys.args_of(ret_ty).first()
-            && self.world.tys.kind(box_in) == K::Slice
-            && let Some(opt_def) = self.world.prelude_def("Option", true)
-            && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
-            && let Some(vec_def) = self.world.prelude_def("Vec", true)
-        {
-            let elem_ty = self.world.tys.inner(box_in);
-            if self.iter_item_ty(recv_ty)? == Some(elem_ty) {
-                let vec_ty = if let Some(glob) = self.world.path_def("alloc::alloc::Global") {
-                    let gty = self.world.tys.adt(glob, &[]);
-                    self.world.tys.adt(vec_def, &[elem_ty, gty])
-                } else {
-                    self.world.tys.adt(vec_def, &[elem_ty])
-                };
-                if let Some((ptr_off, cap_off, len_off, _)) = self.vec_field_offsets(vec_ty)? {
-                    let elem_lay = self.lay(elem_ty)?;
-                    let alloc_ok = elem_lay.size == 0
-                        || (self.alloc_import("__rust_alloc").is_some()
-                            && self.alloc_import("__rust_realloc").is_some()
-                            && self.alloc_import("__rust_dealloc").is_some());
-                    if alloc_ok {
-                        let recv_lay = self.lay(recv_ty)?;
-                        let iter_addr = if recv_lay.size == 0 {
-                            self.slot(1, 1)?
-                        } else {
-                            let p = self.spill(values[0].0, recv_ty)?;
-                            self.place_addr(p, recv_ty, expr)?
-                        };
-                        let vec_lay = self.lay(vec_ty)?;
-                        let vec_slot = self.slot(vec_lay.size.max(1), vec_lay.align)?;
-                        let dangling = self.b.iconst(Type::Ptr, elem_lay.align.max(1) as u128);
-                        let zero = self.b.iconst(Type::I64, 0);
-                        let one = self.b.iconst(Type::I64, 1);
-                        self.b.store(MemFlags::aligned(8), dangling, vec_slot, ptr_off as i32);
-                        self.b.store(MemFlags::aligned(8), zero, vec_slot, cap_off as i32);
-                        self.b.store(MemFlags::aligned(8), zero, vec_slot, len_off as i32);
-                        let opt_elem_ty = self.world.tys.adt(opt_def, &[elem_ty]);
-                        let loop_bb = self.b.create_block();
-                        let push_bb = self.b.create_block();
-                        let done_bb = self.b.create_block();
-                        self.b.jump(loop_bb, &[]);
-                        self.b.switch_to_block(loop_bb);
-                        let next_opt = self
-                            .emit_iter_next(iter_addr, recv_ty, opt_elem_ty, expr)?
-                            .ok_or(Error::Unsupported("collect box slice iter next", expr))?;
-                        if !self.dead() {
-                            let opt_place = self.spill(next_opt, opt_elem_ty)?;
-                            let is_some = self
-                                .variant_test(opt_place, opt_elem_ty, some_v)?
-                                .ok_or(Error::Unsupported("Option::Some", expr))?;
-                            self.b.brif(is_some, push_bb, &[], done_bb, &[]);
-                            self.b.switch_to_block(push_bb);
-                            let item_p = self.project_field_any(opt_place, opt_elem_ty, some_v, 0, expr)?;
-                            let item_v = self.read(item_p, elem_ty)?;
-                            self.emit_vec_grow(vec_slot, ptr_off, cap_off, len_off, elem_ty, one)?;
-                            let len = self.b.load(Type::I64, MemFlags::aligned(8), vec_slot, len_off as i32);
-                            if elem_lay.size > 0 {
-                                let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), vec_slot, ptr_off as i32);
-                                let es = self.b.iconst(Type::I64, elem_lay.size as u128);
-                                let off = self.b.binary(BinaryOp::Imul, len, es);
-                                let off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, off);
-                                let dst = self.b.binary(BinaryOp::Iadd, ptr, off_p);
-                                self.store(Place::Mem(dst, None), item_v, elem_ty)?;
-                            }
-                            let new_len = self.b.binary(BinaryOp::Iadd, len, one);
-                            self.b.store(MemFlags::aligned(8), new_len, vec_slot, len_off as i32);
-                            self.b.jump(loop_bb, &[]);
-                        }
-                        self.b.switch_to_block(done_bb);
-                        if self.needs_drop(recv_ty)? {
-                            let pad = self.cleanup_pad()?;
-                            self.drop_glue(iter_addr, recv_ty, pad)?;
-                        }
-                        let final_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), vec_slot, ptr_off as i32);
-                        let final_cap = self.b.load(Type::I64, MemFlags::aligned(8), vec_slot, cap_off as i32);
-                        let final_len = self.b.load(Type::I64, MemFlags::aligned(8), vec_slot, len_off as i32);
-                        if elem_lay.size == 0 {
-                            return Ok(Some(V::Pair(dangling, final_len)));
-                        }
-                        let out_ptr_var = self.b.declare_var(Type::Ptr);
-                        self.b.def_var(out_ptr_var, final_ptr);
-                        let shrink_chk = self.b.icmp(IntCC::Ne, final_len, final_cap);
-                        let shrink_bb = self.b.create_block();
-                        let finish_bb = self.b.create_block();
-                        self.b.brif(shrink_chk, shrink_bb, &[], finish_bb, &[]);
-                        self.b.switch_to_block(shrink_bb);
-                        let is_empty = self.b.icmp(IntCC::Eq, final_len, zero);
-                        let free_bb = self.b.create_block();
-                        let realloc_bb = self.b.create_block();
-                        let es = self.b.iconst(Type::I64, elem_lay.size as u128);
-                        let al = self.b.iconst(Type::I64, elem_lay.align.max(1) as u128);
-                        self.b.brif(is_empty, free_bb, &[], realloc_bb, &[]);
-                        self.b.switch_to_block(free_bb);
-                        let old_bytes_f = self.b.binary(BinaryOp::Imul, final_cap, es);
-                        let dealloc_fn = self.alloc_import("__rust_dealloc").expect("checked");
-                        self.b.call(dealloc_fn, &[final_ptr, old_bytes_f, al], &[]);
-                        self.b.def_var(out_ptr_var, dangling);
-                        self.b.jump(finish_bb, &[]);
-                        self.b.switch_to_block(realloc_bb);
-                        let old_bytes_r = self.b.binary(BinaryOp::Imul, final_cap, es);
-                        let new_bytes_r = self.b.binary(BinaryOp::Imul, final_len, es);
-                        let realloc_fn = self.alloc_import("__rust_realloc").expect("checked");
-                        let shrunk = self.b.call(realloc_fn, &[final_ptr, old_bytes_r, al, new_bytes_r], &[Type::Ptr])[0];
-                        self.b.def_var(out_ptr_var, shrunk);
-                        self.b.jump(finish_bb, &[]);
-                        self.b.switch_to_block(finish_bb);
-                        return Ok(Some(V::Pair(self.b.use_var(out_ptr_var), final_len)));
-                    }
-                }
-            }
-        }
-        if name == "collect"
-            && values.len() == 1
-            && self.world.tys.kind(ret_ty) == K::Adt
             && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
             && self.world.tys.args_of(ret_ty).len() == 2
             && let Some(item_ty) = self.iter_item_ty(recv_ty)?
@@ -12780,9 +12687,8 @@ impl<'a> Lower<'a> {
             && let Some(opt_def) = self.world.prelude_def("Option", true)
             && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
             && let Some(item_ty) = self.iter_item_ty(recv_ty)?
-            && let Some((vec_ty, branch)) = self.vec_collect_target(ret_ty, item_ty)
+            && let Some((vec_ty, branch, boxed)) = self.vec_collect_target(ret_ty, item_ty)
             && let Some((ptr_off, cap_off, len_off, elem_ty)) = self.vec_field_offsets(vec_ty)?
-            && (branch.is_some() || item_ty == elem_ty)
         {
             let elem_lay = self.lay(elem_ty)?;
             if elem_lay.size > 0 && (self.alloc_import("__rust_alloc").is_none() || self.alloc_import("__rust_realloc").is_none()) {
@@ -12902,6 +12808,12 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(done_bb);
             finish_iter(self)?;
             let vec = self.canonical_owned(vec_slot, vec_ty)?;
+            let vec = if boxed {
+                self.vec_into_boxed_slice(vec, vec_ty, expr)?
+                    .ok_or(Error::Unsupported("collect boxed slice", expr))?
+            } else {
+                vec
+            };
             let result = if let Some((branch, dest, join)) = short_circuit {
                 let success = self.construct(ret_ty, branch.success, &[vec])?;
                 self.store(dest, success, ret_ty)?;

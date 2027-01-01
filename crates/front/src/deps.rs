@@ -4354,6 +4354,18 @@ impl World {
         } else {
             raw_self
         };
+        if self.tys.kind(self_ty) == K::Dyn {
+            let key = self.def_hash.get(&assoc).copied().unwrap_or(assoc as u128);
+            if let Some(predicates) = self.dyn_preds_of(self.tys.a(self_ty))
+                && let Some(term) = predicates.iter().find_map(|(kind, hash, inputs, term)| {
+                    (*kind == 1 && *hash == key && inputs.as_slice() == &args[1..])
+                        .then_some(*term)
+                        .flatten()
+                })
+            {
+                return Some(term);
+            }
+        }
         let has_local_impls = !self.def_hash.contains_key(&trait_def)
             || self.trait_impls_non_adt.contains_key(&trait_def)
             || self.trait_impls.contains_key(&trait_def);
@@ -5833,6 +5845,42 @@ impl World {
         Some(self.subst_ty(raw, &binds))
     }
 
+    fn match_callable_inputs(&mut self, inputs: Ty, params: Ty, binds: &mut Vec<Ty>) -> bool {
+        if !self.tys.has_alias_or_opaque(inputs) {
+            return self.match_ty(inputs, params, binds);
+        }
+        let partial: Vec<_> = binds
+            .iter()
+            .enumerate()
+            .map(|(index, &ty)| if ty.is_none() { self.tys.param(index as u32) } else { ty })
+            .collect();
+        let inputs = self.subst_ty(inputs, &partial);
+        let inputs = self.normalize_deep(inputs);
+        if self.tys.kind(inputs) != K::Tuple || self.tys.kind(params) != K::Tuple {
+            return self.match_ty(inputs, params, binds);
+        }
+        let expected = self.tys.args_small(inputs);
+        let actual = self.tys.args_small(params);
+        if expected.len() != actual.len() {
+            return false;
+        }
+        for (&raw, &param) in expected.iter().zip(actual.iter()) {
+            let mut input = raw;
+            if self.tys.kind(input) == K::Alias && self.tys.has_param(input) {
+                let args = self.tys.args_small(input);
+                if args.first().is_some_and(|&receiver| self.tys.kind(receiver) == K::Adt)
+                    && let Some(normalized) = self.normalize_assoc(self.tys.a(input), &args)
+                {
+                    input = normalized;
+                }
+            }
+            if !self.match_ty(input, param, binds) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn fill_local_impl_binds(&mut self, imp: u32, binds: &mut Vec<Ty>) -> bool {
         let count = self.def_params[imp as usize] as usize;
         if binds.len() > count {
@@ -5873,7 +5921,7 @@ impl World {
                     let Some((params, ret)) = self.callable_signature(callable) else {
                         continue;
                     };
-                    if !self.match_ty(inputs, params, binds) || !self.match_ty(output, ret, binds) || binds.len() != count {
+                    if !self.match_callable_inputs(inputs, params, binds) || !self.match_ty(output, ret, binds) || binds.len() != count {
                         return false;
                     }
                 }
@@ -5896,8 +5944,8 @@ impl World {
                     if let Some(resolved) = self.normalize_assoc(assoc_def, &[concrete_subject]) {
                         let resolved = self.normalize_deep(resolved);
                         if !resolved.is_none()
-                            && !self.tys.has_param(resolved)
                             && self.tys.kind(resolved) != K::Alias
+                            && self.tys.kind(resolved) != K::Param
                             && (!self.match_ty(bound_ty, resolved, binds) || binds.len() != count)
                         {
                             return false;

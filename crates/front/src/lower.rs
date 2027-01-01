@@ -11247,11 +11247,6 @@ impl<'a> Lower<'a> {
                 && let Some(fp) = self.fmt_str_ref_thunk(fmt_method, trait_def, arg_node)?
             {
                 fp
-            } else if matches!(trait_path, "core::fmt::Display" | "core::fmt::Debug")
-                && !matches!(cur_val, V::Pair(_, _))
-                && let Some(fp) = self.fmt_box_dyn_error_thunk(cur_inner, trait_path == "core::fmt::Debug", arg_node)?
-            {
-                fp
             } else if trait_path == "core::fmt::Display"
                 && let Some(fid) =
                     self.fmt_dyn_display_thunk_fn(if matches!(cur_val, V::Pair(_, _)) { cur_ty } else { cur_inner }, arg_node)?

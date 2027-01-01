@@ -520,6 +520,93 @@ pub fn load_dep_macros(records: &[&[u8]], library: &mut nanorust_syntax::expand:
     loaded
 }
 
+fn hygienic_expansion(exp: nanorust_syntax::expand::Expansion, edition: nanorust_syntax::Edition) -> String {
+    use nanorust_syntax::resolve::{self, Res};
+    use nanorust_syntax::{N, T};
+    let mut text = exp.source;
+    if exp.expanded == 0 || !exp.origins_exact || !text.contains("let") {
+        return text;
+    }
+    let mut file = nanorust_syntax::File::default();
+    nanorust_syntax::lex(&text, edition, &mut file.tokens);
+    let kinds = &file.tokens.kind;
+    if kinds.len() != exp.contexts.len() + 1 || !kinds.iter().zip(&exp.contexts).any(|(&kind, &ctxt)| kind == T::KwLet && ctxt != 0) {
+        return text;
+    }
+    nanorust_syntax::parse(&file.tokens, &text, edition, &mut file.ast);
+    if file.ast.error.is_some() {
+        return text;
+    }
+    let mut input = resolve::Input {
+        source: &text,
+        tokens: &file.tokens,
+        ast: &file.ast,
+        edition,
+        contexts: &[],
+    };
+    let mut uses = Vec::new();
+    resolve::resolve(&input, &resolve::NoExterns, &mut uses);
+    let mut shadowed = BTreeMap::new();
+    for usage in &uses {
+        let Res::Local(binding) = usage.res else { continue };
+        let at = binding as usize;
+        if exp.contexts[at] != 0
+            && exp.contexts[usage.token_lo as usize] == 0
+            && (at >= 1 && kinds[at - 1] == T::KwLet || at >= 2 && kinds[at - 2] == T::KwLet && kinds[at - 1] == T::KwMut)
+        {
+            shadowed.insert(usage.token_lo, binding);
+        }
+    }
+    if shadowed.is_empty() {
+        return text;
+    }
+    input.contexts = &exp.contexts;
+    resolve::resolve(&input, &resolve::NoExterns, &mut uses);
+    let mut renames = BTreeMap::new();
+    for usage in &uses {
+        if let Res::Local(actual) = usage.res
+            && let Some(&binding) = shadowed.get(&usage.token_lo)
+            && actual != binding
+        {
+            renames.entry(binding).or_insert_with(|| {
+                let mut name = format!("__nr_binding_{binding}");
+                while text.contains(&name) {
+                    name.push('_');
+                }
+                name
+            });
+        }
+    }
+    if renames.is_empty() {
+        return text;
+    }
+    let mut edits = renames.clone();
+    for usage in uses {
+        if let Res::Local(binding) = usage.res
+            && let Some(name) = renames.get(&binding)
+        {
+            edits.insert(usage.token_lo, name.clone());
+        }
+    }
+    for (node, kind) in file.ast.kind.iter().enumerate() {
+        let lo = file.ast.lo[node];
+        if *kind == N::FieldInit
+            && file.ast.hi[node] == lo + 1
+            && let Some(name) = edits.get_mut(&lo)
+        {
+            let at = lo as usize;
+            let field = &text[file.tokens.start[at] as usize..file.tokens.end[at] as usize];
+            name.insert_str(0, ": ");
+            name.insert_str(0, field);
+        }
+    }
+    for (token, name) in edits.into_iter().rev() {
+        let at = token as usize;
+        text.replace_range(file.tokens.start[at] as usize..file.tokens.end[at] as usize, &name);
+    }
+    text
+}
+
 fn replace_format_args_marker(source: String) -> String {
     let mut marker = String::with_capacity(25);
     marker.push_str("__nanorust_");
@@ -581,7 +668,7 @@ pub fn expand_file_with_library(
             read: None,
         };
         match nanorust_syntax::expand::expand_with(text, &options) {
-            Ok(exp) => replace_format_args_marker(exp.source),
+            Ok(exp) => replace_format_args_marker(hygienic_expansion(exp, edition)),
             _ => text.to_string(),
         }
     } else {
@@ -618,7 +705,7 @@ pub fn expand_file_with_library(
             let Ok(exp) = nanorust_syntax::expand::expand_with(&source, &options) else {
                 break;
             };
-            let next_pre = replace_format_args_marker(exp.source);
+            let next_pre = replace_format_args_marker(hygienic_expansion(exp, edition));
             if next_pre == source {
                 break;
             }

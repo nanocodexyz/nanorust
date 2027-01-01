@@ -3941,6 +3941,9 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn fmt_debug_thunk_fn(&mut self, inner_ty: Ty, node: u32) -> R<Option<FuncId>> {
+        if let Some(thunk) = self.fmt_box_dyn_error_thunk(inner_ty, true)? {
+            return Ok(Some(thunk));
+        }
         let sk = self.world.tys.kind(inner_ty);
         let supported = if self.is_nul_error(inner_ty)
             || self.btree_map_layout(inner_ty)?.is_some()
@@ -4062,6 +4065,9 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn fmt_dyn_display_thunk_fn(&mut self, inner_ty: Ty, node: u32) -> R<Option<FuncId>> {
+        if let Some(thunk) = self.fmt_box_dyn_error_thunk(inner_ty, false)? {
+            return Ok(Some(thunk));
+        }
         let Some(display) = self.world.path_def("core::fmt::Display::fmt").or_else(|| {
             self.world
                 .path_def("core::fmt::Display")
@@ -4234,7 +4240,7 @@ impl<'a> Lower<'a> {
         Ok(Some(thunk_id))
     }
 
-    pub(super) fn fmt_box_dyn_error_thunk(&mut self, inner_ty: Ty, is_debug: bool, _node: u32) -> R<Option<Value>> {
+    fn fmt_box_dyn_error_thunk(&mut self, inner_ty: Ty, is_debug: bool) -> R<Option<FuncId>> {
         if self.world.tys.kind(inner_ty) != K::Adt || self.world.lang_def("owned_box") != Some(self.world.tys.a(inner_ty)) {
             return Ok(None);
         }
@@ -4282,7 +4288,7 @@ impl<'a> Lower<'a> {
             let finished_b = std::mem::replace(&mut self.b, saved_b);
             self.module.funcs[thunk_id].body = Some(finished_b.finish());
         }
-        Ok(Some(self.b.func_addr(thunk_id)))
+        Ok(Some(thunk_id))
     }
 
     pub(super) fn try_lower_btree_debug_fmt(
@@ -5760,7 +5766,7 @@ impl<'a> Lower<'a> {
                         && self.alloc_import("__rust_alloc").is_some()
                         && self.alloc_import("__rust_dealloc").is_some()
                         && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
-                        && self.is_bitwise_copy(bt.k_ty) =>
+                        && self.is_copy_for_memcpy(bt.k_ty)? =>
                 {
                     let len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
                     let zero = self.b.iconst(Type::I64, 0);

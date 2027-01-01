@@ -1321,7 +1321,14 @@ impl<'a> Lower<'a> {
         self.canonical_owned(out_slot, ty).map(Some)
     }
 
-    pub(super) fn try_lower_hashmap_eq(&mut self, lval: V, lty: Ty, rval: V, rty: Ty, negate: bool, expr: u32) -> R<Option<V>> {
+    pub(super) fn try_lower_hashmap_relation(
+        &mut self,
+        (lval, lty): (V, Ty),
+        (rval, rty): (V, Ty),
+        length_relation: IntCC,
+        negate: bool,
+        expr: u32,
+    ) -> R<Option<V>> {
         let li = self.world.tys.inner(lty);
         let ri = self.world.tys.inner(rty);
         if li != ri {
@@ -1338,7 +1345,7 @@ impl<'a> Lower<'a> {
         let rp = self.scalar(rval, rty)?;
         let l_items = self.b.load(Type::I64, MemFlags::aligned(8), lp, hm.items_off as i32);
         let r_items = self.b.load(Type::I64, MemFlags::aligned(8), rp, hm.items_off as i32);
-        let same_len = self.b.icmp(IntCC::Eq, l_items, r_items);
+        let lengths_fit = self.b.icmp(length_relation, l_items, r_items);
         let res_var = self.b.declare_var(Type::I8);
         let f_v = self.b.iconst(Type::I8, if negate { 1 } else { 0 });
         let t_v = self.b.iconst(Type::I8, if negate { 0 } else { 1 });
@@ -1354,7 +1361,7 @@ impl<'a> Lower<'a> {
         let eq_bb = self.b.create_block();
         let done_bb = self.b.create_block();
 
-        self.b.brif(same_len, check_empty_bb, &[], done_bb, &[]);
+        self.b.brif(lengths_fit, check_empty_bb, &[], done_bb, &[]);
         self.b.switch_to_block(check_empty_bb);
         let zero64 = self.b.iconst(Type::I64, 0);
         let is_empty = self.b.icmp(IntCC::Eq, l_items, zero64);
@@ -4558,6 +4565,127 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn duration_fraction_nanos(&mut self, frac: Value) -> Value {
+        const MANTISSA_BITS: u128 = f64::MANTISSA_DIGITS as u128 - 1;
+        const BIAS: u128 = f64::MAX_EXP as u128 - 1;
+        const MIN_NANOS_EXPONENT: u128 = BIAS - 31;
+        let bits = self.b.cast(CastOp::Bitcast, Type::I64, frac);
+        let width = self.b.iconst(Type::I64, MANTISSA_BITS);
+        let exp = self.b.binary(BinaryOp::Ushr, bits, width);
+        let min = self.b.iconst(Type::I64, MIN_NANOS_EXPONENT);
+        let tiny = self.b.icmp(IntCC::Ult, exp, min);
+        let exp = self.b.select(tiny, min, exp);
+        let bias = self.b.iconst(Type::I64, BIAS + MANTISSA_BITS);
+        let shift = self.b.binary(BinaryOp::Isub, bias, exp);
+        let shift = self.b.cast(CastOp::Zext, Type::I128, shift);
+        let hidden = self.b.iconst(Type::I64, 1 << MANTISSA_BITS);
+        let mask = self.b.iconst(Type::I64, (1 << MANTISSA_BITS) - 1);
+        let mantissa = self.b.binary(BinaryOp::Band, bits, mask);
+        let significand = self.b.binary(BinaryOp::Bor, mantissa, hidden);
+        let significand = self.b.cast(CastOp::Zext, Type::I128, significand);
+        let billion = self.b.iconst(Type::I128, 1_000_000_000);
+        let product = self.b.binary(BinaryOp::Imul, significand, billion);
+        let whole = self.b.binary(BinaryOp::Ushr, product, shift);
+        let one = self.b.iconst(Type::I128, 1);
+        let odd = self.b.binary(BinaryOp::Band, whole, one);
+        let half_bit = self.b.binary(BinaryOp::Isub, shift, one);
+        let half = self.b.binary(BinaryOp::Ishl, one, half_bit);
+        let below_half = self.b.binary(BinaryOp::Isub, half, one);
+        let rounding = self.b.binary(BinaryOp::Iadd, below_half, odd);
+        let rounded = self.b.binary(BinaryOp::Iadd, product, rounding);
+        let nanos = self.b.binary(BinaryOp::Ushr, rounded, shift);
+        let nanos = self.b.cast(CastOp::Trunc, Type::I32, nanos);
+        let zero = self.b.iconst(Type::I32, 0);
+        self.b.select(tiny, zero, nanos)
+    }
+
+    fn duration_seconds_valid(&mut self, seconds: Value) -> Value {
+        let zero = self.b.f64const(0.0);
+        let limit = self.b.f64const((1u128 << u64::BITS) as f64);
+        let nonnegative = self.b.fcmp(FloatCC::Oge, seconds, zero);
+        let in_range = self.b.fcmp(FloatCC::Olt, seconds, limit);
+        self.b.binary(BinaryOp::Band, nonnegative, in_range)
+    }
+
+    fn try_duration_from_float(&mut self, seconds: Value, ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Result", true) != Some(self.world.tys.a(ret_ty)) {
+            return Ok(None);
+        }
+        let &[duration, error] = &*self.world.tys.args_small(ret_ty) else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(duration) != K::Adt || !self.world.path_eq(self.world.tys.a(duration), "core::time::Duration") {
+            return Ok(None);
+        }
+        let Some((_, kind)) = self.field_offset_by_name(error, "kind")? else {
+            return Ok(None);
+        };
+        let Some((secs_off, _)) = self.field_offset_by_name(duration, "secs")? else {
+            return Ok(None);
+        };
+        let Some((nanos_off, _)) = self.field_offset_by_name(duration, "nanos")? else {
+            return Ok(None);
+        };
+        let result = self.world.tys.a(ret_ty);
+        let kind_def = self.world.tys.a(kind);
+        let Some(ok) = self.adt_variant_by_name(result, "Ok") else {
+            return Ok(None);
+        };
+        let Some(err) = self.adt_variant_by_name(result, "Err") else {
+            return Ok(None);
+        };
+        let Some(neg) = self.adt_variant_by_name(kind_def, "Negative") else {
+            return Ok(None);
+        };
+        let Some(over) = self.adt_variant_by_name(kind_def, "OverflowOrNan") else {
+            return Ok(None);
+        };
+        let dest = self.dest(ret_ty)?.ok_or(Error::Unsupported("duration result", expr))?;
+        let valid = self.duration_seconds_valid(seconds);
+        let success = self.b.create_block();
+        let failure = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.brif(valid, success, &[], failure, &[]);
+        self.b.switch_to_block(failure);
+        let zero = self.b.f64const(0.0);
+        let negative = self.b.fcmp(FloatCC::Olt, seconds, zero);
+        let neg = self.construct(kind, neg, &[])?;
+        let neg = self.scalar(neg, kind)?;
+        let over = self.construct(kind, over, &[])?;
+        let over = self.scalar(over, kind)?;
+        let reason = self.b.select(negative, neg, over);
+        let error = self.construct(error, NONE, &[V::Scalar(reason)])?;
+        let value = self.construct(ret_ty, err, &[error])?;
+        self.store(dest, value, ret_ty)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(success);
+        let value = self.duration_from_seconds(seconds, duration, secs_off, nanos_off)?;
+        let value = self.construct(ret_ty, ok, &[value])?;
+        self.store(dest, value, ret_ty)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.read(dest, ret_ty).map(Some)
+    }
+
+    fn duration_from_seconds(&mut self, f64_v: Value, ret_ty: Ty, secs_off: u64, nanos_off: u64) -> R<V> {
+        let secs_f = self.b.unary(nanorust_ir::UnaryOp::Ftrunc, f64_v);
+        let secs = self.b.cast(CastOp::FtoUSat, Type::I64, secs_f);
+        let frac = self.b.binary(BinaryOp::Fsub, f64_v, secs_f);
+        let nanos_u = self.duration_fraction_nanos(frac);
+        let bil32 = self.b.iconst(Type::I32, 1_000_000_000);
+        let zero32 = self.b.iconst(Type::I32, 0);
+        let one64 = self.b.iconst(Type::I64, 1);
+        let overflow = self.b.icmp(IntCC::Uge, nanos_u, bil32);
+        let secs_p1 = self.b.binary(BinaryOp::Iadd, secs, one64);
+        let final_secs = self.b.select(overflow, secs_p1, secs);
+        let final_nanos = self.b.select(overflow, zero32, nanos_u);
+        let lay = self.lay(ret_ty)?;
+        let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+        self.b.store(MemFlags::aligned(8), final_secs, slot, secs_off as i32);
+        self.b.store(MemFlags::aligned(4), final_nanos, slot, nanos_off as i32);
+        self.canonical_owned(slot, ret_ty)
+    }
+
     pub(super) fn try_lower_sync_or_map_call(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
         let name = self.world.name(def).to_string();
         if let Some(v) = self.try_lower_sync_fmt_blanket(def, values, ret_ty, expr)? {
@@ -6220,6 +6348,20 @@ impl<'a> Lower<'a> {
             self.b.store(MemFlags::aligned(4), rem_nanos, slot, nanos_off as i32);
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
+        if matches!(name.as_str(), "try_from_secs_f64" | "try_from_secs_f32")
+            && let &[(input, ty)] = values
+            && matches!(self.world.tys.kind(ty), K::F64 | K::F32)
+        {
+            let raw = self.scalar(input, ty)?;
+            let seconds = if self.world.tys.kind(ty) == K::F32 {
+                self.b.cast(CastOp::Fpromote, Type::F64, raw)
+            } else {
+                raw
+            };
+            if let Some(value) = self.try_duration_from_float(seconds, ret_ty, expr)? {
+                return Ok(Some(value));
+            }
+        }
         if matches!(name.as_str(), "from_secs_f64" | "from_secs_f32")
             && values.len() == 1
             && matches!(self.world.tys.kind(values[0].1), K::F64 | K::F32)
@@ -6234,25 +6376,15 @@ impl<'a> Lower<'a> {
             } else {
                 raw_f
             };
-            let secs_f = self.b.unary(nanorust_ir::UnaryOp::Ftrunc, f64_v);
-            let secs = self.b.cast(CastOp::FtoUSat, Type::I64, secs_f);
-            let frac = self.b.binary(BinaryOp::Fsub, f64_v, secs_f);
-            let bil = self.b.f64const(1_000_000_000.0);
-            let nanos_f = self.b.binary(BinaryOp::Fmul, frac, bil);
-            let nanos_r = self.b.unary(nanorust_ir::UnaryOp::Nearest, nanos_f);
-            let nanos_u = self.b.cast(CastOp::FtoUSat, Type::I32, nanos_r);
-            let bil32 = self.b.iconst(Type::I32, 1_000_000_000);
-            let zero32 = self.b.iconst(Type::I32, 0);
-            let one64 = self.b.iconst(Type::I64, 1);
-            let overflow = self.b.icmp(IntCC::Uge, nanos_u, bil32);
-            let secs_p1 = self.b.binary(BinaryOp::Iadd, secs, one64);
-            let final_secs = self.b.select(overflow, secs_p1, secs);
-            let final_nanos = self.b.select(overflow, zero32, nanos_u);
-            let lay = self.lay(ret_ty)?;
-            let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
-            self.b.store(MemFlags::aligned(8), final_secs, slot, secs_off as i32);
-            self.b.store(MemFlags::aligned(4), final_nanos, slot, nanos_off as i32);
-            return self.canonical_owned(slot, ret_ty).map(Some);
+            let valid = self.duration_seconds_valid(f64_v);
+            let success = self.b.create_block();
+            let fail = self.b.create_block();
+            self.b.brif(valid, success, &[], fail, &[]);
+            self.b.switch_to_block(fail);
+            self.b.set_cold(fail);
+            self.emit_panic_msg(None, "invalid floating point duration", expr)?;
+            self.b.switch_to_block(success);
+            return self.duration_from_seconds(f64_v, ret_ty, secs_off, nanos_off).map(Some);
         }
         if matches!(name.as_str(), "from_secs" | "from_millis" | "from_micros" | "from_nanos")
             && values.len() == 1
@@ -12666,6 +12798,9 @@ impl<'a> Lower<'a> {
                         self.b.jump(done_bb, &[]);
                         self.b.switch_to_block(done_bb);
                         return Ok(Some(V::Zst));
+                    }
+                    "is_subset" if values.len() == 2 && values[1].1 == recv_ty && ret_ty == Tys::BOOL => {
+                        return self.try_lower_hashmap_relation(values[0], values[1], IntCC::Ule, false, expr);
                     }
                     "contains" if values.len() == 2 && ret_ty == Tys::BOOL => {
                         let hb_addr = self.ptr_add(map_ptr, hs.hb_off);

@@ -5679,6 +5679,10 @@ pub fn eval_const_with_self(
                 return None;
             }
             let method = src.ident(dot + 1);
+            if method == "unwrap" && children.len() == 1 {
+                let value = eval_const_with_self(world, items, file, module, self_ty, recv_node, depth + 1)?;
+                return unwrap_const_option(world, value);
+            }
             if matches!(method, "len_utf8" | "len_utf16")
                 && children.len() == 1
                 && let ConstVal::Char(raw) = eval_const_with_self(world, items, file, module, self_ty, recv_node, depth + 1)?
@@ -5815,6 +5819,10 @@ pub fn eval_const_with_self(
                         }
                     }
                     (ConstVal::Int(v), "next_power_of_two", []) => (v as u64).checked_next_power_of_two().map(|n| ConstVal::Int(n as u128)),
+                    (left @ ConstVal::Struct(_, _), "saturating_add", [right]) => {
+                        let sum = const_duration(world, &left)?.saturating_add(const_duration(world, right)?);
+                        const_duration_val(world, sum.as_secs(), sum.subsec_nanos())
+                    }
                     (ConstVal::Int(a), "saturating_add", [ConstVal::Int(b)]) => Some(ConstVal::Int(a.wrapping_add(*b))),
                     (ConstVal::Int(a), "saturating_sub", [ConstVal::Int(b)]) => Some(ConstVal::Int(a.saturating_sub(*b))),
                     (ConstVal::Int(a), "saturating_mul", [ConstVal::Int(b)]) => Some(ConstVal::Int(a.wrapping_mul(*b))),
@@ -5984,6 +5992,12 @@ pub fn eval_const_with_self(
                 if method == "from_bits" && matches!(owner, "f32" | "f64") {
                     let value = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)?;
                     return float_from_bits(K::from_prim_name(owner)?, value);
+                }
+                if method == "new" && nonzero_new_owner(world, items, module, &src, path) {
+                    let ConstVal::Int(value) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
+                        return None;
+                    };
+                    return const_nonzero_new(world, value);
                 }
                 if method == "new_unchecked" && is_nonzero_wrapper(world, items, module, &src, &segs[..segs.len() - 1]) {
                     let value = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)?;
@@ -6319,6 +6333,25 @@ fn wrap_const_int_for_ty(world: &mut World, ty: Ty, value: u128, depth: u8) -> O
         }
     }
     None
+}
+
+fn const_duration(world: &World, value: &ConstVal) -> Option<std::time::Duration> {
+    fn scalar(mut value: &ConstVal) -> Option<u128> {
+        while let ConstVal::Struct(_, fields) = value {
+            let [inner] = fields.as_slice() else { return None };
+            value = inner;
+        }
+        let ConstVal::Int(raw) = value else { return None };
+        Some(*raw)
+    }
+    let ConstVal::Struct(def, fields) = value else { return None };
+    if !world.path_eq(*def, "core::time::Duration") {
+        return None;
+    }
+    let [secs, nanos] = fields.as_slice() else { return None };
+    let secs = u64::try_from(scalar(secs)?).ok()?;
+    let nanos = u32::try_from(scalar(nanos)?).ok()?;
+    (nanos < 1_000_000_000).then(|| std::time::Duration::new(secs, nanos))
 }
 
 fn const_duration_val(world: &mut World, secs: u64, nanos: u32) -> Option<ConstVal> {
@@ -7563,6 +7596,24 @@ fn ctfe_from_utf8(world: &mut World, mut input: ConstVal, budget: &mut u32) -> O
             ))
         }
     }
+}
+
+fn const_nonzero_new(world: &mut World, value: u128) -> Option<ConstVal> {
+    Some(if value == 0 {
+        ConstVal::Struct(world.prelude_def("None", false)?, Vec::new())
+    } else {
+        ConstVal::Struct(world.prelude_def("Some", false)?, vec![ConstVal::Int(value)])
+    })
+}
+
+fn unwrap_const_option(world: &mut World, value: ConstVal) -> Option<ConstVal> {
+    let ConstVal::Struct(variant, mut fields) = value else {
+        return None;
+    };
+    if variant != world.prelude_def("Some", false)? || fields.len() != 1 {
+        return None;
+    }
+    fields.pop()
 }
 
 fn ctfe_option_is_some(world: &mut World, value: &ConstVal) -> Option<bool> {
@@ -8995,6 +9046,9 @@ fn ctfe_expr_with_output(
                 }
             }
             let int_kind = (!recv_ty.is_none()).then(|| world.tys.kind(recv_ty)).filter(|k| k.is_int());
+            if name == "unwrap" && kids.len() == 1 {
+                return unwrap_const_option(world, recv).map(CtfeCtrl::Val);
+            }
             if kids.len() == 1
                 && matches!(name, "is_some" | "is_none")
                 && let Some(some) = ctfe_option_is_some(world, &recv)
@@ -9519,12 +9573,7 @@ fn ctfe_expr_with_output(
                 let ConstVal::Int(value) = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)? else {
                     return None;
                 };
-                let (some_def, none_def) = (world.prelude_def("Some", false)?, world.prelude_def("None", false)?);
-                return Some(CtfeCtrl::Val(if value == 0 {
-                    ConstVal::Struct(none_def, Vec::new())
-                } else {
-                    ConstVal::Struct(some_def, vec![ConstVal::Int(value)])
-                }));
+                return const_nonzero_new(world, value).map(CtfeCtrl::Val);
             }
             if segs.len() >= 2 && kids.len() == 2 {
                 let method = seg_name(&src, segs[segs.len() - 1]);

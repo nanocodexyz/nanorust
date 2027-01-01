@@ -2638,8 +2638,21 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 }
                 let mut rendered = String::new();
                 render(&output, &mut rendered);
-                let had_semi = invocation.statement && tokens.kind[invocation.replace_hi as usize - 1] == T::Semi;
-                if had_semi && needs_semicolon(&rendered, edition) {
+                let after = invocation.replace_hi as usize;
+                let forwarded_statement = invocation.statement
+                    && tokens.kind[invocation.open as usize] == T::OpenBrace
+                    && after < count
+                    && tokens.kind[after] != T::CloseBrace
+                    && output.iter().position(|token| token.kind == T::Bang).is_some_and(|bang| {
+                        output[..bang]
+                            .iter()
+                            .all(|token| token.kind.is_ident_like() || token.kind == T::Colon)
+                            && output
+                                .get(bang + 1)
+                                .is_some_and(|token| matches!(token.kind, T::OpenParen | T::OpenBracket))
+                    });
+                let had_semi = invocation.statement && tokens.kind[after - 1] == T::Semi;
+                if (had_semi || forwarded_statement) && needs_semicolon(&rendered, edition) {
                     rendered.push_str(" ;");
                     output.push(Tok {
                         kind: T::Semi,
