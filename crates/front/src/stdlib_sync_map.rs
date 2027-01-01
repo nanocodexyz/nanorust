@@ -2972,6 +2972,11 @@ impl<'a> Lower<'a> {
             let sep = self.b.iconst(Type::I8, 0xff);
             return self.emit_hasher_write_int(h_slot, h_ty, V::Scalar(sep), Tys::U8, expr);
         }
+        if ik == K::Adt && self.world.path_eq(self.world.tys.a(inner), "core::any::TypeId") && self.lay(inner)?.size == 16 {
+            let addr = self.scalar(val, ty)?;
+            let id = self.b.load(Type::I64, MemFlags::aligned(1), addr, 8);
+            return self.emit_hasher_write_int(h_slot, h_ty, V::Scalar(id), Tys::prim(K::U64), expr);
+        }
         if ik == K::Adt && self.world.path_small(self.world.tys.a(inner)) == "std::thread::id::ThreadId" {
             let p = self.scalar(val, ty)?;
             let id = self.b.load(Type::I64, MemFlags::aligned(8), p, 0);
@@ -3184,7 +3189,7 @@ impl<'a> Lower<'a> {
         if ik == K::Adt
             && matches!(
                 self.world.path_small(self.world.tys.a(inner)).as_str(),
-                "core::mem::Discriminant" | "std::thread::id::ThreadId" | "core::num::nonzero::NonZero"
+                "core::mem::Discriminant" | "std::thread::id::ThreadId" | "core::num::nonzero::NonZero" | "core::any::TypeId"
             )
         {
             return Ok(true);
@@ -3915,6 +3920,10 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn try_emit_exact_iter_len(&mut self, addr: Value, inner: Ty, expr: u32) -> R<Option<Value>> {
+        if self.world.tys.kind(inner) == K::RefMut && matches!(self.lay(inner)?.repr, Repr::Scalar(_)) {
+            let pointer = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
+            return self.try_emit_exact_iter_len(pointer, self.world.tys.inner(inner), expr);
+        }
         if self.world.tys.kind(inner) != K::Adt {
             return Ok(None);
         }
@@ -4024,10 +4033,22 @@ impl<'a> Lower<'a> {
             let sub = self.ptr_add(addr, rv.iter_off);
             return self.try_emit_exact_iter_len(sub, rv.inner_ty, expr);
         }
-        if let Some((_, _, idx_off, len_off, a_ty, b_ty)) = self.zip_iter_offsets(inner)?
-            && self.tra_iter_item_ty(a_ty)?.is_some()
-            && self.tra_iter_item_ty(b_ty)?.is_some()
-        {
+        if let Some((a_off, b_off, idx_off, len_off, a_ty, b_ty)) = self.zip_iter_offsets(inner)? {
+            if self.tra_iter_item_ty(a_ty)?.is_none() || self.tra_iter_item_ty(b_ty)?.is_none() {
+                let a = self.ptr_add(addr, a_off);
+                let b = self.ptr_add(addr, b_off);
+                if let (Some(left), Some(right)) = (
+                    self.try_emit_exact_iter_len(a, a_ty, expr)?,
+                    self.try_emit_exact_iter_len(b, b_ty, expr)?,
+                ) {
+                    let shorter = self.b.icmp(IntCC::Ult, left, right);
+                    return Ok(Some(self.b.select(shorter, left, right)));
+                }
+                if self.can_emit_iter_len(inner)? {
+                    return self.emit_iter_len(addr, inner, expr).map(Some);
+                }
+                return Ok(None);
+            }
             let idx = self.b.load(Type::I64, MemFlags::aligned(8), addr, idx_off as i32);
             let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
             let has = self.b.icmp(IntCC::Ugt, len, idx);
@@ -4064,14 +4085,33 @@ impl<'a> Lower<'a> {
         self.try_local_exact_iter_len(addr, inner, expr)
     }
 
-    fn try_unix_path_result(&mut self, path: (V, Ty), ret_ty: Ty, expr: u32) -> R<Option<V>> {
+    fn try_unix_path_result(&mut self, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let Some((&path, prefix)) = values.split_last() else {
+            return Ok(None);
+        };
         let result = self.world.tys.a(ret_ty);
         let output = self.world.tys.arg(ret_ty, 0);
         let error = self.world.tys.arg(ret_ty, 1);
         let (Some(ok), Some(err)) = (self.adt_variant_by_name(result, "Ok"), self.adt_variant_by_name(result, "Err")) else {
             return Ok(None);
         };
-        let (bind, addr_ref) = if self.world.path_eq(self.world.tys.a(output), "std::os::unix::net::addr::SocketAddr") {
+        let (operation, addr_ref) = if let [socket, data] = prefix {
+            let ty = self.world.tys.inner(socket.1);
+            let Some(&(send, _)) = self.world.ext_methods(ty, "send_to_addr", true).first() else {
+                return Ok(None);
+            };
+            let signature = self.world.ext_def_ty(send);
+            if signature.is_none() || self.world.tys.kind(signature) != K::FnPtr {
+                return Ok(None);
+            }
+            let &[receiver, bytes, addr_ref, sent] = self.world.tys.args_of(signature) else {
+                return Ok(None);
+            };
+            if receiver != socket.1 || bytes != data.1 || sent != ret_ty {
+                return Ok(None);
+            }
+            (Some(send), addr_ref)
+        } else if self.world.path_eq(self.world.tys.a(output), "std::os::unix::net::addr::SocketAddr") {
             (None, self.world.tys.reference(output, false))
         } else {
             let Some(&(bind, _)) = self.world.ext_methods(output, "bind_addr", false).first() else {
@@ -4132,10 +4172,10 @@ impl<'a> Lower<'a> {
         };
         let source = self.spill(value, converted)?;
         let Some(valid) = self.variant_test(source, converted, ok)? else {
-            return crate::unsupported("UnixListener address result tag", expr);
+            return crate::unsupported("Unix socket address result tag", expr);
         };
         let Some(dest) = self.dest(ret_ty)? else {
-            return crate::unsupported("UnixListener bind result layout", expr);
+            return crate::unsupported("Unix socket result layout", expr);
         };
         let success = self.b.create_block();
         let failure = self.b.create_block();
@@ -4143,16 +4183,24 @@ impl<'a> Lower<'a> {
         self.b.brif(valid, success, &[], failure, &[]);
         self.b.switch_to_block(success);
         let field = self.project_field_any(source, converted, ok, 0, expr)?;
-        let raw_field = self.project_field_any(field, payload, NONE, 0, expr)?;
-        let len_field = self.project_field_any(field, payload, NONE, 1, expr)?;
-        let raw = self.read(raw_field, raw_ty)?;
-        let len = self.read(len_field, len_ty)?;
+        let start = self.place_addr(field, payload, expr)?;
+        let raw_size = self.lay(raw_ty)?.size;
+        let len_layout = self.lay(len_ty)?;
+        let len_off = raw_size.next_multiple_of(u64::from(len_layout.align));
+        if len_off + len_layout.size > self.lay(payload)?.size {
+            return crate::unsupported("Unix socket address tuple layout", expr);
+        }
+        let len_ptr = self.ptr_add(start, len_off);
+        let raw = self.read(Place::Mem(start, None), raw_ty)?;
+        let len = self.read(Place::Mem(len_ptr, None), len_ty)?;
         let socket = self.construct(addr_ty, NONE, &[raw, len])?;
-        let value = if let Some(bind) = bind {
+        let value = if let Some(method) = operation {
             let socket_place = self.spill(socket, addr_ty)?;
             let addr = self.place_addr(socket_place, addr_ty, expr)?;
-            self.call_std_non_generic_fn(bind, &[(V::Scalar(addr), addr_ref)], ret_ty, expr)?
-                .ok_or(Error::Unsupported("UnixListener bind_addr", expr))?
+            let mut args = prefix.to_vec();
+            args.push((V::Scalar(addr), addr_ref));
+            self.call_std_non_generic_fn(method, &args, ret_ty, expr)?
+                .ok_or(Error::Unsupported("Unix socket address operation", expr))?
         } else {
             self.construct(ret_ty, ok, &[socket])?
         };
@@ -5245,7 +5293,7 @@ impl<'a> Lower<'a> {
             }
             return self.emit_mutex_new(ret_ty, &mx, dv).map(Some);
         }
-        if name == "from_bytes"
+        if matches!(name.as_str(), "from_bytes" | "from_encoded_bytes_unchecked")
             && values.len() == 1
             && self.world.tys.kind(values[0].1).is_ref()
             && self.world.tys.kind(self.world.tys.inner(values[0].1)) == K::Slice
@@ -5953,15 +6001,21 @@ impl<'a> Lower<'a> {
         {
             return self.try_resolved_socket(values[0], "connect", None, ret_ty, expr);
         }
-        if name == "from_pathname"
+        if matches!(name.as_str(), "from_pathname" | "bind")
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
             && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
             && self.world.tys.args_of(ret_ty).len() == 2
             && self.world.tys.kind(self.world.tys.arg(ret_ty, 0)) == K::Adt
-            && self.world.path_small(self.world.tys.a(self.world.tys.arg(ret_ty, 0))) == "std::os::unix::net::addr::SocketAddr"
+            && matches!(
+                (
+                    name.as_str(),
+                    self.world.path_small(self.world.tys.a(self.world.tys.arg(ret_ty, 0))).as_str()
+                ),
+                ("from_pathname", "std::os::unix::net::addr::SocketAddr") | ("bind", "std::os::unix::net::datagram::UnixDatagram")
+            )
         {
-            return self.try_unix_path_result(values[0], ret_ty, expr);
+            return self.try_unix_path_result(values, ret_ty, expr);
         }
         if name == "bind"
             && values.len() == 1
@@ -6060,7 +6114,7 @@ impl<'a> Lower<'a> {
                 }
             }
             self.drop_temp_arg(drop_p)?;
-            return self.try_unix_path_result(values[0], ret_ty, expr);
+            return self.try_unix_path_result(values, ret_ty, expr);
         }
         if name == "bind"
             && values.len() == 1
@@ -6083,6 +6137,32 @@ impl<'a> Lower<'a> {
                 && self.world.path_small(self.world.tys.a(values[0].1)) == "core::net::socket_addr::SocketAddr"
             {
                 return self.try_socket_addr("bind", values[0], ret_ty, expr);
+            }
+            if self.world.tys.kind(values[0].1) == K::Tuple
+                && let &[host, port] = self.world.tys.args_of(values[0].1)
+                && matches!(self.world.tys.kind(port), K::U16 | K::I32)
+            {
+                let mut pair = values[0];
+                if port != Tys::prim(K::U16) {
+                    let place = self.spill(pair.0, pair.1)?;
+                    let h = self.project_field_any(place, pair.1, NONE, 0, expr)?;
+                    let p = self.project_field_any(place, pair.1, NONE, 1, expr)?;
+                    let h = self.read(h, host)?;
+                    let p = self.read(p, port)?;
+                    let p = self.scalar(p, port)?;
+                    let p = self.b.cast(CastOp::Trunc, Type::I16, p);
+                    let tuple = self.world.tys.tuple(&[host, Tys::prim(K::U16)]);
+                    pair = (self.construct(tuple, NONE, &[h, V::Scalar(p)])?, tuple);
+                }
+                if self.world.tys.kind(host) == K::Ref && self.world.tys.inner(host) == Tys::STR {
+                    return self.try_resolved_socket(pair, "bind", None, ret_ty, expr);
+                }
+                if let Some(def) = self.world.path_def("core::net::socket_addr::SocketAddr") {
+                    let ty = self.world.tys.adt(def, &[]);
+                    if let Some(addr) = self.try_lower_conversion(pair.0, pair.1, ty, expr)? {
+                        return self.try_socket_addr("bind", (addr, ty), ret_ty, expr);
+                    }
+                }
             }
             if !self.world.path_eq(self.world.tys.a(tl_ty), "std::net::tcp::TcpListener") {
                 if self.world.tys.kind(values[0].1) == K::Ref && self.world.tys.inner(values[0].1) == Tys::STR {
@@ -8227,6 +8307,20 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+        if name == "send_to"
+            && values.len() == 3
+            && rk == K::Ref
+            && let socket = self.world.tys.inner(recv_ty)
+            && self.world.tys.kind(socket) == K::Adt
+            && self
+                .world
+                .path_eq(self.world.tys.a(socket), "std::os::unix::net::datagram::UnixDatagram")
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+            && self.world.tys.args_of(ret_ty).len() == 2
+        {
+            return self.try_unix_path_result(values, ret_ty, expr);
         }
         if matches!((name.as_str(), values.len()), ("connect", 2) | ("send_to", 3))
             && let [socket, data @ .., addr] = values
@@ -11717,7 +11811,7 @@ impl<'a> Lower<'a> {
 
         if values.len() == 1 && name == "len" && ret_ty == Tys::USIZE && rk.is_ref() {
             let inner = self.world.tys.inner(recv_ty);
-            if self.world.tys.kind(inner) == K::Adt && matches!(self.lay(recv_ty)?.repr, Repr::Scalar(_)) {
+            if matches!(self.world.tys.kind(inner), K::Adt | K::RefMut) && matches!(self.lay(recv_ty)?.repr, Repr::Scalar(_)) {
                 let addr = self.scalar(values[0].0, recv_ty)?;
                 if let Some(out) = self.try_emit_exact_iter_len(addr, inner, expr)? {
                     return Ok(Some(V::Scalar(out)));
@@ -12174,6 +12268,24 @@ impl<'a> Lower<'a> {
                         let v = self.scalar(values[1].0, elem_ty)?;
                         self.b.atomic_store(AtomicOrdering::SeqCst, v, addr);
                         return Ok(Some(V::Zst));
+                    }
+                    "fetch_nand" if values.len() == 3 && elem_ty == Tys::BOOL && values[1].1 == elem_ty && ret_ty == elem_ty => {
+                        let operand = self.scalar(values[1].0, elem_ty)?;
+                        let one = self.b.iconst(Type::I8, 1);
+                        let retry = self.b.create_block();
+                        let current = self.b.append_block_param(retry, Type::I8);
+                        let success = self.b.create_block();
+                        let first = self.b.atomic_load(Type::I8, AtomicOrdering::SeqCst, addr);
+                        self.b.jump(retry, &[first]);
+                        self.b.switch_to_block(retry);
+                        let both = self.b.binary(BinaryOp::Band, current, operand);
+                        let new = self.b.binary(BinaryOp::Bxor, both, one);
+                        let (prev, matched) = self
+                            .b
+                            .atomic_cas(AtomicOrdering::SeqCst, AtomicOrdering::SeqCst, addr, current, new);
+                        self.b.brif(matched, success, &[], retry, &[prev]);
+                        self.b.switch_to_block(success);
+                        return Ok(Some(V::Scalar(current)));
                     }
                     "fetch_nand"
                         if values.len() == 3 && values[1].1 == elem_ty && ret_ty == elem_ty && self.world.tys.kind(elem_ty).is_int() =>

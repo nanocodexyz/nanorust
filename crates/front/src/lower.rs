@@ -2748,8 +2748,7 @@ impl<'a> Lower<'a> {
     fn pattern_borrows(&self, node: u32) -> bool {
         let first = self.src.first(node);
         (first..node).any(|child| {
-            self.src.kind(child) == N::PatIdent
-                && matches!(self.t.res(child), Res::Local(local) if self.t.locals[local as usize].by_ref != 0)
+            self.src.kind(child) == N::PatIdent && matches!(self.t.res(child), Res::Local(_)) && self.t.adj(child).autoref != 0
         })
     }
 
@@ -4286,8 +4285,12 @@ impl<'a> Lower<'a> {
                 return unsupported("deref of a type without Deref", expr);
             };
             let expected_overload = adj.overloaded & (1 << step) != 0;
-            let specialized_ref = expected_overload && self.world.tys.kind(ty).is_ref() && self.world.tys.has_param(self.t.ty(expr));
-            if overloaded != expected_overload && !specialized_ref {
+            let specialized_builtin = expected_overload
+                && !overloaded
+                && self.world.tys.has_param(self.t.ty(expr))
+                && (self.world.tys.kind(ty).is_ref()
+                    || self.world.tys.kind(ty) == K::Adt && self.world.lang_def("owned_box") == Some(self.world.tys.a(ty)));
+            if overloaded != expected_overload && !specialized_builtin {
                 return unsupported("deref kind changed after substitution", expr);
             }
             let value = if overloaded {
@@ -5636,8 +5639,8 @@ impl<'a> Lower<'a> {
                 if self.dead() {
                     return Ok(V::Zst);
                 }
-                let count = self.world.tys.b(ty) as u64;
                 let addr = self.slot(lay.size, lay.align)?;
+                let count = lay.size.checked_div(elem_lay.size).unwrap_or(0);
                 if elem_lay.size == 0 || count == 0 {
                     return self.canonical_owned(addr, ty);
                 }
@@ -11454,7 +11457,12 @@ impl<'a> Lower<'a> {
                 } else {
                     let pointee = self.world.tys.inner(pointer);
                     let slice = self.world.tys.slice(self.world.tys.inner(pointee));
-                    self.world.tys.reference(slice, self.world.tys.kind(pointer) == K::RefMut)
+                    let kind = self.world.tys.kind(pointer);
+                    if kind.is_ptr() {
+                        self.world.tys.ptr(slice, kind == K::PtrMut)
+                    } else {
+                        self.world.tys.reference(slice, kind == K::RefMut)
+                    }
                 };
                 if ty == pointer {
                     unsized_ptr
@@ -11463,6 +11471,7 @@ impl<'a> Lower<'a> {
                 }
             }
             Coerce::UnsizeDyn(target) => self.sub(target),
+            Coerce::FnItemToFnPtr | Coerce::ClosureToFnPtr => self.world.callable_fn_pointer(ty).unwrap_or(ty),
             _ => ty,
         }
     }
@@ -13471,10 +13480,7 @@ impl<'a> Lower<'a> {
                 };
                 (sym, Linkage::Import)
             } else if is_exported_opaque_closure {
-                let local_ord = self.world.closures[..id as usize]
-                    .iter()
-                    .filter(|c| c.parent_def == info.parent_def)
-                    .count() as u32;
+                let local_ord = self.world.closure_local_ord(id);
                 let mut rel = String::new();
                 self.world.push_nrx_canon_path(info.parent_def, &mut rel);
                 let sym = format!("__nr_oc_{}::{rel}::{local_ord}", self.ctx.crate_name);
@@ -13485,18 +13491,18 @@ impl<'a> Lower<'a> {
                 };
                 (sym, link)
             } else if info.parent_def != NONE
-                && has_non_region_cargs
                 && let Some(&(rec_id, _)) = self.world.ext.def_src.get(&info.parent_def)
             {
                 let krate = self.world.ext.recs[rec_id as usize].krate();
-                let local_ord = self.world.closures[..id as usize]
-                    .iter()
-                    .filter(|c| c.parent_def == info.parent_def)
-                    .count() as u32;
+                let local_ord = self.world.closure_local_ord(id);
                 let mut rel = String::new();
                 self.world.push_nrx_canon_path(info.parent_def, &mut rel);
                 let base = format!("__nr_oc_{krate}::{rel}::{local_ord}");
-                let sym = generic_opaque_closure_symbol(&self.ctx.crate_name, &base, self.world, cargs);
+                let sym = if has_non_region_cargs {
+                    generic_opaque_closure_symbol(&self.ctx.crate_name, &base, self.world, cargs)
+                } else {
+                    base
+                };
                 let link = if self.t.def == info.parent_def {
                     Linkage::Local
                 } else {
@@ -13758,27 +13764,25 @@ impl<'a> Lower<'a> {
     }
 
     fn async_poll_symbol_for(&mut self, fut_ty: Ty) -> Option<String> {
-        match self.world.tys.kind(fut_ty) {
+        let (owner, block) = match self.world.tys.kind(fut_ty) {
             K::Adt => {
                 let def = self.world.tys.a(fut_ty);
                 let owner = self.world.opaque_owner.get(&def).copied()?;
-                let args = self.world.tys.args_of(fut_ty).to_vec();
-                Some(format!(
-                    "{}::__async_poll",
-                    cold_fn_symbol(&self.ctx.crate_name, self.world, owner, &args)
-                ))
+                (owner, self.world.async_meta.get(&def).and_then(|m| m.block_ord))
             }
             K::Closure => {
                 let id = self.world.tys.a(fut_ty);
-                let parent = self.world.closures.get(id as usize)?.parent_def;
-                let args = self.world.tys.args_of(fut_ty).to_vec();
-                Some(format!(
-                    "{}::__async_block_{id}_poll",
-                    cold_fn_symbol(&self.ctx.crate_name, self.world, parent, &args)
-                ))
+                let meta = self.world.async_block_meta.get(&id)?;
+                (meta.owner_def, meta.block_ord)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        let args = self.world.tys.args_of(fut_ty);
+        let name = cold_fn_symbol(&self.ctx.crate_name, self.world, owner, args);
+        Some(match block {
+            Some(ord) => format!("{name}::__async_block_{ord}_poll"),
+            None => format!("{name}::__async_poll"),
+        })
     }
 
     pub(super) fn ensure_async_poll_abi(&mut self, fut_ty: Ty, node: u32) -> R<std::sync::Arc<FnAbi>> {
@@ -23311,26 +23315,29 @@ impl<'a> Lower<'a> {
         let string_ty = self.world.tys.inner(arg0);
         let fmt_inner = self.world.tys.inner(arg1);
         if self.world.tys.kind(string_ty) != K::Adt
-            || !self.world.path_eq(self.world.tys.a(string_ty), "alloc::string::String")
             || self.world.tys.kind(fmt_inner) != K::Adt
             || !self.world.path_eq(self.world.tys.a(fmt_inner), "core::fmt::Formatter")
         {
             return Ok(None);
         }
-        let Some((ptr_off, _, len_off, _)) = self.vec_field_offsets(string_ty)? else {
-            return Ok(None);
-        };
-        let Some(ws) = self.world.path_def("core::fmt::Formatter::write_str") else {
-            return Ok(None);
+        let (symbol, string) = match self.world.path_small(self.world.tys.a(string_ty)).as_str() {
+            "alloc::string::String" => {
+                let Some((ptr_off, _, len_off, _)) = self.vec_field_offsets(string_ty)? else {
+                    return Ok(None);
+                };
+                let Some(ws) = self.world.path_def("core::fmt::Formatter::write_str") else {
+                    return Ok(None);
+                };
+                ("__front_string_display_fmt", Some((ws, ptr_off, len_off)))
+            }
+            "core::char::ToUppercase" if self.world.is_display_fmt_method(def) => ("__front_uppercase_display_fmt", None),
+            "core::char::ToLowercase" if self.world.is_display_fmt_method(def) => ("__front_lowercase_display_fmt", None),
+            _ => return Ok(None),
         };
         let (sig, arg_passes, ret) = fn_abi(self.world, sig_ty)?;
-        let func = self.ctx.get_or_declare_func(
-            self.module,
-            "__front_string_display_fmt",
-            sig.clone(),
-            Linkage::Local,
-            Visibility::Default,
-        );
+        let func = self
+            .ctx
+            .get_or_declare_func(self.module, symbol, sig.clone(), Linkage::Local, Visibility::Default);
         if self.module.func(func).body.is_none() {
             let mut new_scopes = ScopeArena {
                 items: Vec::new(),
@@ -23348,14 +23355,20 @@ impl<'a> Lower<'a> {
             let saved_async = self.async_cx.take();
             let entry = self.b.entry_block();
             let ps = self.b.block_params(entry).to_vec();
-            let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), ps[0], ptr_off as i32);
-            let len = self.b.load(Type::I64, MemFlags::aligned(8), ps[0], len_off as i32);
-            let str_ref = self.world.tys.reference(Tys::STR, false);
-            let call_res = self.call_std_non_generic_fn(ws, &[(V::Scalar(ps[1]), arg1), (V::Pair(ptr, len), str_ref)], ret_ty, node);
+            let fmt = (V::Scalar(ps[1]), arg1);
+            let call_res = if let Some((ws, ptr_off, len_off)) = string {
+                let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), ps[0], ptr_off as i32);
+                let len = self.b.load(Type::I64, MemFlags::aligned(8), ps[0], len_off as i32);
+                let str_ref = self.world.tys.reference(Tys::STR, false);
+                self.call_std_non_generic_fn(ws, &[fmt, (V::Pair(ptr, len), str_ref)], ret_ty, node)
+            } else {
+                self.case_display((V::Scalar(ps[0]), arg0), fmt, ret_ty, node)
+            };
             let built = match call_res {
                 Ok(Some(v)) => match self.scalar(v, ret_ty) {
                     Ok(rv) => {
                         self.b.ret(&[rv]);
+                        self.b.seal_all_blocks();
                         Ok(true)
                     }
                     Err(e) => Err(e),
@@ -24373,8 +24386,8 @@ impl<'a> Lower<'a> {
                 self.pat_moves_or_drops_all(inner, ty, allow_top_variant)
             }
             N::PatIdent => {
-                if let Res::Local(local) = self.t.res(pat) {
-                    if self.t.locals[local as usize].by_ref == 0 {
+                if let Res::Local(_) = self.t.res(pat) {
+                    if self.t.adj(pat).autoref == 0 {
                         return Ok(Some((self.needs_drop(ty)?, false)));
                     }
                     return if !self.needs_drop(ty)? && self.src.children(pat).is_empty() {
@@ -25739,11 +25752,27 @@ impl<'a> Lower<'a> {
         let scrut_is_place = matches!(self.src.kind(scrut_inner), N::ExprField | N::ExprIndex)
             || (self.src.kind(scrut_inner) == N::ExprUnary && self.src.tok(self.src.lo(scrut_inner)) == T::Star);
         let scrut_needs_drop = self.needs_drop(scrut_ty)?;
-        let active_arms: Vec<u32> = children[1..]
-            .iter()
-            .copied()
-            .filter(|&arm| self.arm_parts(arm).last().is_some_and(|&body| !self.t.ty(body).is_none()))
-            .collect();
+        let mut active_arms = Vec::with_capacity(children.len() - 1);
+        let mut enum_ty = scrut_ty;
+        while self.world.tys.kind(enum_ty).is_ref() {
+            enum_ty = self.world.tys.inner(enum_ty);
+        }
+        for &arm in &children[1..] {
+            let parts = self.arm_parts(arm);
+            if parts.last().is_none_or(|&body| self.t.ty(body).is_none()) {
+                continue;
+            }
+            if let Res::Def(variant) = self.t.res(parts[0])
+                && self.world.kind(variant) == DefKind::Variant
+                && self.world.tys.kind(enum_ty) == K::Adt
+                && self.world.def_parent[variant as usize] == self.world.tys.a(enum_ty)
+                && let Some(&layout) = self.lay(enum_ty)?.variants.get(self.variant_index(variant) as usize)
+                && self.world.layouts[layout as usize].repr == Repr::Uninhabited
+            {
+                continue;
+            }
+            active_arms.push(arm);
+        }
         let scrut_place_nonmoving = if scrut_needs_drop && scrut_is_place {
             let mut any_moves = false;
             for &arm in &active_arms {
@@ -26180,7 +26209,7 @@ impl<'a> Lower<'a> {
                     return unsupported("binding", pat);
                 };
                 let info = self.t.locals[local as usize];
-                if info.by_ref != 0 {
+                if self.t.adj(pat).autoref != 0 {
                     let addr = self.place_addr(place, ty, pat)?;
                     let value = match place {
                         Place::Mem(_, Some(meta)) => V::Pair(addr, meta),
