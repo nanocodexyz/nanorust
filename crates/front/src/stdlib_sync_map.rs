@@ -17,6 +17,14 @@ pub(super) struct RawTableLayout {
     pub(super) items_off: u64,
 }
 
+struct DynRcArcLayout {
+    data_off: Value,
+    data_size: Value,
+    data_align: Value,
+    alloc_size: Value,
+    alloc_align: Value,
+}
+
 pub(super) struct RcArcLayout {
     pub(super) elem_ty: Ty,
     pub(super) slice_elem_ty: Option<Ty>,
@@ -383,6 +391,9 @@ impl<'a> Lower<'a> {
         let Some(&inner_t) = self.world.tys.args_of(self_ty).last() else {
             return Ok(None);
         };
+        if inner_t == Tys::STR {
+            return self.display_str((recv_val, recv_ty), (fmt_val, fmt_ty), ret_ty, expr);
+        }
         if self.world.tys.kind(inner_t) != K::Adt {
             return Ok(None);
         }
@@ -1835,7 +1846,7 @@ impl<'a> Lower<'a> {
             let inner_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
             if ra.is_dyn {
                 let vtable = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 8);
-                let (data_ptr, _, _) = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
+                let data_ptr = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
                 return Ok(Some(V::Pair(data_ptr, vtable)));
             }
             let data_ptr = self.ptr_add(inner_ptr, ra.data_off);
@@ -4590,7 +4601,16 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn try_connect_host_port(&mut self, (pair, pair_ty): (V, Ty), ret_ty: Ty, expr: u32) -> R<Option<V>> {
+    fn try_resolved_socket(
+        &mut self,
+        (pair, pair_ty): (V, Ty),
+        operation: &str,
+        udp: Option<(V, Ty)>,
+        ret_ty: Ty,
+        expr: u32,
+    ) -> R<Option<V>> {
+        let by_ref = self.world.tys.kind(pair_ty) == K::Ref;
+        let subject = if by_ref { self.world.tys.inner(pair_ty) } else { pair_ty };
         let result = self.world.tys.a(ret_ty);
         let error = self.world.tys.arg(ret_ty, 1);
         let (Some(ok), Some(err)) = (self.adt_variant_by_name(result, "Ok"), self.adt_variant_by_name(result, "Err")) else {
@@ -4602,7 +4622,7 @@ impl<'a> Lower<'a> {
         let Some((resolve, _)) = self
             .world
             .trait_method(trait_def, "to_socket_addrs")
-            .and_then(|method| self.world.resolve_trait_call(method, &[pair_ty]))
+            .and_then(|method| self.world.resolve_trait_call(method, &[subject]))
         else {
             return crate::unsupported("host and port resolver", expr);
         };
@@ -4614,7 +4634,7 @@ impl<'a> Lower<'a> {
             return crate::unsupported("host and port resolver inputs", expr);
         };
         let output = self.world.normalize_deep(output);
-        if input != self.world.tys.reference(pair_ty, false)
+        if input != self.world.tys.reference(subject, false)
             || self.world.tys.kind(output) != K::Adt
             || self.world.tys.a(output) != result
             || self.world.tys.args_of(output).len() != 2
@@ -4630,9 +4650,13 @@ impl<'a> Lower<'a> {
         if self.world.tys.kind(addr_ty) != K::Adt || !self.world.path_eq(self.world.tys.a(addr_ty), "core::net::socket_addr::SocketAddr") {
             return crate::unsupported("socket address element", expr);
         }
-        let pair_place = self.spill(pair, pair_ty)?;
-        let pair_ptr = self.place_addr(pair_place, pair_ty, expr)?;
-        let Some(resolved) = self.call_std_non_generic_fn(resolve, &[(V::Scalar(pair_ptr), input)], output, expr)? else {
+        let arg = if by_ref {
+            pair
+        } else {
+            let pair_place = self.spill(pair, pair_ty)?;
+            V::Scalar(self.place_addr(pair_place, pair_ty, expr)?)
+        };
+        let Some(resolved) = self.call_std_non_generic_fn(resolve, &[(arg, input)], output, expr)? else {
             return crate::unsupported("host and port resolution", expr);
         };
         let source = self.spill(resolved, output)?;
@@ -4640,7 +4664,7 @@ impl<'a> Lower<'a> {
             return crate::unsupported("socket address result tag", expr);
         };
         let Some(dest) = self.dest(ret_ty)? else {
-            return crate::unsupported("TCP connection result layout", expr);
+            return crate::unsupported("socket operation result layout", expr);
         };
         let init = self.b.create_block();
         let failure = self.b.create_block();
@@ -4676,12 +4700,17 @@ impl<'a> Lower<'a> {
         let pad = self.cleanup_pad()?;
         self.drop_glue(previous_ptr, error, pad)?;
         let addr = self.read(Place::Mem(ptr, None), addr_ty)?;
-        let Some(connection) = self.try_socket_addr("connect", (addr, addr_ty), ret_ty, expr)? else {
-            return crate::unsupported("TCP socket connect", expr);
+        let result = if let Some(socket) = udp {
+            self.try_udp_operation(socket, None, (addr, addr_ty), ret_ty, expr)?
+        } else {
+            self.try_socket_addr(operation, (addr, addr_ty), ret_ty, expr)?
+        };
+        let Some(connection) = result else {
+            return crate::unsupported("resolved socket operation", expr);
         };
         self.store(dest, connection, ret_ty)?;
         let Some(success) = self.variant_test(dest, ret_ty, ok)? else {
-            return crate::unsupported("TCP connection result tag", expr);
+            return crate::unsupported("socket operation result tag", expr);
         };
         let stride = self.lay(addr_ty)?.size;
         let following = self.ptr_add(ptr, stride);
@@ -5909,7 +5938,7 @@ impl<'a> Lower<'a> {
             && self.world.tys.kind(self.world.tys.arg(ret_ty, 0)) == K::Adt
             && self.world.path_small(self.world.tys.a(self.world.tys.arg(ret_ty, 0))) == "std::net::tcp::TcpStream"
         {
-            return self.try_connect_host_port(values[0], ret_ty, expr);
+            return self.try_resolved_socket(values[0], "connect", None, ret_ty, expr);
         }
         if name == "from_pathname"
             && values.len() == 1
@@ -6043,6 +6072,9 @@ impl<'a> Lower<'a> {
                 return self.try_socket_addr("bind", values[0], ret_ty, expr);
             }
             if !self.world.path_eq(self.world.tys.a(tl_ty), "std::net::tcp::TcpListener") {
+                if self.world.tys.kind(values[0].1) == K::Ref && self.world.tys.inner(values[0].1) == Tys::STR {
+                    return self.try_resolved_socket(values[0], "bind", None, ret_ty, expr);
+                }
                 return Ok(None);
             }
             if let Some((sp, sl, drop_p)) = self.extract_as_bytes_arg(values[0], expr)? {
@@ -6684,7 +6716,7 @@ impl<'a> Lower<'a> {
             let inner_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
             if ra.is_dyn {
                 let vtable = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 8);
-                let (data_ptr, _, _) = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
+                let data_ptr = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
                 return Ok(Some(V::Pair(data_ptr, vtable)));
             }
             let data_ptr = self.ptr_add(inner_ptr, ra.data_off);
@@ -6766,7 +6798,7 @@ impl<'a> Lower<'a> {
             let inner_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
             if ra.is_dyn {
                 let vtable = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 8);
-                let (data_ptr, _, _) = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
+                let data_ptr = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
                 return Ok(Some(V::Pair(data_ptr, vtable)));
             }
             let data_ptr = self.ptr_add(inner_ptr, ra.data_off);
@@ -7478,7 +7510,7 @@ impl<'a> Lower<'a> {
             let empty = self.b.icmp(IntCC::Eq, inner, sentinel);
             let (data, meta) = if ra.is_dyn {
                 let vtable = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 8);
-                (self.emit_rc_arc_dyn_data_ptr(inner, vtable).0, Some(vtable))
+                (self.emit_rc_arc_dyn_data_ptr(inner, vtable), Some(vtable))
             } else {
                 let len = ra.slice_elem_ty.map(|_| self.b.load(Type::I64, MemFlags::aligned(8), addr, 8));
                 (self.ptr_add(inner, ra.data_off), len)
@@ -7500,7 +7532,7 @@ impl<'a> Lower<'a> {
             let inner_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), self_ptr, 0);
             if ra.is_dyn {
                 let vtable = self.b.load(Type::Ptr, MemFlags::aligned(8), self_ptr, 8);
-                let (val_ptr, _, _) = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
+                let val_ptr = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
                 return Ok(Some(V::Pair(val_ptr, vtable)));
             }
             let val_ptr = self.ptr_add(inner_ptr, ra.data_off);
@@ -8189,10 +8221,13 @@ impl<'a> Lower<'a> {
             && let socket_ty = self.world.tys.inner(socket.1)
             && self.world.tys.kind(socket_ty) == K::Adt
             && self.world.path_eq(self.world.tys.a(socket_ty), "std::net::udp::UdpSocket")
-            && self.world.tys.kind(addr.1) == K::Adt
-            && self.world.path_eq(self.world.tys.a(addr.1), "core::net::socket_addr::SocketAddr")
         {
-            return self.try_udp_operation(*socket, data.first().copied(), *addr, ret_ty, expr);
+            if self.world.tys.kind(addr.1) == K::Adt && self.world.path_eq(self.world.tys.a(addr.1), "core::net::socket_addr::SocketAddr") {
+                return self.try_udp_operation(*socket, data.first().copied(), *addr, ret_ty, expr);
+            }
+            if data.is_empty() && self.world.tys.kind(addr.1) == K::Ref && self.world.tys.inner(addr.1) == Tys::STR {
+                return self.try_resolved_socket(*addr, "connect", Some(*socket), ret_ty, expr);
+            }
         }
         if name == "incoming"
             && values.len() == 1
@@ -10249,6 +10284,7 @@ impl<'a> Lower<'a> {
                 | "checked_shr"
                 | "pow"
                 | "wrapping_pow"
+                | "saturating_pow"
                 | "wrapping_add_signed"
                 | "rem_euclid"
                 | "div_euclid"
@@ -10556,47 +10592,7 @@ impl<'a> Lower<'a> {
                 }
                 if name == "saturating_mul" && values[1].1 == it_ty && ret_ty == it_ty {
                     let b = self.scalar(values[1].0, it_ty)?;
-                    let z = self.b.iconst(ir_t, 0);
-                    let p = self.b.binary(BinaryOp::Imul, a, b);
-                    let a_nz = self.b.icmp(IntCC::Ne, a, z);
-                    let res_var = self.b.declare_var(ir_t);
-                    self.b.def_var(res_var, p);
-                    let chk_bb = self.b.create_block();
-                    let done_bb = self.b.create_block();
-                    self.b.brif(a_nz, chk_bb, &[], done_bb, &[]);
-                    self.b.switch_to_block(chk_bb);
-                    if ik.is_signed() {
-                        let neg1 = self.b.iconst(ir_t, if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 });
-                        let min_v = self.b.iconst(ir_t, 1u128 << (bits - 1));
-                        let max_v = self.b.iconst(ir_t, (1u128 << (bits - 1)) - 1);
-                        let is_n1 = self.b.icmp(IntCC::Eq, a, neg1);
-                        let is_min = self.b.icmp(IntCC::Eq, b, min_v);
-                        let spec = self.b.binary(BinaryOp::Band, is_n1, is_min);
-                        let spec_bb = self.b.create_block();
-                        let div_bb = self.b.create_block();
-                        self.b.brif(spec, spec_bb, &[], div_bb, &[]);
-                        self.b.switch_to_block(spec_bb);
-                        self.b.def_var(res_var, max_v);
-                        self.b.jump(done_bb, &[]);
-                        self.b.switch_to_block(div_bb);
-                        let q = self.b.binary(BinaryOp::Sdiv, p, a);
-                        let ovf = self.b.icmp(IntCC::Ne, q, b);
-                        let xab = self.b.binary(BinaryOp::Bxor, a, b);
-                        let neg_res = self.b.icmp(IntCC::Slt, xab, z);
-                        let sat = self.b.select(neg_res, min_v, max_v);
-                        let sel = self.b.select(ovf, sat, p);
-                        self.b.def_var(res_var, sel);
-                        self.b.jump(done_bb, &[]);
-                    } else {
-                        let max_v = self.b.iconst(ir_t, if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 });
-                        let q = self.b.binary(BinaryOp::Udiv, p, a);
-                        let ovf = self.b.icmp(IntCC::Ne, q, b);
-                        let sel = self.b.select(ovf, max_v, p);
-                        self.b.def_var(res_var, sel);
-                        self.b.jump(done_bb, &[]);
-                    }
-                    self.b.switch_to_block(done_bb);
-                    return Ok(Some(V::Scalar(self.b.use_var(res_var))));
+                    return Ok(Some(V::Scalar(self.saturating_product(a, b, ik.is_signed()))));
                 }
                 if name == "next_multiple_of" && !ik.is_signed() && values[1].1 == it_ty && ret_ty == it_ty {
                     let b = self.scalar(values[1].0, it_ty)?;
@@ -10675,7 +10671,7 @@ impl<'a> Lower<'a> {
                         None => Ok(Some(V::Zst)),
                     };
                 }
-                if matches!(name.as_str(), "pow" | "wrapping_pow") && values[1].1 == Tys::U32 && ret_ty == it_ty {
+                if matches!(name.as_str(), "pow" | "wrapping_pow" | "saturating_pow") && values[1].1 == Tys::U32 && ret_ty == it_ty {
                     let exp = self.scalar(values[1].0, Tys::U32)?;
                     let acc_v = self.b.declare_var(ir_t);
                     let base_v = self.b.declare_var(ir_t);
@@ -10699,10 +10695,17 @@ impl<'a> Lower<'a> {
                     let odd = self.b.icmp(IntCC::Ne, bit, z32);
                     let cur_acc = self.b.use_var(acc_v);
                     let cur_base = self.b.use_var(base_v);
-                    let prod = self.b.binary(BinaryOp::Imul, cur_acc, cur_base);
+                    let mut multiply = |x, y| {
+                        if name == "saturating_pow" {
+                            self.saturating_product(x, y, ik.is_signed())
+                        } else {
+                            self.b.binary(BinaryOp::Imul, x, y)
+                        }
+                    };
+                    let prod = multiply(cur_acc, cur_base);
+                    let next_base = multiply(cur_base, cur_base);
                     let next_acc = self.b.select(odd, prod, cur_acc);
                     self.b.def_var(acc_v, next_acc);
-                    let next_base = self.b.binary(BinaryOp::Imul, cur_base, cur_base);
                     self.b.def_var(base_v, next_base);
                     let next_e = self.b.binary(BinaryOp::Ushr, e, o32);
                     self.b.def_var(exp_v, next_e);
@@ -14054,6 +14057,25 @@ impl<'a> Lower<'a> {
         Ok(None)
     }
 
+    fn saturating_product(&mut self, a: Value, b: Value, signed: bool) -> Value {
+        let ty = self.b.body.value_type(a);
+        let bits = ty.bits();
+        let op = if signed { OverflowOp::Smul } else { OverflowOp::Umul };
+        let (product, overflow) = self.b.overflow(op, a, b);
+        let bound = if signed {
+            let sign = 1u128 << (bits - 1);
+            let min = self.b.iconst(ty, sign);
+            let max = self.b.iconst(ty, sign - 1);
+            let zero = self.b.iconst(ty, 0);
+            let signs = self.b.binary(BinaryOp::Bxor, a, b);
+            let negative = self.b.icmp(IntCC::Slt, signs, zero);
+            self.b.select(negative, min, max)
+        } else {
+            self.b.iconst(ty, u128::MAX >> (128 - bits))
+        };
+        self.b.select(overflow, bound, product)
+    }
+
     #[inline(never)]
     fn try_lower_once_lock_get_or_init(
         &mut self,
@@ -14457,7 +14479,7 @@ impl<'a> Lower<'a> {
         }))
     }
 
-    fn emit_rc_arc_dyn_data_ptr(&mut self, inner_ptr: Value, vtable: Value) -> (Value, Value, Value) {
+    fn rc_arc_dyn_offset(&mut self, vtable: Value) -> (Value, Value) {
         let align = self.b.load(Type::I64, MemFlags::aligned(8), vtable, 16);
         let one64 = self.b.iconst(Type::I64, 1);
         let am1 = self.b.binary(BinaryOp::Isub, align, one64);
@@ -14466,9 +14488,35 @@ impl<'a> Lower<'a> {
         let neg1 = self.b.iconst(Type::I64, u64::MAX as u128);
         let mask = self.b.binary(BinaryOp::Bxor, am1, neg1);
         let data_off = self.b.binary(BinaryOp::Band, sum, mask);
+        (data_off, align)
+    }
+
+    pub(super) fn emit_rc_arc_dyn_data_ptr(&mut self, inner_ptr: Value, vtable: Value) -> Value {
+        let (data_off, _) = self.rc_arc_dyn_offset(vtable);
         let off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, data_off);
-        let data_ptr = self.b.binary(BinaryOp::Iadd, inner_ptr, off_p);
-        (data_ptr, data_off, align)
+        self.b.binary(BinaryOp::Iadd, inner_ptr, off_p)
+    }
+
+    fn rc_arc_dyn_layout(&mut self, vtable: Value) -> DynRcArcLayout {
+        let (data_off, align) = self.rc_arc_dyn_offset(vtable);
+        let one64 = self.b.iconst(Type::I64, 1);
+        let data_size = self.b.load(Type::I64, MemFlags::aligned(8), vtable, 8);
+        let eight = self.b.iconst(Type::I64, 8);
+        let gt8 = self.b.icmp(IntCC::Ugt, align, eight);
+        let inner_align = self.b.select(gt8, align, eight);
+        let iam1 = self.b.binary(BinaryOp::Isub, inner_align, one64);
+        let neg1 = self.b.iconst(Type::I64, u64::MAX as u128);
+        let imask = self.b.binary(BinaryOp::Bxor, iam1, neg1);
+        let raw_sz = self.b.binary(BinaryOp::Iadd, data_off, data_size);
+        let up_sz = self.b.binary(BinaryOp::Iadd, raw_sz, iam1);
+        let alloc_sz = self.b.binary(BinaryOp::Band, up_sz, imask);
+        DynRcArcLayout {
+            data_off,
+            data_size,
+            data_align: align,
+            alloc_size: alloc_sz,
+            alloc_align: inner_align,
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -14519,9 +14567,13 @@ impl<'a> Lower<'a> {
     }
 
     fn alloc_rc_arc_sized(&mut self, ra: &RcArcLayout) -> Option<Value> {
-        let alloc_fn = self.alloc_import("__rust_alloc")?;
         let sz = self.b.iconst(Type::I64, ra.fixed_size.max(1) as u128);
         let al = self.b.iconst(Type::I64, ra.inner_align.max(1) as u128);
+        self.alloc_rc_arc(ra, sz, al)
+    }
+
+    fn alloc_rc_arc(&mut self, ra: &RcArcLayout, sz: Value, al: Value) -> Option<Value> {
+        let alloc_fn = self.alloc_import("__rust_alloc")?;
         let inner_ptr = self.b.call(alloc_fn, &[sz, al], &[Type::Ptr])[0];
         let null = self.b.iconst(Type::Ptr, 0);
         let failed = self.b.icmp(IntCC::Eq, inner_ptr, null);
@@ -14581,8 +14633,48 @@ impl<'a> Lower<'a> {
         let Some(ra) = self.rc_arc_layout(dst_ty)? else {
             return Ok(None);
         };
-        if ra.is_system || ra.is_dyn {
+        if ra.is_system {
             return Ok(None);
+        }
+        if ra.is_dyn {
+            if self.world.tys.kind(src_ty) != K::Adt
+                || self.world.lang_def("owned_box") != Some(self.world.tys.a(src_ty))
+                || self.world.tys.args_of(src_ty).first() != Some(&ra.elem_ty)
+                || !self.uses_global_allocator(src_ty)
+                || !self.uses_global_allocator(dst_ty)
+            {
+                return Ok(None);
+            }
+            let Some(dealloc) = self.alloc_import("__rust_dealloc") else {
+                return Ok(None);
+            };
+            let (src, vtable) = self.pair(val, src_ty)?;
+            let layout = self.rc_arc_dyn_layout(vtable);
+            let max = self.b.iconst(Type::I64, i64::MAX as u128);
+            let overflow = self.b.icmp(IntCC::Ugt, layout.alloc_size, max);
+            let fail = self.b.create_block();
+            let allocate = self.b.create_block();
+            self.b.brif(overflow, fail, &[], allocate, &[]);
+            self.b.switch_to_block(fail);
+            self.b.set_cold(fail);
+            self.b.trap();
+            self.b.switch_to_block(allocate);
+            let Some(inner) = self.alloc_rc_arc(&ra, layout.alloc_size, layout.alloc_align) else {
+                return Ok(None);
+            };
+            let zero = self.b.iconst(Type::I64, 0);
+            let nonempty = self.b.icmp(IntCC::Ne, layout.data_size, zero);
+            let transfer = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.brif(nonempty, transfer, &[], done, &[]);
+            self.b.switch_to_block(transfer);
+            let delta = self.b.cast(CastOp::Bitcast, Type::Ptr, layout.data_off);
+            let target = self.b.binary(BinaryOp::Iadd, inner, delta);
+            self.b.memcpy(target, src, layout.data_size);
+            self.b.call(dealloc, &[src, layout.data_size, layout.data_align], &[]);
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(done);
+            return Ok(Some(V::Pair(inner, vtable)));
         }
         let Some(u_ty) = ra.slice_elem_ty else {
             if src_ty == ra.elem_ty {
@@ -14789,6 +14881,19 @@ impl<'a> Lower<'a> {
             let ok_slice = (ra.elem_ty == inner_s)
                 || (self.unsized_slice_tail_elem(inner_s) == Some(u_ty) && u_ty == Tys::U8)
                 || (self.world.tys.kind(inner_s) == K::Slice && self.world.tys.inner(inner_s) == u_ty);
+            if ok_slice
+                && !self.is_bitwise_copy(u_ty)
+                && self.uses_global_allocator(dst_ty)
+                && let Some(vec_def) = self.world.prelude_def("Vec", true)
+                && let Some(global) = self.world.path_def("alloc::alloc::Global")
+            {
+                let global = self.world.tys.adt(global, &[]);
+                let vec_ty = self.world.tys.adt(vec_def, &[u_ty, global]);
+                let (sptr, slen) = self.pair(val, src_ty)?;
+                if let Some(vec) = self.alloc_vec_from_slice(sptr, slen, vec_ty, expr)? {
+                    return self.try_lower_rc_arc_from(vec, vec_ty, dst_ty, expr);
+                }
+            }
             if ok_slice && self.is_bitwise_copy(u_ty) {
                 let (sptr, slen) = self.pair(val, src_ty)?;
                 let alloc_sz = self.emit_rc_arc_alloc_size(&ra, slen)?;
@@ -14850,7 +14955,7 @@ impl<'a> Lower<'a> {
 
         self.b.switch_to_block(drop_data_bb);
         if let Some(vtable) = vtable_opt {
-            let (data_ptr, _, _) = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
+            let data_ptr = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
             let drop_fn = self.b.load(Type::Ptr, MemFlags::aligned(8), vtable, 0);
             let null_ptr = self.b.iconst(Type::Ptr, 0);
             let has_drop = self.b.icmp(IntCC::Ne, drop_fn, null_ptr);
@@ -14925,18 +15030,8 @@ impl<'a> Lower<'a> {
             if !ra.is_system
                 && let Some(dealloc_fn) = self.alloc_import("__rust_dealloc")
             {
-                let (_, data_off, align) = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
-                let data_size = self.b.load(Type::I64, MemFlags::aligned(8), vtable, 8);
-                let eight = self.b.iconst(Type::I64, 8);
-                let gt8 = self.b.icmp(IntCC::Ugt, align, eight);
-                let inner_align = self.b.select(gt8, align, eight);
-                let iam1 = self.b.binary(BinaryOp::Isub, inner_align, one64);
-                let neg1 = self.b.iconst(Type::I64, u64::MAX as u128);
-                let imask = self.b.binary(BinaryOp::Bxor, iam1, neg1);
-                let raw_sz = self.b.binary(BinaryOp::Iadd, data_off, data_size);
-                let up_sz = self.b.binary(BinaryOp::Iadd, raw_sz, iam1);
-                let alloc_sz = self.b.binary(BinaryOp::Band, up_sz, imask);
-                self.b.call(dealloc_fn, &[inner_ptr, alloc_sz, inner_align], &[]);
+                let layout = self.rc_arc_dyn_layout(vtable);
+                self.b.call(dealloc_fn, &[inner_ptr, layout.alloc_size, layout.alloc_align], &[]);
             }
         } else if ra.slice_elem_ty.is_some() || ra.fixed_size > 0 {
             if ra.is_system {
@@ -15133,18 +15228,8 @@ impl<'a> Lower<'a> {
             if !ra.is_system
                 && let Some(dealloc_fn) = self.alloc_import("__rust_dealloc")
             {
-                let (_, data_off, align) = self.emit_rc_arc_dyn_data_ptr(inner_ptr, vtable);
-                let data_size = self.b.load(Type::I64, MemFlags::aligned(8), vtable, 8);
-                let eight = self.b.iconst(Type::I64, 8);
-                let gt8 = self.b.icmp(IntCC::Ugt, align, eight);
-                let inner_align = self.b.select(gt8, align, eight);
-                let iam1 = self.b.binary(BinaryOp::Isub, inner_align, one64);
-                let neg1 = self.b.iconst(Type::I64, u64::MAX as u128);
-                let imask = self.b.binary(BinaryOp::Bxor, iam1, neg1);
-                let raw_sz = self.b.binary(BinaryOp::Iadd, data_off, data_size);
-                let up_sz = self.b.binary(BinaryOp::Iadd, raw_sz, iam1);
-                let alloc_sz = self.b.binary(BinaryOp::Band, up_sz, imask);
-                self.b.call(dealloc_fn, &[inner_ptr, alloc_sz, inner_align], &[]);
+                let layout = self.rc_arc_dyn_layout(vtable);
+                self.b.call(dealloc_fn, &[inner_ptr, layout.alloc_size, layout.alloc_align], &[]);
             }
         } else if ra.slice_elem_ty.is_some() || ra.fixed_size > 0 {
             if ra.is_system {
@@ -22388,6 +22473,15 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(Some(values[0].0));
             }
+            let (src_v, src_ty) = if self.iter_item_ty(src_ty)?.is_some() {
+                (src_v, src_ty)
+            } else if let Some((into_ty, _)) = self.world.for_types(src_ty)
+                && let Some(iter) = self.try_lower_into_iter_val(src_v, src_ty, into_ty)?
+            {
+                (iter, into_ty)
+            } else {
+                return Ok(None);
+            };
             if let Some(item_ty) = self.iter_item_ty(src_ty)?
                 && self.world.tys.kind(item_ty) == K::Tuple
                 && self.world.tys.args_of(item_ty).len() == 2

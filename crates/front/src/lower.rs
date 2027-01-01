@@ -13902,6 +13902,17 @@ impl<'a> Lower<'a> {
             let (off, cap_ty) = frame.local_offs[idx];
             let faddr = self.ptr_add(slot, off);
             let outer_ty = self.sub(self.t.locals[cap.local as usize].ty);
+            if self.t.capture_field(self.src, cap.local).is_some() {
+                let node = self.t.locals[cap.local as usize].node;
+                let value = if cap.mode == CaptureMode::ByValue {
+                    self.expr(node)?
+                } else {
+                    let place = self.place(node)?;
+                    V::Scalar(self.place_addr(place, outer_ty, node)?)
+                };
+                self.store(Place::Mem(faddr, None), value, cap_ty)?;
+                continue;
+            }
             let place = self.locals[cap.local as usize];
             match cap.mode {
                 CaptureMode::ByRef | CaptureMode::ByMutRef => {
@@ -13976,6 +13987,9 @@ impl<'a> Lower<'a> {
                 let lid = frame.local_ids[pos];
                 if (lid as usize) >= self.t.locals.len() {
                     continue;
+                }
+                if let Some(field) = self.t.capture_field(self.src, lid) {
+                    self.captured_fields.push((field, lid));
                 }
                 let (off, cap_ty) = frame.local_offs[pos];
                 let outer_ty = self.sub(self.t.locals[lid as usize].ty);
@@ -15213,6 +15227,11 @@ impl<'a> Lower<'a> {
             K::Ref | K::RefMut if self.world.tys.kind(self.world.tys.inner(callee_ty)) == K::Dyn => {
                 let receiver = self.pair(callee_val, callee_ty)?;
                 self.call_dyn_fn_values(callee_ty, receiver, arg_vals, ret_ty, pad_override, expr)
+            }
+            K::Ref | K::RefMut => {
+                let ptr = self.scalar(callee_val, callee_ty)?;
+                let target = self.world.tys.inner(callee_ty);
+                self.call_callable_val_with_pad(V::Mem(ptr), target, arg_vals, ret_ty, pad_override, expr)
             }
             K::FnPtr => self.call_fn_ptr_values_with_pad(callee_val, callee_ty, arg_vals, ret_ty, pad_override, expr),
             K::FnDef => {
@@ -21718,13 +21737,35 @@ impl<'a> Lower<'a> {
     }
 
     fn try_inline_lazylock_deref(&mut self, addr: Value, cur_ty: Ty, target: Ty) -> R<Option<V>> {
-        let f_ty = self.world.tys.args_of(cur_ty).get(1).copied();
-        if let Some(ft) = f_ty {
-            let ft = self.world.normalize_deep(ft);
-            if self.world.tys.kind(ft) != K::FnPtr {
+        let init_ty = self
+            .world
+            .tys
+            .args_of(cur_ty)
+            .get(1)
+            .copied()
+            .map(|ty| self.world.normalize_deep(ty));
+        let boxed = if let Some(ft) = init_ty
+            && self.world.tys.kind(ft) != K::FnPtr
+        {
+            if self.world.tys.kind(ft) != K::Adt
+                || self.world.lang_def("owned_box") != Some(self.world.tys.a(ft))
+                || !self.uses_global_allocator(ft)
+            {
                 return Ok(None);
             }
-        }
+            let inner = self.world.tys.arg(ft, 0);
+            if self.world.tys.kind(inner) != K::Dyn
+                || !matches!(self.world.dyn_fn_sig(self.world.tys.a(inner)), Some((ClosureKind::FnOnce, inputs, _)) if inputs.is_empty())
+            {
+                return Ok(None);
+            }
+            let Some(dealloc) = self.alloc_import("__rust_dealloc") else {
+                return Ok(None);
+            };
+            Some((inner, dealloc))
+        } else {
+            None
+        };
         let Some((state_off, data_off)) = self.lazylock_offsets(cur_ty)? else {
             return Ok(None);
         };
@@ -21767,33 +21808,61 @@ impl<'a> Lower<'a> {
         self.b.switch_to_block(spin_bb);
         self.b.set_cold(spin_bb);
         let cur_st = self.b.atomic_load(Type::I32, nanorust_ir::AtomicOrdering::Acquire, state_ptr);
+        if boxed.is_some() {
+            let poisoned = self.b.iconst(Type::I32, 2);
+            let failed = self.b.icmp(IntCC::Eq, cur_st, poisoned);
+            let panic = self.b.create_block();
+            let retry = self.b.create_block();
+            self.b.brif(failed, panic, &[], retry, &[]);
+            self.b.switch_to_block(panic);
+            self.emit_panic_msg(None, "LazyLock instance has previously been poisoned", self.t.body)?;
+            self.b.switch_to_block(retry);
+        }
         let now_done = self.b.icmp(IntCC::Eq, cur_st, zero32);
         self.b.brif(now_done, done_bb, &[], spin_bb, &[]);
         self.b.switch_to_block(run_bb);
         self.b.set_cold(run_bb);
-        let fn_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), data_ptr, 0);
-        let sig_id = self.module.add_sig(init_sig.clone());
-        let ret_types = init_sig.return_types();
-        let val = match ret_pass {
-            Pass::Indirect => {
-                let lay = self.lay(inner_ty)?;
-                let tmp = self.slot(lay.size.max(1), lay.align)?;
-                self.b.call_indirect(sig_id, fn_ptr, &[tmp], &[]);
-                V::Mem(tmp)
+        let val = if let Some((inner, dealloc)) = boxed {
+            let data = self.b.load(Type::Ptr, MemFlags::aligned(8), data_ptr, 0);
+            let vtable = self.b.load(Type::Ptr, MemFlags::aligned(8), data_ptr, 8);
+            let unwind = self.cleanup_pad()?.unwrap_or_else(|| self.resume_chain_block());
+            let pad = self.b.create_block();
+            let exc = self.b.append_block_param(pad, Type::Ptr);
+            self.b.set_cold(pad);
+            self.b.switch_to_block(pad);
+            let poison = self.b.iconst(Type::I32, 2);
+            self.b.atomic_store(nanorust_ir::AtomicOrdering::Release, poison, state_ptr);
+            self.free_dyn_storage(data, vtable, dealloc);
+            self.b.jump(unwind, &[exc]);
+            self.b.switch_to_block(run_bb);
+            let value = self.call_dyn_fn_values(inner, (data, vtable), &[], inner_ty, Some(pad), self.t.body)?;
+            self.free_dyn_storage(data, vtable, dealloc);
+            value
+        } else {
+            let fn_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), data_ptr, 0);
+            let sig_id = self.module.add_sig(init_sig.clone());
+            let ret_types = init_sig.return_types();
+            match ret_pass {
+                Pass::Indirect => {
+                    let lay = self.lay(inner_ty)?;
+                    let tmp = self.slot(lay.size.max(1), lay.align)?;
+                    self.b.call_indirect(sig_id, fn_ptr, &[tmp], &[]);
+                    V::Mem(tmp)
+                }
+                Pass::Direct => {
+                    let out = self.b.call_indirect(sig_id, fn_ptr, &[], &ret_types)[0];
+                    V::Scalar(out)
+                }
+                Pass::Pair => {
+                    let out = self.b.call_indirect(sig_id, fn_ptr, &[], &ret_types);
+                    V::Pair(out[0], out[1])
+                }
+                Pass::Ignore => {
+                    self.b.call_indirect(sig_id, fn_ptr, &[], &[]);
+                    V::Zst
+                }
+                _ => return Ok(None),
             }
-            Pass::Direct => {
-                let out = self.b.call_indirect(sig_id, fn_ptr, &[], &ret_types)[0];
-                V::Scalar(out)
-            }
-            Pass::Pair => {
-                let out = self.b.call_indirect(sig_id, fn_ptr, &[], &ret_types);
-                V::Pair(out[0], out[1])
-            }
-            Pass::Ignore => {
-                self.b.call_indirect(sig_id, fn_ptr, &[], &[]);
-                V::Zst
-            }
-            _ => return Ok(None),
         };
         self.store(Place::Mem(data_ptr, None), val, inner_ty)?;
         self.b.atomic_store(nanorust_ir::AtomicOrdering::Release, zero32, state_ptr);

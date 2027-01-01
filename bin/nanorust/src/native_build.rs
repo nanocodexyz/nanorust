@@ -1918,7 +1918,7 @@ fn compile_unit(
         macro_lib.use_exported_macros(name, names.as_ref());
     }
     let pairs = cfg.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect::<Vec<_>>();
-    if source_files.iter().any(|(_, text)| text.contains("macro_rules")) {
+    if !macro_lib.is_empty() || source_files.iter().any(|(_, text)| text.contains("macro_rules")) {
         for (p, text) in &source_files {
             let module = if p == &node.root {
                 String::new()

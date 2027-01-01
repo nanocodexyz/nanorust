@@ -3742,6 +3742,12 @@ impl<'a> Cx<'a> {
                             }
                             self.infer_object_projections(node, a0, e0)?;
                             args.insert(0, a0);
+                            if self.world.tys.kind(a0) == K::Adt && self.has_unresolved(a0) && !self.is_ext(principal) {
+                                let snapshot = self.snapshot();
+                                if !self.infer_local_predicate(principal, &args, 0)? {
+                                    self.rollback(snapshot);
+                                }
+                            }
                             if args.len() > 1 {
                                 self.unify_unique_trait_impl(principal, &args)?;
                             }
@@ -7278,16 +7284,7 @@ impl<'a> Cx<'a> {
                 }
             }
         }
-        let mut captures = Vec::with_capacity(frame.captures.len());
-        for (local, mode) in frame.captures {
-            let local_ty = self.t.locals[local as usize].ty;
-            let cap_ty = match mode {
-                CaptureMode::ByValue => local_ty,
-                CaptureMode::ByRef => self.world.tys.reference(local_ty, false),
-                CaptureMode::ByMutRef => self.world.tys.reference(local_ty, true),
-            };
-            captures.push(ClosureCapture { local, mode, ty: cap_ty });
-        }
+        let (_, captures) = self.closure_captures(frame, block);
         let resolved_ret = self.resolve_vars(ret_ty);
         let id = self.world.closures.len() as u32;
         self.world.closures_by_parent.entry(self.t.def).or_default().push(id);
@@ -10713,8 +10710,7 @@ impl<'a> Cx<'a> {
                     ) {
                         return true;
                     }
-                    let tname = self.world.def_name[td as usize];
-                    crate::collect::lookup_in(self.world, self.items, self.tycx.module, tname, true, 0) == Some(td)
+                    self.module_imports_trait(td)
                 })
                 .collect();
             if in_scope.len() == 1 {
@@ -11425,7 +11421,13 @@ impl<'a> Cx<'a> {
                 }
                 continue;
             }
-            if self.world.tys.kind(actual) != K::Adt || self.has_unresolved(arg) {
+            if self.world.tys.kind(actual) != K::Adt {
+                continue;
+            }
+            if self.has_unresolved(arg) {
+                if !self.has_unresolved(actual) && self.world.tys.kind(arg) == K::Var {
+                    self.unify_unique_trait_impl(trait_def, &[actual, arg])?;
+                }
                 continue;
             }
             let imp = if !self.is_ext(trait_def) {
@@ -12954,6 +12956,32 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        let (kind, captures) = self.closure_captures(frame, body);
+        let resolved_params: Vec<Ty> = param_tys.into_iter().map(|p| self.resolve_vars(p)).collect();
+        let resolved_ret = self.resolve_vars(ret_ty);
+        let id = self.world.closures.len() as u32;
+        self.world.closures_by_parent.entry(self.t.def).or_default().push(id);
+        self.world.closures.push(ClosureInfo {
+            parent_def: self.t.def,
+            node: closure,
+            kind,
+            is_move,
+            captures,
+            params: resolved_params,
+            ret: resolved_ret,
+            body,
+            param_nodes: pat_nodes,
+        });
+        let enclosing_count = self.world.def_params[self.t.def as usize];
+        let enclosing_args: Vec<Ty> = (0..enclosing_count).map(|i| self.world.tys.param(i)).collect();
+        let closure_ty = self.world.tys.closure(id, &enclosing_args);
+        self.set_res(closure, Res::Closure(id));
+        self.set_ty(closure, closure_ty);
+        Ok(closure_ty)
+    }
+
+    fn closure_captures(&mut self, frame: ClosureFrame, body: u32) -> (ClosureKind, Vec<ClosureCapture>) {
+        let is_move = frame.is_move;
         let mut captures = Vec::with_capacity(frame.captures.len());
         let mut kind = frame.kind;
         let mut field_moves = None;
@@ -12970,7 +12998,10 @@ impl<'a> Cx<'a> {
                 || (self.world.tys.kind(root) == K::Adt
                     && self.world.kind(self.world.tys.a(root)) == DefKind::Struct
                     && (!drop_struct || is_move)))
-                && self.closure_stack.last().is_none_or(|outer| local >= outer.min_local)
+                && self
+                    .closure_stack
+                    .last()
+                    .is_none_or(|outer| local >= outer.min_local || (kind == ClosureKind::Async && outer.kind == ClosureKind::Async))
             {
                 let mut fields = Vec::new();
                 for node in self.src.first(body)..=body {
@@ -12992,7 +13023,9 @@ impl<'a> Cx<'a> {
                         field_moves.get_or_insert_with(|| crate::borrowck::closure_field_moves(self.world, self.src, &self.t, body));
                     let consumes = !drop_struct && fields.iter().any(|&(i, _)| moves.contains(&(local, i)));
                     if consumes {
-                        kind = ClosureKind::FnOnce;
+                        if kind != ClosureKind::Async {
+                            kind = ClosureKind::FnOnce;
+                        }
                         if !precise {
                             mode = CaptureMode::ByValue;
                         }
@@ -13038,27 +13071,7 @@ impl<'a> Cx<'a> {
             };
             captures.push(ClosureCapture { local, mode, ty: cap_ty });
         }
-        let resolved_params: Vec<Ty> = param_tys.into_iter().map(|p| self.resolve_vars(p)).collect();
-        let resolved_ret = self.resolve_vars(ret_ty);
-        let id = self.world.closures.len() as u32;
-        self.world.closures_by_parent.entry(self.t.def).or_default().push(id);
-        self.world.closures.push(ClosureInfo {
-            parent_def: self.t.def,
-            node: closure,
-            kind,
-            is_move,
-            captures,
-            params: resolved_params,
-            ret: resolved_ret,
-            body,
-            param_nodes: pat_nodes,
-        });
-        let enclosing_count = self.world.def_params[self.t.def as usize];
-        let enclosing_args: Vec<Ty> = (0..enclosing_count).map(|i| self.world.tys.param(i)).collect();
-        let closure_ty = self.world.tys.closure(id, &enclosing_args);
-        self.set_res(closure, Res::Closure(id));
-        self.set_ty(closure, closure_ty);
-        Ok(closure_ty)
+        (kind, captures)
     }
 
     fn check_callable(&mut self, arg: u32, param_tys: &[Ty], expect_ret: Expect) -> R<Ty> {
@@ -14611,6 +14624,11 @@ impl<'a> Cx<'a> {
         if self.is_ext(trait_def) || self.world.def_parent[trait_def as usize] == module {
             return true;
         }
+        self.module_imports_trait(trait_def)
+    }
+
+    fn module_imports_trait(&mut self, trait_def: u32) -> bool {
+        let module = self.tycx.module;
         let name = self.world.def_name[trait_def as usize];
         if crate::collect::lookup_in(self.world, self.items, module, name, true, 0) == Some(trait_def) {
             return true;
@@ -15911,7 +15929,7 @@ impl<'a> Cx<'a> {
                         .iter()
                         .map(|&ty| self.resolve_vars(ty))
                         .collect::<Vec<_>>();
-                    if self.world.tys.kind(prefix[0]) == K::Param && prefix.iter().skip(1).any(|&arg| self.has_unresolved(arg)) {
+                    if !self.has_unresolved(prefix[0]) && prefix.iter().skip(1).any(|&arg| self.has_unresolved(arg)) {
                         for (parent, args) in self.collect_supertraits(trait_def, &prefix) {
                             if args.len() > 1 && args[0] == prefix[0] {
                                 self.unify_unique_trait_impl(parent, &args)?;
@@ -15944,11 +15962,22 @@ impl<'a> Cx<'a> {
         if self.world.tys.kind(self_ty) != K::Param {
             return None;
         }
-        if self.world.def_params[trait_def as usize] != 1 {
-            return None;
-        }
+        let arity = self.world.def_params[trait_def as usize] as usize;
+        let prefix = if arity == 1 {
+            vec![self_ty]
+        } else {
+            let mut bounds = self
+                .param_bounds(self_ty)
+                .into_iter()
+                .filter(|(tr, args)| *tr == trait_def && args.len() == arity);
+            let (_, prefix) = bounds.next()?;
+            if bounds.next().is_some() {
+                return None;
+            }
+            prefix
+        };
         let item = self.world.trait_assoc_def(trait_def, assoc)?;
-        let alias = self.world.tys.intern(K::Alias, item, 0, &[self_ty]);
+        let alias = self.world.tys.intern(K::Alias, item, 0, &prefix);
         let norm = self.normalize(alias);
         (norm != alias).then_some(norm)
     }
@@ -17684,13 +17713,7 @@ impl<'a> Cx<'a> {
             *pin = self.normalize(*self.world.tys.args_of(boxed).first()?);
         }
         let [future, object] = pointees;
-        if self.world.tys.kind(future) != K::Adt
-            || !matches!(
-                self.world.path_small(self.world.tys.a(future)).as_str(),
-                "core::future::ready::Ready" | "core::future::pending::Pending"
-            )
-            || self.world.tys.kind(object) != K::Dyn
-        {
+        if self.world.tys.kind(object) != K::Dyn {
             return None;
         }
         let dyn_id = self.world.tys.a(object);

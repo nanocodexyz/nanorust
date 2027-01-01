@@ -1467,17 +1467,24 @@ impl Library {
                 if !edge.public && !inside {
                     continue;
                 }
-                if edge.alias == name {
-                    if let Some((item, prefix)) = edge.target.split_last()
-                        && let Some(next) = self.local_path(&module, prefix)
-                    {
-                        pending.push((module.clone(), next, item.clone()));
-                    }
-                } else if !explicit
-                    && edge.alias == "*"
-                    && let Some(next) = self.local_path(&module, &edge.target)
+                let (item, prefix) = if edge.alias == name {
+                    let Some(pair) = edge.target.split_last() else { continue };
+                    pair
+                } else if !explicit && edge.alias == "*" {
+                    (&name, edge.target.as_slice())
+                } else {
+                    continue;
+                };
+                if let Some(next) = self.local_path(&module, prefix) {
+                    pending.push((module.clone(), next, item.clone()));
+                } else if let Some((krate, modules)) = prefix.split_first()
+                    && self.has_crate(krate)
+                    && let Some(candidate) = self.find(Some(krate), &modules.join("::"), item)
                 {
-                    pending.push((module.clone(), next, name.clone()));
+                    if found.is_some_and(|prior| prior != candidate.id) {
+                        return None;
+                    }
+                    found = Some(candidate.id);
                 }
             }
         }

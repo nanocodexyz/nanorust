@@ -4119,7 +4119,8 @@ impl<'a> Lower<'a> {
             let abi = self.abi_for(display, args, node)?;
             return Ok(Some(abi.func));
         }
-        if self.is_str_escape_display(inner_ty) || self.char_escape_debug_layout_ok(inner_ty)? {
+        if self.is_str_escape_display(inner_ty) || self.char_escape_debug_layout_ok(inner_ty)? || self.global_box_inner(inner_ty)?.is_some()
+        {
             return self.fmt_thunk_fn(inner_ty, Some(display), node);
         }
         if let Some(ra) = self.rc_arc_layout(inner_ty)?
@@ -4135,7 +4136,7 @@ impl<'a> Lower<'a> {
                 .tys
                 .args_of(inner_ty)
                 .last()
-                .is_some_and(|&t| self.world.tys.kind(t) == K::Adt)
+                .is_some_and(|&t| matches!(self.world.tys.kind(t), K::Adt | K::Str))
         {
             return self.fmt_thunk_fn(inner_ty, Some(display), node);
         }
@@ -4212,6 +4213,8 @@ impl<'a> Lower<'a> {
                     self.emit_escape_str_display_fmt(recv, fmt, ret_ty, node)
                 } else if self.char_escape_debug_layout_ok(inner_ty)? {
                     self.try_lower_char_escape_debug_display(recv, fmt, ret_ty, node)
+                } else if self.global_box_inner(inner_ty)?.is_some() {
+                    self.try_lower_box_display_fmt(inner_ty, recv, fmt, ret_ty, node)
                 } else if self.world.tys.kind(inner_ty) == K::Adt
                     && self.world.path_small(self.world.tys.a(inner_ty)) == "alloc::borrow::Cow"
                 {
@@ -4595,6 +4598,115 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn emit_btree_retain(&mut self, map_ptr: Value, map_ty: Ty, bt: &BTreeLayout, callback: (V, Ty), set: bool, expr: u32) -> R<Option<V>> {
+        let Some(opt_def) = self.world.prelude_def("Option", true) else {
+            return Ok(None);
+        };
+        let map_lay = self.lay(map_ty)?;
+        let new_slot = self.slot(map_lay.size.max(1), map_lay.align.max(1))?;
+        let zero8 = self.b.iconst(Type::I8, 0);
+        let zero64 = self.b.iconst(Type::I64, 0);
+        let one64 = self.b.iconst(Type::I64, 1);
+        let null_p = self.b.iconst(Type::Ptr, 0);
+        let msz = self.b.iconst(Type::I64, map_lay.size.max(1) as u128);
+        self.b.memset(new_slot, zero8, msz);
+        self.b.store(MemFlags::aligned(8), null_p, new_slot, bt.root_node_off as i32);
+        self.btree_store_opt_tag(new_slot, bt.root_tag, false);
+        self.b.store(MemFlags::aligned(8), zero64, new_slot, bt.root_height_off as i32);
+        self.b.store(MemFlags::aligned(8), zero64, new_slot, bt.length_off as i32);
+
+        let f_ty = callback.1;
+        let f_place = self.spill(callback.0, f_ty)?;
+        let old_len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
+        let has_elems = self.b.icmp(IntCC::Ne, old_len, zero64);
+        let work_bb = self.b.create_block();
+        let loop_hdr = self.b.create_block();
+        let loop_body = self.b.create_block();
+        let keep_bb = self.b.create_block();
+        let drop_bb = self.b.create_block();
+        let step_bb = self.b.create_block();
+        let swap_bb = self.b.create_block();
+        let done_bb = self.b.create_block();
+        self.b.brif(has_elems, work_bb, &[], done_bb, &[]);
+
+        self.b.switch_to_block(work_bb);
+        let old_root = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, bt.root_node_off as i32);
+        let old_height = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.root_height_off as i32);
+        let first_leaf = self.btree_first_leaf(old_root, old_height, bt);
+        let node_var = self.b.declare_var(Type::Ptr);
+        let idx_var = self.b.declare_var(Type::I64);
+        let rem_var = self.b.declare_var(Type::I64);
+        self.b.def_var(node_var, first_leaf);
+        self.b.def_var(idx_var, zero64);
+        self.b.def_var(rem_var, old_len);
+        self.b.jump(loop_hdr, &[]);
+
+        self.b.switch_to_block(loop_hdr);
+        let rem = self.b.use_var(rem_var);
+        let more = self.b.icmp(IntCC::Ne, rem, zero64);
+        self.b.brif(more, loop_body, &[], swap_bb, &[]);
+
+        self.b.switch_to_block(loop_body);
+        let (kp, vp) = self.btree_advance_front(node_var, idx_var, bt);
+        let k_ref_ty = self.world.tys.reference(bt.k_ty, false);
+        let v_ref_ty = self.world.tys.reference(bt.v_ty, true);
+        let call_args = [(V::Scalar(kp), k_ref_ty), (V::Scalar(vp), v_ref_ty)];
+        let call_args = &call_args[..if set { 1 } else { 2 }];
+        let keep_v = if self.world.tys.kind(f_ty) == K::Closure {
+            self.call_closure_place_with_pad(f_place, f_ty, call_args, None, expr)?
+        } else {
+            let fv = self.read(f_place, f_ty)?;
+            self.call_callable_val(fv, f_ty, call_args, Tys::BOOL, expr)?
+        };
+        if !self.dead() {
+            let keep = self.scalar(keep_v, Tys::BOOL)?;
+            self.b.brif(keep, keep_bb, &[], drop_bb, &[]);
+        }
+
+        self.b.switch_to_block(keep_bb);
+        let k_val = self.read(Place::Mem(kp, None), bt.k_ty)?;
+        let v_val = self.read(Place::Mem(vp, None), bt.v_ty)?;
+        let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
+        self.emit_btree_insert(new_slot, bt, k_val, v_val, opt_v_ty, expr)?
+            .ok_or(Error::Unsupported("retained tree insertion", expr))?;
+        if !self.dead() {
+            self.b.jump(step_bb, &[]);
+        }
+
+        self.b.switch_to_block(drop_bb);
+        if self.needs_drop(bt.k_ty)? {
+            let pad = self.cleanup_pad()?;
+            self.drop_glue(kp, bt.k_ty, pad)?;
+        }
+        if !self.dead() && self.needs_drop(bt.v_ty)? {
+            let pad = self.cleanup_pad()?;
+            self.drop_glue(vp, bt.v_ty, pad)?;
+        }
+        if !self.dead() {
+            self.b.jump(step_bb, &[]);
+        }
+
+        self.b.switch_to_block(step_bb);
+        let nrem = self.b.binary(BinaryOp::Isub, rem, one64);
+        self.b.def_var(rem_var, nrem);
+        self.b.jump(loop_hdr, &[]);
+
+        self.b.switch_to_block(swap_bb);
+        let pad = self.cleanup_pad()?;
+        let mut dstate = super::stdlib::DropState::new(pad);
+        let _ = self.emit_btree_clear_opts(map_ptr, bt, &mut dstate, false)?;
+        self.b.memcpy(map_ptr, new_slot, msz);
+        self.b.jump(done_bb, &[]);
+
+        self.b.switch_to_block(done_bb);
+        if self.needs_drop(f_ty)? {
+            let fa = self.place_addr(f_place, f_ty, expr)?;
+            let pad2 = self.cleanup_pad()?;
+            self.drop_glue(fa, f_ty, pad2)?;
+        }
+        Ok(Some(V::Zst))
+    }
+
     pub(super) fn try_lower_btree_method(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
         if values.is_empty() {
             return Ok(None);
@@ -4945,109 +5057,7 @@ impl<'a> Lower<'a> {
                     return Ok(Some(V::Scalar(len)));
                 }
                 "retain" if values.len() == 2 && ret_ty == Tys::UNIT => {
-                    if let Some(opt_def) = self.world.prelude_def("Option", true) {
-                        let map_lay = self.lay(inner_ty)?;
-                        let new_slot = self.slot(map_lay.size.max(1), map_lay.align.max(1))?;
-                        let zero8 = self.b.iconst(Type::I8, 0);
-                        let zero64 = self.b.iconst(Type::I64, 0);
-                        let one64 = self.b.iconst(Type::I64, 1);
-                        let null_p = self.b.iconst(Type::Ptr, 0);
-                        let msz = self.b.iconst(Type::I64, map_lay.size.max(1) as u128);
-                        self.b.memset(new_slot, zero8, msz);
-                        self.b.store(MemFlags::aligned(8), null_p, new_slot, bt.root_node_off as i32);
-                        self.btree_store_opt_tag(new_slot, bt.root_tag, false);
-                        self.b.store(MemFlags::aligned(8), zero64, new_slot, bt.root_height_off as i32);
-                        self.b.store(MemFlags::aligned(8), zero64, new_slot, bt.length_off as i32);
-
-                        let f_ty = values[1].1;
-                        let f_place = self.spill(values[1].0, f_ty)?;
-                        let old_len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
-                        let has_elems = self.b.icmp(IntCC::Ne, old_len, zero64);
-                        let work_bb = self.b.create_block();
-                        let loop_hdr = self.b.create_block();
-                        let loop_body = self.b.create_block();
-                        let keep_bb = self.b.create_block();
-                        let drop_bb = self.b.create_block();
-                        let step_bb = self.b.create_block();
-                        let swap_bb = self.b.create_block();
-                        let done_bb = self.b.create_block();
-                        self.b.brif(has_elems, work_bb, &[], done_bb, &[]);
-
-                        self.b.switch_to_block(work_bb);
-                        let old_root = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, bt.root_node_off as i32);
-                        let old_height = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.root_height_off as i32);
-                        let first_leaf = self.btree_first_leaf(old_root, old_height, &bt);
-                        let node_var = self.b.declare_var(Type::Ptr);
-                        let idx_var = self.b.declare_var(Type::I64);
-                        let rem_var = self.b.declare_var(Type::I64);
-                        self.b.def_var(node_var, first_leaf);
-                        self.b.def_var(idx_var, zero64);
-                        self.b.def_var(rem_var, old_len);
-                        self.b.jump(loop_hdr, &[]);
-
-                        self.b.switch_to_block(loop_hdr);
-                        let rem = self.b.use_var(rem_var);
-                        let more = self.b.icmp(IntCC::Ne, rem, zero64);
-                        self.b.brif(more, loop_body, &[], swap_bb, &[]);
-
-                        self.b.switch_to_block(loop_body);
-                        let (kp, vp) = self.btree_advance_front(node_var, idx_var, &bt);
-                        let k_ref_ty = self.world.tys.reference(bt.k_ty, false);
-                        let v_ref_ty = self.world.tys.reference(bt.v_ty, true);
-                        let call_args = [(V::Scalar(kp), k_ref_ty), (V::Scalar(vp), v_ref_ty)];
-                        let keep_v = if self.world.tys.kind(f_ty) == K::Closure {
-                            self.call_closure_place_with_pad(f_place, f_ty, &call_args, None, expr)?
-                        } else {
-                            let fv = self.read(f_place, f_ty)?;
-                            self.call_callable_val(fv, f_ty, &call_args, Tys::BOOL, expr)?
-                        };
-                        if !self.dead() {
-                            let keep = self.scalar(keep_v, Tys::BOOL)?;
-                            self.b.brif(keep, keep_bb, &[], drop_bb, &[]);
-                        }
-
-                        self.b.switch_to_block(keep_bb);
-                        let k_val = self.read(Place::Mem(kp, None), bt.k_ty)?;
-                        let v_val = self.read(Place::Mem(vp, None), bt.v_ty)?;
-                        let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
-                        let _ = self.emit_btree_insert(new_slot, &bt, k_val, v_val, opt_v_ty, expr)?;
-                        if !self.dead() {
-                            self.b.jump(step_bb, &[]);
-                        }
-
-                        self.b.switch_to_block(drop_bb);
-                        if self.needs_drop(bt.k_ty)? {
-                            let pad = self.cleanup_pad()?;
-                            self.drop_glue(kp, bt.k_ty, pad)?;
-                        }
-                        if !self.dead() && self.needs_drop(bt.v_ty)? {
-                            let pad = self.cleanup_pad()?;
-                            self.drop_glue(vp, bt.v_ty, pad)?;
-                        }
-                        if !self.dead() {
-                            self.b.jump(step_bb, &[]);
-                        }
-
-                        self.b.switch_to_block(step_bb);
-                        let nrem = self.b.binary(BinaryOp::Isub, rem, one64);
-                        self.b.def_var(rem_var, nrem);
-                        self.b.jump(loop_hdr, &[]);
-
-                        self.b.switch_to_block(swap_bb);
-                        let pad = self.cleanup_pad()?;
-                        let mut dstate = super::stdlib::DropState::new(pad);
-                        let _ = self.emit_btree_clear_opts(map_ptr, &bt, &mut dstate, false)?;
-                        self.b.memcpy(map_ptr, new_slot, msz);
-                        self.b.jump(done_bb, &[]);
-
-                        self.b.switch_to_block(done_bb);
-                        if self.needs_drop(f_ty)? {
-                            let fa = self.place_addr(f_place, f_ty, expr)?;
-                            let pad2 = self.cleanup_pad()?;
-                            self.drop_glue(fa, f_ty, pad2)?;
-                        }
-                        return Ok(Some(V::Zst));
-                    }
+                    return self.emit_btree_retain(map_ptr, inner_ty, &bt, values[1], false, expr);
                 }
                 "is_empty" if values.len() == 1 && ret_ty == Tys::BOOL => {
                     let len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
@@ -5470,7 +5480,7 @@ impl<'a> Lower<'a> {
             }
         }
 
-        if let Some((map_off, _, bt)) = self.btree_set_layout(inner_ty)? {
+        if let Some((map_off, map_ty, bt)) = self.btree_set_layout(inner_ty)? {
             let recv_base = self.scalar(values[0].0, recv_ty)?;
             let map_ptr = self.ptr_add(recv_base, map_off);
             match name.as_str() {
@@ -5778,122 +5788,8 @@ impl<'a> Lower<'a> {
                 "iter" | "into_iter" if values.len() == 1 => {
                     return self.emit_btree_iter_init(map_ptr, &bt, ret_ty, expr);
                 }
-                "retain"
-                    if values.len() == 2
-                        && ret_ty == Tys::UNIT
-                        && matches!(self.world.tys.kind(values[1].1), K::Closure | K::FnDef | K::FnPtr)
-                        && self.alloc_import("__rust_alloc").is_some()
-                        && self.alloc_import("__rust_dealloc").is_some()
-                        && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
-                        && self.is_copy_for_memcpy(bt.k_ty)? =>
-                {
-                    let len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
-                    let zero = self.b.iconst(Type::I64, 0);
-                    let one = self.b.iconst(Type::I64, 1);
-                    let has_any = self.b.icmp(IntCC::Ugt, len, zero);
-                    let run_bb = self.b.create_block();
-                    let done_bb = self.b.create_block();
-                    self.b.brif(has_any, run_bb, &[], done_bb, &[]);
-                    self.b.switch_to_block(run_bb);
-                    let alloc_fn = self.alloc_import("__rust_alloc").expect("checked");
-                    let dealloc_fn = self.alloc_import("__rust_dealloc").expect("checked");
-                    let ksz = self.b.iconst(Type::I64, bt.k_size.max(1) as u128);
-                    let kal = self.b.iconst(Type::I64, bt.k_align.max(1) as u128);
-                    let buf_bytes = self.b.binary(BinaryOp::Imul, len, ksz);
-                    let buf = self.b.call(alloc_fn, &[buf_bytes, kal], &[Type::Ptr])[0];
-                    let cnt_v = self.b.declare_var(Type::I64);
-                    self.b.def_var(cnt_v, zero);
-                    let root = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, bt.root_node_off as i32);
-                    let height = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.root_height_off as i32);
-                    let cur_leaf = self.b.declare_var(Type::Ptr);
-                    let cur_idx = self.b.declare_var(Type::I64);
-                    let rem_v = self.b.declare_var(Type::I64);
-                    let fl = self.btree_first_leaf(root, height, &bt);
-                    self.b.def_var(cur_leaf, fl);
-                    self.b.def_var(cur_idx, zero);
-                    self.b.def_var(rem_v, len);
-                    let cb_place = self.spill(values[1].0, values[1].1)?;
-                    let k_ref_ty = self.world.tys.reference(bt.k_ty, false);
-                    let collect_hdr = self.b.create_block();
-                    let collect_step = self.b.create_block();
-                    let collect_keep = self.b.create_block();
-                    let collect_adv = self.b.create_block();
-                    let rebuild_bb = self.b.create_block();
-                    let rebuild_hdr = self.b.create_block();
-                    let rebuild_body = self.b.create_block();
-                    let cleanup_bb = self.b.create_block();
-                    self.b.jump(collect_hdr, &[]);
-                    self.b.switch_to_block(collect_hdr);
-                    let rem = self.b.use_var(rem_v);
-                    let more_elems = self.b.icmp(IntCC::Ugt, rem, zero);
-                    self.b.brif(more_elems, collect_step, &[], rebuild_bb, &[]);
-                    self.b.switch_to_block(collect_step);
-                    let (kp, _) = self.btree_advance_front(cur_leaf, cur_idx, &bt);
-                    let kept_v = if self.world.tys.kind(values[1].1) == K::Closure {
-                        self.call_closure_place(cb_place, values[1].1, &[(V::Scalar(kp), k_ref_ty)], expr)?
-                    } else {
-                        let fv = self.read(cb_place, values[1].1)?;
-                        self.call_callable_val(fv, values[1].1, &[(V::Scalar(kp), k_ref_ty)], Tys::BOOL, expr)?
-                    };
-                    if !self.dead() {
-                        let kb = self.scalar(kept_v, Tys::BOOL)?;
-                        self.b.brif(kb, collect_keep, &[], collect_adv, &[]);
-                    }
-                    self.b.switch_to_block(collect_keep);
-                    let c = self.b.use_var(cnt_v);
-                    if bt.k_size > 0 {
-                        let off = self.b.binary(BinaryOp::Imul, c, ksz);
-                        let off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, off);
-                        let dst = self.b.binary(BinaryOp::Iadd, buf, off_p);
-                        self.b.memcpy(dst, kp, ksz);
-                    }
-                    let next_c = self.b.binary(BinaryOp::Iadd, c, one);
-                    self.b.def_var(cnt_v, next_c);
-                    self.b.jump(collect_adv, &[]);
-                    self.b.switch_to_block(collect_adv);
-                    let next_rem = self.b.binary(BinaryOp::Isub, rem, one);
-                    self.b.def_var(rem_v, next_rem);
-                    self.b.jump(collect_hdr, &[]);
-                    self.b.switch_to_block(rebuild_bb);
-                    let pad = self.cleanup_pad()?;
-                    let mut state = super::stdlib::DropState::new(pad);
-                    if !self.emit_btree_clear(map_ptr, &bt, &mut state)? {
-                        return Ok(None);
-                    }
-                    let ri = self.b.declare_var(Type::I64);
-                    self.b.def_var(ri, zero);
-                    let total_keep = self.b.use_var(cnt_v);
-                    self.b.jump(rebuild_hdr, &[]);
-                    self.b.switch_to_block(rebuild_hdr);
-                    let i = self.b.use_var(ri);
-                    let more_k = self.b.icmp(IntCC::Ult, i, total_keep);
-                    self.b.brif(more_k, rebuild_body, &[], cleanup_bb, &[]);
-                    self.b.switch_to_block(rebuild_body);
-                    let src_off = self.b.binary(BinaryOp::Imul, i, ksz);
-                    let src_off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, src_off);
-                    let src = self.b.binary(BinaryOp::Iadd, buf, src_off_p);
-                    let kv = self.read(Place::Mem(src, None), bt.k_ty)?;
-                    let Some(opt_def) = self.world.prelude_def("Option", true) else {
-                        return Ok(None);
-                    };
-                    let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
-                    let Some(_) = self.emit_btree_insert(map_ptr, &bt, kv, V::Zst, opt_v_ty, expr)? else {
-                        return Ok(None);
-                    };
-                    let next_ri = self.b.binary(BinaryOp::Iadd, i, one);
-                    self.b.def_var(ri, next_ri);
-                    self.b.jump(rebuild_hdr, &[]);
-                    self.b.switch_to_block(cleanup_bb);
-                    self.b.call(dealloc_fn, &[buf, buf_bytes, kal], &[]);
-                    if self.needs_drop(values[1].1)? {
-                        let ca = self.place_addr(cb_place, values[1].1, expr)?;
-                        self.drop_glue(ca, values[1].1, pad)?;
-                    }
-                    if !self.dead() {
-                        self.b.jump(done_bb, &[]);
-                    }
-                    self.b.switch_to_block(done_bb);
-                    return Ok(Some(V::Zst));
+                "retain" if values.len() == 2 && ret_ty == Tys::UNIT => {
+                    return self.emit_btree_retain(map_ptr, map_ty, &bt, values[1], true, expr);
                 }
                 "extend" if values.len() == 2 && ret_ty == Tys::UNIT => {
                     if let Some(opt_def) = self.world.prelude_def("Option", true)

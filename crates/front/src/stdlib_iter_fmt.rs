@@ -7803,7 +7803,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn vec_collect_target(&mut self, ret_ty: Ty, item_ty: Ty) -> Option<(Ty, Option<CollectBranch>, bool)> {
+    fn vec_collect_target(&mut self, ret_ty: Ty, item_ty: Ty) -> Option<(Ty, Option<CollectBranch>, Ty)> {
         if self.world.tys.kind(ret_ty) != K::Adt {
             return None;
         }
@@ -7819,7 +7819,11 @@ impl<'a> Lower<'a> {
         }
         let boxed = self.world.lang_def("owned_box") == Some(self.world.tys.a(target));
         let vec_def = self.world.prelude_def("Vec", true)?;
-        let vec_ty = if boxed {
+        let shared = self
+            .rc_arc_layout(target)
+            .ok()?
+            .is_some_and(|ra| !ra.is_system && ra.slice_elem_ty.is_some());
+        let vec_ty = if boxed || shared {
             let slice = *self.world.tys.args_of(target).first()?;
             if self.world.tys.kind(slice) != K::Slice || !self.uses_global_allocator(target) {
                 return None;
@@ -7842,7 +7846,7 @@ impl<'a> Lower<'a> {
             Some(_) => self.world.tys.adt(adt, &[elem_ty]),
             None => elem_ty,
         };
-        (item_ty == expected).then_some((vec_ty, branch, boxed))
+        (item_ty == expected).then_some((vec_ty, branch, target))
     }
 
     fn collect_failure(&mut self, src: Place, ty: Ty, branch: CollectBranch, dst: Ty, expr: u32) -> R<V> {
@@ -12873,7 +12877,7 @@ impl<'a> Lower<'a> {
             && let Some(opt_def) = self.world.prelude_def("Option", true)
             && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
             && let Some(item_ty) = self.iter_item_ty(recv_ty)?
-            && let Some((vec_ty, branch, boxed)) = self.vec_collect_target(ret_ty, item_ty)
+            && let Some((vec_ty, branch, target)) = self.vec_collect_target(ret_ty, item_ty)
             && let Some((ptr_off, cap_off, len_off, elem_ty)) = self.vec_field_offsets(vec_ty)?
         {
             let elem_lay = self.lay(elem_ty)?;
@@ -12988,11 +12992,14 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(done_bb);
             finish_iter(self)?;
             let vec = self.canonical_owned(vec_slot, vec_ty)?;
-            let vec = if boxed {
+            let vec = if target == vec_ty {
+                vec
+            } else if self.world.lang_def("owned_box") == Some(self.world.tys.a(target)) {
                 self.vec_into_boxed_slice(vec, vec_ty, expr)?
                     .ok_or(Error::Unsupported("collect boxed slice", expr))?
             } else {
-                vec
+                self.try_lower_rc_arc_from(vec, vec_ty, target, expr)?
+                    .ok_or(Error::Unsupported("collect shared slice", expr))?
             };
             let result = if let Some((branch, dest, join)) = short_circuit {
                 let success = self.construct(ret_ty, branch.success, &[vec])?;
@@ -15728,7 +15735,7 @@ impl<'a> Lower<'a> {
         Ok(None)
     }
 
-    fn emit_slice_reverse_range(&mut self, ptr: Value, start: Value, end: Value, elem_size: u64, elem_align: u32) -> R<()> {
+    pub(super) fn emit_slice_reverse_range(&mut self, ptr: Value, start: Value, end: Value, elem_size: u64, elem_align: u32) -> R<()> {
         let one = self.b.iconst(Type::I64, 1);
         let es = self.b.iconst(Type::I64, elem_size as u128);
         let tmp = self.slot(elem_size, elem_align.max(1))?;

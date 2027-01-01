@@ -2289,7 +2289,7 @@ impl<'a> Builder<'a> {
             }
             N::ExprCall => self.lower_call(expr, expr_ty),
             N::ExprMethod => self.lower_method(expr, expr_ty),
-            N::ExprClosure => self.lower_closure(expr, expr_ty),
+            N::ExprClosure | N::ExprAsync => self.lower_closure(expr, expr_ty),
             _ => NONE,
         }
     }
@@ -4681,12 +4681,17 @@ pub(crate) fn closure_move_from_shared(world: &World, src: Src<'_>, t: &Typeck, 
 pub(crate) fn closure_field_moves(world: &World, src: Src<'_>, t: &Typeck, body: u32) -> Vec<(u32, u32)> {
     let cache = CopyCache::new(world);
     let mut builder = Builder::new(world, src, None, t, &cache, t.def, Vec::new());
-    builder.lower_expr_value(body, None);
+    if src.kind(body) == N::Block {
+        builder.lower_block(body, true);
+    } else {
+        builder.lower_expr_value(body, None);
+    }
     let mut moves = Vec::new();
     for block in builder.blocks {
         for op in block.ops {
             if let Op::Move { place, .. } = op
-                && let [Proj::Field(index)] = place.slice()
+                && let [Proj::Field(index), rest @ ..] = place.slice()
+                && rest.iter().all(|p| matches!(p, Proj::Field(_)))
             {
                 moves.push((place.local, *index));
             }

@@ -3069,6 +3069,20 @@ fn lower_and_finish_impl(
         lazy_reached_consts.as_ref(),
     );
 
+    let mut body_statics = std::collections::BTreeSet::new();
+    for t in checked_map.iter().flatten() {
+        if world.def_params[t.def as usize] == 0 {
+            continue;
+        }
+        for res in &t.res {
+            if let Res::Def(d) = *res
+                && d < local_defs_end
+                && world.kind(d) == DefKind::Static
+            {
+                body_statics.insert(d);
+            }
+        }
+    }
     for def in 0..local_defs_end {
         if world.kind(def) != DefKind::Static
             || world.ext.def_src.contains_key(&def)
@@ -3083,7 +3097,7 @@ fn lower_and_finish_impl(
         let src = items.files[file as usize].src();
         let node = world.def_node[def as usize];
         let ty = world.def_ty[def as usize];
-        if node == NONE || ty.is_none() || ty == Tys::ERROR || !node_is_unrestricted_pub(&src, node) {
+        if node == NONE || ty.is_none() || ty == Tys::ERROR || (!body_statics.contains(&def) && !node_is_unrestricted_pub(&src, node)) {
             continue;
         }
         let (mut t, _) = Cx::new(&mut world, &items, def).into_parts();
