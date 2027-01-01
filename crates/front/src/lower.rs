@@ -4270,7 +4270,9 @@ impl<'a> Lower<'a> {
             let Some((pointee, overloaded)) = self.deref_target(ty) else {
                 return unsupported("deref of a type without Deref", expr);
             };
-            if overloaded != (adj.overloaded & (1 << step) != 0) {
+            let expected_overload = adj.overloaded & (1 << step) != 0;
+            let specialized_ref = expected_overload && self.world.tys.kind(ty).is_ref() && self.world.tys.has_param(self.t.ty(expr));
+            if overloaded != expected_overload && !specialized_ref {
                 return unsupported("deref kind changed after substitution", expr);
             }
             let value = if overloaded {

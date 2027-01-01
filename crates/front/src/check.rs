@@ -3537,8 +3537,7 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
-                let target_ref = self.world.tys.reference(inner_e, ke == K::RefMut);
-                self.adj_mut(node).coerce = Coerce::UnsizeDyn(target_ref);
+                self.adj_mut(node).coerce = Coerce::UnsizeDyn(expected_s);
                 return Ok(());
             }
             if ke.is_ptr() {
@@ -17964,6 +17963,9 @@ impl<'a> Cx<'a> {
                         self.adj_mut(inner).coerce = Coerce::RefToPtr;
                     } else {
                         self.rollback(snap);
+                        if self.kind_of(ti) == K::Dyn {
+                            return self.coerce(inner, fs, ts);
+                        }
                         let fi_s = self.shallow(fi);
                         if self.world.tys.kind(fi_s) == K::Array && self.unify(self.world.tys.inner(fi_s), ti) {
                             self.adj_mut(inner).coerce = Coerce::RefToPtr;

@@ -308,7 +308,13 @@ fn lookup_local_visited(
                         .find(|variant| world.def_name[*variant as usize] == name)
                 } else if world.ext.def_src.contains_key(&target) {
                     let text = world.syms.str(name).to_string();
-                    world.ext_child(target, &text, types)
+                    world.ext_child(target, &text, types).or_else(|| {
+                        if world.crate_root_of(target) == world.crate_root_of(visited[0]) {
+                            lookup_local_visited(world, items, target, name, types, depth + 1, visited)
+                        } else {
+                            None
+                        }
+                    })
                 } else {
                     lookup_local_visited(world, items, target, name, types, depth + 1, visited)
                 };
@@ -6181,7 +6187,8 @@ pub(crate) fn eval_with_field_values(
                 }
             }
             let receiver = const_receiver_for_path(world, items, file, module, self_ty, &src, path, &[], depth + 1)?;
-            let def = resolve_const_path_def_in_file(world, items, file, module, receiver, &src, path, false)?;
+            let def = block_struct(world, items, file, &src, path)
+                .or_else(|| resolve_const_path_def_in_file(world, items, file, module, receiver, &src, path, false))?;
             if matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn) {
                 let mut args = Vec::with_capacity(children.len() - 1);
                 for (index, &arg) in children[1..].iter().enumerate() {
@@ -6190,11 +6197,6 @@ pub(crate) fn eval_with_field_values(
                     } else {
                         eval_const_with_self(world, items, file, module, self_ty, arg, depth + 1)?
                     });
-                }
-                if !items.def_file.contains_key(&def)
-                    && let Some(val) = ext_wake_ctor(world, def, &args)
-                {
-                    return Some(val);
                 }
                 let mut budget = CTFE_STEPS_MAX;
                 if world.kind(def) == DefKind::AssocFn {
@@ -7457,6 +7459,11 @@ fn ctfe_call_fn(
     }
     *budget = budget.checked_sub(1)?;
     if let Some(value) = crate::program::eval_imported_const_fn(world, def, args) {
+        return Some(value);
+    }
+    if !items.def_file.contains_key(&def)
+        && let Some(value) = ext_wake_ctor(world, def, args)
+    {
         return Some(value);
     }
     if world.ext.def_src.contains_key(&def) && world.name(def) == "new" && matches!(args.len(), 4 | 8) {
@@ -10026,7 +10033,8 @@ fn ctfe_expr_with_output(
                 }
                 def
             } else {
-                resolve_const_path_def_in_file(world, items, file, module, receiver, &src, path, false)?
+                block_struct(world, items, file, &src, path)
+                    .or_else(|| resolve_const_path_def_in_file(world, items, file, module, receiver, &src, path, false))?
             };
             if world.kind(def) == DefKind::Variant {
                 let parent = world.def_parent[def as usize];
