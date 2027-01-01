@@ -980,79 +980,6 @@ fn item_after_attrs(kinds: &[T], mut i: usize, hi: usize) -> Option<usize> {
     Some(i)
 }
 
-fn expand_thread_local(source: &str, file: &File, lo: usize, hi: usize) -> Option<String> {
-    let mut out = String::new();
-    let mut i = lo;
-    let kinds = &file.tokens.kind;
-    let starts = &file.tokens.start;
-    let ends = &file.tokens.end;
-    let mut count = 0usize;
-    while i < hi {
-        i = item_after_attrs(kinds, i, hi)?;
-        if i >= hi {
-            break;
-        }
-        if kinds[i] == T::KwPub {
-            i += 1;
-            if i < hi && kinds[i] == T::OpenParen {
-                let c = matching_close(kinds, i, hi)?;
-                i = c + 1;
-            }
-        }
-        if i >= hi || kinds[i] != T::KwStatic {
-            return None;
-        }
-        i += 1;
-        if i >= hi || !kinds[i].is_ident_like() {
-            return None;
-        }
-        let name = &source[starts[i] as usize..ends[i] as usize];
-        i += 1;
-        if i >= hi || kinds[i] != T::Colon {
-            return None;
-        }
-        i += 1;
-        let ty_lo = i;
-        let mut depth = 0i32;
-        while i < hi && !(depth == 0 && kinds[i] == T::Eq) {
-            if kinds[i].is_open() {
-                depth += 1;
-            } else if kinds[i].is_close() {
-                depth -= 1;
-            }
-            i += 1;
-        }
-        if i >= hi || kinds[i] != T::Eq || i <= ty_lo {
-            return None;
-        }
-        let ty_str = &source[starts[ty_lo] as usize..ends[i - 1] as usize];
-        i += 1;
-        if i < hi && kinds[i] == T::KwConst && i + 1 < hi && kinds[i + 1] == T::OpenBrace {
-            i += 1;
-        }
-        let init_lo = i;
-        let mut depth = 0i32;
-        while i < hi && !(depth == 0 && kinds[i] == T::Semi) {
-            if kinds[i].is_open() {
-                depth += 1;
-            } else if kinds[i].is_close() {
-                depth -= 1;
-            }
-            i += 1;
-        }
-        if i <= init_lo {
-            return None;
-        }
-        let init_str = &source[starts[init_lo] as usize..ends[i - 1] as usize];
-        if i < hi && kinds[i] == T::Semi {
-            i += 1;
-        }
-        out.push_str(&format!("let {name} = __nr_tls(|| -> {ty_str} {{ {init_str} }});"));
-        count += 1;
-    }
-    if count > 0 { Some(out) } else { None }
-}
-
 fn expand_thread_local_item(source: &str, file: &File, lo: usize, hi: usize, span_start: usize) -> Option<String> {
     let mut out = String::new();
     let mut i = lo;
@@ -1182,7 +1109,7 @@ fn expand_one(
         "ready" if !inner.is_empty() => Some(format!(
             "(match ({inner}) {{ ::core::task::Poll::Ready(t) => t, ::core::task::Poll::Pending => return ::core::task::Poll::Pending }})"
         )),
-        "thread_local" if is_stmt => expand_thread_local(source, file, tok_start, tok_end),
+        "thread_local" if is_stmt => expand_thread_local_item(source, file, tok_start, tok_end, span_start),
         "bitflags" if is_stmt => expand_bitflags(source, file, tok_start, tok_end, cfg),
         "paste" => expand_paste(source, file, tok_start, tok_end, menv),
         "sol" if is_stmt => expand_sol_macro(source, file, tok_start, tok_end),

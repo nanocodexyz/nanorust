@@ -374,7 +374,11 @@ pub fn cold_fn_symbol(crate_name: &str, world: &World, def: u32, args: &[Ty]) ->
         && let Some(&hash) = world.def_hash.get(&def)
     {
         let _ = write!(out, "#{:016x}", hash as u64);
-    } else if world.def_parent[def as usize] != NONE && matches!(world.kind(world.def_parent[def as usize]), DefKind::Fn | DefKind::AssocFn)
+    } else if world.def_parent[def as usize] != NONE
+        && matches!(
+            world.kind(world.def_parent[def as usize]),
+            DefKind::Fn | DefKind::AssocFn | DefKind::Static | DefKind::Const
+        )
     {
         let _ = write!(out, "#{def}");
     }
@@ -2275,6 +2279,19 @@ impl<'a> Lower<'a> {
         Ok(V::Mem(addr))
     }
 
+    fn hold_call_arg(&mut self, node: u32, value: V, ty: Ty, held: &mut Vec<Value>) -> R<V> {
+        let value = if let Some(addr) = self.async_cx.as_ref().and_then(|cx| cx.extra_addrs.get(&node).copied())
+            && self.node_ty(node) == ty
+            && !matches!(value, V::Zst)
+        {
+            self.store(Place::Mem(addr, None), value, ty)?;
+            V::Mem(addr)
+        } else {
+            value
+        };
+        self.hold_arg(value, ty, held)
+    }
+
     fn hold_arg(&mut self, value: V, ty: Ty, held: &mut Vec<Value>) -> R<V> {
         if !self.needs_drop(ty)? {
             return Ok(value);
@@ -2823,13 +2840,16 @@ impl<'a> Lower<'a> {
         }
         let body = self.t.body;
         let value = if self.src.kind(body) == N::Block {
-            self.lower_block(body)?
+            let value = self.lower_block(body)?;
+            if self.dead() {
+                return Ok(());
+            }
+            let ty = self.node_ty(body);
+            self.apply_value_adj(body, value, ty)?
         } else {
             self.operand(body)?
         };
         if !self.dead() {
-            let ty = self.node_ty(body);
-            let value = self.apply_value_adj(body, value, ty)?;
             self.emit_return(value)?;
         }
         Ok(())
@@ -4039,7 +4059,9 @@ impl<'a> Lower<'a> {
                 let target_ty = self.sub(target_ty);
                 let tk = self.world.tys.kind(target_ty);
                 let (src_inner, dyn_ty) = if tk.is_ref() || tk.is_ptr() {
-                    (self.world.tys.inner(ty), self.world.tys.inner(target_ty))
+                    let source = self.world.tys.inner(ty);
+                    let target = self.world.tys.inner(target_ty);
+                    crate::layout::dyn_unsize_tail(self.world, source, target).unwrap_or((source, target))
                 } else if tk == K::Adt && self.world.tys.kind(ty) == K::Adt {
                     let path = self.world.path(self.world.tys.a(ty));
                     if path.ends_with("::Box")
@@ -4642,7 +4664,13 @@ impl<'a> Lower<'a> {
                     self.store(place, value, ty)?;
                     return Ok(place);
                 }
-                let value = if let Some(addr) = self.async_cx.as_ref().and_then(|a| a.borrowed_addrs.get(&expr).copied()) {
+                let value = if let Some(addr) = self.async_cx.as_ref().and_then(|a| {
+                    a.borrowed_addrs.get(&expr).copied().or_else(|| {
+                        (adj.coerce == Coerce::None && adj.autoref == 0 && adj.derefs == 0)
+                            .then(|| a.extra_addrs.get(&expr).copied())
+                            .flatten()
+                    })
+                }) {
                     self.store(Place::Mem(addr, None), value, ty)?;
                     V::Mem(addr)
                 } else {
@@ -7855,13 +7883,24 @@ impl<'a> Lower<'a> {
         Ok(V::Scalar(val_ptr))
     }
 
-    fn static_data(&mut self, def: u32, ty: Ty, expr: u32) -> R<nanorust_ir::DataId> {
+    pub(crate) fn static_data(&mut self, def: u32, ty: Ty, expr: u32) -> R<nanorust_ir::DataId> {
         if let Some(&id) = self.ctx.statics.get(&def) {
             return Ok(id);
         }
         let lay = self.lay(ty)?;
-        if self.world.foreign_defs.contains(&def) {
-            let Some(name) = self.world.extern_symbols.get(&def) else {
+        let exported = if let Some(&(record, row)) = self.world.ext.def_src.get(&def) {
+            let rec = self.world.ext.recs[record as usize];
+            let extra = rec.def_extra(row);
+            if extra != NONE {
+                Some(crate::program::exported_string(rec, extra)?.to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if self.world.foreign_defs.contains(&def) || exported.is_some() {
+            let Some(name) = exported.as_ref().or_else(|| self.world.extern_symbols.get(&def)) else {
                 return unsupported("missing foreign static symbol", expr);
             };
             let id = if let Some(id) = self.module.data_by_name(name) {
@@ -7906,8 +7945,7 @@ impl<'a> Lower<'a> {
                 target: SymbolRef::Func(init_abi.func),
                 addend: 0,
             }];
-            let path = self.world.path(def);
-            let name = format!("nanorust.front.static.{}.{def}", path.replace("::", "."));
+            let name = crate::program::static_symbol(self.world, &self.ctx.crate_name, def);
             let id = self.module.declare_data(Data {
                 name,
                 linkage: Linkage::Local,
@@ -7921,8 +7959,7 @@ impl<'a> Lower<'a> {
             self.ctx.statics.insert(def, id);
             return Ok(id);
         }
-        let path = self.world.path(def);
-        let name = format!("nanorust.front.static.{}.{def}", path.replace("::", "."));
+        let name = crate::program::static_symbol(self.world, &self.ctx.crate_name, def);
         let id = self.module.declare_data(Data {
             name,
             linkage: Linkage::Local,
@@ -8566,11 +8603,15 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(exit);
             return self.read(Place::Mem(out, None), ty);
         }
-        if self.world.tys.kind(ty) == K::Closure && !self.needs_drop(ty)? {
-            return self.read(Place::Mem(ptr, None), ty);
-        }
-        if self.world.tys.kind(ty) == K::Tuple {
-            let elems = self.world.tys.args_small(ty);
+        if matches!(self.world.tys.kind(ty), K::Tuple | K::Closure) {
+            let elems = if self.world.tys.kind(ty) == K::Closure {
+                let args = self.world.tys.args_small(ty);
+                let captures = self.world.closures[self.world.tys.a(ty) as usize].captures.clone();
+                let fields: Vec<_> = captures.iter().map(|cap| self.world.subst_ty(cap.ty, &args)).collect();
+                crate::ty::SmallTys::from_slice(&fields)
+            } else {
+                self.world.tys.args_small(ty)
+            };
             let lay = self.lay(ty)?;
             if lay.size == 0 {
                 return Ok(V::Zst);
@@ -9969,7 +10010,7 @@ impl<'a> Lower<'a> {
                     if self.dead() {
                         return Ok(V::Zst);
                     }
-                    let value = self.hold_arg(value, arg_ty, &mut held)?;
+                    let value = self.hold_call_arg(*arg, value, arg_ty, &mut held)?;
                     if let Some(v) = vheap.as_mut() {
                         v.push((value, arg_ty));
                     } else if vlen < vbuf.len() {
@@ -10061,7 +10102,7 @@ impl<'a> Lower<'a> {
                 }
                 if values.len() == 1 && self.is_clone_trait_method(def) && self.world.tys.kind(values[0].1).is_ref() {
                     let ptr = self.scalar(values[0].0, values[0].1)?;
-                    if self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array) {
+                    if self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array | K::Closure) {
                         return self.lower_clone_value(ptr, ty, def, expr);
                     }
                     if self.world.tys.inner(values[0].1) == ty
@@ -10181,7 +10222,7 @@ impl<'a> Lower<'a> {
             return Ok(V::Zst);
         }
         let mut held = Vec::new();
-        let callee_val = self.hold_arg(callee_val, callee_ty, &mut held)?;
+        let callee_val = self.hold_call_arg(callee, callee_val, callee_ty, &mut held)?;
         let mut values = Vec::new();
         for arg in arg_nodes {
             let arg_ty = self.adjusted_ty(*arg);
@@ -10190,7 +10231,7 @@ impl<'a> Lower<'a> {
             if self.dead() {
                 return Ok(V::Zst);
             }
-            let value = self.hold_arg(value, arg_ty, &mut held)?;
+            let value = self.hold_call_arg(*arg, value, arg_ty, &mut held)?;
             values.push((value, arg_ty));
         }
         self.release_held(&held);
@@ -10401,6 +10442,13 @@ impl<'a> Lower<'a> {
                             w_ty = w_inner;
                             w_inner = self.world.tys.inner(w_ty);
                         }
+                        if let Some((offset, _, elem, true)) = self.ref_guard_offsets(w_inner)? {
+                            let guard = self.scalar(w_val, w_ty)?;
+                            let ptr = self.ptr_add(guard, offset);
+                            w_ty = self.world.tys.reference(elem, true);
+                            w_val = self.read(Place::Mem(ptr, None), w_ty)?;
+                            w_inner = elem;
+                        }
                         if self.world.tys.kind(w_inner) == K::Dyn {
                             let dyn_id = self.world.tys.a(w_inner);
                             let Some((dyn_trait, _)) = self.world.dyn_principal_trait(dyn_id) else {
@@ -10436,7 +10484,8 @@ impl<'a> Lower<'a> {
                 }
             }
             6 => {
-                let elem_ty = self.adjusted_ty(args[0]);
+                let adjusted = self.adjusted_ty(args[0]);
+                let elem_ty = self.coerced_ty(args[0], adjusted);
                 let elem = self.operand(args[0])?;
                 if self.dead() {
                     return Ok(V::Zst);
@@ -12623,7 +12672,7 @@ impl<'a> Lower<'a> {
             if self.dead() {
                 return Ok(V::Zst);
             }
-            let value = self.hold_arg(value, arg_ty, &mut held)?;
+            let value = self.hold_call_arg(*arg, value, arg_ty, &mut held)?;
             values.push((value, arg_ty));
         }
         self.release_held(&held);
@@ -12764,7 +12813,7 @@ impl<'a> Lower<'a> {
         }
         if values.len() == 1 && self.is_clone_trait_method(def) && self.world.tys.kind(values[0].1).is_ref() {
             let ptr = self.scalar(values[0].0, values[0].1)?;
-            if self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array) {
+            if self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array | K::Closure) {
                 return self.lower_clone_value(ptr, ty, def, expr);
             }
             if self.world.tys.inner(values[0].1) == ty
@@ -13021,6 +13070,13 @@ impl<'a> Lower<'a> {
                 }
                 let ret_ty = *self.world.tys.args_of(callee_ty).last().expect("ret");
                 self.call_fn_ptr_values(ptr_val, callee_ty, arg_vals, ret_ty, closure)
+            }
+            K::Ref | K::RefMut if self.world.tys.kind(self.world.tys.inner(callee_ty)) == K::Dyn => {
+                let val = self.operand(closure)?;
+                let Some(ret) = self.callable_ret_ty(callee_ty, arg_vals.len()) else {
+                    return unsupported("borrowed callable signature", closure);
+                };
+                self.call_callable_val(val, callee_ty, arg_vals, ret, closure)
             }
             _ => unsupported("callable value kind", closure),
         }
@@ -15299,7 +15355,7 @@ impl<'a> Lower<'a> {
             if self.dead() {
                 return Ok(V::Zst);
             }
-            let value = self.hold_arg(value, callee_ty, &mut held)?;
+            let value = self.hold_call_arg(callee, value, callee_ty, &mut held)?;
             (self.spill(value, callee_ty)?, callee_ty)
         } else {
             self.adjusted_place(callee)?
@@ -15314,7 +15370,7 @@ impl<'a> Lower<'a> {
             if self.dead() {
                 return Ok(V::Zst);
             }
-            let value = self.hold_arg(value, arg_ty, &mut held)?;
+            let value = self.hold_call_arg(arg, value, arg_ty, &mut held)?;
             values.push((value, arg_ty));
         }
         self.release_held(&held);

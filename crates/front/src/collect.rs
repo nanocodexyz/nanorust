@@ -489,9 +489,14 @@ fn collect_body_items_nested(
     }
     let found: Vec<(u32, N, Option<String>, u32)> = {
         let src = items.files[file as usize].src();
-        let Some(body) = body_block(&src, fn_node) else {
-            return;
+        let body = if matches!(src.kind(fn_node), N::ItemConst | N::ItemStatic) {
+            src.children(fn_node)
+                .into_iter()
+                .find(|&child| src.kind(child).category() == nanorust_syntax::Category::Expr)
+        } else {
+            body_block(&src, fn_node)
         };
+        let Some(body) = body else { return };
         let body_first = src.ast.first_descendant(body) as usize;
         if !src.ast.kind[body_first..body as usize].iter().any(|&k| {
             matches!(
@@ -4257,7 +4262,11 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                 {
                     let init_name = src.ident(src.lo(call_ch[1]));
                     if let Some(sym) = world.syms.get(init_name)
-                        && let Some(&init_fn) = world.values_ns.get(&(cx.module, sym))
+                        && let Some(init_fn) = body_scope
+                            .iter()
+                            .rev()
+                            .find_map(|&(name, item, is_type)| (name == sym && !is_type && world.kind(item) == DefKind::Fn).then_some(item))
+                            .or_else(|| world.values_ns.get(&(cx.module, sym)).copied())
                     {
                         std::sync::Arc::make_mut(&mut world.tls_statics).insert(def, init_fn);
                     }
@@ -5202,6 +5211,24 @@ fn const_shorthand_callback(world: &mut World, items: &Items, module: u32, field
     Some(ConstVal::Struct(def, Vec::new()))
 }
 
+fn const_fn_pointer_cast(world: &mut World, items: &Items, file: u32, module: u32, target: u32, value: &ConstVal) -> Option<Ty> {
+    let ConstVal::Struct(def, fields) = value else { return None };
+    if !fields.is_empty() || !matches!(world.kind(*def), DefKind::Fn | DefKind::AssocFn) {
+        return None;
+    }
+    let cx = TyCx {
+        items,
+        module,
+        self_ty: CTFE_SELF_TY.with(|c| c.get()),
+        params: Vec::new(),
+        file,
+        body_scope: &[],
+        owner: NONE,
+    };
+    let ty = cx.lower_ty(world, target).ok()?;
+    (world.tys.kind(ty) == K::FnPtr && world.def_ty[*def as usize] == ty).then_some(ty)
+}
+
 fn float_from_bits(kind: K, value: ConstVal) -> Option<ConstVal> {
     let ConstVal::Int(bits) = value else { return None };
     match kind {
@@ -5447,6 +5474,9 @@ pub fn eval_const_with_self(
             }
             let val = eval_const_with_self(world, items, file, module, self_ty, children[0], depth + 1)?;
             let ty_node = children[1];
+            if const_fn_pointer_cast(world, items, file, module, ty_node, &val).is_some() {
+                return Some(val);
+            }
             let prim = if src.kind(ty_node) == N::TyPath {
                 let path = src.children(ty_node)[0];
                 let segs = segments(&src, path);
@@ -6572,7 +6602,7 @@ fn resolve_const_path_def(world: &mut World, items: &Items, module: u32, self_ty
     }
 }
 
-const CTFE_STEPS_MAX: u32 = 500_000;
+const CTFE_STEPS_MAX: u32 = 2_000_000;
 const CTFE_DEPTH_MAX: u32 = 64;
 const CTFE_AGGREGATE_REPEAT_MAX: usize = 4096;
 
@@ -7437,6 +7467,28 @@ fn ctfe_field_index(world: &World, def: u32, name: &str) -> Option<usize> {
     }
     let sym = world.syms.get(name)?;
     world.def_fields[def as usize].iter().position(|field| field.name == sym)
+}
+
+fn ctfe_static_field(world: &World, items: &Items, mut value: &ConstVal, name: &str) -> Option<(u32, usize)> {
+    while let ConstVal::Ref(inner) = value {
+        value = inner;
+    }
+    let ConstVal::StaticRef(def) = value else { return None };
+    let src = items.files[*items.def_file.get(def)? as usize].src();
+    let node = world.def_node[*def as usize];
+    if node == NONE
+        || (src.after_attrs(node)..src.hi(node))
+            .take_while(|&t| src.tok(t) != T::Colon)
+            .any(|t| src.tok(t) == T::KwMut)
+    {
+        return None;
+    }
+    let ConstVal::Struct(adt, _) = world.const_values.get(def)? else {
+        return None;
+    };
+    let sym = world.syms.get(name)?;
+    let index = world.def_fields[*adt as usize].iter().position(|field| field.name == sym)?;
+    Some((*def, index))
 }
 
 fn ctfe_field_slot<'a>(world: &World, value: &'a mut ConstVal, name: &str) -> Option<&'a mut ConstVal> {
@@ -8511,6 +8563,10 @@ fn ctfe_expr_with_output(
             }
             let val = ctfe_val(ctfe_expr(world, items, file, module, kids[0], env, depth + 1, budget)?)?;
             let ty_node = kids[1];
+            if let Some(ty) = const_fn_pointer_cast(world, items, file, module, ty_node, &val) {
+                output.clone_from(&ty);
+                return Some(CtfeCtrl::Val(val));
+            }
             let prim = if src.kind(ty_node) == N::TyPath {
                 let path = src.children(ty_node)[0];
                 let segs = segments(&src, path);
@@ -8776,6 +8832,35 @@ fn ctfe_expr_with_output(
             let kids = src.children(node);
             if kids.len() < 2 {
                 return None;
+            }
+            if src.kind(kids[0]) == N::ExprField
+                && let Some(root) = src.first_child(kids[0])
+                && src.kind(root) == N::ExprPath
+                && let Some(binding) = ctfe_lookup(env, src.ident(src.lo(root)))
+                && let Some((def, field)) = ctfe_static_field(world, items, &binding.value, src.ident(src.hi(kids[0]) - 1))
+            {
+                let index = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)?;
+                let index = usize::try_from(ctfe_as_int(world, &index)?).ok()?;
+                let ConstVal::Struct(adt, fields) = world.const_values.get(&def)? else {
+                    return None;
+                };
+                let mut array = fields.get(field)?;
+                let mut ty = world.def_fields[*adt as usize][field].ty;
+                while let ConstVal::Ref(inner) = array {
+                    array = inner;
+                    if !ty.is_none() && world.tys.kind(ty).is_ref() {
+                        ty = world.tys.inner(ty);
+                    }
+                }
+                if !ty.is_none() && matches!(world.tys.kind(ty), K::Array | K::Slice) {
+                    output.clone_from(&world.tys.inner(ty));
+                }
+                return match array {
+                    ConstVal::Array(values) => Some(CtfeCtrl::Val(values.get(index)?.clone())),
+                    ConstVal::Repeat(val, count) if index < *count => Some(CtfeCtrl::Val(val.as_ref().clone())),
+                    ConstVal::Bytes(bytes) => Some(CtfeCtrl::Val(ConstVal::Int(u128::from(*bytes.get(index)?)))),
+                    _ => None,
+                };
             }
             let mut base_ty = Ty::NONE;
             let mut base = ctfe_val(ctfe_expr_with_output(
@@ -9201,6 +9286,10 @@ fn ctfe_expr_with_output(
                 }
                 _ => {
                     let adt_def = match &recv {
+                        ConstVal::StaticRef(def) => {
+                            let ty = world.def_ty[*def as usize];
+                            (!ty.is_none() && world.tys.kind(ty) == K::Adt).then(|| world.tys.a(ty))
+                        }
                         ConstVal::Struct(d, _) => {
                             if world.kind(*d) == DefKind::Variant {
                                 Some(world.def_parent[*d as usize])

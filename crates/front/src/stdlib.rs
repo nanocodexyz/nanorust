@@ -534,6 +534,39 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn try_drop_std_adt(&mut self, addr: Value, ty: Ty, def: u32, state: &mut DropState) -> R<bool> {
+        if self.world.path_eq(def, "std::collections::hash::set::Drain")
+            && let Some(layout) = self.hash_map_iter_layout(ty)?
+        {
+            let item = self.hash_map_iter_item_ty(&layout);
+            let option = self
+                .world
+                .prelude_def("Option", true)
+                .ok_or(Error::Unsupported("drain item", NONE))?;
+            let option = self.world.tys.adt(option, &[item]);
+            let check = self.b.create_block();
+            let drain = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.jump(check, &[]);
+            self.b.switch_to_block(check);
+            let count = self.b.load(Type::I64, MemFlags::aligned(8), addr, layout.items_off as i32);
+            let zero = self.b.iconst(Type::I64, 0);
+            let more = self.b.icmp(IntCC::Ne, count, zero);
+            self.b.brif(more, drain, &[], done, &[]);
+            self.b.switch_to_block(drain);
+            let value = self
+                .emit_hashmap_raw_iter_next(addr, &layout, option, NONE)?
+                .ok_or(Error::Unsupported("drain next", NONE))?;
+            if self.needs_drop(item)? {
+                let place = self.spill(value, option)?;
+                let ptr = self.place_addr(place, option, NONE)?;
+                self.drop_glue_depth(ptr, option, state)?;
+            }
+            if !self.dead() {
+                self.b.jump(check, &[]);
+            }
+            self.b.switch_to_block(done);
+            return Ok(true);
+        }
         if self.world.path_eq(def, "std::backtrace::Inner") {
             return self.drop_backtrace_inner(addr, ty, state);
         }
@@ -4142,6 +4175,7 @@ impl<'a> Lower<'a> {
         let cell_ty = self.world.tys.arg(key_ty, 0);
         let callback = matches!(name, "with_borrow" | "with_borrow_mut");
         let shared = name == "with_borrow";
+        let callback = shared || name == "with_borrow_mut";
         let guard_path = if shared { "core::cell::Ref" } else { "core::cell::RefMut" };
         let Some(guard_def) = self.world.path_def(guard_path) else {
             return unsupported("thread-local borrow guard", expr);
@@ -10906,6 +10940,7 @@ impl<'a> Lower<'a> {
                     | "classify"
                     | "is_nan"
                     | "is_finite"
+                    | "is_normal"
                     | "is_infinite"
                     | "total_cmp"
                     | "trim"
@@ -10913,6 +10948,7 @@ impl<'a> Lower<'a> {
                     | "trim_end"
                     | "is_char_boundary"
                     | "repeat"
+                    | "once_with"
                     | "repeat_with"
                     | "checked_add"
                     | "checked_sub"
@@ -11419,6 +11455,7 @@ impl<'a> Lower<'a> {
                     | "checked_add_signed"
                     | "saturating_add_signed"
                     | "saturating_abs"
+                    | "saturating_add"
                     | "saturating_sub"
                     | "checked_pow"
                     | "trim_ascii"
@@ -12485,6 +12522,25 @@ impl<'a> Lower<'a> {
         let dst_ty = self.world.normalize_deep(dst_ty);
         if src_ty == dst_ty {
             return Ok(Some(val));
+        }
+        if self.world.tys.kind(src_ty) == K::Array
+            && self.owned_box_slice(dst_ty, self.world.tys.inner(src_ty))
+            && self.uses_global_allocator(dst_ty)
+        {
+            let lay = self.lay(src_ty)?;
+            let len = self.b.iconst(Type::I64, self.world.tys.b(src_ty) as u128);
+            if lay.size == 0 {
+                let dangling = self.b.iconst(Type::Ptr, u128::from(lay.align.max(1)));
+                return Ok(Some(V::Pair(dangling, len)));
+            }
+            let Some(alloc) = self.alloc_import("__rust_alloc") else {
+                return Ok(None);
+            };
+            let align = self.b.iconst(Type::I64, u128::from(lay.align.max(1)));
+            let size = self.b.iconst(Type::I64, u128::from(lay.size));
+            let ptr = self.b.call(alloc, &[size, align], &[Type::Ptr])[0];
+            self.store(Place::Mem(ptr, None), val, src_ty)?;
+            return Ok(Some(V::Pair(ptr, len)));
         }
         if let Some(v) = self.try_lower_w13_conversion(val, src_ty, dst_ty, expr)? {
             return Ok(Some(v));
@@ -18584,12 +18640,31 @@ impl<'a> Lower<'a> {
                 && let Some((gv_off, gb_off, guard_elem, is_mut)) = self.ref_guard_offsets(ret_ty)?
                 && self.world.normalize_deep(cell_elem) == self.world.normalize_deep(guard_elem)
                 && is_mut == (name == "borrow_mut")
-                && !self.is_truly_unsized(guard_elem)?
+                && (self.world.tys.kind(guard_elem) == K::Dyn || !self.is_truly_unsized(guard_elem)?)
             {
-                let cell_addr = self.scalar(values[0].0, recv_ty)?;
+                let (cell_addr, meta) = if self.world.tys.kind(guard_elem) == K::Dyn {
+                    let (ptr, vt) = self.pair(values[0].0, recv_ty)?;
+                    (ptr, Some(vt))
+                } else {
+                    (self.scalar(values[0].0, recv_ty)?, None)
+                };
                 let borrow = self.ptr_add(cell_addr, cb_off);
-                let value = self.ptr_add(cell_addr, cv_off);
+                let value = if let Some(vt) = meta {
+                    let align = self.b.load(Type::I64, MemFlags::aligned(8), vt, 16);
+                    let zero = self.b.iconst(Type::I64, 0);
+                    let mask = self.b.binary(BinaryOp::Isub, zero, align);
+                    let prefix = self.b.iconst(Type::I64, (cv_off - 1) as u128);
+                    let padded = self.b.binary(BinaryOp::Iadd, prefix, align);
+                    let offset = self.b.binary(BinaryOp::Band, padded, mask);
+                    let offset = self.b.cast(CastOp::Bitcast, Type::Ptr, offset);
+                    self.b.binary(BinaryOp::Iadd, cell_addr, offset)
+                } else {
+                    self.ptr_add(cell_addr, cv_off)
+                };
                 let slot = self.ref_cell_guard(borrow, value, (gv_off, gb_off, is_mut), ret_ty, expr)?;
+                if let Some(vt) = meta {
+                    self.b.store(MemFlags::aligned(8), vt, slot, (gv_off + 8) as i32);
+                }
                 return self.canonical_owned(slot, ret_ty).map(Some);
             }
         }
@@ -19853,12 +19928,13 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(self.b.binary(BinaryOp::Bor, low, del))));
             }
         }
-        if matches!(name.as_str(), "checked_add" | "add_assign")
+        if matches!(name.as_str(), "checked_add" | "add_assign" | "saturating_add")
             && values.len() == 2
             && let duration = values[1].1
             && self.world.tys.kind(duration) == K::Adt
             && self.world.path_eq(self.world.tys.a(duration), "core::time::Duration")
             && ((name == "checked_add" && recv_ty == duration && self.is_option_ty(ret_ty) && self.world.tys.args_of(ret_ty) == [duration])
+                || (name == "saturating_add" && recv_ty == duration && ret_ty == duration)
                 || (name == "add_assign" && rk == K::RefMut && self.world.tys.inner(recv_ty) == duration && ret_ty == Tys::UNIT))
             && let Some((secs, _)) = self.adt_field_by_name(duration, "secs")?
             && let Some((nanos, _)) = self.adt_field_by_name(duration, "nanos")?
@@ -19884,6 +19960,17 @@ impl<'a> Lower<'a> {
             let (seconds, overflow) = self.b.overflow(nanorust_ir::OverflowOp::Uadd, ls, rs);
             let (seconds, carry_overflow) = self.b.overflow(nanorust_ir::OverflowOp::Uadd, seconds, extra);
             let overflow = self.b.binary(BinaryOp::Bor, overflow, carry_overflow);
+            if name == "saturating_add" {
+                let max_secs = self.b.iconst(Type::I64, u64::MAX as u128);
+                let max_nanos = self.b.iconst(Type::I32, 999_999_999);
+                let seconds = self.b.select(overflow, max_secs, seconds);
+                let ns = self.b.select(overflow, max_nanos, ns);
+                let lay = self.lay(duration)?;
+                let ptr = self.slot(lay.size, lay.align)?;
+                self.b.store(MemFlags::aligned(8), seconds, ptr, secs as i32);
+                self.b.store(MemFlags::aligned(4), ns, ptr, nanos as i32);
+                return self.canonical_owned(ptr, duration).map(Some);
+            }
             if name == "add_assign" {
                 let ok = self.b.create_block();
                 let err = self.b.create_block();
@@ -24510,7 +24597,12 @@ impl<'a> Lower<'a> {
         };
         let bound_ty = self.world.normalize_deep(bound_ty);
         let base = self.scalar(range, range_ty)?;
-        let item_ptr = self.scalar(item, item_ty)?;
+        let mut item_ptr = self.scalar(item, item_ty)?;
+        let mut item_inner = item_inner;
+        while self.world.tys.kind(item_inner).is_ref() && item_inner != bound_ty && self.world.tys.kind(bound_ty).is_int() {
+            item_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), item_ptr, 0);
+            item_inner = self.world.tys.inner(item_inner);
+        }
         let mut verdict = self.b.iconst(Type::I8, 1);
         if matches!(shape, 0..=2) {
             let Some((start_off, _)) = self.adt_field_by_name(range_inner, "start")? else {

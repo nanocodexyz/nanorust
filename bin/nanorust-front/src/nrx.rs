@@ -295,6 +295,11 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         let name = world.name(def_u32);
         let hash = stable_def_hash(stable_crate_id, &path_buf, kind as u8, def_u32);
         *slot = b.def_with_krate(hash, &path_buf, name, kind, local_krate_str, schema::DEF_PUBLIC);
+        if world.kind(def_u32) == DefKind::Static
+            && let Some(module) = module
+        {
+            nanorust_front::program::export_static_symbol(&mut b, module, world, crate_name, def_u32, *slot);
+        }
     }
     let mut foreign_sorted: Vec<(u128, u16, u32, u32)> = Vec::with_capacity(foreign_needed.len());
     for def_u32 in foreign_needed {

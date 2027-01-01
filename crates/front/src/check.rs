@@ -783,6 +783,12 @@ impl<'a> Cx<'a> {
                 }
                 false
             }
+            K::Dyn => {
+                let predicates = self.world.dyn_preds_of(self.world.tys.a(ty)).expect("object predicates").to_vec();
+                predicates
+                    .into_iter()
+                    .any(|(_, _, args, term)| args.into_iter().chain(term).any(|t| self.occurs(root, t, depth + 1)))
+            }
             _ => false,
         }
     }
@@ -1742,27 +1748,13 @@ impl<'a> Cx<'a> {
                 if !self.world.match_ty(impl_self, self_ty, &mut binds) {
                     continue;
                 }
-                let count = self.world.def_params[imp as usize] as usize;
-                if binds.len() > count {
-                    continue;
-                }
-                for bind in &mut binds {
-                    if bind.is_none() {
-                        *bind = Tys::REGION;
-                    }
-                }
-                binds.resize(count, Tys::REGION);
-                if let Some(&item) = self.world.impl_items.get(&(imp, assoc_sym)) {
-                    let raw = self.world.def_ty[item as usize];
-                    if !raw.is_none() {
-                        let sub = self.world.tys.subst(raw, &binds);
-                        match unique {
-                            None => unique = Some(sub),
-                            Some(prev) if prev == sub => {}
-                            Some(_) => {
-                                ambiguous = true;
-                                break;
-                            }
+                if let Some(sub) = self.world.local_assoc_value(imp, assoc_sym, binds) {
+                    match unique {
+                        None => unique = Some(sub),
+                        Some(prev) if prev == sub => {}
+                        Some(_) => {
+                            ambiguous = true;
+                            break;
                         }
                     }
                 }
@@ -2030,6 +2022,18 @@ impl<'a> Cx<'a> {
                     }
                 }
                 rebuilt
+            }
+            K::Dyn => {
+                let mut predicates = self.world.dyn_preds_of(self.world.tys.a(ty)).expect("object predicates").to_vec();
+                let mut changed = false;
+                for (_, _, args, term) in &mut predicates {
+                    for arg in args.iter_mut().chain(term) {
+                        let resolved = self.resolve_vars_depth(*arg, depth + 1);
+                        changed |= resolved != *arg;
+                        arg.clone_from(&resolved);
+                    }
+                }
+                if changed { self.world.intern_dyn(predicates) } else { ty }
             }
             _ => ty,
         }
@@ -2728,6 +2732,18 @@ impl<'a> Cx<'a> {
             let expected = self.resolve_vars(expected);
             self.coerce_inner(node, actual, expected)?;
         }
+        for index in 0..self.deferred_bounds.len() {
+            let (def, args) = self.deferred_bounds[index];
+            if self.world.kind(def) == DefKind::Trait {
+                let receiver = self.resolve_vars(self.world.tys.arg(args, 0));
+                if !self.implemented(def, &[receiver], 0)? {
+                    return type_error(
+                        format!("{} does not implement {}", self.name(receiver), self.world.path(def)),
+                        self.t.body,
+                    );
+                }
+            }
+        }
         for index in 0..self.borrowed_vec_extends.len() {
             let (expr, elem, item) = self.borrowed_vec_extends[index];
             let elem = self.resolve_vars(elem);
@@ -3253,6 +3269,14 @@ impl<'a> Cx<'a> {
                 self.adj_mut(node).coerce = Coerce::Unsize;
                 return Ok(());
             }
+            if ia == K::Adt
+                && ie == K::Adt
+                && self.world.tys.has_dyn(inner_e)
+                && crate::layout::dyn_unsize_tail(self.world, inner_a, inner_e).is_some()
+            {
+                self.adj_mut(node).coerce = Coerce::UnsizeDyn(expected_s);
+                return Ok(());
+            }
             if ie == K::Dyn
                 && ia == K::Dyn
                 && let (Some((ta, args_a)), Some((te, args_e))) = (
@@ -3318,7 +3342,7 @@ impl<'a> Cx<'a> {
                         .iter()
                         .map(|&p| self.world.tys.subst(p, &cargs))
                         .collect();
-                    let cret = self.world.tys.subst(self.world.closures[cid].ret, &cargs);
+                    let cret = self.world.subst_ty(self.world.closures[cid].ret, &cargs);
                     let dyn_id = self.world.tys.a(inner_e);
                     if let Some((_, d_inputs, d_output)) = self.world.dyn_fn_sig(dyn_id) {
                         if cparams.len() == d_inputs.len() {
@@ -3441,7 +3465,7 @@ impl<'a> Cx<'a> {
                 .iter()
                 .map(|p| self.world.tys.subst(*p, &cargs))
                 .collect();
-            sig_parts.push(self.world.tys.subst(self.world.closures[id].ret, &cargs));
+            sig_parts.push(self.world.subst_ty(self.world.closures[id].ret, &cargs));
             let closure_sig = self.world.tys.fn_ptr(&sig_parts, 0);
             if self.unify(closure_sig, expected_s) {
                 self.adj_mut(node).coerce = Coerce::ClosureToFnPtr;
@@ -4524,7 +4548,7 @@ impl<'a> Cx<'a> {
                 let variant = self.resolve_ctor_path(path, expected, pat)?;
                 let fields = self.world.def_fields[variant as usize].clone();
                 let args = self.adt_args_of(expected);
-                let field_tys: Vec<Ty> = fields.iter().map(|field| self.world.tys.subst(field.ty, &args)).collect();
+                let field_tys: Vec<Ty> = fields.iter().map(|field| self.world.subst_ty(field.ty, &args)).collect();
                 let elems = &children[1..];
                 let rest = elems.iter().position(|elem| self.src.kind(*elem) == N::PatRest);
                 if (rest.is_none() && elems.len() != field_tys.len()) || elems.len() - rest.map_or(0, |_| 1) > field_tys.len() {
@@ -4568,7 +4592,7 @@ impl<'a> Cx<'a> {
                             if self.world.kind(variant) != DefKind::Variant && !self.field_visible(variant, index) {
                                 return type_error("private field in pattern", *field_pat);
                             }
-                            let ty = self.world.tys.subst(fields[index].ty, &args);
+                            let ty = self.world.subst_ty(fields[index].ty, &args);
                             self.set_res(*field_pat, Res::Field(index as u32));
                             let inner = shorthand[0];
                             self.check_pat(inner, ty, mode)?;
@@ -5240,6 +5264,12 @@ impl<'a> Cx<'a> {
                         }
                     }
                     self.world.subst_ty(aliased, &subst)
+                }
+                DefKind::Fn | DefKind::Const | DefKind::Static
+                    if prefix.len() == 1
+                        && let Some(kind) = K::from_prim_name(prefix_text) =>
+                {
+                    Tys::prim(kind)
                 }
                 _ => return unsupported("path through this item kind", path),
             },
@@ -5963,6 +5993,17 @@ impl<'a> Cx<'a> {
                 };
                 for (index, elem) in elems.iter().enumerate() {
                     let ty = self.check_expr(*elem, Expect::Has(elem_ty))?;
+                    if !constrained
+                        && index != 0
+                        && self.kind_of(elem_ty) == K::FnDef
+                        && self.shallow(ty) != self.shallow(elem_ty)
+                        && let Some(common) = self.lub_ref(elem_ty, ty)
+                    {
+                        for &prior in &elems[..index] {
+                            self.coerce(prior, self.t.ty(prior), common)?;
+                        }
+                        elem_ty = common;
+                    }
                     if !constrained && index != 0 && self.kind_of(ty).is_ref() && self.kind_of(elem_ty).is_ref() {
                         let current = self.shallow(elem_ty);
                         let next = self.shallow(ty);
@@ -6830,7 +6871,7 @@ impl<'a> Cx<'a> {
                                     .iter()
                                     .map(|p| self.world.tys.subst(*p, &cargs))
                                     .collect();
-                                let ret = self.world.tys.subst(self.world.closures[id].ret, &cargs);
+                                let ret = self.world.subst_ty(self.world.closures[id].ret, &cargs);
                                 (Some(inputs), Expect::Has(ret))
                             }
                             K::Dyn => {
@@ -9116,7 +9157,7 @@ impl<'a> Cx<'a> {
                             self.set_args(expr, args_tuple);
                             let mut inputs: Vec<Ty> = self.world.def_fields[def as usize].iter().map(|field| field.ty).collect();
                             for input in inputs.iter_mut() {
-                                *input = self.world.tys.subst(*input, &args);
+                                input.clone_from(&self.world.subst_ty(*input, &args));
                             }
                             inputs.push(self_ty);
                             Ok(self.world.tys.fn_ptr(&inputs, 1))
@@ -9142,7 +9183,7 @@ impl<'a> Cx<'a> {
                     self.set_args(expr, args_tuple);
                     let mut inputs: Vec<Ty> = self.world.def_fields[def as usize].iter().map(|field| field.ty).collect();
                     for input in inputs.iter_mut() {
-                        *input = self.world.tys.subst(*input, &args);
+                        input.clone_from(&self.world.subst_ty(*input, &args));
                     }
                     inputs.push(ty);
                     Ok(self.world.tys.fn_ptr(&inputs, 1))
@@ -9432,9 +9473,7 @@ impl<'a> Cx<'a> {
 
     fn argument_fn_bound(&mut self, def: u32, param: Ty, generic: &[Ty]) -> Option<(Vec<Ty>, Ty)> {
         if let Some((_, mut inputs, output)) = self.param_fn_bound(def, param) {
-            for input in &mut inputs {
-                *input = self.world.tys.subst(*input, generic);
-            }
+            inputs = inputs.into_iter().map(|input| self.world.subst_ty(input, generic)).collect();
             let out = if output == Tys::UNIT && self.world.ext.def_src.contains_key(&def) && !self.ext_fn_has_output_proj(def, param) {
                 if let Some((_, std_out)) = self.std_closure_fn_bound(def, generic) {
                     std_out
@@ -9442,7 +9481,7 @@ impl<'a> Cx<'a> {
                     self.infer_missing_fn_output(def, param, generic)
                 }
             } else {
-                self.world.tys.subst(output, generic)
+                self.world.subst_ty(output, generic)
             };
             Some((inputs, out))
         } else {
@@ -9520,7 +9559,7 @@ impl<'a> Cx<'a> {
                         let fargs = self.world.tys.args_small(s_inner);
                         let sig = self.world.ext_def_ty(fdef);
                         if !sig.is_none() && self.world.tys.kind(sig) == K::FnPtr {
-                            Some(self.world.tys.subst(sig, &fargs))
+                            Some(self.world.subst_ty(sig, &fargs))
                         } else {
                             None
                         }
@@ -9678,6 +9717,19 @@ impl<'a> Cx<'a> {
                         None
                     };
                     let projected_input = self.world.tys.has_alias(es) && self.projects_input(*output, inputs);
+                    if slice_expect
+                        && let [arg] = args
+                        && let [input] = inputs
+                        && self.src.kind(*arg) == N::ExprArray
+                        && self.world.tys.kind(*output) == K::Adt
+                        && self.world.tys.a(*output) == self.world.tys.a(es)
+                        && self.world.tys.args_of(*output).first() == Some(input)
+                    {
+                        let slice = self.shallow(self.world.tys.arg(es, 0));
+                        let len = self.src.children(*arg).len() as u32;
+                        let array = self.world.tys.array(self.world.tys.inner(slice), len);
+                        self.unify(*input, array);
+                    }
                     if (dyn_inner.is_none() || self.world.tys.has_dyn(*output)) && !slice_expect && !projected_input {
                         let snap = self.snapshot();
                         if !self.unify(*output, exp_ty) {
@@ -9884,7 +9936,7 @@ impl<'a> Cx<'a> {
                     .iter()
                     .map(|p| self.world.tys.subst(*p, &cargs))
                     .collect();
-                let output = self.world.tys.subst(self.world.closures[id as usize].ret, &cargs);
+                let output = self.world.subst_ty(self.world.closures[id as usize].ret, &cargs);
                 if self.world.closures[id as usize].kind == ClosureKind::FnMut {
                     self.mark_place_mut_capture(callee);
                 }
@@ -9920,7 +9972,7 @@ impl<'a> Cx<'a> {
                             .iter()
                             .map(|p| self.world.tys.subst(*p, &cargs))
                             .collect();
-                        let output = self.world.tys.subst(self.world.closures[id as usize].ret, &cargs);
+                        let output = self.world.subst_ty(self.world.closures[id as usize].ret, &cargs);
                         self.adj_mut(callee).derefs = derefs;
                         self.check_args(args, &inputs, expr)?;
                         self.set_res(expr, Res::Closure(id));
@@ -9980,7 +10032,7 @@ impl<'a> Cx<'a> {
                                         .iter()
                                         .map(|p| self.world.tys.subst(*p, &cargs))
                                         .collect();
-                                    let output = self.world.tys.subst(self.world.closures[id as usize].ret, &cargs);
+                                    let output = self.world.subst_ty(self.world.closures[id as usize].ret, &cargs);
                                     if overloaded {
                                         self.adj_mut(callee).overloaded |= 1 << derefs;
                                     }
@@ -10047,7 +10099,7 @@ impl<'a> Cx<'a> {
                                 .iter()
                                 .map(|p| self.world.tys.subst(*p, &cargs))
                                 .collect();
-                            let output = self.world.tys.subst(self.world.closures[id as usize].ret, &cargs);
+                            let output = self.world.subst_ty(self.world.closures[id as usize].ret, &cargs);
                             self.adj_mut(callee).overloaded |= ov_mask;
                             self.adj_mut(callee).derefs = derefs;
                             self.check_args(args, &inputs, expr)?;
@@ -10164,6 +10216,14 @@ impl<'a> Cx<'a> {
                     self.normalize(self.world.tys.inner(dst_norm))
                 } else {
                     dst_norm
+                };
+                let dst_inner = if self.world.tys.kind(dst_inner) == K::Adt
+                    && self.world.path_eq(self.world.tys.a(dst_inner), "core::cell::RefMut")
+                    && let Some(&target) = self.world.tys.args_of(dst_inner).last()
+                {
+                    target
+                } else {
+                    dst_inner
                 };
                 let use_io = if let Some(io_trait) = self.world.path_def("std::io::Write") {
                     let has_fmt = self
@@ -10458,19 +10518,46 @@ impl<'a> Cx<'a> {
             }
             let mut found = Vec::new();
             for &trait_def in all_traits.iter() {
-                if let Some(method) = self.world.trait_method(trait_def, &text)
-                    && self.implemented(trait_def, &[self_ty], 0)?
-                {
-                    found.push(method);
+                let Some(method) = self.world.trait_method(trait_def, &text) else {
+                    continue;
+                };
+                let deferred = !self.implemented(trait_def, &[self_ty], 0)?;
+                if !deferred || self.pending_assoc_impl(trait_def, self_ty)? {
+                    found.push((method, trait_def, deferred));
                 }
             }
             found.sort();
             found.dedup();
-            if found.len() == 1 {
-                return Ok(Some((found[0], Ty::NONE)));
+            if let [(method, trait_def, deferred)] = found.as_slice() {
+                if *deferred {
+                    let args = self.world.tys.tuple(&[self_ty]);
+                    self.deferred_bounds.push((*trait_def, args));
+                }
+                return Ok(Some((*method, Ty::NONE)));
             }
         }
         Ok(None)
+    }
+
+    fn pending_assoc_impl(&mut self, trait_def: u32, self_ty: Ty) -> R<bool> {
+        if self.world.tys.kind(self_ty) != K::Adt || !self.world.tys.has_infer(self_ty) || self.is_ext(trait_def) {
+            return Ok(false);
+        }
+        for &imp in &*self.world.trait_impls_for_owned(trait_def, self_ty) {
+            let Some(&pattern) = self.world.impl_self.get(&imp) else { continue };
+            if self.world.tys.kind(pattern) != K::Adt || self.world.tys.a(pattern) != self.world.tys.a(self_ty) {
+                continue;
+            }
+            let snapshot = self.snapshot();
+            let generic = self.fresh_args(imp)?;
+            let pattern = self.world.subst_ty(pattern, &generic);
+            let fits = self.unify(pattern, self_ty);
+            self.rollback(snapshot);
+            if fits {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn method_args(&mut self, method: u32, impl_self: Ty, prefix: &Option<Vec<Ty>>, s: Ty) -> R<Option<Vec<Ty>>> {
@@ -11129,7 +11216,7 @@ impl<'a> Cx<'a> {
                     continue;
                 }
                 let fargs = self.world.tys.args_small(function);
-                let sig = self.world.tys.subst(sig, &fargs);
+                let sig = self.world.subst_ty(sig, &fargs);
                 let signature = self.world.tys.args_small(sig);
                 let Some((_, params)) = signature.split_last() else { continue };
                 let found = self.world.tys.tuple(params);
@@ -12075,20 +12162,41 @@ impl<'a> Cx<'a> {
                     }
                     if let Some(elem) = range_elem {
                         let resolved = self.resolve_vars(elem);
-                        if self.has_unresolved(resolved)
-                            && self.world.tys.kind(s) == K::Adt
-                            && let Some(&key) = self.world.tys.args_of(s).first()
-                            && !self.has_unresolved(key)
-                            && (matches!(self.world.name(self.world.tys.a(s)), "BTreeMap" | "BTreeSet")
-                                || self
-                                    .world
-                                    .bounds
-                                    .get(&method)
-                                    .is_some_and(|bounds| bounds.iter().any(|(_, tr, _)| self.world.path_eq(*tr, "core::borrow::Borrow"))))
+                        let key = if self.world.tys.kind(s) == K::Adt
+                            && matches!(self.world.name(self.world.tys.a(s)), "BTreeMap" | "BTreeSet")
                         {
-                            let snapshot = self.snapshot();
-                            if !self.unify(key, resolved) {
-                                self.rollback(snapshot);
+                            self.world.tys.args_of(s).first().copied()
+                        } else {
+                            self.world
+                                .bounds
+                                .get(&method)
+                                .and_then(|bounds| {
+                                    bounds.iter().find_map(|(key, tr, parts)| {
+                                        let [query] = parts.as_slice() else { return None };
+                                        (self.world.path_eq(*tr, "core::borrow::Borrow")
+                                            && bounds.iter().any(|(_, other, args)| {
+                                                args.as_slice() == [*query] && self.world.path_eq(*other, "core::ops::range::RangeBounds")
+                                            }))
+                                        .then_some(*key)
+                                    })
+                                })
+                                .map(|key| self.world.tys.subst(key, &generic))
+                                .or_else(|| {
+                                    (self.world.tys.kind(s) == K::Adt
+                                        && self.world.bounds.get(&method).is_some_and(|bounds| {
+                                            bounds.iter().any(|(_, tr, _)| self.world.path_eq(*tr, "core::borrow::Borrow"))
+                                        }))
+                                    .then(|| self.world.tys.args_of(s).first().copied())
+                                    .flatten()
+                                })
+                        };
+                        if self.has_unresolved(resolved)
+                            && let Some(key) = key
+                            && !self.has_unresolved(key)
+                        {
+                            let snap = self.snapshot();
+                            if !self.unify(resolved, key) {
+                                self.rollback(snap);
                             }
                         }
                         for &g in &generic {
@@ -12224,7 +12332,7 @@ impl<'a> Cx<'a> {
                         .iter()
                         .map(|p| self.world.tys.subst(*p, &cargs))
                         .collect();
-                    let output = self.world.tys.subst(self.world.closures[id as usize].ret, &cargs);
+                    let output = self.world.subst_ty(self.world.closures[id as usize].ret, &cargs);
                     let tuple_ty = self.world.tys.tuple(&inputs);
                     let arg_ty = self.check_expr(args[0], Expect::Has(tuple_ty))?;
                     self.coerce(args[0], arg_ty, tuple_ty)?;
@@ -12658,7 +12766,7 @@ impl<'a> Cx<'a> {
             let closure_ty = self.check_closure(arg, Some(param_tys), expect_ret)?;
             let id = self.world.tys.a(closure_ty) as usize;
             let cargs = self.world.tys.args_of(closure_ty).to_vec();
-            return Ok(self.world.tys.subst(self.world.closures[id].ret, &cargs));
+            return Ok(self.world.subst_ty(self.world.closures[id].ret, &cargs));
         }
         let ty = self.check_expr(arg, Expect::None)?;
         let s = self.shallow(ty);
@@ -12676,7 +12784,7 @@ impl<'a> Cx<'a> {
                     .iter()
                     .map(|p| self.world.tys.subst(*p, &cargs))
                     .collect();
-                let ret = self.world.tys.subst(self.world.closures[id].ret, &cargs);
+                let ret = self.world.subst_ty(self.world.closures[id].ret, &cargs);
                 if inputs.len() != param_tys.len() {
                     return type_error("callable parameter count", arg);
                 }
@@ -12775,8 +12883,13 @@ impl<'a> Cx<'a> {
                 }
                 unsupported("expected callable", arg)
             }
-            K::Adt => {
-                if let Some((_, inputs, ret)) = self.opaque_fn_bound(s_inner) {
+            K::Adt | K::Dyn => {
+                let sig = if self.world.tys.kind(s_inner) == K::Dyn {
+                    self.world.dyn_fn_sig(self.world.tys.a(s_inner))
+                } else {
+                    self.opaque_fn_bound(s_inner)
+                };
+                if let Some((_, inputs, ret)) = sig {
                     if inputs.len() != param_tys.len() {
                         return type_error("callable parameter count", arg);
                     }
@@ -12790,7 +12903,7 @@ impl<'a> Cx<'a> {
                     {
                         return self.mismatch(arg, exp, ret);
                     }
-                    if self.world.tys.kind(s).is_ref() {
+                    if self.world.tys.kind(s).is_ref() && self.world.tys.kind(s_inner) != K::Dyn {
                         self.adj_mut(arg).derefs = 1;
                     }
                     return Ok(ret);
@@ -15628,7 +15741,7 @@ impl<'a> Cx<'a> {
             let iter_def = self.world.lang_def("iterator");
             for _pass in 0..2 {
                 for (pred_self, trait_def, assoc_sym, eq_ty) in &local_projs {
-                    let s0 = self.world.tys.subst(*pred_self, generic);
+                    let s0 = self.world.subst_ty(*pred_self, generic);
                     let self_ty = self.resolve_vars(s0);
                     if self.world.tys.kind(self_ty).is_infer() {
                         continue;
@@ -15650,7 +15763,7 @@ impl<'a> Cx<'a> {
                         continue;
                     };
                     let norm = self.normalize(norm);
-                    let term_sub = self.world.tys.subst(*eq_ty, generic);
+                    let term_sub = self.world.subst_ty(*eq_ty, generic);
                     let snap = self.snapshot();
                     if !self.unify(norm, term_sub) {
                         self.rollback(snap);
@@ -15692,7 +15805,7 @@ impl<'a> Cx<'a> {
                 let sub_args: Vec<Ty> = pred_args
                     .iter()
                     .map(|a| {
-                        let s = self.world.tys.subst(*a, generic);
+                        let s = self.world.subst_ty(*a, generic);
                         self.zonk(s)
                     })
                     .collect();
@@ -15721,7 +15834,7 @@ impl<'a> Cx<'a> {
                     continue;
                 };
                 let norm = self.normalize(norm);
-                let term_sub = self.world.tys.subst(*term_ty, generic);
+                let term_sub = self.world.subst_ty(*term_ty, generic);
                 let snap = self.snapshot();
                 if !self.unify(norm, term_sub) {
                     self.rollback(snap);
@@ -15789,42 +15902,21 @@ impl<'a> Cx<'a> {
                 .collect();
             match name {
                 "Box" if !args.is_empty() => return self.iter_item_ty(args[0], depth + 1),
+                "OnceWith" if args.len() == 1 && self.world.path_eq(def, "core::iter::sources::once_with::OnceWith") => {
+                    return self.closure_or_fn_ret_ty(args[0]);
+                }
                 "RepeatWith" => {
                     if let Some(item) = self.repeat_with_item(s) {
                         return Some(item);
                     }
                 }
                 "Map" if args.len() >= 2 => {
-                    let f = self.shallow(args[1]);
-                    match self.world.tys.kind(f) {
-                        K::Closure => {
-                            let cid = self.world.tys.a(f) as usize;
-                            let cargs = self.world.tys.args_of(f).to_vec();
-                            return Some(self.world.tys.subst(self.world.closures[cid].ret, &cargs));
-                        }
-                        K::FnPtr => return self.world.tys.args_of(f).last().copied(),
-                        K::FnDef => {
-                            let fdef = self.world.tys.a(f);
-                            let fargs = self.world.tys.args_of(f).to_vec();
-                            let sig = self.world.ext_def_ty(fdef);
-                            if !sig.is_none() && self.world.tys.kind(sig) == K::FnPtr {
-                                let sub = self.world.tys.subst(sig, &fargs);
-                                return self.world.tys.args_of(sub).last().copied();
-                            }
-                        }
-                        _ => {}
+                    if let Some(ret) = self.closure_or_fn_ret_ty(args[1]) {
+                        return Some(ret);
                     }
                 }
                 "FilterMap" if args.len() >= 2 => {
-                    let f = self.shallow(args[1]);
-                    let ret = match self.world.tys.kind(f) {
-                        K::Closure => {
-                            let cid = self.world.tys.a(f) as usize;
-                            let cargs = self.world.tys.args_of(f).to_vec();
-                            Some(self.world.tys.subst(self.world.closures[cid].ret, &cargs))
-                        }
-                        _ => None,
-                    };
+                    let ret = self.closure_or_fn_ret_ty(args[1]);
                     if let Some(r) = ret {
                         let rs = self.shallow(r);
                         if self.world.tys.kind(rs) == K::Adt
@@ -15884,7 +15976,7 @@ impl<'a> Cx<'a> {
                         K::Closure => {
                             let cid = self.world.tys.a(f) as usize;
                             let cargs = self.world.tys.args_of(f).to_vec();
-                            Some(self.world.tys.subst(self.world.closures[cid].ret, &cargs))
+                            Some(self.world.subst_ty(self.world.closures[cid].ret, &cargs))
                         }
                         K::FnPtr => self.world.tys.args_of(f).last().copied(),
                         K::FnDef => {
@@ -15892,7 +15984,7 @@ impl<'a> Cx<'a> {
                             let fargs = self.world.tys.args_of(f).to_vec();
                             let sig = self.world.ext_def_ty(fdef);
                             if !sig.is_none() && self.world.tys.kind(sig) == K::FnPtr {
-                                let sub = self.world.tys.subst(sig, &fargs);
+                                let sub = self.world.subst_ty(sig, &fargs);
                                 self.world.tys.args_of(sub).last().copied()
                             } else {
                                 None
@@ -16186,7 +16278,7 @@ impl<'a> Cx<'a> {
             K::Closure => {
                 let cid = self.world.tys.a(s) as usize;
                 let cargs = self.world.tys.args_of(s).to_vec();
-                Some(self.world.tys.subst(self.world.closures[cid].ret, &cargs))
+                Some(self.world.subst_ty(self.world.closures[cid].ret, &cargs))
             }
             K::FnPtr => self.world.tys.args_of(s).last().copied(),
             K::FnDef => {
@@ -16194,12 +16286,13 @@ impl<'a> Cx<'a> {
                 let fargs = self.world.tys.args_of(s).to_vec();
                 let sig = self.world.ext_def_ty(fdef);
                 if !sig.is_none() && self.world.tys.kind(sig) == K::FnPtr {
-                    let sub = self.world.tys.subst(sig, &fargs);
+                    let sub = self.world.subst_ty(sig, &fargs);
                     self.world.tys.args_of(sub).last().copied()
                 } else {
                     None
                 }
             }
+            K::Dyn => self.world.dyn_fn_sig(self.world.tys.a(s)).map(|(_, _, out)| out),
             K::Param => self.param_fn_bound(self.t.def, s).map(|(_, _, out)| out),
             K::Adt => self.opaque_fn_bound(s).map(|(_, _, out)| out),
             _ => None,
@@ -16532,7 +16625,7 @@ impl<'a> Cx<'a> {
     fn check_field(&mut self, expr: u32) -> R<Ty> {
         let base = self.src.children(expr)[0];
         let name_token = self.src.hi(expr) - 1;
-        let name_text = self.src.text(name_token).to_string();
+        let name_text = self.src.ident(name_token).to_string();
         let base_ty = self.check_expr(base, Expect::None)?;
         let mut current = base_ty;
         let mut derefs = 0u8;
@@ -16590,7 +16683,7 @@ impl<'a> Cx<'a> {
                     };
                     let field_ty = self.world.def_fields[adt as usize][index].ty;
                     let args = self.world.tys.args_of(s).to_vec();
-                    let ty = self.world.tys.subst(field_ty, &args);
+                    let ty = self.world.subst_ty(field_ty, &args);
                     self.adj_mut(base).derefs = derefs;
                     self.set_res(expr, Res::Field(index as u32));
                     return Ok(ty);
@@ -16654,7 +16747,7 @@ impl<'a> Cx<'a> {
                     if !seen.insert(index) {
                         return type_error("duplicate field in struct literal", *init);
                     }
-                    let ty = self.world.tys.subst(fields[index].ty, &args);
+                    let ty = self.world.subst_ty(fields[index].ty, &args);
                     self.set_res(*init, Res::Field(index as u32));
                     let parts = self.src.children(*init);
                     let value = *parts.last().expect("field value");

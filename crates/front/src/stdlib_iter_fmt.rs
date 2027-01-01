@@ -616,6 +616,10 @@ impl<'a> Lower<'a> {
             f_ty = self.world.tys.inner(f_ty);
         }
         match self.world.tys.kind(f_ty) {
+            K::Dyn => {
+                let (_, params, output) = self.world.dyn_fn_sig(self.world.tys.a(f_ty))?;
+                (params.len() == arity).then_some(output)
+            }
             K::Closure => {
                 let id = self.world.tys.a(f_ty) as usize;
                 if self.world.closures[id].params.len() == arity {
@@ -728,7 +732,7 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn call_iter_fn(&mut self, mut addr: Value, mut ty: Ty, args: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<V> {
-        while self.world.tys.kind(ty).is_ref() {
+        while self.world.tys.kind(ty).is_ref() && self.world.tys.kind(self.world.tys.inner(ty)) != K::Dyn {
             addr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
             ty = self.world.tys.inner(ty);
         }
@@ -965,6 +969,9 @@ impl<'a> Lower<'a> {
         if !matches!(
             self.world.path_small(adt).as_str(),
             "core::str::iter::Chars"
+                | "core::iter::sources::once::Once"
+                | "core::option::IntoIter"
+                | "core::option::Item"
                 | "core::str::iter::CharIndices"
                 | "core::str::iter::Bytes"
                 | "core::iter::adapters::map::Map"
@@ -3150,6 +3157,9 @@ impl<'a> Lower<'a> {
         if let Some((_, elem_ty)) = self.repeat_element(ty)? {
             return Ok(Some(elem_ty));
         }
+        if let Some((_, _, function)) = self.once_with_field(ty)? {
+            return Ok(self.callable_ret_ty(function, 0));
+        }
         if let Some((_, _, item_ty)) = self.repeat_with_iter_offsets(ty)? {
             return Ok(Some(item_ty));
         }
@@ -3896,6 +3906,47 @@ impl<'a> Lower<'a> {
                     None => Ok(Some(V::Zst)),
                 };
             }
+        }
+        if let Some((off, option, function)) = self.once_with_field(iter_ty)?
+            && let Some(item) = self.callable_ret_ty(function, 0)
+            && self.world.tys.args_of(ret_ty) == [item]
+        {
+            let state = Place::Mem(self.ptr_add(iter_addr, off), None);
+            let present = self
+                .variant_test(state, option, some_v)?
+                .ok_or(Error::Unsupported("OnceWith state", expr))?;
+            let dest = self.dest(ret_ty)?;
+            let call = self.b.create_block();
+            let empty = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.brif(present, call, &[], empty, &[]);
+            self.b.switch_to_block(call);
+            let field = self.project_field_any(state, option, some_v, 0, expr)?;
+            let value = self.read(field, function)?;
+            let lay = self.lay(function)?;
+            let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+            self.store(Place::Mem(slot, None), value, function)?;
+            let none = self.construct(option, none_v, &[])?;
+            self.store(state, none, option)?;
+            let output = self.call_iter_fn(slot, function, &[], item, expr)?;
+            if !self.dead() {
+                let value = self.construct(ret_ty, some_v, &[output])?;
+                if let Some(dst) = dest {
+                    self.store(dst, value, ret_ty)?;
+                }
+                self.b.jump(done, &[]);
+            }
+            self.b.switch_to_block(empty);
+            let value = self.construct(ret_ty, none_v, &[])?;
+            if let Some(dst) = dest {
+                self.store(dst, value, ret_ty)?;
+            }
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(done);
+            return match dest {
+                Some(dst) => self.read(dst, ret_ty).map(Some),
+                None => Ok(Some(V::Zst)),
+            };
         }
         if let Some(o) = self.once_iter_offsets(iter_ty)? {
             let inner_addr = self.ptr_add(iter_addr, o.inner_off);
@@ -8192,6 +8243,15 @@ impl<'a> Lower<'a> {
         {
             return self.construct(ret_ty, NONE, &[values[0].0]).map(Some);
         }
+        if name == "once_with"
+            && values.len() == 1
+            && let Some((_, option, function)) = self.once_with_field(ret_ty)?
+            && function == values[0].1
+            && let Some(some) = self.adt_variant_by_name(self.world.tys.a(option), "Some")
+        {
+            let state = self.construct(option, some, &[values[0].0])?;
+            return self.construct(ret_ty, NONE, &[state]).map(Some);
+        }
         if name == "repeat_with"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
@@ -8995,6 +9055,21 @@ impl<'a> Lower<'a> {
         self.b.store(MemFlags::aligned(8), ptr, slot, ptr_off as i32);
         self.b.store(MemFlags::aligned(8), cap, slot, cap_off as i32);
         self.canonical_owned(slot, ret_ty).map(Some)
+    }
+
+    fn once_with_field(&mut self, ty: Ty) -> R<Option<(u64, Ty, Ty)>> {
+        if self.world.tys.kind(ty) != K::Adt || !self.world.path_eq(self.world.tys.a(ty), "core::iter::sources::once_with::OnceWith") {
+            return Ok(None);
+        }
+        let (lay, fields) = self.field_layout(ty, NONE)?;
+        let [option] = &*fields else { return Ok(None) };
+        if self.world.tys.kind(*option) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(*option)) {
+            return Ok(None);
+        }
+        let [function] = self.world.tys.args_of(*option) else {
+            return Ok(None);
+        };
+        Ok(Some((lay.offsets[0], *option, *function)))
     }
 
     fn repeat_with_iter_offsets(&mut self, ty: Ty) -> R<Option<(u64, Ty, Ty)>> {
@@ -18420,7 +18495,7 @@ impl<'a> Lower<'a> {
     }
 
     fn can_binary_search_cmp_ty(&mut self, ty: Ty) -> R<bool> {
-        if self.can_inline_cmp_ty(ty)? {
+        if self.can_inline_cmp_ty(ty)? || (self.world.tys.kind(ty) == K::Array && self.world.tys.inner(ty) == Tys::U8) {
             return Ok(true);
         }
         if self.world.tys.kind(ty) != K::Adt {

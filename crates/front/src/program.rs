@@ -2976,6 +2976,45 @@ fn lower_and_finish_impl(
         lazy_reached_consts.as_ref(),
     );
 
+    for def in 0..local_defs_end {
+        if world.kind(def) != DefKind::Static
+            || world.ext.def_src.contains_key(&def)
+            || world.foreign_defs.contains(&def)
+            || world.tls_statics.contains_key(&def)
+            || !world.const_values.contains_key(&def)
+            || lazy_reached_consts.as_ref().is_some_and(|reached| !reached.contains(&def))
+        {
+            continue;
+        }
+        let Some(&file) = items.def_file.get(&def) else { continue };
+        let src = items.files[file as usize].src();
+        let node = world.def_node[def as usize];
+        let ty = world.def_ty[def as usize];
+        if node == NONE || ty.is_none() || ty == Tys::ERROR || !node_is_unrestricted_pub(&src, node) {
+            continue;
+        }
+        let (mut t, _) = Cx::new(&mut world, &items, def).into_parts();
+        t.body = node;
+        t.ret = ty;
+        let data_abi = std::sync::Arc::new(FnAbi {
+            can_unwind: false,
+            func: FuncId::new(module.funcs.len()),
+            args: Vec::new(),
+            ret: Pass::Ignore,
+            sig: Signature::new(&[], &[]),
+            arg_casts: Vec::new(),
+            ret_cast: Vec::new(),
+        });
+        let mut lower = Lower::instance_with_scratch(&mut world, src, &t, &mut module, &mut ctx, data_abi, Vec::new(), &mut lower_scratch)
+            .with_items(&items);
+        let result = lower.static_data(def, ty, node);
+        lower_scratch = lower.into_scratch();
+        match result {
+            Ok(id) => module.datas[id].linkage = Linkage::Export,
+            Err(e) => refused.push((world.path(def), e)),
+        }
+    }
+
     if !decl_abi_errors.is_empty() {
         let mut retry_defs: Vec<u32> = decl_abi_errors.keys().copied().collect();
         retry_defs.sort_unstable();
@@ -7791,6 +7830,9 @@ fn emit_nrx_record_with_rlib_into(
             flags |= schema::DEF_TRACK_CALLER;
         }
         let row = builder.def(hash, segment, export_name, kind, krate, flags);
+        if !is_foreign && world.kind(def_u32) == DefKind::Static {
+            export_static_symbol(&mut builder, &program.module, world, crate_name, def_u32, row);
+        }
         if let Some(kernel) = world.kernel_defs.get(&def_u32) {
             builder.set(ExportSection::DefKernel, row, kernel.export_code() as u128);
         }
@@ -9215,7 +9257,7 @@ fn exported_list(rec: nanorust_export::Record<'_>, key: u32, width: usize) -> R<
     Ok(Some(range))
 }
 
-fn exported_string(rec: nanorust_export::Record<'_>, id: u32) -> R<&str> {
+pub(crate) fn exported_string(rec: nanorust_export::Record<'_>, id: u32) -> R<&str> {
     if id as usize >= rec.rows(ExportSection::StrEnd) {
         return Err(Error::Unsupported("exported crate metadata string", NONE));
     }
@@ -11502,14 +11544,16 @@ fn lazy_root_matches(world: &World, def: u32, roots: &[String]) -> bool {
     roots.iter().any(|r| r == &path || r == stripped || r == bare)
 }
 
-fn extract_unsize_dyn_pair(world: &World, src_ty: Ty, target_ty: Ty) -> Option<(Ty, Ty)> {
+fn extract_unsize_dyn_pair(world: &mut World, src_ty: Ty, target_ty: Ty) -> Option<(Ty, Ty)> {
     let tk = world.tys.kind(target_ty);
     if tk == K::Dyn {
         return Some((src_ty, target_ty));
     }
     if tk.is_ref() || tk.is_ptr() {
         if world.tys.kind(src_ty).is_ref() || world.tys.kind(src_ty).is_ptr() {
-            return Some((world.tys.inner(src_ty), world.tys.inner(target_ty)));
+            let source = world.tys.inner(src_ty);
+            let target = world.tys.inner(target_ty);
+            return crate::layout::dyn_unsize_tail(world, source, target).or(Some((source, target)));
         }
         return None;
     }
@@ -15171,6 +15215,21 @@ fn world_ty_head_key(world: &World, crate_name: &str, ty: Ty) -> Option<String> 
         }
         _ => None,
     }
+}
+
+pub fn export_static_symbol(builder: &mut ExportBuilder, module: &Module, world: &World, crate_name: &str, def: u32, row: u32) {
+    let symbol = static_symbol(world, crate_name, def);
+    if let Some(data) = module.data_by_name(&symbol)
+        && module.datas[data].linkage == Linkage::Export
+    {
+        let key = builder.str(&symbol);
+        builder.set(ExportSection::DefExtra, row, key as u128);
+    }
+}
+
+pub(crate) fn static_symbol(world: &World, crate_name: &str, def: u32) -> String {
+    let path = world_exported_path(world, crate_name, def);
+    format!("nanorust.front.static.{}.{def}", path.replace("::", "."))
 }
 
 fn world_exported_path(world: &World, crate_name: &str, def: u32) -> String {

@@ -38,6 +38,7 @@ pub(super) enum HashMapIterKind {
     MapValues,
     MapValuesMut,
     MapDrain,
+    SetDrain,
     MapIntoIter,
     SetIter,
     SetIntoIter,
@@ -8589,6 +8590,7 @@ impl<'a> Lower<'a> {
                 | "classify"
                 | "is_nan"
                 | "is_finite"
+                | "is_normal"
                 | "is_infinite"
                 | "min"
                 | "max"
@@ -8772,11 +8774,17 @@ impl<'a> Lower<'a> {
                 if values.len() == 1 && name == "is_nan" && ret_ty == Tys::BOOL {
                     return Ok(Some(V::Scalar(self.b.fcmp(FloatCC::Une, fv, fv))));
                 }
-                if values.len() == 1 && name == "is_finite" && ret_ty == Tys::BOOL {
+                if values.len() == 1 && matches!(name.as_str(), "is_finite" | "is_normal") && ret_ty == Tys::BOOL {
                     let bits = self.b.cast(CastOp::Bitcast, ir_i, fv);
                     let exp_m = self.b.iconst(ir_i, if is_f32 { 0x7f80_0000 } else { 0x7ff0_0000_0000_0000 });
                     let masked = self.b.binary(BinaryOp::Band, bits, exp_m);
-                    return Ok(Some(V::Scalar(self.b.icmp(IntCC::Ne, masked, exp_m))));
+                    let finite = self.b.icmp(IntCC::Ne, masked, exp_m);
+                    if name == "is_normal" {
+                        let zero = self.b.iconst(ir_i, 0);
+                        let nonzero = self.b.icmp(IntCC::Ne, masked, zero);
+                        return Ok(Some(V::Scalar(self.b.binary(BinaryOp::Band, finite, nonzero))));
+                    }
+                    return Ok(Some(V::Scalar(finite)));
                 }
                 if values.len() == 1 && name == "is_infinite" && ret_ty == Tys::BOOL {
                     let bits = self.b.cast(CastOp::Bitcast, ir_i, fv);
@@ -12593,6 +12601,7 @@ impl<'a> Lower<'a> {
             if let Some(hs) = self.hash_set_layout(inner_ty)? {
                 let map_ptr = self.scalar(values[0].0, recv_ty)?;
                 match name.as_str() {
+                    "drain" if values.len() == 1 => return self.emit_hash_drain(map_ptr, &hs, ret_ty),
                     "len" if values.len() == 1 && ret_ty == Tys::USIZE => {
                         let items = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, hs.items_off as i32);
                         return Ok(Some(V::Scalar(items)));
@@ -15029,12 +15038,28 @@ impl<'a> Lower<'a> {
             }
             "std::collections::hash::map::Drain" => (HashMapIterKind::MapDrain, ty, 0u64),
             "std::collections::hash::map::IntoIter" => (HashMapIterKind::MapIntoIter, ty, 0u64),
+            "std::collections::hash::set::Drain" => (HashMapIterKind::SetDrain, ty, 0u64),
             "std::collections::hash::set::Iter" => (HashMapIterKind::SetIter, ty, 0u64),
             "std::collections::hash::set::Drain" => (HashMapIterKind::SetDrain, ty, 0u64),
             "std::collections::hash::set::IntoIter" => (HashMapIterKind::SetIntoIter, ty, 0u64),
             _ => return Ok(None),
         };
         let (raw_iter_off, raw_iter_ty, alloc_off) = match kind {
+            HashMapIterKind::SetDrain => {
+                let Some((base, set)) = self.field_offset_by_name(map_iter_ty, "base")? else {
+                    return Ok(None);
+                };
+                let Some((map_off, map)) = self.field_offset_by_name(set, "iter")? else {
+                    return Ok(None);
+                };
+                let Some((drain_off, drain)) = self.field_offset_by_name(map, "inner")? else {
+                    return Ok(None);
+                };
+                let Some((iter_off, iter)) = self.field_offset_by_name(drain, "iter")? else {
+                    return Ok(None);
+                };
+                (base_off + base + map_off + drain_off + iter_off, iter, None)
+            }
             HashMapIterKind::SetIter => {
                 let Some((b_off, hb_set_iter_ty)) = self.field_offset_by_name(map_iter_ty, "base")? else {
                     return Ok(None);

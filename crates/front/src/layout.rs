@@ -349,6 +349,34 @@ pub fn ptr_scalar(non_null: bool) -> Scalar {
     }
 }
 
+pub(crate) fn dyn_unsize_tail(world: &mut World, mut source: Ty, mut target: Ty) -> Option<(Ty, Ty)> {
+    for _ in 0..16 {
+        if world.tys.kind(target) == K::Dyn {
+            return (!is_unsized(world, source, 0) && !world.tys.kind(source).is_infer()).then_some((source, target));
+        }
+        if world.tys.kind(source) != K::Adt || world.tys.kind(target) != K::Adt {
+            return None;
+        }
+        let def = world.tys.a(target);
+        if world.tys.a(source) != def || world.kind(def) != crate::world::DefKind::Struct {
+            return None;
+        }
+        if world.ext.def_src.contains_key(&def) && !world.load_adt(def) {
+            return None;
+        }
+        let fields = world.def_fields[def as usize].clone();
+        let (last, prefix) = fields.split_last()?;
+        let a = world.tys.args_small(source);
+        let b = world.tys.args_small(target);
+        if prefix.iter().any(|f| world.subst_ty(f.ty, &a) != world.subst_ty(f.ty, &b)) {
+            return None;
+        }
+        source = world.subst_ty(last.ty, &a);
+        target = world.subst_ty(last.ty, &b);
+    }
+    None
+}
+
 pub(crate) fn is_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
     if depth > 16 {
         return false;

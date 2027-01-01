@@ -7532,6 +7532,9 @@ fn emit_native_nrx_parts(
         let name = world.name(def_u32);
         let hash = nrx_stable_def_hash(stable_crate_id, &path_buf, kind as u8, def_u32);
         *slot = b.def_with_krate(hash, &path_buf, name, kind, local_krate_str, nrx_schema::DEF_PUBLIC);
+        if world.kind(def_u32) == FrontDefKind::Static {
+            nanorust_front::program::export_static_symbol(&mut b, module, world, crate_name, def_u32, *slot);
+        }
     }
     let mut foreign_sorted: Vec<(u128, String, u32)> = foreign_needed
         .into_iter()

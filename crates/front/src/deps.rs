@@ -4376,25 +4376,11 @@ impl World {
                 if impl_args.len() + 1 != args.len() || !impl_args.iter().zip(&args[1..]).all(|(a, b)| self.match_ty(*a, *b, &mut binds)) {
                     continue;
                 }
-                let count = self.def_params[imp as usize] as usize;
-                if binds.len() > count {
-                    continue;
-                }
-                for bind in &mut binds {
-                    if bind.is_none() {
-                        *bind = Tys::REGION;
-                    }
-                }
-                binds.resize(count, Tys::REGION);
-                if let Some(&item) = self.impl_items.get(&(imp, assoc_sym)) {
-                    let raw = self.def_ty[item as usize];
-                    if !raw.is_none() {
-                        let subst = self.tys.subst(raw, &binds);
-                        if self.tys.kind(impl_self) == K::Param {
-                            local_blanket = Some(subst);
-                        } else {
-                            local_specific = Some(subst);
-                        }
+                if let Some(subst) = self.local_assoc_value(imp, assoc_sym, binds) {
+                    if self.tys.kind(impl_self) == K::Param {
+                        local_blanket = Some(subst);
+                    } else {
+                        local_specific = Some(subst);
                     }
                 }
             }
@@ -5824,6 +5810,27 @@ impl World {
         let parts = self.tys.args_small(sig);
         let (&output, inputs) = parts.split_last()?;
         Some((self.tys.tuple(inputs), output))
+    }
+
+    pub(crate) fn local_assoc_value(&mut self, imp: u32, name: u32, mut binds: Vec<Ty>) -> Option<Ty> {
+        let item = *self.impl_items.get(&(imp, name))?;
+        let raw = self.def_ty[item as usize];
+        if raw.is_none() || binds.len() > self.def_params[imp as usize] as usize {
+            return None;
+        }
+        if !self.tys.has_param(raw) {
+            return Some(raw);
+        }
+        if self.tys.kind(raw) == K::Param
+            && let Some(&bound) = binds.get(self.tys.a(raw) as usize)
+            && !bound.is_none()
+        {
+            return Some(bound);
+        }
+        if !self.fill_local_impl_binds(imp, &mut binds) {
+            return None;
+        }
+        Some(self.subst_ty(raw, &binds))
     }
 
     fn fill_local_impl_binds(&mut self, imp: u32, binds: &mut Vec<Ty>) -> bool {
