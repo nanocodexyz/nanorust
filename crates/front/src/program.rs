@@ -548,7 +548,7 @@ fn hygienic_expansion(exp: nanorust_syntax::expand::Expansion, edition: nanorust
         contexts: &[],
     };
     let mut uses = Vec::new();
-    resolve::resolve(&input, &resolve::NoExterns, &mut uses);
+    resolve::resolve_expansion(&input, &mut uses);
     let mut shadowed = BTreeMap::new();
     for usage in &uses {
         let Res::Local(binding) = usage.res else { continue };
@@ -564,7 +564,7 @@ fn hygienic_expansion(exp: nanorust_syntax::expand::Expansion, edition: nanorust
         return text;
     }
     input.contexts = &exp.contexts;
-    resolve::resolve(&input, &resolve::NoExterns, &mut uses);
+    resolve::resolve_expansion(&input, &mut uses);
     let mut renames = BTreeMap::new();
     for usage in &uses {
         if let Some(&binding) = shadowed.get(&usage.token_lo)

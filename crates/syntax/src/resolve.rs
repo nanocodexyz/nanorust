@@ -225,12 +225,12 @@ fn primitive(name: &str) -> Option<&'static str> {
     }
 }
 
-struct FormatArgs {
+struct MacroArgs {
     entries: Vec<(u32, u32, u32)>,
     indices: Vec<usize>,
 }
 
-impl FormatArgs {
+impl MacroArgs {
     #[inline(always)]
     fn get(&self, token: u32) -> Option<&[usize]> {
         if self.entries.is_empty() {
@@ -248,7 +248,7 @@ struct Resolver<'a> {
     ast: &'a Ast,
     contexts: &'a [u32],
     subs: &'a [Ast],
-    format_args: &'a FormatArgs,
+    macro_args: &'a MacroArgs,
     externs: &'a dyn Externs,
     modules: Vec<Module<'a>>,
     def_paths: Vec<String>,
@@ -1315,7 +1315,12 @@ impl<'a> Resolver<'a> {
         match kind {
             N::PatMac | N::TyMac | N::MacArgs | N::Attr | N::InnerAttr | N::DocAttr => return,
             N::ExprMac | N::StmtMac => {
-                let Some(arguments) = self.format_args.get(self.ast.lo[node as usize]) else {
+                let lo = self.ast.lo[node as usize];
+                let hi = self.ast.hi[node as usize];
+                let Some(bang) = (lo..hi).find(|&i| self.tokens.kind[i as usize] == T::Bang) else {
+                    return;
+                };
+                let Some(arguments) = self.macro_args.get(bang) else {
                     return;
                 };
                 let saved = self.ast;
@@ -1509,7 +1514,7 @@ impl<'a> Resolver<'a> {
     }
 }
 
-fn format_arguments(input: &Input, subs: &mut Vec<Ast>, out: &mut FormatArgs) {
+fn macro_arguments(input: &Input, subs: &mut Vec<Ast>, out: &mut MacroArgs, expanded: bool) {
     let tokens = input.tokens;
     let kinds = &tokens.kind;
     let count = kinds.len();
@@ -1518,15 +1523,35 @@ fn format_arguments(input: &Input, subs: &mut Vec<Ast>, out: &mut FormatArgs) {
     }
     let text = |at: usize| &input.source[tokens.start[at] as usize..tokens.end[at] as usize];
     for bang in 1..count - 1 {
-        if kinds[bang] != T::Bang || kinds[bang - 1] != T::Ident || kinds[bang + 1] != T::OpenParen {
+        if kinds[bang] != T::Bang || kinds[bang - 1] != T::Ident || !kinds[bang + 1].is_open() {
             continue;
         }
         let at = bang - 1;
         let len = tokens.end[at] - tokens.start[at];
-        if len != 11 && len != 14 && len != 17 {
+        let format = matches!(len, 11 | 14 | 17) && FORMAT_MACROS.contains(&text(at));
+        if expanded && !format {
+            let start = subs.len();
+            let mut cursor = bang + 2;
+            while cursor < count - 1 && !kinds[cursor].is_close() {
+                let mut ast = Ast::default();
+                let Some(end) = fragment_end(tokens, input.source, input.edition, cursor, Fragment::Expr, &mut ast) else {
+                    break;
+                };
+                if end <= cursor || !(kinds[end].is_close() || matches!(kinds[end], T::Comma | T::Semi)) {
+                    break;
+                }
+                subs.push(ast);
+                if kinds[end].is_close() {
+                    break;
+                }
+                cursor = end + 1;
+            }
+            let first = out.indices.len() as u32;
+            out.indices.extend(start..subs.len());
+            out.entries.push((bang as u32, first, (subs.len() - start) as u32));
             continue;
         }
-        if !FORMAT_MACROS.contains(&text(at)) {
+        if !format {
             continue;
         }
         let mut depth = 0usize;
@@ -1561,20 +1586,28 @@ fn format_arguments(input: &Input, subs: &mut Vec<Ast>, out: &mut FormatArgs) {
             cursor += 1;
         }
         let entry_len = out.indices.len() as u32 - start_idx;
-        out.entries.push((at as u32, start_idx, entry_len));
+        out.entries.push((bang as u32, start_idx, entry_len));
     }
 }
 
 pub fn resolve(input: &Input, externs: &dyn Externs, out: &mut Vec<Resolution>) {
+    resolve_inner(input, externs, out, false);
+}
+
+pub fn resolve_expansion(input: &Input, out: &mut Vec<Resolution>) {
+    resolve_inner(input, &NoExterns, out, true);
+}
+
+fn resolve_inner(input: &Input, externs: &dyn Externs, out: &mut Vec<Resolution>, expanded: bool) {
     out.clear();
     let ast = input.ast;
     assert!(ast.error.is_none());
     let mut subs = Vec::new();
-    let mut format_args = FormatArgs {
+    let mut macro_args = MacroArgs {
         entries: Vec::new(),
         indices: Vec::new(),
     };
-    format_arguments(input, &mut subs, &mut format_args);
+    macro_arguments(input, &mut subs, &mut macro_args, expanded);
     let node_count = ast.kind.len();
     let mut reused_out = std::mem::take(out);
     let out_est = (node_count / 6).max(32);
@@ -1591,7 +1624,7 @@ pub fn resolve(input: &Input, externs: &dyn Externs, out: &mut Vec<Resolution>) 
         ast,
         contexts: input.contexts,
         subs: &subs,
-        format_args: &format_args,
+        macro_args: &macro_args,
         externs,
         modules: Vec::with_capacity((node_count / 64).max(8)),
         def_paths,

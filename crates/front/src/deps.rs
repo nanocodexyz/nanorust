@@ -6506,6 +6506,15 @@ impl World {
         self.ext.drop_memo[ty] = val;
     }
 
+    pub(crate) fn field_instance_ty(&mut self, raw: Ty, args: &[Ty]) -> Ty {
+        let ty = if args.is_empty() { raw } else { self.subst_ty(raw, args) };
+        if self.tys.flags_of(ty) & crate::ty::FLAG_ALIAS != 0 && !self.tys.has_param(ty) {
+            self.normalize_deep(ty)
+        } else {
+            ty
+        }
+    }
+
     pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
         thread_local! {
             static DROP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -6646,7 +6655,7 @@ impl World {
                         }
                         let mut any = false;
                         for field in fields {
-                            let field = self.subst_ty(field, &args);
+                            let field = self.field_instance_ty(field, &args);
                             if self.tys.has_param(field) {
                                 return None;
                             }

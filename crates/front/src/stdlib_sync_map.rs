@@ -19363,6 +19363,26 @@ impl<'a> Lower<'a> {
                     return Ok(Some(res));
                 }
             }
+            if name == "with_added_extension"
+                && self.world.tys.kind(ret_ty) == K::Adt
+                && self.world.path_eq(self.world.tys.a(ret_ty), "std::path::PathBuf")
+                && let Some(os_adt) = self.world.path_def("std::ffi::os_str::OsStr")
+                && let Some((copy, _)) = self.world.ext_methods(inner_ty, "to_path_buf", true).first().copied()
+                && let Some((append, _)) = self.world.ext_methods(ret_ty, "_add_extension", true).first().copied()
+                && let Some((p, l, drop_p)) = self.extract_as_bytes_arg(values[1], expr)?
+                && let Some(buf) = self.call_std_non_generic_fn(copy, &[values[0]], ret_ty, expr)?
+            {
+                let place = self.spill(buf, ret_ty)?;
+                let addr = self.place_addr(place, ret_ty, expr)?;
+                let buf_ref = self.world.tys.reference(ret_ty, true);
+                let os_ty = self.world.tys.adt(os_adt, &[]);
+                let os_ref = self.world.tys.reference(os_ty, false);
+                let args = [(V::Scalar(addr), buf_ref), (V::Pair(p, l), os_ref)];
+                self.call_std_non_generic_fn(append, &args, Tys::BOOL, expr)?
+                    .ok_or(Error::Unsupported("path extension append", expr))?;
+                self.drop_temp_arg(drop_p)?;
+                return self.canonical_owned(addr, ret_ty).map(Some);
+            }
             if matches!(name, "with_extension" | "with_file_name")
                 && let Some(os_adt) = self.world.path_def("std::ffi::os_str::OsStr")
                 && let Some((p, l, drop_p)) = self.extract_as_bytes_arg(values[1], expr)?

@@ -5043,6 +5043,12 @@ impl<'a> Lower<'a> {
         if let Some(bt) = self.btree_map_layout(inner_ty)? {
             let map_ptr = self.scalar(values[0].0, recv_ty)?;
             match name.as_str() {
+                "index" if values.len() == 2 && self.world.tys.kind(ret_ty) == K::Ref && self.world.tys.inner(ret_ty) == bt.v_ty => {
+                    let base = Place::Mem(map_ptr, None);
+                    if let Some(place) = self.try_lower_btree_index(base, inner_ty, values[1].0, values[1].1, bt.v_ty, expr)? {
+                        return self.place_addr(place, bt.v_ty, expr).map(|addr| Some(V::Scalar(addr)));
+                    }
+                }
                 "append"
                     if values.len() == 2 && ret_ty == Tys::UNIT && self.world.tys.kind(recv_ty) == K::RefMut && values[1].1 == recv_ty =>
                 {

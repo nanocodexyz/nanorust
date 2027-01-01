@@ -1280,7 +1280,7 @@ impl World {
                     fields.extend(self.def_fields[def as usize].iter().map(|f| f.ty));
                 }
                 for raw in fields {
-                    let fty = self.subst_ty(raw, &args);
+                    let fty = self.field_instance_ty(raw, &args);
                     if fty != ty && !self.tys.has_param(fty) && self.needs_drop_depth(fty, depth + 1)? {
                         return Ok(true);
                     }
@@ -3184,6 +3184,11 @@ impl<'a> Lower<'a> {
             if let Some(flag) = self.flags.get(local as usize).copied().flatten() {
                 self.set_flag(flag, 1);
                 self.moves.remove(&local);
+            } else if let Some(fields) = self.local_field_flags.get(&local).cloned() {
+                for (flag, key) in fields {
+                    self.set_flag(flag, 1);
+                    self.moves.remove(&key);
+                }
             }
             return Ok(());
         }
@@ -3321,7 +3326,7 @@ impl<'a> Lower<'a> {
         let mut rev = [0u32; 4];
         let mut count = 0usize;
         let mut cur = expr;
-        while self.src.kind(cur) == N::ExprField {
+        while self.src.kind(cur) == N::ExprField && self.captured_field(cur).is_none() {
             if count >= rev.len() {
                 return None;
             }
@@ -3343,11 +3348,12 @@ impl<'a> Lower<'a> {
             count += 1;
             cur = base;
         }
-        if count == 0 || self.src.kind(cur) != N::ExprPath {
+        if count == 0 {
             return None;
         }
-        let Res::Local(local) = self.t.res(cur) else {
-            return None;
+        let local = match (self.src.kind(cur), self.t.res(cur)) {
+            (N::ExprPath, Res::Local(local)) => local,
+            _ => self.captured_field(cur)?,
         };
         let mut path = FieldPath::default();
         for i in (0..count).rev() {
@@ -3920,42 +3926,46 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn declare_uninit_local(&mut self, local: u32, ty: Ty) -> R<()> {
+        let droppable = self.needs_drop(ty)?;
+        if droppable {
+            self.addr_taken.insert(local);
+        }
+        let place = self.new_local_place(local, ty)?;
+        if droppable && let Place::Mem(addr, _) = place {
+            if self.partial_locals.contains(&local) && self.can_split_ty(ty) {
+                let mut list = Vec::new();
+                self.register_partial_fields(local, addr, ty, FieldPath::default(), &mut list)?;
+                self.local_field_flags.insert(local, list);
+                self.mark_moved_local(local);
+            } else {
+                let flag = self.alloc_flag(0);
+                if (local as usize) >= self.flags.len() {
+                    self.flags.resize(local as usize + 1, None);
+                }
+                self.flags[local as usize] = Some(flag);
+                self.moves.insert(local, 1);
+                self.scopes.push_item(Owned::Local { addr, flag, ty, local });
+            }
+        }
+        if let Place::Var(var) = place {
+            let lay = self.lay(ty)?;
+            if let Repr::Scalar(scalar) = lay.repr {
+                let zero = self.zero(ir_scalar(scalar));
+                self.b.def_var(var, zero);
+            }
+        }
+        self.locals[local as usize] = place;
+        Ok(())
+    }
+
     fn declare_uninit(&mut self, pat: u32, ty: Ty) -> R<()> {
         match self.src.kind(pat) {
             N::PatIdent => {
                 let Res::Local(local) = self.t.res(pat) else {
                     return unsupported("uninitialized let", pat);
                 };
-                let droppable = self.needs_drop(ty)?;
-                if droppable {
-                    self.addr_taken.insert(local);
-                }
-                let place = self.new_local_place(local, ty)?;
-                if droppable && let Place::Mem(addr, _) = place {
-                    if self.partial_locals.contains(&local) && self.can_split_ty(ty) {
-                        let mut list = Vec::new();
-                        self.register_partial_fields(local, addr, ty, FieldPath::default(), &mut list)?;
-                        self.local_field_flags.insert(local, list);
-                        self.mark_moved_local(local);
-                    } else {
-                        let flag = self.alloc_flag(0);
-                        if (local as usize) >= self.flags.len() {
-                            self.flags.resize(local as usize + 1, None);
-                        }
-                        self.flags[local as usize] = Some(flag);
-                        self.moves.insert(local, 1);
-                        self.scopes.push_item(Owned::Local { addr, flag, ty, local });
-                    }
-                }
-                if let Place::Var(var) = place {
-                    let lay = self.lay(ty)?;
-                    if let Repr::Scalar(scalar) = lay.repr {
-                        let zero = self.zero(ir_scalar(scalar));
-                        self.b.def_var(var, zero);
-                    }
-                }
-                self.locals[local as usize] = place;
-                Ok(())
+                self.declare_uninit_local(local, ty)
             }
             N::PatWild => Ok(()),
             N::PatTuple => {
@@ -4330,6 +4340,29 @@ impl<'a> Lower<'a> {
             ty = pointee;
         }
         Ok((place, ty))
+    }
+
+    fn register_captured_field(&mut self, local: u32) {
+        let Some((root, index)) = self.t.capture_field(self.src, local) else {
+            return;
+        };
+        self.captured_fields.push(((root, index), local));
+        let mut suffixes = Vec::new();
+        for &(owner, path) in &self.partial_prefixes {
+            if owner == root && path.len > 0 && path.fields[0] == index {
+                let mut suffix = FieldPath {
+                    len: path.len - 1,
+                    ..FieldPath::default()
+                };
+                suffix.fields[..suffix.len as usize].copy_from_slice(&path.fields[1..path.len as usize]);
+                suffixes.push(suffix);
+            }
+        }
+        if !suffixes.is_empty() {
+            self.partial_locals.insert(local);
+            suffixes.sort_unstable_by_key(|path| (path.len, path.fields));
+            self.partial_prefixes.extend(suffixes.into_iter().map(|path| (local, path)));
+        }
     }
 
     fn captured_field(&self, expr: u32) -> Option<u32> {
@@ -4751,19 +4784,18 @@ impl<'a> Lower<'a> {
                     (def, std::sync::Arc::clone(&self.world.layouts[lay_id as usize]))
                 };
                 let n = self.world.def_fields[fields_def as usize].len();
-                let no_args = args.is_empty();
                 let fields = if n <= 8 {
                     let mut buf = [Ty::NONE; 8];
                     for i in 0..n {
                         let fty = self.world.def_fields[fields_def as usize][i].ty;
-                        buf[i] = if no_args { fty } else { self.world.subst_ty(fty, &args) };
+                        buf[i] = self.world.field_instance_ty(fty, &args);
                     }
                     crate::ty::SmallTys::Inline(buf, n as u8)
                 } else {
                     let mut out = Vec::with_capacity(n);
                     for i in 0..n {
                         let fty = self.world.def_fields[fields_def as usize][i].ty;
-                        out.push(if no_args { fty } else { self.world.subst_ty(fty, &args) });
+                        out.push(self.world.field_instance_ty(fty, &args));
                     }
                     crate::ty::SmallTys::Heap(out)
                 };
@@ -5144,7 +5176,7 @@ impl<'a> Lower<'a> {
             },
             N::ExprField => {
                 if let Some(local) = self.captured_field(expr) {
-                    if self.needs_drop(ty)? && self.flags[local as usize].is_none() {
+                    if self.needs_drop(ty)? && self.flags[local as usize].is_none() && !self.local_field_flags.contains_key(&local) {
                         return unsupported("move out of a borrowed capture", expr);
                     }
                     let value = self.read(self.locals[local as usize], ty)?;
@@ -12318,18 +12350,22 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                if self.world.tys.kind(concrete_ty) == K::Adt
+                let file_reader = self.world.tys.kind(concrete_ty) == K::Adt
                     && self
                         .world
                         .path_eq(self.world.tys.a(concrete_ty), "alloc::io::buffered::bufreader::BufReader")
-                    && let Some(&inner) = self.world.tys.args_of(concrete_ty).first()
-                    && self.world.tys.kind(inner) == K::Adt
-                    && self.world.path_eq(self.world.tys.a(inner), "std::fs::File")
+                    && self.world.tys.args_of(concrete_ty).first().is_some_and(|&inner| {
+                        self.world.tys.kind(inner) == K::Adt && self.world.path_eq(self.world.tys.a(inner), "std::fs::File")
+                    })
                     && matches!(
                         self.world.path_small(trait_def).as_str(),
                         "alloc::io::read::Read" | "alloc::io::buf_read::BufRead"
-                    )
-                {
+                    );
+                let string_writer = self.world.tys.kind(concrete_ty) == K::Adt
+                    && self.world.path_eq(self.world.tys.a(concrete_ty), "alloc::string::String")
+                    && self.world.path_eq(trait_def, "core::fmt::Write")
+                    && matches!(self.world.name(*method_def), "write_str" | "write_char");
+                if file_reader || string_writer {
                     let args = self.world.tys.tuple(&margs);
                     if let Some(id) = self.try_lower_fn_item_to_fn_ptr_thunk(*method_def, &margs, args, node, true)? {
                         relocs.push(Reloc {
@@ -13394,9 +13430,7 @@ impl<'a> Lower<'a> {
                 };
                 let outer_ty = self.sub(self.t.locals[cap.local as usize].ty);
                 let outer_lay = self.lay(outer_ty)?;
-                if let Some(field) = self.t.capture_field(self.src, cap.local) {
-                    self.captured_fields.push((field, cap.local));
-                }
+                self.register_captured_field(cap.local);
                 match cap.mode {
                     CaptureMode::ByRef | CaptureMode::ByMutRef => {
                         let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), faddr, 0);
@@ -13986,9 +14020,7 @@ impl<'a> Lower<'a> {
                 if (lid as usize) >= self.t.locals.len() {
                     continue;
                 }
-                if let Some(field) = self.t.capture_field(self.src, lid) {
-                    self.captured_fields.push((field, lid));
-                }
+                self.register_captured_field(lid);
                 let (off, cap_ty) = frame.local_offs[pos];
                 let outer_ty = self.sub(self.t.locals[lid as usize].ty);
                 if cap_ty != outer_ty && self.world.tys.kind(cap_ty).is_ref() {
@@ -22507,7 +22539,7 @@ impl<'a> Lower<'a> {
         fargs: &[Ty],
         args_tuple: Ty,
         expr: u32,
-        reader_method: bool,
+        iter_fmt_method: bool,
     ) -> R<Option<FuncId>> {
         if !self.world.ext.def_src.contains_key(&def) {
             return Ok(None);
@@ -22607,7 +22639,7 @@ impl<'a> Lower<'a> {
                 }
             }
             let built_ok = if ok_params && !self.std_call_blocked_by_missing_alloc(def) {
-                let lowered = if reader_method {
+                let lowered = if iter_fmt_method {
                     self.try_lower_iter_fmt_method(def, &vals, ret_ty, expr).ok().flatten()
                 } else {
                     match self.try_lower_std_call_with_args(def, args_tuple, &vals, ret_ty, expr) {
@@ -24271,7 +24303,7 @@ impl<'a> Lower<'a> {
                         return Ok(None);
                     }
                     covered.insert(index);
-                    let fty = self.world.subst_ty(fields[index].ty, &args);
+                    let fty = self.world.field_instance_ty(fields[index].ty, &args);
                     let Some((m, w)) = self.pat_moves_or_drops_all(sub, fty, allow_nested_variant)? else {
                         return Ok(None);
                     };
@@ -24280,7 +24312,7 @@ impl<'a> Lower<'a> {
                 }
                 for (index, field) in fields.iter().enumerate() {
                     if !covered.contains(index) {
-                        let fty = self.world.subst_ty(field.ty, &args);
+                        let fty = self.world.field_instance_ty(field.ty, &args);
                         if self.needs_drop(fty)? {
                             any_wild = true;
                         }
@@ -25818,6 +25850,19 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn prepare_or_bindings(&mut self, first: u32) -> R<()> {
+        let mut bound = Vec::new();
+        self.collect_pat_locals(first, &mut bound);
+        for local in bound {
+            if !self.local_init.contains(local) {
+                let ty = self.sub(self.t.locals[local as usize].ty);
+                self.declare_uninit_local(local, ty)?;
+                self.local_init.insert(local);
+            }
+        }
+        Ok(())
+    }
+
     fn test_pat_two_phase(&mut self, pat: u32, place: Place, ty: Ty, fail: Block, allow_move: bool, drop_wild: bool) -> R<()> {
         if !allow_move {
             let prev_move = self.allow_pat_move;
@@ -25832,35 +25877,7 @@ impl<'a> Lower<'a> {
         if self.src.kind(pat) == N::PatOr {
             let alts = self.src.children(pat);
             if let Some(&first_alt) = alts.first() {
-                let mut bound = Vec::new();
-                self.collect_pat_locals(first_alt, &mut bound);
-                for local in bound {
-                    if !self.local_init.contains(local) {
-                        let local_ty = self.sub(self.t.locals[local as usize].ty);
-                        if self.needs_drop(local_ty)? {
-                            self.addr_taken.insert(local);
-                        }
-                        let local_place = self.new_local_place(local, local_ty)?;
-                        self.locals[local as usize] = local_place;
-                        self.local_init.insert(local);
-                        if self.needs_drop(local_ty)?
-                            && let Place::Mem(addr, _) = local_place
-                        {
-                            let flag = self.alloc_flag(0);
-                            if (local as usize) >= self.flags.len() {
-                                self.flags.resize(local as usize + 1, None);
-                            }
-                            self.flags[local as usize] = Some(flag);
-                            self.moves.insert(local, 1);
-                            self.scopes.push_item(Owned::Local {
-                                local,
-                                addr,
-                                ty: local_ty,
-                                flag,
-                            });
-                        }
-                    }
-                }
+                self.prepare_or_bindings(first_alt)?;
             }
             let ok = self.b.create_block();
             for (index, &alt) in alts.iter().enumerate() {
@@ -26242,35 +26259,7 @@ impl<'a> Lower<'a> {
                 if !self.pat_test_only
                     && let Some(&first_alt) = alts.first()
                 {
-                    let mut bound = Vec::new();
-                    self.collect_pat_locals(first_alt, &mut bound);
-                    for local in bound {
-                        if !self.local_init.contains(local) {
-                            let local_ty = self.sub(self.t.locals[local as usize].ty);
-                            if self.needs_drop(local_ty)? {
-                                self.addr_taken.insert(local);
-                            }
-                            let local_place = self.new_local_place(local, local_ty)?;
-                            self.locals[local as usize] = local_place;
-                            self.local_init.insert(local);
-                            if self.needs_drop(local_ty)?
-                                && let Place::Mem(addr, _) = local_place
-                            {
-                                let flag = self.alloc_flag(0);
-                                if (local as usize) >= self.flags.len() {
-                                    self.flags.resize(local as usize + 1, None);
-                                }
-                                self.flags[local as usize] = Some(flag);
-                                self.moves.insert(local, 1);
-                                self.scopes.push_item(Owned::Local {
-                                    addr,
-                                    flag,
-                                    ty: local_ty,
-                                    local,
-                                });
-                            }
-                        }
-                    }
+                    self.prepare_or_bindings(first_alt)?;
                 }
                 let success = self.b.create_block();
                 for alt in alts {

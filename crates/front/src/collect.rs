@@ -5973,6 +5973,10 @@ pub(crate) fn eval_with_field_values(
                         let sum = const_duration(world, &left)?.saturating_add(const_duration(world, right)?);
                         const_duration_val(world, sum.as_secs(), sum.subsec_nanos())
                     }
+                    (left @ ConstVal::Struct(_, _), "saturating_mul", [ConstVal::Int(factor)]) => {
+                        let product = const_duration(world, &left)?.saturating_mul(u32::try_from(*factor).ok()?);
+                        const_duration_val(world, product.as_secs(), product.subsec_nanos())
+                    }
                     (ConstVal::Int(a), "saturating_add", [ConstVal::Int(b)]) => Some(ConstVal::Int(a.wrapping_add(*b))),
                     (ConstVal::Int(a), "saturating_sub", [ConstVal::Int(b)]) => Some(ConstVal::Int(a.saturating_sub(*b))),
                     (ConstVal::Int(a), "saturating_mul", [ConstVal::Int(b)]) => Some(ConstVal::Int(a.wrapping_mul(*b))),

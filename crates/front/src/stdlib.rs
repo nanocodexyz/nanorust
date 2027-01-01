@@ -8776,6 +8776,16 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        if name == "from_utf16_lossy"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("String", true) == Some(self.world.tys.a(ret_ty))
+            && self.world.tys.kind(values[0].1) == K::Ref
+            && self.world.tys.kind(self.world.tys.inner(values[0].1)) == K::Slice
+            && self.world.tys.kind(self.world.tys.inner(self.world.tys.inner(values[0].1))) == K::U16
+        {
+            return self.emit_utf16_lossy_slice(values[0], ret_ty);
+        }
         if name == "from_utf8"
             && values.len() == 1
             && let Some(res_def) = self.world.prelude_def("Result", true)
@@ -11604,6 +11614,7 @@ impl<'a> Lower<'a> {
                     | "downcast_ref"
                     | "is"
                     | "type_id"
+                    | "with_added_extension"
                     | "with_extension"
                     | "set_extension"
                     | "try_into"
@@ -32766,6 +32777,79 @@ impl<'a> Lower<'a> {
             return self.read(Place::Mem(slot, None), ret_ty).map(Some);
         }
         Ok(None)
+    }
+
+    fn emit_utf16_lossy_slice(&mut self, input: (V, Ty), ret_ty: Ty) -> R<Option<V>> {
+        let Some((ptr_off, cap_off, len_off, _)) = self.vec_field_offsets(ret_ty)? else {
+            return Ok(None);
+        };
+        let (src, len) = self.pair(input.0, input.1)?;
+        let lay = self.lay(ret_ty)?;
+        let output = self.slot(lay.size, lay.align)?;
+        let buf = self.slot(4, 1)?;
+        let dangling = self.b.iconst(Type::Ptr, 1);
+        let zero = self.b.iconst(Type::I64, 0);
+        let one = self.b.iconst(Type::I64, 1);
+        self.b.store(MemFlags::aligned(8), dangling, output, ptr_off as i32);
+        self.b.store(MemFlags::aligned(8), zero, output, cap_off as i32);
+        self.b.store(MemFlags::aligned(8), zero, output, len_off as i32);
+        let cursor = self.b.declare_var(Type::I64);
+        self.b.def_var(cursor, zero);
+        let scalar = self.b.declare_var(Type::I32);
+        let head = self.b.create_block();
+        let unit = self.b.create_block();
+        let lookahead = self.b.create_block();
+        let encode = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.jump(head, &[]);
+        self.b.switch_to_block(head);
+        let i = self.b.use_var(cursor);
+        let more = self.b.icmp(IntCC::Ult, i, len);
+        self.b.brif(more, unit, &[], done, &[]);
+        self.b.switch_to_block(unit);
+        let bytes = self.b.binary(BinaryOp::Iadd, i, i);
+        let off = self.b.cast(CastOp::Bitcast, Type::Ptr, bytes);
+        let ptr = self.b.binary(BinaryOp::Iadd, src, off);
+        let raw = self.b.load(Type::I16, MemFlags::aligned(2), ptr, 0);
+        let first = self.b.cast(CastOp::Zext, Type::I32, raw);
+        let next = self.b.binary(BinaryOp::Iadd, i, one);
+        self.b.def_var(cursor, next);
+        let high_start = self.b.iconst(Type::I32, 0xd800);
+        let low_start = self.b.iconst(Type::I32, 0xdc00);
+        let range = self.b.iconst(Type::I32, 0x400);
+        let both_ranges = self.b.iconst(Type::I32, 0x800);
+        let replacement = self.b.iconst(Type::I32, char::REPLACEMENT_CHARACTER as u128);
+        let high = self.b.binary(BinaryOp::Isub, first, high_start);
+        let surrogate = self.b.icmp(IntCC::Ult, high, both_ranges);
+        let single = self.b.select(surrogate, replacement, first);
+        self.b.def_var(scalar, single);
+        let lead = self.b.icmp(IntCC::Ult, high, range);
+        let has_next = self.b.icmp(IntCC::Ult, next, len);
+        let check_pair = self.b.binary(BinaryOp::Band, lead, has_next);
+        self.b.brif(check_pair, lookahead, &[], encode, &[]);
+        self.b.switch_to_block(lookahead);
+        let raw = self.b.load(Type::I16, MemFlags::aligned(2), ptr, 2);
+        let second = self.b.cast(CastOp::Zext, Type::I32, raw);
+        let low = self.b.binary(BinaryOp::Isub, second, low_start);
+        let valid = self.b.icmp(IntCC::Ult, low, range);
+        let shift = self.b.iconst(Type::I32, 10);
+        let upper = self.b.binary(BinaryOp::Ishl, high, shift);
+        let payload = self.b.binary(BinaryOp::Bor, upper, low);
+        let supplementary = self.b.iconst(Type::I32, 0x10000);
+        let combined = self.b.binary(BinaryOp::Iadd, supplementary, payload);
+        let ch = self.b.select(valid, combined, replacement);
+        self.b.def_var(scalar, ch);
+        let after_pair = self.b.binary(BinaryOp::Iadd, next, one);
+        let advance = self.b.select(valid, after_pair, next);
+        self.b.def_var(cursor, advance);
+        self.b.jump(encode, &[]);
+        self.b.switch_to_block(encode);
+        let ch = self.b.use_var(scalar);
+        let width = self.emit_encode_utf8_char(ch, buf);
+        self.emit_vec_extend_bytes(output, ptr_off, cap_off, len_off, buf, width)?;
+        self.b.jump(head, &[]);
+        self.b.switch_to_block(done);
+        self.canonical_owned(output, ret_ty).map(Some)
     }
 
     pub(super) fn emit_encode_utf8_char(&mut self, ch: Value, buf: Value) -> Value {
