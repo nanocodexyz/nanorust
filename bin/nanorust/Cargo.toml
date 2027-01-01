@@ -11,6 +11,8 @@ nanorust-front = { path = "../../crates/front" }
 nanorust-export = { path = "../../crates/export" }
 nanorust-index = { path = "../../crates/index" }
 nanorust-ir = { path = "../../crates/ir" }
+nanorust-link = { path = "../../crates/link" }
+nanorust-sys = { path = "../../crates/sys" }
 
 [lib]
 path = "src/lib.rs"

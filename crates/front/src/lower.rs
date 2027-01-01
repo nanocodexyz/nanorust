@@ -1337,11 +1337,14 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let kind = self.world.tys.kind(ty);
-        if self.is_local_async_future(ty) {
+        let drop_in_place = self.world.lang_def("drop_glue").or_else(|| self.world.lang_def("drop_in_place"));
+        let args = self.world.tys.tuple(&[ty]);
+        let has_ext_mono = drop_in_place.is_some_and(|d| self.world.ext_mono(d, args).is_some());
+        if !has_ext_mono && self.is_local_async_future(ty) {
             self.emit_async_drop_glue(addr, ty, state)?;
             return Ok(());
         }
-        if kind == K::Closure {
+        if !has_ext_mono && kind == K::Closure {
             let id = self.world.tys.a(ty) as usize;
             let args = self.world.tys.args_small(ty);
             let captures = self.world.closures[id].captures.clone();
@@ -1365,9 +1368,6 @@ impl<'a> Lower<'a> {
             state.depth -= 1;
             return Ok(());
         }
-        let drop_in_place = self.world.lang_def("drop_glue").or_else(|| self.world.lang_def("drop_in_place"));
-        let args = self.world.tys.tuple(&[ty]);
-        let has_ext_mono = drop_in_place.is_some_and(|d| self.world.ext_mono(d, args).is_some());
         if !has_ext_mono {
             let inline_ok = state.depth < 4 && state.budget > 0 && !state.visiting.contains(&ty) && self.should_inline_drop(ty, kind)?;
             if inline_ok {
@@ -1436,7 +1436,27 @@ impl<'a> Lower<'a> {
                 }
             }
             K::Closure => {
-                mix(hash, &self.world.tys.a(ty).to_le_bytes());
+                let id = self.world.tys.a(ty);
+                if let Some(ext_sym) = self.world.extern_closure_symbols.get(&id) {
+                    mix(hash, &[1]);
+                    mix(hash, ext_sym.as_bytes());
+                    mix(hash, &[0]);
+                } else if (id as usize) < self.world.closures.len() && self.world.closures[id as usize].parent_def != NONE {
+                    let parent = self.world.closures[id as usize].parent_def;
+                    let ord = self.world.closure_local_ord(id);
+                    mix(hash, &[2]);
+                    if let Some(&dh) = self.world.def_hash.get(&parent) {
+                        mix(hash, &dh.to_le_bytes());
+                    } else {
+                        let p = self.world.path_small(parent);
+                        mix(hash, p.as_str().as_bytes());
+                        mix(hash, &[0]);
+                    }
+                    mix(hash, &ord.to_le_bytes());
+                } else {
+                    mix(hash, &[0]);
+                    mix(hash, &id.to_le_bytes());
+                }
                 let args = self.world.tys.args_of(ty);
                 mix(hash, &(args.len() as u32).to_le_bytes());
                 for &a in args {
@@ -11224,16 +11244,29 @@ impl<'a> Lower<'a> {
         self.world.is_owning_pointer(self.world.tys.a(ty)).then_some(inner)
     }
 
+    fn vtable_method_slot(&self, trait_def: u32, methods: &[u32], method_def: u32) -> Option<usize> {
+        if let Some(slot) = methods.iter().position(|&m| m == method_def) {
+            return Some(slot);
+        }
+        if self.world.def_parent[method_def as usize] == trait_def {
+            let sym = self.world.def_name[method_def as usize];
+            return methods.iter().position(|&m| self.world.def_name[m as usize] == sym);
+        }
+        None
+    }
+
     fn dyn_vtable_has_method(&mut self, dyn_id: u32, method_def: u32) -> bool {
         let Some((td, targs)) = self.world.dyn_principal_trait(dyn_id) else {
             return false;
         };
-        if self.world.trait_vtable_methods(td).contains(&method_def) {
+        let methods = self.world.trait_vtable_methods(td);
+        if self.vtable_method_slot(td, &methods, method_def).is_some() {
             return true;
         }
         let sups = self.vtable_supertraits(td, Tys::UNIT, &targs);
         for (st, _) in sups {
-            if self.world.trait_vtable_methods(st).contains(&method_def) {
+            let smethods = self.world.trait_vtable_methods(st);
+            if self.vtable_method_slot(st, &smethods, method_def).is_some() {
                 return true;
             }
         }
@@ -11343,8 +11376,11 @@ impl<'a> Lower<'a> {
                             let _ = self.world.load_adt(def);
                         }
                     }
-                    if self.is_local_async_future(concrete_ty) {
-                        let poll_abi = self.ensure_async_poll_abi(concrete_ty, node)?;
+                    if self.has_ext_async_poll(concrete_ty) {
+                        let adt_def = self.world.tys.a(concrete_ty);
+                        let cargs = self.world.tys.args_of(concrete_ty).to_vec();
+                        let ctuple = self.world.tys.tuple(&cargs);
+                        let poll_abi = self.abi_for(adt_def, ctuple, node)?;
                         relocs.push(Reloc {
                             offset: ((3 + slot) * 8) as u32,
                             target: SymbolRef::Func(poll_abi.func),
@@ -11352,11 +11388,8 @@ impl<'a> Lower<'a> {
                         });
                         continue;
                     }
-                    if self.has_ext_async_poll(concrete_ty) {
-                        let adt_def = self.world.tys.a(concrete_ty);
-                        let cargs = self.world.tys.args_of(concrete_ty).to_vec();
-                        let ctuple = self.world.tys.tuple(&cargs);
-                        let poll_abi = self.abi_for(adt_def, ctuple, node)?;
+                    if self.is_local_async_future(concrete_ty) {
+                        let poll_abi = self.ensure_async_poll_abi(concrete_ty, node)?;
                         relocs.push(Reloc {
                             offset: ((3 + slot) * 8) as u32,
                             target: SymbolRef::Func(poll_abi.func),
@@ -12644,14 +12677,14 @@ impl<'a> Lower<'a> {
         } else {
             self.b.cast(CastOp::Bitcast, Type::Ptr, vtable_raw)
         };
-        let (eff_vtable, slot) = if let Some(slot) = methods.iter().position(|&m| m == method_def) {
+        let (eff_vtable, slot) = if let Some(slot) = self.vtable_method_slot(trait_def, &methods, method_def) {
             (vtable_ptr, slot)
         } else {
             let sups = self.vtable_supertraits(trait_def, dyn_ty, &trait_args);
             let mut found = None;
             for (sup_idx, (st, _)) in sups.iter().enumerate() {
                 let smethods = self.world.trait_vtable_methods(*st);
-                if let Some(sslot) = smethods.iter().position(|&m| m == method_def) {
+                if let Some(sslot) = self.vtable_method_slot(*st, &smethods, method_def) {
                     let svt = self.b.load(
                         Type::Ptr,
                         MemFlags::aligned(8),
@@ -13011,8 +13044,9 @@ impl<'a> Lower<'a> {
                 };
                 (sym, link)
             } else {
+                let local_ord = self.world.closure_local_ord(id);
                 let sym = format!(
-                    "{}::__closure_{id}",
+                    "{}::__closure_{local_ord}",
                     cold_fn_symbol(&self.ctx.crate_name, self.world, info.parent_def, cargs)
                 );
                 let link = if self.t.def == info.parent_def {
@@ -13285,6 +13319,12 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn ensure_async_poll_abi(&mut self, fut_ty: Ty, node: u32) -> R<std::sync::Arc<FnAbi>> {
+        if self.has_ext_async_poll(fut_ty) {
+            let adt_def = self.world.tys.a(fut_ty);
+            let cargs = self.world.tys.args_of(fut_ty).to_vec();
+            let ctuple = self.world.tys.tuple(&cargs);
+            return self.abi_for(adt_def, ctuple, node);
+        }
         let Some(sym) = self.async_poll_symbol_for(fut_ty) else {
             return unsupported("async poll symbol", node);
         };
@@ -14013,6 +14053,15 @@ impl<'a> Lower<'a> {
             {
                 let _ = self.world.load_adt(def);
             }
+        }
+        if self.has_ext_async_poll(fut_ty) {
+            let adt_def = self.world.tys.a(fut_ty);
+            let cargs = self.world.tys.args_of(fut_ty).to_vec();
+            let ctuple = self.world.tys.tuple(&cargs);
+            let abi = self.abi_for(adt_def, ctuple, expr)?;
+            let ref_mut = self.world.tys.reference(fut_ty, true);
+            let cx_ref = self.world.tys.reference(Tys::UNIT, true);
+            return self.call_args(&abi, &[(V::Scalar(fut_addr), ref_mut), (V::Scalar(cx_ptr), cx_ref)], poll_ty);
         }
         if self.is_local_async_future(fut_ty) {
             let abi = self.ensure_async_poll_abi(fut_ty, expr)?;
@@ -22707,6 +22756,90 @@ impl<'a> Lower<'a> {
         Ok(Some(abi))
     }
 
+    fn try_synth_into_future(
+        &mut self,
+        def: u32,
+        args: Ty,
+        list: &[Ty],
+        orig_def: u32,
+        orig_args: Ty,
+        _node: u32,
+    ) -> R<Option<std::sync::Arc<FnAbi>>> {
+        if self.world.name(def) != "into_future" || list.len() != 1 {
+            return Ok(None);
+        }
+        let Some(&(rec_id, _)) = self.world.ext.def_src.get(&def) else {
+            return Ok(None);
+        };
+        if self.world.ext.recs[rec_id as usize].krate() != "core" {
+            return Ok(None);
+        }
+        let into_fut_trait = self
+            .world
+            .lang_def("into_future")
+            .or_else(|| self.world.path_def("core::future::into_future::IntoFuture"))
+            .or_else(|| self.world.path_def("core::future::IntoFuture"));
+        let parent = self.world.def_parent[def as usize];
+        let orig_parent = self.world.def_parent[orig_def as usize];
+        let matches_trait = into_fut_trait.is_some_and(|t| {
+            parent == t
+                || orig_parent == t
+                || self.world.impl_trait.get(&parent).is_some_and(|&(td, _)| td == t)
+                || self.world.impl_trait.get(&orig_parent).is_some_and(|&(td, _)| td == t)
+        }) || self.world.path_eq(orig_def, "core::future::into_future::IntoFuture::into_future")
+            || self.world.path_eq(orig_def, "core::future::IntoFuture::into_future")
+            || self.world.path_eq(def, "core::future::into_future::IntoFuture::into_future")
+            || self.world.path_eq(def, "core::future::IntoFuture::into_future");
+        if !matches_trait {
+            return Ok(None);
+        }
+        let fut_ty = self.world.normalize_deep(list[0]);
+        if self.world.tys.has_param(fut_ty) || self.world.tys.has_infer(fut_ty) {
+            return Ok(None);
+        }
+        let sig_ty = self.world.tys.fn_ptr(&[fut_ty, fut_ty], 0);
+        let (sig, arg_passes, ret) = fn_abi(self.world, sig_ty)?;
+        let lay_id = layout_fresh(self.world, fut_ty)?;
+        let lay_size = self.world.layouts[lay_id as usize].size;
+        let name = format!("__front_into_future_{:016x}", self.stable_ty_hash(fut_ty));
+        let func = self
+            .ctx
+            .get_or_declare_func(self.module, &name, sig.clone(), Linkage::Local, Visibility::Default);
+        if self.module.func(func).body.is_none() {
+            let mut tb = FunctionBuilder::new(&sig);
+            let ps = tb.block_params(tb.entry_block()).to_vec();
+            match ret {
+                Pass::Ignore => tb.ret(&[]),
+                Pass::Direct => tb.ret(&[ps[0]]),
+                Pass::Pair => tb.ret(&[ps[0], ps[1]]),
+                Pass::Indirect => {
+                    let len = tb.iconst(Type::I64, lay_size as u128);
+                    tb.memcpy(ps[0], ps[1], len);
+                    tb.ret(&[]);
+                }
+                Pass::IndirectOnStack | Pass::Cast | Pass::Unsupported => return Ok(None),
+            }
+            if self.module.funcs[func].linkage == Linkage::Import {
+                self.module.funcs[func].linkage = Linkage::Local;
+            }
+            self.module.funcs[func].body = Some(tb.finish());
+        }
+        let abi = std::sync::Arc::new(FnAbi {
+            can_unwind: false,
+            func,
+            args: arg_passes,
+            ret,
+            sig,
+            arg_casts: Vec::new(),
+            ret_cast: Vec::new(),
+        });
+        self.ctx.mono_fns.insert((def, args), std::sync::Arc::clone(&abi));
+        if orig_def != def || orig_args != args {
+            self.ctx.mono_fns.insert((orig_def, orig_args), std::sync::Arc::clone(&abi));
+        }
+        Ok(Some(abi))
+    }
+
     fn try_synth_ref_fmt(
         &mut self,
         def: u32,
@@ -23030,6 +23163,8 @@ impl<'a> Lower<'a> {
                 } else if self.world.ext_mono(orig_def, orig_args).is_some() {
                     let raw = self.world.tys.args_of(orig_args).to_vec();
                     (orig_def, raw, orig_args)
+                } else if let Some(abi) = self.try_synth_into_future(orig_def, norm_tuple, &orig_list, orig_def, orig_args, node)? {
+                    return Ok(abi);
                 } else {
                     return unsupported("trait impl for the instance not found", node);
                 }
@@ -23089,6 +23224,9 @@ impl<'a> Lower<'a> {
             }
         }
         let Some(mono) = self.world.ext_mono(def, args) else {
+            if let Some(abi) = self.try_synth_into_future(def, args, &list, orig_def, orig_args, node)? {
+                return Ok(abi);
+            }
             if let Some(abi) = self.try_synth_string_display_fmt(def, args, &list, orig_def, orig_args, node)? {
                 return Ok(abi);
             }

@@ -37,59 +37,88 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<(&[u8], [u8; KEY_BYTES])>> {
     Some(entries)
 }
 
-fn fnv1a_mix(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+const M0: u64 = 0x9e37_79b9_7f4a_7c15;
+const M1: u64 = 0xc2b2_ae3d_27d4_eb4f;
+const M2: u64 = 0x1656_67b1_9e37_79f9;
+const M3: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn mix_word(h0: &mut u64, h1: &mut u64, word: u64) {
+    *h0 = (*h0 ^ word).wrapping_mul(M3).rotate_left(27);
+    *h1 = (*h1 ^ word.wrapping_mul(M1)).wrapping_mul(M0).rotate_left(31);
+}
+
+#[inline]
+fn mix_bytes(h0: &mut u64, h1: &mut u64, bytes: &[u8]) {
+    mix_word(h0, h1, bytes.len() as u64);
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    if !blocks.is_empty() {
+        let mut s0 = *h0;
+        let mut s1 = *h1;
+        let mut s2 = *h0 ^ M2;
+        let mut s3 = *h1 ^ M1;
+        for block in blocks {
+            let w0 = u64::from_le_bytes([block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7]]);
+            let w1 = u64::from_le_bytes([block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15]]);
+            let w2 = u64::from_le_bytes([
+                block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+            ]);
+            let w3 = u64::from_le_bytes([
+                block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+            ]);
+            s0 = (s0 ^ w0).wrapping_mul(M3).rotate_left(27);
+            s1 = (s1 ^ w1).wrapping_mul(M0).rotate_left(31);
+            s2 = (s2 ^ w2).wrapping_mul(M1).rotate_left(23);
+            s3 = (s3 ^ w3).wrapping_mul(M2).rotate_left(19);
+        }
+        *h0 = (s0 ^ s2.rotate_left(13)).wrapping_mul(M3);
+        *h1 = (s1 ^ s3.rotate_left(17)).wrapping_mul(M0);
     }
-    h
+    let (words, rest) = tail.as_chunks::<8>();
+    for chunk in words {
+        mix_word(h0, h1, u64::from_le_bytes(*chunk));
+    }
+    if !rest.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..rest.len()].copy_from_slice(rest);
+        mix_word(h0, h1, u64::from_le_bytes(buf));
+    }
 }
 
 pub(crate) fn section_fingerprint(object: &crate::input::Object, section: u32) -> [u8; KEY_BYTES] {
     let header = object.sections[section as usize];
     let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h1: u64 = 0x8422_2325_cbf2_9ce4;
-    let meta = [header.size, header.align, header.flags];
-    for word in meta {
-        let le = word.to_le_bytes();
-        h0 = fnv1a_mix(h0, &le);
-        h1 = fnv1a_mix(h1.rotate_left(13), &le);
-    }
+    mix_word(&mut h0, &mut h1, header.size);
+    mix_word(&mut h0, &mut h1, header.align);
+    mix_word(&mut h0, &mut h1, header.flags);
     let data = object.data(section);
-    h0 = fnv1a_mix(h0, data);
-    h1 = fnv1a_mix(h1 ^ (data.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15), data);
+    mix_bytes(&mut h0, &mut h1, data);
     let table = object.relocations(section);
     let count = table.len() / crate::elf::RELA_BYTES;
-    h0 = fnv1a_mix(h0, &(count as u64).to_le_bytes());
-    h1 = fnv1a_mix(h1, &(count as u64).to_le_bytes());
+    mix_word(&mut h0, &mut h1, count as u64);
     for index in 0..count {
         let rela = crate::elf::rela_at(table, index);
-        let rmeta = [rela.offset, rela.kind as u64, rela.addend as u64];
-        for word in rmeta {
-            let le = word.to_le_bytes();
-            h0 = fnv1a_mix(h0, &le);
-            h1 = fnv1a_mix(h1.rotate_left(7), &le);
-        }
+        mix_word(&mut h0, &mut h1, rela.offset);
+        mix_word(&mut h0, &mut h1, rela.kind as u64);
+        mix_word(&mut h0, &mut h1, rela.addend as u64);
         if rela.symbol < object.symbol_count() {
             let sym = object.symbol(rela.symbol);
             let local = rela.symbol < object.first_global || sym.binding() == crate::elf::STB_LOCAL;
             if local && sym.regular() {
-                let sec_name = object.section_name(sym.shndx);
-                h0 = fnv1a_mix(h0, &[0]);
-                h0 = fnv1a_mix(h0, sec_name);
-                h0 = fnv1a_mix(h0, &sym.value.to_le_bytes());
-                h1 = fnv1a_mix(h1, &[0]);
-                h1 = fnv1a_mix(h1, sec_name);
-                h1 = fnv1a_mix(h1, &sym.value.to_le_bytes());
+                mix_word(&mut h0, &mut h1, 0);
+                mix_bytes(&mut h0, &mut h1, object.section_name(sym.shndx));
+                mix_word(&mut h0, &mut h1, sym.value);
             } else {
-                let sym_name = object.symbol_name(&sym);
-                h0 = fnv1a_mix(h0, &[1]);
-                h0 = fnv1a_mix(h0, sym_name);
-                h1 = fnv1a_mix(h1, &[1]);
-                h1 = fnv1a_mix(h1, sym_name);
+                mix_word(&mut h0, &mut h1, 1);
+                mix_bytes(&mut h0, &mut h1, object.symbol_name(&sym));
             }
         }
     }
+    h0 ^= h0 >> 33;
+    h0 = h0.wrapping_mul(M1);
+    h1 ^= h1 >> 33;
+    h1 = h1.wrapping_mul(M2);
     let mut out = [0u8; KEY_BYTES];
     out[..8].copy_from_slice(&h0.to_le_bytes());
     out[8..].copy_from_slice(&h1.to_le_bytes());

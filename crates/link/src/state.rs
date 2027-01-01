@@ -21,6 +21,7 @@ pub const SYMBOL_UNDEFINED: u8 = 3;
 pub const SYMBOL_UNPLACED: u8 = 4;
 pub const FLAG_SHARED: u64 = 1;
 pub const FLAG_LAYOUT_CHANGED: u64 = 2;
+pub const FLAG_DELTA_PATCHED: u64 = 4;
 
 const HEADER_WORDS: usize = 42;
 const COUNTS_FIRST: usize = 28;

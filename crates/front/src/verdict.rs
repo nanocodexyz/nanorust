@@ -475,7 +475,20 @@ fn hash_ty_structural(world: &World, ty: Ty, h: &mut Hasher128, depth: u32) {
             }
         }
         K::Closure => {
-            h.mix_u32(world.tys.a(ty));
+            let id = world.tys.a(ty);
+            if let Some(ext_sym) = world.extern_closure_symbols.get(&id) {
+                h.mix_u8(1);
+                h.mix_str(ext_sym);
+            } else if (id as usize) < world.closures.len() && world.closures[id as usize].parent_def != crate::world::NONE {
+                let parent = world.closures[id as usize].parent_def;
+                let ord = world.closure_local_ord(id);
+                h.mix_u8(2);
+                hash_def_identity(world, parent, h);
+                h.mix_u32(ord);
+            } else {
+                h.mix_u8(0);
+                h.mix_u32(id);
+            }
             let args = world.tys.args_of(ty);
             h.mix_u32(args.len() as u32);
             for &arg in args {

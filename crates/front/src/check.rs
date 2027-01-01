@@ -2018,9 +2018,25 @@ impl<'a> Cx<'a> {
 
     fn cleanup_failed_closures(&mut self) {
         if self.world.closures.len() > self.closure_start {
-            self.world.closures.truncate(self.closure_start);
+            let start = self.closure_start as u32;
+            while self.world.closures.len() > self.closure_start {
+                let last_id = (self.world.closures.len() - 1) as u32;
+                let last = &self.world.closures[last_id as usize];
+                if last.parent_def == NONE || self.world.extern_closure_symbols.contains_key(&last_id) {
+                    break;
+                }
+                self.world.closures.pop();
+            }
+            for id in self.closure_start..self.world.closures.len() {
+                let cid = id as u32;
+                if self.world.closures[id].parent_def == self.t.def && !self.world.extern_closure_symbols.contains_key(&cid) {
+                    self.world.closures[id].parent_def = NONE;
+                    self.world.closures[id].body = NONE;
+                    self.world.closures[id].node = NONE;
+                }
+            }
             if let Some(list) = self.world.closures_by_parent.get_mut(&self.t.def) {
-                list.retain(|&id| (id as usize) < self.closure_start);
+                list.retain(|&id| id < start);
             }
         }
     }
@@ -2578,6 +2594,9 @@ impl<'a> Cx<'a> {
         }
         let closure_end = self.world.closures.len();
         for ci in self.closure_start..closure_end {
+            if self.world.closures[ci].body == NONE || self.world.closures[ci].parent_def != self.t.def {
+                continue;
+            }
             let node = self.world.closures[ci].node;
             let params = self.world.closures[ci].params.clone();
             let mut zparams = Vec::with_capacity(params.len());
@@ -2807,6 +2826,9 @@ impl<'a> Cx<'a> {
         }
         for ci in self.closure_start..closure_end {
             let info = &self.world.closures[ci];
+            if info.body == NONE || info.parent_def != self.t.def {
+                continue;
+            }
             if let [arg] = info.params.as_slice()
                 && self.world.tys.kind(*arg) == K::Ref
                 && !crate::borrowck::is_copy_type(self.world, self.src, self.world.tys.inner(*arg), self.t.def)

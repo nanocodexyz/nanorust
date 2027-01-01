@@ -10,8 +10,10 @@ dependencies = [
  "nanorust-front",
  "nanorust-index",
  "nanorust-ir",
+ "nanorust-link",
  "nanorust-sim-core",
  "nanorust-syntax",
+ "nanorust-sys",
 ]
 
 [[package]]

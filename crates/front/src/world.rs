@@ -1845,8 +1845,19 @@ impl World {
                 self.write_ty_name(*output, out);
             }
             K::Closure => {
+                let id = tys.a(ty);
                 let args = tys.args_of(ty);
-                let _ = write!(out, "closure#{}", tys.a(ty));
+                if let Some(ext_sym) = self.extern_closure_symbols.get(&id) {
+                    out.push_str(ext_sym);
+                } else if (id as usize) < self.closures.len() && self.closures[id as usize].parent_def != NONE {
+                    let parent = self.closures[id as usize].parent_def;
+                    let ord = self.closure_local_ord(id);
+                    out.push_str("closure#");
+                    out.push_str(&self.path(parent));
+                    let _ = write!(out, "#{ord}");
+                } else {
+                    let _ = write!(out, "closure#{id}");
+                }
                 if !args.is_empty() {
                     out.push('<');
                     for (i, &arg) in args.iter().enumerate() {
@@ -1881,6 +1892,15 @@ impl World {
                 let _ = write!(out, "{other:?}");
             }
         }
+    }
+
+    pub fn closure_local_ord(&self, id: u32) -> u32 {
+        let idx = id as usize;
+        if idx >= self.closures.len() {
+            return id;
+        }
+        let parent = self.closures[idx].parent_def;
+        self.closures[..idx].iter().filter(|c| c.parent_def == parent).count() as u32
     }
 
     pub fn ty_name(&self, ty: Ty) -> String {

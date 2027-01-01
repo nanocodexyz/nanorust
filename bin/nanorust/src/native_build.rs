@@ -6,7 +6,7 @@ use nanorust_front::collect::SourceFile;
 use nanorust_front::lower::{cold_fn_symbol, fn_abi};
 use nanorust_front::macros::MacroEnv;
 use nanorust_front::program::{
-    ColdConfig, ColdProgram, LazyConfig, SharedBaseDeps, SharedDepRecord, build_crate_with_deps_timed_aliases,
+    ColdConfig, ColdProgram, LazyConfig, SharedBaseDeps, SharedDepRecord, WorkspaceDep, build_crate_with_deps_timed_aliases,
     build_crate_with_deps_timed_aliases_lazy, build_crate_with_deps_timed_cached_lazy, build_crate_with_shared_deps_timed_lazy,
     expand_file_with_library, max_threads, parse_file,
 };
@@ -240,6 +240,7 @@ struct CompiledUnit {
     nrx: &'static [u8],
     dep_rec: Option<Arc<SharedDepRecord>>,
     nrx_hash: String,
+    nrx_path: PathBuf,
     obj_path: PathBuf,
     rlib_path: PathBuf,
     cached: bool,
@@ -777,7 +778,7 @@ pub(crate) fn probe_check_source(
 
 fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, String> {
     let manifest_file = locate_manifest(opts.manifest_path.as_deref(), cwd)?;
-    if let Some(code) = try_fast_warm_path(opts, &manifest_file, started)? {
+    if let Some(code) = try_fast_warm_path(opts, &manifest_file, cwd, started)? {
         return Ok(code);
     }
     let config_owned = Config::from_env();
@@ -968,6 +969,38 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
     }
 
     let trace_file = nanorust::trace::trace_file_from_env();
+    let has_selected_lib =
+        opts.action != NativeAction::Run && opts.bins.is_empty() && selected_roots.iter().any(|&p| lib_node_for_pkg.contains_key(&p));
+    if matches!(opts.action, NativeAction::Build | NativeAction::Run | NativeAction::Check)
+        && bin_node_ids.len() == 1
+        && !has_selected_lib
+        && trace_file.is_none()
+        && !sysroot.standalone
+        && !opts.jit
+        && build_scripts_run == 0
+        && let Some(rc) = try_whole_workspace_lazy_bin(
+            opts,
+            &manifest_file,
+            &ws_root,
+            &target_dir,
+            &profile_dir,
+            &cache_dir,
+            &packages,
+            &visited_list,
+            &nodes,
+            &transitive_deps,
+            &pkg_build_results,
+            &bin_node_ids[0],
+            &sysroot,
+            config,
+            store.as_ref(),
+            cwd,
+            started,
+        )?
+    {
+        return Ok(rc);
+    }
+
     let crate_times_path = config.home.join("crate_times.json");
     let mut crate_times = nanorust::trace::CrateTimeHistory::load(&crate_times_path);
     let dag_deps: Vec<Vec<usize>> = nodes.iter().map(|n| n.deps.clone()).collect();
@@ -1093,6 +1126,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                                     nrx,
                                     dep_rec,
                                     nrx_hash,
+                                    nrx_path: PathBuf::new(),
                                     obj_path: PathBuf::new(),
                                     rlib_path: PathBuf::new(),
                                     cached: true,
@@ -1292,6 +1326,17 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
     let mut linked_bins: Vec<(String, PathBuf)> = Vec::new();
     let mut linked_count = 0usize;
     if opts.action != NativeAction::Check {
+        struct LinkJob {
+            nid: usize,
+            bin_name: String,
+            bin_obj: PathBuf,
+            dep_objs: Vec<(String, PathBuf)>,
+            dep_rlibs: Vec<PathBuf>,
+            extra_libs: Vec<String>,
+            extra_search: Vec<PathBuf>,
+            out_bin: PathBuf,
+        }
+        let mut jobs_list: Vec<LinkJob> = Vec::with_capacity(bin_node_ids.len());
         for (bin_name, nid) in &bin_node_ids {
             let unit = compiled[*nid]
                 .as_ref()
@@ -1310,50 +1355,128 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                 extra_libs.extend(nodes[dep_id].link_libs.iter().cloned());
                 extra_search.extend(nodes[dep_id].link_search.iter().cloned());
             }
-            let out_bin = profile_dir.join(bin_name);
-            let link_start_ms = trace_file.as_ref().map_or(0, |_| nanorust::trace::unix_now_ms());
-            let link_clock = Instant::now();
-            let did_link = link_native_executable(
-                &unit.obj_path,
-                &dep_objs,
-                &dep_rlibs,
-                &extra_libs,
-                &extra_search,
-                &sysroot,
-                config,
-                &out_bin,
-                &cache_dir,
-            )?;
-            if let Some(tf) = &trace_file {
-                let link_ms = link_clock.elapsed().as_millis() as u64;
-                let bin_bytes = fs::metadata(&out_bin).map_or(0, |m| m.len());
-                let _ = nanorust::trace::append_trace_event(
-                    tf,
-                    &nanorust::trace::TraceEvent {
-                        crate_name: bin_name.clone(),
-                        kind: "link".to_string(),
-                        start_ms: link_start_ms,
-                        wall_ms: link_ms,
-                        cache_hit: !did_link,
-                        build_script_ms: 0,
-                        parse_ms: 0,
-                        front_ms: 0,
-                        codegen_ms: 0,
-                        link_ms,
-                        bytes_out: bin_bytes,
-                        priority_ms: lpt_priorities[*nid].critical_path_ms,
-                        pid: std::process::id(),
-                    },
-                );
+            jobs_list.push(LinkJob {
+                nid: *nid,
+                bin_name: bin_name.clone(),
+                bin_obj: unit.obj_path.clone(),
+                dep_objs,
+                dep_rlibs,
+                extra_libs,
+                extra_search,
+                out_bin: profile_dir.join(bin_name),
+            });
+        }
+        if jobs_list.len() > 1 && opts.jobs > 1 {
+            if !sysroot.standalone {
+                let _ = ensure_alloc_shim_file(&sysroot, &cache_dir);
             }
-            if did_link {
-                linked_count += 1;
+            let next_job = AtomicUsize::new(0);
+            type LinkJobResult = Result<(bool, u64, u64), String>;
+            let results: Mutex<Vec<Option<LinkJobResult>>> = Mutex::new((0..jobs_list.len()).map(|_| None).collect());
+            let link_workers = opts.jobs.min(jobs_list.len());
+            std::thread::scope(|scope| {
+                for _ in 0..link_workers {
+                    scope.spawn(|| {
+                        loop {
+                            let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                            if idx >= jobs_list.len() {
+                                break;
+                            }
+                            let job = &jobs_list[idx];
+                            let link_start_ms = trace_file.as_ref().map_or(0, |_| nanorust::trace::unix_now_ms());
+                            let link_clock = Instant::now();
+                            let res = link_native_executable(
+                                &job.bin_obj,
+                                &job.dep_objs,
+                                &job.dep_rlibs,
+                                &job.extra_libs,
+                                &job.extra_search,
+                                &sysroot,
+                                config,
+                                &job.out_bin,
+                                &cache_dir,
+                            )
+                            .map(|did| (did, link_start_ms, link_clock.elapsed().as_millis() as u64));
+                            results.lock().unwrap()[idx] = Some(res);
+                        }
+                    });
+                }
+            });
+            let mut results = results.into_inner().unwrap();
+            for (idx, job) in jobs_list.into_iter().enumerate() {
+                let (did_link, link_start_ms, link_ms) = results[idx].take().unwrap()?;
+                if let Some(tf) = &trace_file {
+                    let bin_bytes = fs::metadata(&job.out_bin).map_or(0, |m| m.len());
+                    let _ = nanorust::trace::append_trace_event(
+                        tf,
+                        &nanorust::trace::TraceEvent {
+                            crate_name: job.bin_name.clone(),
+                            kind: "link".to_string(),
+                            start_ms: link_start_ms,
+                            wall_ms: link_ms,
+                            cache_hit: !did_link,
+                            build_script_ms: 0,
+                            parse_ms: 0,
+                            front_ms: 0,
+                            codegen_ms: 0,
+                            link_ms,
+                            bytes_out: bin_bytes,
+                            priority_ms: lpt_priorities[job.nid].critical_path_ms,
+                            pid: std::process::id(),
+                        },
+                    );
+                }
+                if did_link {
+                    linked_count += 1;
+                }
+                linked_bins.push((job.bin_name, job.out_bin));
             }
-            linked_bins.push((bin_name.clone(), out_bin));
+        } else {
+            for job in jobs_list {
+                let link_start_ms = trace_file.as_ref().map_or(0, |_| nanorust::trace::unix_now_ms());
+                let link_clock = Instant::now();
+                let did_link = link_native_executable(
+                    &job.bin_obj,
+                    &job.dep_objs,
+                    &job.dep_rlibs,
+                    &job.extra_libs,
+                    &job.extra_search,
+                    &sysroot,
+                    config,
+                    &job.out_bin,
+                    &cache_dir,
+                )?;
+                if let Some(tf) = &trace_file {
+                    let link_ms = link_clock.elapsed().as_millis() as u64;
+                    let bin_bytes = fs::metadata(&job.out_bin).map_or(0, |m| m.len());
+                    let _ = nanorust::trace::append_trace_event(
+                        tf,
+                        &nanorust::trace::TraceEvent {
+                            crate_name: job.bin_name.clone(),
+                            kind: "link".to_string(),
+                            start_ms: link_start_ms,
+                            wall_ms: link_ms,
+                            cache_hit: !did_link,
+                            build_script_ms: 0,
+                            parse_ms: 0,
+                            front_ms: 0,
+                            codegen_ms: 0,
+                            link_ms,
+                            bytes_out: bin_bytes,
+                            priority_ms: lpt_priorities[job.nid].critical_path_ms,
+                            pid: std::process::id(),
+                        },
+                    );
+                }
+                if did_link {
+                    linked_count += 1;
+                }
+                linked_bins.push((job.bin_name, job.out_bin));
+            }
         }
     }
 
-    if matches!(opts.action, NativeAction::Build | NativeAction::Check) && build_scripts_run == 0 {
+    if matches!(opts.action, NativeAction::Build | NativeAction::Check | NativeAction::Run) && build_scripts_run == 0 {
         let out_paths: Vec<PathBuf> = linked_bins.iter().map(|(_, p)| p.clone()).collect();
         if let Some(watched) = collect_fast_inputs(
             &manifest_file,
@@ -1365,6 +1488,25 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             false,
         ) {
             write_fast_build_stamp(opts, &manifest_file, &target_dir, nodes.len() as u32, &watched, &out_paths);
+            if matches!(opts.action, NativeAction::Build | NativeAction::Run)
+                && !sysroot.standalone
+                && !opts.jit
+                && !linked_bins.is_empty()
+                && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            {
+                write_patch_meta(
+                    opts,
+                    &manifest_file,
+                    &target_dir,
+                    &cache_dir,
+                    &sysroot,
+                    &nodes,
+                    &transitive_deps,
+                    &compiled,
+                    &bin_node_ids,
+                    &linked_bins,
+                );
+            }
         }
     }
 
@@ -1577,7 +1719,7 @@ fn compile_unit(
     let root_src = fs::read_to_string(&node.root).map_err(|e| fail(format!("read {}: {e}", node.root.display())))?;
     source_files.push((node.root.clone(), root_src.clone()));
     if let Some(root_dir) = node.root.parent() {
-        collect_rs_files(root_dir, &node.root, &mut source_files);
+        collect_rs_files_for_target(root_dir, &node.root, node.kind, &root_src, &mut source_files);
     }
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -1659,6 +1801,7 @@ fn compile_unit(
                 nrx: &[],
                 dep_rec: None,
                 nrx_hash: String::new(),
+                nrx_path,
                 obj_path,
                 rlib_path,
                 cached: true,
@@ -1685,6 +1828,7 @@ fn compile_unit(
                     nrx: leaked,
                     dep_rec: Some(Arc::new(parsed)),
                     nrx_hash,
+                    nrx_path,
                     obj_path,
                     rlib_path,
                     cached: true,
@@ -1787,22 +1931,63 @@ fn compile_unit(
     }
     let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
     let mut preloaded: HashMap<PathBuf, SourceFile> = HashMap::with_capacity(source_files.len());
-    for (p, text) in &source_files {
-        if *p == node.root {
-            continue;
+    let extra_files: Vec<&(PathBuf, String)> = source_files.iter().filter(|(p, _)| *p != node.root).collect();
+    let parse_workers = worker_cap.map_or(jobs, |f| f(1)).min(extra_files.len());
+    if extra_files.len() >= 6 && parse_workers > 1 {
+        let next_idx = AtomicUsize::new(0);
+        let slots: Mutex<Vec<Option<(PathBuf, SourceFile)>>> = Mutex::new((0..extra_files.len()).map(|_| None).collect());
+        let env_ref = &env_vars;
+        let cfg_ref = &cfg;
+        let edition_val = node.edition;
+        let standalone_flag = sysroot.standalone;
+        std::thread::scope(|scope| {
+            for _ in 0..parse_workers {
+                scope.spawn(|| {
+                    let local_read = |p: &str| fs::read(p).ok();
+                    let local_menv = MacroEnv {
+                        env: Some(env_ref),
+                        read_file: Some(&local_read),
+                    };
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= extra_files.len() {
+                            break;
+                        }
+                        let (p, text) = extra_files[idx];
+                        let ps = p.to_string_lossy().into_owned();
+                        let sf = if !standalone_flag
+                            && lib_ref.is_none()
+                            && !has_macro_invocation(text)
+                            && !text.contains("cfg_attr")
+                            && let Ok(parsed) = parse_file(&ps, text.clone())
+                        {
+                            parsed
+                        } else {
+                            expand_file_with_library(&ps, text, edition_val, true, Some(cfg_ref), &local_menv, lib_ref)
+                        };
+                        slots.lock().unwrap()[idx] = Some((p.clone(), sf));
+                    }
+                });
+            }
+        });
+        for item in slots.into_inner().unwrap().into_iter().flatten() {
+            preloaded.insert(item.0, item.1);
         }
-        let ps = p.to_string_lossy().into_owned();
-        let sf = if !sysroot.standalone
-            && lib_ref.is_none()
-            && !has_macro_invocation(text)
-            && !text.contains("cfg_attr")
-            && let Ok(parsed) = parse_file(&ps, text.clone())
-        {
-            parsed
-        } else {
-            expand_file_with_library(&ps, text, node.edition, true, Some(&cfg), &menv, lib_ref)
-        };
-        preloaded.insert(p.clone(), sf);
+    } else {
+        for &(p, text) in &extra_files {
+            let ps = p.to_string_lossy().into_owned();
+            let sf = if !sysroot.standalone
+                && lib_ref.is_none()
+                && !has_macro_invocation(text)
+                && !text.contains("cfg_attr")
+                && let Ok(parsed) = parse_file(&ps, text.clone())
+            {
+                parsed
+            } else {
+                expand_file_with_library(&ps, text, node.edition, true, Some(&cfg), &menv, lib_ref)
+            };
+            preloaded.insert(p.clone(), sf);
+        }
     }
 
     let root_str = node.root.to_string_lossy().into_owned();
@@ -1915,6 +2100,7 @@ fn compile_unit(
         return Err(fail(format_refusal_summary(&built)));
     }
 
+    let emit_bin_nrx = node.kind == TargetKind::Bin && !sysroot.standalone && cfg!(all(target_os = "linux", target_arch = "x86_64"));
     if node.kind == TargetKind::Bin {
         wrap_void_main_for_bin(&mut built.module);
     }
@@ -1924,11 +2110,74 @@ fn compile_unit(
 
     let front_ms = front_started.elapsed().as_millis() as u64;
     let codegen_started = Instant::now();
-    let obj_bytes = nanorust_front::patch::compile_host_object_with_helpers(&built.module, true, &built.precompiled)
-        .map_err(|err| fail(format!("codegen failed: {err}")))?;
+    let want_nrx = node.kind != TargetKind::Bin || emit_bin_nrx;
+    let nrx_crate_name = if node.kind == TargetKind::Bin && dep_entries.iter().any(|(name, _)| *name == node.crate_name) {
+        format!("{}__bin", node.crate_name)
+    } else {
+        node.crate_name.clone()
+    };
+    let precompiled_exports: Vec<String> = if want_nrx {
+        built
+            .precompiled
+            .iter()
+            .filter(|(_, asm)| asm.linkage == IrLinkage::Export)
+            .map(|(name, _)| name.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut nrx_bytes = Vec::new();
+    let obj_bytes = if want_nrx && jobs >= 2 {
+        let module_ref = &built.module;
+        let precompiled_ref = &built.precompiled;
+        let pre_exp_ref = &precompiled_exports;
+        let items_ref = &built.items;
+        let world_ref = &mut built.world;
+        let root_ref = &node.root;
+        let macro_ref = &macro_imports;
+        let nrx_crate_ref = nrx_crate_name.as_str();
+        std::thread::scope(|scope| {
+            let cg_handle = scope.spawn(|| {
+                nanorust_front::patch::compile_host_object_with_helpers(module_ref, true, precompiled_ref)
+                    .map_err(|err| fail(format!("codegen failed: {err}")))
+            });
+            emit_native_nrx_parts(
+                nrx_crate_ref,
+                root_ref,
+                world_ref,
+                items_ref,
+                module_ref,
+                pre_exp_ref,
+                macro_ref,
+                &mut nrx_bytes,
+            );
+            cg_handle
+                .join()
+                .unwrap_or_else(|_| Err(fail("codegen worker panicked".to_string())))
+        })?
+    } else {
+        let cg = nanorust_front::patch::compile_host_object_with_helpers(&built.module, true, &built.precompiled)
+            .map_err(|err| fail(format!("codegen failed: {err}")))?;
+        if want_nrx {
+            emit_native_nrx_parts(
+                &nrx_crate_name,
+                &node.root,
+                &mut built.world,
+                &built.items,
+                &built.module,
+                &precompiled_exports,
+                &macro_imports,
+                &mut nrx_bytes,
+            );
+        }
+        cg
+    };
     let codegen_ms = codegen_started.elapsed().as_millis() as u64;
     write_atomic(&obj_path, &obj_bytes, 0o644).map_err(fail)?;
     if node.kind == TargetKind::Bin {
+        if emit_bin_nrx && !nrx_bytes.is_empty() {
+            let _ = write_atomic(&nrx_path, &nrx_bytes, 0o644);
+        }
         if let Some(st) = store {
             st.record_native_entry(&key, &obj_bytes, None, None);
         }
@@ -1937,6 +2186,7 @@ fn compile_unit(
             nrx: &[],
             dep_rec: None,
             nrx_hash: String::new(),
+            nrx_path,
             obj_path,
             rlib_path,
             cached: false,
@@ -1950,8 +2200,6 @@ fn compile_unit(
         });
     }
     let rlib_bytes = build_gnu_archive(&node.crate_name, &obj_bytes);
-    let mut nrx_bytes = Vec::new();
-    emit_native_nrx_into(&node.crate_name, &node.root, &mut built, &macro_imports, &mut nrx_bytes);
     let bytes_out = (obj_bytes.len() + rlib_bytes.len() + nrx_bytes.len()) as u64;
 
     write_atomic(&rlib_path, &rlib_bytes, 0o644).map_err(fail)?;
@@ -1969,6 +2217,7 @@ fn compile_unit(
         nrx: leaked,
         dep_rec: Some(Arc::new(parsed)),
         nrx_hash,
+        nrx_path,
         obj_path,
         rlib_path,
         cached: false,
@@ -3595,18 +3844,46 @@ fn compiler_exe_fingerprint() -> &'static str {
     static FINGERPRINT: OnceLock<String> = OnceLock::new();
     FINGERPRINT
         .get_or_init(|| {
-            let mut h = Hasher::new();
-            h.field("compiler_exe_v1", host_triple().as_bytes());
+            let cache_path = crate::config::nanorust_home().join("exe-fingerprint-v1.cache");
             if let Ok(exe) = env::current_exe() {
                 let resolved = fs::canonicalize(&exe).unwrap_or(exe);
-                if let Ok(bytes) = fs::read(&resolved) {
-                    h.field("exe_bytes", &bytes);
-                } else if let Ok(m) = fs::metadata(&resolved) {
-                    h.field("exe_len", &m.len().to_le_bytes());
-                    h.field("exe_mt", &m.mtime().to_le_bytes());
-                    h.field("exe_mtn", &m.mtime_nsec().to_le_bytes());
+                if let Ok(m) = fs::metadata(&resolved) {
+                    let key_line = format!(
+                        "{}|{}|{}|{}|{}|{}",
+                        resolved.to_string_lossy(),
+                        m.ino(),
+                        m.len(),
+                        m.mtime(),
+                        m.mtime_nsec(),
+                        host_triple()
+                    );
+                    if let Ok(cached) = fs::read_to_string(&cache_path)
+                        && let Some((k, hex)) = cached.trim().rsplit_once('|')
+                        && k == key_line
+                        && hex.len() == 64
+                    {
+                        return hex.to_string();
+                    }
+                    let mut h = Hasher::new();
+                    h.field("compiler_exe_v1", host_triple().as_bytes());
+                    if let Ok(bytes) = fs::read(&resolved) {
+                        h.field("exe_bytes", &bytes);
+                    } else {
+                        h.field("exe_len", &m.len().to_le_bytes());
+                        h.field("exe_mt", &m.mtime().to_le_bytes());
+                        h.field("exe_mtn", &m.mtime_nsec().to_le_bytes());
+                    }
+                    let hex = h.finish().hex();
+                    if let Some(parent) = cache_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let entry = format!("{key_line}|{hex}");
+                    let _ = write_atomic(&cache_path, entry.as_bytes(), 0o644);
+                    return hex;
                 }
             }
+            let mut h = Hasher::new();
+            h.field("compiler_exe_v1", host_triple().as_bytes());
             h.finish().hex()
         })
         .as_str()
@@ -4681,6 +4958,50 @@ fn collect_rs_files(dir: &Path, root: &Path, out: &mut Vec<(PathBuf, String)>) {
                 && let Ok(text) = fs::read_to_string(&p)
             {
                 out.push((p, text));
+            }
+        }
+    }
+}
+
+fn collect_rs_files_for_target(dir: &Path, root: &Path, kind: TargetKind, root_src: &str, out: &mut Vec<(PathBuf, String)>) {
+    let root_name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let parent_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if kind == TargetKind::Bin && parent_name == "bin" && root_name != "main.rs" {
+        if let Some(stem) = root.file_stem().and_then(|s| s.to_str()) {
+            let sub = dir.join(stem);
+            if sub.is_dir() {
+                collect_rs_files(&sub, root, out);
+            }
+        }
+        return;
+    }
+    let skip_main = kind == TargetKind::Lib && root_name == "lib.rs" && !root_src.contains("mod main");
+    let skip_lib = kind == TargetKind::Bin && root_name == "main.rs" && !root_src.contains("mod lib");
+    let skip_bin_dir = (kind == TargetKind::Lib && root_name == "lib.rs" && !root_src.contains("mod bin"))
+        || (kind == TargetKind::Bin && root_name == "main.rs" && !root_src.contains("mod bin"));
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                if d == dir && skip_bin_dir && p.file_name().and_then(|n| n.to_str()) == Some("bin") {
+                    continue;
+                }
+                stack.push(p);
+            } else if p != root && p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                if d == dir {
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if (skip_main && fname == "main.rs") || (skip_lib && fname == "lib.rs") {
+                        continue;
+                    }
+                }
+                if let Ok(text) = fs::read_to_string(&p) {
+                    out.push((p, text));
+                }
             }
         }
     }
@@ -6937,10 +7258,12 @@ fn hash_bytes(bytes: &[u8]) -> String {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     let mut f = fs::File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
     f.write_all(bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     drop(f);
@@ -6957,16 +7280,17 @@ fn fnv1a_64_native(bytes: &[u8]) -> u64 {
     h
 }
 
-fn emit_native_nrx_into(
+#[allow(clippy::too_many_arguments)]
+fn emit_native_nrx_parts(
     crate_name: &str,
     root_path: &Path,
-    built: &mut ColdProgram,
+    world: &mut FrontWorld,
+    items: &nanorust_front::collect::Items,
+    module: &nanorust_ir::Module,
+    precompiled_exports: &[String],
     macro_imports: &[(&str, Edition, &str)],
     out: &mut Vec<u8>,
 ) {
-    let world = &mut built.world;
-    let items = &built.items;
-    let module = &built.module;
     world.sync_nrx_meta();
     let mut b = NrxBuilder::new();
     let mut defaults = BTreeMap::new();
@@ -7003,13 +7327,7 @@ fn emit_native_nrx_into(
         .iter()
         .filter(|f| f.body.is_some() && f.linkage == IrLinkage::Export)
         .map(|f| f.name.as_str())
-        .chain(
-            built
-                .precompiled
-                .iter()
-                .filter(|(_, asm)| asm.linkage == IrLinkage::Export)
-                .map(|(name, _)| name.as_str()),
-        )
+        .chain(precompiled_exports.iter().map(String::as_str))
         .collect();
     let mut export_layout_tys: Vec<FrontTy> = Vec::new();
     let mut seen_layout_tys: FastSet<FrontTy> = FastSet::default();
@@ -7073,6 +7391,11 @@ fn emit_native_nrx_into(
             push_lay_ty(world, world.impl_self[idef]);
         }
     }
+    for (idx, &lid) in world.layout_of.raw.iter().enumerate() {
+        if lid != FRONT_NONE {
+            push_lay_ty(world, FrontTy(idx as u32));
+        }
+    }
 
     let mut foreign_needed: FastSet<u32> = FastSet::default();
     let mut seen_walk_tys: FastSet<FrontTy> = FastSet::default();
@@ -7133,6 +7456,9 @@ fn emit_native_nrx_into(
         }
     }
     for &ty in defaults.values() {
+        collect_foreign_in_ty(world, ty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+    }
+    for &ty in &export_layout_tys {
         collect_foreign_in_ty(world, ty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
     }
     for idef in &impl_defs_pre {
@@ -9426,7 +9752,12 @@ fn fast_stamp_path(opts: &NativeOpts, manifest_file: &Path, target_dir: &Path) -
         h.field("crt", crt.as_encoded_bytes());
     }
     h.field("manifest", manifest_file.to_string_lossy().as_bytes());
-    h.field("action", &[opts.action as u8]);
+    let action_key: u8 = if !opts.jit && matches!(opts.action, NativeAction::Build | NativeAction::Run) {
+        NativeAction::Build as u8
+    } else {
+        opts.action as u8
+    };
+    h.field("action", &[action_key]);
     h.field("release", &[u8::from(opts.release)]);
     h.field("standalone", &[u8::from(opts.standalone)]);
     h.field("jit", &[u8::from(opts.jit)]);
@@ -9996,9 +10327,195 @@ fn verify_watched(data: &[u8], pos: &mut usize) -> bool {
             *pos = end;
         }
     }
-    sources
-        .into_iter()
-        .all(|(path, digest)| fs::read(path).is_ok_and(|bytes| nanorust::sha256::digest(&bytes).0 == digest))
+    if sources.len() >= 12 {
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let next = AtomicUsize::new(0);
+        let workers = max_threads().min(4).min(sources.len());
+        let src_ref = &sources;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= src_ref.len() {
+                            break;
+                        }
+                        let (path, digest) = src_ref[idx];
+                        if !fs::read(path).is_ok_and(|bytes| nanorust::sha256::digest(&bytes).0 == digest) {
+                            failed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        !failed.load(Ordering::Relaxed)
+    } else {
+        sources
+            .into_iter()
+            .all(|(path, digest)| fs::read(path).is_ok_and(|bytes| nanorust::sha256::digest(&bytes).0 == digest))
+    }
+}
+
+enum WatchedCheck {
+    Clean,
+    OnlyRsChanged(Vec<PathBuf>),
+    Dirty,
+}
+
+fn inspect_watched_build(data: &[u8], pos: &mut usize) -> WatchedCheck {
+    let Some(count) = read_u32(data, pos) else {
+        return WatchedCheck::Dirty;
+    };
+    let mut rs_sources: Vec<(&Path, &[u8], bool)> = Vec::new();
+    let mut other_sources: Vec<(&Path, &[u8])> = Vec::new();
+    let mut dir_checks: Vec<(&Path, BTreeSet<PathBuf>)> = Vec::new();
+    for _ in 0..count {
+        let Some(&tag) = data.get(*pos) else {
+            return WatchedCheck::Dirty;
+        };
+        let kind = match tag {
+            k if k == WatchKind::Source as u8 => WatchKind::Source,
+            k if k == WatchKind::Directory as u8 => WatchKind::Directory,
+            k if k == WatchKind::Artifact as u8 => WatchKind::Artifact,
+            _ => return WatchedCheck::Dirty,
+        };
+        *pos += 1;
+        let Some(path) = read_path(data, pos) else {
+            return WatchedCheck::Dirty;
+        };
+        let Some(len) = read_u64(data, pos) else {
+            return WatchedCheck::Dirty;
+        };
+        let Some(mt) = read_i64(data, pos) else {
+            return WatchedCheck::Dirty;
+        };
+        let Some(mtn) = read_i64(data, pos) else {
+            return WatchedCheck::Dirty;
+        };
+        let stat_ok =
+            stat_tuple(path).is_some_and(|(clen, cmt, cmtn)| cmt == mt && cmtn == mtn && (kind == WatchKind::Directory || clen == len));
+        if kind == WatchKind::Source {
+            let end = *pos + nanorust::sha256::DIGEST_BYTES;
+            let Some(digest) = data.get(*pos..end) else {
+                return WatchedCheck::Dirty;
+            };
+            *pos = end;
+            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                rs_sources.push((path, digest, stat_ok));
+            } else {
+                if !stat_ok {
+                    return WatchedCheck::Dirty;
+                }
+                other_sources.push((path, digest));
+            }
+        } else if kind == WatchKind::Directory {
+            if !stat_ok {
+                let Ok(rd) = fs::read_dir(path) else {
+                    return WatchedCheck::Dirty;
+                };
+                let mut cur_rs: BTreeSet<PathBuf> = BTreeSet::new();
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        cur_rs.insert(p);
+                    }
+                }
+                dir_checks.push((path, cur_rs));
+            }
+        } else if !stat_ok {
+            return WatchedCheck::Dirty;
+        }
+    }
+    for (dir, cur_rs) in dir_checks {
+        let expected: BTreeSet<PathBuf> = rs_sources
+            .iter()
+            .filter(|(p, _, _)| p.parent() == Some(dir))
+            .map(|(p, _, _)| p.to_path_buf())
+            .collect();
+        if cur_rs != expected {
+            return WatchedCheck::Dirty;
+        }
+    }
+    for (path, digest) in other_sources {
+        if !fs::read(path).is_ok_and(|bytes| nanorust::sha256::digest(&bytes).0 == digest) {
+            return WatchedCheck::Dirty;
+        }
+    }
+    let changed: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let missing = std::sync::atomic::AtomicBool::new(false);
+    if rs_sources.len() >= 12 {
+        let next = AtomicUsize::new(0);
+        let workers = max_threads().min(4).min(rs_sources.len());
+        let rs_ref = &rs_sources;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if missing.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= rs_ref.len() {
+                            break;
+                        }
+                        let (path, digest, _) = rs_ref[idx];
+                        match fs::read(path) {
+                            Ok(bytes) => {
+                                if nanorust::sha256::digest(&bytes).0 != digest {
+                                    changed.lock().unwrap().push(path.to_path_buf());
+                                }
+                            }
+                            Err(_) => {
+                                missing.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    } else {
+        for (path, digest, _) in rs_sources {
+            match fs::read(path) {
+                Ok(bytes) => {
+                    if nanorust::sha256::digest(&bytes).0 != digest {
+                        changed.lock().unwrap().push(path.to_path_buf());
+                    }
+                }
+                Err(_) => {
+                    missing.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
+    if missing.load(Ordering::Relaxed) {
+        return WatchedCheck::Dirty;
+    }
+    let mut changed = changed.into_inner().unwrap();
+    if changed.is_empty() {
+        WatchedCheck::Clean
+    } else {
+        changed.sort();
+        WatchedCheck::OnlyRsChanged(changed)
+    }
+}
+
+fn read_watched_artifacts(data: &[u8], pos: &mut usize) -> Option<Vec<PathBuf>> {
+    let count = read_u32(data, pos)?;
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (path, kind) = read_watched_path(data, pos)?;
+        if kind != WatchKind::Artifact {
+            return None;
+        }
+        out.push(path.to_path_buf());
+    }
+    Some(out)
 }
 
 fn write_fast_build_stamp(
@@ -10084,11 +10601,1359 @@ fn write_fast_run_stamp(
     let _ = write_atomic(&path, &buf, 0o644);
 }
 
-fn try_fast_warm_path(opts: &NativeOpts, manifest_file: &Path, started: Instant) -> Result<Option<i32>, String> {
+const PATCH_META_MAGIC: &[u8; 8] = b"NRPTCH01";
+
+fn patch_meta_path(stamp_path: &Path) -> PathBuf {
+    stamp_path.with_extension("patch")
+}
+
+fn edition_to_u8(edition: Edition) -> u8 {
+    match edition {
+        Edition::E2015 => 0,
+        Edition::E2018 => 1,
+        Edition::E2021 => 2,
+        Edition::E2024 => 3,
+    }
+}
+
+fn edition_from_u8(tag: u8) -> Option<Edition> {
+    match tag {
+        0 => Some(Edition::E2015),
+        1 => Some(Edition::E2018),
+        2 => Some(Edition::E2021),
+        3 => Some(Edition::E2024),
+        _ => None,
+    }
+}
+
+struct PatchCrateMeta {
+    crate_name: String,
+    is_bin: bool,
+    edition: Edition,
+    root_path: PathBuf,
+    nrx_path: PathBuf,
+    dep_nrx_paths: Vec<PathBuf>,
+    cfg: Vec<(String, Option<String>)>,
+    linked_bins: Vec<PathBuf>,
+    table_bytes: Vec<u8>,
+}
+
+struct PatchMeta {
+    cache_dir: PathBuf,
+    sysroot_nrx_dir: PathBuf,
+    sysroot_rlibs: Vec<PathBuf>,
+    sysroot_home: PathBuf,
+    needs_remap: bool,
+    alloc_prefix: Option<String>,
+    catch_unwind_cleanup: Option<String>,
+    pointer_fmt_inner: Option<String>,
+    crates: Vec<PatchCrateMeta>,
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(s) => {
+            buf.push(1);
+            push_bytes(buf, s.as_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn read_opt_string(data: &[u8], pos: &mut usize) -> Option<Option<String>> {
+    let tag = *data.get(*pos)?;
+    *pos += 1;
+    match tag {
+        0 => Some(None),
+        1 => {
+            let len = read_u32(data, pos)? as usize;
+            let bytes = data.get(*pos..*pos + len)?;
+            *pos += len;
+            Some(Some(std::str::from_utf8(bytes).ok()?.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn read_string(data: &[u8], pos: &mut usize) -> Option<String> {
+    let len = read_u32(data, pos)? as usize;
+    let bytes = data.get(*pos..*pos + len)?;
+    *pos += len;
+    Some(std::str::from_utf8(bytes).ok()?.to_string())
+}
+
+fn read_bytes_vec(data: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    let len = read_u32(data, pos)? as usize;
+    let bytes = data.get(*pos..*pos + len)?;
+    *pos += len;
+    Some(bytes.to_vec())
+}
+
+fn encode_patch_meta(meta: &PatchMeta) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(8192);
+    buf.extend_from_slice(PATCH_META_MAGIC);
+    push_bytes(&mut buf, meta.cache_dir.to_str()?.as_bytes());
+    push_bytes(&mut buf, meta.sysroot_nrx_dir.to_str()?.as_bytes());
+    push_u32(&mut buf, meta.sysroot_rlibs.len() as u32);
+    for p in &meta.sysroot_rlibs {
+        push_bytes(&mut buf, p.to_str()?.as_bytes());
+    }
+    push_bytes(&mut buf, meta.sysroot_home.to_str()?.as_bytes());
+    buf.push(u8::from(meta.needs_remap));
+    push_opt_str(&mut buf, meta.alloc_prefix.as_deref());
+    push_opt_str(&mut buf, meta.catch_unwind_cleanup.as_deref());
+    push_opt_str(&mut buf, meta.pointer_fmt_inner.as_deref());
+    push_u32(&mut buf, meta.crates.len() as u32);
+    for c in &meta.crates {
+        push_bytes(&mut buf, c.crate_name.as_bytes());
+        buf.push(u8::from(c.is_bin));
+        buf.push(edition_to_u8(c.edition));
+        push_bytes(&mut buf, c.root_path.to_str()?.as_bytes());
+        push_bytes(&mut buf, c.nrx_path.to_str()?.as_bytes());
+        push_u32(&mut buf, c.dep_nrx_paths.len() as u32);
+        for d in &c.dep_nrx_paths {
+            push_bytes(&mut buf, d.to_str()?.as_bytes());
+        }
+        push_u32(&mut buf, c.cfg.len() as u32);
+        for (k, v) in &c.cfg {
+            push_bytes(&mut buf, k.as_bytes());
+            push_opt_str(&mut buf, v.as_deref());
+        }
+        push_u32(&mut buf, c.linked_bins.len() as u32);
+        for b in &c.linked_bins {
+            push_bytes(&mut buf, b.to_str()?.as_bytes());
+        }
+        push_bytes(&mut buf, &c.table_bytes);
+    }
+    Some(buf)
+}
+
+fn decode_patch_meta(data: &[u8]) -> Option<PatchMeta> {
+    if data.len() < PATCH_META_MAGIC.len() || &data[..PATCH_META_MAGIC.len()] != PATCH_META_MAGIC {
+        return None;
+    }
+    let mut pos = PATCH_META_MAGIC.len();
+    let cache_dir = read_path(data, &mut pos)?.to_path_buf();
+    let sysroot_nrx_dir = read_path(data, &mut pos)?.to_path_buf();
+    let n_rlibs = read_u32(data, &mut pos)? as usize;
+    let mut sysroot_rlibs = Vec::with_capacity(n_rlibs);
+    for _ in 0..n_rlibs {
+        sysroot_rlibs.push(read_path(data, &mut pos)?.to_path_buf());
+    }
+    let sysroot_home = read_path(data, &mut pos)?.to_path_buf();
+    let needs_remap = *data.get(pos)? != 0;
+    pos += 1;
+    let alloc_prefix = read_opt_string(data, &mut pos)?;
+    let catch_unwind_cleanup = read_opt_string(data, &mut pos)?;
+    let pointer_fmt_inner = read_opt_string(data, &mut pos)?;
+    let n_crates = read_u32(data, &mut pos)? as usize;
+    let mut crates = Vec::with_capacity(n_crates);
+    for _ in 0..n_crates {
+        let crate_name = read_string(data, &mut pos)?;
+        let is_bin = *data.get(pos)? != 0;
+        pos += 1;
+        let edition = edition_from_u8(*data.get(pos)?)?;
+        pos += 1;
+        let root_path = read_path(data, &mut pos)?.to_path_buf();
+        let nrx_path = read_path(data, &mut pos)?.to_path_buf();
+        let n_deps = read_u32(data, &mut pos)? as usize;
+        let mut dep_nrx_paths = Vec::with_capacity(n_deps);
+        for _ in 0..n_deps {
+            dep_nrx_paths.push(read_path(data, &mut pos)?.to_path_buf());
+        }
+        let n_cfg = read_u32(data, &mut pos)? as usize;
+        let mut cfg = Vec::with_capacity(n_cfg);
+        for _ in 0..n_cfg {
+            let k = read_string(data, &mut pos)?;
+            let v = read_opt_string(data, &mut pos)?;
+            cfg.push((k, v));
+        }
+        let n_bins = read_u32(data, &mut pos)? as usize;
+        let mut linked_bins = Vec::with_capacity(n_bins);
+        for _ in 0..n_bins {
+            linked_bins.push(read_path(data, &mut pos)?.to_path_buf());
+        }
+        let table_bytes = read_bytes_vec(data, &mut pos)?;
+        crates.push(PatchCrateMeta {
+            crate_name,
+            is_bin,
+            edition,
+            root_path,
+            nrx_path,
+            dep_nrx_paths,
+            cfg,
+            linked_bins,
+            table_bytes,
+        });
+    }
+    if pos != data.len() {
+        return None;
+    }
+    Some(PatchMeta {
+        cache_dir,
+        sysroot_nrx_dir,
+        sysroot_rlibs,
+        sysroot_home,
+        needs_remap,
+        alloc_prefix,
+        catch_unwind_cleanup,
+        pointer_fmt_inner,
+        crates,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_patch_meta(
+    opts: &NativeOpts,
+    manifest_file: &Path,
+    target_dir: &Path,
+    cache_dir: &Path,
+    sysroot: &SysrootPaths,
+    nodes: &[DagNode],
+    transitive_deps: &[Vec<usize>],
+    compiled: &[Option<CompiledUnit>],
+    bin_node_ids: &[(String, usize)],
+    linked_bins: &[(String, PathBuf)],
+) {
+    let Some(sysroot_nrx_dir) = sysroot.nrx_dir.clone() else {
+        return;
+    };
+    let mut bin_by_name: HashMap<&str, &Path> = HashMap::new();
+    for (name, path) in linked_bins {
+        bin_by_name.insert(name.as_str(), path.as_path());
+    }
+    let mut node_bins: Vec<Vec<PathBuf>> = vec![Vec::new(); nodes.len()];
+    for (bin_name, nid) in bin_node_ids {
+        let Some(&bin_path) = bin_by_name.get(bin_name.as_str()) else {
+            continue;
+        };
+        node_bins[*nid].push(bin_path.to_path_buf());
+        for &dep_id in &transitive_deps[*nid] {
+            node_bins[dep_id].push(bin_path.to_path_buf());
+        }
+    }
+    let mut job_indices: Vec<usize> = Vec::new();
+    for (nid, unit_opt) in compiled.iter().enumerate() {
+        if unit_opt.is_some() && !node_bins[nid].is_empty() && nodes[nid].dep_aliases.is_empty() {
+            job_indices.push(nid);
+        }
+    }
+    let table_slots: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(vec![None; job_indices.len()]);
+    let next = AtomicUsize::new(0);
+    let workers = opts.jobs.min(4).min(job_indices.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut disk = nanorust_front::splice::DiskSources;
+                loop {
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    if pos >= job_indices.len() {
+                        break;
+                    }
+                    let nid = job_indices[pos];
+                    let node = &nodes[nid];
+                    if let Some(root_str) = node.root.to_str()
+                        && let Ok(table) = nanorust_syntax::crate_table::build(root_str, node.edition, "", &mut disk)
+                    {
+                        let mut encoded = Vec::new();
+                        nanorust_syntax::crate_table::encode(&table, &mut encoded);
+                        table_slots.lock().unwrap()[pos] = Some(encoded);
+                    }
+                }
+            });
+        }
+    });
+    let table_slots = table_slots.into_inner().unwrap();
+    let mut crates = Vec::with_capacity(job_indices.len());
+    for (pos, nid) in job_indices.into_iter().enumerate() {
+        let Some(table_bytes) = table_slots[pos].clone() else {
+            continue;
+        };
+        let node = &nodes[nid];
+        let Some(unit) = compiled[nid].as_ref() else {
+            continue;
+        };
+        if !unit.nrx_path.is_file() {
+            continue;
+        }
+        let mut cfg = default_host_cfg();
+        for feat in &node.active_features {
+            cfg.push(("feature".to_string(), Some(feat.clone())));
+        }
+        for (k, v) in &node.extra_cfgs {
+            cfg.push((k.clone(), v.clone()));
+        }
+        cfg.sort();
+        cfg.dedup();
+        let mut dep_nrx_paths: Vec<PathBuf> = Vec::new();
+        for &dep_id in &transitive_deps[nid] {
+            if let Some(du) = compiled[dep_id].as_ref()
+                && du.nrx_path.is_file()
+            {
+                dep_nrx_paths.push(du.nrx_path.clone());
+            }
+        }
+        let compile_crate_name =
+            if node.kind == TargetKind::Bin && transitive_deps[nid].iter().any(|&d| nodes[d].crate_name == node.crate_name) {
+                format!("{}__bin", node.crate_name)
+            } else {
+                node.crate_name.clone()
+            };
+        crates.push(PatchCrateMeta {
+            crate_name: compile_crate_name,
+            is_bin: node.kind == TargetKind::Bin,
+            edition: node.edition,
+            root_path: node.root.clone(),
+            nrx_path: unit.nrx_path.clone(),
+            dep_nrx_paths,
+            cfg,
+            linked_bins: node_bins[nid].clone(),
+            table_bytes,
+        });
+    }
+    let meta = PatchMeta {
+        cache_dir: cache_dir.to_path_buf(),
+        sysroot_nrx_dir,
+        sysroot_rlibs: sysroot.rlibs.clone(),
+        sysroot_home: sysroot.home.clone(),
+        needs_remap: sysroot.needs_remap,
+        alloc_prefix: sysroot.alloc_prefix.clone(),
+        catch_unwind_cleanup: sysroot.catch_unwind_cleanup.clone(),
+        pointer_fmt_inner: sysroot.pointer_fmt_inner.clone(),
+        crates,
+    };
+    let Some(bytes) = encode_patch_meta(&meta) else {
+        return;
+    };
+    let stamp = fast_stamp_path(opts, manifest_file, target_dir);
+    let mpath = patch_meta_path(&stamp);
+    if let Some(parent) = mpath.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = write_atomic(&mpath, &bytes, 0o644);
+}
+
+fn mmap_readonly_static(path: &Path) -> Option<&'static [u8]> {
+    use std::os::unix::io::AsRawFd;
+    let file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len() as usize;
+    if len == 0 {
+        return Some(&[]);
+    }
+    let addr = unsafe {
+        nanorust_sys::mmap(
+            std::ptr::null_mut(),
+            len,
+            nanorust_sys::PROT_READ,
+            nanorust_sys::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if addr as usize == usize::MAX {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
+}
+
+fn load_nrx_dir_mmap(dir: &Path) -> Result<Vec<&'static [u8]>, String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("nrx"))
+        .collect();
+    paths.sort();
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        if let Some(bytes) = mmap_readonly_static(&p) {
+            out.push(bytes);
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_whole_workspace_lazy_bin(
+    opts: &NativeOpts,
+    manifest_file: &Path,
+    ws_root: &Path,
+    target_dir: &Path,
+    profile_dir: &Path,
+    cache_dir: &Path,
+    packages: &[ResolvedPackage],
+    visited_list: &[usize],
+    nodes: &[DagNode],
+    transitive_deps: &[Vec<usize>],
+    pkg_build_results: &HashMap<usize, BuildScriptResult>,
+    bin_entry: &(String, usize),
+    sysroot: &SysrootPaths,
+    config: &Config,
+    store: Option<&Store>,
+    cwd: &Path,
+    started: Instant,
+) -> Result<Option<i32>, String> {
+    let (bin_name, bin_nid) = bin_entry;
+    let bin_node = &nodes[*bin_nid];
+    let dep_ids = &transitive_deps[*bin_nid];
+    if dep_ids.is_empty() || !bin_node.dep_aliases.is_empty() || !bin_node.extra_cfgs.is_empty() || !bin_node.extra_env.is_empty() {
+        return Ok(None);
+    }
+    let base_deps = sysroot.base_deps(opts.jobs)?;
+    let mut seen_names: HashSet<&str> = HashSet::with_capacity(dep_ids.len());
+    let mut sorted_deps: Vec<(&str, usize)> = Vec::with_capacity(dep_ids.len());
+    for &did in dep_ids {
+        let dep = &nodes[did];
+        if !dep.dep_aliases.is_empty()
+            || !dep.extra_cfgs.is_empty()
+            || !dep.extra_env.is_empty()
+            || !dep.link_libs.is_empty()
+            || !dep.link_search.is_empty()
+            || base_deps.krates.contains(&dep.crate_name)
+            || !seen_names.insert(dep.crate_name.as_str())
+        {
+            return Ok(None);
+        }
+        sorted_deps.push((dep.crate_name.as_str(), did));
+    }
+    sorted_deps.sort();
+
+    let all_nids: Vec<usize> = sorted_deps.iter().map(|&(_, id)| id).chain(std::iter::once(*bin_nid)).collect();
+    let mut per_crate_files: Vec<Vec<(PathBuf, String)>> = Vec::with_capacity(all_nids.len());
+    let mut per_crate_cfg: Vec<Vec<(String, Option<String>)>> = Vec::with_capacity(all_nids.len());
+    let mut per_crate_env: Vec<BTreeMap<String, String>> = Vec::with_capacity(all_nids.len());
+    for &nid in &all_nids {
+        let node = &nodes[nid];
+        let Ok(root_src) = fs::read_to_string(&node.root) else {
+            return Ok(None);
+        };
+        let mut files = Vec::new();
+        files.push((node.root.clone(), root_src.clone()));
+        if let Some(root_dir) = node.root.parent() {
+            collect_rs_files_for_target(root_dir, &node.root, node.kind, &root_src, &mut files);
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut cfg = default_host_cfg();
+        for feat in &node.active_features {
+            cfg.push(("feature".to_string(), Some(feat.clone())));
+        }
+        cfg.sort();
+        cfg.dedup();
+        per_crate_files.push(files);
+        per_crate_cfg.push(cfg);
+        per_crate_env.push(build_cargo_env(node));
+    }
+
+    let mut kh = Hasher::new();
+    kh.field("v", b"nanorust-wwlazy-v1");
+    kh.field("compiler_exe", compiler_exe_fingerprint().as_bytes());
+    kh.field("host", host_triple().as_bytes());
+    kh.field("target_features", &host_target_features().to_le_bytes());
+    kh.field("auto_tier", &[u8::from(auto_tier_enabled())]);
+    kh.field("bin_name", bin_name.as_bytes());
+    if let Some(prefix) = &sysroot.alloc_prefix {
+        kh.field("alloc_prefix", prefix.as_bytes());
+    }
+    if let Some(cleanup) = &sysroot.catch_unwind_cleanup {
+        kh.field("std_cleanup", cleanup.as_bytes());
+    }
+    sysroot.hash_pointer_formatter(&mut kh);
+    for (ci, &nid) in all_nids.iter().enumerate() {
+        let node = &nodes[nid];
+        kh.field("crate", node.crate_name.as_bytes());
+        kh.field("edition", format!("{:?}", node.edition).as_bytes());
+        for (k, v) in &per_crate_cfg[ci] {
+            kh.field("cfg_k", k.as_bytes());
+            kh.field("cfg_v", v.as_deref().unwrap_or("").as_bytes());
+        }
+        for (k, v) in &per_crate_env[ci] {
+            kh.field("env_k", k.as_bytes());
+            kh.field("env_v", v.as_bytes());
+        }
+        for (path, text) in &per_crate_files[ci] {
+            let rel = path.strip_prefix(&node.manifest_dir).unwrap_or(path);
+            kh.field("src_path", rel.to_string_lossy().as_bytes());
+            kh.field("src_bytes", text.as_bytes());
+        }
+    }
+    let key = kh.finish().hex();
+    let short_key = &key[..24];
+    let obj_path = cache_dir.join(format!("{}-ww-{short_key}.o", bin_node.crate_name));
+    let nrx_path = cache_dir.join(format!("{}-ww-{short_key}.nrx", bin_node.crate_name));
+
+    let cached = (obj_path.is_file() && nrx_path.is_file())
+        || store.is_some_and(|st| st.restore_native_entry(&key, &obj_path, None, Some(&nrx_path)));
+    if !cached {
+        let bin_cidx = sorted_deps.len();
+        let mut per_crate_exports: Vec<Arc<str>> = Vec::with_capacity(all_nids.len());
+        let mut crate_libs: Vec<nanorust_syntax::expand::Library> = Vec::with_capacity(all_nids.len());
+        for (ci, &nid) in all_nids.iter().enumerate() {
+            let node = &nodes[nid];
+            let mut dep_macro_crates = BTreeSet::new();
+            for &dep_id in &node.deps {
+                dep_macro_crates.insert(nodes[dep_id].crate_name.clone());
+            }
+            let exports = macro_exports(node, &per_crate_files[ci], &per_crate_cfg[ci], &dep_macro_crates);
+            per_crate_exports.push(exports);
+            let mut mlib = nanorust_syntax::expand::Library::default();
+            if per_crate_files[ci].iter().any(|(_, text)| text.contains("macro_rules")) {
+                let root_dir = node.root.parent().unwrap_or(&node.manifest_dir);
+                let pairs: Vec<(&str, Option<&str>)> = per_crate_cfg[ci].iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+                for (p, text) in &per_crate_files[ci] {
+                    let module = if *p == node.root {
+                        String::new()
+                    } else {
+                        let rel = p.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                        nanorust_syntax::expand::module_of(rel)
+                    };
+                    mlib.add_local_file(&p.to_string_lossy(), &module, text, node.edition, &pairs);
+                }
+            }
+            crate_libs.push(mlib);
+        }
+        if per_crate_exports.iter().take(bin_cidx).any(|e| !e.is_empty()) {
+            for (ci, &nid) in all_nids.iter().enumerate() {
+                for &dep_id in &transitive_deps[nid] {
+                    if let Some(dpos) = sorted_deps.iter().position(|&(_, id)| id == dep_id) {
+                        let exp = &per_crate_exports[dpos];
+                        if !exp.is_empty() {
+                            let dnode = &nodes[dep_id];
+                            crate_libs[ci].add_source_edition(&dnode.crate_name, "", exp, dnode.edition);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut flat_jobs: Vec<(usize, bool, PathBuf, String)> = Vec::new();
+        for (ci, files) in per_crate_files.into_iter().enumerate() {
+            let root_p = &nodes[all_nids[ci]].root;
+            for (p, text) in files {
+                let is_root = p == *root_p;
+                flat_jobs.push((ci, is_root, p, text));
+            }
+        }
+        let mut order: Vec<(usize, usize)> = flat_jobs.iter().enumerate().map(|(i, (_, _, _, t))| (i, t.len())).collect();
+        order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let workers = opts.jobs.min(flat_jobs.len()).max(1);
+        let parsed_slots: Mutex<Vec<Option<SourceFile>>> = Mutex::new((0..flat_jobs.len()).map(|_| None).collect());
+        let next_pos = AtomicUsize::new(0);
+        let flat_ref = &flat_jobs;
+        let order_ref = &order;
+        let cfg_ref = &per_crate_cfg;
+        let env_ref = &per_crate_env;
+        let libs_ref = &crate_libs;
+        let all_nids_ref = &all_nids;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let disk_read = |p: &str| fs::read(p).ok();
+                    loop {
+                        let pos = next_pos.fetch_add(1, Ordering::Relaxed);
+                        if pos >= order_ref.len() {
+                            break;
+                        }
+                        let slot = order_ref[pos].0;
+                        let (ci, is_root, ref path, ref text) = flat_ref[slot];
+                        let ed = nodes[all_nids_ref[ci]].edition;
+                        let lib_opt = (!libs_ref[ci].is_empty()).then_some(&libs_ref[ci]);
+                        let menv = MacroEnv {
+                            env: Some(&env_ref[ci]),
+                            read_file: Some(&disk_read),
+                        };
+                        let ps = path.to_string_lossy().into_owned();
+                        let sf = if !is_root
+                            && lib_opt.is_none()
+                            && !has_macro_invocation(text)
+                            && !text.contains("cfg_attr")
+                            && let Ok(parsed) = parse_file(&ps, text.clone())
+                        {
+                            parsed
+                        } else {
+                            expand_file_with_library(&ps, text, ed, true, Some(&cfg_ref[ci]), &menv, lib_opt)
+                        };
+                        parsed_slots.lock().unwrap()[slot] = Some(sf);
+                    }
+                });
+            }
+        });
+        let parsed_slots = parsed_slots.into_inner().unwrap();
+        let mut dep_roots: Vec<Option<SourceFile>> = (0..sorted_deps.len()).map(|_| None).collect();
+        let mut dep_maps: Vec<BTreeMap<PathBuf, SourceFile>> = (0..sorted_deps.len()).map(|_| BTreeMap::new()).collect();
+        let mut bin_root_sf: Option<SourceFile> = None;
+        let mut bin_preloaded: HashMap<PathBuf, SourceFile> = HashMap::new();
+        for ((ci, is_root, path, _), sf_opt) in flat_jobs.into_iter().zip(parsed_slots) {
+            let Some(sf) = sf_opt else {
+                continue;
+            };
+            if ci == bin_cidx {
+                if is_root {
+                    bin_root_sf = Some(sf);
+                } else {
+                    bin_preloaded.insert(path, sf);
+                }
+            } else if is_root {
+                dep_roots[ci] = Some(sf);
+            } else {
+                dep_maps[ci].insert(path, sf);
+            }
+        }
+        let Some(root_sf) = bin_root_sf else {
+            return Ok(None);
+        };
+        let mut workspace_deps: Vec<WorkspaceDep> = Vec::with_capacity(sorted_deps.len());
+        for ((name, _), (r_opt, files)) in sorted_deps.iter().zip(dep_roots.into_iter().zip(dep_maps)) {
+            let Some(root) = r_opt else {
+                return Ok(None);
+            };
+            workspace_deps.push(WorkspaceDep {
+                name: (*name).to_string(),
+                root,
+                files,
+            });
+        }
+
+        let bin_cfg = per_crate_cfg[bin_cidx].clone();
+        let bin_env = per_crate_env[bin_cidx].clone();
+        let bin_lib_ref = (!crate_libs[bin_cidx].is_empty()).then_some(&crate_libs[bin_cidx]);
+        let bin_ed = bin_node.edition;
+        let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+            let parent_path = Path::new(parent);
+            let dir = parent_path.parent()?;
+            let stem = parent_path.file_stem()?.to_str()?;
+            let candidates = if matches!(stem, "lib" | "main" | "mod") {
+                [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+            } else {
+                [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+            };
+            for candidate in candidates {
+                if let Some(sf) = bin_preloaded.remove(&candidate) {
+                    return Some(sf);
+                }
+                if let Ok(text) = fs::read_to_string(&candidate) {
+                    let ps = candidate.to_string_lossy().into_owned();
+                    let mod_read = |p: &str| fs::read(p).ok();
+                    let menv = MacroEnv {
+                        env: Some(&bin_env),
+                        read_file: Some(&mod_read),
+                    };
+                    return Some(expand_file_with_library(
+                        &ps,
+                        &text,
+                        bin_ed,
+                        true,
+                        Some(&bin_cfg),
+                        &menv,
+                        bin_lib_ref,
+                    ));
+                }
+            }
+            None
+        };
+
+        let compile_crate_name = if sorted_deps.iter().any(|(name, _)| *name == bin_node.crate_name) {
+            format!("{}__bin", bin_node.crate_name)
+        } else {
+            bin_node.crate_name.clone()
+        };
+        let nrx_crate_name = compile_crate_name.clone();
+        let cold_cfg = ColdConfig {
+            crate_name: compile_crate_name,
+            cfg: Some(bin_cfg.clone()),
+            overflow_checks: false,
+            panic_symbols: build_panic_symbols(sysroot),
+            workspace_deps,
+        };
+        let lazy_cfg = LazyConfig {
+            enabled: true,
+            whole_workspace: true,
+            include_pub_roots: false,
+            roots: Vec::new(),
+        };
+        let jobs_cap = opts.jobs.max(1);
+        let cap_fn = |_: usize| -> usize { jobs_cap };
+        let Ok((mut built, _)) =
+            build_crate_with_shared_deps_timed_lazy(root_sf, &mut load, base_deps, &[], cold_cfg, Some(&cap_fn), None, Some(&lazy_cfg))
+        else {
+            return Ok(None);
+        };
+        if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
+            if env::var_os("NANORUST_DEBUG").is_some() {
+                eprintln!(
+                    "nanorust-wwlazy: fallback for {bin_name}: sig_err={} refused={} unresolved={} sample={:?}",
+                    built.signature_errors,
+                    built.refused.len(),
+                    built.unresolved_extern_calls,
+                    built.refused.iter().take(5).collect::<Vec<_>>()
+                );
+            }
+            return Ok(None);
+        }
+        wrap_void_main_for_bin(&mut built.module);
+        sysroot.remap_module_imports(&mut built.module);
+        apply_host_target_features(&mut built.module);
+        guard_fast_tier_brif_pending(&mut built.module);
+        let precompiled_exports: Vec<String> = built
+            .precompiled
+            .iter()
+            .filter(|(_, asm)| asm.linkage == IrLinkage::Export)
+            .map(|(name, _)| name.clone())
+            .collect();
+        built.world.skip_nrx_meta = false;
+        let mut nrx_bytes = Vec::new();
+        let obj_bytes = if opts.jobs >= 2 {
+            let module_ref = &built.module;
+            let precompiled_ref = &built.precompiled;
+            let pre_exp_ref = &precompiled_exports;
+            let items_ref = &built.items;
+            let world_ref = &mut built.world;
+            let root_ref = &bin_node.root;
+            let nrx_name_ref = nrx_crate_name.as_str();
+            let res = std::thread::scope(|scope| {
+                let cg_handle = scope.spawn(|| nanorust_front::patch::compile_host_object_with_helpers(module_ref, true, precompiled_ref));
+                emit_native_nrx_parts(
+                    nrx_name_ref,
+                    root_ref,
+                    world_ref,
+                    items_ref,
+                    module_ref,
+                    pre_exp_ref,
+                    &[],
+                    &mut nrx_bytes,
+                );
+                cg_handle.join().unwrap_or_else(|_| Err("codegen worker panicked".to_string()))
+            });
+            let Ok(bytes) = res else {
+                return Ok(None);
+            };
+            bytes
+        } else {
+            let Ok(bytes) = nanorust_front::patch::compile_host_object_with_helpers(&built.module, true, &built.precompiled) else {
+                return Ok(None);
+            };
+            emit_native_nrx_parts(
+                &nrx_crate_name,
+                &bin_node.root,
+                &mut built.world,
+                &built.items,
+                &built.module,
+                &precompiled_exports,
+                &[],
+                &mut nrx_bytes,
+            );
+            bytes
+        };
+        write_atomic(&obj_path, &obj_bytes, 0o644)?;
+        write_atomic(&nrx_path, &nrx_bytes, 0o644)?;
+        if let Some(st) = store {
+            st.record_native_entry(&key, &obj_bytes, None, Some(&nrx_bytes));
+        }
+    }
+
+    let out_bin = profile_dir.join(bin_name);
+    let linked_count = if opts.action != NativeAction::Check {
+        let did_link = link_native_executable(
+            &obj_path,
+            &[],
+            &[],
+            &bin_node.link_libs,
+            &bin_node.link_search,
+            sysroot,
+            config,
+            &out_bin,
+            cache_dir,
+        )?;
+        usize::from(did_link)
+    } else {
+        0
+    };
+    let out_paths: Vec<PathBuf> = if opts.action != NativeAction::Check {
+        vec![out_bin.clone()]
+    } else {
+        Vec::new()
+    };
+    if let Some(watched) = collect_fast_inputs(manifest_file, ws_root, packages, visited_list, nodes, pkg_build_results, false) {
+        write_fast_build_stamp(opts, manifest_file, target_dir, nodes.len() as u32, &watched, &out_paths);
+    }
+    if opts.action != NativeAction::Check
+        && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && nrx_path.is_file()
+        && let Some(sysroot_nrx_dir) = sysroot.nrx_dir.clone()
+        && let Some(root_str) = bin_node.root.to_str()
+    {
+        let mut disk = nanorust_front::splice::DiskSources;
+        if let Ok(table) = nanorust_syntax::crate_table::build(root_str, bin_node.edition, "", &mut disk) {
+            let mut table_bytes = Vec::new();
+            nanorust_syntax::crate_table::encode(&table, &mut table_bytes);
+            let mut cfg = default_host_cfg();
+            for feat in &bin_node.active_features {
+                cfg.push(("feature".to_string(), Some(feat.clone())));
+            }
+            cfg.sort();
+            cfg.dedup();
+            let crate_name = if sorted_deps.iter().any(|(name, _)| *name == bin_node.crate_name) {
+                format!("{}__bin", bin_node.crate_name)
+            } else {
+                bin_node.crate_name.clone()
+            };
+            let meta = PatchMeta {
+                cache_dir: cache_dir.to_path_buf(),
+                sysroot_nrx_dir,
+                sysroot_rlibs: sysroot.rlibs.clone(),
+                sysroot_home: sysroot.home.clone(),
+                needs_remap: sysroot.needs_remap,
+                alloc_prefix: sysroot.alloc_prefix.clone(),
+                catch_unwind_cleanup: sysroot.catch_unwind_cleanup.clone(),
+                pointer_fmt_inner: sysroot.pointer_fmt_inner.clone(),
+                crates: vec![PatchCrateMeta {
+                    crate_name,
+                    is_bin: true,
+                    edition: bin_node.edition,
+                    root_path: bin_node.root.clone(),
+                    nrx_path: nrx_path.clone(),
+                    dep_nrx_paths: Vec::new(),
+                    cfg,
+                    linked_bins: vec![out_bin.clone()],
+                    table_bytes,
+                }],
+            };
+            if let Some(bytes) = encode_patch_meta(&meta) {
+                let stamp = fast_stamp_path(opts, manifest_file, target_dir);
+                let mpath = patch_meta_path(&stamp);
+                if let Some(parent) = mpath.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = write_atomic(&mpath, &bytes, 0o644);
+            }
+        }
+    }
+    if !opts.quiet {
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let cached_count = if cached { nodes.len() } else { 0 };
+        let compiled_count = if cached { 0 } else { 1 };
+        eprintln!(
+            "nanorust-native: {} crates ({cached_count} cached, {compiled_count} compiled, {linked_count} linked, 0 build-scripts, lazy-bfs); wall {wall_ms:.1}ms",
+            nodes.len()
+        );
+    }
+    if opts.action == NativeAction::Run {
+        let status = Command::new(&out_bin)
+            .args(&opts.run_args)
+            .current_dir(cwd)
+            .status()
+            .map_err(|e| format!("execute {}: {e}", out_bin.display()))?;
+        return Ok(Some(status.code().unwrap_or(1)));
+    }
+    Ok(Some(0))
+}
+
+fn link_identity_of(path: &Path) -> Option<[u64; 3]> {
+    let m = fs::metadata(path).ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    let mtime = (m.mtime() as u64).wrapping_mul(1_000_000_000).wrapping_add(m.mtime_nsec() as u64);
+    Some([m.len(), mtime, m.ino()])
+}
+
+fn patch_binary_in_place_delta(delta_obj: &[u8], binary: &Path) -> Result<(usize, usize), String> {
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+    let bin_str = binary.to_string_lossy();
+    let state_path_str = nanorust_link::state_path(&bin_str);
+    let state_path = Path::new(&state_path_str);
+    let image_path = PathBuf::from(format!("{bin_str}.nanorust-image"));
+    if !state_path.is_file() || !image_path.is_file() {
+        return Err("missing nanorust-ld incremental state".to_string());
+    }
+    let state_ro = fs::File::open(state_path).map_err(|e| format!("open state: {e}"))?;
+    let state_len_u = state_ro.metadata().map_err(|e| format!("stat state: {e}"))?.len() as usize;
+    if state_len_u == 0 {
+        return Err("empty state".to_string());
+    }
+    let state_addr = unsafe {
+        nanorust_sys::mmap(
+            std::ptr::null_mut(),
+            state_len_u,
+            nanorust_sys::PROT_READ,
+            nanorust_sys::MAP_PRIVATE,
+            state_ro.as_raw_fd(),
+            0,
+        )
+    };
+    if state_addr as usize == usize::MAX {
+        return Err("mmap state failed".to_string());
+    }
+    let state_bytes = unsafe { std::slice::from_raw_parts(state_addr, state_len_u) };
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&image_path)
+        .map_err(|e| format!("open image: {e}"))?;
+    let len = file.metadata().map_err(|e| format!("stat image: {e}"))?.len() as usize;
+    if len == 0 {
+        unsafe {
+            nanorust_sys::munmap(state_addr, state_len_u);
+        }
+        return Err("empty image".to_string());
+    }
+    let addr = unsafe {
+        nanorust_sys::mmap(
+            std::ptr::null_mut(),
+            len,
+            nanorust_sys::PROT_READ | nanorust_sys::PROT_WRITE,
+            nanorust_sys::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if addr as usize == usize::MAX {
+        unsafe {
+            nanorust_sys::munmap(state_addr, state_len_u);
+        }
+        return Err("mmap image failed".to_string());
+    }
+    let image_slice = unsafe { std::slice::from_raw_parts_mut(addr, len) };
+    let patch_res = nanorust_link::patch_delta(image_slice, state_bytes, delta_obj);
+    unsafe {
+        nanorust_sys::munmap(addr, len);
+        nanorust_sys::munmap(state_addr, state_len_u);
+    }
+    drop(file);
+    drop(state_ro);
+    let delta = patch_res?;
+    if delta.trampolines == 0 {
+        return Err("delta patched zero functions".to_string());
+    }
+    if link_identity_of(&image_path) != link_identity_of(binary) {
+        let _ = fs::remove_file(binary);
+        fs::hard_link(&image_path, binary).map_err(|e| format!("hardlink image: {e}"))?;
+    }
+    let new_id = link_identity_of(&image_path).ok_or_else(|| "stat patched image failed".to_string())?;
+    let state_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(state_path)
+        .map_err(|e| format!("open state: {e}"))?;
+    let state_len = state_file.metadata().map_err(|e| format!("stat state: {e}"))?.len();
+    for (offset, bytes) in &delta.state_edits {
+        state_file
+            .write_all_at(bytes, *offset)
+            .map_err(|e| format!("write state edit: {e}"))?;
+    }
+    let mut trailer = [0u8; nanorust_link::IDENTITY_BYTES];
+    for (i, word) in new_id.iter().enumerate() {
+        trailer[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let trailer_off = state_len
+        .checked_sub(nanorust_link::IDENTITY_BYTES as u64)
+        .ok_or_else(|| "short state file".to_string())?;
+    state_file
+        .write_all_at(&trailer, trailer_off)
+        .map_err(|e| format!("write state trailer: {e}"))?;
+    Ok((delta.trampolines, delta.written as usize))
+}
+
+fn fn_has_inline_attr(table: &nanorust_syntax::crate_table::Table, key: &str) -> bool {
+    let Some(entry) = table.entries.iter().find(|e| e.key == key) else {
+        return true;
+    };
+    let Some(file) = table.files.get(entry.file as usize) else {
+        return true;
+    };
+    let Ok(text) = fs::read_to_string(&file.path) else {
+        return true;
+    };
+    let anchor = (entry.anchor as usize).min(text.len());
+    let start = anchor.saturating_sub(256);
+    let start = text.floor_char_boundary(start);
+    let prefix = &text[start..anchor];
+    prefix.contains("#[inline")
+}
+
+fn rewrite_fast_stamp_after_patch(data: &[u8], stamp_path: &Path, changed_rs: &[PathBuf]) -> bool {
+    if data.len() < 13 || &data[..8] != FAST_STAMP_MAGIC || data[8] != 1 {
+        return false;
+    }
+    let changed_set: HashSet<&Path> = changed_rs.iter().map(PathBuf::as_path).collect();
+    let changed_dirs: HashSet<&Path> = changed_rs.iter().filter_map(|p| p.parent()).collect();
+    let mut buf = data.to_vec();
+    let mut pos = 9usize;
+    let Some(_) = read_u32(data, &mut pos) else {
+        return false;
+    };
+    let Some(src_count) = read_u32(data, &mut pos) else {
+        return false;
+    };
+    for _ in 0..src_count {
+        let Some(&tag) = data.get(pos) else {
+            return false;
+        };
+        let kind = match tag {
+            k if k == WatchKind::Source as u8 => WatchKind::Source,
+            k if k == WatchKind::Directory as u8 => WatchKind::Directory,
+            k if k == WatchKind::Artifact as u8 => WatchKind::Artifact,
+            _ => return false,
+        };
+        pos += 1;
+        let Some(path) = read_path(data, &mut pos) else {
+            return false;
+        };
+        let stat_off = pos;
+        let Some(_) = read_u64(data, &mut pos) else {
+            return false;
+        };
+        let Some(_) = read_i64(data, &mut pos) else {
+            return false;
+        };
+        let Some(_) = read_i64(data, &mut pos) else {
+            return false;
+        };
+        let digest_off = pos;
+        if kind == WatchKind::Source {
+            pos += nanorust::sha256::DIGEST_BYTES;
+            if pos > data.len() {
+                return false;
+            }
+            if changed_set.contains(path) {
+                let Some((len, mt, mtn)) = stat_tuple(path) else {
+                    return false;
+                };
+                let Ok(bytes) = fs::read(path) else {
+                    return false;
+                };
+                let digest = nanorust::sha256::digest(&bytes).0;
+                buf[stat_off..stat_off + 8].copy_from_slice(&len.to_le_bytes());
+                buf[stat_off + 8..stat_off + 16].copy_from_slice(&mt.to_le_bytes());
+                buf[stat_off + 16..stat_off + 24].copy_from_slice(&mtn.to_le_bytes());
+                buf[digest_off..digest_off + nanorust::sha256::DIGEST_BYTES].copy_from_slice(&digest);
+            }
+        } else if kind == WatchKind::Directory && changed_dirs.contains(path) {
+            let Some((len, mt, mtn)) = stat_tuple(path) else {
+                return false;
+            };
+            buf[stat_off..stat_off + 8].copy_from_slice(&len.to_le_bytes());
+            buf[stat_off + 8..stat_off + 16].copy_from_slice(&mt.to_le_bytes());
+            buf[stat_off + 16..stat_off + 24].copy_from_slice(&mtn.to_le_bytes());
+        }
+    }
+    let Some(out_count) = read_u32(data, &mut pos) else {
+        return false;
+    };
+    for _ in 0..out_count {
+        let Some(&tag) = data.get(pos) else {
+            return false;
+        };
+        if tag != WatchKind::Artifact as u8 {
+            return false;
+        }
+        pos += 1;
+        let Some(path) = read_path(data, &mut pos) else {
+            return false;
+        };
+        let stat_off = pos;
+        let Some(_) = read_u64(data, &mut pos) else {
+            return false;
+        };
+        let Some(_) = read_i64(data, &mut pos) else {
+            return false;
+        };
+        let Some(_) = read_i64(data, &mut pos) else {
+            return false;
+        };
+        let Some((len, mt, mtn)) = stat_tuple(path) else {
+            return false;
+        };
+        buf[stat_off..stat_off + 8].copy_from_slice(&len.to_le_bytes());
+        buf[stat_off + 8..stat_off + 16].copy_from_slice(&mt.to_le_bytes());
+        buf[stat_off + 16..stat_off + 24].copy_from_slice(&mtn.to_le_bytes());
+    }
+    write_atomic(stamp_path, &buf, 0o644).is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fast_incremental_patch(
+    opts: &NativeOpts,
+    stamp_path: &Path,
+    stamp_data: &[u8],
+    outputs: &[PathBuf],
+    changed_rs: &[PathBuf],
+    cwd: &Path,
+    started: Instant,
+) -> Result<Option<i32>, String> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        || opts.standalone
+        || opts.jit
+        || env::var_os("NANORUST_CANARY").is_some()
+        || !matches!(opts.action, NativeAction::Build | NativeAction::Run)
+        || changed_rs.is_empty()
+        || changed_rs.len() > 8
+        || outputs.is_empty()
+    {
+        return Ok(None);
+    }
+    if opts.action == NativeAction::Run && outputs.len() != 1 {
+        return Ok(None);
+    }
+    let mpath = patch_meta_path(stamp_path);
+    let Ok(meta_bytes) = fs::read(&mpath) else {
+        return Ok(None);
+    };
+    let Some(mut meta) = decode_patch_meta(&meta_bytes) else {
+        return Ok(None);
+    };
+    let debug = crate::config::env_flag("NANORUST_DEBUG");
+    let changed_set: BTreeSet<String> = changed_rs
+        .iter()
+        .filter_map(|p| p.to_str().map(nanorust_syntax::crate_table::normalize))
+        .collect();
+    if changed_set.len() != changed_rs.len() {
+        return Ok(None);
+    }
+
+    let mut matched_files: BTreeSet<String> = BTreeSet::new();
+    let mut affected_crates: Vec<usize> = Vec::new();
+    for (ci, crate_meta) in meta.crates.iter().enumerate() {
+        let Ok(old_rec) = nanorust_syntax::crate_table::Record::parse(&crate_meta.table_bytes) else {
+            continue;
+        };
+        let mut hits = false;
+        for fi in 0..old_rec.file_count() {
+            let (fpath, _, present) = old_rec.file(fi);
+            if present && changed_set.contains(fpath) {
+                matched_files.insert(fpath.to_string());
+                hits = true;
+            }
+        }
+        if hits {
+            affected_crates.push(ci);
+        }
+    }
+    if matched_files.len() != changed_set.len() || affected_crates.is_empty() || affected_crates.len() > 2 {
+        if debug {
+            eprintln!("nanorust-patch: file match miss changed={changed_set:?} matched={matched_files:?} crates={affected_crates:?}");
+        }
+        return Ok(None);
+    }
+
+    let mut planned: Vec<(usize, nanorust_syntax::crate_table::Table, Vec<u8>, BTreeSet<String>)> = Vec::new();
+    let mut disk = nanorust_front::splice::DiskSources;
+    for &ci in &affected_crates {
+        let crate_meta = &meta.crates[ci];
+        let Some(root_str) = crate_meta.root_path.to_str() else {
+            return Ok(None);
+        };
+        let Ok(new_table) = nanorust_syntax::crate_table::build(root_str, crate_meta.edition, "", &mut disk) else {
+            if debug {
+                eprintln!("nanorust-patch: crate_table::build failed for {root_str}");
+            }
+            return Ok(None);
+        };
+        let mut new_encoded = Vec::new();
+        nanorust_syntax::crate_table::encode(&new_table, &mut new_encoded);
+        let Ok(old_rec) = nanorust_syntax::crate_table::Record::parse(&crate_meta.table_bytes) else {
+            return Ok(None);
+        };
+        let Ok(new_rec) = nanorust_syntax::crate_table::Record::parse(&new_encoded) else {
+            return Ok(None);
+        };
+        let same_paths = old_rec.file_count() == new_rec.file_count()
+            && (0..old_rec.file_count()).all(|fi| {
+                let (op, _, opres) = old_rec.file(fi);
+                let (np, _, npres) = new_rec.file(fi);
+                op == np && opres == npres
+            });
+        if !same_paths {
+            if debug {
+                eprintln!("nanorust-patch: files set changed in {}", crate_meta.crate_name);
+            }
+            return Ok(None);
+        }
+        let mut changes = Vec::new();
+        nanorust_syntax::crate_table::diff(&old_rec, &new_rec, &mut changes);
+        if !nanorust_syntax::crate_table::body_only(&changes) {
+            if debug {
+                eprintln!("nanorust-patch: not body_only: {changes:?}");
+            }
+            return Ok(None);
+        }
+        let mut changed_keys: BTreeSet<String> = BTreeSet::new();
+        for (key, change) in &changes {
+            if *change == nanorust_syntax::identity::Change::Body {
+                let Some(entry) = new_table.entries.iter().find(|e| e.key == *key) else {
+                    return Ok(None);
+                };
+                if entry.kind != nanorust_syntax::N::ItemFn {
+                    if debug {
+                        eprintln!("nanorust-patch: non-fn body changed: {key} {:?}", entry.kind);
+                    }
+                    return Ok(None);
+                }
+                if fn_has_inline_attr(&new_table, key) {
+                    if debug {
+                        eprintln!("nanorust-patch: inline attr on {key}");
+                    }
+                    return Ok(None);
+                }
+                changed_keys.insert((*key).to_string());
+            }
+        }
+        if changed_keys.len() > 16 {
+            return Ok(None);
+        }
+        planned.push((ci, new_table, new_encoded, changed_keys));
+    }
+
+    let any_compile = planned.iter().any(|(_, _, _, keys)| !keys.is_empty());
+    let mut total_patched = 0usize;
+    let mut total_bytes = 0usize;
+
+    if any_compile {
+        let Ok(sysroot_recs) = load_nrx_dir_mmap(&meta.sysroot_nrx_dir) else {
+            return Ok(None);
+        };
+        let temp_sysroot = SysrootPaths {
+            crt: None,
+            standalone: false,
+            lib_dir: PathBuf::new(),
+            rlibs: meta.sysroot_rlibs.clone(),
+            nrx_dir: Some(meta.sysroot_nrx_dir.clone()),
+            nrx_cache: OnceLock::new(),
+            shared_base: OnceLock::new(),
+            alloc_prefix: meta.alloc_prefix.clone(),
+            catch_unwind_cleanup: meta.catch_unwind_cleanup.clone(),
+            pointer_fmt_inner: meta.pointer_fmt_inner.clone(),
+            needs_remap: meta.needs_remap,
+            home: meta.sysroot_home.clone(),
+            sym_map: OnceLock::new(),
+        };
+        let panic_symbols = build_panic_symbols(&temp_sysroot);
+
+        for (ci, new_table, _, changed_keys) in &planned {
+            if changed_keys.is_empty() {
+                continue;
+            }
+            let crate_meta = &meta.crates[*ci];
+            let Some(local_nrx) = mmap_readonly_static(&crate_meta.nrx_path) else {
+                if debug {
+                    eprintln!("nanorust-patch: missing nrx {}", crate_meta.nrx_path.display());
+                }
+                return Ok(None);
+            };
+            let mut deps: Vec<&'static [u8]> = Vec::with_capacity(crate_meta.dep_nrx_paths.len() + sysroot_recs.len());
+            for dep_path in &crate_meta.dep_nrx_paths {
+                let Some(bytes) = mmap_readonly_static(dep_path) else {
+                    return Ok(None);
+                };
+                deps.push(bytes);
+            }
+            deps.extend_from_slice(&sysroot_recs);
+            let target = nanorust_front::splice::Target {
+                record: local_nrx,
+                deps,
+                panic_symbols: panic_symbols.clone(),
+                overflow_checks: false,
+                cfg: Some(crate_meta.cfg.clone()),
+            };
+            let t_splice = Instant::now();
+            let mut splice = match nanorust_front::splice::compile_bodies(new_table, &mut disk, target, Some(changed_keys)) {
+                Ok(s) => s,
+                Err(e) => {
+                    if debug {
+                        eprintln!("nanorust-patch: splice err {e:?}");
+                    }
+                    return Ok(None);
+                }
+            };
+            let splice_ms = t_splice.elapsed().as_secs_f64() * 1000.0;
+            if !splice.refused.is_empty() || splice.bodies.is_empty() {
+                if debug {
+                    eprintln!("nanorust-patch: splice refused={:?} bodies={}", splice.refused, splice.bodies.len());
+                }
+                return Ok(None);
+            }
+            if !changed_keys.iter().all(|k| splice.keys.values().any(|sk| sk == k)) {
+                if debug {
+                    eprintln!("nanorust-patch: keys mismatch wanted={changed_keys:?} got={:?}", splice.keys);
+                }
+                return Ok(None);
+            }
+            let t_cg = Instant::now();
+            if crate_meta.is_bin {
+                wrap_void_main_for_bin(&mut splice.module);
+            }
+            temp_sysroot.remap_module_imports(&mut splice.module);
+            apply_host_target_features(&mut splice.module);
+            guard_fast_tier_brif_pending(&mut splice.module);
+            let delta_obj = match nanorust_front::patch::compile_host_object_with_helpers(&splice.module, true, &BTreeMap::new()) {
+                Ok(o) => o,
+                Err(e) => {
+                    if debug {
+                        eprintln!("nanorust-patch: codegen err {e}");
+                    }
+                    return Ok(None);
+                }
+            };
+            let cg_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+            let t_elf = Instant::now();
+            for bin_path in &crate_meta.linked_bins {
+                let (patched_syms, written_bytes) = match patch_binary_in_place_delta(&delta_obj, bin_path) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if debug {
+                            eprintln!("nanorust-patch: patch_delta err {e}");
+                        }
+                        return Ok(None);
+                    }
+                };
+                if let Some(stem) = bin_path.file_name().and_then(|n| n.to_str()) {
+                    let _ = fs::remove_file(meta.cache_dir.join(format!("{stem}.linkkey")));
+                }
+                total_patched += patched_syms;
+                total_bytes += written_bytes;
+            }
+            if debug {
+                let elf_ms = t_elf.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "nanorust-patch: phases total_so_far={:.1}ms splice={splice_ms:.1}ms cg={cg_ms:.1}ms elf={elf_ms:.1}ms deps={}",
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    crate_meta.dep_nrx_paths.len()
+                );
+            }
+        }
+    }
+
+    for (ci, _, new_encoded, _) in planned {
+        meta.crates[ci].table_bytes = new_encoded;
+    }
+    if let Some(encoded_meta) = encode_patch_meta(&meta) {
+        let _ = write_atomic(&mpath, &encoded_meta, 0o644);
+    }
+    let _ = rewrite_fast_stamp_after_patch(stamp_data, stamp_path, changed_rs);
+
+    if !opts.quiet {
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("nanorust-native: patched {total_patched} fn(s) in-place ({total_bytes} bytes); wall {wall_ms:.1}ms");
+    }
+    if opts.action == NativeAction::Run {
+        let bin_path = &outputs[0];
+        let status = Command::new(bin_path)
+            .args(&opts.run_args)
+            .current_dir(cwd)
+            .status()
+            .map_err(|e| format!("execute {}: {e}", bin_path.display()))?;
+        return Ok(Some(status.code().unwrap_or(1)));
+    }
+    Ok(Some(0))
+}
+
+fn try_fast_warm_path(opts: &NativeOpts, manifest_file: &Path, cwd: &Path, started: Instant) -> Result<Option<i32>, String> {
     if opts.verbose {
         return Ok(None);
     }
     let eligible = matches!(opts.action, NativeAction::Build | NativeAction::Check)
+        || (opts.action == NativeAction::Run && !opts.jit)
         || (opts.action == NativeAction::Test && opts.jit && opts.standalone && !opts.test_list)
         || (opts.action == NativeAction::Run && opts.jit && opts.standalone);
     if !eligible {
@@ -10108,20 +11973,49 @@ fn try_fast_warm_path(opts: &NativeOpts, manifest_file: &Path, started: Instant)
     }
     let kind = data[8];
     let mut pos = 9usize;
-    if kind == 1 && matches!(opts.action, NativeAction::Build | NativeAction::Check) {
+    if kind == 1 && matches!(opts.action, NativeAction::Build | NativeAction::Check | NativeAction::Run) {
         let Some(crates_count) = read_u32(&data, &mut pos) else {
             return Ok(None);
         };
-        if !verify_watched(&data, &mut pos) || !verify_watched(&data, &mut pos) {
+        let src_status = inspect_watched_build(&data, &mut pos);
+        let Some(outputs) = read_watched_artifacts(&data, &mut pos) else {
             return Ok(None);
+        };
+        match src_status {
+            WatchedCheck::Clean => {
+                if opts.action == NativeAction::Run {
+                    if outputs.len() != 1 {
+                        return Ok(None);
+                    }
+                    if !opts.quiet {
+                        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        eprintln!(
+                            "nanorust-native: {crates_count} crates ({crates_count} cached, 0 compiled, 0 linked, 0 build-scripts); wall {wall_ms:.1}ms"
+                        );
+                    }
+                    let status = Command::new(&outputs[0])
+                        .args(&opts.run_args)
+                        .current_dir(cwd)
+                        .status()
+                        .map_err(|e| format!("execute {}: {e}", outputs[0].display()))?;
+                    return Ok(Some(status.code().unwrap_or(1)));
+                }
+                if !opts.quiet {
+                    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "nanorust-native: {crates_count} crates ({crates_count} cached, 0 compiled, 0 linked, 0 build-scripts); wall {wall_ms:.1}ms"
+                    );
+                }
+                return Ok(Some(0));
+            }
+            WatchedCheck::OnlyRsChanged(changed_rs) if matches!(opts.action, NativeAction::Build | NativeAction::Run) => {
+                if let Some(rc) = try_fast_incremental_patch(opts, &stamp, &data, &outputs, &changed_rs, cwd, started)? {
+                    return Ok(Some(rc));
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
         }
-        if !opts.quiet {
-            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-            eprintln!(
-                "nanorust-native: {crates_count} crates ({crates_count} cached, 0 compiled, 0 linked, 0 build-scripts); wall {wall_ms:.1}ms"
-            );
-        }
-        return Ok(Some(0));
     }
     if kind == 2 && opts.action == NativeAction::Test && opts.jit && opts.standalone && !opts.test_list {
         let (Some(suites_count), Some(tests_count)) = (read_u32(&data, &mut pos), read_u32(&data, &mut pos)) else {

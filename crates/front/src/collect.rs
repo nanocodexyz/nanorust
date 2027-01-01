@@ -2449,7 +2449,10 @@ impl TyCx<'_> {
                         if let Some(assoc_def) = self.find_self_assoc_const(world, assoc_sym) {
                             return Some(world.tys.const_expr(crate::ty::CONST_OP_ASSOC, assoc_def, &[self.self_ty]));
                         }
-                        return Some(world.tys.const_expr(crate::ty::CONST_OP_ASSOC_NAME, assoc_sym, &[self.self_ty]));
+                        if world.tys.has_param(self.self_ty) || (self.owner != NONE && world.kind(self.owner) == DefKind::Trait) {
+                            return Some(world.tys.const_expr(crate::ty::CONST_OP_ASSOC_NAME, assoc_sym, &[self.self_ty]));
+                        }
+                        return None;
                     }
                     if let Some(sym) = world.syms.get(first)
                         && let Some(index) = self.params.iter().position(|p| *p == sym)

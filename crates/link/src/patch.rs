@@ -2018,6 +2018,9 @@ pub fn try_patch(
         return Err("link arguments changed".to_string());
     }
     let expected_base = if !options.pie && !options.shared { 0x40_0000 } else { 0 };
+    if old.header.flags & state::FLAG_DELTA_PATCHED != 0 {
+        return Err("previous delta patches require full relink".to_string());
+    }
     if old.header.is_shared() != options.shared || old.header.base_vaddr != expected_base {
         return Err("output mode changed".to_string());
     }
@@ -2223,6 +2226,7 @@ pub fn patch_delta(image: &mut [u8], state_bytes: &[u8], delta_object: &[u8]) ->
         reused: Vec::new(),
     }];
     let mut patch = build(&mut patcher, &mut entries)?;
+    patcher.header.flags |= state::FLAG_DELTA_PATCHED;
     apply_patch(&mut patcher, &mut patch, image)?;
     let written = patch.writes.iter().map(|&(_, _, len)| len as u64).sum::<u64>()
         + ((patch.dynamics.0.len() + patch.dynamics.1.len()) * elf::RELA_BYTES) as u64

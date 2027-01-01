@@ -2087,7 +2087,7 @@ fn prepare_and_check_impl_with_aliases(
     collect_adt_reprs(&mut world, &items);
     let t2 = std::time::Instant::now();
     let mut deferred_sigs: Option<DeferredFnSigs> = None;
-    if whole_workspace_lazy && items.pending.len() >= 12_000 {
+    if whole_workspace_lazy && items.pending.len() >= 40_000 {
         let mut all_pending = std::mem::take(&mut items.pending);
         all_pending.sort_unstable();
         let (skeleton, deferred) = partition_lazy_skeleton(&mut world, &mut items, all_pending);
@@ -2397,6 +2397,7 @@ fn prepare_and_check_impl_with_aliases(
                     }
                     crate::pool::put_check_scratch(scratch);
                     out.delta = Some(w_world.extract_delta_with_syms(base_tys, base_defs, base_dyns, base_syms));
+                    out.extern_closure_syms = collect_worker_extern_closure_syms(&w_world, base_closures);
                     out.closures = w_world.closures.split_off(base_closures as usize);
                     let mut adts: Vec<u32> = w_world.ext.adt_loaded.iter().filter_map(|(&d, &ok)| ok.then_some(d)).collect();
                     adts.sort_unstable();
@@ -2466,6 +2467,19 @@ fn prepare_and_check_impl_with_aliases(
                     .map(|out| vec![Ty::NONE; out.delta.as_ref().map_or(0, |d| d.kind.len())])
                     .collect();
                 let mut w_cmaps: Vec<Vec<u32>> = worker_outs.iter().map(|out| vec![NONE; out.closures.len()]).collect();
+                for wi in 0..worker_outs.len() {
+                    let delta = worker_outs[wi].delta.as_ref().expect("check worker delta");
+                    merge_worker_extern_closures(
+                        &mut world,
+                        delta,
+                        base_closures,
+                        base_closures,
+                        &worker_outs[wi].closures,
+                        &worker_outs[wi].extern_closure_syms,
+                        &mut w_cmaps[wi],
+                        &mut memos[wi],
+                    );
+                }
                 let any_failed = worker_outs.iter().any(|out| out.jobs.iter().any(|(_, _, _, _, r)| r.is_err()));
                 let use_par_translate = !fail_fast && !any_failed && worker_outs.len() >= 2 && regular_bodies.len() >= 64;
                 if use_par_translate {
@@ -2476,46 +2490,17 @@ fn prepare_and_check_impl_with_aliases(
                         let (_, _, c0, c1, ref outcome) = worker_outs[wi].jobs[ji];
                         if outcome.is_ok() && c1 > c0 {
                             let delta = worker_outs[wi].delta.as_ref().expect("check worker delta");
-                            let memo = &mut memos[wi];
-                            let cmap = &mut w_cmaps[wi];
-                            let base_new = world.closures.len() as u32;
-                            for wc in c0..c1 {
-                                let rel = (wc - base_closures) as usize;
-                                cmap[rel] = base_new + (wc - c0);
-                            }
-                            for wc in c0..c1 {
-                                let rel = (wc - base_closures) as usize;
-                                let new_id = cmap[rel];
-                                let raw_info = &worker_outs[wi].closures[rel];
-                                let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
-                                for cap in &raw_info.captures {
-                                    translated_caps.push(crate::world::ClosureCapture {
-                                        local: cap.local,
-                                        ty: world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), cap.ty, memo),
-                                        mode: cap.mode,
-                                    });
-                                }
-                                let translated_params = raw_info
-                                    .params
-                                    .iter()
-                                    .map(|&pt| world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), pt, memo))
-                                    .collect();
-                                let translated_ret =
-                                    world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), raw_info.ret, memo);
-                                let parent_def = raw_info.parent_def;
-                                world.closures.push(crate::world::ClosureInfo {
-                                    parent_def,
-                                    node: raw_info.node,
-                                    kind: raw_info.kind,
-                                    is_move: raw_info.is_move,
-                                    captures: translated_caps,
-                                    params: translated_params,
-                                    ret: translated_ret,
-                                    body: raw_info.body,
-                                    param_nodes: raw_info.param_nodes.clone(),
-                                });
-                                world.closures_by_parent.entry(parent_def).or_default().push(new_id);
-                            }
+                            merge_worker_closure_range(
+                                &mut world,
+                                delta,
+                                base_closures,
+                                base_closures,
+                                c0,
+                                c1,
+                                &worker_outs[wi].closures,
+                                &mut w_cmaps[wi],
+                                &mut memos[wi],
+                            );
                         }
                     }
                     let mut def_maps: Vec<Vec<u32>> = Vec::with_capacity(worker_outs.len());
@@ -2625,57 +2610,17 @@ fn prepare_and_check_impl_with_aliases(
                     match outcome {
                         Ok(mut tc) => {
                             if !use_par_translate {
-                                if c1 > c0 {
-                                    let base_new = world.closures.len() as u32;
-                                    for wc in c0..c1 {
-                                        let rel = (wc - base_closures) as usize;
-                                        cmap[rel] = base_new + (wc - c0);
-                                    }
-                                    for wc in c0..c1 {
-                                        let rel = (wc - base_closures) as usize;
-                                        let new_id = cmap[rel];
-                                        let raw_info = worker_outs[wi].closures[rel].clone();
-                                        let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
-                                        for cap in raw_info.captures {
-                                            translated_caps.push(crate::world::ClosureCapture {
-                                                local: cap.local,
-                                                ty: world.translate_ty_from_delta_with_closures(
-                                                    delta,
-                                                    Some((base_closures, cmap)),
-                                                    cap.ty,
-                                                    memo,
-                                                ),
-                                                mode: cap.mode,
-                                            });
-                                        }
-                                        let translated_params = raw_info
-                                            .params
-                                            .iter()
-                                            .map(|&pt| {
-                                                world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), pt, memo)
-                                            })
-                                            .collect();
-                                        let translated_ret = world.translate_ty_from_delta_with_closures(
-                                            delta,
-                                            Some((base_closures, cmap)),
-                                            raw_info.ret,
-                                            memo,
-                                        );
-                                        let parent_def = raw_info.parent_def;
-                                        world.closures.push(crate::world::ClosureInfo {
-                                            parent_def,
-                                            node: raw_info.node,
-                                            kind: raw_info.kind,
-                                            is_move: raw_info.is_move,
-                                            captures: translated_caps,
-                                            params: translated_params,
-                                            ret: translated_ret,
-                                            body: raw_info.body,
-                                            param_nodes: raw_info.param_nodes,
-                                        });
-                                        world.closures_by_parent.entry(parent_def).or_default().push(new_id);
-                                    }
-                                }
+                                merge_worker_closure_range(
+                                    &mut world,
+                                    delta,
+                                    base_closures,
+                                    base_closures,
+                                    c0,
+                                    c1,
+                                    &worker_outs[wi].closures,
+                                    cmap,
+                                    memo,
+                                );
                                 translate_typeck_from_delta(&mut world, delta, base_closures, cmap, &mut tc, memo);
                             }
                             let idx = def as usize;
@@ -2790,6 +2735,27 @@ fn prepare_and_check_impl_with_aliases(
         }
         if !whole_workspace_lazy && owner >= local_defs_end && world.async_fns.contains(&owner) {
             continue;
+        }
+        if world.ext.def_src.contains_key(&owner) {
+            let owned_opqs: Vec<u32> = world
+                .opaque_owner
+                .iter()
+                .filter_map(|(&opq, &o)| (o == owner).then_some(opq))
+                .collect();
+            let all_ext_handled = !owned_opqs.is_empty()
+                && owned_opqs.iter().all(|&opq| {
+                    if world.ext.def_src.contains_key(&opq) {
+                        let _ = world.load_adt(opq);
+                        world.ext_mono(opq, Tys::UNIT).is_some()
+                            || world.async_meta.contains_key(&opq)
+                            || world.opaque_concrete.contains_key(&opq)
+                    } else {
+                        false
+                    }
+                });
+            if all_ext_handled {
+                continue;
+            }
         }
         let idx = owner as usize;
         if checked_map.get(idx).and_then(|o| o.as_ref()).is_none() && items.def_file.contains_key(&owner) {
@@ -2927,6 +2893,7 @@ fn lower_and_finish_impl(
     ctx.allow_cold_mono = true;
     ctx.allow_extern_import = !fail_fast;
 
+    let mut decl_abi_errors: FastMap<u32, Error> = FastMap::default();
     for def in 0..world.def_kind.len() as u32 {
         if world.ext.def_src.contains_key(&def)
             || !matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn)
@@ -2940,8 +2907,14 @@ fn lower_and_finish_impl(
             continue;
         }
         let sig_ty = world.def_ty[def as usize];
-        let Ok((sig, args, ret)) = fn_abi(&mut world, sig_ty) else {
-            continue;
+        let (sig, args, ret) = match fn_abi(&mut world, sig_ty) {
+            Ok(v) => v,
+            Err(err) => {
+                if is_checked {
+                    decl_abi_errors.insert(def, err);
+                }
+                continue;
+            }
         };
         let symbol = if let Some(ext_sym) = world.extern_symbols.get(&def) {
             ext_sym.clone()
@@ -3002,6 +2975,47 @@ fn lower_and_finish_impl(
         lazy_reached_consts.as_ref(),
     );
 
+    if !decl_abi_errors.is_empty() {
+        let mut retry_defs: Vec<u32> = decl_abi_errors.keys().copied().collect();
+        retry_defs.sort_unstable();
+        for def in retry_defs {
+            let sig_ty = world.def_ty[def as usize];
+            match fn_abi(&mut world, sig_ty) {
+                Ok((sig, args, ret)) => {
+                    decl_abi_errors.remove(&def);
+                    let symbol = if let Some(ext_sym) = world.extern_symbols.get(&def) {
+                        ext_sym.clone()
+                    } else if world.path_eq(def, "crate::main") {
+                        "main".to_string()
+                    } else {
+                        cold_fn_symbol(&crate_name_for_diag, &world, def, &[])
+                    };
+                    let linkage = if def < local_defs_end || world.extern_symbols.contains_key(&def) {
+                        Linkage::Export
+                    } else {
+                        Linkage::Local
+                    };
+                    let func = ctx.get_or_declare_func(&mut module, &symbol, sig.clone(), linkage, Visibility::Default);
+                    ctx.fns.insert(
+                        def,
+                        std::sync::Arc::new(FnAbi {
+                            can_unwind: !world.foreign_defs.contains(&def),
+                            func,
+                            args,
+                            ret,
+                            sig,
+                            arg_casts: Vec::new(),
+                            ret_cast: Vec::new(),
+                        }),
+                    );
+                }
+                Err(err) => {
+                    decl_abi_errors.insert(def, err);
+                }
+            }
+        }
+    }
+
     let mut concrete_jobs: Vec<u32> = Vec::with_capacity(checked_count);
     for (idx, slot) in checked_map.iter().enumerate() {
         if slot.is_none() || world.def_params[idx] != 0 {
@@ -3015,7 +3029,9 @@ fn lower_and_finish_impl(
             continue;
         }
         if !ctx.fns.contains_key(&def) {
-            let err = Error::Unsupported("fn without an ABI", u32::MAX);
+            let err = decl_abi_errors
+                .remove(&def)
+                .unwrap_or(Error::Unsupported("fn without an ABI", u32::MAX));
             if strict {
                 panic_strict(
                     &crate_name_for_diag,
@@ -3731,6 +3747,7 @@ fn lower_and_finish_impl(
                     st.prev_dyns = st.world.ext.dyn_hashes.len() as u32;
                     st.prev_syms = st.world.syms.len() as u32;
                     out.delta = Some(slice);
+                    out.extern_closure_syms = collect_worker_extern_closure_syms(&st.world, *cl_before);
                     out.closures = st.world.closures[*cl_before as usize..].to_vec();
                     if st.world.ext.adt_loaded.len() > st.prev_adt_loaded_len {
                         st.prev_adt_loaded_len = st.world.ext.adt_loaded.len();
@@ -3819,6 +3836,18 @@ fn lower_and_finish_impl(
                         world.load_adt(m_adt);
                     }
                 }
+                for (wi, (out, cl_before, _)) in lc_slots.iter().enumerate() {
+                    merge_worker_extern_closures(
+                        &mut world,
+                        &mp.deltas[wi],
+                        base_cl,
+                        *cl_before,
+                        &out.closures,
+                        &out.extern_closure_syms,
+                        &mut mp.cmaps[wi],
+                        &mut mp.memos[wi],
+                    );
+                }
                 for loc in lc_loc {
                     let Some((wi, ji)) = loc else {
                         continue;
@@ -3830,46 +3859,7 @@ fn lower_and_finish_impl(
                     let cmap = &mut mp.cmaps[wi];
                     match outcome {
                         Ok(mut tc) => {
-                            if c1 > c0 {
-                                let base_new = world.closures.len() as u32;
-                                for wc in c0..c1 {
-                                    let rel = (wc - base_cl) as usize;
-                                    cmap[rel] = base_new + (wc - c0);
-                                }
-                                for wc in c0..c1 {
-                                    let rel = (wc - base_cl) as usize;
-                                    let new_id = cmap[rel];
-                                    let raw_info = out.closures[(wc - *cl_before) as usize].clone();
-                                    let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
-                                    for cap in raw_info.captures {
-                                        translated_caps.push(crate::world::ClosureCapture {
-                                            local: cap.local,
-                                            ty: world.translate_ty_from_delta_with_closures(delta, Some((base_cl, cmap)), cap.ty, memo),
-                                            mode: cap.mode,
-                                        });
-                                    }
-                                    let translated_params = raw_info
-                                        .params
-                                        .iter()
-                                        .map(|&pt| world.translate_ty_from_delta_with_closures(delta, Some((base_cl, cmap)), pt, memo))
-                                        .collect();
-                                    let translated_ret =
-                                        world.translate_ty_from_delta_with_closures(delta, Some((base_cl, cmap)), raw_info.ret, memo);
-                                    let parent_def = raw_info.parent_def;
-                                    world.closures.push(crate::world::ClosureInfo {
-                                        parent_def,
-                                        node: raw_info.node,
-                                        kind: raw_info.kind,
-                                        is_move: raw_info.is_move,
-                                        captures: translated_caps,
-                                        params: translated_params,
-                                        ret: translated_ret,
-                                        body: raw_info.body,
-                                        param_nodes: raw_info.param_nodes,
-                                    });
-                                    world.closures_by_parent.entry(parent_def).or_default().push(new_id);
-                                }
-                            }
+                            merge_worker_closure_range(&mut world, delta, base_cl, *cl_before, c0, c1, &out.closures, cmap, memo);
                             translate_typeck_from_delta(&mut world, delta, base_cl, cmap, &mut tc, memo);
                             let in_lazy_scope = lazy_mode && (def < local_defs_end || (whole_workspace_lazy && !world.is_ext_origin(def)));
                             if in_lazy_scope {
@@ -4587,8 +4577,153 @@ struct CheckWorkerOut {
     jobs: Vec<(usize, u32, u32, u32, R<Typeck>)>,
     delta: Option<WorkerWorldDelta>,
     closures: Vec<crate::world::ClosureInfo>,
+    extern_closure_syms: FastMap<u32, String>,
     loaded_adts: Vec<u32>,
     const_values: Vec<(u32, crate::world::ConstVal)>,
+}
+
+fn collect_worker_extern_closure_syms(world: &World, cl_before: u32) -> FastMap<u32, String> {
+    let mut out = FastMap::default();
+    for (&id, sym) in world.extern_closure_symbols.iter() {
+        if id >= cl_before {
+            out.insert(id, sym.clone());
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_worker_extern_closures(
+    world: &mut World,
+    delta: &WorkerWorldDelta,
+    base_closures: u32,
+    cl_before: u32,
+    closures: &[crate::world::ClosureInfo],
+    extern_syms: &FastMap<u32, String>,
+    cmap: &mut [u32],
+    memo: &mut [Ty],
+) {
+    if extern_syms.is_empty() {
+        return;
+    }
+    let mut entries: Vec<(u32, &str)> = extern_syms.iter().map(|(&id, s)| (id, s.as_str())).collect();
+    entries.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(&b.0)));
+    let mut pending_push: Vec<(u32, u32, &str)> = Vec::new();
+    let mut next_id = world.closures.len() as u32;
+    for (wc, sym) in entries {
+        if wc < cl_before || wc < base_closures {
+            continue;
+        }
+        let rel = (wc - base_closures) as usize;
+        if rel >= cmap.len() || cmap[rel] != NONE {
+            continue;
+        }
+        if let Some(&existing) = world.ext.ext_closure_by_sym.get(sym) {
+            cmap[rel] = existing;
+        } else {
+            let new_id = next_id;
+            next_id += 1;
+            cmap[rel] = new_id;
+            world.ext.ext_closure_by_sym.insert(sym.into(), new_id);
+            std::sync::Arc::make_mut(&mut world.extern_closure_symbols).insert(new_id, sym.to_string());
+            pending_push.push((wc, new_id, sym));
+        }
+    }
+    for (wc, new_id, _) in pending_push {
+        let local_idx = (wc - cl_before) as usize;
+        if local_idx >= closures.len() {
+            continue;
+        }
+        let raw_info = &closures[local_idx];
+        let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
+        for cap in &raw_info.captures {
+            translated_caps.push(crate::world::ClosureCapture {
+                local: cap.local,
+                ty: world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), cap.ty, memo),
+                mode: cap.mode,
+            });
+        }
+        let translated_params = raw_info
+            .params
+            .iter()
+            .map(|&pt| world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), pt, memo))
+            .collect();
+        let translated_ret = world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), raw_info.ret, memo);
+        debug_assert_eq!(world.closures.len() as u32, new_id);
+        world.closures.push(crate::world::ClosureInfo {
+            parent_def: NONE,
+            node: NONE,
+            kind: raw_info.kind,
+            is_move: raw_info.is_move,
+            captures: translated_caps,
+            params: translated_params,
+            ret: translated_ret,
+            body: NONE,
+            param_nodes: Vec::new(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_worker_closure_range(
+    world: &mut World,
+    delta: &WorkerWorldDelta,
+    base_closures: u32,
+    cl_before: u32,
+    c0: u32,
+    c1: u32,
+    closures: &[crate::world::ClosureInfo],
+    cmap: &mut [u32],
+    memo: &mut [Ty],
+) {
+    if c1 <= c0 {
+        return;
+    }
+    let mut to_push: Vec<(u32, u32)> = Vec::new();
+    let mut next_id = world.closures.len() as u32;
+    for wc in c0..c1 {
+        let rel = (wc - base_closures) as usize;
+        if cmap[rel] != NONE {
+            continue;
+        }
+        let new_id = next_id;
+        next_id += 1;
+        cmap[rel] = new_id;
+        to_push.push((wc, new_id));
+    }
+    for (wc, new_id) in to_push {
+        let raw_info = &closures[(wc - cl_before) as usize];
+        let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
+        for cap in &raw_info.captures {
+            translated_caps.push(crate::world::ClosureCapture {
+                local: cap.local,
+                ty: world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), cap.ty, memo),
+                mode: cap.mode,
+            });
+        }
+        let translated_params = raw_info
+            .params
+            .iter()
+            .map(|&pt| world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), pt, memo))
+            .collect();
+        let translated_ret = world.translate_ty_from_delta_with_closures(delta, Some((base_closures, cmap)), raw_info.ret, memo);
+        let parent_def = raw_info.parent_def;
+        debug_assert_eq!(world.closures.len() as u32, new_id);
+        world.closures.push(crate::world::ClosureInfo {
+            parent_def,
+            node: raw_info.node,
+            kind: raw_info.kind,
+            is_move: raw_info.is_move,
+            captures: translated_caps,
+            params: translated_params,
+            ret: translated_ret,
+            body: raw_info.body,
+            param_nodes: raw_info.param_nodes.clone(),
+        });
+        if parent_def != NONE {
+            world.closures_by_parent.entry(parent_def).or_default().push(new_id);
+        }
+    }
 }
 
 static NEXT_WORKER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -5066,12 +5201,9 @@ fn collect_async_body_nodes(
     if matches!(kind, N::ExprIf | N::ExprWhile) {
         let mut parts = children.iter().copied().filter(|&c| src.kind(c) != N::Label);
         if let (Some(cond), Some(body)) = (parts.next(), parts.next())
-            && src.kind(cond) == N::ExprLet
-            && let Some(&init) = src.children(cond).get(1)
-            && !t.ty(init).is_none()
             && subtree_has_await(src, body)
         {
-            extra_slots.push((cond, t.ty(init)));
+            collect_cond_let_slots(src, t, cond, extra_slots);
         }
     }
     if kind == N::ExprFor {
@@ -5119,8 +5251,121 @@ fn collect_async_body_nodes(
     }
 }
 
+fn collect_cond_let_slots(src: &Src<'_>, t: &Typeck, node: u32, extra_slots: &mut Vec<(u32, Ty)>) {
+    use nanorust_syntax::N;
+    match src.kind(node) {
+        N::ExprLet => {
+            if let Some(&init) = src.children(node).get(1)
+                && !t.ty(init).is_none()
+            {
+                extra_slots.push((node, t.ty(init)));
+            }
+        }
+        N::ExprParen => {
+            if let Some(&inner) = src.children(node).first() {
+                collect_cond_let_slots(src, t, inner, extra_slots);
+            }
+        }
+        N::ExprBinary => {
+            for ch in src.children(node) {
+                collect_cond_let_slots(src, t, ch, extra_slots);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_opaque_owners_in_ty(world: &World, ty: Ty, out: &mut Vec<u32>, seen_tys: &mut FastSet<Ty>, depth: u8) {
+    if depth > 24 || ty.is_none() || !seen_tys.insert(ty) {
+        return;
+    }
+    match world.tys.kind(ty) {
+        K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
+            collect_opaque_owners_in_ty(world, world.tys.inner(ty), out, seen_tys, depth + 1);
+        }
+        K::ArrayConst => {
+            collect_opaque_owners_in_ty(world, world.tys.inner(ty), out, seen_tys, depth + 1);
+            collect_opaque_owners_in_ty(world, Ty(world.tys.b(ty)), out, seen_tys, depth + 1);
+        }
+        K::Adt => {
+            let def = world.tys.a(ty);
+            if world.kind(def) == DefKind::Opaque
+                && !world.async_meta.contains_key(&def)
+                && !world.opaque_concrete.contains_key(&def)
+                && let Some(&owner) = world.opaque_owner.get(&def)
+            {
+                out.push(owner);
+            }
+            for &arg in world.tys.args_of(ty) {
+                collect_opaque_owners_in_ty(world, arg, out, seen_tys, depth + 1);
+            }
+        }
+        K::Tuple | K::FnPtr | K::FnDef | K::Alias | K::Closure => {
+            for &arg in world.tys.args_of(ty) {
+                collect_opaque_owners_in_ty(world, arg, out, seen_tys, depth + 1);
+            }
+        }
+        K::Dyn => {
+            if let Some(preds) = world.dyn_preds_of(world.tys.a(ty)) {
+                let preds = preds.to_vec();
+                for (_, _, pargs, term) in preds {
+                    for arg in pargs {
+                        collect_opaque_owners_in_ty(world, arg, out, seen_tys, depth + 1);
+                    }
+                    if let Some(tty) = term {
+                        collect_opaque_owners_in_ty(world, tty, out, seen_tys, depth + 1);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn owner_needs_async_or_opaque_meta(
+    world: &mut World,
+    items: &Items,
+    checked_map: &[Option<Typeck>],
+    opaque_by_owner: &FastMap<u32, Vec<u32>>,
+    owner: u32,
+) -> bool {
+    if checked_map.get(owner as usize).and_then(|o| o.as_ref()).is_some()
+        || !items.def_file.contains_key(&owner)
+        || world.def_ty[owner as usize].is_none()
+        || world.def_ty[owner as usize] == Tys::ERROR
+    {
+        return false;
+    }
+    if let Some(&opq) = world.async_opaque.get(&owner) {
+        if world.ext.def_src.contains_key(&opq) {
+            let _ = world.load_adt(opq);
+            if world.ext_mono(opq, Tys::UNIT).is_some() {
+                return false;
+            }
+        }
+        if !world.async_meta.contains_key(&opq) {
+            return true;
+        }
+    }
+    if let Some(opqs) = opaque_by_owner.get(&owner) {
+        for &opq in opqs {
+            if world.ext.def_src.contains_key(&opq) {
+                let _ = world.load_adt(opq);
+                if world.ext_mono(opq, Tys::UNIT).is_some() {
+                    continue;
+                }
+            }
+            if !world.async_meta.contains_key(&opq) && !world.opaque_concrete.contains_key(&opq) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn populate_async_meta(world: &mut World, items: &Items, checked_map: &[Option<Typeck>]) {
-    let async_defs: Vec<(u32, u32)> = world.async_opaque.iter().map(|(&d, &o)| (d, o)).collect();
+    let mut async_defs: Vec<(u32, u32)> = world.async_opaque.iter().map(|(&d, &o)| (d, o)).collect();
+    async_defs.sort_unstable();
     for (def, opaque_def) in async_defs {
         let Some(t) = checked_map.get(def as usize).and_then(|o| o.as_ref()) else {
             continue;
@@ -5154,6 +5399,121 @@ fn populate_async_meta(world: &mut World, items: &Items, checked_map: &[Option<T
         {
             populate_async_block_meta(world, items, t, cid as u32);
         }
+    }
+    let mut opaque_by_owner: FastMap<u32, Vec<u32>> = FastMap::default();
+    for (&opq, &owner) in world.opaque_owner.iter() {
+        opaque_by_owner.entry(owner).or_default().push(opq);
+    }
+    for v in opaque_by_owner.values_mut() {
+        v.sort_unstable();
+    }
+    let mut seed_owners: Vec<u32> = Vec::new();
+    let mut seen_tys: FastSet<Ty> = FastSet::default();
+    for t in checked_map.iter().flatten() {
+        for r in &t.res {
+            if let Res::Def(callee) = *r
+                && owner_needs_async_or_opaque_meta(world, items, checked_map, &opaque_by_owner, callee)
+            {
+                seed_owners.push(callee);
+            }
+        }
+        collect_opaque_owners_in_ty(world, t.ret, &mut seed_owners, &mut seen_tys, 0);
+        for loc in &t.locals {
+            collect_opaque_owners_in_ty(world, loc.ty, &mut seed_owners, &mut seen_tys, 0);
+        }
+        if let Some(&opq) = world.async_opaque.get(&t.def)
+            && let Some(meta) = world.async_meta.get(&opq).cloned()
+        {
+            for &lt in &meta.local_tys {
+                collect_opaque_owners_in_ty(world, lt, &mut seed_owners, &mut seen_tys, 0);
+            }
+            for aw in &meta.awaits {
+                collect_opaque_owners_in_ty(world, aw.fut_ty, &mut seed_owners, &mut seen_tys, 0);
+            }
+            for &(_, et) in &meta.extra_slots {
+                collect_opaque_owners_in_ty(world, et, &mut seed_owners, &mut seen_tys, 0);
+            }
+        }
+    }
+    seed_owners.sort_unstable();
+    seed_owners.dedup();
+    let mut pending: Vec<u32> = Vec::new();
+    let mut seen: FastSet<u32> = FastSet::default();
+    for owner in seed_owners {
+        if owner_needs_async_or_opaque_meta(world, items, checked_map, &opaque_by_owner, owner) && seen.insert(owner) {
+            pending.push(owner);
+        }
+    }
+    if !pending.is_empty() {
+        let mut scratch = crate::pool::take_check_scratch();
+        let mut cursor = 0usize;
+        let max_dep_checks = 2048usize;
+        while cursor < pending.len() && cursor < max_dep_checks {
+            let callee = pending[cursor];
+            cursor += 1;
+            if !owner_needs_async_or_opaque_meta(world, items, checked_map, &opaque_by_owner, callee) {
+                continue;
+            }
+            let saved_ext_src = if world.ext.def_src.contains_key(&callee) {
+                world.load_ext_bounds_meta(callee);
+                if let Some(ks) = world.param_kinds(callee) {
+                    std::sync::Arc::make_mut(&mut world.def_param_kinds).entry(callee).or_insert(ks);
+                }
+                world.ext.def_src.remove(&callee)
+            } else {
+                None
+            };
+            let mut cx = Cx::new_with_scratch(world, items, callee, scratch);
+            let res = cx.check_fn_nonstrict();
+            let (ct, s) = cx.into_parts();
+            if let Some(src_entry) = saved_ext_src {
+                world.ext.def_src.insert(callee, src_entry);
+            }
+            scratch = s;
+            if res.is_ok() {
+                populate_async_meta_for_def(world, items, callee, &ct);
+                if let Some(ids) = world.closures_by_parent.get(&callee).cloned() {
+                    for cid in ids {
+                        let info = &world.closures[cid as usize];
+                        if info.kind == crate::world::ClosureKind::Async && ct.res(info.node) == Res::Closure(cid) {
+                            populate_async_block_meta(world, items, &ct, cid);
+                        }
+                    }
+                }
+                let mut next_owners: Vec<u32> = Vec::new();
+                for r in &ct.res {
+                    if let Res::Def(sub) = *r {
+                        next_owners.push(sub);
+                    }
+                }
+                if let Some(opqs) = opaque_by_owner.get(&callee) {
+                    for &opq in opqs {
+                        if let Some(&cty) = world.opaque_concrete.get(&opq) {
+                            collect_opaque_owners_in_ty(world, cty, &mut next_owners, &mut seen_tys, 0);
+                        }
+                        if let Some(meta) = world.async_meta.get(&opq).cloned() {
+                            for &lt in &meta.local_tys {
+                                collect_opaque_owners_in_ty(world, lt, &mut next_owners, &mut seen_tys, 0);
+                            }
+                            for aw in &meta.awaits {
+                                collect_opaque_owners_in_ty(world, aw.fut_ty, &mut next_owners, &mut seen_tys, 0);
+                            }
+                            for &(_, et) in &meta.extra_slots {
+                                collect_opaque_owners_in_ty(world, et, &mut next_owners, &mut seen_tys, 0);
+                            }
+                        }
+                    }
+                }
+                next_owners.sort_unstable();
+                next_owners.dedup();
+                for sub in next_owners {
+                    if owner_needs_async_or_opaque_meta(world, items, checked_map, &opaque_by_owner, sub) && seen.insert(sub) {
+                        pending.push(sub);
+                    }
+                }
+            }
+        }
+        crate::pool::put_check_scratch(scratch);
     }
 }
 
@@ -7451,6 +7811,31 @@ fn emit_nrx_record_with_rlib_into(
         };
         builder.set(ExportSection::DefParent, row, parent_row as u128);
     }
+    if let Some(&root_row) = def_map.first()
+        && root_row != NONE
+        && let Some(root_file) = program.items.files.first()
+        && !root_file.path.is_empty()
+        && !root_file.path.starts_with('<')
+        && !root_file.path.contains("/lib/rustlib/src/rust/library/")
+        && !matches!(
+            crate_name,
+            "core"
+                | "alloc"
+                | "std"
+                | "proc_macro"
+                | "test"
+                | "panic_unwind"
+                | "panic_abort"
+                | "unwind"
+                | "compiler_builtins"
+                | "rustc_std_workspace_core"
+                | "rustc_std_workspace_alloc"
+                | "rustc_std_workspace_std"
+        )
+    {
+        let root_file_id = builder.str(&root_file.path);
+        builder.set(ExportSection::DefSpanFile, root_row, root_file_id as u128);
+    }
 
     let mut ty_memo: FastMap<Ty, u32> = FastMap::default();
     let erased_region = builder.region(schema::Region::Erased, 0, 0);
@@ -8665,20 +9050,79 @@ fn encode_nrx_def_text(world: &World, def: u32, out: &mut String) -> bool {
     true
 }
 
+fn collect_closure_layouts_in_ty(
+    world: &mut World,
+    ty: Ty,
+    closure_layouts: &mut FastMap<Ty, (u64, u32)>,
+    seen: &mut FastSet<Ty>,
+    depth: u8,
+) {
+    if depth > 24 || ty.is_none() || !seen.insert(ty) {
+        return;
+    }
+    match world.tys.kind(ty) {
+        K::Closure => {
+            if !world.tys.has_param(ty)
+                && !closure_layouts.contains_key(&ty)
+                && let Ok(lid) = crate::layout::layout(world, ty)
+            {
+                let lay = &world.layouts[lid as usize];
+                closure_layouts.insert(ty, (lay.size, lay.align));
+            }
+            let args = world.tys.args_of(ty).to_vec();
+            for arg in args {
+                collect_closure_layouts_in_ty(world, arg, closure_layouts, seen, depth + 1);
+            }
+        }
+        K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
+            let inner = world.tys.inner(ty);
+            collect_closure_layouts_in_ty(world, inner, closure_layouts, seen, depth + 1);
+        }
+        K::ArrayConst => {
+            let inner = world.tys.inner(ty);
+            collect_closure_layouts_in_ty(world, inner, closure_layouts, seen, depth + 1);
+        }
+        K::Tuple | K::Adt | K::FnPtr | K::FnDef | K::Alias => {
+            let args = world.tys.args_of(ty).to_vec();
+            for arg in args {
+                collect_closure_layouts_in_ty(world, arg, closure_layouts, seen, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn store_async_meta_nrx(world: &mut World) {
     use std::fmt::Write as _;
-    let entries: Vec<(u32, crate::world::AsyncBodyMeta)> = world
+    let mut entries: Vec<(u32, crate::world::AsyncBodyMeta)> = world
         .async_meta
         .iter()
-        .filter(|&(&opaque_def, _)| !world.ext.def_src.contains_key(&opaque_def) && world.def_params[opaque_def as usize] > 0)
+        .filter(|&(&opaque_def, _)| !world.ext.def_src.contains_key(&opaque_def))
         .map(|(&k, v)| (k, v.clone()))
         .collect();
+    for (&opaque_def, &concrete) in world.opaque_concrete.iter() {
+        if world.ext.def_src.contains_key(&opaque_def)
+            || world.async_meta.contains_key(&opaque_def)
+            || world.tys.kind(concrete) != K::Closure
+        {
+            continue;
+        }
+        let cid = world.tys.a(concrete);
+        if (cid as usize) < world.closures.len()
+            && world.closures[cid as usize].kind == crate::world::ClosureKind::Async
+            && let Some(meta) = world.async_block_meta.get(&cid)
+        {
+            entries.push((opaque_def, meta.clone()));
+        }
+    }
     if entries.is_empty() {
         return;
     }
+    entries.sort_by_key(|(d, _)| *d);
     let mut closure_layouts: FastMap<Ty, (u64, u32)> = FastMap::default();
+    let mut seen_cl_tys: FastSet<Ty> = FastSet::default();
     for (_, meta) in &entries {
-        let all_tys = meta
+        let all_tys: Vec<Ty> = meta
             .local_tys
             .iter()
             .copied()
@@ -8688,16 +9132,10 @@ fn store_async_meta_nrx(world: &mut World) {
                     .chain(aw.borrowed.iter().map(|&(_, t)| t))
             }))
             .chain(meta.extra_slots.iter().map(|&(_, t)| t))
-            .chain(std::iter::once(meta.output_ty));
+            .chain(std::iter::once(meta.output_ty))
+            .collect();
         for ty in all_tys {
-            if world.tys.kind(ty) == K::Closure
-                && !world.tys.has_param(ty)
-                && !closure_layouts.contains_key(&ty)
-                && let Ok(lid) = crate::layout::layout(world, ty)
-            {
-                let lay = &world.layouts[lid as usize];
-                closure_layouts.insert(ty, (lay.size, lay.align));
-            }
+            collect_closure_layouts_in_ty(world, ty, &mut closure_layouts, &mut seen_cl_tys, 0);
         }
     }
     for (opaque_def, meta) in entries {
@@ -10548,7 +10986,12 @@ pub fn export_ty(
                 .map(|a| export_generic_arg(world, builder, def_map, erased_region, a, memo))
                 .collect();
             let list = builder.list(&args);
-            builder.ty(schema::Ty::Alias, schema::ALIAS_PROJECTION, drow, 0, list)
+            let alias_kind = if world.kind(def as u32) == DefKind::TyAlias {
+                schema::ALIAS_FREE
+            } else {
+                schema::ALIAS_PROJECTION
+            };
+            builder.ty(schema::Ty::Alias, alias_kind, drow, 0, list)
         }
         K::Param => {
             let idx = world.tys.a(ty);
@@ -12256,6 +12699,10 @@ fn partition_lazy_skeleton(world: &mut World, items: &mut Items, all_pending: Ve
                 && let Some(&croot) = world.workspace_crates.get(&sym)
             {
                 mod_uses_crates.entry(mod_def).or_default().push(croot);
+                let src_crate = world.crate_root_of(mod_def);
+                if src_crate != croot {
+                    crate_pub_uses.entry(src_crate).or_default().push(croot);
+                }
             }
         }
     }
@@ -13153,6 +13600,7 @@ fn run_lazy_check_waves(
                     st.prev_dyns = st.world.ext.dyn_hashes.len() as u32;
                     st.prev_syms = st.world.syms.len() as u32;
                     out.delta = Some(slice);
+                    out.extern_closure_syms = collect_worker_extern_closure_syms(&st.world, *cl_before);
                     out.closures = st.world.closures[*cl_before as usize..].to_vec();
                     if st.world.ext.adt_loaded.len() > st.prev_adt_loaded_len {
                         st.prev_adt_loaded_len = st.world.ext.adt_loaded.len();
@@ -13249,6 +13697,18 @@ fn run_lazy_check_waves(
                 if any_failed_closure {
                     pool.had_failed_closure = true;
                 }
+                for (wi, (out, cl_before, _)) in worker_slots.iter().enumerate() {
+                    merge_worker_extern_closures(
+                        world,
+                        &pool.deltas[wi],
+                        snap_closures,
+                        *cl_before,
+                        &out.closures,
+                        &out.extern_closure_syms,
+                        &mut pool.cmaps[wi],
+                        &mut pool.memos[wi],
+                    );
+                }
                 let use_par_translate = !fail_fast && !pool.had_failed_closure && active_count >= 2 && to_check.len() >= 16;
                 if use_par_translate {
                     for &loc in &job_loc {
@@ -13258,47 +13718,17 @@ fn run_lazy_check_waves(
                         let (out, cl_before, _) = &worker_slots[wi];
                         let (_, _, c0, c1, ref outcome) = out.jobs[ji];
                         if outcome.is_ok() && c1 > c0 {
-                            let delta = &pool.deltas[wi];
-                            let memo = &mut pool.memos[wi];
-                            let cmap = &mut pool.cmaps[wi];
-                            let base_new = world.closures.len() as u32;
-                            for wc in c0..c1 {
-                                let rel = (wc - snap_closures) as usize;
-                                cmap[rel] = base_new + (wc - c0);
-                            }
-                            for wc in c0..c1 {
-                                let rel = (wc - snap_closures) as usize;
-                                let new_id = cmap[rel];
-                                let raw_info = &out.closures[(wc - *cl_before) as usize];
-                                let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
-                                for cap in &raw_info.captures {
-                                    translated_caps.push(crate::world::ClosureCapture {
-                                        local: cap.local,
-                                        ty: world.translate_ty_from_delta_with_closures(delta, Some((snap_closures, cmap)), cap.ty, memo),
-                                        mode: cap.mode,
-                                    });
-                                }
-                                let translated_params = raw_info
-                                    .params
-                                    .iter()
-                                    .map(|&pt| world.translate_ty_from_delta_with_closures(delta, Some((snap_closures, cmap)), pt, memo))
-                                    .collect();
-                                let translated_ret =
-                                    world.translate_ty_from_delta_with_closures(delta, Some((snap_closures, cmap)), raw_info.ret, memo);
-                                let parent_def = raw_info.parent_def;
-                                world.closures.push(crate::world::ClosureInfo {
-                                    parent_def,
-                                    node: raw_info.node,
-                                    kind: raw_info.kind,
-                                    is_move: raw_info.is_move,
-                                    captures: translated_caps,
-                                    params: translated_params,
-                                    ret: translated_ret,
-                                    body: raw_info.body,
-                                    param_nodes: raw_info.param_nodes.clone(),
-                                });
-                                world.closures_by_parent.entry(parent_def).or_default().push(new_id);
-                            }
+                            merge_worker_closure_range(
+                                world,
+                                &pool.deltas[wi],
+                                snap_closures,
+                                *cl_before,
+                                c0,
+                                c1,
+                                &out.closures,
+                                &mut pool.cmaps[wi],
+                                &mut pool.memos[wi],
+                            );
                         }
                     }
                     for wi in 0..active_count {
@@ -13414,57 +13844,7 @@ fn run_lazy_check_waves(
                     match outcome {
                         Ok(mut tc) => {
                             if !use_par_translate {
-                                if c1 > c0 {
-                                    let base_new = world.closures.len() as u32;
-                                    for wc in c0..c1 {
-                                        let rel = (wc - snap_closures) as usize;
-                                        cmap[rel] = base_new + (wc - c0);
-                                    }
-                                    for wc in c0..c1 {
-                                        let rel = (wc - snap_closures) as usize;
-                                        let new_id = cmap[rel];
-                                        let raw_info = out.closures[(wc - *cl_before) as usize].clone();
-                                        let mut translated_caps = Vec::with_capacity(raw_info.captures.len());
-                                        for cap in raw_info.captures {
-                                            translated_caps.push(crate::world::ClosureCapture {
-                                                local: cap.local,
-                                                ty: world.translate_ty_from_delta_with_closures(
-                                                    delta,
-                                                    Some((snap_closures, cmap)),
-                                                    cap.ty,
-                                                    memo,
-                                                ),
-                                                mode: cap.mode,
-                                            });
-                                        }
-                                        let translated_params = raw_info
-                                            .params
-                                            .iter()
-                                            .map(|&pt| {
-                                                world.translate_ty_from_delta_with_closures(delta, Some((snap_closures, cmap)), pt, memo)
-                                            })
-                                            .collect();
-                                        let translated_ret = world.translate_ty_from_delta_with_closures(
-                                            delta,
-                                            Some((snap_closures, cmap)),
-                                            raw_info.ret,
-                                            memo,
-                                        );
-                                        let parent_def = raw_info.parent_def;
-                                        world.closures.push(crate::world::ClosureInfo {
-                                            parent_def,
-                                            node: raw_info.node,
-                                            kind: raw_info.kind,
-                                            is_move: raw_info.is_move,
-                                            captures: translated_caps,
-                                            params: translated_params,
-                                            ret: translated_ret,
-                                            body: raw_info.body,
-                                            param_nodes: raw_info.param_nodes,
-                                        });
-                                        world.closures_by_parent.entry(parent_def).or_default().push(new_id);
-                                    }
-                                }
+                                merge_worker_closure_range(world, delta, snap_closures, *cl_before, c0, c1, &out.closures, cmap, memo);
                                 translate_typeck_from_delta(world, delta, snap_closures, cmap, &mut tc, memo);
                             }
                             let idx = def as usize;

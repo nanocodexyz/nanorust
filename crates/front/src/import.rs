@@ -345,7 +345,8 @@ pub fn import_local(world: &mut World) -> Result<ImportStats, String> {
                 let Some(&wp) = frontier.get(&rp) else {
                     continue;
                 };
-                let seg = rec.def_segment(d);
+                let raw_seg = rec.def_segment(d);
+                let seg = raw_seg.rsplit("::").next().unwrap_or(raw_seg);
                 let key = (wp, seg.to_string(), kind);
                 if children_by_parent.contains_key(&key) {
                     rec_matches.entry(key).and_modify(|slot| *slot = None).or_insert(Some(d));
