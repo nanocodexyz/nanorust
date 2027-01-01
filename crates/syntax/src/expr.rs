@@ -924,7 +924,7 @@ impl<'a> P<'a> {
         }
         self.eat(T::KwConst);
         self.eat(T::KwStatic);
-        self.eat(T::KwAsync);
+        let is_async = self.eat(T::KwAsync);
         self.eat(T::KwGen);
         self.eat(T::KwMove);
         if self.at2(T::Or, T::Or) {
@@ -951,11 +951,18 @@ impl<'a> P<'a> {
             if !self.at(T::OpenBrace) {
                 return self.err("expected block after closure return type");
             }
-            self.block_expr()?;
-            return Ok(());
+            if !is_async {
+                return self.block_expr();
+            }
         }
-        let r = 0;
-        self.expr_res(r)?;
+        let mark = self.mark();
+        let lo = self.pos;
+        self.expr_res(0)?;
+        if is_async {
+            self.finish(N::StmtExpr, mark, lo);
+            self.finish(N::Block, mark, lo);
+            self.finish(N::ExprAsync, mark, lo);
+        }
         Ok(())
     }
 

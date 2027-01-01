@@ -225,7 +225,7 @@ fn write_cold_ty_name(world: &World, ty: Ty, out: &mut String) {
                 && !preds.is_empty()
             {
                 out.push('<');
-                for (i, (pk, ph, pa, _)) in preds.iter().enumerate() {
+                for (i, (pk, ph, pa, term)) in preds.iter().enumerate() {
                     if i > 0 {
                         out.push('+');
                     }
@@ -239,6 +239,10 @@ fn write_cold_ty_name(world: &World, ty: Ty, out: &mut String) {
                             write_cold_ty_name(world, a, out);
                         }
                         out.push(')');
+                    }
+                    if let Some(value) = term {
+                        out.push('=');
+                        write_cold_ty_name(world, *value, out);
                     }
                 }
                 out.push('>');
@@ -15600,6 +15604,16 @@ impl<'a> Lower<'a> {
                 }
                 self.moves = start_moves.clone();
                 self.b.switch_to_block(none_bb);
+                if matches!(tag, 0 | 1 | 4 | 6 | 9 | 19) {
+                    let callback_ty = self.adjusted_ty(args[0]);
+                    if self.needs_drop(callback_ty)? {
+                        let callback = self.operand(args[0])?;
+                        let unused = self.spill(callback, callback_ty)?;
+                        let addr = self.place_addr(unused, callback_ty, expr)?;
+                        let pad = self.cleanup_pad()?;
+                        self.drop_glue(addr, callback_ty, pad)?;
+                    }
+                }
                 let none_res = match tag {
                     0 | 1 | 4 | 8 | 19 => {
                         let out_opt = self.world.tys.a(ret_ty);
@@ -16859,7 +16873,10 @@ impl<'a> Lower<'a> {
         let result_string = tag == 63
             && self.world.tys.kind(collection_ty) == K::Adt
             && self.world.prelude_def("String", true) == Some(self.world.tys.a(collection_ty));
-        let vec_state = if matches!(tag, 41 | 63 | 64 | 68 | 71) && !result_string {
+        let result_map = tag == 63
+            && self.world.tys.kind(collection_ty) == K::Adt
+            && matches!(self.world.name(self.world.tys.a(collection_ty)), "BTreeMap" | "HashMap");
+        let vec_state = if matches!(tag, 41 | 63 | 64 | 68 | 71) && !result_string && !result_map {
             let col_vec_ty = if tag == 41 {
                 ret_ty
             } else if tag == 71 {
@@ -16991,30 +17008,30 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let map_state = if tag == 43 || tag == 62 {
-            let margs = self.world.tys.args_small(ret_ty);
+        let map_state = if tag == 43 || tag == 62 || result_map {
+            let margs = self.world.tys.args_small(collection_ty);
             let new_def = self
                 .world
-                .ext_methods(ret_ty, "new", false)
+                .ext_methods(collection_ty, "new", false)
                 .first()
                 .map(|&(d, _)| d)
                 .ok_or(Error::Unsupported("Map/Set::new", expr))?;
             let ins_def = self
                 .world
-                .ext_methods(ret_ty, "insert", true)
+                .ext_methods(collection_ty, "insert", true)
                 .first()
                 .map(|&(d, _)| d)
                 .ok_or(Error::Unsupported("Map/Set::insert", expr))?;
             let mtup = self.world.tys.tuple(&margs);
-            let mval = if let Some(inlined) = self.try_lower_std_call(new_def, &[], ret_ty, expr)? {
+            let mval = if let Some(inlined) = self.try_lower_std_call(new_def, &[], collection_ty, expr)? {
                 inlined
             } else {
                 let new_abi = self.abi_for(new_def, mtup, expr)?;
-                self.call_args(&new_abi, &[], ret_ty)?
+                self.call_args(&new_abi, &[], collection_ty)?
             };
-            let mplace = self.spill(mval, ret_ty)?;
-            let maddr = self.place_addr(mplace, ret_ty, expr)?;
-            let mref = self.world.tys.reference(ret_ty, true);
+            let mplace = self.spill(mval, collection_ty)?;
+            let maddr = self.place_addr(mplace, collection_ty, expr)?;
+            let mref = self.world.tys.reference(collection_ty, true);
             let ext_sig = self.world.ext_def_ty(ins_def);
             let ins_sig = self.world.subst_ty(ext_sig, &margs);
             let ins_ret = *self.world.tys.args_of(ins_sig).last().expect("ret");
@@ -17423,6 +17440,8 @@ impl<'a> Lower<'a> {
                 }
                 let addr = if result_string {
                     str_state.unwrap().1
+                } else if result_map {
+                    map_state.unwrap().1
                 } else {
                     vec_state.unwrap().1
                 };
@@ -17437,7 +17456,13 @@ impl<'a> Lower<'a> {
                 let ok_f = self.project_field(ip, cur_ty, ok_v, 0, expr)?;
                 cur_ty = self.world.tys.arg(cur_ty, 0);
                 cur_val = self.read(ok_f, cur_ty)?;
-                if result_string { 42 } else { 41 }
+                if result_string {
+                    42
+                } else if result_map {
+                    43
+                } else {
+                    41
+                }
             } else {
                 tag
             };
@@ -17565,8 +17590,8 @@ impl<'a> Lower<'a> {
                 }
                 43 => {
                     let (_, maddr, mref, ins_def, mtup, ins_ret) = *map_state.as_ref().unwrap();
-                    let kty = self.world.tys.arg(ret_ty, 0);
-                    let vty = self.world.tys.arg(ret_ty, 1);
+                    let kty = self.world.tys.arg(collection_ty, 0);
+                    let vty = self.world.tys.arg(collection_ty, 1);
                     let pp = self.spill(cur_val, cur_ty)?;
                     let kp = self.project_field(pp, cur_ty, NONE, 0, expr)?;
                     let vp = self.project_field(pp, cur_ty, NONE, 1, expr)?;
@@ -17982,6 +18007,8 @@ impl<'a> Lower<'a> {
             63 | 64 => {
                 let place = if result_string {
                     str_state.unwrap().0
+                } else if result_map {
+                    map_state.unwrap().0
                 } else {
                     vec_state.unwrap().0
                 };
@@ -25777,6 +25804,12 @@ impl<'a> Lower<'a> {
                         return self.test_const_pat(def, place, ty, fail, pat);
                     }
                     self.test_variant(def, place, ty, fail)
+                }
+                Res::BodyConst(item) => {
+                    let Some((_, val)) = self.t.body_consts.get(&item).cloned() else {
+                        return unsupported("local const pattern", pat);
+                    };
+                    self.test_const_val(&val, place, ty, fail, pat)
                 }
                 Res::PrimConst(kind, sym) => {
                     let name = self.world.syms.str(sym);

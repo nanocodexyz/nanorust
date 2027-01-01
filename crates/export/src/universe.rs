@@ -40,7 +40,6 @@ impl<'a> Universe<'a> {
             .map(|(at, record)| (record.stable_crate_id(), at as u32))
             .collect();
         by_crate.sort_unstable();
-        by_crate.dedup_by_key(|pair| pair.0);
         let cap = (by_crate.len().saturating_mul(2).max(16)).next_power_of_two();
         let crate_mask = cap - 1;
         let mut crate_slots = vec![(0u64, NONE); cap];
@@ -70,25 +69,34 @@ impl<'a> Universe<'a> {
     }
 
     #[inline(always)]
-    pub fn record_of_crate(&self, stable_crate_id: u64) -> Option<u32> {
+    fn probe_crate<T>(&self, stable_crate_id: u64, mut probe: impl FnMut(u32) -> Option<T>) -> Option<T> {
         let mut slot = ((stable_crate_id.wrapping_mul(0x517c_c1b7_2722_0a95)) as usize) & self.crate_mask;
         loop {
             let (cid, idx) = self.crate_slots[slot];
             if idx == NONE {
                 return None;
             }
-            if cid == stable_crate_id {
-                return Some(idx);
+            if cid == stable_crate_id
+                && let Some(hit) = probe(idx)
+            {
+                return Some(hit);
             }
             slot = (slot + 1) & self.crate_mask;
         }
     }
 
     #[inline]
+    pub fn record_of_crate(&self, stable_crate_id: u64) -> Option<u32> {
+        self.probe_crate(stable_crate_id, Some)
+    }
+
+    #[inline]
     pub fn find(&self, hash: u128) -> Option<Def> {
-        let record = self.record_of_crate((hash >> 64) as u64)?;
-        let def = self.records[record as usize].find_def(hash)?;
-        Some(Def { record, def })
+        self.probe_crate((hash >> 64) as u64, |record| {
+            let rec = &self.records[record as usize];
+            let def = rec.find_def(hash)?;
+            (rec.def_flags(def) & schema::DEF_FOREIGN == 0).then_some(Def { record, def })
+        })
     }
 
     #[inline]

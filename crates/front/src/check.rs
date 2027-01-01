@@ -4074,6 +4074,10 @@ impl<'a> Cx<'a> {
                     self.set_args(pat, tuple);
                     Some((res, self.world.subst_ty(raw, &args)))
                 }
+                ValueRes::NonZeroConst(ty, value) => {
+                    self.t.body_consts.insert(pat, (ty, value));
+                    Some((Res::BodyConst(pat), ty))
+                }
                 ValueRes::PrimConst(kind, sym) => {
                     let Some((ty, _)) = crate::collect::prim_assoc_const(kind, self.world.syms.str(sym)) else {
                         return unsupported("primitive const pattern", pat);
@@ -4540,6 +4544,13 @@ impl<'a> Cx<'a> {
         !self.items.def_file.contains_key(&def) && self.world.ext.def_src.contains_key(&def)
     }
 
+    fn is_lifetime_param(&self, def: u32, index: usize, name: Option<u32>) -> bool {
+        if let Some(kind) = self.world.def_param_kinds.get(&def).and_then(|kinds| kinds.get(index)) {
+            return *kind == nanorust_export::schema::PARAM_LIFETIME;
+        }
+        name.is_some_and(|sym| sym != NONE && self.world.syms.str(sym).starts_with('\''))
+    }
+
     fn fresh_args_into(&mut self, def: u32, out: &mut Vec<Ty>) -> R<()> {
         out.clear();
         if self.world.ext.def_src.contains_key(&def) {
@@ -4564,9 +4575,7 @@ impl<'a> Cx<'a> {
         let names = self.items.params.get(&def);
         out.reserve(count);
         for index in 0..count {
-            let is_lifetime = names
-                .and_then(|list| list.get(index))
-                .is_some_and(|&sym| self.world.syms.str(sym).starts_with('\''));
+            let is_lifetime = self.is_lifetime_param(def, index, names.and_then(|list| list.get(index)).copied());
             if is_lifetime {
                 out.push(Tys::REGION);
             } else {
@@ -4790,6 +4799,11 @@ impl<'a> Cx<'a> {
                 return unsupported("qualified path", path);
             }
             let self_kind = self.world.tys.kind(self_ty);
+            if self_kind == K::Adt
+                && let Some((ty, value)) = crate::collect::scalar_assoc_const(self.world, self_ty, name_text)
+            {
+                return Ok(ValueRes::NonZeroConst(ty, value));
+            }
             if crate::collect::prim_assoc_const(self_kind, name_text).is_some() {
                 return Ok(ValueRes::PrimConst(self_kind, name));
             }
@@ -5235,6 +5249,11 @@ impl<'a> Cx<'a> {
             }
         }
         let self_kind = self.world.tys.kind(self_ty);
+        if self_kind == K::Adt
+            && let Some((ty, value)) = crate::collect::scalar_assoc_const(self.world, self_ty, name_text)
+        {
+            return Ok(ValueRes::NonZeroConst(ty, value));
+        }
         if crate::collect::prim_assoc_const(self_kind, name_text).is_some() {
             return Ok(ValueRes::PrimConst(self_kind, name));
         }
@@ -5521,8 +5540,8 @@ impl<'a> Cx<'a> {
             if !names.is_empty() && names.len() <= total_params {
                 let mut out = Vec::with_capacity(total_params);
                 let mut iter = given.into_iter();
-                for name in names {
-                    if self.world.syms.str(name).starts_with('\'') {
+                for (index, name) in names.into_iter().enumerate() {
+                    if self.is_lifetime_param(def, index, Some(name)) {
                         out.push(Tys::REGION);
                     } else if let Some(ty) = iter.next() {
                         out.push(ty);
@@ -6717,11 +6736,15 @@ impl<'a> Cx<'a> {
     }
 
     fn check_async_block(&mut self, expr: u32, expect: Expect) -> R<Ty> {
-        let is_move = self.src.kind(expr) == N::ExprAsync && self.src.has_token(expr, T::KwMove, 3);
+        self.check_async_body(expr, expect, None, None)
+    }
+
+    fn check_async_body(&mut self, expr: u32, expect: Expect, params: Option<u32>, annotated: Option<Ty>) -> R<Ty> {
+        let is_move = params.is_none() && self.src.kind(expr) == N::ExprAsync && self.src.has_token(expr, T::KwMove, 3);
         let Some(block) = self.src.children(expr).into_iter().find(|c| self.src.kind(*c) == N::Block) else {
             return unsupported("async block without body", expr);
         };
-        let mut ret_ty = self.fresh(K::Var);
+        let mut ret_ty = annotated.unwrap_or_else(|| self.fresh(K::Var));
         if let Expect::Has(exp_ty) = expect {
             let exp_sh = self.shallow(exp_ty);
             let exp_s = self.normalize(exp_sh);
@@ -6745,7 +6768,9 @@ impl<'a> Cx<'a> {
             min_local,
             is_move,
             kind: ClosureKind::Async,
-            captures: Vec::new(),
+            captures: (params.unwrap_or(min_local)..min_local)
+                .map(|local| (local, CaptureMode::ByValue))
+                .collect(),
         });
         let body_res = (|| -> R<()> {
             let actual_ret = self.check_block(block, Expect::Has(ret_ty))?;
@@ -8924,6 +8949,11 @@ impl<'a> Cx<'a> {
                     Ok(ty)
                 }
             }
+            ValueRes::NonZeroConst(ty, value) => {
+                self.t.body_consts.insert(expr, (ty, value));
+                self.set_res(expr, Res::BodyConst(expr));
+                Ok(ty)
+            }
             ValueRes::PrimConst(kind, sym) => {
                 let Some((ty, _)) = crate::collect::prim_assoc_const(kind, self.world.syms.str(sym)) else {
                     return unsupported("primitive const", expr);
@@ -9006,11 +9036,11 @@ impl<'a> Cx<'a> {
     fn fn_trait_kind(&self, trait_def: u32) -> Option<ClosureKind> {
         let name = self.world.name(trait_def);
         let path = self.world.path(trait_def);
-        if path.ends_with("::Fn") || name == "Fn" {
+        if path.ends_with("::Fn") || matches!(name, "Fn" | "AsyncFn") {
             Some(ClosureKind::Fn)
-        } else if path.ends_with("::FnMut") || name == "FnMut" {
+        } else if path.ends_with("::FnMut") || matches!(name, "FnMut" | "AsyncFnMut") {
             Some(ClosureKind::FnMut)
-        } else if path.ends_with("::FnOnce") || name == "FnOnce" {
+        } else if path.ends_with("::FnOnce") || matches!(name, "FnOnce" | "AsyncFnOnce") {
             Some(ClosureKind::FnOnce)
         } else {
             None
@@ -12191,9 +12221,6 @@ impl<'a> Cx<'a> {
         let Some(body) = body else {
             return unsupported("closure without body", closure);
         };
-        if is_async && (is_move || !param_nodes.is_empty() || ret_node.is_some() || self.src.kind(body) != N::ExprBlock) {
-            return unsupported("async closure with parameters, move captures, or expression body", closure);
-        }
         if let Some(exp) = expected_params
             && param_nodes.len() != exp.len()
         {
@@ -12225,6 +12252,11 @@ impl<'a> Cx<'a> {
             };
             param_tys.push(pty);
         }
+        let async_output = if is_async {
+            ret_node.take().map(|rt| self.lower_body_ty(self.src.children(rt)[0])).transpose()?
+        } else {
+            None
+        };
         let ret_ty = if let Some(rt) = ret_node {
             let t = self.lower_body_ty(self.src.children(rt)[0])?;
             if let Expect::Has(exp) = expect_ret
@@ -12257,7 +12289,7 @@ impl<'a> Cx<'a> {
                 self.check_pat(pat, pty, 0)?;
             }
             let actual_ret = if is_async {
-                let future = self.check_async_block(body, Expect::Has(ret_ty))?;
+                let future = self.check_async_body(body, Expect::Has(ret_ty), Some(min_local), async_output)?;
                 self.set_ty(body, future);
                 future
             } else {
@@ -13049,7 +13081,8 @@ impl<'a> Cx<'a> {
                 || (self.src.kind(a) == N::ExprPath
                     && matches!(
                         name,
-                        "sort_by"
+                        "filter"
+                            | "sort_by"
                             | "sort_by_key"
                             | "sort_unstable_by"
                             | "sort_unstable_by_key"
@@ -14644,7 +14677,7 @@ impl<'a> Cx<'a> {
         let mut inherent_heap: Vec<u32> = Vec::new();
         if !is_param && !matches!(skind, K::Ref | K::RefMut) {
             let mut is_local_adt = false;
-            let mut pinned_target = None;
+            let mut receiver_target = None;
             if skind == K::Adt {
                 let adt = self.world.tys.a(s);
                 is_local_adt = !self.is_ext(adt);
@@ -14654,18 +14687,15 @@ impl<'a> Cx<'a> {
                     && let pointer = self.shallow(pointer)
                     && self.world.tys.kind(pointer).is_ref()
                 {
-                    pinned_target = Some(self.shallow(self.world.tys.inner(pointer)));
-                }
-                let inner_adt = if self.is_owning_pointer(adt)
+                    receiver_target = Some(self.shallow(self.world.tys.inner(pointer)));
+                } else if self.is_owning_pointer(adt)
                     && let Some(&inner) = self.world.tys.args_of(s).first()
                 {
-                    let inner = self.shallow(inner);
-                    (self.world.tys.kind(inner) == K::Adt).then(|| self.world.tys.a(inner))
-                } else {
-                    pinned_target
-                        .filter(|&t| self.world.tys.kind(t) == K::Adt)
-                        .map(|t| self.world.tys.a(t))
-                };
+                    receiver_target = Some(self.shallow(inner));
+                }
+                let inner_adt = receiver_target
+                    .filter(|&t| self.world.tys.kind(t) == K::Adt)
+                    .map(|t| self.world.tys.a(t));
                 for owner in std::iter::once(adt).chain(inner_adt) {
                     let Some(imps) = self.world.inherent.get(&owner) else {
                         continue;
@@ -14717,12 +14747,7 @@ impl<'a> Cx<'a> {
                         }
                     }
                 }
-                let inner = if skind == K::Adt && self.world.lang_def("owned_box") == Some(self.world.tys.a(s)) {
-                    self.world.tys.args_of(s).first().copied()
-                } else {
-                    pinned_target
-                };
-                if let Some(inner) = inner {
+                if let Some(inner) = receiver_target {
                     for &(def, _) in self.world.ext_methods_sym(inner, name, true).iter() {
                         if inherent_heap.is_empty() && inherent_len < 8 {
                             if !inherent_buf[..inherent_len].contains(&def) {
@@ -16918,6 +16943,7 @@ pub enum ValueRes {
     TypeDef(u32),
     SelfCtor(Ty),
     Assoc(u32, Ty, Ty),
+    NonZeroConst(Ty, crate::world::ConstVal),
     PrimConst(K, u32),
     PrimBytes(K, u8),
 }

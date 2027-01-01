@@ -164,6 +164,9 @@ pub const PRELUDE_TYPES: &[(&str, &str)] = &[
     ("PartialOrd", "core::cmp::PartialOrd"),
     ("Ord", "core::cmp::Ord"),
     ("Drop", "core::ops::Drop"),
+    ("AsyncFn", "core::ops::AsyncFn"),
+    ("AsyncFnMut", "core::ops::AsyncFnMut"),
+    ("AsyncFnOnce", "core::ops::AsyncFnOnce"),
     ("Fn", "core::ops::Fn"),
     ("FnMut", "core::ops::FnMut"),
     ("FnOnce", "core::ops::FnOnce"),
@@ -5857,14 +5860,7 @@ impl World {
             }
             if let Some(pbs) = &proj_bounds {
                 for &(subject, trait_def_pb, assoc_sym, bound_ty) in pbs {
-                    if self.tys.kind(bound_ty) != K::Param {
-                        continue;
-                    }
-                    let pidx = self.tys.a(bound_ty) as usize;
-                    if pidx >= binds.len() || !binds[pidx].is_none() {
-                        continue;
-                    }
-                    if self.tys.kind(subject) != K::Param {
+                    if !self.tys.has_param(bound_ty) || self.tys.kind(subject) != K::Param {
                         continue;
                     }
                     let sidx = self.tys.a(subject) as usize;
@@ -5879,8 +5875,12 @@ impl World {
                     };
                     if let Some(resolved) = self.normalize_assoc(assoc_def, &[concrete_subject]) {
                         let resolved = self.normalize_deep(resolved);
-                        if !resolved.is_none() && !self.tys.has_param(resolved) && self.tys.kind(resolved) != K::Alias {
-                            binds[pidx] = resolved;
+                        if !resolved.is_none()
+                            && !self.tys.has_param(resolved)
+                            && self.tys.kind(resolved) != K::Alias
+                            && (!self.match_ty(bound_ty, resolved, binds) || binds.len() != count)
+                        {
+                            return false;
                         }
                     }
                 }

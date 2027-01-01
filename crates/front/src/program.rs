@@ -588,7 +588,8 @@ pub fn expand_file_with_library(
         text.to_string()
     };
     let debug_asserts = overflow_checks && cfg.is_none_or(|c| c.iter().any(|(k, v)| k == "debug_assertions" && v.is_none()));
-    let (mut source, mut file, local_rules_after) = if has_bang || crate::macros::is_standalone_mode(&pre, cfg) {
+    let has_cfg = cfg.is_some() && pre.contains('#') && pre.contains("cfg");
+    let (mut source, mut file, local_rules_after) = if has_bang || has_cfg || crate::macros::is_standalone_mode(&pre, cfg) {
         let (s, f) = crate::macros::expand_with_env(&pre, path, edition, debug_asserts, cfg, menv);
         let lra = s != pre && s.contains("macro_rules!");
         (s, f, lra)
@@ -3178,7 +3179,8 @@ fn lower_and_finish_impl(
         usize,
     );
     let mut par_state: Option<ParLowerState> = None;
-    let mut per_def_instances: FastMap<u32, usize> = FastMap::default();
+    const MONO_EXPANSION_WAVES_MAX: usize = 512;
+    let mut expansion_waves: FastMap<u32, usize> = FastMap::default();
     let _ = &dep_records;
     if lower_workers >= 2 {
         crate::pool::put_lower_scratch(lower_scratch);
@@ -3374,6 +3376,13 @@ fn lower_and_finish_impl(
             wave_items.push((def, subst, abi, sym));
         }
         wave_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
+        for group in wave_items.chunk_by(|a, b| a.0 == b.0) {
+            let def = group[0].0;
+            let depth = expansion_waves.entry(def).and_modify(|n| *n += 1).or_insert(1);
+            if *depth > MONO_EXPANSION_WAVES_MAX {
+                return Err(Error::Unsupported("monomorphization recursion limit", world.def_node[def as usize]));
+            }
+        }
 
         let mono_min = if wave_items.len() >= 32 {
             usize::MAX
@@ -3392,11 +3401,6 @@ fn lower_and_finish_impl(
                 if fail_fast && (!refused.is_empty() || ctx.unresolved_extern_calls > 0) {
                     break;
                 }
-                let count = per_def_instances.entry(def).or_insert(0);
-                if *count >= 512 {
-                    continue;
-                }
-                *count += 1;
                 let idx = def as usize;
                 if checked_map.get(idx).and_then(|o| o.as_ref()).is_none()
                     && (lazy_mode || def >= local_defs_end || world.is_ext_origin(def))
@@ -3576,11 +3580,6 @@ fn lower_and_finish_impl(
         type ActiveMonoItem = (u32, Vec<Ty>, std::sync::Arc<FnAbi>, String, bool);
         let mut active_items: Vec<ActiveMonoItem> = Vec::with_capacity(wave_items.len());
         for (def, subst, abi, sym) in wave_items {
-            let count = per_def_instances.entry(def).or_insert(0);
-            if *count >= 512 {
-                continue;
-            }
-            *count += 1;
             let idx = def as usize;
             if checked_map.get(idx).and_then(|o| o.as_ref()).is_some() {
                 active_items.push((def, subst, abi, sym, false));

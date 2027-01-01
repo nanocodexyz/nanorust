@@ -482,8 +482,8 @@ fn collect_edits(
     let ranges = only_fns.map(|set| selected_fn_ranges(source, file, set));
     let count = file.ast.kind.len();
     let tok_len = file.tokens.kind.len();
-    let has_attr = source.contains("#[");
-    let pound_toks: Vec<u32> = if cfg.is_some() && has_attr && source.contains("cfg(") {
+    let has_attr = source.contains('#');
+    let pound_toks: Vec<u32> = if cfg.is_some() && has_attr && source.contains("cfg") {
         let mut out = Vec::new();
         for i in 0..tok_len.saturating_sub(3) {
             if file.tokens.kind[i] == T::Pound
@@ -514,6 +514,8 @@ fn collect_edits(
                 | N::ClosureParam
                 | N::ExprCall
                 | N::ExprMethod
+                | N::ExprArray
+                | N::ExprTuple
                 | N::Attr
         ) {
             continue;
@@ -609,7 +611,7 @@ fn collect_edits(
             }
             continue;
         }
-        if kind == N::ExprCall || kind == N::ExprMethod {
+        if matches!(kind, N::ExprCall | N::ExprMethod | N::ExprArray | N::ExprTuple) {
             if let Some(cfg_list) = cfg
                 && !pound_toks.is_empty()
             {
@@ -619,7 +621,8 @@ fn collect_edits(
                 if clo < chi && chi <= tok_len && p_idx < pound_toks.len() && (pound_toks[p_idx] as usize) < chi {
                     children_buf.clear();
                     file.ast.children(node as u32, &mut children_buf);
-                    for &arg in children_buf.iter().skip(1) {
+                    let has_receiver = matches!(kind, N::ExprCall | N::ExprMethod);
+                    for &arg in children_buf.iter().skip(usize::from(has_receiver)) {
                         let a = arg as usize;
                         let alo_arg = file.ast.lo[a] as usize;
                         let ahi_arg = file.ast.hi[a] as usize;
@@ -655,7 +658,7 @@ fn collect_edits(
                             let mut del_end = file.tokens.end[ahi_arg - 1] as usize;
                             if ahi_arg < tok_len && file.tokens.kind[ahi_arg] == T::Comma {
                                 del_end = file.tokens.end[ahi_arg] as usize;
-                            } else if alo_arg > 0 && file.tokens.kind[alo_arg - 1] == T::Comma {
+                            } else if has_receiver && alo_arg > 0 && file.tokens.kind[alo_arg - 1] == T::Comma {
                                 del_start = file.tokens.start[alo_arg - 1] as usize;
                             }
                             edits.push((del_start, del_end, String::new()));

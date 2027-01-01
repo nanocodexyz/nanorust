@@ -11046,7 +11046,11 @@ impl<'a> Lower<'a> {
                     | "with_file_name"
                     | "to_os_string"
                     | "env_remove"
+                    | "metadata"
+                    | "symlink_metadata"
                     | "permissions"
+                    | "readonly"
+                    | "set_readonly"
                     | "mode"
                     | "set_mode"
                     | "recursive"
@@ -19228,54 +19232,15 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(self.b.icmp(IntCC::Ne, bit, zero))));
             }
         }
-        if matches!(name.as_str(), "width" | "precision")
+        if matches!(name.as_str(), "align" | "width" | "precision")
             && values.len() == 1
             && rk.is_ref()
-            && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "core::fmt::Formatter"
-            && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
-            && self.world.tys.args_of(ret_ty) == [Tys::USIZE]
+            && let fmt_ty = self.world.tys.inner(recv_ty)
+            && self.world.tys.kind(fmt_ty) == K::Adt
+            && self.world.path_eq(self.world.tys.a(fmt_ty), "core::fmt::Formatter")
+            && self.is_option_ty(ret_ty)
         {
-            let fmt_ty = self.world.tys.inner(recv_ty);
-            let opt_def = self.world.tys.a(ret_ty);
-            if let Some((opts_off, opts_ty)) = self.adt_field_by_name(fmt_ty, "options")?
-                && let Some((flags_off, _)) = self.adt_field_by_name(opts_ty, "flags")?
-                && let Some((val_off, _)) = self.adt_field_by_name(opts_ty, &name)?
-                && let (Some(some_v), Some(none_v)) = (self.adt_variant_by_name(opt_def, "Some"), self.adt_variant_by_name(opt_def, "None"))
-            {
-                let fptr = self.scalar(values[0].0, recv_ty)?;
-                let flags = self.b.load(Type::I32, MemFlags::aligned(4), fptr, (opts_off + flags_off) as i32);
-                let flag_bit = if name == "width" { 1u128 << 27 } else { 1u128 << 28 };
-                let mask = self.b.iconst(Type::I32, flag_bit);
-                let zero = self.b.iconst(Type::I32, 0);
-                let bit = self.b.binary(BinaryOp::Band, flags, mask);
-                let present = self.b.icmp(IntCC::Ne, bit, zero);
-                let dest = self.dest(ret_ty)?;
-                let some_bb = self.b.create_block();
-                let none_bb = self.b.create_block();
-                let join = self.b.create_block();
-                self.b.brif(present, some_bb, &[], none_bb, &[]);
-                self.b.switch_to_block(some_bb);
-                let raw16 = self.b.load(Type::I16, MemFlags::aligned(2), fptr, (opts_off + val_off) as i32);
-                let v64 = self.b.cast(CastOp::Zext, Type::I64, raw16);
-                let sv = self.construct(ret_ty, some_v, &[V::Scalar(v64)])?;
-                if let Some(d) = dest {
-                    self.store(d, sv, ret_ty)?;
-                }
-                self.b.jump(join, &[]);
-                self.b.switch_to_block(none_bb);
-                let nv = self.construct(ret_ty, none_v, &[])?;
-                if let Some(d) = dest {
-                    self.store(d, nv, ret_ty)?;
-                }
-                self.b.jump(join, &[]);
-                self.b.switch_to_block(join);
-                return match dest {
-                    Some(d) => self.read(d, ret_ty).map(Some),
-                    None => Ok(Some(V::Zst)),
-                };
-            }
+            return self.lower_formatter_option(&name, values[0], ret_ty, expr);
         }
         if name == "wake"
             && values.len() == 1
@@ -23419,6 +23384,73 @@ impl<'a> Lower<'a> {
             return Ok(Some(v));
         }
         self.try_lower_sync_map_str_cmp_method(def, values, ret_ty, expr)
+    }
+
+    fn lower_formatter_option(&mut self, name: &str, (value, reference): (V, Ty), ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let fmt_ty = self.world.tys.inner(reference);
+        let opt_def = self.world.tys.a(ret_ty);
+        let [payload] = *self.world.tys.args_of(ret_ty) else {
+            return Ok(None);
+        };
+        if name != "align" && payload != Tys::USIZE {
+            return Ok(None);
+        }
+        let Some((opts_off, opts_ty)) = self.adt_field_by_name(fmt_ty, "options")? else {
+            return Ok(None);
+        };
+        let Some((flags_off, Tys::U32)) = self.adt_field_by_name(opts_ty, "flags")? else {
+            return Ok(None);
+        };
+        let (Some(some), Some(none)) = (self.adt_variant_by_name(opt_def, "Some"), self.adt_variant_by_name(opt_def, "None")) else {
+            return Ok(None);
+        };
+        let fptr = self.scalar(value, reference)?;
+        let flags = self.b.load(Type::I32, MemFlags::aligned(4), fptr, (opts_off + flags_off) as i32);
+        let dest = self.dest(ret_ty)?.ok_or(Error::Unsupported("formatter option layout", expr))?;
+        let join = self.b.create_block();
+        let absent = self.b.create_block();
+        if name == "align" {
+            if self.world.tys.kind(payload) != K::Adt || !self.world.path_eq(self.world.tys.a(payload), "core::fmt::Alignment") {
+                return unsupported("formatter alignment type", expr);
+            }
+            let shift = self.b.iconst(Type::I32, 29);
+            let code = self.b.binary(BinaryOp::Ushr, flags, shift);
+            let cases = [0, 1, 2].map(|tag| (tag, self.b.create_block()));
+            self.b.switch(code, &cases, absent);
+            for ((_, block), variant) in cases.into_iter().zip(["Left", "Right", "Center"]) {
+                let def = self
+                    .adt_variant_by_name(self.world.tys.a(payload), variant)
+                    .ok_or(Error::Unsupported("formatter alignment variant", expr))?;
+                self.b.switch_to_block(block);
+                let value = self.construct(payload, def, &[])?;
+                let result = self.construct(ret_ty, some, &[value])?;
+                self.store(dest, result, ret_ty)?;
+                self.b.jump(join, &[]);
+            }
+        } else {
+            let Some((val_off, _)) = self.adt_field_by_name(opts_ty, name)? else {
+                return unsupported("formatter count field", expr);
+            };
+            let flag_bit = if name == "width" { 1u128 << 27 } else { 1u128 << 28 };
+            let mask = self.b.iconst(Type::I32, flag_bit);
+            let zero = self.b.iconst(Type::I32, 0);
+            let bit = self.b.binary(BinaryOp::Band, flags, mask);
+            let present = self.b.icmp(IntCC::Ne, bit, zero);
+            let some_bb = self.b.create_block();
+            self.b.brif(present, some_bb, &[], absent, &[]);
+            self.b.switch_to_block(some_bb);
+            let raw16 = self.b.load(Type::I16, MemFlags::aligned(2), fptr, (opts_off + val_off) as i32);
+            let v64 = self.b.cast(CastOp::Zext, Type::I64, raw16);
+            let result = self.construct(ret_ty, some, &[V::Scalar(v64)])?;
+            self.store(dest, result, ret_ty)?;
+            self.b.jump(join, &[]);
+        }
+        self.b.switch_to_block(absent);
+        let result = self.construct(ret_ty, none, &[])?;
+        self.store(dest, result, ret_ty)?;
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(join);
+        self.read(dest, ret_ty).map(Some)
     }
 
     fn try_lower_w18_std_call(&mut self, name: &str, path: &str, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
@@ -29396,7 +29428,9 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(res)));
             }
         }
-        if self.world.tys.kind(li).is_ptr() && self.world.tys.kind(ri).is_ptr() {
+        if (self.world.tys.kind(li).is_ptr() && self.world.tys.kind(ri).is_ptr())
+            || (li == ri && self.world.tys.kind(li) == K::Adt && self.world.path_eq(self.world.tys.a(li), "core::ptr::non_null::NonNull"))
+        {
             let lp = self.scalar(lval, lty)?;
             let rp = self.scalar(rval, rty)?;
             let lv = self.read(Place::Mem(lp, None), li)?;

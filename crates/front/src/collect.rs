@@ -3512,15 +3512,7 @@ impl TyCx<'_> {
                 let TyPosition::Parameter { bounds, projections } = position else {
                     return unsupported("trait object or impl trait type", node);
                 };
-                let index = world.def_params[self.owner as usize];
-                world.def_params[self.owner as usize] = index + 1;
-                if let Some(kinds) = std::sync::Arc::make_mut(&mut world.def_param_kinds).get_mut(&self.owner) {
-                    kinds.push(nanorust_export::schema::PARAM_TYPE);
-                    let start = world.ext.param_kinds_pool.len() as u32;
-                    world.ext.param_kinds_pool.extend_from_slice(kinds);
-                    world.ext.param_kinds_ranges.insert(self.owner, (start, kinds.len() as u16));
-                }
-                let param_ty = world.tys.param(index);
+                let param_ty = implicit_type_param(world, self.owner);
                 for child in src.children(node) {
                     if src.kind(child) != N::TraitBound || src.tok(src.lo(child)) == T::Question {
                         continue;
@@ -4594,6 +4586,26 @@ fn primitive_limit_call(src: &Src, segs: &[u32]) -> Option<ConstVal> {
         _ => return None,
     };
     prim_assoc_const(kind, constant).map(|(_, val)| val)
+}
+
+pub fn scalar_assoc_const(world: &World, receiver: Ty, name: &str) -> Option<(Ty, ConstVal)> {
+    let kind = world.tys.kind(receiver);
+    if kind != K::Adt {
+        return prim_assoc_const(kind, name);
+    }
+    if !world.path_eq(world.tys.a(receiver), "core::num::nonzero::NonZero") {
+        return None;
+    }
+    let inner = world.tys.kind(*world.tys.args_of(receiver).first()?);
+    if !inner.is_int() {
+        return None;
+    }
+    match name {
+        "MIN" if !inner.is_signed() => Some((receiver, ConstVal::Int(1))),
+        "MIN" | "MAX" => Some((receiver, prim_assoc_const(inner, name)?.1)),
+        "BITS" => prim_assoc_const(inner, name),
+        _ => None,
+    }
 }
 
 pub fn prim_assoc_const(kind: K, name: &str) -> Option<(Ty, ConstVal)> {
@@ -6146,7 +6158,7 @@ pub fn eval_const_with_self(
                     .map(|s| seg_name(&src, s))
                     .or_else(|| segs.last().map(|&s| seg_name(&src, s)));
                 if let Some(lname) = last_name
-                    && let Some((_, val)) = prim_assoc_const(world.tys.kind(receiver), lname)
+                    && let Some((_, val)) = scalar_assoc_const(world, receiver, lname)
                 {
                     return Some(val);
                 }
@@ -9387,7 +9399,7 @@ fn ctfe_expr_with_output(
                     .map(|s| seg_name(&src, s))
                     .or_else(|| segs.last().map(|&s| seg_name(&src, s)));
                 if let Some(lname) = last_name
-                    && let Some((ty, value)) = prim_assoc_const(world.tys.kind(receiver), lname)
+                    && let Some((ty, value)) = scalar_assoc_const(world, receiver, lname)
                 {
                     *output = ty;
                     return Some(CtfeCtrl::Val(value));
@@ -9453,6 +9465,18 @@ fn lower_fields(world: &mut World, cx: &TyCx, src: &Src, node: u32) -> R<Vec<Fie
     Ok(fields)
 }
 
+fn implicit_type_param(world: &mut World, owner: u32) -> Ty {
+    let index = world.def_params[owner as usize];
+    world.def_params[owner as usize] = index + 1;
+    if let Some(kinds) = std::sync::Arc::make_mut(&mut world.def_param_kinds).get_mut(&owner) {
+        kinds.push(nanorust_export::schema::PARAM_TYPE);
+        let start = world.ext.param_kinds_pool.len() as u32;
+        world.ext.param_kinds_pool.extend_from_slice(kinds);
+        world.ext.param_kinds_ranges.insert(owner, (start, kinds.len() as u16));
+    }
+    world.tys.param(index)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_trait_bound_args(
     world: &mut World,
@@ -9513,7 +9537,19 @@ fn lower_trait_bound_args(
                 } else {
                     cx.lower_ty(world, ty_node)?
                 };
-                proj.push((self_ty, trait_def, sym, eq_ty));
+                let name = src.ident(tok);
+                let mut owner = None;
+                if world.trait_assoc_ty(trait_def, name).is_none() {
+                    for (parent, _) in world.supertraits(trait_def, &[]) {
+                        if world.trait_assoc_ty(parent, name).is_some() {
+                            if owner.is_some_and(|other| other != parent) {
+                                return unsupported("ambiguous associated type binding", arg);
+                            }
+                            owner = Some(parent);
+                        }
+                    }
+                }
+                proj.push((self_ty, owner.unwrap_or(trait_def), sym, eq_ty));
             } else if src.kind(arg) == N::Constraint
                 && !self_ty.is_none()
                 && let Some(tok) = src.first_ident(arg)
@@ -9555,6 +9591,16 @@ fn lower_trait_bound_args(
             }
         }
         args.push(world.tys.tuple(&inputs));
+        if allow_apit && matches!(world.name(trait_def), "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce") {
+            let future_trait = world
+                .prelude_def("Future", true)
+                .ok_or(Error::Unsupported("async callable without Future", paren))?;
+            let future = implicit_type_param(world, cx.owner);
+            let output_sym = world.syms.intern("Output");
+            extra_bounds.push((future, future_trait, Vec::new()));
+            proj.push((future, future_trait, output_sym, output));
+            output = future;
+        }
         args.push(output);
     }
     Ok(args)
