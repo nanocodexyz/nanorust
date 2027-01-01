@@ -5536,13 +5536,18 @@ impl<'a> Lower<'a> {
         let control = if let Some(&(value, ty)) = legacy {
             let v = self.scalar(value, ty)?;
             let def = self.b.body.values[self.b.body.resolve(v)].def;
-            let nanorust_ir::ValueDef::Result(inst, 0) = def else {
+            if let nanorust_ir::ValueDef::Result(inst, 0) = def
+                && let nanorust_ir::InstData::Iconst { imm, .. } = self.b.body.insts[inst]
+            {
+                imm
+            } else if let Some(&arg) = self.src.children(expr).last()
+                && self.src.kind(arg) == nanorust_syntax::N::ExprBinary
+                && let Some(crate::world::ConstVal::Int(imm)) = self.eval_simple_ast_const(arg, 0)
+            {
+                imm
+            } else {
                 return unsupported("nonconstant x86 immediate", expr);
-            };
-            let nanorust_ir::InstData::Iconst { imm, .. } = self.b.body.insts[inst] else {
-                return unsupported("nonconstant x86 immediate", expr);
-            };
-            imm
+            }
         } else if let Some(imm) = generic {
             u128::from(imm)
         } else {
@@ -11189,6 +11194,8 @@ impl<'a> Lower<'a> {
                     | "try_borrow"
                     | "try_borrow_mut"
                     | "chunks_mut"
+                    | "rchunks"
+                    | "rchunks_mut"
                     | "chars"
                     | "flat_map"
                     | "offset_from"
@@ -11236,6 +11243,9 @@ impl<'a> Lower<'a> {
                     | "overflowing_add"
                     | "overflowing_sub"
                     | "overflowing_mul"
+                    | "overflowing_shl"
+                    | "overflowing_shr"
+                    | "isqrt"
                     | "swap_bytes"
                     | "reverse_bits"
                     | "align"
@@ -11769,6 +11779,7 @@ impl<'a> Lower<'a> {
                     | "partial_cmp"
                     | "clone_into"
                     | "start"
+                    | "end"
                     | "advance_by"
                     | "try_fold"
                     | "try_for_each"
@@ -11791,7 +11802,7 @@ impl<'a> Lower<'a> {
         if let Some(v) = self.try_lower_sync_or_map_call(def, values, ret_ty, expr)? {
             return Ok(Some(v));
         }
-        self.try_num_intrinsic(def, values, ret_ty)
+        self.try_num_intrinsic(def, values, ret_ty, expr)
     }
 
     fn vec_extend_copies_item(&mut self, item_ty: Ty, elem_ty: Ty) -> R<bool> {
@@ -12822,6 +12833,21 @@ impl<'a> Lower<'a> {
         let dst_ty = self.world.normalize_deep(dst_ty);
         if src_ty == dst_ty {
             return Ok(Some(val));
+        }
+        if self.world.tys.kind(dst_ty) == K::Adt
+            && self.world.prelude_def("Vec", true) == Some(self.world.tys.a(dst_ty))
+            && let Some((ptr_off, cap_off, len_off, elem)) = self.vec_field_offsets(dst_ty)?
+            && self.owned_box_slice(src_ty, elem)
+            && self.uses_global_allocator(src_ty)
+            && self.uses_global_allocator(dst_ty)
+        {
+            let (ptr, len) = self.pair(val, src_ty)?;
+            let lay = self.lay(dst_ty)?;
+            let slot = self.slot(lay.size, lay.align)?;
+            self.b.store(MemFlags::aligned(8), ptr, slot, ptr_off as i32);
+            self.b.store(MemFlags::aligned(8), len, slot, cap_off as i32);
+            self.b.store(MemFlags::aligned(8), len, slot, len_off as i32);
+            return self.canonical_owned(slot, dst_ty).map(Some);
         }
         if self.world.tys.kind(src_ty) == K::Array
             && self.owned_box_slice(dst_ty, self.world.tys.inner(src_ty))
@@ -20704,13 +20730,13 @@ impl<'a> Lower<'a> {
                 };
             }
         }
-        if name == "start"
+        if matches!(name.as_str(), "start" | "end")
             && values.len() == 1
             && rk.is_ref()
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
             && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "core::ops::range::RangeInclusive"
             && self.world.tys.kind(ret_ty).is_ref()
-            && let Some((so, st)) = self.adt_field_by_name(self.world.tys.inner(recv_ty), "start")?
+            && let Some((so, st)) = self.adt_field_by_name(self.world.tys.inner(recv_ty), &name)?
             && self.world.tys.inner(ret_ty) == st
         {
             let p = self.scalar(values[0].0, recv_ty)?;
@@ -28157,21 +28183,8 @@ impl<'a> Lower<'a> {
             }
         }
 
-        if self.world.lang_def("owned_box") == Some(adt)
-            && name == "into_vec"
-            && values.len() == 1
-            && let Some(&box_inner) = self.world.tys.args_of(recv_ty).first()
-            && self.world.tys.kind(box_inner) == K::Slice
-            && let Some((ptr_off, cap_off, len_off, elem_ty)) = self.vec_field_offsets(ret_ty)?
-            && elem_ty == self.world.tys.inner(box_inner)
-        {
-            let (ptr, len) = self.pair(values[0].0, recv_ty)?;
-            let lay = self.lay(ret_ty)?;
-            let slot = self.slot(lay.size, lay.align)?;
-            self.b.store(MemFlags::aligned(8), ptr, slot, ptr_off as i32);
-            self.b.store(MemFlags::aligned(8), len, slot, cap_off as i32);
-            self.b.store(MemFlags::aligned(8), len, slot, len_off as i32);
-            return self.canonical_owned(slot, ret_ty).map(Some);
+        if self.world.lang_def("owned_box") == Some(adt) && name == "into_vec" && values.len() == 1 {
+            return self.try_lower_conversion(values[0].0, recv_ty, ret_ty, expr);
         }
 
         if self.world.path_eq(adt, "std::ffi::os_str::OsString") && values.len() == 1 {

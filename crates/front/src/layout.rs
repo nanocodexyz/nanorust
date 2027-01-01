@@ -377,6 +377,30 @@ pub(crate) fn dyn_unsize_tail(world: &mut World, mut source: Ty, mut target: Ty)
     None
 }
 
+pub(crate) fn transparent_slice_element(world: &mut World, mut ty: Ty) -> Option<Ty> {
+    for _ in 0..32 {
+        match world.tys.kind(ty) {
+            K::Slice => return Some(world.tys.inner(ty)),
+            K::Adt => {
+                let def = world.tys.a(ty);
+                world.load_adt(def);
+                if !world.def_adt_repr.get(&def).is_some_and(|repr| repr.is_transparent) {
+                    return None;
+                }
+                let [field] = world.def_fields[def as usize].as_slice() else {
+                    return None;
+                };
+                let field = field.ty;
+                let args = world.tys.args_small(ty);
+                ty = world.subst_ty(field, &args);
+                ty = world.normalize_deep(ty);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub(crate) fn is_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
     if depth > 16 {
         return false;

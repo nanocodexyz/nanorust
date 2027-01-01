@@ -1653,19 +1653,17 @@ impl<'a> Cx<'a> {
             }
             None => {
                 if head_k == K::Adt
-                    && self.world.tys.has_infer(zonked[0])
+                    && zonked.iter().any(|&arg| self.world.tys.has_infer(arg))
                     && self.world.trait_impls_by_adt.contains_key(&(parent, self.world.tys.a(zonked[0])))
                 {
                     let snapshot = self.snapshot();
                     if self.unify_unique_trait_impl(parent, &zonked).is_ok() {
-                        let receiver = self.resolve_vars(zonked[0]);
-                        if receiver != zonked[0] {
-                            let resolved = zonked.iter().map(|&arg| self.resolve_vars(arg)).collect::<Vec<_>>();
-                            if let Some(value) = self.world.normalize_assoc(assoc, &resolved)
-                                && value != ty
-                            {
-                                return self.normalize(value);
-                            }
+                        let resolved = zonked.iter().map(|&arg| self.resolve_vars(arg)).collect::<Vec<_>>();
+                        if resolved != zonked
+                            && let Some(value) = self.world.normalize_assoc(assoc, &resolved)
+                            && value != ty
+                        {
+                            return self.normalize(value);
                         }
                     }
                     self.rollback(snapshot);
@@ -5226,11 +5224,8 @@ impl<'a> Cx<'a> {
                     if let Some(method) = self.world.trait_method(trait_def, name_text) {
                         return Ok(ValueRes::Assoc(method, Ty::NONE, self_ty));
                     }
-                    if let Some((item, _)) = self.world.trait_item(trait_def, name_text) {
-                        if self.world.kind(item) == DefKind::AssocConst {
-                            return Ok(ValueRes::Assoc(item, Ty::NONE, self_ty));
-                        }
-                        return Ok(ValueRes::Def(item, last));
+                    if let Some(item) = self.world.trait_assoc_const(trait_def, name_text) {
+                        return Ok(ValueRes::Assoc(item, Ty::NONE, self_ty));
                     }
                 }
                 return unsupported("qualified path", path);
@@ -5351,6 +5346,9 @@ impl<'a> Cx<'a> {
             {
                 return Ok(ValueRes::Assoc(method, Ty::NONE, self_ty));
             }
+            if let Some(value) = self.concrete_trait_constant(self_ty, name_text, path)? {
+                return Ok(value);
+            }
             return unsupported("qualified path", path);
         }
         let global_root = crate::collect::global_root(self.world, self.items, self.tycx.file, self.tycx.module, &self.src, path);
@@ -5396,7 +5394,8 @@ impl<'a> Cx<'a> {
         }
         let (last, prefix) = segs.split_last().expect("segments");
         let prefix_text = seg_name(&self.src, prefix[0]);
-        let module_res = if prefix.len() == 1 && prefix_text == "Self" {
+        let parameter = !global && self.world.syms.get(prefix_text).is_some_and(|sym| self.tycx.params.contains(&sym));
+        let module_res = if prefix.len() == 1 && (prefix_text == "Self" || parameter) {
             None
         } else {
             self.resolve_body_path_in(prefix, module, global)
@@ -5573,6 +5572,22 @@ impl<'a> Cx<'a> {
                                     return type_error("ambiguous associated type", path);
                                 }
                                 resolved_assoc = Some(alias);
+                            }
+                        }
+                    }
+                    if resolved_assoc.is_none() && !self.tycx.self_ty.is_none() {
+                        let mut selected = None;
+                        for &td in self.traits_in_scope().iter() {
+                            if self.world.def_params[td as usize] == 1
+                                && self.param_trait_visible(td)
+                                && let Some(assoc) = self.world.trait_assoc_ty(td, assoc_name)
+                                && let Some(ty) = self.world.normalize_assoc(assoc, &[self.tycx.self_ty])
+                            {
+                                if selected.is_some_and(|prior| prior != assoc) {
+                                    return type_error("ambiguous associated type", path);
+                                }
+                                selected = Some(assoc);
+                                resolved_assoc = Some(self.normalize(ty));
                             }
                         }
                     }
@@ -5825,7 +5840,32 @@ impl<'a> Cx<'a> {
         if let Some((def, impl_self)) = self.assoc_fn_candidates(self_ty, name, path)? {
             return Ok(ValueRes::Assoc(def, impl_self, self_ty));
         }
+        if let Some(value) = self.concrete_trait_constant(self_ty, name_text, path)? {
+            return Ok(value);
+        }
         unsupported("associated item not found", path)
+    }
+
+    fn concrete_trait_constant(&mut self, self_ty: Ty, name_text: &str, path: u32) -> R<Option<ValueRes>> {
+        if !matches!(self.world.tys.kind(self_ty), K::Param | K::Alias) {
+            let mut found = None;
+            for &trait_def in self.traits_in_scope().iter() {
+                if self.world.def_params[trait_def as usize] == 1
+                    && self.param_trait_visible(trait_def)
+                    && let Some(item) = self.world.trait_assoc_const(trait_def, name_text)
+                    && self.implemented(trait_def, &[self_ty], 0)?
+                {
+                    if found.is_some_and(|prior| prior != item) {
+                        return type_error(format!("multiple applicable items named `{name_text}`"), path);
+                    }
+                    found = Some(item);
+                }
+            }
+            if let Some(item) = found {
+                return Ok(Some(ValueRes::Assoc(item, Ty::NONE, self_ty)));
+            }
+        }
+        Ok(None)
     }
 
     fn type_relative_self(&mut self, parent: u32, path: u32) -> R<Ty> {
@@ -6079,6 +6119,14 @@ impl<'a> Cx<'a> {
             if self.src.kind(parts[1]) == N::TyInfer && self.kind_of(self.t.ty(parts[0])).is_int() {
                 return self.eval_repeat_int(parts[0], env, budget);
             }
+        }
+        if self.src.kind(node) == N::ExprPath
+            && let Res::Def(def) = self.t.res(node)
+            && self.world.kind(def) == DefKind::AssocConst
+            && let Some(value) = self.lower_body_const_arg(node)
+            && self.world.tys.kind(value) == K::ConstInt
+        {
+            return u64::try_from(self.world.tys.const_int_val(value)).ok();
         }
         if self.src.kind(node) == N::ExprBinary && self.t.ty(node) == Tys::USIZE {
             if self.t.res(node) != Res::Builtin {
@@ -9342,6 +9390,24 @@ impl<'a> Cx<'a> {
                         } else {
                             self.explicit_args(def, seg)?
                         };
+                        let parent = self.world.def_parent[def as usize];
+                        if parent != NONE
+                            && self.world.kind(parent) == DefKind::Trait
+                            && let [.., owner, _] = path_segs.as_slice()
+                            && let Some(generic) = seg_generic_args(&self.src, *owner)
+                        {
+                            let given = self.lower_generic_args(generic)?;
+                            let inherited = self.world.def_params[parent as usize] as usize;
+                            let mut params = args.iter().copied().take(inherited).skip(1).filter(|&arg| arg != Tys::REGION);
+                            for arg in given {
+                                let Some(param) = params.next() else {
+                                    return type_error("too many trait arguments", generic);
+                                };
+                                if !self.unify(param, arg) {
+                                    return self.mismatch(generic, param, arg);
+                                }
+                            }
+                        }
                         let args_tuple = self.world.tys.tuple(&args);
                         self.set_args(expr, args_tuple);
                         Ok(self.world.tys.fn_def(def, &args))

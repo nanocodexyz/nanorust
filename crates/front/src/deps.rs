@@ -1484,10 +1484,11 @@ impl World {
                     return None;
                 }
                 let (tag, id) = untag(default);
-                if tag != TAG_TY {
-                    return None;
-                }
-                return self.rec_ty(rec_id, id);
+                return match tag {
+                    TAG_TY => self.rec_ty(rec_id, id),
+                    TAG_CONST => self.rec_const(rec_id, id),
+                    _ => None,
+                };
             }
         }
         None
@@ -6079,6 +6080,7 @@ impl World {
         let own = &args[trait_count..];
         let sym = self.def_name[method as usize];
         let mut found_specific: Vec<(u32, Vec<Ty>)> = Vec::new();
+        let mut generic_inputs = Vec::new();
         let mut found_blanket: Vec<(u32, Vec<Ty>)> = Vec::new();
         for &imp in &*self.trait_impls_for_owned(trait_def, self_ty) {
             let Some(impl_self) = self.impl_self.get(&imp).copied() else {
@@ -6113,12 +6115,16 @@ impl World {
             };
             if self.tys.kind(impl_self) == K::Param {
                 found_blanket.push(entry);
+            } else if impl_args.iter().any(|&arg| self.tys.kind(arg) == K::Param) {
+                generic_inputs.push(entry);
             } else {
                 found_specific.push(entry);
             }
         }
         let mut found = if !found_specific.is_empty() {
             found_specific
+        } else if !generic_inputs.is_empty() {
+            generic_inputs
         } else {
             found_blanket
         };

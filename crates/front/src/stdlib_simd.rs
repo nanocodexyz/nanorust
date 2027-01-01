@@ -14,6 +14,12 @@ impl Lower<'_> {
         expr: u32,
     ) -> R<Option<V>> {
         let (instruction, inputs) = match name {
+            "__cpuid" | "__cpuid_count" if matches!(values.len(), 1 | 2) => {
+                return self.x86_register_query(values, ret_ty, false, expr).map(Some);
+            }
+            "_xgetbv" if values.len() == 1 && ret_ty == Tys::prim(K::U64) => {
+                return self.x86_register_query(values, ret_ty, true, expr).map(Some);
+            }
             "_mm_crc32_u8" | "_mm_crc32_u16" | "_mm_crc32_u32" | "_mm_crc32_u64" if values.len() == 2 => {
                 let op = match name {
                     "_mm_crc32_u8" => X86Op::Crc32U8,
@@ -46,14 +52,16 @@ impl Lower<'_> {
                 let result = self.b.insert_lane(Lanes::I32x4, vector, word, index as u8);
                 return self.store_v128(result, ret_ty).map(Some);
             }
-            "_mm256_slli_epi16" | "_mm256_slli_epi64" | "_mm256_srli_epi64" if matches!(values.len(), 1 | 2) => {
+            "_mm_slli_epi64" | "_mm_srli_epi64" | "_mm256_slli_epi16" | "_mm256_slli_epi64" | "_mm256_srli_epi64"
+                if matches!(values.len(), 1 | 2) =>
+            {
                 let count = self.x86_control_imm(expr, generic, values.get(1), 255)?;
                 let (lanes, op) = match name {
                     "_mm256_slli_epi16" => (Lanes::I16x8, VectorShiftOp::Shl),
-                    "_mm256_slli_epi64" => (Lanes::I64x2, VectorShiftOp::Shl),
+                    "_mm_slli_epi64" | "_mm256_slli_epi64" => (Lanes::I64x2, VectorShiftOp::Shl),
                     _ => (Lanes::I64x2, VectorShiftOp::ShrU),
                 };
-                return self.x86_shift_256(values[0], lanes, op, count, ret_ty, expr).map(Some);
+                return self.x86_shift_lanes(values[0], lanes, op, count, ret_ty, expr).map(Some);
             }
             "_mm256_i64gather_epi64" if matches!(values.len(), 2 | 3) => {
                 let scale = self.x86_control_imm(expr, generic, values.get(2), 8)?;
@@ -62,8 +70,9 @@ impl Lower<'_> {
                 }
                 return self.x86_gather_qwords(values[0], values[1], scale, ret_ty, expr).map(Some);
             }
-            "_mm512_inserti32x4" if matches!(values.len(), 2 | 3) => {
-                let index = self.x86_control_imm(expr, generic, values.get(2), 3)?;
+            "_mm256_insertf128_si256" | "_mm256_inserti128_si256" | "_mm512_inserti32x4" if matches!(values.len(), 2 | 3) => {
+                let max = if name == "_mm512_inserti32x4" { 3 } else { 1 };
+                let index = self.x86_control_imm(expr, generic, values.get(2), max)?;
                 return self.x86_insert_i32x4(values[0], values[1], index, ret_ty, expr).map(Some);
             }
             "_mm_prefetch" if matches!(values.len(), 1 | 2) && ret_ty == Tys::UNIT => {
@@ -105,13 +114,66 @@ impl Lower<'_> {
         self.x86_vector_asm(&instruction, inputs, ret_ty, expr).map(Some)
     }
 
-    fn x86_shift_256(&mut self, input: (V, Ty), lanes: Lanes, op: VectorShiftOp, count: u32, ret_ty: Ty, expr: u32) -> R<V> {
+    fn x86_register_query(&mut self, values: &[(V, Ty)], ret_ty: Ty, xgetbv: bool, expr: u32) -> R<V> {
+        let lay = self.lay(ret_ty)?;
+        let dst = self.slot(lay.size, lay.align)?;
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        let mut operands = Vec::new();
+        let zero = V::Scalar(self.b.iconst(Type::I32, 0));
+        for reg in ["eax", "ebx", "ecx", "edx"] {
+            if xgetbv && reg == "ebx" {
+                continue;
+            }
+            let index = operands.len();
+            let input = match reg {
+                "eax" if !xgetbv => Some(values[0].0),
+                "ecx" if xgetbv => Some(values[0].0),
+                "ecx" => Some(values.get(1).map_or(zero, |v| v.0)),
+                _ => None,
+            };
+            if let Some(value) = input {
+                inputs.push((index, value, Tys::U32));
+            }
+            let output = !xgetbv || reg != "ecx";
+            if output {
+                let offset = if xgetbv {
+                    if reg == "eax" { 0 } else { 4 }
+                } else if let Some((offset, Tys::U32)) = self.adt_field_by_name(ret_ty, reg)? {
+                    offset
+                } else {
+                    return unsupported("cpuid result layout", expr);
+                };
+                outputs.push((index, Place::Mem(self.ptr_add(dst, offset), None), Tys::U32));
+            }
+            operands.push(Operand {
+                constraint: Constraint::Explicit(reg.into()),
+                input: input.is_some(),
+                output,
+                late: false,
+                clobber_only: false,
+                constant: None,
+                symbol: None,
+            });
+        }
+        let instruction = if xgetbv { "xgetbv" } else { "cpuid" };
+        let block = Block {
+            pieces: vec![Piece::Text(instruction.into())],
+            operands,
+            att_syntax: false,
+            noreturn: false,
+        };
+        self.emit_asm_block(block, inputs, outputs, expr)?;
+        self.read(Place::Mem(dst, None), ret_ty)
+    }
+
+    fn x86_shift_lanes(&mut self, input: (V, Ty), lanes: Lanes, op: VectorShiftOp, count: u32, ret_ty: Ty, expr: u32) -> R<V> {
         let src = self.spill(input.0, input.1)?;
         let src = self.place_addr(src, input.1, expr)?;
         let lay = self.lay(ret_ty)?;
         let dst = self.slot(lay.size, lay.align)?;
         let amount = self.b.iconst(Type::I32, u128::from(count));
-        for offset in [0, 16] {
+        for offset in (0..lay.size as i32).step_by(16) {
             let v = self.b.load(Type::V128, MemFlags::aligned(16), src, offset);
             let result = self.b.vector_shift(op, lanes, v, amount);
             self.b.store(MemFlags::aligned(16), result, dst, offset);
@@ -143,7 +205,7 @@ impl Lower<'_> {
         let insert = self.load_v128(part.0, part.1, expr)?;
         let lay = self.lay(ret_ty)?;
         let dst = self.slot(lay.size, lay.align)?;
-        for lane in 0..4 {
+        for lane in 0..(lay.size / 16) as u32 {
             let offset = (lane * 16) as i32;
             let value = if lane == index {
                 insert

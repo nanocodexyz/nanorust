@@ -9779,7 +9779,7 @@ fn eval_missing_consts_and_statics(
     reachable_consts: Option<&FastSet<u32>>,
 ) {
     use nanorust_syntax::N;
-    let mut pending_const_fns: Vec<(u32, u32)> = Vec::new();
+    let mut pending_const_fns = Vec::new();
     for def in 0..local_defs_end {
         if world.ext.def_src.contains_key(&def) || !matches!(world.kind(def), DefKind::Const | DefKind::AssocConst | DefKind::Static) {
             continue;
@@ -9808,22 +9808,36 @@ fn eval_missing_consts_and_statics(
             std::sync::Arc::make_mut(&mut world.const_values).insert(def, val);
             continue;
         }
-        if src.kind(init_expr) == N::ExprCall {
-            let call_ch = src.children(init_expr);
-            if call_ch.len() == 1 && src.kind(call_ch[0]) == N::ExprPath {
-                let callee_name = node_slice(&src, call_ch[0]).trim();
-                if !callee_name.contains("::") {
-                    let parent = world.def_parent[def as usize];
-                    let sym = world.syms.intern(callee_name);
-                    if let Some(&fn_def) = world.values_ns.get(&(parent, sym))
-                        && matches!(world.kind(fn_def), DefKind::Fn | DefKind::AssocFn)
-                        && checked_map.get(fn_def as usize).and_then(|o| o.as_ref()).is_some()
-                        && ctx.fns.contains_key(&fn_def)
-                    {
-                        pending_const_fns.push((def, fn_def));
-                    }
-                }
+        let owner = crate::collect::module_of(world, def);
+        let mut pending = Vec::new();
+        let calls = if src.kind(init_expr) == N::ExprStruct {
+            src.children(init_expr)
+                .into_iter()
+                .filter(|&child| src.kind(child) == N::FieldInit && !crate::collect::cfg_off(&src, items.cfg_for(file_idx), child))
+                .filter_map(|field| src.children(field).last().copied())
+                .collect::<Vec<_>>()
+        } else {
+            vec![init_expr]
+        };
+        for expr in calls {
+            if src.kind(expr) != N::ExprCall {
+                continue;
             }
+            let call_ch = src.children(expr);
+            if let [callee] = *call_ch
+                && src.kind(callee) == N::ExprPath
+                && let Some(path) = src.first_child(callee)
+                && let Some(fn_def) = crate::collect::resolve_const_path_def(world, items, owner, Ty::NONE, &src, path, false)
+                && matches!(world.kind(fn_def), DefKind::Fn | DefKind::AssocFn)
+                && checked_map.get(fn_def as usize).and_then(|o| o.as_ref()).is_some()
+                && ctx.fns.contains_key(&fn_def)
+                && is_const_fn(world, items, fn_def)
+            {
+                pending.push((expr, fn_def));
+            }
+        }
+        if !pending.is_empty() {
+            pending_const_fns.push((def, file_idx, owner, init_expr, pending));
         }
     }
     if pending_const_fns.is_empty() {
@@ -9833,40 +9847,71 @@ fn eval_missing_consts_and_statics(
     for (&d, abi) in &ctx.fns {
         func_to_def.insert(abi.func, d);
     }
-    for (def, fn_def) in pending_const_fns {
-        let ty = world.def_ty[def as usize];
-        if ty.is_none() {
-            continue;
+    for (def, file_idx, owner, init_expr, pending) in pending_const_fns {
+        let mut evaluated = Vec::new();
+        for (expr, fn_def) in pending {
+            let sig = world.def_ty[fn_def as usize];
+            if sig.is_none() {
+                continue;
+            }
+            let Some(&ty) = world.tys.args_of(sig).last() else { continue };
+
+            if ty.is_none() {
+                continue;
+            }
+            let Ok(lay_id) = crate::layout::layout(world, ty) else {
+                continue;
+            };
+            let ret_size = world.layouts[lay_id as usize].size as usize;
+            if ret_size == 0 || ret_size > (1 << 20) {
+                continue;
+            }
+            if !ensure_lowered_for_const_eval(
+                fn_def,
+                world,
+                items,
+                checked_map,
+                module,
+                ctx,
+                lower_scratch,
+                pre_lowered,
+                to_verify,
+                lowered,
+                &func_to_def,
+            ) {
+                continue;
+            }
+            let Some(abi) = ctx.fns.get(&fn_def).cloned() else {
+                continue;
+            };
+            if let Some(raw) = eval_ir_const_fn(module, abi.func, abi.ret, ret_size, &[]) {
+                let value = crate::world::ConstVal::RawBytes(raw);
+                if expr == init_expr {
+                    std::sync::Arc::make_mut(&mut world.const_values).insert(def, value);
+                } else {
+                    evaluated.push((expr, value));
+                }
+            }
         }
-        let Ok(lay_id) = crate::layout::layout(world, ty) else {
-            continue;
-        };
-        let ret_size = world.layouts[lay_id as usize].size as usize;
-        if ret_size == 0 || ret_size > (1 << 20) {
-            continue;
-        }
-        if !ensure_lowered_for_const_eval(
-            fn_def,
-            world,
-            items,
-            checked_map,
-            module,
-            ctx,
-            lower_scratch,
-            pre_lowered,
-            to_verify,
-            lowered,
-            &func_to_def,
-        ) {
-            continue;
-        }
-        let Some(abi) = ctx.fns.get(&fn_def).cloned() else {
-            continue;
-        };
-        if let Some(raw) = eval_ir_const_fn(module, abi.func, abi.ret, ret_size) {
-            std::sync::Arc::make_mut(&mut world.const_values).insert(def, crate::world::ConstVal::RawBytes(raw));
+        if !evaluated.is_empty()
+            && let Some(value) = crate::collect::eval_with_field_values(world, items, file_idx, owner, Ty::NONE, init_expr, 0, &evaluated)
+        {
+            std::sync::Arc::make_mut(&mut world.const_values).insert(def, value);
         }
     }
+}
+
+fn is_const_fn(world: &World, items: &Items, def: u32) -> bool {
+    use nanorust_syntax::T;
+    let Some(&file) = items.def_file.get(&def) else {
+        return false;
+    };
+    let src = items.files[file as usize].src();
+    let node = world.def_node[def as usize];
+    node != NONE
+        && (src.after_attrs(node)..src.hi(node))
+            .take_while(|&t| src.tok(t) != T::KwFn)
+            .any(|t| src.tok(t) == T::KwConst)
 }
 
 const CONST_EVAL_DATA_TAG: u64 = 1u64 << 60;
@@ -10345,7 +10390,157 @@ fn eval_ir_call(mem: &mut ConstEvalMem<'_>, func: FuncId, call_args: &[u128], de
     out_ret
 }
 
-fn eval_ir_const_fn(module: &Module, func: FuncId, ret_pass: crate::world::Pass, ret_size: usize) -> Option<Vec<u8>> {
+pub fn export_const_ir(
+    builder: &mut ExportBuilder,
+    module: &Module,
+    world: &World,
+    items: &Items,
+    defs: &[u32],
+    concrete: &[(usize, String, u32)],
+) {
+    let mut roots = Vec::new();
+    let mut entries = Vec::new();
+    for (def, name, _) in concrete {
+        if is_const_fn(world, items, *def as u32) {
+            roots.push(name.clone());
+            entries.extend([defs[*def], builder.str(name)]);
+        }
+    }
+    if roots.is_empty() {
+        return;
+    }
+    let mut subset = module.clone();
+    nanorust_ir::internalize_and_prune(&mut subset, &|_| false, &roots);
+    let bytes = nanorust_ir::encode_module(&subset);
+    let alloc = export_global_bytes(builder, &bytes, 1);
+    let list = builder.list(&entries);
+    while builder.rows(ExportSection::Meta) < schema::META_CONST_IR {
+        let empty = builder.list(&[]);
+        builder.push_u128(ExportSection::Meta, u128::from(empty));
+    }
+    builder.push_u128(ExportSection::Meta, u128::from(list) | (u128::from(alloc) << 32));
+}
+
+fn decode_const_bytes(world: &mut World, ty: Ty, raw: &[u8], depth: u32) -> Option<crate::world::ConstVal> {
+    use crate::world::ConstVal;
+    if depth > 32 {
+        return None;
+    }
+    let id = crate::layout::layout(world, ty).ok()?;
+    let lay = world.layouts.get(id as usize)?.clone();
+    let bytes = raw.get(..lay.size as usize)?;
+    match world.tys.kind(ty) {
+        kind if kind.is_int() => {
+            let mut le = [0; 16];
+            le.get_mut(..bytes.len())?.copy_from_slice(bytes);
+            Some(ConstVal::Int(u128::from_le_bytes(le)))
+        }
+        K::Bool if bytes.first()? <= &1 => Some(ConstVal::Bool(bytes[0] != 0)),
+        K::Array => {
+            let elem = world.tys.inner(ty);
+            let len = world.tys.b(ty) as usize;
+            let elem_lay = crate::layout::layout(world, elem).ok()?;
+            let stride = world.layouts.get(elem_lay as usize)?.size as usize;
+            if stride == 0 || len > 65536 {
+                return None;
+            }
+            let values = bytes
+                .chunks_exact(stride)
+                .map(|chunk| decode_const_bytes(world, elem, chunk, depth + 1))
+                .collect::<Option<Vec<_>>>()?;
+            (values.len() == len).then_some(ConstVal::Array(values))
+        }
+        K::Adt if world.kind(world.tys.a(ty)) == DefKind::Struct => {
+            let def = world.tys.a(ty);
+            world.load_adt(def);
+            let args = world.tys.args_small(ty);
+            let fields = world.def_fields[def as usize].clone();
+            let mut values = Vec::with_capacity(fields.len());
+            for (i, field) in fields.iter().enumerate() {
+                let field_ty = world.subst_ty(field.ty, &args);
+                let field_ty = world.normalize_deep(field_ty);
+                let start = *lay.offsets.get(i)? as usize;
+                values.push(decode_const_bytes(world, field_ty, bytes.get(start..)?, depth + 1)?);
+            }
+            Some(ConstVal::Struct(def, values))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn eval_imported_const_fn(world: &mut World, def: u32, args: &[crate::world::ConstVal]) -> Option<crate::world::ConstVal> {
+    use crate::world::ConstVal;
+    let &(record, row) = world.ext.def_src.get(&def)?;
+    let rec = world.ext.recs[record as usize];
+    let meta = rec.meta(schema::META_CONST_IR)?;
+    let list = meta as u32;
+    let ga = (meta >> 32) as usize;
+    if list as usize >= rec.rows(ExportSection::ListStart).saturating_sub(1) || ga >= rec.rows(ExportSection::GaA) {
+        return None;
+    }
+    let mut entries = rec.list(list);
+    let name = loop {
+        let key = entries.next()?;
+        let sym = entries.next()?;
+        if key == row && (sym as usize) < rec.rows(ExportSection::StrEnd) {
+            break rec.str(sym);
+        }
+    };
+    let alloc = rec.u32(ExportSection::GaA, ga) as usize;
+    if alloc >= rec.rows(ExportSection::AllocAlign) {
+        return None;
+    }
+    let bytes = rec
+        .section_bytes(ExportSection::AllocBytes)
+        .get(rec.csr(ExportSection::AllocByteStart, alloc))?;
+    let sig = world.ext_def_ty(def);
+    if sig.is_none() || world.tys.kind(sig) != K::FnPtr || world.tys.has_param(sig) {
+        return None;
+    }
+    let tys = world.tys.args_small(sig);
+    let (&ret, params) = tys.split_last()?;
+    if params.len() != args.len() {
+        return None;
+    }
+    let (_, _, pass) = fn_abi(world, sig).ok()?;
+    let id = crate::layout::layout(world, ret).ok()?;
+    let size = world.layouts.get(id as usize)?.size as usize;
+    if size == 0 || size > 1 << 20 {
+        return None;
+    }
+    let mut module = nanorust_ir::decode_module(bytes).ok()?;
+    nanorust_ir::verify_module(&module).ok()?;
+    let func = module.func_by_name(name)?;
+    let mut values = Vec::new();
+    for (&ty, arg) in params.iter().zip(args) {
+        match arg {
+            ConstVal::Int(n) if world.tys.kind(ty).is_int() => values.push(*n),
+            ConstVal::Bool(b) if ty == Tys::BOOL => values.push(u128::from(*b)),
+            ConstVal::Str(s) if world.tys.kind(ty) == K::Ref && world.tys.inner(ty) == Tys::STR => {
+                let data = module.declare_data(nanorust_ir::Data {
+                    name: format!("__ctfe_arg_{}", values.len()),
+                    linkage: Linkage::Local,
+                    visibility: Visibility::Default,
+                    align: 1,
+                    mutable: false,
+                    tls: false,
+                    section: None,
+                    init: Some(DataInit::Bytes {
+                        bytes: s.as_bytes().to_vec(),
+                        relocs: Vec::new(),
+                    }),
+                });
+                values.push(u128::from(CONST_EVAL_DATA_TAG | ((data.index() as u64) << 32)));
+                values.push(s.len() as u128);
+            }
+            _ => return None,
+        }
+    }
+    let raw = eval_ir_const_fn(&module, func, pass, size, &values)?;
+    decode_const_bytes(world, ret, &raw, 0)
+}
+
+fn eval_ir_const_fn(module: &Module, func: FuncId, ret_pass: crate::world::Pass, ret_size: usize, args: &[u128]) -> Option<Vec<u8>> {
     let mut mem = ConstEvalMem {
         module,
         sret: vec![0u8; ret_size],
@@ -10356,20 +10551,22 @@ fn eval_ir_const_fn(module: &Module, func: FuncId, ret_pass: crate::world::Pass,
     let sig = &module.funcs.get(func)?.sig;
     match ret_pass {
         crate::world::Pass::Indirect => {
-            if sig.params.len() != 1 {
+            if sig.params.len() != args.len() + 1 {
                 return None;
             }
-            eval_ir_call(&mut mem, func, &[CONST_EVAL_SRET_TAG as u128], 0)?;
+            let mut indirect = vec![CONST_EVAL_SRET_TAG as u128];
+            indirect.extend_from_slice(args);
+            eval_ir_call(&mut mem, func, &indirect, 0)?;
             if mem.poisoned_sret {
                 return None;
             }
             Some(mem.sret)
         }
         crate::world::Pass::Direct => {
-            if !sig.params.is_empty() {
+            if sig.params.len() != args.len() {
                 return None;
             }
-            let rets = eval_ir_call(&mut mem, func, &[], 0)?;
+            let rets = eval_ir_call(&mut mem, func, args, 0)?;
             let v = *rets.first()?;
             if ret_size > 16 {
                 return None;
@@ -10378,22 +10575,21 @@ fn eval_ir_const_fn(module: &Module, func: FuncId, ret_pass: crate::world::Pass,
             Some(le[..ret_size].to_vec())
         }
         crate::world::Pass::Pair => {
-            if !sig.params.is_empty() {
+            if sig.params.len() != args.len() {
                 return None;
             }
-            let rets = eval_ir_call(&mut mem, func, &[], 0)?;
+            let rets = eval_ir_call(&mut mem, func, args, 0)?;
             if rets.len() < 2 || ret_size > 16 {
                 return None;
             }
             let mut out = vec![0u8; ret_size];
             let a = rets[0].to_le_bytes();
             let b = rets[1].to_le_bytes();
-            let half = ret_size.min(8);
-            out[..half].copy_from_slice(&a[..half]);
-            if ret_size > 8 {
-                let rem = (ret_size - 8).min(8);
-                out[8..8 + rem].copy_from_slice(&b[..rem]);
-            }
+            let first = sig.returns.first()?.ty.bytes() as usize;
+            let second = sig.returns.get(1)?.ty.bytes() as usize;
+            let offset = first.next_multiple_of(second);
+            out.get_mut(..first)?.copy_from_slice(&a[..first]);
+            out.get_mut(offset..offset + second)?.copy_from_slice(&b[..second]);
             Some(out)
         }
         _ => None,
@@ -10613,9 +10809,7 @@ fn export_global_bytes(builder: &mut ExportBuilder, bytes: &[u8], align: u32) ->
     builder.push_u8(ExportSection::AllocAlign, align.max(1).trailing_zeros() as u8);
     builder.push_u8(ExportSection::AllocFlags, 0);
     builder.open(ExportSection::AllocByteStart);
-    for &b in bytes {
-        builder.push_u8(ExportSection::AllocBytes, b);
-    }
+    builder.push_bytes(ExportSection::AllocBytes, bytes);
     builder.open(ExportSection::AllocProvStart);
     let ga_row = builder.rows(ExportSection::GaKind);
     builder.push_u8(ExportSection::GaKind, schema::GA_MEMORY);

@@ -1629,6 +1629,31 @@ fn macro_exports(
                 continue;
             };
             let src = file.src();
+            let generates_exports = file.file.ast.kind.iter().enumerate().any(|(index, &kind)| {
+                let item = index as u32;
+                kind == N::ItemMacroRules
+                    && (src.after_attrs(item)..src.hi(item)).any(|tok| src.tok(tok) == T::Ident && src.ident(tok) == "macro_export")
+            });
+            let file = if generates_exports {
+                let pairs = cfg.iter().map(|(key, value)| (key.as_str(), value.as_deref())).collect::<Vec<_>>();
+                let options = nanorust_syntax::expand::Options {
+                    edition: node.edition,
+                    file_name: path.to_str().unwrap_or_default(),
+                    crate_name: &node.crate_name,
+                    cfg: &pairs,
+                    env: None,
+                    library: None,
+                    read: None,
+                };
+                nanorust_syntax::expand::expand_with(text, &options)
+                    .ok()
+                    .and_then(|expanded| nanorust_front::program::parse_edition("", expanded.source, node.edition).ok())
+                    .unwrap_or(file)
+            } else {
+                file
+            };
+            let text = &file.source;
+            let src = file.src();
             let mut dir = path.parent().unwrap_or(&node.manifest_dir).to_owned();
             if path != node.root
                 && let Some(stem) = path.file_stem()
@@ -7308,7 +7333,7 @@ fn emit_native_nrx_parts(
             if world
                 .def_param_kinds
                 .get(&def)
-                .is_some_and(|kinds| kinds[index as usize] != nrx_schema::PARAM_TYPE)
+                .is_some_and(|kinds| kinds[index as usize] == nrx_schema::PARAM_LIFETIME)
             {
                 continue;
             }
@@ -7892,7 +7917,7 @@ fn emit_native_nrx_parts(
         let _ = nrx_export_layout(world, &mut b, lid, ety, Some(lay_flags), &mut layout_memo);
     }
 
-    for (def, symbol, n_params) in emitted_concrete_fns {
+    for &(def, ref symbol, n_params) in &emitted_concrete_fns {
         let foreign = world.foreign_defs.contains(&(def as u32));
         if !foreign && !exported_mono_symbols.insert(symbol.clone()) {
             continue;
@@ -7921,7 +7946,7 @@ fn emit_native_nrx_parts(
             b.push_u32(NrxS::ArgAttrs, 0);
             b.open(NrxS::ArgCastStart);
         }
-        let sym_id = b.str(&symbol);
+        let sym_id = b.str(symbol);
         nrx_format_sig_into(&sig, &mut sig_buf);
         let sig_id = b.str(&sig_buf);
         b.push_u32(NrxS::MonoDef, def_map[def]);
@@ -7958,7 +7983,7 @@ fn emit_native_nrx_parts(
                     FrontK::Region => tagged.push(nrx_schema::tagged(nrx_schema::TAG_REGION, erased_region)),
                     FrontK::ConstInt => {
                         let usize_ty = b.ty(nrx_schema::Ty::Uint, 0, 0, 0, 0);
-                        let c = b.konst(nrx_schema::Const::Leaf, usize_ty, 0, 0, world.tys.a(arg) as u128);
+                        let c = b.konst(nrx_schema::Const::Leaf, usize_ty, 0, 0, world.tys.const_int_val(arg));
                         tagged.push(nrx_schema::tagged(nrx_schema::TAG_CONST, c));
                     }
                     _ => {
@@ -8009,6 +8034,7 @@ fn emit_native_nrx_parts(
         assert_eq!(b.rows(NrxS::Meta), nrx_schema::META_MACRO_IMPORTS);
         b.push_u128(NrxS::Meta, u128::from(list));
     }
+    nanorust_front::program::export_const_ir(&mut b, module, world, items, &def_map, &emitted_concrete_fns);
     b.finish_reusable(crate_name, stable_crate_id, out);
 }
 
@@ -8104,7 +8130,7 @@ fn nrx_export_generic_arg(
         FrontK::Region => nrx_schema::tagged(nrx_schema::TAG_REGION, erased_region),
         FrontK::ConstInt => {
             let usize_ty = b.ty(nrx_schema::Ty::Uint, 0, 0, 0, 0);
-            let c = b.konst(nrx_schema::Const::Leaf, usize_ty, 0, 0, world.tys.a(item) as u128);
+            let c = b.konst(nrx_schema::Const::Leaf, usize_ty, 0, 0, world.tys.const_int_val(item));
             nrx_schema::tagged(nrx_schema::TAG_CONST, c)
         }
         _ => nrx_schema::tagged(nrx_schema::TAG_TY, nrx_export_ty(world, b, def_map, erased_region, item, memo)),
@@ -8171,7 +8197,7 @@ fn nrx_export_ty(
         FrontK::F32 => b.ty(nrx_schema::Ty::Float, 1, 0, 0, empty),
         FrontK::F64 => b.ty(nrx_schema::Ty::Float, 2, 0, 0, empty),
         FrontK::Str => b.ty(nrx_schema::Ty::Str, 0, 0, 0, empty),
-        FrontK::Dyn => nanorust_front::program::export_ty(world, b, def_map, erased_region, ty, memo),
+        FrontK::Dyn | FrontK::ArrayConst => nanorust_front::program::export_ty(world, b, def_map, erased_region, ty, memo),
         FrontK::Never => b.ty(nrx_schema::Ty::Never, 0, 0, 0, empty),
         FrontK::Tuple => {
             let args = world.tys.args_small(ty);

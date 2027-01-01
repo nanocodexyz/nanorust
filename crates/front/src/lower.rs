@@ -6427,10 +6427,9 @@ impl<'a> Lower<'a> {
                     }
                     return Ok(V::Scalar(ptr));
                 }
-                if self.world.tys.kind(pointee) == K::Slice
-                    && let ConstVal::Array(elems) = inner.as_ref()
+                if let ConstVal::Array(elems) = inner.as_ref()
+                    && let Some(elem_ty) = crate::layout::transparent_slice_element(self.world, pointee)
                 {
-                    let elem_ty = self.world.tys.inner(pointee);
                     let arr_ty = self.world.tys.array(elem_ty, elems.len() as u32);
                     let data_id = self.const_val_static_data(inner, arr_ty, expr)?;
                     let ptr = self.b.data_addr(data_id, 0);
@@ -7010,10 +7009,9 @@ impl<'a> Lower<'a> {
                     }
                     return Ok(());
                 }
-                if self.world.tys.kind(pointee) == K::Slice
-                    && let ConstVal::Array(elems) = inner.as_ref()
+                if let ConstVal::Array(elems) = inner.as_ref()
+                    && let Some(elem_ty) = crate::layout::transparent_slice_element(self.world, pointee)
                 {
-                    let elem_ty = self.world.tys.inner(pointee);
                     let arr_ty = self.world.tys.array(elem_ty, elems.len() as u32);
                     let data = self.const_val_static_data(inner, arr_ty, expr)?;
                     relocs.push(Reloc {
@@ -11028,7 +11026,7 @@ impl<'a> Lower<'a> {
         Ok(V::Zst)
     }
 
-    fn fmt_dyn_ref_thunk(&mut self, ty: Ty, method: u32, node: u32) -> R<Option<Value>> {
+    fn fmt_wide_ref_thunk(&mut self, ty: Ty, method: u32, node: u32) -> R<Option<Value>> {
         let Some((def, args)) = self.world.resolve_trait_call(method, &[ty]) else {
             return Ok(None);
         };
@@ -11039,7 +11037,7 @@ impl<'a> Lower<'a> {
         let abi = self.abi_for(def, args, node)?;
         let ret = abi.sig.return_types();
         if abi.sig.params.len() != 3 || ret.len() != 1 || abi.args.first() != Some(&Pass::Pair) {
-            return unsupported("trait object format signature", node);
+            return unsupported("wide reference format signature", node);
         }
         let sig = Signature::new(&[Type::Ptr, Type::Ptr], &ret);
         let name = format!(
@@ -11054,8 +11052,8 @@ impl<'a> Lower<'a> {
             let mut tb = FunctionBuilder::new(&sig);
             let params = tb.block_params(tb.entry_block()).to_vec();
             let data = tb.load(abi.sig.params[0].ty, MemFlags::aligned(8), params[0], 0);
-            let vtable = tb.load(abi.sig.params[1].ty, MemFlags::aligned(8), params[0], 8);
-            let result = tb.call(abi.func, &[data, vtable, params[1]], &ret).to_vec();
+            let metadata = tb.load(abi.sig.params[1].ty, MemFlags::aligned(8), params[0], 8);
+            let result = tb.call(abi.func, &[data, metadata, params[1]], &ret).to_vec();
             tb.ret(&result);
             self.module.funcs[id].body = Some(tb.finish());
         }
@@ -11260,10 +11258,10 @@ impl<'a> Lower<'a> {
             let Some(fmt_method) = self.world.trait_method(trait_def, "fmt") else {
                 return unsupported("format trait fmt", arg_node);
             };
-            let fn_ptr = if matches!(trait_path, "core::fmt::Display" | "core::fmt::Debug")
-                && self.world.tys.kind(cur_inner) == K::Dyn
+            let fn_ptr = if trait_path != "core::fmt::Pointer"
+                && matches!(self.world.tys.kind(cur_inner), K::Dyn | K::Adt)
                 && matches!(cur_val, V::Pair(_, _))
-                && let Some(fp) = self.fmt_dyn_ref_thunk(cur_inner, fmt_method, arg_node)?
+                && let Some(fp) = self.fmt_wide_ref_thunk(cur_inner, fmt_method, arg_node)?
             {
                 fp
             } else if matches!(trait_path, "core::fmt::Display" | "core::fmt::Debug")
@@ -12824,7 +12822,7 @@ impl<'a> Lower<'a> {
             if let Some(val) = self.try_lower_slice_or_str(def, &values, ty)? {
                 return Ok(val);
             }
-            if let Some(val) = self.try_num_intrinsic(def, &values, ty)? {
+            if let Some(val) = self.try_num_intrinsic(def, &values, ty, expr)? {
                 return Ok(val);
             }
             if let Some(val) = self.try_option_result_intrinsic(def, &values, expr)? {
@@ -20916,6 +20914,9 @@ impl<'a> Lower<'a> {
                 | "to_ne"
                 | "from_be"
                 | "to_be"
+                | "overflowing_shl"
+                | "overflowing_shr"
+                | "isqrt"
                 | "wrapping_shl"
                 | "wrapping_shr"
                 | "unbounded_shl"
@@ -20944,7 +20945,45 @@ impl<'a> Lower<'a> {
             && self.world.tys.kind(self.world.tys.arg(sig, 0)).is_int()
     }
 
-    fn try_num_intrinsic(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty) -> R<Option<V>> {
+    fn integer_sqrt(&mut self, input: Value, signed: bool, expr: u32) -> R<V> {
+        let ir = self.b.body.value_type(input);
+        let zero = self.b.iconst(ir, 0);
+        if signed {
+            let negative = self.b.icmp(IntCC::Slt, input, zero);
+            let panic = self.b.create_block();
+            let valid = self.b.create_block();
+            self.b.brif(negative, panic, &[], valid, &[]);
+            self.b.switch_to_block(panic);
+            self.b.set_cold(panic);
+            self.emit_panic_msg(None, "argument of integer square root cannot be negative", expr)?;
+            self.b.switch_to_block(valid);
+        }
+        let first = self.b.iconst(ir, 1u128 << (ir.bits() / 2 - 1));
+        let one = self.b.iconst(ir, 1);
+        let root = self.b.declare_var(ir);
+        let bit = self.b.declare_var(ir);
+        self.b.def_var(root, zero);
+        self.b.def_var(bit, first);
+        let step = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.jump(step, &[]);
+        self.b.switch_to_block(step);
+        let current = self.b.use_var(root);
+        let mask = self.b.use_var(bit);
+        let candidate = self.b.binary(BinaryOp::Bor, current, mask);
+        let square = self.b.binary(BinaryOp::Imul, candidate, candidate);
+        let fits = self.b.icmp(IntCC::Ule, square, input);
+        let result = self.b.select(fits, candidate, current);
+        let next = self.b.binary(BinaryOp::Ushr, mask, one);
+        self.b.def_var(root, result);
+        self.b.def_var(bit, next);
+        let more = self.b.icmp(IntCC::Ne, next, zero);
+        self.b.brif(more, step, &[], done, &[]);
+        self.b.switch_to_block(done);
+        Ok(V::Scalar(result))
+    }
+
+    fn try_num_intrinsic(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
         if values.len() > 2 || !Self::is_num_intrinsic_name(self.world.name(def)) {
             return Ok(None);
         }
@@ -20971,6 +21010,10 @@ impl<'a> Lower<'a> {
                     let rk = self.world.tys.kind(values[0].1);
                     let dk = self.world.tys.kind(ret_ty);
                     match name.as_str() {
+                        "isqrt" if rk.is_int() && dk == rk => {
+                            let input = self.scalar(values[0].0, values[0].1)?;
+                            return self.integer_sqrt(input, rk.is_signed(), expr).map(Some);
+                        }
                         "from" if (rk.is_int() || rk == K::Bool) && dk.is_int() => {
                             let a = self.scalar(values[0].0, values[0].1)?;
                             let dst_ir = match dk {
@@ -21180,11 +21223,20 @@ impl<'a> Lower<'a> {
                         _ => {}
                     }
                 }
-                if values.len() == 2 && matches!(name.as_str(), "wrapping_shl" | "wrapping_shr") {
+                if values.len() == 2
+                    && matches!(
+                        name.as_str(),
+                        "wrapping_shl" | "wrapping_shr" | "overflowing_shl" | "overflowing_shr"
+                    )
+                {
                     let rk = self.world.tys.kind(values[0].1);
-                    let dk = self.world.tys.kind(ret_ty);
-                    let sk = self.world.tys.kind(values[1].1);
-                    if rk.is_int() && dk == rk && sk == K::U32 {
+                    let overflowing = name.starts_with("overflowing_");
+                    let valid_output = if overflowing {
+                        self.world.tys.kind(ret_ty) == K::Tuple && self.world.tys.args_of(ret_ty) == [values[0].1, Tys::BOOL]
+                    } else {
+                        ret_ty == values[0].1
+                    };
+                    if rk.is_int() && valid_output && values[1].1 == Tys::U32 {
                         let a = self.scalar(values[0].0, values[0].1)?;
                         let s = self.scalar(values[1].0, values[1].1)?;
                         let ir = self.b.body.value_type(a);
@@ -21196,14 +21248,19 @@ impl<'a> Lower<'a> {
                             Type::I32 | Type::I128 => sm,
                             _ => self.b.cast(CastOp::Zext, ir, sm),
                         };
-                        let bop = if name == "wrapping_shl" {
+                        let bop = if name.ends_with("_shl") {
                             BinaryOp::Ishl
                         } else if rk.is_signed() {
                             BinaryOp::Sshr
                         } else {
                             BinaryOp::Ushr
                         };
-                        return Ok(Some(V::Scalar(self.b.binary(bop, a, shift))));
+                        let shifted = V::Scalar(self.b.binary(bop, a, shift));
+                        if overflowing {
+                            let overflow = self.b.icmp(IntCC::Ugt, s, mask);
+                            return self.construct(ret_ty, NONE, &[shifted, V::Scalar(overflow)]).map(Some);
+                        }
+                        return Ok(Some(shifted));
                     }
                 }
                 if values.len() == 2 && matches!(name.as_str(), "unbounded_shl" | "unbounded_shr") {

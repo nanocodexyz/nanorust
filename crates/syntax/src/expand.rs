@@ -607,7 +607,7 @@ fn transcribe(
     input: &Input,
     bindings: &BTreeMap<String, Binding>,
     indices: &mut Vec<usize>,
-    crate_path: &str,
+    crate_path: Option<&str>,
     out: &mut Vec<Tok>,
 ) -> Result<(), ExpandError> {
     for (pos, transcriber) in transcribers.iter().enumerate() {
@@ -620,6 +620,11 @@ fn transcribe(
                 out.push(token);
             }
             Transcriber::Crate => {
+                let Some(crate_path) = crate_path else {
+                    emit(out, T::Dollar, "$", false);
+                    emit(out, T::KwCrate, "crate", false);
+                    continue;
+                };
                 if let Some(name) = crate_path.strip_prefix("::") {
                     emit(out, T::Colon, ":", true);
                     emit(out, T::Colon, ":", false);
@@ -631,6 +636,14 @@ fn transcribe(
             }
             Transcriber::Group(open, inner) => {
                 emit(out, *open, text_of(*open), false);
+                let nested_definition = matches!(&transcribers[..pos],
+                    [.., Transcriber::Token(keyword), Transcriber::Token(bang), _]
+                        if keyword.text == "macro_rules" && bang.kind == T::Bang);
+                let crate_path = if nested_definition && crate_path == Some("crate") {
+                    None
+                } else {
+                    crate_path
+                };
                 transcribe(name, inner, input, bindings, indices, crate_path, out)?;
                 emit(out, close_of(*open), text_of(close_of(*open)), false);
             }
@@ -2557,7 +2570,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                                     &input,
                                     &bindings,
                                     &mut Vec::new(),
-                                    &crate_path,
+                                    Some(&crate_path),
                                     &mut output,
                                 )?;
                                 matched = true;

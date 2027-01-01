@@ -638,6 +638,8 @@ fn is_known_borrowing_method(name: &str) -> bool {
             | "trim_end"
             | "chunks"
             | "chunks_mut"
+            | "rchunks"
+            | "rchunks_mut"
             | "chunks_exact"
             | "chunks_exact_mut"
             | "windows"

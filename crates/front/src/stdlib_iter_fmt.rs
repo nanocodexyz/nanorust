@@ -15313,7 +15313,7 @@ impl<'a> Lower<'a> {
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
 
-        if matches!(name.as_str(), "chunks" | "chunks_mut")
+        if matches!(name.as_str(), "chunks" | "chunks_mut" | "rchunks" | "rchunks_mut")
             && values.len() == 2
             && self.world.tys.kind(values[0].1).is_ref()
             && values[1].1 == Tys::USIZE

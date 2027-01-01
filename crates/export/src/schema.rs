@@ -642,3 +642,4 @@ pub const META_CRATE_HASH: u32 = 0;
 pub const META_EXPORTER_KEY: u32 = 1;
 pub const META_CFG_LIST: u32 = 2;
 pub const META_MACRO_IMPORTS: u32 = 3;
+pub const META_CONST_IR: u32 = 4;
