@@ -1,6 +1,7 @@
 mod config;
 mod doctor;
 mod http;
+mod mcp;
 mod native;
 mod native_build;
 mod probe;
@@ -30,7 +31,10 @@ const USAGE: &str = "usage: nanorust <command> [args]
   bootstrap [--verify] [--jobs N] [--out-dir DIR]
                          compile workspace natively and verify T=1 == T=N SHA-256 fixed point
   setup                  install nanorust and sibling native tools into ~/.nanorust/bin
-  doctor                 check native tools, store, and optional remote cache
+  doctor [--json]        check sysroot, native tools, store, build cache, and system resources
+  cc-wrap <cc> [args...] cache single-file C/C++ translation unit compilations via Store
+  mcp [--cwd DIR] [--timeout SECS]
+                         run stdio JSON-RPC 2.0 MCP server (protocol 2024-11-05)
   verify [--jobs N] [--manifest-path P] [--bin NAME]
                          verify T=1 == T=N deterministic native build output
   store stats            what the store holds and how builds used it
@@ -62,6 +66,9 @@ environment:
                          size the background store gc keeps the store under (default 20G)
   NANORUST_STORE_COMPRESS=0
                          disable LZ4 compression for store blobs
+  NANORUST_TRACE_FILE    append per-crate JSONL build trace records to PATH
+  NANORUST_BUILD_CACHE=0 disable content-addressed build.rs result cache
+  NANORUST_CC_WRAP=1     intercept build.rs CC/CXX invocations through cc-wrap cache
   NANORUST_DEBUG=1       print verbose diagnostic lines";
 
 fn main() {
@@ -128,6 +135,20 @@ fn run_exec_stub(raw_args: &[std::ffi::OsString]) -> i32 {
 }
 
 fn run(invoked: &str, args: &[String]) -> i32 {
+    if invoked == "nanorust-cc-wrap" || invoked == "nanorust-cxx-wrap" {
+        let var = if invoked == "nanorust-cxx-wrap" {
+            "NANORUST_REAL_CXX"
+        } else {
+            "NANORUST_REAL_CC"
+        };
+        let fallback = if invoked == "nanorust-cxx-wrap" { "c++" } else { "cc" };
+        let real_cc = std::env::var(var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| fallback.to_string());
+        let store_root = nanorust::build_cache::store_root_from_env();
+        return nanorust::build_cache::run_cc_wrap(&real_cc, args, &store_root);
+    }
     if invoked == "nanorust-cc" || invoked == "nanorust-c++" {
         return native::cc(invoked, args);
     }
@@ -151,6 +172,8 @@ fn run(invoked: &str, args: &[String]) -> i32 {
         }
         Some("setup") => setup::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
+        Some("cc-wrap") => nanorust::build_cache::run_cc_wrap_cli(&args[1..]),
+        Some("mcp") => mcp::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),
         Some("hydrate") => run_hydrate(&args[1..]),
         Some("stub") => run_stub(&args[1..]),

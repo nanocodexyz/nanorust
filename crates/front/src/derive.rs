@@ -86,19 +86,27 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
         let standalone = crate::macros::is_standalone_mode(source, cfg);
         let has_copy = traits.iter().any(|t| t.name == "Copy");
         let has_error = traits.iter().any(|t| t.name == "Error");
+        let has_zeroize = traits.iter().any(|t| t.name == "Zeroize");
+        let has_zeroize_on_drop = traits.iter().any(|t| t.name == "ZeroizeOnDrop");
+        let has_rlp_wrapper = traits.iter().any(|t| t.name == "RlpEncodableWrapper");
         let container_attrs = collect_item_attrs(source, file, cfg, node as u32);
         let mut generated = String::with_capacity(256);
         let mut clap_args_emitted = false;
         let mut clap_subcmd_emitted = false;
+        let mut zc_try_emitted = false;
+        let mut zc_zeros_emitted = false;
         if kind == N::ItemStruct {
             let (fields, detail) = parse_struct_fields_detail(source, file, &src, cfg, node as u32);
             for tr in &traits {
                 match tr.name.as_str() {
                     "Serialize" => emit_serde_struct_ser(&mut generated, &name, &generics, &detail, &container_attrs),
                     "Deserialize" => emit_serde_struct_de(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "SerializeDisplay" => emit_serde_with_serialize_display(&mut generated, &name, &generics),
+                    "DeserializeFromStr" => emit_serde_with_deserialize_from_str(&mut generated, &name, &generics),
                     "Error" => emit_thiserror_struct(&mut generated, &name, &generics, &detail, &container_attrs),
                     "From" if !has_error => emit_derive_more_from_struct(&mut generated, &name, &generics, &detail, &container_attrs),
                     "Into" => emit_derive_more_into_struct(&mut generated, &name, &generics, &detail),
+                    "TryInto" => emit_derive_more_try_into_struct(&mut generated, &name, &generics, &detail),
                     "Deref" => emit_derive_more_deref_struct(&mut generated, &name, &generics, &detail, &container_attrs),
                     "DerefMut" => emit_derive_more_deref_mut_struct(&mut generated, &name, &generics, &detail, &container_attrs),
                     "AsRef" => emit_derive_more_as_ref_struct(&mut generated, &name, &generics, &detail),
@@ -106,10 +114,58 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
                     "Index" => emit_derive_more_index_struct(&mut generated, &name, &generics, &detail),
                     "IndexMut" => emit_derive_more_index_mut_struct(&mut generated, &name, &generics, &detail),
                     "Display" => emit_derive_more_display_struct(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "Constructor" => emit_derive_more_constructor_struct(&mut generated, &name, &generics, &detail),
+                    "FromStr" => emit_derive_more_from_str_struct(&mut generated, &name, &generics, &detail),
+                    "IntoIterator" => emit_derive_more_into_iter_struct(&mut generated, &name, &generics, &detail),
+                    "LowerHex" | "UpperHex" | "Binary" | "Octal" | "LowerExp" | "UpperExp" | "Pointer" => {
+                        emit_derive_more_fmt_struct(&mut generated, &tr.name, &name, &generics, &detail);
+                    }
+                    "Add" | "Sub" | "BitAnd" | "BitOr" | "BitXor" => {
+                        emit_derive_more_binop_struct(&mut generated, &tr.name, &name, &generics, &detail);
+                    }
+                    "AddAssign" | "SubAssign" | "BitAndAssign" | "BitOrAssign" | "BitXorAssign" => {
+                        emit_derive_more_assignop_struct(&mut generated, &tr.name, &name, &generics, &detail);
+                    }
+                    "Mul" | "Div" | "Rem" | "Shl" | "Shr" => {
+                        emit_derive_more_mulop_struct(&mut generated, &tr.name, &name, &generics, &detail, &container_attrs);
+                    }
+                    "MulAssign" | "DivAssign" | "RemAssign" | "ShlAssign" | "ShrAssign" => {
+                        emit_derive_more_mulassign_struct(&mut generated, &tr.name, &name, &generics, &detail, &container_attrs);
+                    }
+                    "Neg" | "Not" => emit_derive_more_unary_struct(&mut generated, &tr.name, &name, &generics, &detail),
+                    "Pod" | "Zeroable" | "NoUninit" | "AnyBitPattern" => {
+                        emit_bytemuck_marker(&mut generated, &tr.name, &name, &generics, &container_attrs);
+                    }
+                    "TransparentWrapper" => {
+                        emit_bytemuck_transparent_wrapper(&mut generated, &name, &generics, &detail, &container_attrs);
+                    }
+                    "Immutable" | "Unaligned" | "IntoBytes" | "AsBytes" | "KnownLayout" | "TryFromBytes" | "FromZeros" | "FromBytes" => {
+                        emit_zerocopy_trait(
+                            &mut generated,
+                            &tr.name,
+                            &name,
+                            &generics,
+                            &container_attrs,
+                            &mut zc_try_emitted,
+                            &mut zc_zeros_emitted,
+                        );
+                    }
+                    "Zeroize" => {
+                        emit_zeroize_struct(&mut generated, &name, &generics, &detail, &container_attrs, has_zeroize_on_drop);
+                    }
+                    "ZeroizeOnDrop" => {
+                        emit_zeroize_on_drop_struct(&mut generated, &name, &generics, &detail, &container_attrs, has_zeroize);
+                    }
                     "RlpEncodable" => emit_rlp_encodable_struct(&mut generated, &name, &generics, &detail, &container_attrs),
                     "RlpDecodable" => emit_rlp_decodable_struct(&mut generated, &name, &generics, &detail, &container_attrs),
                     "RlpEncodableWrapper" => emit_rlp_encodable_wrapper(&mut generated, &name, &generics, &detail, &container_attrs),
                     "RlpDecodableWrapper" => emit_rlp_decodable_wrapper(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "RlpMaxEncodedLen" => {
+                        emit_rlp_max_encoded_len_struct(&mut generated, &name, &generics, &detail, &container_attrs, has_rlp_wrapper);
+                    }
+                    "Arbitrary" => emit_arbitrary_struct(&mut generated, &name, &generics, &detail),
+                    "Compact" => emit_reth_compact_struct(&mut generated, &name, &generics, &detail, &container_attrs),
+                    "Message" => emit_prost_message_struct(&mut generated, &name, &generics, &detail),
                     "Args" => {
                         if !clap_args_emitted {
                             clap_args_emitted = true;
@@ -138,9 +194,15 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
                             .map_or("", |v| node_text(source, file, v));
                         emit_serde_enum_de(&mut generated, &name, &generics, &variants, &container_attrs, vis);
                     }
+                    "SerializeDisplay" => emit_serde_with_serialize_display(&mut generated, &name, &generics),
+                    "DeserializeFromStr" => emit_serde_with_deserialize_from_str(&mut generated, &name, &generics),
                     "Error" => emit_thiserror_enum(&mut generated, &name, &generics, &variants, &container_attrs),
                     "From" if !has_error => emit_derive_more_from_enum(&mut generated, &name, &generics, &variants),
                     "TryInto" => emit_derive_more_try_into_enum(&mut generated, &name, &generics, &variants),
+                    "IsVariant" => emit_derive_more_is_variant_enum(&mut generated, &name, &generics, &variants),
+                    "Unwrap" => emit_derive_more_unwrap_enum(&mut generated, &name, &generics, &variants),
+                    "TryUnwrap" => emit_derive_more_try_unwrap_enum(&mut generated, &name, &generics, &variants),
+                    "Neg" | "Not" => emit_derive_more_unary_enum(&mut generated, &tr.name, &name, &generics, &variants),
                     "Display" => {
                         if is_strum_display(&tr.raw, &container_attrs, &variants, source) {
                             emit_strum_display(&mut generated, &name, &generics, &variants, &container_attrs);
@@ -152,6 +214,35 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
                     "AsRefStr" => emit_strum_as_ref_str(&mut generated, &name, &generics, &variants, &container_attrs),
                     "IntoStaticStr" => emit_strum_into_static_str(&mut generated, &name, &generics, &variants, &container_attrs),
                     "EnumIter" => emit_strum_enum_iter(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "EnumCount" => emit_strum_enum_count(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "VariantNames" => emit_strum_variant_names(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "VariantArray" => emit_strum_variant_array(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "FromRepr" => emit_strum_from_repr(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "EnumProperty" => emit_strum_enum_property(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "EnumIs" => emit_strum_enum_is(&mut generated, &name, &generics, &variants),
+                    "Pod" | "Zeroable" | "NoUninit" | "AnyBitPattern" => {
+                        emit_bytemuck_marker(&mut generated, &tr.name, &name, &generics, &container_attrs);
+                    }
+                    "Immutable" | "Unaligned" | "IntoBytes" | "AsBytes" | "KnownLayout" | "TryFromBytes" | "FromZeros" | "FromBytes" => {
+                        emit_zerocopy_trait(
+                            &mut generated,
+                            &tr.name,
+                            &name,
+                            &generics,
+                            &container_attrs,
+                            &mut zc_try_emitted,
+                            &mut zc_zeros_emitted,
+                        );
+                    }
+                    "Zeroize" => {
+                        emit_zeroize_enum(&mut generated, &name, &generics, &variants, &container_attrs, has_zeroize_on_drop);
+                    }
+                    "ZeroizeOnDrop" => {
+                        emit_zeroize_on_drop_enum(&mut generated, &name, &generics, &variants, &container_attrs, has_zeroize);
+                    }
+                    "Arbitrary" => emit_arbitrary_enum(&mut generated, &name, &generics, &variants),
+                    "Compact" => emit_reth_compact_enum(&mut generated, &name, &generics, &variants, &container_attrs),
+                    "Enumeration" => emit_prost_enumeration(&mut generated, &name, &generics, &variants),
                     "ValueEnum" => emit_clap_value_enum(&mut generated, &name, &generics, &variants, &container_attrs),
                     "Subcommand" => {
                         if !clap_subcmd_emitted {
@@ -180,6 +271,20 @@ pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<Strin
                     "Clone" if has_copy => {
                         let hdr = impl_header(&generics, "core::clone::Clone", &name, "core::clone::Clone");
                         generated.push_str(&format!("{hdr} {{ fn clone(&self) -> Self {{ *self }} }}\n"));
+                    }
+                    "Pod" | "Zeroable" | "NoUninit" | "AnyBitPattern" => {
+                        emit_bytemuck_marker(&mut generated, &tr.name, &name, &generics, &container_attrs);
+                    }
+                    "Immutable" | "Unaligned" | "IntoBytes" | "AsBytes" | "KnownLayout" | "TryFromBytes" | "FromZeros" | "FromBytes" => {
+                        emit_zerocopy_trait(
+                            &mut generated,
+                            &tr.name,
+                            &name,
+                            &generics,
+                            &container_attrs,
+                            &mut zc_try_emitted,
+                            &mut zc_zeros_emitted,
+                        );
                     }
                     _ => {}
                 }
@@ -372,10 +477,73 @@ fn push_derive_list(list_str: &str, out: &mut Vec<DeriveEntry>) {
                 | "AsRefStr"
                 | "EnumIter"
                 | "IntoStaticStr"
+                | "EnumCount"
+                | "VariantNames"
+                | "VariantArray"
+                | "FromRepr"
+                | "EnumProperty"
+                | "EnumIs"
+                | "Constructor"
+                | "IsVariant"
+                | "Unwrap"
+                | "TryUnwrap"
+                | "FromStr"
+                | "IntoIterator"
+                | "LowerHex"
+                | "UpperHex"
+                | "Binary"
+                | "Octal"
+                | "LowerExp"
+                | "UpperExp"
+                | "Pointer"
+                | "Add"
+                | "Sub"
+                | "Mul"
+                | "Div"
+                | "Rem"
+                | "BitAnd"
+                | "BitOr"
+                | "BitXor"
+                | "Shl"
+                | "Shr"
+                | "AddAssign"
+                | "SubAssign"
+                | "MulAssign"
+                | "DivAssign"
+                | "RemAssign"
+                | "BitAndAssign"
+                | "BitOrAssign"
+                | "BitXorAssign"
+                | "ShlAssign"
+                | "ShrAssign"
+                | "Neg"
+                | "Not"
+                | "Pod"
+                | "Zeroable"
+                | "TransparentWrapper"
+                | "NoUninit"
+                | "AnyBitPattern"
+                | "FromBytes"
+                | "IntoBytes"
+                | "AsBytes"
+                | "KnownLayout"
+                | "Immutable"
+                | "Unaligned"
+                | "TryFromBytes"
+                | "FromZeros"
+                | "Zeroize"
+                | "ZeroizeOnDrop"
                 | "RlpEncodable"
                 | "RlpDecodable"
                 | "RlpEncodableWrapper"
                 | "RlpDecodableWrapper"
+                | "RlpMaxEncodedLen"
+                | "Arbitrary"
+                | "Compact"
+                | "Message"
+                | "Enumeration"
+                | "SerializeDisplay"
+                | "DeserializeFromStr"
         ) && !out.iter().any(|existing| existing.name == tr)
         {
             out.push(DeriveEntry {
@@ -6576,5 +6744,1232 @@ fn emit_clap_parser_enum(out: &mut String, name: &str, generics: &GenericSpec, c
     let cf_hdr = build_impl_header(generics, &[], &format!("{cp}::CommandFactory"), &target, &[]);
     out.push_str(&format!(
         "{cf_hdr} {{ fn command() -> {cp}::Command {{ {build} }} fn command_for_update() -> {cp}::Command {{ <Self as {cp}::CommandFactory>::command() }} }}\n"
+    ));
+}
+
+fn build_inherent_impl_header(generics: &GenericSpec, target_ty: &str, extra_preds: &[String]) -> String {
+    let (_, _, mut preds) = generic_parts(generics);
+    preds.extend(extra_preds.iter().cloned());
+    let gen_str = if generics.raw_params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", generics.raw_params.join(", "))
+    };
+    if preds.is_empty() {
+        format!("impl{gen_str} {target_ty}")
+    } else {
+        format!("impl{gen_str} {target_ty} where {}", preds.join(", "))
+    }
+}
+
+fn emit_derive_more_constructor_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let target = self_ty_str(name, generics);
+    let hdr = build_inherent_impl_header(generics, &target, &[]);
+    match detail {
+        FieldsDetail::Unit => {
+            out.push_str(&format!("{hdr} {{ pub const fn new() -> Self {{ Self }} }}\n"));
+        }
+        FieldsDetail::Tuple(fs) => {
+            let params: Vec<String> = fs.iter().enumerate().map(|(i, f)| format!("__f{i}: {}", f.ty)).collect();
+            let args: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+            out.push_str(&format!(
+                "{hdr} {{ pub fn new({}) -> Self {{ Self({}) }} }}\n",
+                params.join(", "),
+                args.join(", ")
+            ));
+        }
+        FieldsDetail::Named(fs) => {
+            let params: Vec<String> = fs
+                .iter()
+                .map(|f| format!("{}: {}", f.name.as_deref().unwrap_or("_"), f.ty))
+                .collect();
+            let args: Vec<String> = fs.iter().map(|f| f.name.as_deref().unwrap_or("_").to_string()).collect();
+            out.push_str(&format!(
+                "{hdr} {{ pub fn new({}) -> Self {{ Self {{ {} }} }} }}\n",
+                params.join(", "),
+                args.join(", ")
+            ));
+        }
+    }
+}
+
+fn emit_derive_more_try_into_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let Some((idx, field)) = select_single_field(detail, &["try_into"]) else {
+        return;
+    };
+    let target = self_ty_str(name, generics);
+    let acc = field_access_expr(detail, idx);
+    let hdr = build_impl_header(generics, &[], &format!("core::convert::TryInto<{}>", field.ty), &target, &[]);
+    out.push_str(&format!(
+        "{hdr} {{ type Error = core::convert::Infallible; fn try_into(self) -> core::result::Result<{}, Self::Error> {{ core::result::Result::Ok(self.{acc}) }} }}\n",
+        field.ty
+    ));
+}
+
+fn emit_derive_more_from_str_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let target = self_ty_str(name, generics);
+    match detail {
+        FieldsDetail::Tuple(fs) if fs.len() == 1 => {
+            let ty = &fs[0].ty;
+            let preds = vec![format!("{ty}: core::str::FromStr")];
+            let hdr = build_impl_header(generics, &[], "core::str::FromStr", &target, &preds);
+            out.push_str(&format!(
+                "{hdr} {{ type Err = <{ty} as core::str::FromStr>::Err; fn from_str(__s: &str) -> core::result::Result<Self, Self::Err> {{ core::result::Result::Ok(Self(<{ty} as core::str::FromStr>::from_str(__s)?)) }} }}\n"
+            ));
+        }
+        FieldsDetail::Named(fs) if fs.len() == 1 => {
+            let fnm = fs[0].name.as_deref().unwrap_or("_");
+            let ty = &fs[0].ty;
+            let preds = vec![format!("{ty}: core::str::FromStr")];
+            let hdr = build_impl_header(generics, &[], "core::str::FromStr", &target, &preds);
+            out.push_str(&format!(
+                "{hdr} {{ type Err = <{ty} as core::str::FromStr>::Err; fn from_str(__s: &str) -> core::result::Result<Self, Self::Err> {{ core::result::Result::Ok(Self {{ {fnm}: <{ty} as core::str::FromStr>::from_str(__s)? }}) }} }}\n"
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn emit_derive_more_into_iter_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let Some((idx, field)) = select_single_field(detail, &["into_iterator"]) else {
+        return;
+    };
+    let target = self_ty_str(name, generics);
+    let acc = field_access_expr(detail, idx);
+    let ty = &field.ty;
+    let preds = vec![format!("{ty}: core::iter::IntoIterator")];
+    let hdr = build_impl_header(generics, &[], "core::iter::IntoIterator", &target, &preds);
+    out.push_str(&format!(
+        "{hdr} {{ type Item = <{ty} as core::iter::IntoIterator>::Item; type IntoIter = <{ty} as core::iter::IntoIterator>::IntoIter; fn into_iter(self) -> Self::IntoIter {{ core::iter::IntoIterator::into_iter(self.{acc}) }} }}\n"
+    ));
+}
+
+fn emit_derive_more_fmt_struct(out: &mut String, trait_name: &str, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let Some((idx, _field)) = select_single_field(detail, &[]) else {
+        return;
+    };
+    let spec = match trait_name {
+        "LowerHex" => "{:x}",
+        "UpperHex" => "{:X}",
+        "Binary" => "{:b}",
+        "Octal" => "{:o}",
+        "LowerExp" => "{:e}",
+        "UpperExp" => "{:E}",
+        "Pointer" => "{:p}",
+        _ => "{}",
+    };
+    let target = self_ty_str(name, generics);
+    let acc = field_access_expr(detail, idx);
+    let preds: Vec<String> = generics
+        .type_params
+        .iter()
+        .map(|tp| format!("{tp}: core::fmt::{trait_name}"))
+        .collect();
+    let hdr = build_impl_header(generics, &[], &format!("core::fmt::{trait_name}"), &target, &preds);
+    out.push_str(&format!(
+        "{hdr} {{ fn fmt(&self, __fmt: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {{ __nr_write(__fmt, \"{spec}\", &self.{acc}) }} }}\n"
+    ));
+}
+
+fn binop_method_name(trait_name: &str) -> &'static str {
+    match trait_name {
+        "Add" => "add",
+        "Sub" => "sub",
+        "Mul" => "mul",
+        "Div" => "div",
+        "Rem" => "rem",
+        "BitAnd" => "bitand",
+        "BitOr" => "bitor",
+        "BitXor" => "bitxor",
+        "Shl" => "shl",
+        "Shr" => "shr",
+        "AddAssign" => "add_assign",
+        "SubAssign" => "sub_assign",
+        "MulAssign" => "mul_assign",
+        "DivAssign" => "div_assign",
+        "RemAssign" => "rem_assign",
+        "BitAndAssign" => "bitand_assign",
+        "BitOrAssign" => "bitor_assign",
+        "BitXorAssign" => "bitxor_assign",
+        "ShlAssign" => "shl_assign",
+        "ShrAssign" => "shr_assign",
+        "Neg" => "neg",
+        "Not" => "not",
+        _ => "",
+    }
+}
+
+fn emit_derive_more_binop_struct(out: &mut String, trait_name: &str, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let method = binop_method_name(trait_name);
+    let target = self_ty_str(name, generics);
+    let preds: Vec<String> = generics
+        .type_params
+        .iter()
+        .map(|tp| format!("{tp}: core::ops::{trait_name}<Output = {tp}>"))
+        .collect();
+    let hdr = build_impl_header(generics, &[], &format!("core::ops::{trait_name}"), &target, &preds);
+    let body = match detail {
+        FieldsDetail::Unit => "Self".to_string(),
+        FieldsDetail::Tuple(fs) => {
+            let parts: Vec<String> = (0..fs.len())
+                .map(|i| format!("core::ops::{trait_name}::{method}(self.{i}, __rhs.{i})"))
+                .collect();
+            format!("Self({})", parts.join(", "))
+        }
+        FieldsDetail::Named(fs) => {
+            let parts: Vec<String> = fs
+                .iter()
+                .map(|f| {
+                    let fnm = f.name.as_deref().unwrap_or("_");
+                    format!("{fnm}: core::ops::{trait_name}::{method}(self.{fnm}, __rhs.{fnm})")
+                })
+                .collect();
+            format!("Self {{ {} }}", parts.join(", "))
+        }
+    };
+    out.push_str(&format!(
+        "{hdr} {{ type Output = Self; fn {method}(self, __rhs: Self) -> Self {{ {body} }} }}\n"
+    ));
+}
+
+fn emit_derive_more_assignop_struct(out: &mut String, trait_name: &str, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let method = binop_method_name(trait_name);
+    let target = self_ty_str(name, generics);
+    let preds: Vec<String> = generics
+        .type_params
+        .iter()
+        .map(|tp| format!("{tp}: core::ops::{trait_name}"))
+        .collect();
+    let hdr = build_impl_header(generics, &[], &format!("core::ops::{trait_name}"), &target, &preds);
+    let mut stmts = String::new();
+    for (i, _) in detail_fields(detail).iter().enumerate() {
+        let acc = field_access_expr(detail, i);
+        stmts.push_str(&format!("core::ops::{trait_name}::{method}(&mut self.{acc}, __rhs.{acc}); "));
+    }
+    out.push_str(&format!("{hdr} {{ fn {method}(&mut self, __rhs: Self) {{ {stmts}}} }}\n"));
+}
+
+fn emit_derive_more_mulop_struct(
+    out: &mut String,
+    trait_name: &str,
+    name: &str,
+    generics: &GenericSpec,
+    detail: &FieldsDetail,
+    container_attrs: &[String],
+) {
+    let attr_key = trait_name.to_ascii_lowercase();
+    if has_attr_flag(container_attrs, &attr_key, "forward") {
+        emit_derive_more_binop_struct(out, trait_name, name, generics, detail);
+        return;
+    }
+    let method = binop_method_name(trait_name);
+    let target = self_ty_str(name, generics);
+    let fs = detail_fields(detail);
+    if fs.is_empty() {
+        return;
+    }
+    let mut preds: Vec<String> = Vec::new();
+    if fs.len() > 1 {
+        preds.push("__Rhs: core::marker::Copy".to_string());
+    }
+    for f in fs {
+        preds.push(format!("{}: core::ops::{trait_name}<__Rhs, Output = {}>", f.ty, f.ty));
+    }
+    let hdr = build_impl_header(generics, &["__Rhs"], &format!("core::ops::{trait_name}<__Rhs>"), &target, &preds);
+    let body = match detail {
+        FieldsDetail::Unit => "Self".to_string(),
+        FieldsDetail::Tuple(tfs) => {
+            let parts: Vec<String> = (0..tfs.len())
+                .map(|i| format!("core::ops::{trait_name}::{method}(self.{i}, __rhs)"))
+                .collect();
+            format!("Self({})", parts.join(", "))
+        }
+        FieldsDetail::Named(nfs) => {
+            let parts: Vec<String> = nfs
+                .iter()
+                .map(|f| {
+                    let fnm = f.name.as_deref().unwrap_or("_");
+                    format!("{fnm}: core::ops::{trait_name}::{method}(self.{fnm}, __rhs)")
+                })
+                .collect();
+            format!("Self {{ {} }}", parts.join(", "))
+        }
+    };
+    out.push_str(&format!(
+        "{hdr} {{ type Output = Self; fn {method}(self, __rhs: __Rhs) -> Self {{ {body} }} }}\n"
+    ));
+}
+
+fn emit_derive_more_mulassign_struct(
+    out: &mut String,
+    trait_name: &str,
+    name: &str,
+    generics: &GenericSpec,
+    detail: &FieldsDetail,
+    container_attrs: &[String],
+) {
+    let attr_key = RenameRule::SnakeCase.apply_to_variant(trait_name);
+    if has_attr_flag(container_attrs, &attr_key, "forward") {
+        emit_derive_more_assignop_struct(out, trait_name, name, generics, detail);
+        return;
+    }
+    let method = binop_method_name(trait_name);
+    let target = self_ty_str(name, generics);
+    let fs = detail_fields(detail);
+    if fs.is_empty() {
+        return;
+    }
+    let mut preds: Vec<String> = Vec::new();
+    if fs.len() > 1 {
+        preds.push("__Rhs: core::marker::Copy".to_string());
+    }
+    for f in fs {
+        preds.push(format!("{}: core::ops::{trait_name}<__Rhs>", f.ty));
+    }
+    let hdr = build_impl_header(generics, &["__Rhs"], &format!("core::ops::{trait_name}<__Rhs>"), &target, &preds);
+    let mut stmts = String::new();
+    for (i, _) in fs.iter().enumerate() {
+        let acc = field_access_expr(detail, i);
+        stmts.push_str(&format!("core::ops::{trait_name}::{method}(&mut self.{acc}, __rhs); "));
+    }
+    out.push_str(&format!("{hdr} {{ fn {method}(&mut self, __rhs: __Rhs) {{ {stmts}}} }}\n"));
+}
+
+fn emit_derive_more_unary_struct(out: &mut String, trait_name: &str, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let method = binop_method_name(trait_name);
+    let target = self_ty_str(name, generics);
+    let preds: Vec<String> = generics
+        .type_params
+        .iter()
+        .map(|tp| format!("{tp}: core::ops::{trait_name}<Output = {tp}>"))
+        .collect();
+    let hdr = build_impl_header(generics, &[], &format!("core::ops::{trait_name}"), &target, &preds);
+    let body = match detail {
+        FieldsDetail::Unit => "Self".to_string(),
+        FieldsDetail::Tuple(fs) => {
+            let parts: Vec<String> = (0..fs.len())
+                .map(|i| format!("core::ops::{trait_name}::{method}(self.{i})"))
+                .collect();
+            format!("Self({})", parts.join(", "))
+        }
+        FieldsDetail::Named(fs) => {
+            let parts: Vec<String> = fs
+                .iter()
+                .map(|f| {
+                    let fnm = f.name.as_deref().unwrap_or("_");
+                    format!("{fnm}: core::ops::{trait_name}::{method}(self.{fnm})")
+                })
+                .collect();
+            format!("Self {{ {} }}", parts.join(", "))
+        }
+    };
+    out.push_str(&format!("{hdr} {{ type Output = Self; fn {method}(self) -> Self {{ {body} }} }}\n"));
+}
+
+fn emit_derive_more_unary_enum(out: &mut String, trait_name: &str, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    let method = binop_method_name(trait_name);
+    let target = self_ty_str(name, generics);
+    let preds: Vec<String> = generics
+        .type_params
+        .iter()
+        .map(|tp| format!("{tp}: core::ops::{trait_name}<Output = {tp}>"))
+        .collect();
+    let hdr = build_impl_header(generics, &[], &format!("core::ops::{trait_name}"), &target, &preds);
+    let mut arms = Vec::new();
+    for v in variants {
+        match &v.detail {
+            FieldsDetail::Unit => arms.push(format!("Self::{} => Self::{}", v.name, v.name)),
+            FieldsDetail::Tuple(fs) => {
+                let ps: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+                let rs: Vec<String> = (0..fs.len())
+                    .map(|i| format!("core::ops::{trait_name}::{method}(__f{i})"))
+                    .collect();
+                arms.push(format!(
+                    "Self::{}({}) => Self::{}({})",
+                    v.name,
+                    ps.join(", "),
+                    v.name,
+                    rs.join(", ")
+                ));
+            }
+            FieldsDetail::Named(fs) => {
+                let ps: Vec<String> = fs
+                    .iter()
+                    .map(|f| {
+                        let fnm = f.name.as_deref().unwrap_or("_");
+                        format!("{fnm}: __f_{}", clean_ident(fnm))
+                    })
+                    .collect();
+                let rs: Vec<String> = fs
+                    .iter()
+                    .map(|f| {
+                        let fnm = f.name.as_deref().unwrap_or("_");
+                        format!("{fnm}: core::ops::{trait_name}::{method}(__f_{})", clean_ident(fnm))
+                    })
+                    .collect();
+                arms.push(format!(
+                    "Self::{} {{ {} }} => Self::{} {{ {} }}",
+                    v.name,
+                    ps.join(", "),
+                    v.name,
+                    rs.join(", ")
+                ));
+            }
+        }
+    }
+    out.push_str(&format!(
+        "{hdr} {{ type Output = Self; fn {method}(self) -> Self {{ match self {{ {} }} }} }}\n",
+        arms.join(", ")
+    ));
+}
+
+fn emit_derive_more_is_variant_enum(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    let target = self_ty_str(name, generics);
+    let hdr = build_inherent_impl_header(generics, &target, &[]);
+    let mut methods = String::new();
+    for v in variants {
+        if has_attr_flag(&v.attrs, "is_variant", "ignore") || has_attr_flag(&v.attrs, "is_variant", "skip") {
+            continue;
+        }
+        let snake = RenameRule::SnakeCase.apply_to_variant(&v.name);
+        let pat = variant_ignore_pat(v);
+        methods.push_str(&format!(
+            "pub fn is_{snake}(&self) -> bool {{ match self {{ {pat} => true, _ => false }} }} "
+        ));
+    }
+    if !methods.is_empty() {
+        out.push_str(&format!("{hdr} {{ {methods}}}\n"));
+    }
+}
+
+fn emit_derive_more_unwrap_enum(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    let target = self_ty_str(name, generics);
+    let hdr = build_inherent_impl_header(generics, &target, &[]);
+    let mut methods = String::new();
+    for v in variants {
+        if has_attr_flag(&v.attrs, "unwrap", "ignore") || has_attr_flag(&v.attrs, "unwrap", "skip") {
+            continue;
+        }
+        let snake = RenameRule::SnakeCase.apply_to_variant(&v.name);
+        let (ret_ty, pat, val) = match &v.detail {
+            FieldsDetail::Unit => ("()".to_string(), format!("Self::{}", v.name), "()".to_string()),
+            FieldsDetail::Tuple(fs) if fs.len() == 1 => (fs[0].ty.clone(), format!("Self::{}(__f0)", v.name), "__f0".to_string()),
+            FieldsDetail::Tuple(fs) => {
+                let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+                let ps: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+                (
+                    format!("({})", tys.join(", ")),
+                    format!("Self::{}({})", v.name, ps.join(", ")),
+                    format!("({})", ps.join(", ")),
+                )
+            }
+            FieldsDetail::Named(fs) if fs.len() == 1 => {
+                let fnm = fs[0].name.as_deref().unwrap_or("_");
+                (fs[0].ty.clone(), format!("Self::{} {{ {fnm}: __f0 }}", v.name), "__f0".to_string())
+            }
+            FieldsDetail::Named(fs) => {
+                let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+                let ps: Vec<String> = fs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| format!("{}: __f{i}", f.name.as_deref().unwrap_or("_")))
+                    .collect();
+                let vs: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+                (
+                    format!("({})", tys.join(", ")),
+                    format!("Self::{} {{ {} }}", v.name, ps.join(", ")),
+                    format!("({})", vs.join(", ")),
+                )
+            }
+        };
+        let fallback = if variants.len() > 1 {
+            format!(", _ => __nr_panic(\"called unwrap_{snake} on non-{} variant\")", v.name)
+        } else {
+            String::new()
+        };
+        methods.push_str(&format!(
+            "pub fn unwrap_{snake}(self) -> {ret_ty} {{ match self {{ {pat} => {val}{fallback} }} }} "
+        ));
+    }
+    if !methods.is_empty() {
+        out.push_str(&format!("{hdr} {{ {methods}}}\n"));
+    }
+}
+
+fn emit_derive_more_try_unwrap_enum(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    let target = self_ty_str(name, generics);
+    let hdr = build_inherent_impl_header(generics, &target, &[]);
+    let mut methods = String::new();
+    for v in variants {
+        if has_attr_flag(&v.attrs, "try_unwrap", "ignore") || has_attr_flag(&v.attrs, "try_unwrap", "skip") {
+            continue;
+        }
+        let snake = RenameRule::SnakeCase.apply_to_variant(&v.name);
+        let (ret_ty, pat, val) = match &v.detail {
+            FieldsDetail::Unit => ("()".to_string(), format!("Self::{}", v.name), "()".to_string()),
+            FieldsDetail::Tuple(fs) if fs.len() == 1 => (fs[0].ty.clone(), format!("Self::{}(__f0)", v.name), "__f0".to_string()),
+            FieldsDetail::Tuple(fs) => {
+                let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+                let ps: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+                (
+                    format!("({})", tys.join(", ")),
+                    format!("Self::{}({})", v.name, ps.join(", ")),
+                    format!("({})", ps.join(", ")),
+                )
+            }
+            FieldsDetail::Named(fs) if fs.len() == 1 => {
+                let fnm = fs[0].name.as_deref().unwrap_or("_");
+                (fs[0].ty.clone(), format!("Self::{} {{ {fnm}: __f0 }}", v.name), "__f0".to_string())
+            }
+            FieldsDetail::Named(fs) => {
+                let tys: Vec<&str> = fs.iter().map(|f| f.ty.as_str()).collect();
+                let ps: Vec<String> = fs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| format!("{}: __f{i}", f.name.as_deref().unwrap_or("_")))
+                    .collect();
+                let vs: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+                (
+                    format!("({})", tys.join(", ")),
+                    format!("Self::{} {{ {} }}", v.name, ps.join(", ")),
+                    format!("({})", vs.join(", ")),
+                )
+            }
+        };
+        let fallback = if variants.len() > 1 {
+            ", __other => core::result::Result::Err(__other)"
+        } else {
+            ""
+        };
+        methods.push_str(&format!(
+            "pub fn try_unwrap_{snake}(self) -> core::result::Result<{ret_ty}, Self> {{ match self {{ {pat} => core::result::Result::Ok({val}){fallback} }} }} "
+        ));
+    }
+    if !methods.is_empty() {
+        out.push_str(&format!("{hdr} {{ {methods}}}\n"));
+    }
+}
+
+fn emit_strum_enum_count(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let sc = parse_strum_container(container_attrs);
+    let sp = &sc.crate_path;
+    let hdr = build_impl_header(generics, &[], &format!("{sp}::EnumCount"), &self_ty_str(name, generics), &[]);
+    out.push_str(&format!("{hdr} {{ const COUNT: usize = {}usize; }}\n", variants.len()));
+}
+
+fn emit_strum_variant_names(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let sc = parse_strum_container(container_attrs);
+    let sp = &sc.crate_path;
+    let hdr = build_impl_header(generics, &[], &format!("{sp}::VariantNames"), &self_ty_str(name, generics), &[]);
+    let mut names = Vec::new();
+    for v in variants {
+        let sv = parse_strum_variant(v, &sc);
+        if !sv.disabled {
+            names.push(string_literal(&sv.display_str));
+        }
+    }
+    out.push_str(&format!(
+        "{hdr} {{ const VARIANTS: &'static [&'static str] = &[{}]; }}\n",
+        names.join(", ")
+    ));
+}
+
+fn emit_strum_variant_array(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let sc = parse_strum_container(container_attrs);
+    let sp = &sc.crate_path;
+    let hdr = build_impl_header(generics, &[], &format!("{sp}::VariantArray"), &self_ty_str(name, generics), &[]);
+    let mut items = Vec::new();
+    for v in variants {
+        let sv = parse_strum_variant(v, &sc);
+        if !sv.disabled && matches!(v.fields, FieldsShape::Unit) {
+            items.push(format!("Self::{}", v.name));
+        }
+    }
+    out.push_str(&format!("{hdr} {{ const VARIANTS: &'static [Self] = &[{}]; }}\n", items.join(", ")));
+}
+
+fn find_enum_repr_ty(container_attrs: &[String]) -> &'static str {
+    for attr in container_attrs {
+        let Some(inner) = attr_paren_inner(attr, "repr") else {
+            continue;
+        };
+        for item in split_attr_items(inner) {
+            match item.trim() {
+                "u8" => return "u8",
+                "u16" => return "u16",
+                "u32" => return "u32",
+                "u64" => return "u64",
+                "u128" => return "u128",
+                "usize" => return "usize",
+                "i8" => return "i8",
+                "i16" => return "i16",
+                "i32" => return "i32",
+                "i64" => return "i64",
+                "i128" => return "i128",
+                "isize" => return "isize",
+                _ => {}
+            }
+        }
+    }
+    "usize"
+}
+
+fn emit_strum_from_repr(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let repr_ty = find_enum_repr_ty(container_attrs);
+    let target = self_ty_str(name, generics);
+    let hdr = build_inherent_impl_header(generics, &target, &[]);
+    let all_unit = variants.iter().all(|v| matches!(v.fields, FieldsShape::Unit));
+    let fn_kw = if all_unit { "pub const fn" } else { "pub fn" };
+    let mut arms = Vec::new();
+    let mut next_disc: i128 = 0;
+    for v in variants {
+        let disc = v.discriminant.unwrap_or(next_disc);
+        next_disc = disc.wrapping_add(1);
+        let ctor = variant_default_ctor(v);
+        arms.push(format!("{disc} => core::option::Option::Some({ctor})"));
+    }
+    arms.push("_ => core::option::Option::None".to_string());
+    out.push_str(&format!(
+        "{hdr} {{ {fn_kw} from_repr(__disc: {repr_ty}) -> core::option::Option<Self> {{ match __disc {{ {} }} }} }}\n",
+        arms.join(", ")
+    ));
+}
+
+fn parse_strum_props(attrs: &[String]) -> Vec<(String, String)> {
+    let mut props = Vec::new();
+    for attr in attrs {
+        let Some(inner) = attr_paren_inner(attr, "strum") else {
+            continue;
+        };
+        for item in split_attr_items(inner) {
+            if let Some(pinner) = attr_paren_inner(item, "props") {
+                for kv in split_attr_items(pinner) {
+                    if let Some((k, v)) = parse_kv_str(kv) {
+                        props.push((k.to_string(), v));
+                    }
+                }
+            }
+        }
+    }
+    props
+}
+
+fn emit_strum_enum_property(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    let sc = parse_strum_container(container_attrs);
+    let sp = &sc.crate_path;
+    let hdr = build_impl_header(generics, &[], &format!("{sp}::EnumProperty"), &self_ty_str(name, generics), &[]);
+    let mut str_arms = Vec::new();
+    let mut int_arms = Vec::new();
+    let mut bool_arms = Vec::new();
+    for v in variants {
+        let pat = variant_ignore_pat(v);
+        let props = parse_strum_props(&v.attrs);
+        let mut s_inner = Vec::new();
+        let mut i_inner = Vec::new();
+        let mut b_inner = Vec::new();
+        for (k, val) in &props {
+            s_inner.push(format!(
+                "{} => core::option::Option::Some({})",
+                string_literal(k),
+                string_literal(val)
+            ));
+            if let Ok(n) = val.parse::<i64>() {
+                i_inner.push(format!("{} => core::option::Option::Some({n}i64)", string_literal(k)));
+            }
+            if val == "true" || val == "false" {
+                b_inner.push(format!("{} => core::option::Option::Some({val})", string_literal(k)));
+            }
+        }
+        if s_inner.is_empty() {
+            str_arms.push(format!("{pat} => core::option::Option::None"));
+        } else {
+            s_inner.push("_ => core::option::Option::None".to_string());
+            str_arms.push(format!("{pat} => match __prop {{ {} }}", s_inner.join(", ")));
+        }
+        if i_inner.is_empty() {
+            int_arms.push(format!("{pat} => core::option::Option::None"));
+        } else {
+            i_inner.push("_ => core::option::Option::None".to_string());
+            int_arms.push(format!("{pat} => match __prop {{ {} }}", i_inner.join(", ")));
+        }
+        if b_inner.is_empty() {
+            bool_arms.push(format!("{pat} => core::option::Option::None"));
+        } else {
+            b_inner.push("_ => core::option::Option::None".to_string());
+            bool_arms.push(format!("{pat} => match __prop {{ {} }}", b_inner.join(", ")));
+        }
+    }
+    let s_body = if str_arms.is_empty() {
+        "match *self {}".to_string()
+    } else {
+        format!("match self {{ {} }}", str_arms.join(", "))
+    };
+    let i_body = if int_arms.is_empty() {
+        "match *self {}".to_string()
+    } else {
+        format!("match self {{ {} }}", int_arms.join(", "))
+    };
+    let b_body = if bool_arms.is_empty() {
+        "match *self {}".to_string()
+    } else {
+        format!("match self {{ {} }}", bool_arms.join(", "))
+    };
+    out.push_str(&format!(
+        "{hdr} {{ fn get_str(&self, __prop: &str) -> core::option::Option<&'static str> {{ {s_body} }} fn get_int(&self, __prop: &str) -> core::option::Option<i64> {{ {i_body} }} fn get_bool(&self, __prop: &str) -> core::option::Option<bool> {{ {b_body} }} }}\n"
+    ));
+}
+
+fn emit_strum_enum_is(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    let target = self_ty_str(name, generics);
+    let hdr = build_inherent_impl_header(generics, &target, &[]);
+    let mut methods = String::new();
+    for v in variants {
+        let snake = RenameRule::SnakeCase.apply_to_variant(&v.name);
+        let pat = variant_ignore_pat(v);
+        methods.push_str(&format!(
+            "pub const fn is_{snake}(&self) -> bool {{ match self {{ {pat} => true, _ => false }} }} "
+        ));
+    }
+    if !methods.is_empty() {
+        out.push_str(&format!("{hdr} {{ {methods}}}\n"));
+    }
+}
+
+fn parse_crate_attr(attrs: &[String], attr_name: &str, default_crate: &str) -> String {
+    find_attr_kv(attrs, attr_name, "crate").unwrap_or_else(|| default_crate.to_string())
+}
+
+fn emit_bytemuck_marker(out: &mut String, trait_name: &str, name: &str, generics: &GenericSpec, container_attrs: &[String]) {
+    let bc = parse_crate_attr(container_attrs, "bytemuck", "bytemuck");
+    let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {bc}::{trait_name}")).collect();
+    let hdr = build_impl_header(generics, &[], &format!("{bc}::{trait_name}"), &self_ty_str(name, generics), &preds);
+    out.push_str(&format!("unsafe {hdr} {{}}\n"));
+}
+
+fn emit_bytemuck_transparent_wrapper(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    detail: &FieldsDetail,
+    container_attrs: &[String],
+) {
+    let bc = parse_crate_attr(container_attrs, "bytemuck", "bytemuck");
+    let explicit = container_attrs
+        .iter()
+        .find_map(|a| attr_paren_inner(a, "transparent").map(|s| s.trim().to_string()));
+    let inner_ty = explicit.or_else(|| {
+        let fs = detail_fields(detail);
+        if fs.len() == 1 {
+            Some(fs[0].ty.clone())
+        } else {
+            fs.iter()
+                .find(|f| !f.ty.contains("PhantomData") && f.ty.trim() != "()")
+                .map(|f| f.ty.clone())
+        }
+    });
+    let Some(inner) = inner_ty else {
+        return;
+    };
+    let hdr = build_impl_header(
+        generics,
+        &[],
+        &format!("{bc}::TransparentWrapper<{inner}>"),
+        &self_ty_str(name, generics),
+        &[],
+    );
+    out.push_str(&format!("unsafe {hdr} {{}}\n"));
+}
+
+fn emit_zerocopy_trait(
+    out: &mut String,
+    trait_name: &str,
+    name: &str,
+    generics: &GenericSpec,
+    container_attrs: &[String],
+    zc_try_emitted: &mut bool,
+    zc_zeros_emitted: &mut bool,
+) {
+    let zc = parse_crate_attr(container_attrs, "zerocopy", "zerocopy");
+    let target = self_ty_str(name, generics);
+    let emit_try = |out: &mut String| {
+        let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {zc}::TryFromBytes")).collect();
+        let hdr = build_impl_header(generics, &[], &format!("{zc}::TryFromBytes"), &target, &preds);
+        out.push_str(&format!(
+            "unsafe {hdr} {{ fn only_derive_is_allowed_to_implement_this_trait() where Self: core::marker::Sized {{}} fn is_safe<__A: {zc}::invariant::Alignment>(_candidate: {zc}::Maybe<'_, Self, __A>) -> bool {{ true }} }}\n"
+        ));
+    };
+    let emit_zeros = |out: &mut String| {
+        let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {zc}::FromZeros")).collect();
+        let hdr = build_impl_header(generics, &[], &format!("{zc}::FromZeros"), &target, &preds);
+        out.push_str(&format!(
+            "unsafe {hdr} {{ fn only_derive_is_allowed_to_implement_this_trait() where Self: core::marker::Sized {{}} }}\n"
+        ));
+    };
+    match trait_name {
+        "TryFromBytes" => {
+            if !*zc_try_emitted {
+                *zc_try_emitted = true;
+                emit_try(out);
+            }
+        }
+        "FromZeros" => {
+            if !*zc_try_emitted {
+                *zc_try_emitted = true;
+                emit_try(out);
+            }
+            if !*zc_zeros_emitted {
+                *zc_zeros_emitted = true;
+                emit_zeros(out);
+            }
+        }
+        "FromBytes" => {
+            if !*zc_try_emitted {
+                *zc_try_emitted = true;
+                emit_try(out);
+            }
+            if !*zc_zeros_emitted {
+                *zc_zeros_emitted = true;
+                emit_zeros(out);
+            }
+            let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {zc}::FromBytes")).collect();
+            let hdr = build_impl_header(generics, &[], &format!("{zc}::FromBytes"), &target, &preds);
+            out.push_str(&format!(
+                "unsafe {hdr} {{ fn only_derive_is_allowed_to_implement_this_trait() where Self: core::marker::Sized {{}} }}\n"
+            ));
+        }
+        "IntoBytes" | "AsBytes" | "Immutable" | "Unaligned" => {
+            let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {zc}::{trait_name}")).collect();
+            let hdr = build_impl_header(generics, &[], &format!("{zc}::{trait_name}"), &target, &preds);
+            out.push_str(&format!(
+                "unsafe {hdr} {{ fn only_derive_is_allowed_to_implement_this_trait() where Self: core::marker::Sized {{}} }}\n"
+            ));
+        }
+        "KnownLayout" => {
+            let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {zc}::KnownLayout")).collect();
+            let hdr = build_impl_header(generics, &[], &format!("{zc}::KnownLayout"), &target, &preds);
+            out.push_str(&format!(
+                "unsafe {hdr} {{ fn only_derive_is_allowed_to_implement_this_trait() where Self: core::marker::Sized {{}} type PointerMetadata = (); type MaybeUninit = core::mem::MaybeUninit<Self>; const LAYOUT: {zc}::DstLayout = {zc}::DstLayout::for_type::<Self>(); fn raw_from_ptr_len(__bytes: core::ptr::NonNull<u8>, _meta: ()) -> core::ptr::NonNull<Self> {{ __bytes.cast::<Self>() }} fn pointer_to_metadata(_ptr: *mut Self) -> () {{}} }}\n"
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn zeroize_bounds(generics: &GenericSpec, container_attrs: &[String], zc: &str) -> Vec<String> {
+    if let Some(custom) = find_attr_kv(container_attrs, "zeroize", "bound") {
+        let trimmed = custom.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        return vec![trimmed.to_string()];
+    }
+    generics.type_params.iter().map(|tp| format!("{tp}: {zc}::Zeroize")).collect()
+}
+
+fn emit_zeroize_struct(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    detail: &FieldsDetail,
+    container_attrs: &[String],
+    has_zeroize_on_drop: bool,
+) {
+    let zc = parse_crate_attr(container_attrs, "zeroize", "zeroize");
+    let target = self_ty_str(name, generics);
+    let preds = zeroize_bounds(generics, container_attrs, &zc);
+    let hdr = build_impl_header(generics, &[], &format!("{zc}::Zeroize"), &target, &preds);
+    let mut body = String::new();
+    for (i, f) in detail_fields(detail).iter().enumerate() {
+        if has_attr_flag(&f.attrs, "zeroize", "skip") {
+            continue;
+        }
+        let acc = field_access_expr(detail, i);
+        body.push_str(&format!("{zc}::Zeroize::zeroize(&mut self.{acc}); "));
+    }
+    out.push_str(&format!("{hdr} {{ fn zeroize(&mut self) {{ {body}}} }}\n"));
+    if has_attr_flag(container_attrs, "zeroize", "drop") && !has_zeroize_on_drop {
+        let dhdr = build_impl_header(generics, &[], "core::ops::Drop", &target, &preds);
+        out.push_str(&format!("{dhdr} {{ fn drop(&mut self) {{ {zc}::Zeroize::zeroize(self); }} }}\n"));
+    }
+}
+
+fn emit_zeroize_on_drop_struct(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    detail: &FieldsDetail,
+    container_attrs: &[String],
+    has_zeroize: bool,
+) {
+    let zc = parse_crate_attr(container_attrs, "zeroize", "zeroize");
+    let target = self_ty_str(name, generics);
+    let preds = zeroize_bounds(generics, container_attrs, &zc);
+    let mhdr = build_impl_header(generics, &[], &format!("{zc}::ZeroizeOnDrop"), &target, &preds);
+    out.push_str(&format!("{mhdr} {{}}\n"));
+    let dhdr = build_impl_header(generics, &[], "core::ops::Drop", &target, &preds);
+    if has_zeroize {
+        out.push_str(&format!("{dhdr} {{ fn drop(&mut self) {{ {zc}::Zeroize::zeroize(self); }} }}\n"));
+    } else {
+        let mut body = String::new();
+        for (i, f) in detail_fields(detail).iter().enumerate() {
+            if has_attr_flag(&f.attrs, "zeroize", "skip") {
+                continue;
+            }
+            let acc = field_access_expr(detail, i);
+            body.push_str(&format!("{zc}::Zeroize::zeroize(&mut self.{acc}); "));
+        }
+        out.push_str(&format!("{dhdr} {{ fn drop(&mut self) {{ {body}}} }}\n"));
+    }
+}
+
+fn emit_zeroize_enum_match_body(variants: &[VariantSpec], zc: &str) -> String {
+    if variants.is_empty() {
+        return "match *self {}".to_string();
+    }
+    let mut arms = Vec::new();
+    for v in variants {
+        if has_attr_flag(&v.attrs, "zeroize", "skip") {
+            arms.push(format!("{} => {{}}", variant_ignore_pat(v)));
+            continue;
+        }
+        match &v.detail {
+            FieldsDetail::Unit => arms.push(format!("Self::{} => {{}}", v.name)),
+            FieldsDetail::Tuple(fs) => {
+                let mut pats = Vec::new();
+                let mut stmts = String::new();
+                for (i, f) in fs.iter().enumerate() {
+                    if has_attr_flag(&f.attrs, "zeroize", "skip") {
+                        pats.push("_".to_string());
+                    } else {
+                        pats.push(format!("__f{i}"));
+                        stmts.push_str(&format!("{zc}::Zeroize::zeroize(__f{i}); "));
+                    }
+                }
+                arms.push(format!("Self::{}({}) => {{ {stmts}}}", v.name, pats.join(", ")));
+            }
+            FieldsDetail::Named(fs) => {
+                let mut pats = Vec::new();
+                let mut stmts = String::new();
+                for f in fs {
+                    let fnm = f.name.as_deref().unwrap_or("_");
+                    if has_attr_flag(&f.attrs, "zeroize", "skip") {
+                        pats.push(format!("{fnm}: _"));
+                    } else {
+                        let cf = clean_ident(fnm);
+                        pats.push(format!("{fnm}: __f_{cf}"));
+                        stmts.push_str(&format!("{zc}::Zeroize::zeroize(__f_{cf}); "));
+                    }
+                }
+                arms.push(format!("Self::{} {{ {} }} => {{ {stmts}}}", v.name, pats.join(", ")));
+            }
+        }
+    }
+    format!("match self {{ {} }}", arms.join(", "))
+}
+
+fn emit_zeroize_enum(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    variants: &[VariantSpec],
+    container_attrs: &[String],
+    has_zeroize_on_drop: bool,
+) {
+    let zc = parse_crate_attr(container_attrs, "zeroize", "zeroize");
+    let target = self_ty_str(name, generics);
+    let preds = zeroize_bounds(generics, container_attrs, &zc);
+    let hdr = build_impl_header(generics, &[], &format!("{zc}::Zeroize"), &target, &preds);
+    let body = emit_zeroize_enum_match_body(variants, &zc);
+    out.push_str(&format!("{hdr} {{ fn zeroize(&mut self) {{ {body} }} }}\n"));
+    if has_attr_flag(container_attrs, "zeroize", "drop") && !has_zeroize_on_drop {
+        let dhdr = build_impl_header(generics, &[], "core::ops::Drop", &target, &preds);
+        out.push_str(&format!("{dhdr} {{ fn drop(&mut self) {{ {zc}::Zeroize::zeroize(self); }} }}\n"));
+    }
+}
+
+fn emit_zeroize_on_drop_enum(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    variants: &[VariantSpec],
+    container_attrs: &[String],
+    has_zeroize: bool,
+) {
+    let zc = parse_crate_attr(container_attrs, "zeroize", "zeroize");
+    let target = self_ty_str(name, generics);
+    let preds = zeroize_bounds(generics, container_attrs, &zc);
+    let mhdr = build_impl_header(generics, &[], &format!("{zc}::ZeroizeOnDrop"), &target, &preds);
+    out.push_str(&format!("{mhdr} {{}}\n"));
+    let dhdr = build_impl_header(generics, &[], "core::ops::Drop", &target, &preds);
+    if has_zeroize {
+        out.push_str(&format!("{dhdr} {{ fn drop(&mut self) {{ {zc}::Zeroize::zeroize(self); }} }}\n"));
+    } else {
+        let body = emit_zeroize_enum_match_body(variants, &zc);
+        out.push_str(&format!("{dhdr} {{ fn drop(&mut self) {{ {body} }} }}\n"));
+    }
+}
+
+fn emit_rlp_max_encoded_len_struct(
+    out: &mut String,
+    name: &str,
+    generics: &GenericSpec,
+    detail: &FieldsDetail,
+    container_attrs: &[String],
+    is_wrapper: bool,
+) {
+    let opts = parse_rlp_opts(container_attrs);
+    let rc = &opts.crate_path;
+    let fs = detail_fields(detail);
+    let mut sum_expr = String::from("0usize");
+    for f in fs {
+        if rlp_field_skip(f) {
+            continue;
+        }
+        sum_expr.push_str(&format!(" + <{} as {rc}::MaxEncodedLenAssoc>::LEN", f.ty));
+    }
+    let len_expr = if is_wrapper {
+        format!("{{ {sum_expr} }}")
+    } else {
+        format!("{{ let __sz = {sum_expr}; __sz + {rc}::length_of_length(__sz) }}")
+    };
+    let preds: Vec<String> = generics
+        .type_params
+        .iter()
+        .map(|tp| format!("{tp}: {rc}::MaxEncodedLenAssoc"))
+        .collect();
+    let target = self_ty_str(name, generics);
+    let assoc_hdr = build_impl_header(generics, &[], &format!("{rc}::MaxEncodedLenAssoc"), &target, &preds);
+    out.push_str(&format!("unsafe {assoc_hdr} {{ const LEN: usize = {len_expr}; }}\n"));
+    if generics.type_params.is_empty() && generics.raw_params.iter().all(|p| p.trim_start().starts_with('\'')) {
+        let const_hdr = build_impl_header(generics, &[], &format!("{rc}::MaxEncodedLen<{len_expr}>"), &target, &preds);
+        out.push_str(&format!("unsafe {const_hdr} {{}}\n"));
+    }
+}
+
+fn emit_arbitrary_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let target = self_ty_str(name, generics);
+    let preds: Vec<String> = generics
+        .type_params
+        .iter()
+        .map(|tp| format!("{tp}: arbitrary::Arbitrary<'__arb>"))
+        .collect();
+    let hdr = build_impl_header(generics, &["'__arb"], "arbitrary::Arbitrary<'__arb>", &target, &preds);
+    let body = match detail {
+        FieldsDetail::Unit => "core::result::Result::Ok(Self)".to_string(),
+        FieldsDetail::Tuple(fs) => {
+            let parts: Vec<&str> = (0..fs.len()).map(|_| "arbitrary::Arbitrary::arbitrary(__u)?").collect();
+            format!("core::result::Result::Ok(Self({}))", parts.join(", "))
+        }
+        FieldsDetail::Named(fs) => {
+            let parts: Vec<String> = fs
+                .iter()
+                .map(|f| format!("{}: arbitrary::Arbitrary::arbitrary(__u)?", f.name.as_deref().unwrap_or("_")))
+                .collect();
+            format!("core::result::Result::Ok(Self {{ {} }})", parts.join(", "))
+        }
+    };
+    out.push_str(&format!(
+        "{hdr} {{ fn arbitrary(__u: &mut arbitrary::Unstructured<'__arb>) -> arbitrary::Result<Self> {{ {body} }} }}\n"
+    ));
+}
+
+fn emit_arbitrary_enum(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    if variants.is_empty() {
+        return;
+    }
+    let target = self_ty_str(name, generics);
+    let preds: Vec<String> = generics
+        .type_params
+        .iter()
+        .map(|tp| format!("{tp}: arbitrary::Arbitrary<'__arb>"))
+        .collect();
+    let hdr = build_impl_header(generics, &["'__arb"], "arbitrary::Arbitrary<'__arb>", &target, &preds);
+    let mut arms = Vec::new();
+    let last_idx = variants.len() - 1;
+    for (idx, v) in variants.iter().enumerate() {
+        let ctor = match &v.detail {
+            FieldsDetail::Unit => format!("Self::{}", v.name),
+            FieldsDetail::Tuple(fs) => {
+                let parts: Vec<&str> = (0..fs.len()).map(|_| "arbitrary::Arbitrary::arbitrary(__u)?").collect();
+                format!("Self::{}({})", v.name, parts.join(", "))
+            }
+            FieldsDetail::Named(fs) => {
+                let parts: Vec<String> = fs
+                    .iter()
+                    .map(|f| format!("{}: arbitrary::Arbitrary::arbitrary(__u)?", f.name.as_deref().unwrap_or("_")))
+                    .collect();
+                format!("Self::{} {{ {} }}", v.name, parts.join(", "))
+            }
+        };
+        let pat = if idx == last_idx { "_".to_string() } else { format!("{idx}usize") };
+        arms.push(format!("{pat} => core::result::Result::Ok({ctor})"));
+    }
+    out.push_str(&format!(
+        "{hdr} {{ fn arbitrary(__u: &mut arbitrary::Unstructured<'__arb>) -> arbitrary::Result<Self> {{ let __idx: usize = __u.int_in_range(0usize..={last_idx}usize)?; match __idx {{ {} }} }} }}\n",
+        arms.join(", ")
+    ));
+}
+
+fn emit_reth_compact_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail, container_attrs: &[String]) {
+    let cc = parse_crate_attr(container_attrs, "reth_codecs", "reth_codecs");
+    let target = self_ty_str(name, generics);
+    let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {cc}::Compact")).collect();
+    let hdr = build_impl_header(generics, &[], &format!("{cc}::Compact"), &target, &preds);
+    let mut to_body = String::from("let mut __len = 0usize; ");
+    let mut from_stmts = String::from("let mut __cur = __buf; ");
+    let mut inits = Vec::new();
+    for (i, f) in detail_fields(detail).iter().enumerate() {
+        let acc = field_access_expr(detail, i);
+        to_body.push_str(&format!("__len += {cc}::Compact::to_compact(&self.{acc}, __buf); "));
+        from_stmts.push_str(&format!(
+            "let (__f{i}, __rest) = <{} as {cc}::Compact>::from_compact(__cur, __cur.len()); __cur = __rest; ",
+            f.ty
+        ));
+        match detail {
+            FieldsDetail::Named(_) => inits.push(format!("{}: __f{i}", f.name.as_deref().unwrap_or("_"))),
+            FieldsDetail::Tuple(_) => inits.push(format!("__f{i}")),
+            FieldsDetail::Unit => {}
+        }
+    }
+    let ctor = match detail {
+        FieldsDetail::Unit => "Self".to_string(),
+        FieldsDetail::Tuple(_) => format!("Self({})", inits.join(", ")),
+        FieldsDetail::Named(_) => format!("Self {{ {} }}", inits.join(", ")),
+    };
+    out.push_str(&format!(
+        "{hdr} {{ fn to_compact<__B>(&self, __buf: &mut __B) -> usize where __B: bytes::BufMut + core::convert::AsMut<[u8]> {{ {to_body}__len }} fn from_compact(__buf: &[u8], _len: usize) -> (Self, &[u8]) {{ {from_stmts}({ctor}, __cur) }} }}\n"
+    ));
+}
+
+fn emit_reth_compact_enum(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec], container_attrs: &[String]) {
+    if variants.is_empty() {
+        return;
+    }
+    let cc = parse_crate_attr(container_attrs, "reth_codecs", "reth_codecs");
+    let target = self_ty_str(name, generics);
+    let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: {cc}::Compact")).collect();
+    let hdr = build_impl_header(generics, &[], &format!("{cc}::Compact"), &target, &preds);
+    let mut to_arms = Vec::new();
+    let mut from_arms = Vec::new();
+    for (idx, v) in variants.iter().enumerate() {
+        match &v.detail {
+            FieldsDetail::Unit => {
+                to_arms.push(format!("Self::{} => {{ bytes::BufMut::put_u8(__buf, {idx}u8); 1usize }}", v.name));
+                from_arms.push(format!("{idx}u8 => (Self::{}, __cur)", v.name));
+            }
+            FieldsDetail::Tuple(fs) => {
+                let ps: Vec<String> = (0..fs.len()).map(|i| format!("__f{i}")).collect();
+                let mut enc = format!("bytes::BufMut::put_u8(__buf, {idx}u8); let mut __n = 1usize; ");
+                let mut dec = String::new();
+                for (i, f) in fs.iter().enumerate() {
+                    enc.push_str(&format!("__n += {cc}::Compact::to_compact(__f{i}, __buf); "));
+                    dec.push_str(&format!(
+                        "let (__f{i}, __rest) = <{} as {cc}::Compact>::from_compact(__cur, __cur.len()); __cur = __rest; ",
+                        f.ty
+                    ));
+                }
+                to_arms.push(format!("Self::{}({}) => {{ {enc}__n }}", v.name, ps.join(", ")));
+                from_arms.push(format!("{idx}u8 => {{ {dec}(Self::{}({}), __cur) }}", v.name, ps.join(", ")));
+            }
+            FieldsDetail::Named(fs) => {
+                let ps: Vec<String> = fs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| format!("{}: __f{i}", f.name.as_deref().unwrap_or("_")))
+                    .collect();
+                let mut enc = format!("bytes::BufMut::put_u8(__buf, {idx}u8); let mut __n = 1usize; ");
+                let mut dec = String::new();
+                for (i, f) in fs.iter().enumerate() {
+                    enc.push_str(&format!("__n += {cc}::Compact::to_compact(__f{i}, __buf); "));
+                    dec.push_str(&format!(
+                        "let (__f{i}, __rest) = <{} as {cc}::Compact>::from_compact(__cur, __cur.len()); __cur = __rest; ",
+                        f.ty
+                    ));
+                }
+                to_arms.push(format!("Self::{} {{ {} }} => {{ {enc}__n }}", v.name, ps.join(", ")));
+                from_arms.push(format!("{idx}u8 => {{ {dec}(Self::{} {{ {} }}, __cur) }}", v.name, ps.join(", ")));
+            }
+        }
+    }
+    from_arms.push("_ => __nr_panic(\"invalid compact enum discriminant\")".to_string());
+    out.push_str(&format!(
+        "{hdr} {{ fn to_compact<__B>(&self, __buf: &mut __B) -> usize where __B: bytes::BufMut + core::convert::AsMut<[u8]> {{ match self {{ {} }} }} fn from_compact(__buf: &[u8], _len: usize) -> (Self, &[u8]) {{ let __tag = __buf[0]; let mut __cur = &__buf[1..]; match __tag {{ {} }} }} }}\n",
+        to_arms.join(", "),
+        from_arms.join(", ")
+    ));
+}
+
+fn emit_prost_enumeration(out: &mut String, name: &str, generics: &GenericSpec, variants: &[VariantSpec]) {
+    let target = self_ty_str(name, generics);
+    let ihdr = build_inherent_impl_header(generics, &target, &[]);
+    let mut valid_arms = Vec::new();
+    let mut str_arms = Vec::new();
+    let mut from_str_arms = Vec::new();
+    let mut to_i32_arms = Vec::new();
+    let mut from_i32_arms = Vec::new();
+    let mut next_disc: i128 = 0;
+    for v in variants {
+        let disc = v.discriminant.unwrap_or(next_disc);
+        next_disc = disc.wrapping_add(1);
+        let d32 = disc as i32;
+        let scream = RenameRule::ScreamingSnakeCase.apply_to_variant(&v.name);
+        valid_arms.push(format!("{d32}i32 => true"));
+        str_arms.push(format!("Self::{} => {}", v.name, string_literal(&scream)));
+        from_str_arms.push(format!(
+            "{} => core::option::Option::Some(Self::{})",
+            string_literal(&scream),
+            v.name
+        ));
+        to_i32_arms.push(format!("{name}::{} => {d32}i32", v.name));
+        from_i32_arms.push(format!("{d32}i32 => core::result::Result::Ok(Self::{})", v.name));
+    }
+    valid_arms.push("_ => false".to_string());
+    from_str_arms.push("_ => core::option::Option::None".to_string());
+    from_i32_arms.push("__v => core::result::Result::Err(prost::UnknownEnumValue(__v))".to_string());
+    out.push_str(&format!(
+        "{ihdr} {{ pub const fn is_valid(__value: i32) -> bool {{ match __value {{ {} }} }} pub const fn as_str_name(&self) -> &'static str {{ match self {{ {} }} }} pub fn from_str_name(__value: &str) -> core::option::Option<Self> {{ match __value {{ {} }} }} }}\n",
+        valid_arms.join(", "),
+        str_arms.join(", "),
+        from_str_arms.join(", ")
+    ));
+    let fhdr = build_impl_header(generics, &[], &format!("core::convert::From<{target}>"), "i32", &[]);
+    out.push_str(&format!(
+        "{fhdr} {{ fn from(__v: {target}) -> i32 {{ match __v {{ {} }} }} }}\n",
+        to_i32_arms.join(", ")
+    ));
+    let thdr = build_impl_header(generics, &[], "core::convert::TryFrom<i32>", &target, &[]);
+    out.push_str(&format!(
+        "{thdr} {{ type Error = prost::UnknownEnumValue; fn try_from(__v: i32) -> core::result::Result<Self, Self::Error> {{ match __v {{ {} }} }} }}\n",
+        from_i32_arms.join(", ")
+    ));
+}
+
+fn emit_prost_message_struct(out: &mut String, name: &str, generics: &GenericSpec, detail: &FieldsDetail) {
+    let target = self_ty_str(name, generics);
+    let hdr = build_impl_header(generics, &[], "prost::Message", &target, &[]);
+    let mut clear_body = String::new();
+    for (i, _) in detail_fields(detail).iter().enumerate() {
+        let acc = field_access_expr(detail, i);
+        clear_body.push_str(&format!("self.{acc} = core::default::Default::default(); "));
+    }
+    out.push_str(&format!(
+        "{hdr} {{ fn encode_raw(&self, _buf: &mut impl prost::bytes::BufMut) where Self: core::marker::Sized {{}} fn merge_field(&mut self, _tag: u32, _wire_type: prost::encoding::WireType, _buf: &mut impl prost::bytes::Buf, _ctx: prost::encoding::DecodeContext) -> core::result::Result<(), prost::DecodeError> where Self: core::marker::Sized {{ core::result::Result::Ok(()) }} fn encoded_len(&self) -> usize {{ 0usize }} fn clear(&mut self) {{ {clear_body}}} }}\n"
+    ));
+}
+
+fn emit_serde_with_serialize_display(out: &mut String, name: &str, generics: &GenericSpec) {
+    let target = self_ty_str(name, generics);
+    let preds: Vec<String> = generics.type_params.iter().map(|tp| format!("{tp}: core::fmt::Display")).collect();
+    let hdr = build_impl_header(generics, &[], "serde::Serialize", &target, &preds);
+    out.push_str(&format!(
+        "{hdr} {{ fn serialize<__S: serde::Serializer>(&self, __s: __S) -> core::result::Result<__S::Ok, __S::Error> {{ __s.collect_str(self) }} }}\n"
+    ));
+}
+
+fn emit_serde_with_deserialize_from_str(out: &mut String, name: &str, generics: &GenericSpec) {
+    let target = self_ty_str(name, generics);
+    let hdr = build_impl_header(generics, &["'de"], "serde::Deserialize<'de>", &target, &[]);
+    out.push_str(&format!(
+        "{hdr} {{ fn deserialize<__D: serde::Deserializer<'de>>(__d: __D) -> core::result::Result<Self, __D::Error> {{ let __s: alloc::string::String = serde::Deserialize::deserialize(__d)?; <Self as core::str::FromStr>::from_str(&__s).map_err(serde::de::Error::custom) }} }}\n"
     ));
 }

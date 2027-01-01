@@ -813,6 +813,14 @@ fn collect_edits(
                 && let Some(repl) = expand_bitflags(source, file, open + 1, close, cfg)
             {
                 edits.push((span_start, span_end, repl));
+            } else if name == "paste"
+                && let Some(repl) = expand_paste(source, file, open + 1, close, menv)
+            {
+                edits.push((span_start, span_end, repl));
+            } else if name == "sol"
+                && let Some(repl) = expand_sol_macro(source, file, open + 1, close)
+            {
+                edits.push((span_start, span_end, repl));
             }
             continue;
         }
@@ -823,6 +831,10 @@ fn collect_edits(
                 edits.push((span_start, span_end, repl));
             } else if name == "cfg_if"
                 && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg, false)
+            {
+                edits.push((span_start, span_end, repl));
+            } else if name == "paste"
+                && let Some(repl) = expand_paste(source, file, open + 1, close, menv)
             {
                 edits.push((span_start, span_end, repl));
             }
@@ -840,8 +852,10 @@ fn collect_edits(
             edits.push((span_start, span_end, repl));
             continue;
         }
+        let prefix = macro_path_prefix(source, file, lo, bang);
         let replacement = expand_one(
             name.as_str(),
+            prefix.as_str(),
             source,
             file,
             open + 1,
@@ -875,6 +889,27 @@ fn macro_name(source: &str, file: &File, lo: usize, bang: usize) -> String {
         }
     }
     last
+}
+
+fn macro_path_prefix(source: &str, file: &File, lo: usize, bang: usize) -> String {
+    let mut last_ident = None;
+    for (tok, kind) in file.tokens.kind.iter().enumerate().take(bang).skip(lo) {
+        if kind.is_ident_like() {
+            last_ident = Some(tok);
+        }
+    }
+    let Some(last) = last_ident else {
+        return String::new();
+    };
+    if last <= lo {
+        return String::new();
+    }
+    let start = file.tokens.start[lo] as usize;
+    let end = file.tokens.start[last] as usize;
+    if start >= end || end > source.len() {
+        return String::new();
+    }
+    source[start..end].chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 fn matching_close(kinds: &[T], open: usize, limit: usize) -> Option<usize> {
@@ -1106,6 +1141,7 @@ fn expand_thread_local_item(source: &str, file: &File, lo: usize, hi: usize, spa
 #[allow(clippy::too_many_arguments)]
 fn expand_one(
     name: &str,
+    prefix: &str,
     source: &str,
     file: &File,
     tok_start: usize,
@@ -1145,6 +1181,20 @@ fn expand_one(
         )),
         "thread_local" if is_stmt => expand_thread_local(source, file, tok_start, tok_end),
         "bitflags" if is_stmt => expand_bitflags(source, file, tok_start, tok_end, cfg),
+        "paste" => expand_paste(source, file, tok_start, tok_end, menv),
+        "sol" if is_stmt => expand_sol_macro(source, file, tok_start, tok_end),
+        "hex" => expand_alloy_hex(source, file, tok_start, tok_end),
+        "address" => expand_alloy_fixed_lit(prefix, "Address", Some(20), source, file, tok_start, tok_end),
+        "b64" => expand_alloy_fixed_lit(prefix, "B64", Some(8), source, file, tok_start, tok_end),
+        "b128" => expand_alloy_fixed_lit(prefix, "B128", Some(16), source, file, tok_start, tok_end),
+        "b160" => expand_alloy_fixed_lit(prefix, "B160", Some(20), source, file, tok_start, tok_end),
+        "b256" => expand_alloy_fixed_lit(prefix, "B256", Some(32), source, file, tok_start, tok_end),
+        "b512" => expand_alloy_fixed_lit(prefix, "B512", Some(64), source, file, tok_start, tok_end),
+        "bloom" => expand_alloy_fixed_lit(prefix, "Bloom", Some(256), source, file, tok_start, tok_end),
+        "fixed_bytes" => expand_alloy_fixed_lit(prefix, "FixedBytes", None, source, file, tok_start, tok_end),
+        "bytes" => expand_alloy_bytes(prefix, source, file, tok_start, tok_end),
+        "uint" => expand_ruint_uint(prefix, false, source, file, tok_start, tok_end),
+        "uint_with_path" => expand_ruint_uint(prefix, true, source, file, tok_start, tok_end),
         "include" => expand_include(source, file, tok_start, tok_end, path, menv),
         "json" => expand_json_macro(source, file, tok_start, tok_end),
         "vec" => {
@@ -4787,22 +4837,31 @@ fn default_host_cfg() -> &'static [(String, Option<String>)] {
 }
 
 fn is_passthrough_attr_path(path: &str) -> bool {
+    let clean = path.strip_prefix("::").unwrap_or(path);
     matches!(
-        path,
+        clean,
         "tracing::instrument"
             | "instrument"
-            | "bytemuck"
-            | "arbitrary"
             | "cfg_eval"
             | "pin_project"
+            | "pin_project::pin_project"
+            | "pin_project_lite"
             | "async_trait"
+            | "async_trait::async_trait"
             | "tokio::main"
             | "tokio::test"
+            | "serde_as"
+            | "serde_with::serde_as"
+            | "auto_impl"
+            | "auto_impl::auto_impl"
+            | "test_case"
+            | "test_case::test_case"
+            | "test_traced"
+            | "reth_concurrency::test"
             | "educe"
             | "derivative"
             | "schemars"
             | "utoipa"
-            | "prost"
             | "sqlx"
     )
 }
@@ -4831,7 +4890,10 @@ fn expand_attr_passthrough(source: &str, file: &File, alo: usize, ahi: usize, cf
     }
     let attr_path = slice_text(source, file, p_start, p_end).replace(' ', "");
     if attr_path == "cfg_attr" {
-        let cfg_list = cfg?;
+        let cfg_list = match cfg {
+            Some(c) => c,
+            None => default_host_cfg(),
+        };
         if p_end >= close_br || kinds[p_end] != T::OpenParen {
             return None;
         }
@@ -5007,4 +5069,912 @@ fn expand_cfg_select_item(
         }
     }
     Some(if wrap_braces { "{}".to_string() } else { String::new() })
+}
+
+fn paste_to_snake(s: &str) -> String {
+    let mut acc = String::with_capacity(s.len() + 4);
+    let mut prev = '_';
+    for ch in s.chars() {
+        if ch.is_uppercase() && prev != '_' {
+            acc.push('_');
+        }
+        acc.push(ch);
+        prev = ch;
+    }
+    acc.to_lowercase()
+}
+
+fn paste_to_camel(s: &str) -> String {
+    let mut acc = String::with_capacity(s.len());
+    let mut prev = '_';
+    for ch in s.chars() {
+        if ch != '_' {
+            if prev == '_' {
+                for chu in ch.to_uppercase() {
+                    acc.push(chu);
+                }
+            } else if prev.is_uppercase() {
+                for chl in ch.to_lowercase() {
+                    acc.push(chl);
+                }
+            } else {
+                acc.push(ch);
+            }
+        }
+        prev = ch;
+    }
+    acc
+}
+
+fn eval_paste_group(source: &str, file: &File, start: usize, end: usize, menv: &MacroEnv<'_>) -> Option<String> {
+    let kinds = &file.tokens.kind;
+    let mut evaluated: Vec<String> = Vec::new();
+    let mut is_lifetime = false;
+    let mut is_raw = false;
+    let mut i = start;
+    while i < end {
+        let k = kinds[i];
+        let raw_tok = slice_text(source, file, i, i + 1);
+        if k == T::Colon {
+            i += 1;
+            if i >= end || !kinds[i].is_ident_like() {
+                return None;
+            }
+            let modifier = slice_text(source, file, i, i + 1);
+            let last = evaluated.pop()?;
+            let transformed = match modifier {
+                "lower" => last.to_lowercase(),
+                "upper" => last.to_uppercase(),
+                "snake" => paste_to_snake(&last),
+                "screaming_snake" => paste_to_snake(&last).to_uppercase(),
+                "camel" => paste_to_camel(&last),
+                "lower_camel" => {
+                    let camel = paste_to_camel(&last);
+                    let mut chars = camel.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_lowercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                }
+                _ => return None,
+            };
+            evaluated.push(transformed);
+            i += 1;
+            continue;
+        }
+        if k == T::Lifetime || k == T::RawLifetime {
+            is_lifetime = true;
+            let body = raw_tok.trim_start_matches('\'').trim_start_matches("r#");
+            if !body.is_empty() {
+                evaluated.push(body.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if k == T::KwUnderscore {
+            evaluated.push("_".to_string());
+            i += 1;
+            continue;
+        }
+        if k.is_ident_like() {
+            if raw_tok == "env" && i + 2 < end && kinds[i + 1] == T::Bang && kinds[i + 2] == T::OpenParen {
+                let close = matching_close(kinds, i + 2, end)?;
+                let key = eval_str_expr(source, file, i + 3, close, "", menv)?;
+                let val = resolve_env_value(&key, menv)?;
+                evaluated.push(val.replace('-', "_"));
+                i = close + 1;
+                continue;
+            }
+            if evaluated.is_empty() && raw_tok.starts_with("r#") {
+                is_raw = true;
+            }
+            let clean = raw_tok.strip_prefix("r#").unwrap_or(raw_tok);
+            evaluated.push(clean.to_string());
+            i += 1;
+            continue;
+        }
+        if k == T::Int {
+            evaluated.push(raw_tok.to_string());
+            i += 1;
+            continue;
+        }
+        if matches!(k, T::Str | T::RawStr) {
+            let un = unescape(raw_tok)?;
+            evaluated.push(un);
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    let joined: String = evaluated.concat();
+    if joined.is_empty() {
+        return None;
+    }
+    if is_lifetime {
+        Some(format!("'{joined}"))
+    } else if is_raw {
+        Some(format!("r#{joined}"))
+    } else {
+        Some(joined)
+    }
+}
+
+fn expand_paste(source: &str, file: &File, start: usize, end: usize, menv: &MacroEnv<'_>) -> Option<String> {
+    if start >= end {
+        return Some(String::new());
+    }
+    let kinds = &file.tokens.kind;
+    let body_start = file.tokens.start[start] as usize;
+    let body_end = file.tokens.end[end - 1] as usize;
+    if body_start > body_end || body_end > source.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(body_end - body_start);
+    let mut cursor = body_start;
+    let mut i = start;
+    while i < end {
+        if kinds[i] == T::OpenBracket
+            && i + 1 < end
+            && kinds[i + 1] == T::Lt
+            && let Some(close) = matching_close(kinds, i, end)
+            && close >= i + 3
+            && kinds[close - 1] == T::Gt
+            && let Some(pasted) = eval_paste_group(source, file, i + 2, close - 1, menv)
+        {
+            let g_start = file.tokens.start[i] as usize;
+            let g_end = file.tokens.end[close] as usize;
+            if g_start >= cursor && g_end <= body_end {
+                out.push_str(&source[cursor..g_start]);
+                out.push_str(&pasted);
+                cursor = g_end;
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&source[cursor..body_end]);
+    Some(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_str_tokens(source: &str, file: &File, start: usize, end: usize) -> Option<Vec<u8>> {
+    let kinds = &file.tokens.kind;
+    let mut hex_digits: Vec<u8> = Vec::new();
+    let mut saw_str = false;
+    for (tok, &kind) in kinds.iter().enumerate().take(end).skip(start) {
+        if kind == T::Comma {
+            continue;
+        }
+        if !matches!(kind, T::Str | T::RawStr) {
+            return None;
+        }
+        saw_str = true;
+        let raw = slice_text(source, file, tok, tok + 1);
+        let un = unescape(raw)?;
+        let stripped = un
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| un.trim().strip_prefix("0X"))
+            .unwrap_or(un.trim());
+        for b in stripped.bytes() {
+            if b == b'_' || b.is_ascii_whitespace() {
+                continue;
+            }
+            hex_digits.push(decode_hex_nibble(b)?);
+        }
+    }
+    if !saw_str || hex_digits.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex_digits.len() / 2);
+    for pair in hex_digits.as_chunks::<2>().0 {
+        bytes.push((pair[0] << 4) | pair[1]);
+    }
+    Some(bytes)
+}
+
+fn format_byte_array(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return "[0u8; 0]".to_string();
+    }
+    let mut out = String::with_capacity(bytes.len() * 7 + 2);
+    out.push('[');
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("0x{b:02x}u8"));
+    }
+    out.push(']');
+    out
+}
+
+fn expand_alloy_hex(source: &str, file: &File, start: usize, end: usize) -> Option<String> {
+    if start >= end {
+        return Some("[0u8; 0]".to_string());
+    }
+    let bytes = decode_hex_str_tokens(source, file, start, end)?;
+    Some(format_byte_array(&bytes))
+}
+
+fn expand_alloy_fixed_lit(
+    prefix: &str,
+    ty_name: &str,
+    expected_len: Option<usize>,
+    source: &str,
+    file: &File,
+    start: usize,
+    end: usize,
+) -> Option<String> {
+    if start >= end {
+        return Some(format!("{prefix}{ty_name}::ZERO"));
+    }
+    let bytes = decode_hex_str_tokens(source, file, start, end)?;
+    if let Some(exp) = expected_len
+        && bytes.len() != exp
+    {
+        return None;
+    }
+    let arr = format_byte_array(&bytes);
+    if ty_name == "FixedBytes" {
+        Some(format!("{prefix}FixedBytes::<{}>::new({arr})", bytes.len()))
+    } else {
+        Some(format!("{prefix}{ty_name}::new({arr})"))
+    }
+}
+
+fn expand_alloy_bytes(prefix: &str, source: &str, file: &File, start: usize, end: usize) -> Option<String> {
+    if start >= end {
+        return Some(format!("{prefix}Bytes::new()"));
+    }
+    if let Some(bytes) = decode_hex_str_tokens(source, file, start, end) {
+        let arr = format_byte_array(&bytes);
+        return Some(format!("{prefix}Bytes::from_static(&{arr})"));
+    }
+    let inner = slice_text(source, file, start, end);
+    if inner.is_empty() {
+        return Some(format!("{prefix}Bytes::new()"));
+    }
+    Some(format!("{prefix}Bytes::from_static(&[{inner}])"))
+}
+
+fn parse_ruint_suffix(raw: &str) -> Option<(&'static str, usize, &str)> {
+    let idx = raw.rfind(['U', 'B'])?;
+    let (value, suffix) = raw.split_at(idx);
+    let (kind_ch, bits_str) = suffix.split_at(1);
+    let base_ty = match kind_ch {
+        "U" => "Uint",
+        "B" => "Bits",
+        _ => return None,
+    };
+    if bits_str.is_empty() || !bits_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bits: usize = bits_str.parse().ok()?;
+    if base_ty == "Bits" && (value.starts_with("0x") || value.starts_with("0X")) && !value.ends_with('_') {
+        return None;
+    }
+    let val_clean = value.trim_end_matches('_');
+    if val_clean.is_empty() {
+        return None;
+    }
+    Some((base_ty, bits, val_clean))
+}
+
+fn parse_ruint_digits(value: &str) -> Option<Vec<u64>> {
+    let (base, digits) = if let Some(rest) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        (16u128, rest)
+    } else if let Some(rest) = value.strip_prefix("0o").or_else(|| value.strip_prefix("0O")) {
+        (8u128, rest)
+    } else if let Some(rest) = value.strip_prefix("0b").or_else(|| value.strip_prefix("0B")) {
+        (2u128, rest)
+    } else {
+        (10u128, value)
+    };
+    let mut limbs: Vec<u64> = vec![0u64];
+    let mut saw_digit = false;
+    for ch in digits.chars() {
+        if ch == '_' {
+            continue;
+        }
+        let d = match ch {
+            '0'..='9' => (ch as u128) - ('0' as u128),
+            'a'..='f' => (ch as u128) - ('a' as u128) + 10,
+            'A'..='F' => (ch as u128) - ('A' as u128) + 10,
+            _ => return None,
+        };
+        if d >= base {
+            return None;
+        }
+        saw_digit = true;
+        let mut carry = d;
+        for limb in &mut limbs {
+            let prod = (*limb as u128) * base + carry;
+            *limb = prod as u64;
+            carry = prod >> 64;
+        }
+        if carry > 0 {
+            limbs.push(carry as u64);
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    Some(limbs)
+}
+
+fn pad_ruint_limbs(bits: usize, mut limbs: Vec<u64>) -> Option<Vec<u64>> {
+    let num_limbs = bits.div_ceil(64);
+    let mask = if bits == 0 {
+        0u64
+    } else {
+        let rem = bits % 64;
+        if rem == 0 { u64::MAX } else { (1u64 << rem) - 1 }
+    };
+    while limbs.len() > num_limbs && limbs.last() == Some(&0) {
+        limbs.pop();
+    }
+    while limbs.len() < num_limbs {
+        limbs.push(0);
+    }
+    if limbs.len() > num_limbs || (num_limbs > 0 && limbs.last().copied().unwrap_or(0) > mask) {
+        return None;
+    }
+    Some(limbs)
+}
+
+fn expand_ruint_uint(prefix: &str, with_path: bool, source: &str, file: &File, start: usize, end: usize) -> Option<String> {
+    if start >= end {
+        return None;
+    }
+    let kinds = &file.tokens.kind;
+    let (crate_prefix, body_tok_start) = if with_path {
+        if kinds[start] != T::OpenBracket {
+            return None;
+        }
+        let close = matching_close(kinds, start, end)?;
+        let p = slice_text(source, file, start + 1, close).replace(' ', "");
+        let cp = if p.is_empty() {
+            String::new()
+        } else if p.ends_with("::") {
+            p
+        } else {
+            format!("{p}::")
+        };
+        (cp, close + 1)
+    } else {
+        (prefix.to_string(), start)
+    };
+    if body_tok_start >= end {
+        return None;
+    }
+    let byte_start = file.tokens.start[body_tok_start] as usize;
+    let byte_end = file.tokens.end[end - 1] as usize;
+    if byte_start > byte_end || byte_end > source.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(byte_end - byte_start + 64);
+    let mut cursor = byte_start;
+    let mut transformed_any = false;
+    for tok in body_tok_start..end {
+        if kinds[tok] != T::Int {
+            continue;
+        }
+        let raw = slice_text(source, file, tok, tok + 1);
+        let Some((base_ty, bits, val_str)) = parse_ruint_suffix(raw) else {
+            continue;
+        };
+        let limbs = parse_ruint_digits(val_str)?;
+        let padded = pad_ruint_limbs(bits, limbs)?;
+        let num_limbs = bits.div_ceil(64);
+        let limbs_str: Vec<String> = padded.iter().map(|l| format!("0x{l:016x}_u64")).collect();
+        let repl = format!(
+            "{crate_prefix}{base_ty}::<{bits}, {num_limbs}>::from_limbs([{}])",
+            limbs_str.join(", ")
+        );
+        let t_start = file.tokens.start[tok] as usize;
+        let t_end = file.tokens.end[tok] as usize;
+        if t_start >= cursor && t_end <= byte_end {
+            out.push_str(&source[cursor..t_start]);
+            out.push_str(&repl);
+            cursor = t_end;
+            transformed_any = true;
+        }
+    }
+    if !transformed_any {
+        return None;
+    }
+    out.push_str(&source[cursor..byte_end]);
+    Some(out)
+}
+
+fn keccak256(data: &[u8]) -> [u8; 32] {
+    const RC: [u64; 24] = [
+        0x0000000000000001,
+        0x0000000000008082,
+        0x800000000000808a,
+        0x8000000080008000,
+        0x000000000000808b,
+        0x0000000080000001,
+        0x8000000080008081,
+        0x8000000000008009,
+        0x000000000000008a,
+        0x0000000000000088,
+        0x0000000080008009,
+        0x000000008000000a,
+        0x000000008000808b,
+        0x800000000000008b,
+        0x8000000000008089,
+        0x8000000000008003,
+        0x8000000000008002,
+        0x8000000000000080,
+        0x000000000000800a,
+        0x800000008000000a,
+        0x8000000080008081,
+        0x8000000000008080,
+        0x0000000080000001,
+        0x8000000080008008,
+    ];
+    const RHO: [u32; 24] = [
+        1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+    ];
+    const PI: [usize; 24] = [
+        10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+    ];
+    let mut state = [0u64; 25];
+    let rate = 136usize;
+    let mut padded = data.to_vec();
+    padded.push(0x01);
+    while !padded.len().is_multiple_of(rate) {
+        padded.push(0x00);
+    }
+    let last_idx = padded.len() - 1;
+    padded[last_idx] |= 0x80;
+    for chunk in padded.chunks_exact(rate) {
+        for (i, lane) in chunk.as_chunks::<8>().0.iter().enumerate() {
+            state[i] ^= u64::from_le_bytes(*lane);
+        }
+        for &rc in &RC {
+            let mut c = [0u64; 5];
+            for x in 0..5 {
+                c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+            }
+            for x in 0..5 {
+                let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+                for y in 0..5 {
+                    state[x + 5 * y] ^= d;
+                }
+            }
+            let mut t = state[1];
+            for i in 0..24 {
+                let j = PI[i];
+                let next = state[j];
+                state[j] = t.rotate_left(RHO[i]);
+                t = next;
+            }
+            for y in 0..5 {
+                let row = [state[5 * y], state[5 * y + 1], state[5 * y + 2], state[5 * y + 3], state[5 * y + 4]];
+                for x in 0..5 {
+                    state[5 * y + x] = row[x] ^ ((!row[(x + 1) % 5]) & row[(x + 2) % 5]);
+                }
+            }
+            state[0] ^= rc;
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, lane) in state[..4].iter().enumerate() {
+        let bs = lane.to_le_bytes();
+        out[i * 8..i * 8 + 8].copy_from_slice(&bs);
+    }
+    out
+}
+
+fn sol_canonical_ty(raw: &str) -> String {
+    let t = raw.trim();
+    if t == "uint" {
+        return "uint256".to_string();
+    }
+    if t == "int" {
+        return "int256".to_string();
+    }
+    if let Some(inner) = t.strip_suffix("[]") {
+        return format!("{}[]", sol_canonical_ty(inner));
+    }
+    if let Some(lb) = t.rfind('[')
+        && t.ends_with(']')
+    {
+        return format!("{}{}", sol_canonical_ty(&t[..lb]), &t[lb..]);
+    }
+    t.to_string()
+}
+
+fn sol_rust_ty(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(inner) = t.strip_suffix("[]") {
+        return format!("Vec<{}>", sol_rust_ty(inner));
+    }
+    if let Some(lb) = t.rfind('[')
+        && t.ends_with(']')
+    {
+        let elem = sol_rust_ty(&t[..lb]);
+        let len = t[lb + 1..t.len() - 1].trim();
+        return format!("[{elem}; {len}]");
+    }
+    match t {
+        "address" => "Address".to_string(),
+        "bool" => "bool".to_string(),
+        "string" => "String".to_string(),
+        "bytes" => "Bytes".to_string(),
+        "bytes32" => "B256".to_string(),
+        "uint" | "uint256" => "U256".to_string(),
+        "int" | "int256" => "I256".to_string(),
+        "uint8" => "u8".to_string(),
+        "uint16" => "u16".to_string(),
+        "uint32" => "u32".to_string(),
+        "uint64" => "u64".to_string(),
+        "uint128" => "u128".to_string(),
+        "int8" => "i8".to_string(),
+        "int16" => "i16".to_string(),
+        "int32" => "i32".to_string(),
+        "int64" => "i64".to_string(),
+        "int128" => "i128".to_string(),
+        _ => {
+            if let Some(n_str) = t.strip_prefix("bytes")
+                && let Ok(n) = n_str.parse::<usize>()
+                && (1..=32).contains(&n)
+            {
+                return format!("FixedBytes<{n}>");
+            }
+            if let Some(n_str) = t.strip_prefix("uint")
+                && let Ok(bits) = n_str.parse::<usize>()
+            {
+                return if bits <= 8 {
+                    "u8".to_string()
+                } else if bits <= 16 {
+                    "u16".to_string()
+                } else if bits <= 32 {
+                    "u32".to_string()
+                } else if bits <= 64 {
+                    "u64".to_string()
+                } else if bits <= 128 {
+                    "u128".to_string()
+                } else {
+                    "U256".to_string()
+                };
+            }
+            if let Some(n_str) = t.strip_prefix("int")
+                && let Ok(bits) = n_str.parse::<usize>()
+            {
+                return if bits <= 8 {
+                    "i8".to_string()
+                } else if bits <= 16 {
+                    "i16".to_string()
+                } else if bits <= 32 {
+                    "i32".to_string()
+                } else if bits <= 64 {
+                    "i64".to_string()
+                } else if bits <= 128 {
+                    "i128".to_string()
+                } else {
+                    "I256".to_string()
+                };
+            }
+            t.to_string()
+        }
+    }
+}
+
+struct SolParam {
+    canon_ty: String,
+    rust_ty: String,
+    name: String,
+}
+
+fn parse_sol_params(source: &str, file: &File, start: usize, end: usize) -> Vec<SolParam> {
+    let kinds = &file.tokens.kind;
+    let parts = split_top_level(kinds, start, end, T::Comma);
+    let mut out = Vec::new();
+    for (idx, &(a, b)) in parts.iter().enumerate() {
+        let mut toks: Vec<String> = Vec::new();
+        let mut cur = a;
+        while cur < b {
+            if kinds[cur] == T::OpenBracket
+                && let Some(c) = matching_close(kinds, cur, b)
+            {
+                let bracket_txt = slice_text(source, file, cur, c + 1).replace(' ', "");
+                if let Some(last) = toks.last_mut() {
+                    last.push_str(&bracket_txt);
+                }
+                cur = c + 1;
+                continue;
+            }
+            let s = slice_text(source, file, cur, cur + 1);
+            if !matches!(s, "memory" | "calldata" | "storage" | "indexed" | "payable") {
+                toks.push(s.to_string());
+            }
+            cur += 1;
+        }
+        if toks.is_empty() {
+            continue;
+        }
+        let (ty_raw, name) = if toks.len() == 1 {
+            (toks[0].clone(), format!("_{idx}"))
+        } else {
+            let nm = toks.pop().unwrap_or_else(|| format!("_{idx}"));
+            (toks.join(""), nm)
+        };
+        out.push(SolParam {
+            canon_ty: sol_canonical_ty(&ty_raw),
+            rust_ty: sol_rust_ty(&ty_raw),
+            name,
+        });
+    }
+    out
+}
+
+fn emit_sol_struct_def(out: &mut String, struct_name: &str, params: &[SolParam]) {
+    out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
+    if params.is_empty() {
+        out.push_str(&format!("pub struct {struct_name} {{}}\n"));
+        return;
+    }
+    out.push_str(&format!("pub struct {struct_name} {{\n"));
+    for p in params {
+        out.push_str(&format!("    pub {}: {},\n", p.name, p.rust_ty));
+    }
+    out.push_str("}\n");
+}
+
+struct SolCollected {
+    calls: Vec<String>,
+    errors: Vec<String>,
+    events: Vec<String>,
+}
+
+fn emit_sol_items(source: &str, file: &File, start: usize, end: usize, out: &mut String, col: &mut SolCollected) -> bool {
+    let kinds = &file.tokens.kind;
+    let mut i = start;
+    let mut emitted_any = false;
+    while i < end {
+        if kinds[i] == T::Pound {
+            let is_inner = i + 1 < end && kinds[i + 1] == T::Bang;
+            let open_br = if is_inner { i + 2 } else { i + 1 };
+            if open_br < end
+                && kinds[open_br] == T::OpenBracket
+                && let Some(c) = matching_close(kinds, open_br, end)
+            {
+                i = c + 1;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if kinds[i] == T::Semi {
+            i += 1;
+            continue;
+        }
+        let kw = slice_text(source, file, i, i + 1);
+        match kw {
+            "error" => {
+                if i + 2 >= end || !kinds[i + 1].is_ident_like() || kinds[i + 2] != T::OpenParen {
+                    return false;
+                }
+                let name = slice_text(source, file, i + 1, i + 2).to_string();
+                let Some(close) = matching_close(kinds, i + 2, end) else {
+                    return false;
+                };
+                let params = parse_sol_params(source, file, i + 3, close);
+                let sig_args: Vec<&str> = params.iter().map(|p| p.canon_ty.as_str()).collect();
+                let sig = format!("{name}({})", sig_args.join(","));
+                let hash = keccak256(sig.as_bytes());
+                emit_sol_struct_def(out, &name, &params);
+                out.push_str(&format!(
+                    "impl {name} {{ pub const SIGNATURE: &'static str = {}; pub const SELECTOR: [u8; 4] = [0x{:02x}u8, 0x{:02x}u8, 0x{:02x}u8, 0x{:02x}u8]; }}\n",
+                    string_literal(&sig),
+                    hash[0],
+                    hash[1],
+                    hash[2],
+                    hash[3]
+                ));
+                col.errors.push(name);
+                emitted_any = true;
+                i = close + 1;
+                if i < end && kinds[i] == T::Semi {
+                    i += 1;
+                }
+            }
+            "event" => {
+                if i + 2 >= end || !kinds[i + 1].is_ident_like() || kinds[i + 2] != T::OpenParen {
+                    return false;
+                }
+                let name = slice_text(source, file, i + 1, i + 2).to_string();
+                let Some(close) = matching_close(kinds, i + 2, end) else {
+                    return false;
+                };
+                let params = parse_sol_params(source, file, i + 3, close);
+                let sig_args: Vec<&str> = params.iter().map(|p| p.canon_ty.as_str()).collect();
+                let sig = format!("{name}({})", sig_args.join(","));
+                let hash = keccak256(sig.as_bytes());
+                emit_sol_struct_def(out, &name, &params);
+                out.push_str(&format!(
+                    "impl {name} {{ pub const SIGNATURE: &'static str = {}; pub const SIGNATURE_HASH: [u8; 32] = {}; }}\n",
+                    string_literal(&sig),
+                    format_byte_array(&hash)
+                ));
+                col.events.push(name);
+                emitted_any = true;
+                i = close + 1;
+                while i < end && kinds[i] != T::Semi {
+                    i += 1;
+                }
+                if i < end && kinds[i] == T::Semi {
+                    i += 1;
+                }
+            }
+            "struct" => {
+                if i + 2 >= end || !kinds[i + 1].is_ident_like() || kinds[i + 2] != T::OpenBrace {
+                    return false;
+                }
+                let name = slice_text(source, file, i + 1, i + 2).to_string();
+                let Some(close) = matching_close(kinds, i + 2, end) else {
+                    return false;
+                };
+                let field_spans = split_top_level(kinds, i + 3, close, T::Semi);
+                let mut params = Vec::new();
+                for &(fa, fb) in &field_spans {
+                    let parsed = parse_sol_params(source, file, fa, fb);
+                    params.extend(parsed);
+                }
+                emit_sol_struct_def(out, &name, &params);
+                emitted_any = true;
+                i = close + 1;
+            }
+            "enum" => {
+                if i + 2 >= end || !kinds[i + 1].is_ident_like() || kinds[i + 2] != T::OpenBrace {
+                    return false;
+                }
+                let name = slice_text(source, file, i + 1, i + 2).to_string();
+                let Some(close) = matching_close(kinds, i + 2, end) else {
+                    return false;
+                };
+                let vars = split_top_level(kinds, i + 3, close, T::Comma);
+                out.push_str("#[repr(u8)]\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n");
+                out.push_str(&format!("pub enum {name} {{\n"));
+                for (vidx, &(va, vb)) in vars.iter().enumerate() {
+                    let vname = slice_text(source, file, va, vb);
+                    if !vname.is_empty() {
+                        out.push_str(&format!("    {vname} = {vidx},\n"));
+                    }
+                }
+                out.push_str("}\n");
+                emitted_any = true;
+                i = close + 1;
+            }
+            "function" => {
+                if i + 2 >= end || !kinds[i + 1].is_ident_like() || kinds[i + 2] != T::OpenParen {
+                    return false;
+                }
+                let fn_name = slice_text(source, file, i + 1, i + 2).to_string();
+                let Some(close) = matching_close(kinds, i + 2, end) else {
+                    return false;
+                };
+                let params = parse_sol_params(source, file, i + 3, close);
+                let sig_args: Vec<&str> = params.iter().map(|p| p.canon_ty.as_str()).collect();
+                let sig = format!("{fn_name}({})", sig_args.join(","));
+                let hash = keccak256(sig.as_bytes());
+                let call_ty = format!("{fn_name}Call");
+                let ret_ty = format!("{fn_name}Return");
+                emit_sol_struct_def(out, &call_ty, &params);
+                out.push_str(&format!(
+                    "impl {call_ty} {{ pub const SIGNATURE: &'static str = {}; pub const SELECTOR: [u8; 4] = [0x{:02x}u8, 0x{:02x}u8, 0x{:02x}u8, 0x{:02x}u8]; }}\n",
+                    string_literal(&sig),
+                    hash[0],
+                    hash[1],
+                    hash[2],
+                    hash[3]
+                ));
+                let mut ret_params = Vec::new();
+                i = close + 1;
+                while i < end && kinds[i] != T::Semi && kinds[i] != T::OpenBrace {
+                    if slice_text(source, file, i, i + 1) == "returns"
+                        && i + 1 < end
+                        && kinds[i + 1] == T::OpenParen
+                        && let Some(rc) = matching_close(kinds, i + 1, end)
+                    {
+                        ret_params = parse_sol_params(source, file, i + 2, rc);
+                        i = rc + 1;
+                        continue;
+                    }
+                    i += 1;
+                }
+                emit_sol_struct_def(out, &ret_ty, &ret_params);
+                col.calls.push(fn_name);
+                emitted_any = true;
+                if i < end && kinds[i] == T::OpenBrace {
+                    if let Some(bc) = matching_close(kinds, i, end) {
+                        i = bc + 1;
+                    }
+                } else if i < end && kinds[i] == T::Semi {
+                    i += 1;
+                }
+            }
+            "interface" | "contract" | "library" => {
+                if i + 2 >= end || !kinds[i + 1].is_ident_like() {
+                    return false;
+                }
+                let mod_name = slice_text(source, file, i + 1, i + 2).to_string();
+                let mut brace = i + 2;
+                while brace < end && kinds[brace] != T::OpenBrace {
+                    brace += 1;
+                }
+                if brace >= end {
+                    return false;
+                }
+                let Some(close) = matching_close(kinds, brace, end) else {
+                    return false;
+                };
+                let mut inner_out = String::new();
+                let mut sub = SolCollected {
+                    calls: Vec::new(),
+                    errors: Vec::new(),
+                    events: Vec::new(),
+                };
+                emit_sol_items(source, file, brace + 1, close, &mut inner_out, &mut sub);
+                out.push_str(&format!(
+                    "#[allow(non_snake_case, non_camel_case_types, dead_code, unused_imports)]\npub mod {mod_name} {{\nuse super::*;\n{inner_out}"
+                ));
+                if !sub.calls.is_empty() {
+                    out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
+                    out.push_str(&format!("pub enum {mod_name}Calls {{\n"));
+                    for c in &sub.calls {
+                        out.push_str(&format!("    {c}({c}Call),\n"));
+                    }
+                    out.push_str("}\n");
+                }
+                if !sub.errors.is_empty() {
+                    out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
+                    out.push_str(&format!("pub enum {mod_name}Errors {{\n"));
+                    for e in &sub.errors {
+                        out.push_str(&format!("    {e}({e}),\n"));
+                    }
+                    out.push_str("}\n");
+                }
+                if !sub.events.is_empty() {
+                    out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
+                    out.push_str(&format!("pub enum {mod_name}Events {{\n"));
+                    for ev in &sub.events {
+                        out.push_str(&format!("    {ev}({ev}),\n"));
+                    }
+                    out.push_str("}\n");
+                }
+                out.push_str("}\n");
+                emitted_any = true;
+                i = close + 1;
+            }
+            _ => return false,
+        }
+    }
+    emitted_any
+}
+
+fn expand_sol_macro(source: &str, file: &File, start: usize, end: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut col = SolCollected {
+        calls: Vec::new(),
+        errors: Vec::new(),
+        events: Vec::new(),
+    };
+    if !emit_sol_items(source, file, start, end, &mut out, &mut col) {
+        return None;
+    }
+    Some(out)
 }

@@ -10969,6 +10969,17 @@ impl<'a> Lower<'a> {
                         cur_val = V::Pair(ptr, len);
                         cur_ty = self.world.tys.reference(Tys::STR, false);
                         cur_inner = Tys::STR;
+                    } else if matches!(trait_path, "core::fmt::Display" | "core::fmt::Debug")
+                        && self.world.tys.kind(cur_inner) == K::Adt
+                        && self.world.lang_def("owned_box") == Some(self.world.tys.a(cur_inner))
+                        && let Some(&target) = self.world.tys.args_of(cur_inner).first()
+                        && matches!(self.lay(cur_inner)?.repr, Repr::Scalar(_))
+                    {
+                        let p = self.scalar(cur_val, cur_ty)?;
+                        let inner_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), p, 0);
+                        cur_val = V::Scalar(inner_ptr);
+                        cur_ty = self.world.tys.reference(target, false);
+                        cur_inner = target;
                     } else if trait_path == "core::fmt::Display"
                         && self.world.tys.kind(cur_inner) == K::Adt
                         && self.world.path_small(self.world.tys.a(cur_inner)) == "std::sync::poison::mutex::MutexGuard"
@@ -11405,6 +11416,14 @@ impl<'a> Lower<'a> {
                             continue;
                         }
                     }
+                }
+                if let Some(tid) = self.try_lower_io_vtable_thunk(trait_def, *method_def, concrete_ty, &margs, node)? {
+                    relocs.push(Reloc {
+                        offset: ((3 + slot) * 8) as u32,
+                        target: SymbolRef::Func(tid),
+                        addend: 0,
+                    });
+                    continue;
                 }
                 if self.world.tys.kind(concrete_ty) == K::Adt
                     && self.world.path_small(self.world.tys.a(concrete_ty)) == "alloc::io::buffered::bufwriter::BufWriter"

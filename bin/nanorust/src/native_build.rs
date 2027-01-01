@@ -246,6 +246,10 @@ struct CompiledUnit {
     bodies: usize,
     lowered: usize,
     elapsed_ms: u128,
+    parse_ms: u64,
+    front_ms: u64,
+    codegen_ms: u64,
+    bytes_out: u64,
 }
 
 struct NodeError {
@@ -861,6 +865,9 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
     if !opts.lib_only && opts.action != NativeAction::Test {
         for &pkg_idx in &selected_roots {
             let pkg = &packages[pkg_idx];
+            if pkg.is_proc_macro {
+                continue;
+            }
             for bin in &pkg.bin_targets {
                 if !opts.bins.is_empty() && !opts.bins.iter().any(|b| b == &bin.name) {
                     continue;
@@ -960,7 +967,15 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         )?;
     }
 
-    let heights = compute_node_heights(&nodes);
+    let trace_file = nanorust::trace::trace_file_from_env();
+    let crate_times_path = config.home.join("crate_times.json");
+    let mut crate_times = nanorust::trace::CrateTimeHistory::load(&crate_times_path);
+    let dag_deps: Vec<Vec<usize>> = nodes.iter().map(|n| n.deps.clone()).collect();
+    let self_est_ms: Vec<u64> = nodes
+        .iter()
+        .map(|n| crate_times.estimate_ms(&n.crate_name, nanorust::trace::estimate_crate_source_bytes(&n.root)))
+        .collect();
+    let lpt_priorities = nanorust::trace::compute_lpt_priorities(&dag_deps, &self_est_ms);
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut remaining_deps: Vec<usize> = vec![0; nodes.len()];
     let needed_nodes: Option<Vec<bool>> = if opts.action == NativeAction::Test {
@@ -1011,7 +1026,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             initial_ready.push(nid);
         }
     }
-    sort_ready_queue(&mut initial_ready, &heights);
+    nanorust::trace::sort_ready_queue_lpt(&mut initial_ready, &lpt_priorities);
     if total_pending > 0 {
         struct SchedState {
             ready: Vec<usize>,
@@ -1084,6 +1099,10 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                                     bodies: 0,
                                     lowered: 0,
                                     elapsed_ms: 0,
+                                    parse_ms: 0,
+                                    front_ms: 0,
+                                    codegen_ms: 0,
+                                    bytes_out: 0,
                                 });
                             }
                             struct PanicWake<'a> {
@@ -1114,6 +1133,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                                 crate_name: &nodes[nid].crate_name,
                                 armed: true,
                             };
+                            let unit_start_ms = trace_file.as_ref().map_or(0, |_| nanorust::trace::unix_now_ms());
                             let outcome = compile_unit(
                                 &nodes[nid],
                                 &nodes,
@@ -1128,6 +1148,27 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                             );
                             guard.armed = false;
                             busy_crates.fetch_sub(1, Ordering::Relaxed);
+                            if let (Some(tf), Ok(unit)) = (&trace_file, &outcome) {
+                                let kind = if nodes[nid].kind == TargetKind::Bin { "bin" } else { "lib" };
+                                let _ = nanorust::trace::append_trace_event(
+                                    tf,
+                                    &nanorust::trace::TraceEvent {
+                                        crate_name: nodes[nid].crate_name.clone(),
+                                        kind: kind.to_string(),
+                                        start_ms: unit_start_ms,
+                                        wall_ms: unit.elapsed_ms as u64,
+                                        cache_hit: unit.cached,
+                                        build_script_ms: 0,
+                                        parse_ms: unit.parse_ms,
+                                        front_ms: unit.front_ms,
+                                        codegen_ms: unit.codegen_ms,
+                                        link_ms: 0,
+                                        bytes_out: unit.bytes_out,
+                                        priority_ms: lpt_priorities[nid].critical_path_ms,
+                                        pid: std::process::id(),
+                                    },
+                                );
+                            }
                             let mut st = shared.0.lock().unwrap();
                             match outcome {
                                 Ok(unit) => {
@@ -1151,7 +1192,7 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                                         }
                                     }
                                     if pushed {
-                                        sort_ready_queue(&mut st.ready, &heights);
+                                        nanorust::trace::sort_ready_queue_lpt(&mut st.ready, &lpt_priorities);
                                     }
                                     shared.1.notify_all();
                                 }
@@ -1175,12 +1216,18 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
     }
     let mut cached_count = 0usize;
     let mut compiled_count = 0usize;
-    for unit in compiled.iter().flatten() {
-        if unit.cached {
-            cached_count += 1;
-        } else {
-            compiled_count += 1;
+    for (nid, slot) in compiled.iter().enumerate() {
+        if let Some(unit) = slot {
+            if unit.cached {
+                cached_count += 1;
+            } else {
+                compiled_count += 1;
+                crate_times.record(&nodes[nid].crate_name, unit.elapsed_ms as u64, 1.0);
+            }
         }
+    }
+    if compiled_count > 0 {
+        crate_times.save_atomic(&crate_times_path);
     }
 
     if opts.action == NativeAction::Test {
@@ -1264,6 +1311,8 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                 extra_search.extend(nodes[dep_id].link_search.iter().cloned());
             }
             let out_bin = profile_dir.join(bin_name);
+            let link_start_ms = trace_file.as_ref().map_or(0, |_| nanorust::trace::unix_now_ms());
+            let link_clock = Instant::now();
             let did_link = link_native_executable(
                 &unit.obj_path,
                 &dep_objs,
@@ -1275,6 +1324,28 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
                 &out_bin,
                 &cache_dir,
             )?;
+            if let Some(tf) = &trace_file {
+                let link_ms = link_clock.elapsed().as_millis() as u64;
+                let bin_bytes = fs::metadata(&out_bin).map_or(0, |m| m.len());
+                let _ = nanorust::trace::append_trace_event(
+                    tf,
+                    &nanorust::trace::TraceEvent {
+                        crate_name: bin_name.clone(),
+                        kind: "link".to_string(),
+                        start_ms: link_start_ms,
+                        wall_ms: link_ms,
+                        cache_hit: !did_link,
+                        build_script_ms: 0,
+                        parse_ms: 0,
+                        front_ms: 0,
+                        codegen_ms: 0,
+                        link_ms,
+                        bytes_out: bin_bytes,
+                        priority_ms: lpt_priorities[*nid].critical_path_ms,
+                        pid: std::process::id(),
+                    },
+                );
+            }
             if did_link {
                 linked_count += 1;
             }
@@ -1582,6 +1653,7 @@ fn compile_unit(
 
     if node.kind == TargetKind::Bin {
         if obj_path.is_file() || store.is_some_and(|st| st.restore_native_entry(&key, &obj_path, None, None)) {
+            let bytes_out = fs::metadata(&obj_path).map_or(0, |m| m.len());
             return Ok(CompiledUnit {
                 macro_exports,
                 nrx: &[],
@@ -1593,15 +1665,21 @@ fn compile_unit(
                 bodies: 0,
                 lowered: 0,
                 elapsed_ms: started.elapsed().as_millis(),
+                parse_ms: 0,
+                front_ms: 0,
+                codegen_ms: 0,
+                bytes_out,
             });
         }
     } else {
         let local_ready = nrx_path.is_file() && obj_path.is_file() && rlib_path.is_file();
         let ready = local_ready || store.is_some_and(|st| st.restore_native_entry(&key, &obj_path, Some(&nrx_path), Some(&rlib_path)));
         if ready && let Ok(nrx_vec) = fs::read(&nrx_path) {
+            let nrx_len = nrx_vec.len() as u64;
             let nrx_hash = hash_bytes(&nrx_vec);
             let leaked: &'static [u8] = Box::leak(nrx_vec.into_boxed_slice());
             if let Ok(parsed) = SharedDepRecord::from_bytes(leaked, false) {
+                let bytes_out = nrx_len + fs::metadata(&obj_path).map_or(0, |m| m.len()) + fs::metadata(&rlib_path).map_or(0, |m| m.len());
                 return Ok(CompiledUnit {
                     macro_exports,
                     nrx: leaked,
@@ -1613,11 +1691,16 @@ fn compile_unit(
                     bodies: 0,
                     lowered: 0,
                     elapsed_ms: started.elapsed().as_millis(),
+                    parse_ms: 0,
+                    front_ms: 0,
+                    codegen_ms: 0,
+                    bytes_out,
                 });
             }
         }
     }
 
+    let parse_started = Instant::now();
     let disk_read = |p: &str| fs::read(p).ok();
     let menv = MacroEnv {
         env: Some(&env_vars),
@@ -1795,6 +1878,8 @@ fn compile_unit(
     };
     let lazy_opt = (node.kind == TargetKind::Bin).then_some(&bin_lazy);
 
+    let parse_ms = parse_started.elapsed().as_millis() as u64;
+    let front_started = Instant::now();
     let shadows_sysroot = extra_deps.iter().any(|dep| base_deps.krates.contains(&dep.krate));
     let (mut built, _) = if node.dep_aliases.is_empty() && !shadows_sysroot {
         build_crate_with_shared_deps_timed_lazy(
@@ -1837,8 +1922,11 @@ fn compile_unit(
     apply_host_target_features(&mut built.module);
     guard_fast_tier_brif_pending(&mut built.module);
 
+    let front_ms = front_started.elapsed().as_millis() as u64;
+    let codegen_started = Instant::now();
     let obj_bytes = nanorust_front::patch::compile_host_object_with_helpers(&built.module, true, &built.precompiled)
         .map_err(|err| fail(format!("codegen failed: {err}")))?;
+    let codegen_ms = codegen_started.elapsed().as_millis() as u64;
     write_atomic(&obj_path, &obj_bytes, 0o644).map_err(fail)?;
     if node.kind == TargetKind::Bin {
         if let Some(st) = store {
@@ -1855,11 +1943,16 @@ fn compile_unit(
             bodies: built.bodies,
             lowered: built.lowered,
             elapsed_ms: started.elapsed().as_millis(),
+            parse_ms,
+            front_ms,
+            codegen_ms,
+            bytes_out: obj_bytes.len() as u64,
         });
     }
     let rlib_bytes = build_gnu_archive(&node.crate_name, &obj_bytes);
     let mut nrx_bytes = Vec::new();
     emit_native_nrx_into(&node.crate_name, &node.root, &mut built, &macro_imports, &mut nrx_bytes);
+    let bytes_out = (obj_bytes.len() + rlib_bytes.len() + nrx_bytes.len()) as u64;
 
     write_atomic(&rlib_path, &rlib_bytes, 0o644).map_err(fail)?;
     write_atomic(&nrx_path, &nrx_bytes, 0o644).map_err(fail)?;
@@ -1882,6 +1975,10 @@ fn compile_unit(
         bodies: built.bodies,
         lowered: built.lowered,
         elapsed_ms: started.elapsed().as_millis(),
+        parse_ms,
+        front_ms,
+        codegen_ms,
+        bytes_out,
     })
 }
 
@@ -1966,6 +2063,9 @@ fn ensure_pkg_build_script(
     let mut dep_meta_env: BTreeMap<String, String> = BTreeMap::new();
     let direct_edges = resolved_edges[pkg_idx].clone();
     for (_, dep_pkg_idx) in &direct_edges {
+        if packages[*dep_pkg_idx].is_proc_macro {
+            continue;
+        }
         if let Some(links) = packages[*dep_pkg_idx].links.clone() {
             if packages[*dep_pkg_idx].build_script.is_some() && !pkg_build_results.contains_key(dep_pkg_idx) {
                 ensure_pkg_build_script(
@@ -2203,12 +2303,25 @@ fn run_native_build_script(
         kh.field("macro_edition", format!("{edition:?}").as_bytes());
         kh.field("macro_exports", source.as_bytes());
     }
-    let key = &kh.finish().hex()[..20];
+    kh.field("host", host_triple().as_bytes());
+    for (k, v) in default_host_cfg() {
+        kh.field("cfg_k", k.as_bytes());
+        kh.field("cfg_v", v.as_deref().unwrap_or("").as_bytes());
+    }
+    for (rel, digest) in nanorust::build_cache::collect_sibling_rs_digests(bs_path) {
+        kh.field("bs_mod_path", rel.as_bytes());
+        kh.field("bs_mod_digest", digest.as_bytes());
+    }
+    let full_key = kh.finish().hex();
+    let key = &full_key[..20];
     let pkg_build_dir = build_dir.join(format!("{}-{key}", pkg.name));
     let out_dir = pkg_build_dir.join("out");
     let stamp_path = pkg_build_dir.join("stdout.txt");
     let watch_path = pkg_build_dir.join("rerun.bin");
     fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    let bs_started = Instant::now();
+    let bs_trace_file = nanorust::trace::trace_file_from_env();
+    let bs_start_ms = bs_trace_file.as_ref().map_or(0, |_| nanorust::trace::unix_now_ms());
 
     if stamp_path.is_file()
         && watch_path.is_file()
@@ -2218,6 +2331,62 @@ fn run_native_build_script(
     {
         let mut parsed = parse_build_script_stdout(&stdout, &out_dir, &pkg.dir);
         parsed.ran = false;
+        if let Some(tf) = &bs_trace_file {
+            let ms = bs_started.elapsed().as_millis() as u64;
+            let _ = nanorust::trace::append_trace_event(
+                tf,
+                &nanorust::trace::TraceEvent {
+                    crate_name: pkg.name.clone(),
+                    kind: "build_script".to_string(),
+                    start_ms: bs_start_ms,
+                    wall_ms: ms,
+                    cache_hit: true,
+                    build_script_ms: ms,
+                    parse_ms: 0,
+                    front_ms: 0,
+                    codegen_ms: 0,
+                    link_ms: 0,
+                    bytes_out: 0,
+                    priority_ms: 0,
+                    pid: std::process::id(),
+                },
+            );
+        }
+        return Ok(parsed);
+    }
+
+    let bs_cache_req = nanorust::build_cache::BuildScriptCacheRequest {
+        store_root: &config.store,
+        base_key: &full_key,
+        manifest_dir: &pkg.dir,
+        out_dir: &out_dir,
+    };
+    if let Some(hit) = nanorust::build_cache::lookup_build_script(&bs_cache_req) {
+        let _ = write_atomic(&stamp_path, hit.stdout.as_bytes(), 0o644);
+        let mut parsed = parse_build_script_stdout(&hit.stdout, &out_dir, &pkg.dir);
+        write_build_script_watch(&watch_path, &pkg.dir, &parsed.rerun_if_changed, &parsed.rerun_if_env_changed);
+        parsed.ran = false;
+        if let Some(tf) = &bs_trace_file {
+            let ms = bs_started.elapsed().as_millis() as u64;
+            let _ = nanorust::trace::append_trace_event(
+                tf,
+                &nanorust::trace::TraceEvent {
+                    crate_name: pkg.name.clone(),
+                    kind: "build_script".to_string(),
+                    start_ms: bs_start_ms,
+                    wall_ms: ms,
+                    cache_hit: true,
+                    build_script_ms: ms,
+                    parse_ms: 0,
+                    front_ms: 0,
+                    codegen_ms: 0,
+                    link_ms: 0,
+                    bytes_out: hit.bundle_bytes,
+                    priority_ms: 0,
+                    pid: std::process::id(),
+                },
+            );
+        }
         return Ok(parsed);
     }
 
@@ -2392,10 +2561,23 @@ fn run_native_build_script(
     for (k, vals) in cfg_env {
         cmd.env(k, vals.join(","));
     }
+    if env::var_os("ZERO_AR_DATE").is_none() {
+        cmd.env("ZERO_AR_DATE", "1");
+    }
     if let Some(cc) = &cc_tool {
-        cmd.env("CC", cc);
-        if env::var_os("HOST_CC").is_none() {
-            cmd.env("HOST_CC", cc);
+        if nanorust::build_cache::cc_wrap_auto_enabled()
+            && let Some(shim) = nanorust::build_cache::ensure_cc_wrap_shim(&config.home, false)
+        {
+            cmd.env("NANORUST_REAL_CC", cc);
+            cmd.env("CC", &shim);
+            if env::var_os("HOST_CC").is_none() {
+                cmd.env("HOST_CC", &shim);
+            }
+        } else {
+            cmd.env("CC", cc);
+            if env::var_os("HOST_CC").is_none() {
+                cmd.env("HOST_CC", cc);
+            }
         }
     }
     if let Some(ar) = &ar_tool {
@@ -2428,6 +2610,28 @@ fn run_native_build_script(
     let _ = write_atomic(&stamp_path, stdout.as_bytes(), 0o644);
     let mut parsed = parse_build_script_stdout(&stdout, &out_dir, &pkg.dir);
     write_build_script_watch(&watch_path, &pkg.dir, &parsed.rerun_if_changed, &parsed.rerun_if_env_changed);
+    let _ = nanorust::build_cache::store_build_script(&bs_cache_req, &stdout, &parsed.rerun_if_changed, &parsed.rerun_if_env_changed);
+    if let Some(tf) = &bs_trace_file {
+        let ms = bs_started.elapsed().as_millis() as u64;
+        let _ = nanorust::trace::append_trace_event(
+            tf,
+            &nanorust::trace::TraceEvent {
+                crate_name: pkg.name.clone(),
+                kind: "build_script".to_string(),
+                start_ms: bs_start_ms,
+                wall_ms: ms,
+                cache_hit: false,
+                build_script_ms: ms,
+                parse_ms: 0,
+                front_ms: 0,
+                codegen_ms: 0,
+                link_ms: 0,
+                bytes_out: stdout.len() as u64,
+                priority_ms: 0,
+                pid: std::process::id(),
+            },
+        );
+    }
     parsed.ran = true;
     Ok(parsed)
 }
@@ -4233,12 +4437,13 @@ fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
     let tag_pair = ret_tys.len() == 2
         && matches!(
             ret_tys[0],
-            nanorust_ir::Type::I8 | nanorust_ir::Type::I16 | nanorust_ir::Type::I32 | nanorust_ir::Type::I64
+            nanorust_ir::Type::I8 | nanorust_ir::Type::I16 | nanorust_ir::Type::I32 | nanorust_ir::Type::I64 | nanorust_ir::Type::Ptr
         );
+    let tag_ptr = ret_tys.len() == 1 && ret_tys[0] == nanorust_ir::Type::Ptr;
     let supported = if sret_main {
         ret_tys.is_empty()
     } else {
-        ret_tys.is_empty() || (ret_tys.len() == 1 && ret_tys[0] == nanorust_ir::Type::I8) || tag_pair
+        ret_tys.is_empty() || (ret_tys.len() == 1 && ret_tys[0] == nanorust_ir::Type::I8) || tag_pair || tag_ptr
     };
     if !supported {
         return;
@@ -4262,6 +4467,12 @@ fn wrap_void_main_for_bin(module: &mut nanorust_ir::Module) {
         let rets = builder.call(user_main_id, &[], &[tag_ty, ret_tys[1]]);
         let zero = builder.iconst(tag_ty, 0);
         let failed = builder.icmp(nanorust_ir::IntCC::Ne, rets[0], zero);
+        let code32 = builder.cast(nanorust_ir::CastOp::Zext, nanorust_ir::Type::I32, failed);
+        builder.ret(&[code32]);
+    } else if tag_ptr {
+        let ptr = builder.call(user_main_id, &[], &[nanorust_ir::Type::Ptr])[0];
+        let zero = builder.iconst(nanorust_ir::Type::Ptr, 0);
+        let failed = builder.icmp(nanorust_ir::IntCC::Ne, ptr, zero);
         let code32 = builder.cast(nanorust_ir::CastOp::Zext, nanorust_ir::Type::I32, failed);
         builder.ret(&[code32]);
     } else if ret_tys.is_empty() {
@@ -5017,9 +5228,11 @@ fn resolve_workspace_graph(opts: &NativeOpts, manifest_file: &Path, cwd: &Path, 
                     changed = true;
                     idx
                 };
-                let extra_from_parent = forwarded.get(&dep.dep_key);
-                if apply_dep_features_full(dep, extra_from_parent, &packages[dep_idx], &mut pkg_features[dep_idx]) {
-                    changed = true;
+                if !packages[dep_idx].is_proc_macro {
+                    let extra_from_parent = forwarded.get(&dep.dep_key);
+                    if apply_dep_features_full(dep, extra_from_parent, &packages[dep_idx], &mut pkg_features[dep_idx]) {
+                        changed = true;
+                    }
                 }
             }
 
@@ -5059,9 +5272,11 @@ fn resolve_workspace_graph(opts: &NativeOpts, manifest_file: &Path, cwd: &Path, 
                     changed = true;
                     idx
                 };
-                let extra_from_parent = forwarded.get(&bdep.dep_key);
-                if apply_dep_features_full(bdep, extra_from_parent, &packages[dep_idx], &mut pkg_features[dep_idx]) {
-                    changed = true;
+                if !packages[dep_idx].is_proc_macro {
+                    let extra_from_parent = forwarded.get(&bdep.dep_key);
+                    if apply_dep_features_full(bdep, extra_from_parent, &packages[dep_idx], &mut pkg_features[dep_idx]) {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -6652,10 +6867,13 @@ fn parse_package_manifest(text: &str) -> PackageManifest {
                 match k.as_str() {
                     "name" => pm.lib_name = unquote_toml_str(v),
                     "path" => pm.lib_path = unquote_toml_str(v),
-                    "proc-macro" | "proc_macro" => pm.lib_proc_macro = v.trim() == "true",
+                    "proc-macro" | "proc_macro" => pm.lib_proc_macro = v.split('#').next().unwrap_or(v).trim() == "true",
                     "crate-type" | "crate_type" if v.contains("proc-macro") => pm.lib_proc_macro = true,
                     _ => {}
                 }
+            }
+            (None, None, None, None) if matches!(lhs.trim(), "lib.proc-macro" | "lib.proc_macro") => {
+                pm.lib_proc_macro = v.split('#').next().unwrap_or(v).trim() == "true";
             }
             (Some("features"), None, None, None) => {
                 let fkey = unquote_toml_str(lhs).unwrap_or_else(|| lhs.to_string());
@@ -7916,39 +8134,6 @@ fn has_macro_invocation(text: &str) -> bool {
         }
     }
     false
-}
-
-fn compute_node_heights(nodes: &[DagNode]) -> Vec<usize> {
-    let n = nodes.len();
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut out_deg: Vec<usize> = vec![0; n];
-    for (nid, node) in nodes.iter().enumerate() {
-        for &dep in &node.deps {
-            children[dep].push(nid);
-            out_deg[dep] += 1;
-        }
-    }
-    let mut heights = vec![0usize; n];
-    let mut queue: Vec<usize> = (0..n).filter(|&i| out_deg[i] == 0).collect();
-    while let Some(u) = queue.pop() {
-        let h = heights[u] + 1;
-        for &dep in &nodes[u].deps {
-            if h > heights[dep] {
-                heights[dep] = h;
-            }
-            if out_deg[dep] > 0 {
-                out_deg[dep] -= 1;
-                if out_deg[dep] == 0 {
-                    queue.push(dep);
-                }
-            }
-        }
-    }
-    heights
-}
-
-fn sort_ready_queue(ready: &mut [usize], heights: &[usize]) {
-    ready.sort_unstable_by(|&a, &b| heights[a].cmp(&heights[b]).then_with(|| b.cmp(&a)));
 }
 
 fn ensure_standalone_crt_file(cache_dir: &Path) -> Result<PathBuf, String> {

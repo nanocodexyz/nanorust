@@ -646,7 +646,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             match world.kind(def) {
                 crate::world::DefKind::Struct => {
                     let n = world.def_fields[def as usize].len();
-                    if n <= 16 {
+                    let mut lay = if n <= 16 {
                         let mut stack = [Ty::NONE; 16];
                         for (i, field) in world.def_fields[def as usize].iter().enumerate() {
                             stack[i] = field.ty;
@@ -665,7 +665,9 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
                             }
                         }
                         univariant_with_repr(world, &fields, NONE, 0, adt_repr)?
-                    }
+                    };
+                    apply_known_struct_niche(world, def, &mut lay);
+                    lay
                 }
                 crate::world::DefKind::Enum => enum_layout(world, def, &args)?,
                 crate::world::DefKind::Union => {
@@ -1139,6 +1141,589 @@ fn union_layout_with_repr(world: &mut World, fields: &[Ty], adt_repr: Option<Adt
     })
 }
 
+pub(crate) fn refine_imported_layout(world: &mut World, ty: Ty, id: u32) -> R<u32> {
+    if world.exported || world.tys.kind(ty) != K::Adt {
+        return Ok(id);
+    }
+    let def = world.tys.a(ty);
+    match world.kind(def) {
+        crate::world::DefKind::Struct => {
+            let mut cur = (*world.layouts[id as usize]).clone();
+            let orig_repr = cur.repr;
+            let orig_flags = cur.flags;
+            apply_known_struct_niche(world, def, &mut cur);
+            if cur.repr != orig_repr {
+                world.layouts[id as usize] = std::sync::Arc::new(cur);
+                return Ok(id);
+            }
+            if world.load_adt(def) {
+                let fields: Vec<(u32, Ty)> = world.def_fields[def as usize].iter().map(|f| (f.name, f.ty)).collect();
+                if !fields.is_empty()
+                    && cur.offsets.len() == fields.len()
+                    && !fields.iter().any(|&(nm, _)| {
+                        let s = world.syms.str(nm);
+                        s.starts_with("_pre") || s.starts_with("_post")
+                    })
+                {
+                    let args = world.tys.args_small(ty);
+                    let mut ftys = Vec::with_capacity(fields.len());
+                    for &(_, raw_fty) in &fields {
+                        let fty = if args.is_empty() { raw_fty } else { world.subst_ty(raw_fty, &args) };
+                        let norm_fty = if world.tys.has_alias_or_opaque(fty) {
+                            world.normalize_deep(fty)
+                        } else {
+                            fty
+                        };
+                        let _ = layout(world, norm_fty)?;
+                        ftys.push(norm_fty);
+                    }
+                    let adt_repr = world.def_adt_repr.get(&def).copied();
+                    let mut recomputed = univariant_with_repr(world, &ftys, NONE, 0, adt_repr)?;
+                    if recomputed.size < cur.size {
+                        recomputed.flags = orig_flags;
+                        world.layouts[id as usize] = std::sync::Arc::new(recomputed);
+                    }
+                }
+            }
+            Ok(id)
+        }
+        crate::world::DefKind::Enum => {
+            let cur_size = world.layouts[id as usize].size;
+            let orig_flags = world.layouts[id as usize].flags;
+            let is_direct = matches!(world.layouts[id as usize].tag, Some((_, _, Encoding::Direct)));
+            if is_direct && world.load_adt(def) {
+                let variants = world.def_variants[def as usize].clone();
+                let args = world.tys.args_small(ty);
+                let adt_repr = world.def_adt_repr.get(&def).copied();
+                if let Some(mut niched) = try_niche_enum_layout(world, def, &args, &variants, adt_repr)?
+                    && niched.size < cur_size
+                {
+                    niched.flags = orig_flags;
+                    world.layouts[id as usize] = std::sync::Arc::new(niched);
+                }
+            }
+            Ok(id)
+        }
+        _ => Ok(id),
+    }
+}
+
+fn scalar_mask(prim: Prim) -> u128 {
+    match prim {
+        Prim::I8 => 0xff,
+        Prim::I16 => 0xffff,
+        Prim::I32 | Prim::F32 => 0xffff_ffff,
+        Prim::I64 | Prim::F64 | Prim::Ptr => 0xffff_ffff_ffff_ffff,
+        Prim::I128 => u128::MAX,
+    }
+}
+
+fn scalar_niche_count(sc: Scalar) -> u128 {
+    if matches!(sc.prim, Prim::F32 | Prim::F64) {
+        return 0;
+    }
+    let mask = scalar_mask(sc.prim);
+    let lo = sc.valid_lo & mask;
+    let hi = sc.valid_hi & mask;
+    if lo == 0 && hi == mask {
+        return 0;
+    }
+    let next = hi.wrapping_add(1) & mask;
+    if next == lo {
+        return 0;
+    }
+    if lo <= hi { lo + (mask - hi) } else { lo - hi - 1 }
+}
+
+fn reserve_single_niche(sc: Scalar) -> Option<(u128, Scalar)> {
+    if scalar_niche_count(sc) == 0 {
+        return None;
+    }
+    let mask = scalar_mask(sc.prim);
+    let lo = sc.valid_lo & mask;
+    let hi = sc.valid_hi & mask;
+    let (start, new_lo, new_hi) = if lo == 0 && hi == 1 {
+        (2u128, 0u128, 2u128)
+    } else {
+        let s = lo.wrapping_sub(1) & mask;
+        (s, s, hi)
+    };
+    Some((
+        start,
+        Scalar {
+            prim: sc.prim,
+            signed: sc.signed,
+            valid_lo: new_lo,
+            valid_hi: new_hi,
+        },
+    ))
+}
+
+fn better_niche(best: Option<(u64, Scalar)>, cand: (u64, Scalar)) -> Option<(u64, Scalar)> {
+    let cand_count = scalar_niche_count(cand.1);
+    if cand_count == 0 {
+        return best;
+    }
+    match best {
+        None => Some(cand),
+        Some(cur) => {
+            let cur_count = scalar_niche_count(cur.1);
+            if cand_count > cur_count || (cand_count == cur_count && cand.0 < cur.0) {
+                Some(cand)
+            } else {
+                Some(cur)
+            }
+        }
+    }
+}
+
+fn is_no_niche_struct(world: &World, def: u32) -> bool {
+    if world.lang_items.get("unsafe_cell").copied() == Some(def) {
+        return true;
+    }
+    matches!(
+        world.path_small(def).as_str(),
+        "core::cell::UnsafeCell" | "core::cell::SyncUnsafeCell" | "core::cell::UnsafePinned"
+    )
+}
+
+fn strip_scalar_niche(sc: Scalar) -> Scalar {
+    Scalar {
+        prim: sc.prim,
+        signed: sc.signed,
+        valid_lo: 0,
+        valid_hi: scalar_mask(sc.prim),
+    }
+}
+
+fn apply_known_struct_niche(world: &World, def: u32, lay: &mut Layout) {
+    if is_no_niche_struct(world, def) {
+        lay.repr = match lay.repr {
+            Repr::Scalar(s) => Repr::Scalar(strip_scalar_niche(s)),
+            Repr::Pair(a, b) => Repr::Pair(strip_scalar_niche(a), strip_scalar_niche(b)),
+            other => other,
+        };
+        return;
+    }
+    let path = world.path_small(def);
+    let ps = path.as_str();
+    if ps == "core::ptr::non_null::NonNull" || ps == "core::ptr::unique::Unique" || world.lang_items.get("owned_box").copied() == Some(def)
+    {
+        match lay.repr {
+            Repr::Scalar(mut s) if s.prim == Prim::Ptr => {
+                s.valid_lo = 1;
+                s.valid_hi = u64::MAX as u128;
+                lay.repr = Repr::Scalar(s);
+            }
+            Repr::Pair(mut a, b) if a.prim == Prim::Ptr => {
+                a.valid_lo = 1;
+                a.valid_hi = u64::MAX as u128;
+                lay.repr = Repr::Pair(a, b);
+            }
+            _ => {}
+        }
+        return;
+    }
+    if ps == "core::num::nonzero::NonZero"
+        || ps.starts_with("core::num::nonzero::NonZero")
+        || ps.starts_with("core::num::niche_types::NonZero")
+    {
+        if let Repr::Scalar(mut s) = lay.repr
+            && !matches!(s.prim, Prim::F32 | Prim::F64)
+        {
+            s.valid_lo = 1;
+            s.valid_hi = scalar_mask(s.prim);
+            lay.repr = Repr::Scalar(s);
+        }
+        return;
+    }
+    if matches!(
+        ps,
+        "std::os::fd::owned::OwnedFd"
+            | "std::os::fd::borrowed::BorrowedFd"
+            | "std::os::fd::raw::ValidRawFd"
+            | "std::process::ChildStdin"
+            | "std::process::ChildStdout"
+            | "std::process::ChildStderr"
+            | "std::sys::process::unix::pidfd::PidFd"
+            | "std::io::pipe::PipeReader"
+            | "std::io::pipe::PipeWriter"
+            | "std::fs::File"
+            | "std::net::tcp::TcpListener"
+            | "std::net::tcp::TcpStream"
+            | "std::net::udp::UdpSocket"
+            | "std::os::unix::net::listener::UnixListener"
+            | "std::os::unix::net::stream::UnixStream"
+            | "std::os::unix::net::datagram::UnixDatagram"
+    ) || world.name(def) == "ValidRawFd"
+    {
+        if let Repr::Scalar(mut s) = lay.repr
+            && s.prim == Prim::I32
+        {
+            s.valid_lo = 0;
+            s.valid_hi = (u32::MAX - 1) as u128;
+            lay.repr = Repr::Scalar(s);
+        }
+        return;
+    }
+    if ps == "core::num::niche_types::UsizeNoHighBit" {
+        if let Repr::Scalar(mut s) = lay.repr
+            && s.prim == Prim::I64
+        {
+            s.valid_lo = 0;
+            s.valid_hi = i64::MAX as u128;
+            lay.repr = Repr::Scalar(s);
+        }
+        return;
+    }
+    if ps == "core::num::niche_types::Nanoseconds"
+        && let Repr::Scalar(mut s) = lay.repr
+        && s.prim == Prim::I32
+    {
+        s.valid_lo = 0;
+        s.valid_hi = 999_999_999;
+        lay.repr = Repr::Scalar(s);
+    }
+}
+
+fn find_niche(world: &mut World, orig_ty: Ty, depth: u32) -> Option<(u64, Scalar)> {
+    if depth > 16 || orig_ty.is_none() {
+        return None;
+    }
+    let ty = if world.tys.has_alias_or_opaque(orig_ty) {
+        world.normalize_deep(orig_ty)
+    } else {
+        orig_ty
+    };
+    let kind = world.tys.kind(ty);
+    if kind == K::Adt {
+        let def = world.tys.a(ty);
+        if is_no_niche_struct(world, def) || world.kind(def) == crate::world::DefKind::Union {
+            return None;
+        }
+    }
+    let lid = layout(world, ty).ok()?;
+    let (size, repr, tag, variant, offsets) = {
+        let lay = &world.layouts[lid as usize];
+        (lay.size, lay.repr, lay.tag, lay.variant, lay.offsets.clone())
+    };
+    if size == 0 || matches!(repr, Repr::Uninhabited | Repr::Unsized) {
+        return None;
+    }
+    match repr {
+        Repr::Scalar(sc) => return (scalar_niche_count(sc) > 0).then_some((0, sc)),
+        Repr::Pair(a, b) => {
+            let mut best = better_niche(None, (0, a));
+            let off2 = align_to(a.prim.bytes() as u64, b.prim.bytes());
+            best = better_niche(best, (off2, b));
+            return best;
+        }
+        _ => {}
+    }
+    if let Some((tag_sc, tag_off, _)) = tag {
+        return (scalar_niche_count(tag_sc) > 0).then_some((tag_off, tag_sc));
+    }
+    let mut best: Option<(u64, Scalar)> = None;
+    match kind {
+        K::Tuple => {
+            let elems = world.tys.args_small(ty);
+            for (i, &ety) in elems.iter().enumerate() {
+                if let Some(&off) = offsets.get(i)
+                    && let Some((sub_off, sc)) = find_niche(world, ety, depth + 1)
+                {
+                    best = better_niche(best, (off + sub_off, sc));
+                }
+            }
+        }
+        K::Array => {
+            let len = world.tys.b(ty) as u64;
+            if len > 0 {
+                let elem = world.tys.inner(ty);
+                best = find_niche(world, elem, depth + 1);
+            }
+        }
+        K::ArrayConst => {
+            let len_ty = Ty(world.tys.b(ty));
+            if world.tys.kind(len_ty) == K::ConstInt && world.tys.a(len_ty) > 0 {
+                let elem = world.tys.inner(ty);
+                best = find_niche(world, elem, depth + 1);
+            }
+        }
+        K::Closure => {
+            let id = world.tys.a(ty) as usize;
+            if id < world.closures.len() && world.closures[id].kind != crate::world::ClosureKind::Async {
+                let args = world.tys.args_small(ty);
+                let fields: Vec<Ty> = world.closures[id].captures.iter().map(|c| c.ty).collect();
+                for (i, raw_fty) in fields.into_iter().enumerate() {
+                    let fty = if args.is_empty() { raw_fty } else { world.subst_ty(raw_fty, &args) };
+                    if let Some(&off) = offsets.get(i)
+                        && let Some((sub_off, sc)) = find_niche(world, fty, depth + 1)
+                    {
+                        best = better_niche(best, (off + sub_off, sc));
+                    }
+                }
+            }
+        }
+        K::Adt => {
+            let def = world.tys.a(ty);
+            let args = world.tys.args_small(ty);
+            match world.kind(def) {
+                crate::world::DefKind::Struct => {
+                    if !world.ext.def_src.contains_key(&def) || world.load_adt(def) {
+                        let is_packed = world.def_adt_repr.get(&def).is_some_and(|r| r.packed.is_some());
+                        let fields: Vec<Ty> = world.def_fields[def as usize].iter().map(|f| f.ty).collect();
+                        for (i, raw_fty) in fields.into_iter().enumerate() {
+                            let fty = if args.is_empty() { raw_fty } else { world.subst_ty(raw_fty, &args) };
+                            if let Some(&off) = offsets.get(i)
+                                && let Some((sub_off, sc)) = find_niche(world, fty, depth + 1)
+                            {
+                                let total_off = off + sub_off;
+                                if !is_packed || total_off.is_multiple_of(sc.prim.bytes() as u64) {
+                                    best = better_niche(best, (total_off, sc));
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::world::DefKind::Enum => {
+                    if variant != NONE
+                        && (!world.ext.def_src.contains_key(&def) || world.load_adt(def))
+                        && let Some(&vdef) = world.def_variants[def as usize].get(variant as usize)
+                    {
+                        let fields: Vec<Ty> = world.def_fields[vdef as usize].iter().map(|f| f.ty).collect();
+                        for (i, raw_fty) in fields.into_iter().enumerate() {
+                            let fty = if args.is_empty() { raw_fty } else { world.subst_ty(raw_fty, &args) };
+                            if let Some(&off) = offsets.get(i)
+                                && let Some((sub_off, sc)) = find_niche(world, fty, depth + 1)
+                            {
+                                best = better_niche(best, (off + sub_off, sc));
+                            }
+                        }
+                    }
+                }
+                crate::world::DefKind::Opaque => {
+                    if let Some(&concrete) = world.opaque_concrete.get(&def) {
+                        let sub = world.subst_ty(concrete, &args);
+                        best = find_niche(world, sub, depth + 1);
+                    }
+                }
+                crate::world::DefKind::TyAlias => {
+                    let aliased = world.def_ty[def as usize];
+                    if !aliased.is_none() {
+                        let sub = world.subst_ty(aliased, &args);
+                        best = find_niche(world, sub, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    best
+}
+
+fn try_niche_enum_layout(world: &mut World, def: u32, args: &[Ty], variants: &[u32], adt_repr: Option<AdtRepr>) -> R<Option<Layout>> {
+    if variants.len() != 2 || world.def_repr.contains_key(&def) || adt_repr.is_some_and(|r| r.is_c || r.packed.is_some()) {
+        return Ok(None);
+    }
+    let explicit_align = adt_repr.and_then(|r| r.align).map(|a| a.max(1));
+    let mut v_fields: [Vec<Ty>; 2] = [Vec::new(), Vec::new()];
+    let mut v_is_zst = [true, true];
+    let mut v_align = [1u32, 1u32];
+    for vi in 0..2 {
+        let raw_fields = world.def_fields[variants[vi] as usize].clone();
+        v_fields[vi].reserve(raw_fields.len());
+        for field in raw_fields {
+            let fty = if args.is_empty() {
+                field.ty
+            } else {
+                world.subst_ty(field.ty, args)
+            };
+            let fid = layout(world, fty)?;
+            let fl = &world.layouts[fid as usize];
+            if matches!(fl.repr, Repr::Uninhabited | Repr::Unsized) {
+                return Ok(None);
+            }
+            if fl.size != 0 {
+                v_is_zst[vi] = false;
+            }
+            v_align[vi] = v_align[vi].max(fl.align);
+            v_fields[vi].push(fty);
+        }
+    }
+    if v_is_zst[0] != v_is_zst[1] {
+        let (zst_idx, data_idx) = if v_is_zst[0] { (0usize, 1usize) } else { (1usize, 0usize) };
+        let data_lay = univariant_with_repr(world, &v_fields[data_idx], data_idx as u32, 0, None)?;
+        if data_lay.size == 0 || matches!(data_lay.repr, Repr::Uninhabited | Repr::Unsized) {
+            return Ok(None);
+        }
+        let mut best: Option<(u64, Scalar)> = None;
+        for (fi, &fty) in v_fields[data_idx].iter().enumerate() {
+            let foff = data_lay.offsets[fi];
+            if let Some((sub_off, sc)) = find_niche(world, fty, 0) {
+                best = better_niche(best, (foff + sub_off, sc));
+            }
+        }
+        let Some((niche_off, niche_sc)) = best else {
+            return Ok(None);
+        };
+        let Some((start, new_tag_sc)) = reserve_single_niche(niche_sc) else {
+            return Ok(None);
+        };
+        let align = data_lay.align.max(v_align[zst_idx]).max(explicit_align.unwrap_or(1));
+        let size = align_to(data_lay.size, align);
+        let repr = if size == data_lay.size && align == data_lay.align {
+            match data_lay.repr {
+                Repr::Scalar(s) if niche_off == 0 && s.prim == new_tag_sc.prim => Repr::Scalar(new_tag_sc),
+                Repr::Pair(a, b) if niche_off == 0 && a.prim == new_tag_sc.prim => Repr::Pair(new_tag_sc, b),
+                Repr::Pair(a, b) if niche_off == align_to(a.prim.bytes() as u64, b.prim.bytes()) && b.prim == new_tag_sc.prim => {
+                    Repr::Pair(a, new_tag_sc)
+                }
+                _ => Repr::Memory,
+            }
+        } else {
+            Repr::Memory
+        };
+        let mut ids = Vec::with_capacity(2);
+        for vi in 0..2 {
+            let offs = if vi == data_idx {
+                data_lay.offsets.clone()
+            } else {
+                vec![0u64; v_fields[zst_idx].len()]
+            };
+            let vl = Layout {
+                size,
+                align,
+                repr: Repr::Memory,
+                offsets: offs,
+                variant: vi as u32,
+                tag: None,
+                variants: Vec::new(),
+                flags: None,
+            };
+            ids.push(push_layout(world, vl));
+        }
+        return Ok(Some(Layout {
+            size,
+            align,
+            repr,
+            offsets: vec![niche_off],
+            variant: NONE,
+            tag: Some((
+                new_tag_sc,
+                niche_off,
+                Encoding::Niche {
+                    untagged: data_idx as u32,
+                    lo: zst_idx as u32,
+                    hi: zst_idx as u32,
+                    start,
+                },
+            )),
+            variants: ids,
+            flags: None,
+        }));
+    }
+    if !v_is_zst[0] && !v_is_zst[1] {
+        let mut lays = [
+            univariant_with_repr(world, &v_fields[0], 0, 0, None)?,
+            univariant_with_repr(world, &v_fields[1], 1, 0, None)?,
+        ];
+        let direct_max_size = {
+            let l0 = univariant_with_repr(world, &v_fields[0], 0, 1, None)?;
+            let l1 = univariant_with_repr(world, &v_fields[1], 1, 1, None)?;
+            let da = l0.align.max(l1.align).max(explicit_align.unwrap_or(1));
+            align_to(l0.size.max(l1.size), da)
+        };
+        struct TwoDataNiche {
+            data_idx: usize,
+            other_idx: usize,
+            size: u64,
+            align: u32,
+            tag_sc: Scalar,
+            start: u128,
+            data_lay: Layout,
+            other_lay: Layout,
+        }
+        let mut chosen: Option<TwoDataNiche> = None;
+        for data_idx in 0..2 {
+            let other_idx = 1 - data_idx;
+            let mut best: Option<(u64, Scalar)> = None;
+            for (fi, &fty) in v_fields[data_idx].iter().enumerate() {
+                let foff = lays[data_idx].offsets[fi];
+                if let Some((sub_off, sc)) = find_niche(world, fty, 0)
+                    && foff + sub_off == 0
+                {
+                    best = better_niche(best, (0, sc));
+                }
+            }
+            let Some((_, niche_sc)) = best else {
+                continue;
+            };
+            let Some((start, new_tag_sc)) = reserve_single_niche(niche_sc) else {
+                continue;
+            };
+            let tag_bytes = new_tag_sc.prim.bytes() as u64;
+            let other_lay = univariant_with_repr(world, &v_fields[other_idx], other_idx as u32, tag_bytes, None)?;
+            let align = lays[data_idx].align.max(other_lay.align).max(explicit_align.unwrap_or(1));
+            let size = align_to(lays[data_idx].size.max(other_lay.size), align);
+            if size < direct_max_size && other_lay.size <= size && chosen.as_ref().is_none_or(|c| size < c.size) {
+                chosen = Some(TwoDataNiche {
+                    data_idx,
+                    other_idx,
+                    size,
+                    align,
+                    tag_sc: new_tag_sc,
+                    start,
+                    data_lay: lays[data_idx].clone(),
+                    other_lay,
+                });
+            }
+        }
+        let _ = &mut lays;
+        if let Some(c) = chosen {
+            let mut ids = Vec::with_capacity(2);
+            for vi in 0..2 {
+                let offs = if vi == c.data_idx {
+                    c.data_lay.offsets.clone()
+                } else {
+                    c.other_lay.offsets.clone()
+                };
+                let vl = Layout {
+                    size: c.size,
+                    align: c.align,
+                    repr: Repr::Memory,
+                    offsets: offs,
+                    variant: vi as u32,
+                    tag: None,
+                    variants: Vec::new(),
+                    flags: None,
+                };
+                ids.push(push_layout(world, vl));
+            }
+            return Ok(Some(Layout {
+                size: c.size,
+                align: c.align,
+                repr: Repr::Memory,
+                offsets: vec![0],
+                variant: NONE,
+                tag: Some((
+                    c.tag_sc,
+                    0,
+                    Encoding::Niche {
+                        untagged: c.data_idx as u32,
+                        lo: c.other_idx as u32,
+                        hi: c.other_idx as u32,
+                        start: c.start,
+                    },
+                )),
+                variants: ids,
+                flags: None,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
     let vlen = world.def_variants[def as usize].len();
     let mut vstack = [0u32; 32];
@@ -1173,6 +1758,9 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
             }
         }
         return univariant_with_repr(world, &fields_buf, 0, 0, adt_repr);
+    }
+    if let Some(niched) = try_niche_enum_layout(world, def, args, variants, adt_repr)? {
+        return Ok(niched);
     }
     let mut min = i128::MAX;
     let mut max = i128::MIN;

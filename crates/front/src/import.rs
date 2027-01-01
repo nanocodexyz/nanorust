@@ -643,20 +643,21 @@ pub fn lookup_layout(world: &mut World, ty: Ty) -> Option<u32> {
     if let Ok(Some(id)) = crate::layout::path_family_layout(world, ty) {
         return Some(id);
     }
-    if let Some(id) = search_layout_recs(world, ty, 0) {
-        return Some(id);
-    }
-    if let Some(id) = search_foreign_nrx_layouts(world, ty) {
-        return Some(id);
-    }
-    loop {
-        let prev = world.ext.layout_recs.len();
-        if !world.load_next_upstream_dir() {
-            break;
-        }
-        if let Some(id) = search_layout_recs(world, ty, prev) {
-            return Some(id);
-        }
+    let found = search_layout_recs(world, ty, 0)
+        .or_else(|| search_foreign_nrx_layouts(world, ty))
+        .or_else(|| {
+            loop {
+                let prev = world.ext.layout_recs.len();
+                if !world.load_next_upstream_dir() {
+                    return None;
+                }
+                if let Some(id) = search_layout_recs(world, ty, prev) {
+                    return Some(id);
+                }
+            }
+        });
+    if let Some(id) = found {
+        return Some(crate::layout::refine_imported_layout(world, ty, id).unwrap_or(id));
     }
     world.ext.layout_miss.insert(ty);
     None

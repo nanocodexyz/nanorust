@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod build_cache;
 pub mod cas_core;
 pub mod compare;
 pub mod delta;
@@ -16,3 +17,4 @@ pub mod roots;
 pub mod sha256;
 pub mod shard;
 pub mod thin_stub;
+pub mod trace;
