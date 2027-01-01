@@ -392,7 +392,7 @@ fn match_seq(
                 at = close + 1;
             }
             Matcher::Var(name, fragment) => {
-                if at >= end {
+                if at >= end && *fragment != Fragment::Vis {
                     return None;
                 }
                 let stop = if *fragment == Fragment::Expr

@@ -6626,6 +6626,52 @@ impl<'a> Lower<'a> {
 
     fn try_promote_const_place(&mut self, expr: u32) -> R<Option<Place>> {
         let ty = self.node_ty(expr);
+        if self.src.kind(expr) == N::ExprCall
+            && self.world.tys.kind(ty) == K::Adt
+            && self.world.path_eq(self.world.tys.a(ty), "core::task::wake::RawWakerVTable")
+            && let Res::Def(ctor) = self.t.res(expr)
+            && self.world.name(ctor) == "new"
+            && self.world.path_small(ctor).starts_with("core::task::wake::")
+        {
+            let children = self.src.children(expr);
+            let callbacks = &children[1..];
+            let (lay, fields) = self.field_layout(ty, NONE)?;
+            if fields.len() == callbacks.len()
+                && fields.iter().all(|&f| self.world.tys.kind(f) == K::FnPtr)
+                && callbacks.iter().all(|&arg| {
+                    let ty = self.node_ty(arg);
+                    self.world.tys.kind(ty) == K::FnDef && self.src.kind(arg) == N::ExprPath
+                })
+            {
+                let mut relocs = Vec::with_capacity(fields.len());
+                for (&arg, &offset) in callbacks.iter().zip(&lay.offsets) {
+                    let func_ty = self.node_ty(arg);
+                    let def = self.world.tys.a(func_ty);
+                    let args = self.world.tys.args_small(func_ty);
+                    let args = self.world.tys.tuple(&args);
+                    let abi = self.abi_for(def, args, arg)?;
+                    relocs.push(Reloc {
+                        offset: offset as u32,
+                        target: SymbolRef::Func(abi.func),
+                        addend: 0,
+                    });
+                }
+                let id = self.module.declare_data(Data {
+                    name: format!("__front_const_{}", self.module.datas.len()),
+                    linkage: Linkage::Local,
+                    visibility: Visibility::Default,
+                    align: lay.align,
+                    mutable: false,
+                    tls: false,
+                    section: None,
+                    init: Some(DataInit::Bytes {
+                        bytes: vec![0; lay.size as usize],
+                        relocs,
+                    }),
+                });
+                return Ok(Some(Place::Mem(self.b.data_addr(id, 0), None)));
+            }
+        }
         if !self.is_rodata_promotable_ty(ty, 0) || self.needs_drop(ty)? {
             return Ok(None);
         }

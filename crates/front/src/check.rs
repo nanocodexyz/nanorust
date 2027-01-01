@@ -2631,12 +2631,12 @@ impl<'a> Cx<'a> {
                     return Ok(Some(41));
                 }
             }
-            if self.world.name(hdef) == "Box"
-                && !self.world.tys.args_of(h).is_empty()
-                && self.world.tys.kind(self.world.tys.arg(h, 0)) == K::Slice
+            if self.world.prelude_def("Box", true) == Some(hdef)
+                && let Some(&inner) = self.world.tys.args_of(h).first()
+                && matches!(self.world.tys.kind(inner), K::Slice | K::Var)
             {
-                let elem = self.world.tys.inner(self.world.tys.arg(h, 0));
-                if self.unify(elem, item) {
+                let slice = self.world.tys.slice(item);
+                if self.unify(inner, slice) {
                     return Ok(Some(71));
                 }
             }
@@ -9654,7 +9654,8 @@ impl<'a> Cx<'a> {
                     } else {
                         None
                     };
-                    if (dyn_inner.is_none() || self.world.tys.has_dyn(*output)) && !slice_expect {
+                    let projected_input = self.world.tys.has_alias(es) && self.projects_input(*output, inputs);
+                    if (dyn_inner.is_none() || self.world.tys.has_dyn(*output)) && !slice_expect && !projected_input {
                         let snap = self.snapshot();
                         if !self.unify(*output, exp_ty) {
                             self.rollback(snap);
@@ -11983,11 +11984,11 @@ impl<'a> Cx<'a> {
                             let elem = self.world.tys.arg(out_norm, 0);
                             let _ = self.unify(elem, item_ty);
                         } else if oname == "Box"
-                            && !self.world.tys.args_of(out_norm).is_empty()
-                            && self.world.tys.kind(self.world.tys.arg(out_norm, 0)) == K::Slice
+                            && let Some(&inner) = self.world.tys.args_of(out_norm).first()
+                            && matches!(self.world.tys.kind(inner), K::Slice | K::Var)
                         {
-                            let elem = self.world.tys.inner(self.world.tys.arg(out_norm, 0));
-                            let _ = self.unify(elem, item_ty);
+                            let slice = self.world.tys.slice(item_ty);
+                            let _ = self.unify(inner, slice);
                         } else if matches!(oname, "BTreeMap" | "HashMap") && self.world.tys.args_of(out_norm).len() >= 2 {
                             let k_ty = self.world.tys.arg(out_norm, 0);
                             let v_ty = self.world.tys.arg(out_norm, 1);
@@ -14860,10 +14861,10 @@ impl<'a> Cx<'a> {
         let is_param = skind == K::Param;
         let mut inherent_buf = [0u32; 8];
         let mut inherent_len = 0usize;
+        let mut receiver_target = None;
         let mut inherent_heap: Vec<u32> = Vec::new();
         if !is_param && !matches!(skind, K::Ref | K::RefMut) {
             let mut is_local_adt = false;
-            let mut receiver_target = None;
             if skind == K::Adt {
                 let adt = self.world.tys.a(s);
                 is_local_adt = !self.is_ext(adt);
@@ -15097,7 +15098,12 @@ impl<'a> Cx<'a> {
                         || (skind == K::Adt && self.world.tys.has_infer(s))
                     {
                         let resolved = self.resolve_vars(s);
-                        for (trait_def, prefix) in self.param_bounds(resolved) {
+                        let mut bounds = self.param_bounds(resolved);
+                        if let Some(target) = receiver_target {
+                            let target = self.resolve_vars(target);
+                            bounds.extend(self.param_bounds(target));
+                        }
+                        for (trait_def, prefix) in bounds {
                             let prefix: Vec<_> = prefix.into_iter().map(|arg| self.resolve_vars(arg)).collect();
                             if let Some(method) = self.world.trait_method_sym(trait_def, name)
                                 && self.world.def_has_self.contains(method)

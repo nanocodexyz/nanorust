@@ -432,6 +432,24 @@ pub fn resolve_module_path(world: &mut World, items: &Items, module: u32, src: &
     extern_path(world, src, segs).map(PathRes::Def)
 }
 
+fn tuple_constructor(src: &Src, node: u32) -> bool {
+    if src.children(node).iter().any(|&child| src.kind(child) == N::TupleField) {
+        return true;
+    }
+    let ident = if src.kind(node) == N::Variant {
+        src.first_ident(node)
+    } else {
+        src.keyword_ident(node, T::KwStruct)
+    };
+    let Some(ident) = ident else { return false };
+    let start = src
+        .children(node)
+        .into_iter()
+        .find(|&child| src.kind(child) == N::Generics)
+        .map_or(ident + 1, |generics| src.hi(generics));
+    start + 1 < src.hi(node) && src.tok(start) == T::OpenParen && src.tok(start + 1) == T::CloseParen
+}
+
 fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: u32, module: u32, enclosing_def: u32) -> Vec<u32> {
     let mut modules = Vec::new();
     collect_body_items_nested(world, items, (file, fn_node), module, enclosing_def, &[], &mut modules);
@@ -578,7 +596,7 @@ fn collect_body_items_nested(
                 items.def_file.insert(def, file);
                 if kind == N::ItemStruct {
                     let src = items.files[file as usize].src();
-                    let tuple_like = src.children(node).iter().any(|c| src.kind(*c) == N::TupleField);
+                    let tuple_like = tuple_constructor(&src, node);
                     let unit = !src
                         .children(node)
                         .iter()
@@ -597,7 +615,7 @@ fn collect_body_items_nested(
                             .filter(|c| src.kind(*c) == N::Variant && !cfg_off(&src, items.cfg_for(file), *c))
                             .map(|v| {
                                 let tok = src.first_ident(v).expect("variant name");
-                                let tuple_like = src.children(v).iter().any(|c| src.kind(*c) == N::TupleField);
+                                let tuple_like = tuple_constructor(&src, v);
                                 (v, src.ident(tok).to_string(), tuple_like)
                             })
                             .collect()
@@ -1144,7 +1162,7 @@ fn collect_in(
                 }
                 if kind == N::ItemStruct {
                     let src = items.files[file as usize].src();
-                    let tuple_like = src.children(node).iter().any(|child| src.kind(*child) == N::TupleField);
+                    let tuple_like = tuple_constructor(&src, node);
                     let unit = !src
                         .children(node)
                         .iter()
@@ -1214,7 +1232,7 @@ fn collect_in(
                             .filter(|child| src.kind(*child) == N::Variant && !cfg_off(&src, items.cfg_for(file), *child))
                             .map(|variant| {
                                 let token = src.first_ident(variant).expect("variant name");
-                                let tuple_like = src.children(variant).iter().any(|child| src.kind(*child) == N::TupleField);
+                                let tuple_like = tuple_constructor(&src, variant);
                                 (variant, src.ident(token).to_string(), tuple_like)
                             })
                             .collect()
@@ -1234,7 +1252,17 @@ fn collect_in(
                 items.pending.push((def, file));
             }
             N::ItemConst | N::ItemStatic => {
-                let Some(name) = name else { continue };
+                let Some(name) = name else {
+                    if kind == N::ItemConst && body_block(&items.files[file as usize].src(), node).is_some() {
+                        let anon = world.syms.intern(&format!("{{constant#{node}}}"));
+                        let def = world.add_def(DefKind::Const, anon, module, node);
+                        items.def_file.insert(def, file);
+                        for local in collect_initializer_items(world, items, file, node, module, def) {
+                            item_nodes.push(local);
+                        }
+                    }
+                    continue;
+                };
                 let def = world.add_def(
                     if kind == N::ItemConst { DefKind::Const } else { DefKind::Static },
                     name,
@@ -6683,7 +6711,7 @@ fn eval_const_fn_with_consts(
             N::Param => {
                 let pchildren = src.children(child);
                 if let Some(&pat) = pchildren.first() {
-                    let ty = ctfe_param_numeric_ty(world, def, param_pats.len(), &src, pchildren.get(1).copied());
+                    let ty = ctfe_param_ty(world, def, param_pats.len(), &src, pchildren.get(1).copied());
                     param_pats.push((pat, ty));
                 }
             }
@@ -7242,7 +7270,7 @@ fn ctfe_call_fn(
             N::Param => {
                 let pchildren = src.children(child);
                 if let Some(&pat) = pchildren.first() {
-                    let ty = ctfe_param_numeric_ty(world, def, param_pats.len(), &src, pchildren.get(1).copied());
+                    let ty = ctfe_param_ty(world, def, param_pats.len(), &src, pchildren.get(1).copied());
                     param_pats.push((pat, ty));
                 }
             }
@@ -7570,13 +7598,14 @@ fn ctfe_eval_binop(world: &World, op: &str, l: ConstVal, r: ConstVal) -> Option<
     }
 }
 
-fn ctfe_param_numeric_ty(world: &mut World, def: u32, index: usize, src: &Src, ty_node: Option<u32>) -> Ty {
+fn ctfe_param_ty(world: &mut World, def: u32, index: usize, src: &Src, ty_node: Option<u32>) -> Ty {
     let sig = world.def_ty[def as usize];
     if !sig.is_none()
         && world.tys.kind(sig) == K::FnPtr
         && let Some(&raw) = world.tys.args_of(sig).get(index)
         && let ty = world.normalize_deep(raw)
-        && world.tys.kind(ty).is_numeric()
+        && (world.tys.kind(ty).is_numeric()
+            || (world.tys.kind(ty) == K::Ref && matches!(world.tys.kind(world.tys.inner(ty)), K::Array | K::Slice)))
     {
         return ty;
     }
@@ -8780,6 +8809,44 @@ fn ctfe_expr_with_output(
                 *output = Tys::prim(K::U64);
                 return Some(CtfeCtrl::Val(ConstVal::Int(u128::from(bits))));
             }
+            if name == "as_ptr" && kids.len() == 1 && !recv_ty.is_none() {
+                let seq = if world.tys.kind(recv_ty).is_ref() {
+                    world.tys.inner(recv_ty)
+                } else {
+                    recv_ty
+                };
+                if matches!(world.tys.kind(seq), K::Array | K::Slice)
+                    && let elem = world.tys.inner(seq)
+                    && matches!(world.tys.kind(elem), K::U8 | K::I8)
+                    && matches!(recv, ConstVal::Array(_) | ConstVal::Repeat(..) | ConstVal::Bytes(_))
+                {
+                    output.clone_from(&world.tys.ptr(elem, false));
+                    return Some(CtfeCtrl::Val(ConstVal::Ref(Box::new(recv))));
+                }
+            }
+            if name == "cast"
+                && !recv_ty.is_none()
+                && world.tys.kind(recv_ty) == K::Ptr
+                && matches!(world.tys.kind(world.tys.inner(recv_ty)), K::U8 | K::I8)
+                && let [_, generics] = *kids
+                && src.kind(generics) == N::GenericArgs
+                && let [target] = *src.children(generics)
+            {
+                let cx = TyCx {
+                    items,
+                    module,
+                    self_ty: CTFE_SELF_TY.with(|c| c.get()),
+                    params: Vec::new(),
+                    file,
+                    body_scope: &[],
+                    owner: NONE,
+                };
+                let elem = cx.lower_ty(world, target).ok()?;
+                if matches!(world.tys.kind(elem), K::U8 | K::I8) {
+                    output.clone_from(&world.tys.ptr(elem, false));
+                    return Some(CtfeCtrl::Val(ConstVal::Ref(Box::new(recv))));
+                }
+            }
             let int_kind = (!recv_ty.is_none()).then(|| world.tys.kind(recv_ty)).filter(|k| k.is_int());
             if kids.len() == 1
                 && matches!(name, "is_some" | "is_none")
@@ -9345,6 +9412,52 @@ fn ctfe_expr_with_output(
                 }
             }
             let cur_self = CTFE_SELF_TY.with(|c| c.get());
+            if kids.len() == 3
+                && let [root, module_seg, function] = segs.as_slice()
+                && matches!(seg_name(&src, *root), "core" | "std")
+                && seg_name(&src, *module_seg) == "slice"
+                && seg_name(&src, *function) == "from_raw_parts"
+                && let root_sym = world.syms.intern(seg_name(&src, *root))
+                && lookup_in(world, items, module, root_sym, true, 0).is_none_or(|def| world.ext.def_src.contains_key(&def))
+            {
+                let mut ptr_ty = Ty::NONE;
+                let ptr = ctfe_val(ctfe_expr_with_output(
+                    world,
+                    items,
+                    file,
+                    module,
+                    kids[1],
+                    env,
+                    depth + 1,
+                    budget,
+                    &mut ptr_ty,
+                )?)?;
+                let ConstVal::Ref(data) = ptr else { return None };
+                if ptr_ty.is_none() || world.tys.kind(ptr_ty) != K::Ptr {
+                    return None;
+                }
+                let elem = world.tys.inner(ptr_ty);
+                if !matches!(world.tys.kind(elem), K::U8 | K::I8) {
+                    return None;
+                }
+                let len = ctfe_val(ctfe_expr(world, items, file, module, kids[2], env, depth + 1, budget)?)?;
+                let len = usize::try_from(ctfe_as_int(world, &len)?).ok()?;
+                budget.clone_from(&budget.checked_sub(u32::try_from(len).ok()?)?);
+                let signed = world.tys.kind(elem) == K::I8;
+                let byte = |bits: u8| ConstVal::Int(if signed { bits as i8 as i128 as u128 } else { u128::from(bits) });
+                let convert = |v: &ConstVal| ctfe_as_int(world, v).map(|bits| byte(bits as u8));
+                let bytes = match *data {
+                    ConstVal::Array(elements) if len <= elements.len() => {
+                        ConstVal::Array(elements[..len].iter().map(convert).collect::<Option<Vec<_>>>()?)
+                    }
+                    ConstVal::Repeat(value, count) if len <= count => ConstVal::Repeat(Box::new(convert(&value)?), len),
+                    ConstVal::Bytes(bytes) if len <= bytes.len() => ConstVal::Array(bytes[..len].iter().copied().map(byte).collect()),
+                    _ => return None,
+                };
+                let slice = world.tys.slice(elem);
+                output.clone_from(&world.tys.reference(slice, false));
+                return Some(CtfeCtrl::Val(ConstVal::Ref(Box::new(bytes))));
+            }
             if kids.len() == 2 && is_str_from_utf8(world, items, module, &src, &segs) {
                 let bytes = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)?;
                 return Some(CtfeCtrl::Val(ctfe_from_utf8(world, bytes, budget)?));

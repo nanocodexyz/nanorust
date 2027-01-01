@@ -4008,7 +4008,15 @@ impl<'a> Lower<'a> {
                         | "core::str::error::Utf8Error"
                         | "std::env::VarError"
                 )
-                || self.world.path_eq(adt, "core::marker::PhantomData")
+                || matches!(
+                    p.as_str(),
+                    "core::marker::PhantomData"
+                        | "core::marker::PhantomPinned"
+                        | "core::cell::UnsafeCell"
+                        | "core::task::poll::Poll"
+                        | "core::pin::Pin"
+                )
+                || (p == "core::ptr::non_null::NonNull" && matches!(self.lay(inner_ty)?.repr, Repr::Scalar(_)))
                 || self.x86_integer_vector(inner_ty).is_some()
                 || self.is_atomic_pointer(inner_ty)
                 || self.world.prelude_def("String", true) == Some(adt)
