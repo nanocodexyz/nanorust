@@ -7393,6 +7393,27 @@ impl<'a> Lower<'a> {
                 if self.emit_hasher_write_int(h_addr, h_ty, values[1].0, values[1].1, expr)? {
                     return Ok(Some(V::Zst));
                 }
+            } else if let Some(suffix) = name.strip_prefix("write_i")
+                && let Some(hasher) = self.world.path_def("core::hash::Hasher")
+                && let Some(signed) = self.world.trait_method(hasher, &name)
+                && let Some((signed_impl, _)) = self.world.resolve_trait_call(signed, &[h_ty])
+                && signed_impl == signed
+                && let Some(unsigned) = self.world.trait_method(hasher, &format!("write_u{suffix}"))
+                && let Some((target, params)) = self.world.resolve_trait_call(unsigned, &[h_ty])
+                && target != unsigned
+            {
+                let args = self.world.tys.tuple(&params);
+                let abi = self.abi_for(target, args, expr)?;
+                let int = match self.world.tys.kind(values[1].1) {
+                    K::I8 => K::U8,
+                    K::I16 => K::U16,
+                    K::I32 => K::U32,
+                    K::I64 => K::U64,
+                    K::I128 => K::U128,
+                    K::Isize => K::Usize,
+                    _ => return Ok(None),
+                };
+                return self.call_args(&abi, &[values[0], (values[1].0, Tys::prim(int))], ret_ty).map(Some);
             } else if let Some(hasher_trait) = self.world.path_def("core::hash::Hasher")
                 && let Some(this_m) = self.world.trait_method(hasher_trait, &name)
                 && let Some((m_fn, m_list)) = self.world.resolve_trait_call(this_m, &[h_ty])

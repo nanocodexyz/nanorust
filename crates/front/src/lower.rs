@@ -1168,7 +1168,7 @@ impl<'a> Lower<'a> {
         {
             return Ok(cached == 2);
         }
-        let res = self.needs_drop_depth(ty, 0)?;
+        let res = self.world.needs_drop_depth(ty, 0)?;
         if !ty.is_scratch() {
             let idx = ty.0 as usize;
             if idx >= self.ctx.drop_cache.len() {
@@ -1178,12 +1178,14 @@ impl<'a> Lower<'a> {
         }
         Ok(res)
     }
+}
 
-    fn needs_drop_depth(&mut self, ty: Ty, depth: u8) -> R<bool> {
+impl World {
+    pub(crate) fn needs_drop_depth(&mut self, ty: Ty, depth: u8) -> R<bool> {
         if depth >= 16 {
             return Ok(false);
         }
-        match self.world.needs_drop(ty) {
+        match self.needs_drop(ty) {
             Some(true) => Ok(true),
             Some(false) => self.needs_drop_structural(ty, depth),
             None => unsupported("type whose drop glue is unknown", NONE),
@@ -1195,8 +1197,8 @@ impl<'a> Lower<'a> {
         let borrowed = meta.awaits.iter().flat_map(|aw| aw.borrowed.iter().map(|&(_, ty)| ty));
         let extras = meta.extra_slots.iter().map(|&(_, ty)| ty);
         for raw in meta.local_tys.iter().copied().chain(futures).chain(borrowed).chain(extras) {
-            let sub = self.world.subst_ty(raw, args);
-            let ty = self.world.normalize_deep(sub);
+            let sub = self.subst_ty(raw, args);
+            let ty = self.normalize_deep(sub);
             if self.needs_drop_depth(ty, depth + 1)? {
                 return Ok(true);
             }
@@ -1205,16 +1207,16 @@ impl<'a> Lower<'a> {
     }
 
     fn needs_drop_structural(&mut self, ty: Ty, depth: u8) -> R<bool> {
-        match self.world.tys.kind(ty) {
+        match self.tys.kind(ty) {
             K::Array => {
-                if self.world.tys.b(ty) == 0 {
+                if self.tys.b(ty) == 0 {
                     return Ok(false);
                 }
-                let inner = self.world.tys.inner(ty);
+                let inner = self.tys.inner(ty);
                 self.needs_drop_depth(inner, depth + 1)
             }
             K::Tuple => {
-                let elems = self.world.tys.args_of(ty).to_vec();
+                let elems = self.tys.args_of(ty).to_vec();
                 for elem in elems {
                     if self.needs_drop_depth(elem, depth + 1)? {
                         return Ok(true);
@@ -1223,17 +1225,17 @@ impl<'a> Lower<'a> {
                 Ok(false)
             }
             K::Closure => {
-                let id = self.world.tys.a(ty) as usize;
-                let args = self.world.tys.args_of(ty).to_vec();
-                if self.world.closures[id].kind == ClosureKind::Async
-                    && let Some(meta) = self.world.async_block_meta.get(&(id as u32)).cloned()
+                let id = self.tys.a(ty) as usize;
+                let args = self.tys.args_of(ty).to_vec();
+                if self.closures[id].kind == ClosureKind::Async
+                    && let Some(meta) = self.async_block_meta.get(&(id as u32)).cloned()
                 {
                     return self.async_needs_drop(&meta, &args, depth);
                 }
-                let captures = self.world.closures[id].captures.clone();
+                let captures = self.closures[id].captures.clone();
                 for cap in captures {
                     if cap.mode == CaptureMode::ByValue {
-                        let fty = self.world.subst_ty(cap.ty, &args);
+                        let fty = self.subst_ty(cap.ty, &args);
                         if self.needs_drop_depth(fty, depth + 1)? {
                             return Ok(true);
                         }
@@ -1242,40 +1244,40 @@ impl<'a> Lower<'a> {
                 Ok(false)
             }
             K::Adt => {
-                let def = self.world.tys.a(ty);
-                let hash = self.world.def_hash.get(&def).copied();
-                if (hash.is_some() && hash == self.world.ext.lang.get("manually_drop").copied()) || self.world.kind(def) == DefKind::Union {
+                let def = self.tys.a(ty);
+                let hash = self.def_hash.get(&def).copied();
+                if (hash.is_some() && hash == self.ext.lang.get("manually_drop").copied()) || self.kind(def) == DefKind::Union {
                     return Ok(false);
                 }
-                if self.world.has_drop_impl(def) {
+                if self.has_drop_impl(def) {
                     return Ok(true);
                 }
-                if self.world.ext.def_src.contains_key(&def) && !self.world.load_adt(def) {
+                if self.ext.def_src.contains_key(&def) && !self.load_adt(def) {
                     return Ok(false);
                 }
-                let args = self.world.tys.args_of(ty).to_vec();
+                let args = self.tys.args_of(ty).to_vec();
                 let mut fields = Vec::new();
-                if self.world.kind(def) == DefKind::Opaque {
-                    if let Some(meta) = self.world.async_meta.get(&def).cloned() {
+                if self.kind(def) == DefKind::Opaque {
+                    if let Some(meta) = self.async_meta.get(&def).cloned() {
                         return self.async_needs_drop(&meta, &args, depth);
                     }
-                    if let Some(&concrete) = self.world.opaque_concrete.get(&def) {
-                        let sub = self.world.subst_ty(concrete, &args);
-                        let fty = self.world.normalize_deep(sub);
+                    if let Some(&concrete) = self.opaque_concrete.get(&def) {
+                        let sub = self.subst_ty(concrete, &args);
+                        let fty = self.normalize_deep(sub);
                         return self.needs_drop_depth(fty, depth + 1);
                     }
                     return Ok(false);
                 }
-                if self.world.kind(def) == DefKind::Enum {
-                    for variant in self.world.def_variants[def as usize].clone() {
-                        fields.extend(self.world.def_fields[variant as usize].iter().map(|f| f.ty));
+                if self.kind(def) == DefKind::Enum {
+                    for variant in self.def_variants[def as usize].clone() {
+                        fields.extend(self.def_fields[variant as usize].iter().map(|f| f.ty));
                     }
                 } else {
-                    fields.extend(self.world.def_fields[def as usize].iter().map(|f| f.ty));
+                    fields.extend(self.def_fields[def as usize].iter().map(|f| f.ty));
                 }
                 for raw in fields {
-                    let fty = self.world.subst_ty(raw, &args);
-                    if fty != ty && !self.world.tys.has_param(fty) && self.needs_drop_depth(fty, depth + 1)? {
+                    let fty = self.subst_ty(raw, &args);
+                    if fty != ty && !self.tys.has_param(fty) && self.needs_drop_depth(fty, depth + 1)? {
                         return Ok(true);
                     }
                 }
@@ -1284,7 +1286,9 @@ impl<'a> Lower<'a> {
             _ => Ok(false),
         }
     }
+}
 
+impl<'a> Lower<'a> {
     fn live_owned(&self, depth: usize) -> Vec<Owned> {
         let items = self.scopes.items_from(depth);
         if self.temps.is_empty() && items.is_empty() {
@@ -4322,6 +4326,14 @@ impl<'a> Lower<'a> {
                     let place = self.locals[local as usize];
                     Ok(place)
                 }
+                Res::BodyConst(_) if !self.want_mut && self.t.adj(expr).coerce == Coerce::None => {
+                    if let Some(promoted) = self.try_promote_const_place(expr)? {
+                        return Ok(promoted);
+                    }
+                    let value = self.expr(expr)?;
+                    let ty = self.node_ty(expr);
+                    self.spill(value, ty)
+                }
                 Res::Def(def) if self.world.kind(def) == DefKind::Static && !self.world.tls_statics.contains_key(&def) => {
                     let ty = self.node_ty(expr);
                     let id = self.static_data(def, ty, expr)?;
@@ -6507,6 +6519,7 @@ impl<'a> Lower<'a> {
                 self.try_eval_rvalue_const(inner, depth + 1)
             }
             N::ExprPath => match self.t.res(expr) {
+                Res::BodyConst(item) => self.t.body_consts.get(&item).map(|(_, value)| value.clone()),
                 Res::Def(def) if matches!(self.world.kind(def), DefKind::Const | DefKind::AssocConst) => {
                     let (resolved, args) = self.resolve_const_for_expr(def, expr);
                     self.world
@@ -14569,7 +14582,7 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some(items) = self.items
-            && !subst_args.is_empty()
+            && (!subst_args.is_empty() || self.world.kind(self.world.def_parent[cdef as usize]) == DefKind::Trait)
             && let Some(value) = crate::collect::eval_const_instance(self.world, items, cdef, &subst_args)
         {
             return Some(value);
@@ -20828,7 +20841,10 @@ impl<'a> Lower<'a> {
                             return Ok(Some(V::Scalar(self.b.binary(BinaryOp::Band, nz, is_z))));
                         }
                         "trailing_zeros" | "leading_zeros" | "trailing_ones" | "leading_ones" | "count_ones"
-                            if rk.is_int() && dk == K::U32 =>
+                            if dk == K::U32
+                                && (rk.is_int()
+                                    || (rk == K::Adt
+                                        && self.world.path_eq(self.world.tys.a(values[0].1), "core::num::nonzero::NonZero"))) =>
                         {
                             let mut a = self.scalar(values[0].0, values[0].1)?;
                             let ir = self.b.body.value_type(a);

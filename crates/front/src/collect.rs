@@ -5542,7 +5542,8 @@ pub fn eval_const_with_self(
         N::ExprStruct => {
             let children = src.children(node);
             let path = *children.first()?;
-            let def = resolve_const_path_def(world, items, module, self_ty, &src, path, true)?;
+            let def = resolve_const_path_def(world, items, module, self_ty, &src, path, true)
+                .or_else(|| block_struct(world, items, file, &src, path))?;
             if !matches!(world.kind(def), DefKind::Struct | DefKind::Variant) {
                 return None;
             }
@@ -6303,6 +6304,35 @@ fn nonzero_new_owner(world: &mut World, items: &Items, module: u32, src: &Src, p
     false
 }
 
+fn block_struct(world: &World, items: &Items, file: u32, src: &Src, path: u32) -> Option<u32> {
+    if items.body_item_defs.is_empty() {
+        return None;
+    }
+    let [segment] = *segments(src, path).as_slice() else { return None };
+    let name = seg_name(src, segment);
+    for node in path + 1..src.ast.kind.len() as u32 {
+        if src.first(node) > path {
+            continue;
+        }
+        if matches!(src.kind(node), N::ItemFn | N::ItemMod) {
+            break;
+        }
+        if src.kind(node) != N::Block {
+            continue;
+        }
+        for stmt in src.children(node) {
+            if src.kind(stmt) == N::StmtItem
+                && let Some(item) = src.first_child_of_kind(stmt, N::ItemStruct)
+                && let Some(&def) = items.body_item_defs.get(&(file, item))
+                && world.name(def) == name
+            {
+                return Some(def);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_const_path_def(world: &mut World, items: &Items, module: u32, self_ty: Ty, src: &Src, path: u32, types_ns: bool) -> Option<u32> {
     let path_kids = src.children(path);
     if path_kids.len() >= 2 && src.kind(path_kids[0]).category() == nanorust_syntax::Category::Ty {
@@ -6553,10 +6583,20 @@ fn projected_const(world: &mut World, parent: u32, index: usize, args: &[Ty], na
 pub(crate) fn eval_const_instance(world: &mut World, items: &Items, def: u32, args: &[Ty]) -> Option<ConstVal> {
     let file = *items.def_file.get(&def)?;
     let parent = world.def_parent[def as usize];
-    let params = items.params.get(&parent)?;
-    if params.len() != args.len() {
-        return None;
-    }
+    let (params, concrete) = if world.kind(parent) == DefKind::Trait {
+        let &[ty] = args else { return None };
+        if world.tys.has_param(ty) {
+            return None;
+        }
+        (&[][..], ty)
+    } else {
+        let params = items.params.get(&parent)?;
+        if params.len() != args.len() {
+            return None;
+        }
+        let self_ty = world.impl_self.get(&parent).copied()?;
+        (params.as_slice(), world.subst_ty(self_ty, args))
+    };
     let src = items.files[file as usize].src();
     let node = world.def_node[def as usize];
     let body = src
@@ -6603,8 +6643,6 @@ pub(crate) fn eval_const_instance(world: &mut World, items: &Items, def: u32, ar
             });
         }
     }
-    let self_ty = world.impl_self.get(&parent).copied()?;
-    let concrete = world.subst_ty(self_ty, args);
     let mut budget = CTFE_STEPS_MAX;
     let module = module_of(world, def);
     let previous = CTFE_SELF_TY.with(|cell| cell.replace(concrete));
@@ -8595,7 +8633,8 @@ fn ctfe_expr_with_output(
             let children = src.children(node);
             let path = *children.first()?;
             let cur_self = CTFE_SELF_TY.with(|c| c.get());
-            let def = resolve_const_path_def(world, items, module, cur_self, &src, path, true)?;
+            let def = resolve_const_path_def(world, items, module, cur_self, &src, path, true)
+                .or_else(|| block_struct(world, items, file, &src, path))?;
             if !matches!(world.kind(def), DefKind::Struct | DefKind::Variant) {
                 return None;
             }
@@ -9170,7 +9209,7 @@ fn ctfe_expr_with_output(
                 if matches!(last, "null" | "null_mut") {
                     return Some(CtfeCtrl::Val(ConstVal::Int(0)));
                 }
-                if matches!(last, "size_of" | "align_of")
+                if matches!(last, "size_of" | "align_of" | "needs_drop")
                     && let Some(ga) = seg_generic_args(&src, *segs.last()?)
                     && let Some(&targ) = src.children(ga).first()
                 {
@@ -9202,8 +9241,12 @@ fn ctfe_expr_with_output(
                         }
                         && ty != Tys::ERROR
                         && !world.tys.has_param(ty)
-                        && let Ok(lid) = crate::layout::layout(world, ty)
                     {
+                        if last == "needs_drop" {
+                            let element = if world.tys.kind(ty) == K::Slice { world.tys.inner(ty) } else { ty };
+                            return Some(CtfeCtrl::Val(ConstVal::Bool(world.needs_drop_depth(element, 0).ok()?)));
+                        }
+                        let lid = crate::layout::layout(world, ty).ok()?;
                         let lay = &world.layouts[lid as usize];
                         let v = if last == "size_of" { lay.size as u128 } else { lay.align as u128 };
                         return Some(CtfeCtrl::Val(ConstVal::Int(v)));
@@ -9768,6 +9811,9 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
             }
             _ => {}
         }
+    }
+    if !relaxed_sized.is_empty() {
+        std::sync::Arc::make_mut(&mut world.relaxed_sized).extend(relaxed_sized.iter().map(|&index| (def, index)));
     }
     if world.kind(def) == DefKind::Impl
         && !self_ty.is_none()
