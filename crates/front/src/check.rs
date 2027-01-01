@@ -198,6 +198,7 @@ struct ClosureFrame {
 #[derive(Clone, Copy)]
 enum DeferredBound {
     Call(u32, Ty),
+    Collect { item: Ty, target: Ty },
     From { trait_def: u32, source: Ty, target: Ty },
     Associated { path: u32, trait_def: u32, receiver: Ty },
 }
@@ -931,6 +932,17 @@ impl<'a> Cx<'a> {
             let assoc = self.world.tys.a(alias_ty);
             let parent = self.world.def_parent[assoc as usize];
             let arg0 = self.world.tys.args_of(alias_ty).first().copied();
+            if parent != NONE
+                && self.world.name(assoc) == "Output"
+                && self.world.name(parent) == "SliceIndex"
+                && let &[index, target] = self.world.tys.args_of(alias_ty)
+                && self.kind_of(index) == K::Var
+                && matches!(self.kind_of(target), K::Slice | K::Array)
+            {
+                let slice = self.shallow(target);
+                let elem = self.world.tys.inner(slice);
+                return self.unify(elem, adt_ty) && self.unify(index, Tys::USIZE);
+            }
             if parent != NONE
                 && self.world.name(assoc) == "Owned"
                 && self.world.name(parent) == "ToOwned"
@@ -7661,6 +7673,21 @@ impl<'a> Cx<'a> {
         let Some(out_ty) = self.future_output_of(fut_s) else {
             return unsupported("await on non-Future type", expr);
         };
+        if self.world.tys.kind(fut_s) == K::Adt
+            && self.world.kind(self.world.tys.a(fut_s)) != DefKind::Opaque
+            && let Some(trait_def) = self
+                .world
+                .lang_def("into_future")
+                .or_else(|| self.world.path_def("core::future::into_future::IntoFuture"))
+            && let Some(hash) = self.world.def_hash.get(&trait_def).copied()
+            && let Some(converted) = self.world.normalize(hash, fut_s, "IntoFuture")
+        {
+            let converted = self.normalize(converted);
+            if converted != fut_s {
+                let args = self.world.tys.tuple(&[converted]);
+                self.set_args(expr, args);
+            }
+        }
         self.set_res(expr, Res::Await);
         Ok(out_ty)
     }
@@ -10655,7 +10682,10 @@ impl<'a> Cx<'a> {
                     let inner = self.normalize(target);
                     match self.world.tys.kind(inner) {
                         K::Dyn => {
-                            if let Some((_, inputs, output)) = self.world.dyn_fn_sig(self.world.tys.a(inner)) {
+                            if let Some((kind, inputs, output)) = self.world.dyn_fn_sig(self.world.tys.a(inner)) {
+                                if kind == ClosureKind::FnOnce && self.world.lang_def("owned_box") == Some(self.world.tys.a(s)) {
+                                    self.mark_owned_receiver_capture(callee);
+                                }
                                 self.adj_mut(callee).overloaded |= ov_mask;
                                 self.adj_mut(callee).derefs = derefs;
                                 self.check_args(args, &inputs, expr)?;
@@ -10798,7 +10828,9 @@ impl<'a> Cx<'a> {
                 } else {
                     dst_inner
                 };
-                let use_io = if let Some(io_trait) = self.world.path_def("std::io::Write") {
+                let use_io = if self.world.tys.kind(dst_norm) == K::RefMut && self.world.tys.kind(dst_inner) == K::Slice {
+                    self.unify(self.world.tys.inner(dst_inner), Tys::U8)
+                } else if let Some(io_trait) = self.world.path_def("std::io::Write") {
                     let has_fmt = self
                         .world
                         .path_def("core::fmt::Write")
@@ -12515,7 +12547,13 @@ impl<'a> Cx<'a> {
                 let deque_range = matches!(name_text, "range" | "range_mut")
                     && self.world.tys.kind(s) == K::Adt
                     && self.world.path_eq(self.world.tys.a(s), "alloc::collections::vec_deque::VecDeque");
-                if (deque_range || matches!(name_text, "replace_range" | "drain" | "splice" | "slice")) && !args.is_empty() {
+                if (deque_range
+                    || matches!(
+                        name_text,
+                        "replace_range" | "drain" | "splice" | "slice" | "copy_within" | "extract_if"
+                    ))
+                    && !args.is_empty()
+                {
                     let arg0_ty = self.t.ty(args[0]);
                     if !arg0_ty.is_none() {
                         self.unify_range_intvar(arg0_ty);
@@ -12760,6 +12798,13 @@ impl<'a> Cx<'a> {
                         .param_projection(iter_trait, recv_norm, "Item")
                         .or_else(|| self.iter_item_ty(recv_norm, 0))
                         .or_else(|| self.world.normalize(iter_hash, recv_norm, "Item"));
+                    if let Some(item) = item
+                        && method_parent == iter_trait
+                        && self.world.tys.kind(out_norm) == K::Var
+                        && self.has_unresolved(item)
+                    {
+                        self.deferred_bounds.push(DeferredBound::Collect { item, target: out_norm });
+                    }
                     if let Some(item_ty) = item
                         && matches!(self.world.tys.kind(out_norm), K::Param | K::Alias)
                         && self.has_unresolved(item_ty)
@@ -12998,6 +13043,11 @@ impl<'a> Cx<'a> {
                         self.mark_place_mut_capture(receiver);
                     }
                     self.check_args_for_def(method, &generic, &raw_inputs[1..], &args, &inputs[1..], expr)?;
+                    if name_text == "copy_within"
+                        && let Some(&range) = args.first()
+                    {
+                        self.unify_range_intvar(self.t.ty(range));
+                    }
                     output = self.normalize(output);
                     self.apply_def_projections(method, &generic, expr)?;
                     let tuple = self.world.tys.tuple(&generic);
@@ -13374,6 +13424,28 @@ impl<'a> Cx<'a> {
         for (local, mut mode) in frame.captures {
             let local_ty = self.t.locals[local as usize].ty;
             let root = self.shallow(local_ty);
+            if precise
+                && mode == CaptureMode::ByRef
+                && self.world.tys.kind(root) == K::Ref
+                && (self.src.first(body)..=body)
+                    .filter(|&node| self.src.kind(node) == N::ExprPath && self.t.res(node) == Res::Local(local))
+                    .all(|node| {
+                        let adj = self.t.adj(node);
+                        if adj.derefs != 0 {
+                            return true;
+                        }
+                        let mut parent = node + 1;
+                        while parent <= body && self.src.first(parent) > node {
+                            parent += 1;
+                        }
+                        parent <= body
+                            && self.src.first_child(parent) == Some(node)
+                            && ((self.src.kind(parent) == N::ExprUnary && self.src.tok(self.src.lo(parent)) == T::Star)
+                                || (self.src.kind(parent) == N::ExprMethod && adj.autoref == 0))
+                    })
+            {
+                mode = CaptureMode::ByValue;
+            }
             let drop_struct = self.world.tys.kind(root) == K::Adt && self.world.has_drop_impl(self.world.tys.a(root));
             if (self.world.tys.kind(root) == K::Tuple
                 || (self.world.tys.kind(root) == K::Adt
@@ -14080,6 +14152,12 @@ impl<'a> Cx<'a> {
                         args.push(self.world.tys.adt(g, &[]));
                     }
                     collection = self.world.tys.adt(vd, &args);
+                } else if self.world.tys.kind(collection) == K::Adt
+                    && self.world.prelude_def("Vec", true) == Some(self.world.tys.a(collection))
+                    && let Some(&elem) = self.world.tys.args_of(collection).first()
+                    && self.kind_of(elem) == K::Var
+                {
+                    self.unify(elem, item);
                 } else if let Some(extend) = self.world.path_def("core::iter::traits::collect::Extend") {
                     self.unify_unique_trait_impl(extend, &[collection, item])?;
                 }
@@ -16760,6 +16838,16 @@ impl<'a> Cx<'a> {
         for index in 0..self.deferred_bounds.len() {
             let (def, tuple) = match self.deferred_bounds[index] {
                 DeferredBound::Call(def, tuple) => (def, tuple),
+                DeferredBound::Collect { item, target } => {
+                    let target = self.normalize(target);
+                    if self.world.tys.kind(target) == K::Adt
+                        && self.world.prelude_def("Vec", true) == Some(self.world.tys.a(target))
+                        && let Some(&elem) = self.world.tys.args_of(target).first()
+                    {
+                        self.unify(elem, item);
+                    }
+                    continue;
+                }
                 DeferredBound::From { trait_def, source, target } => {
                     self.unify_unique_trait_impl(trait_def, &[target, source])?;
                     continue;

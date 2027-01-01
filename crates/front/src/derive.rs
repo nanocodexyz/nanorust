@@ -3734,6 +3734,15 @@ fn emit_named_fields_visitor_body(
                 FieldDefault::None => {
                     if uses_container_def {
                         format!("__cdef.as_ref().unwrap().{fnm}.clone()")
+                    } else if fa.de_with.is_none()
+                        && f.ty.split_once('<').is_some_and(|(name, _)| {
+                            matches!(
+                                name.trim().trim_start_matches("::"),
+                                "Option" | "core::option::Option" | "std::option::Option"
+                            )
+                        })
+                    {
+                        "core::option::Option::None".to_string()
                     } else {
                         format!("return core::result::Result::Err(<__A::Error as {sc}::de::Error>::missing_field({wlit}))")
                     }

@@ -4732,6 +4732,10 @@ impl<'a> Lower<'a> {
                         | "alloc::collections::TryReserveError"
                         | "std::fs::Permissions"
                         | "core::slice::iter::Iter"
+                        | "alloc::collections::btree::map::Iter"
+                        | "alloc::collections::btree::map::Keys"
+                        | "alloc::collections::btree::map::Values"
+                        | "alloc::collections::btree::set::Iter"
                         | "core::iter::sources::empty::Empty"
                         | "core::core_arch::x86::__m128i"
                         | "core::core_arch::x86::__m128"
@@ -11029,6 +11033,9 @@ impl<'a> Lower<'a> {
                 return Ok(Some(v));
             }
             if is_display_fmt {
+                if self.is_case_iter(receiver) {
+                    return self.case_display(values[0], values[1], ret_ty, expr);
+                }
                 if self.is_str_escape_display(receiver)
                     && let Some(val) = self.emit_escape_str_display_fmt(values[0], values[1], ret_ty, expr)?
                 {
@@ -11677,6 +11684,7 @@ impl<'a> Lower<'a> {
                     | "len"
                     | "is_empty"
                     | "collect"
+                    | "extract_if"
                     | "drain"
                     | "swap"
                     | "binary_search"
@@ -11804,6 +11812,7 @@ impl<'a> Lower<'a> {
                     | "read_to_end"
                     | "read_exact"
                     | "intersection"
+                    | "difference"
                     | "pop_first"
                     | "pop_last"
                     | "from_bits"
@@ -12016,6 +12025,7 @@ impl<'a> Lower<'a> {
                     | "skip_while"
                     | "take_while"
                     | "checked_ilog10"
+                    | "checked_ilog"
                     | "checked_add_signed"
                     | "saturating_add_signed"
                     | "saturating_abs"
@@ -14688,6 +14698,9 @@ impl<'a> Lower<'a> {
                 if let Some(v) = self.nonzero_display(values, ret_ty, expr)? {
                     return Ok(Some(v));
                 }
+                if self.is_case_iter(inner) {
+                    return self.case_display(values[0], values[1], ret_ty, expr);
+                }
                 if self.is_str_escape_display(inner)
                     && let Some(v) = self.emit_escape_str_display_fmt(values[0], values[1], ret_ty, expr)?
                 {
@@ -15152,6 +15165,7 @@ impl<'a> Lower<'a> {
             if self.world.tys.kind(inner) == K::Adt
                 && (self.world.prelude_def("Option", true) == Some(self.world.tys.a(inner))
                     || self.btree_map_layout(inner)?.is_some()
+                    || self.btree_set_layout(inner)?.is_some()
                     || self.is_hash_map_or_set(inner)?
                     || self.waker_layout_offsets(inner)?.is_some())
                 && let Some(clone_t) = self.world.lang_def("clone")
@@ -19792,6 +19806,94 @@ impl<'a> Lower<'a> {
     }
 
     #[inline(never)]
+    fn lower_integer_log(&mut self, name: &str, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let checked = if name == "ilog10" && ret_ty == Tys::U32 {
+            None
+        } else if name != "ilog10"
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
+            && self.world.tys.args_of(ret_ty) == [Tys::U32]
+        {
+            let opt_def = self.world.tys.a(ret_ty);
+            let Some(some_v) = self.adt_variant_by_name(opt_def, "Some") else {
+                return Ok(None);
+            };
+            let Some(none_v) = self.adt_variant_by_name(opt_def, "None") else {
+                return Ok(None);
+            };
+            Some((some_v, none_v, self.dest(ret_ty)?, self.b.create_block()))
+        } else {
+            return Ok(None);
+        };
+        let recv_ty = values[0].1;
+        let signed = self.world.tys.kind(recv_ty).is_signed();
+        let sv = self.scalar(values[0].0, recv_ty)?;
+        let wt = self.b.body.value_type(sv);
+        let zero = self.b.iconst(wt, 0);
+        let invalid_cc = if signed { IntCC::Sle } else { IntCC::Ule };
+        let nonpositive = self.b.icmp(invalid_cc, sv, zero);
+        let (base, is_bad) = if name == "checked_ilog" {
+            let base = self.scalar(values[1].0, recv_ty)?;
+            let one = self.b.iconst(wt, 1);
+            let bad_base = self.b.icmp(invalid_cc, base, one);
+            (base, self.b.binary(BinaryOp::Bor, nonpositive, bad_base))
+        } else {
+            (self.b.iconst(wt, 10), nonpositive)
+        };
+        let invalid = self.b.create_block();
+        let loop_init = self.b.create_block();
+        let loop_hdr = self.b.create_block();
+        let loop_body = self.b.create_block();
+        let ok_bb = self.b.create_block();
+        self.b.brif(is_bad, invalid, &[], loop_init, &[]);
+        self.b.switch_to_block(invalid);
+        if let Some((_, none_v, dest, join)) = checked {
+            let nv = self.construct(ret_ty, none_v, &[])?;
+            if let Some(d) = dest {
+                self.store(d, nv, ret_ty)?;
+            }
+            self.b.jump(join, &[]);
+        } else {
+            self.b.set_cold(invalid);
+            self.emit_panic_msg(None, "argument of integer logarithm must be positive", expr)?;
+        }
+        self.b.switch_to_block(loop_init);
+        let cur_var = self.b.declare_var(wt);
+        let cnt_var = self.b.declare_var(Type::I32);
+        let z32 = self.b.iconst(Type::I32, 0);
+        let o32 = self.b.iconst(Type::I32, 1);
+        self.b.def_var(cur_var, sv);
+        self.b.def_var(cnt_var, z32);
+        self.b.jump(loop_hdr, &[]);
+        self.b.switch_to_block(loop_hdr);
+        let cur = self.b.use_var(cur_var);
+        let can_divide = self.b.icmp(IntCC::Uge, cur, base);
+        self.b.brif(can_divide, loop_body, &[], ok_bb, &[]);
+        self.b.switch_to_block(loop_body);
+        let q = self.b.binary(BinaryOp::Udiv, cur, base);
+        self.b.def_var(cur_var, q);
+        let c = self.b.use_var(cnt_var);
+        let nc = self.b.binary(BinaryOp::Iadd, c, o32);
+        self.b.def_var(cnt_var, nc);
+        self.b.jump(loop_hdr, &[]);
+        self.b.switch_to_block(ok_bb);
+        let ans = self.b.use_var(cnt_var);
+        let Some((some_v, _, dest, join)) = checked else {
+            return Ok(Some(V::Scalar(ans)));
+        };
+        let sv_out = self.construct(ret_ty, some_v, &[V::Scalar(ans)])?;
+        if let Some(d) = dest {
+            self.store(d, sv_out, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(join);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
+    #[inline(never)]
     fn try_lower_std_method_tail(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
         let name = self.world.name(def).to_string();
         let path = self.world.path_small(def);
@@ -21333,94 +21435,11 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(self.b.use_var(res_var))));
             }
         }
-        if matches!(name.as_str(), "ilog10" | "checked_ilog10") && values.len() == 1 && rk.is_int() {
-            let checked = if name == "ilog10" && ret_ty == Tys::U32 {
-                None
-            } else if name == "checked_ilog10"
-                && self.world.tys.kind(ret_ty) == K::Adt
-                && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
-                && self.world.tys.args_of(ret_ty) == [Tys::U32]
-            {
-                let opt_def = self.world.tys.a(ret_ty);
-                let Some(some_v) = self.adt_variant_by_name(opt_def, "Some") else {
-                    return Ok(None);
-                };
-                let Some(none_v) = self.adt_variant_by_name(opt_def, "None") else {
-                    return Ok(None);
-                };
-                Some((some_v, none_v, self.dest(ret_ty)?, self.b.create_block()))
-            } else {
-                return Ok(None);
-            };
-            let sv = self.scalar(values[0].0, recv_ty)?;
-            let is_128 = matches!(rk, K::I128 | K::U128);
-            let wt = if is_128 { Type::I128 } else { Type::I64 };
-            let sir = self.b.body.value_type(sv);
-            let wv = if sir == wt {
-                sv
-            } else if rk.is_signed() {
-                self.b.cast(CastOp::Sext, wt, sv)
-            } else {
-                self.b.cast(CastOp::Zext, wt, sv)
-            };
-            let zero_w = self.b.iconst(wt, 0);
-            let ten_w = self.b.iconst(wt, 10);
-            let is_bad = if rk.is_signed() {
-                self.b.icmp(IntCC::Sle, wv, zero_w)
-            } else {
-                self.b.icmp(IntCC::Eq, wv, zero_w)
-            };
-            let invalid = self.b.create_block();
-            let loop_init = self.b.create_block();
-            let loop_hdr = self.b.create_block();
-            let loop_body = self.b.create_block();
-            let ok_bb = self.b.create_block();
-            self.b.brif(is_bad, invalid, &[], loop_init, &[]);
-            self.b.switch_to_block(invalid);
-            if let Some((_, none_v, dest, join)) = checked {
-                let nv = self.construct(ret_ty, none_v, &[])?;
-                if let Some(d) = dest {
-                    self.store(d, nv, ret_ty)?;
-                }
-                self.b.jump(join, &[]);
-            } else {
-                self.b.set_cold(invalid);
-                self.emit_panic_msg(None, "argument of integer logarithm must be positive", expr)?;
-            }
-            self.b.switch_to_block(loop_init);
-            let cur_var = self.b.declare_var(wt);
-            let cnt_var = self.b.declare_var(Type::I32);
-            let z32 = self.b.iconst(Type::I32, 0);
-            let o32 = self.b.iconst(Type::I32, 1);
-            self.b.def_var(cur_var, wv);
-            self.b.def_var(cnt_var, z32);
-            self.b.jump(loop_hdr, &[]);
-            self.b.switch_to_block(loop_hdr);
-            let cur = self.b.use_var(cur_var);
-            let ge10 = self.b.icmp(IntCC::Uge, cur, ten_w);
-            self.b.brif(ge10, loop_body, &[], ok_bb, &[]);
-            self.b.switch_to_block(loop_body);
-            let q = self.b.binary(BinaryOp::Udiv, cur, ten_w);
-            self.b.def_var(cur_var, q);
-            let c = self.b.use_var(cnt_var);
-            let nc = self.b.binary(BinaryOp::Iadd, c, o32);
-            self.b.def_var(cnt_var, nc);
-            self.b.jump(loop_hdr, &[]);
-            self.b.switch_to_block(ok_bb);
-            let ans = self.b.use_var(cnt_var);
-            let Some((some_v, _, dest, join)) = checked else {
-                return Ok(Some(V::Scalar(ans)));
-            };
-            let sv_out = self.construct(ret_ty, some_v, &[V::Scalar(ans)])?;
-            if let Some(d) = dest {
-                self.store(d, sv_out, ret_ty)?;
-            }
-            self.b.jump(join, &[]);
-            self.b.switch_to_block(join);
-            return match dest {
-                Some(d) => self.read(d, ret_ty).map(Some),
-                None => Ok(Some(V::Zst)),
-            };
+        if rk.is_int()
+            && ((matches!(name.as_str(), "ilog10" | "checked_ilog10") && values.len() == 1)
+                || (name == "checked_ilog" && values.len() == 2 && values[1].1 == recv_ty))
+        {
+            return self.lower_integer_log(&name, values, ret_ty, expr);
         }
         if matches!(name.as_str(), "saturating_abs" | "saturating_neg")
             && values.len() == 1
@@ -22327,7 +22346,7 @@ impl<'a> Lower<'a> {
         }
         if matches!(
             name.as_str(),
-            "is_unspecified" | "is_loopback" | "is_private" | "is_link_local" | "is_multicast" | "is_broadcast"
+            "is_unspecified" | "is_loopback" | "is_private" | "is_link_local" | "is_multicast" | "is_broadcast" | "is_documentation"
         ) && values.len() == 1
             && ret_ty == Tys::BOOL
         {
@@ -22352,6 +22371,17 @@ impl<'a> Lower<'a> {
                         "is_loopback" => {
                             let c = self.b.iconst(Type::I8, 127);
                             self.b.icmp(IntCC::Eq, b0, c)
+                        }
+                        "is_documentation" => {
+                            let mask = self.b.iconst(Type::I32, 0x00ff_ffff);
+                            let network = self.b.binary(BinaryOp::Band, raw32, mask);
+                            let mut found = self.b.iconst(Type::I8, 0);
+                            for octets in [[192, 0, 2, 0], [198, 51, 100, 0], [203, 0, 113, 0]] {
+                                let prefix = self.b.iconst(Type::I32, u32::from_le_bytes(octets) as u128);
+                                let eq = self.b.icmp(IntCC::Eq, network, prefix);
+                                found = self.b.binary(BinaryOp::Bor, found, eq);
+                            }
+                            found
                         }
                         "is_broadcast" => {
                             let m = self.b.iconst(Type::I32, u32::MAX as u128);
@@ -23474,7 +23504,18 @@ impl<'a> Lower<'a> {
             && ret_ty == Tys::BOOL
         {
             let inner = self.world.tys.inner(recv_ty);
-            if let Some((ptr, len, elem_ty)) = self.extract_slice_pair(values[0].0, recv_ty, inner)?
+            let storage = if let Some((head_off, len_off, ptr_off, cap_off, elem)) = self.vec_deque_field_offsets(inner)? {
+                let addr = self.scalar(values[0].0, recv_ty)?;
+                let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ptr_off as i32);
+                let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, len_off as i32);
+                let head = self.b.load(Type::I64, MemFlags::aligned(8), addr, head_off as i32);
+                let cap = self.b.load(Type::I64, MemFlags::aligned(8), addr, cap_off as i32);
+                Some((ptr, len, elem, Some((head, cap))))
+            } else {
+                self.extract_slice_pair(values[0].0, recv_ty, inner)?
+                    .map(|(ptr, len, elem)| (ptr, len, elem, None))
+            };
+            if let Some((ptr, len, elem_ty, ring)) = storage
                 && self.world.tys.inner(values[1].1) == elem_ty
                 && let Some(eq_trait) = self.world.lang_def("eq")
                 && let Some(eq_def) = self.world.trait_method(eq_trait, "eq")
@@ -23501,9 +23542,12 @@ impl<'a> Lower<'a> {
                     ptr
                 } else {
                     let es = self.b.iconst(Type::I64, elem_lay.size as u128);
-                    let off = self.b.binary(BinaryOp::Imul, idx, es);
-                    let off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, off);
-                    self.b.binary(BinaryOp::Iadd, ptr, off_p)
+                    let at = if let Some((head, cap)) = ring {
+                        self.deque_index(head, idx, cap)
+                    } else {
+                        idx
+                    };
+                    self.indexed_addr(ptr, at, es)
                 };
                 let elem_ref = self.world.tys.reference(elem_ty, false);
                 let eq_res = if let Some(inlined) = self.try_inline_eq((V::Scalar(elem_ptr), elem_ref), values[1], false, expr)? {
@@ -29598,7 +29642,9 @@ impl<'a> Lower<'a> {
         }
         let ok_ty = self.world.normalize_deep(self.world.tys.arg(ret_ty, 0));
         let err_ty = self.world.normalize_deep(self.world.tys.arg(ret_ty, 1));
-        let ik = self.world.tys.kind(ok_ty);
+        let nonzero = self.world.tys.kind(ok_ty) == K::Adt && self.world.path_eq(self.world.tys.a(ok_ty), "core::num::nonzero::NonZero");
+        let int_ty = if nonzero { self.world.tys.arg(ok_ty, 0) } else { ok_ty };
+        let ik = self.world.tys.kind(int_ty);
         if !ik.is_int() {
             return Ok(None);
         }
@@ -29759,6 +29805,19 @@ impl<'a> Lower<'a> {
         } else {
             self.b.cast(CastOp::Trunc, target_ir, raw_w)
         };
+        let zero_err = if nonzero {
+            let variant = self
+                .adt_variant_by_name(kind_def, "Zero")
+                .ok_or(Error::Unsupported("IntErrorKind::Zero", expr))?;
+            let empty = self.b.icmp(IntCC::Eq, raw_w, zero_w);
+            let fail = self.b.create_block();
+            let valid = self.b.create_block();
+            self.b.brif(empty, fail, &[], valid, &[]);
+            self.b.switch_to_block(valid);
+            Some((fail, variant))
+        } else {
+            None
+        };
         let ok_val = self.construct(ret_ty, ok_v, &[V::Scalar(out_scalar)])?;
         if let Some(d) = dest {
             self.store(d, ok_val, ret_ty)?;
@@ -29780,6 +29839,9 @@ impl<'a> Lower<'a> {
             this.b.jump(join, &[]);
             Ok(())
         };
+        if let Some((bb, variant)) = zero_err {
+            emit_err(self, bb, variant)?;
+        }
         emit_err(self, err_empty_bb, empty_v)?;
         emit_err(self, err_invalid_bb, invalid_v)?;
 
@@ -29792,7 +29854,6 @@ impl<'a> Lower<'a> {
         emit_err(self, ovf_neg_bb, neg_ovf_v)?;
 
         self.b.switch_to_block(join);
-        let _ = expr;
         match dest {
             Some(d) => self.read(d, ret_ty).map(Some),
             None => Ok(Some(V::Zst)),
@@ -30011,6 +30072,36 @@ impl<'a> Lower<'a> {
         Ok(Some(V::Scalar(self.b.binary(BinaryOp::Bxor, flag, one))))
     }
 
+    fn try_mixed_ip_eq(&mut self, addr: (V, Ty), concrete: (V, Ty), negate: bool, expr: u32) -> R<Option<V>> {
+        let ip = self.world.tys.inner(addr.1);
+        let inner = self.world.tys.inner(concrete.1);
+        let name = match self.world.path_small(self.world.tys.a(inner)).as_str() {
+            "core::net::ip_addr::Ipv4Addr" => "V4",
+            "core::net::ip_addr::Ipv6Addr" => "V6",
+            _ => return Ok(None),
+        };
+        let Some(variant) = self.adt_variant_by_name(self.world.tys.a(ip), name) else {
+            return Ok(None);
+        };
+        let place = Place::Mem(self.scalar(addr.0, addr.1)?, None);
+        let Some(matches) = self.variant_test(place, ip, variant)? else {
+            return Ok(None);
+        };
+        let compare = self.b.create_block();
+        let done = self.b.create_block();
+        let result = self.b.append_block_param(done, Type::I8);
+        let mismatch = self.b.iconst(Type::I8, u128::from(negate));
+        self.b.brif(matches, compare, &[], done, &[mismatch]);
+        self.b.switch_to_block(compare);
+        let payload = self.project_field_any(place, ip, variant, 0, expr)?;
+        let other = Place::Mem(self.scalar(concrete.0, concrete.1)?, None);
+        let equal = self.emit_value_eq(payload, other, inner, expr)?;
+        let out = self.b.binary(BinaryOp::Bxor, equal, mismatch);
+        self.b.jump(done, &[out]);
+        self.b.switch_to_block(done);
+        Ok(Some(V::Scalar(result)))
+    }
+
     pub(super) fn try_inline_eq(&mut self, lhs: (V, Ty), rhs: (V, Ty), negate: bool, expr: u32) -> R<Option<V>> {
         let mut lval = lhs.0;
         let mut lty = lhs.1;
@@ -30031,6 +30122,14 @@ impl<'a> Lower<'a> {
         }
         let li = self.world.tys.inner(lty);
         let ri = self.world.tys.inner(rty);
+        if li != ri && self.world.tys.kind(li) == K::Adt && self.world.tys.kind(ri) == K::Adt {
+            if self.world.path_eq(self.world.tys.a(li), "core::net::ip_addr::IpAddr") {
+                return self.try_mixed_ip_eq((lval, lty), (rval, rty), negate, expr);
+            }
+            if self.world.path_eq(self.world.tys.a(ri), "core::net::ip_addr::IpAddr") {
+                return self.try_mixed_ip_eq((rval, rty), (lval, lty), negate, expr);
+            }
+        }
         if li == ri && self.world.tys.kind(li) == K::Adt && self.world.path_eq(self.world.tys.a(li), "core::num::error::TryFromIntError") {
             let lay = self.lay(li)?;
             if lay.size == 0 {
@@ -30163,7 +30262,7 @@ impl<'a> Lower<'a> {
                     let cc = if negate { IntCC::Ne } else { IntCC::Eq };
                     return Ok(Some(V::Scalar(self.b.icmp(cc, lv, rv))));
                 }
-                if ap == "core::net::socket_addr::SocketAddr"
+                if matches!(ap.as_str(), "core::net::socket_addr::SocketAddr" | "core::net::ip_addr::IpAddr")
                     && let (Some(v4), Some(v6)) = (
                         self.adt_variant_by_name(self.world.tys.a(li), "V4"),
                         self.adt_variant_by_name(self.world.tys.a(li), "V6"),
@@ -31536,7 +31635,58 @@ impl<'a> Lower<'a> {
                 None => Ok(Some(V::Zst)),
             };
         }
-        if ik == K::Tuple {
+        if ik == K::Adt
+            && matches!(
+                self.world.path_small(self.world.tys.a(li)).as_str(),
+                "core::net::socket_addr::SocketAddr" | "core::net::ip_addr::IpAddr"
+            )
+            && let Some(v4) = self.adt_variant_by_name(self.world.tys.a(li), "V4")
+            && let Some(v6) = self.adt_variant_by_name(self.world.tys.a(li), "V6")
+        {
+            let lp = Place::Mem(self.scalar(lval, lty)?, None);
+            let rp = Place::Mem(self.scalar(rval, rty)?, None);
+            let left_v4 = self.variant_test(lp, li, v4)?.ok_or(Error::Unsupported("address variant", expr))?;
+            let right_v4 = self.variant_test(rp, li, v4)?.ok_or(Error::Unsupported("address variant", expr))?;
+            let same = self.b.icmp(IntCC::Eq, left_v4, right_v4);
+            let compare = self.b.create_block();
+            let mixed = self.b.create_block();
+            let ipv4 = self.b.create_block();
+            let ipv6 = self.b.create_block();
+            let done = self.b.create_block();
+            let dest = self.dest(ord_ty)?.ok_or(Error::Unsupported("ordering result", expr))?;
+            self.b.brif(same, compare, &[], mixed, &[]);
+            self.b.switch_to_block(mixed);
+            let less = self.construct(ord_ty, less_v, &[])?;
+            let greater = self.construct(ord_ty, greater_v, &[])?;
+            let lt = self.scalar(less, ord_ty)?;
+            let gt = self.scalar(greater, ord_ty)?;
+            let order = self.b.select(left_v4, lt, gt);
+            self.store(dest, V::Scalar(order), ord_ty)?;
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(compare);
+            self.b.brif(left_v4, ipv4, &[], ipv6, &[]);
+            for (block, variant) in [(ipv4, v4), (ipv6, v6)] {
+                self.b.switch_to_block(block);
+                let lhs = self.project_field_any(lp, li, variant, 0, expr)?;
+                let rhs = self.project_field_any(rp, li, variant, 0, expr)?;
+                let field = self.world.def_fields[variant as usize][0].ty;
+                let ordering = self.emit_value_cmp(lhs, rhs, field, ord_ty, expr)?;
+                self.store(dest, ordering, ord_ty)?;
+                self.b.jump(done, &[]);
+            }
+            self.b.switch_to_block(done);
+            return self.read(dest, ord_ty).map(Some);
+        }
+        if ik == K::Tuple
+            || (ik == K::Adt
+                && matches!(
+                    self.world.path_small(self.world.tys.a(li)).as_str(),
+                    "core::net::socket_addr::SocketAddrV4"
+                        | "core::net::socket_addr::SocketAddrV6"
+                        | "core::net::ip_addr::Ipv4Addr"
+                        | "core::net::ip_addr::Ipv6Addr"
+                ))
+        {
             let (lay, ftys) = self.field_layout(li, NONE)?;
             if ftys.is_empty() {
                 return self.construct(ord_ty, equal_v, &[]).map(Some);
@@ -32225,7 +32375,7 @@ impl<'a> Lower<'a> {
         true
     }
 
-    fn indexed_addr(&mut self, base: Value, index: Value, stride: Value) -> Value {
+    pub(super) fn indexed_addr(&mut self, base: Value, index: Value, stride: Value) -> Value {
         let offset = self.b.binary(BinaryOp::Imul, index, stride);
         let bytes = self.b.cast(CastOp::Bitcast, Type::Ptr, offset);
         self.b.binary(BinaryOp::Iadd, base, bytes)

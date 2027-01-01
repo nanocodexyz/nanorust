@@ -681,7 +681,6 @@ struct AsyncLowerCx {
     extra_addrs: FastMap<u32, (Value, Ty)>,
     owner_offsets: FastMap<Value, u64>,
     flags_off: u64,
-    pinned_temp: Option<(u32, Value)>,
     flags_base: Value,
     flags_len: usize,
     next_flag: usize,
@@ -737,6 +736,7 @@ pub struct Lower<'a> {
     cached_scope_pad: (u32, usize, Option<Block>),
     in_unwind_cleanup: bool,
     async_cx: Option<Box<AsyncLowerCx>>,
+    pinned_temp: Option<(u32, Value)>,
     captured_fields: Vec<((u32, FieldPath), u32)>,
 }
 
@@ -1121,6 +1121,7 @@ impl<'a> Lower<'a> {
             cached_scope_pad: (u32::MAX, usize::MAX, None),
             in_unwind_cleanup: false,
             async_cx: None,
+            pinned_temp: None,
             captured_fields: Vec::new(),
         }
     }
@@ -3666,8 +3667,9 @@ impl<'a> Lower<'a> {
                         .copied()
                         .find(|child| self.src.kind(*child) == N::LetElse)
                         .and_then(|node| self.src.children(node).into_iter().find(|inner| self.src.kind(*inner) == N::Block));
-                    let result = match (init, else_block) {
-                        (Some(init), Some(else_block)) => {
+                    let pinned = crate::program::pinned_let_temp(self.world, &self.src, self.t, *stmt);
+                    let result = match (init, else_block, pinned) {
+                        (Some(init), Some(else_block), _) => {
                             if extended {
                                 self.no_temps += 1;
                             }
@@ -3677,16 +3679,22 @@ impl<'a> Lower<'a> {
                             }
                             res
                         }
-                        (Some(init), None) if self.async_cx.as_ref().is_some_and(|a| a.extra_addrs.contains_key(stmt)) => {
-                            let temp = crate::program::pinned_let_temp(self.world, &self.src, self.t, *stmt)
-                                .ok_or(Error::Unsupported("async pinned initializer", *stmt))?;
-                            let cx = self.async_cx.as_mut().unwrap();
-                            let addr = cx.extra_addrs[stmt].0;
-                            let previous = cx.pinned_temp.replace((temp, addr));
-                            let value = self.operand(init)?;
-                            self.async_cx.as_mut().unwrap().pinned_temp = previous;
+                        (Some(init), None, Some(temp)) => {
+                            let temp_ty = self.node_ty(temp);
+                            let addr = if let Some(cx) = self.async_cx.as_ref() {
+                                cx.extra_addrs
+                                    .get(stmt)
+                                    .ok_or(Error::Unsupported("async pinned initializer", *stmt))?
+                                    .0
+                            } else {
+                                let lay = self.lay(temp_ty)?;
+                                self.slot(lay.size.max(1), lay.align)?
+                            };
+                            let previous = self.pinned_temp.replace((temp, addr));
+                            let value = self.operand(init);
+                            self.pinned_temp = previous;
+                            let value = value?;
                             if !self.dead() {
-                                let temp_ty = self.node_ty(temp);
                                 if self.needs_drop(temp_ty)? {
                                     self.scopes.push_item(Owned::Temp { addr, ty: temp_ty });
                                 }
@@ -3694,7 +3702,7 @@ impl<'a> Lower<'a> {
                             }
                             Ok(())
                         }
-                        (Some(init), None) if extended => {
+                        (Some(init), None, None) if extended => {
                             let saved_temps = std::mem::take(&mut self.temps);
                             let prev_no = self.no_temps;
                             self.no_temps = 0;
@@ -3711,7 +3719,7 @@ impl<'a> Lower<'a> {
                                 Err(error) => Err(error),
                             }
                         }
-                        (Some(init), None) => {
+                        (Some(init), None, None) => {
                             let mut init_inner = init;
                             while self.src.kind(init_inner) == N::ExprParen {
                                 init_inner = self.src.children(init_inner)[0];
@@ -3767,7 +3775,7 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
-                        (None, _) => self.declare_uninit(pat, ty),
+                        (None, _, _) => self.declare_uninit(pat, ty),
                     };
                     result?;
                     self.flush_temps()?;
@@ -4714,7 +4722,7 @@ impl<'a> Lower<'a> {
                 if self.dead() {
                     return Ok(Place::Zst);
                 }
-                if let Some((temp, addr)) = self.async_cx.as_ref().and_then(|a| a.pinned_temp)
+                if let Some((temp, addr)) = self.pinned_temp
                     && temp == expr
                 {
                     let place = Place::Mem(addr, None);
@@ -5702,17 +5710,40 @@ impl<'a> Lower<'a> {
                 }
                 if let Some(base_expr) = base_node {
                     let (_, field_tys) = self.field_layout(ty, NONE)?;
-                    let base_val = self.operand(base_expr)?;
+                    let mut base = base_expr;
+                    while self.src.kind(base) == N::ExprParen {
+                        base = self.src.children(base)[0];
+                    }
+                    let is_place = matches!(self.src.kind(base), N::ExprField | N::ExprIndex)
+                        || (self.src.kind(base) == N::ExprPath && matches!(self.t.res(base), Res::Local(_)))
+                        || (self.src.kind(base) == N::ExprUnary && self.src.tok(self.src.lo(base)) == T::Star);
+                    let mut borrow_base = is_place && self.needs_drop(ty)?;
+                    if borrow_base {
+                        for (index, slot) in values.iter().enumerate() {
+                            if slot.is_none() && !crate::borrowck::is_copy_type(self.world, self.src, field_tys[index], self.t.def) {
+                                borrow_base = false;
+                                break;
+                            }
+                        }
+                    }
+                    let base_place = if borrow_base {
+                        self.place(base_expr)?
+                    } else {
+                        let base_val = self.operand(base_expr)?;
+                        if self.dead() {
+                            return Ok(V::Zst);
+                        }
+                        self.spill(base_val, ty)?
+                    };
                     if self.dead() {
                         return Ok(V::Zst);
                     }
-                    let base_place = self.spill(base_val, ty)?;
                     for (index, slot) in values.iter_mut().enumerate() {
                         if slot.is_none() {
                             let fty = field_tys[index];
                             let fp = self.project_field(base_place, ty, NONE, index as u32, expr)?;
                             *slot = Some(self.read(fp, fty)?);
-                        } else {
+                        } else if !borrow_base {
                             let fty = field_tys[index];
                             if self.needs_drop(fty)? {
                                 let fp = self.project_field(base_place, ty, NONE, index as u32, expr)?;
@@ -6287,6 +6318,13 @@ impl<'a> Lower<'a> {
         Ok((self.const_val_static_data(base, source, expr)?, offset, len))
     }
 
+    fn const_fn_instance(&mut self, instance: Ty, expr: u32) -> R<FuncId> {
+        let def = self.world.tys.a(instance);
+        let params = self.world.tys.args_small(instance);
+        let args = self.world.tys.tuple(&params);
+        Ok(self.abi_for(def, args, expr)?.func)
+    }
+
     fn const_val(&mut self, val: &ConstVal, ty: Ty, expr: u32) -> R<V> {
         let kind = self.world.tys.kind(ty);
         if kind == K::Adt {
@@ -6509,6 +6547,10 @@ impl<'a> Lower<'a> {
                 };
                 let ptr = self.b.data_addr(data_id, 0);
                 self.read(Place::Mem(ptr, None), ty)
+            }
+            ConstVal::Function(instance) => {
+                let func = self.const_fn_instance(*instance, expr)?;
+                Ok(V::Scalar(self.b.func_addr(func)))
             }
             ConstVal::StdInit(_) | ConstVal::Repeat(_, _) | ConstVal::Uninit => {
                 let data_id = self.const_val_static_data(val, ty, expr)?;
@@ -7112,6 +7154,15 @@ impl<'a> Lower<'a> {
                         addend: 0,
                     });
                 }
+                Ok(())
+            }
+            ConstVal::Function(instance) => {
+                let func = self.const_fn_instance(*instance, expr)?;
+                relocs.push(Reloc {
+                    offset: base_off,
+                    target: SymbolRef::Func(func),
+                    addend: 0,
+                });
                 Ok(())
             }
             ConstVal::Uninit => Ok(()),
@@ -10465,7 +10516,9 @@ impl<'a> Lower<'a> {
                 };
                 let writer_val = if let Some(w) = writer_node {
                     let w_ty = self.adjusted_ty(w);
-                    if self.world.tys.kind(w_ty).is_ref() {
+                    let slice_writer =
+                        tag == 11 && self.world.tys.kind(w_ty) == K::RefMut && self.world.tys.kind(self.world.tys.inner(w_ty)) == K::Slice;
+                    if self.world.tys.kind(w_ty).is_ref() && !slice_writer {
                         let v = self.operand(w)?;
                         if self.dead() {
                             return Ok(V::Zst);
@@ -10542,7 +10595,9 @@ impl<'a> Lower<'a> {
                         } else {
                             return unsupported("write! receiver", expr);
                         };
-                        while self.world.tys.kind(w_inner).is_ref() {
+                        while self.world.tys.kind(w_inner).is_ref()
+                            && !(tag == 11 && self.world.tys.kind(self.world.tys.inner(w_inner)) == K::Slice)
+                        {
                             let ptr = self.scalar(w_val, w_ty)?;
                             w_val = self.read(Place::Mem(ptr, None), w_inner)?;
                             w_ty = w_inner;
@@ -13432,7 +13487,24 @@ impl<'a> Lower<'a> {
     fn ensure_closure_fn(&mut self, id: u32, cargs: &[Ty], _expr: u32) -> R<std::sync::Arc<FnAbi>> {
         let key_ty = self.world.tys.tuple(cargs);
         let info = self.world.closures[id as usize].clone();
-        let existing = self.ctx.closure_fns.get(&(id, key_ty)).cloned();
+        let mut existing = self.ctx.closure_fns.get(&(id, key_ty)).cloned();
+        if existing.is_none() && !cargs.is_empty() && self.t.def != info.parent_def {
+            let normalized = self.world.normalize_deep(key_ty);
+            let mut candidates: Vec<_> = self
+                .ctx
+                .closure_fns
+                .iter()
+                .filter(|&(&(other, key), _)| other == id && (key == normalized || self.world.tys.has_alias_or_opaque(key)))
+                .map(|(&(_, key), abi)| (key, abi.clone()))
+                .collect();
+            candidates.sort_unstable_by_key(|(key, _)| key.0);
+            for (key, abi) in candidates {
+                if self.world.normalize_deep(key) == normalized {
+                    existing = Some(abi);
+                    break;
+                }
+            }
+        }
         if let Some(ref abi) = existing
             && (self.t.def != info.parent_def || self.module.func(abi.func).body.is_some())
         {
@@ -14279,7 +14351,6 @@ impl<'a> Lower<'a> {
             extra_addrs,
             owner_offsets,
             flags_off: frame.flags_off,
-            pinned_temp: None,
             flags_base,
             flags_len,
             next_flag: 0,
@@ -14461,6 +14532,20 @@ impl<'a> Lower<'a> {
         if self.dead() {
             return Ok(V::Zst);
         }
+        let fut_val = if self.t.args(expr).is_none() {
+            fut_val
+        } else {
+            let source = self.node_ty(inner);
+            let method = self
+                .world
+                .lang_def("into_future")
+                .or_else(|| self.world.path_def("core::future::into_future::IntoFuture"))
+                .and_then(|tr| self.world.trait_method(tr, "into_future"))
+                .ok_or(Error::Unsupported("IntoFuture::into_future", expr))?;
+            let args = self.world.tys.tuple(&[source]);
+            let abi = self.abi_for(method, args, expr)?;
+            self.call_args(&abi, &[(fut_val, source)], fut_ty)?
+        };
         self.store(Place::Mem(fut_addr, None), fut_val, fut_ty)?;
         self.b.jump(resume_bb, &[]);
 
@@ -23984,8 +24069,8 @@ impl<'a> Lower<'a> {
         if mono.ret == Pass::Indirect
             && mono.args.len() == 1
             && mono.args[0] == Pass::Pair
-            && mono.symbol.contains("float_parsef")
             && mono.symbol.ends_with("8from_str")
+            && (mono.symbol.contains("float_parsef") || mono.symbol.contains("7ip_addr8Ipv4Addr"))
         {
             mono.ret = Pass::Cast;
             mono.ret_cast = vec![(0, Type::I64)];
@@ -25957,7 +26042,12 @@ impl<'a> Lower<'a> {
                     self.scopes.epoch = self.scopes.epoch.wrapping_add(1);
                 }
                 for &(flag, local) in &guard_flags {
-                    self.set_flag(flag, 1);
+                    let initial = if self.local_field_flags.contains_key(&local) {
+                        BOX_STORAGE_ONLY
+                    } else {
+                        1
+                    };
+                    self.set_flag(flag, initial);
                     if self.async_cx.is_some() {
                         self.moves.remove(&local);
                     }

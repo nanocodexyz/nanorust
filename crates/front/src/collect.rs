@@ -651,7 +651,7 @@ fn collect_body_items_nested(
                     N::ItemEnum => DefKind::Enum,
                     _ => DefKind::Union,
                 };
-                let def = world.add_def(def_kind, name, module, node);
+                let def = world.add_def(def_kind, name, enclosing_def, node);
                 items.def_file.insert(def, file);
                 if kind == N::ItemStruct {
                     items.body_struct_names.insert((file, name));
@@ -739,7 +739,12 @@ fn collect_body_items_nested(
                     let index = items.impl_counts.entry(module).or_default();
                     let sym = world.syms.intern(&format!("{{impl#{index}}}"));
                     std::ops::AddAssign::add_assign(index, 1);
-                    world.add_def(DefKind::Impl, sym, module, node)
+                    let owner = if world.ext.def_src.contains_key(&enclosing_def) {
+                        enclosing_def
+                    } else {
+                        module
+                    };
+                    world.add_def(DefKind::Impl, sym, owner, node)
                 };
                 items.def_file.insert(def, file);
                 collected_defs.push(def);
@@ -6552,8 +6557,14 @@ pub(crate) fn eval_with_field_values(
                     return Some(ConstVal::Struct(def, Vec::new()));
                 }
             }
-            if matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn) && world.def_params[def as usize] == 0 {
-                return Some(ConstVal::Struct(def, Vec::new()));
+            if matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn) {
+                if world.def_params[def as usize] == 0 {
+                    return Some(ConstVal::Struct(def, Vec::new()));
+                }
+                let segment = *path_kids.last()?;
+                let supplied = const_segment_args(world, items, file, module, self_ty, def, &src, segment, &[], depth)?;
+                let args = fill_const_type_args(world, items, def, supplied)?;
+                return Some(ConstVal::Function(world.tys.fn_def(def, &args)));
             }
             if !matches!(world.kind(def), DefKind::Const | DefKind::AssocConst) {
                 return None;

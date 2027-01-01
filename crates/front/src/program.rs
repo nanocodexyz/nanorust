@@ -2998,7 +2998,12 @@ fn lower_and_finish_impl(
         let is_checked = checked_map.get(def as usize).and_then(|o| o.as_ref()).is_some();
         if !is_checked && !world.foreign_defs.contains(&def) {
             let parent = world.def_parent[def as usize];
-            let nested_dep = def >= local_defs_end && parent != NONE && matches!(world.kind(parent), DefKind::Fn | DefKind::AssocFn);
+            let owner = if parent != NONE && world.kind(parent) == DefKind::Impl {
+                world.def_parent[parent as usize]
+            } else {
+                parent
+            };
+            let nested_dep = def >= local_defs_end && owner != NONE && matches!(world.kind(owner), DefKind::Fn | DefKind::AssocFn);
             if nested_dep || (lazy_mode && (def < local_defs_end || whole_workspace_lazy)) {
                 continue;
             }
@@ -5223,7 +5228,11 @@ pub(crate) fn pinned_let_temp(world: &World, src: &Src<'_>, t: &Typeck, stmt: u3
     while matches!(src.kind(init), N::ExprParen | N::ExprBlock | N::Block | N::StmtExpr) {
         init = src.last_child(init)?;
     }
-    if src.kind(init) != N::ExprCall || t.ty(init) != ty {
+    if src.kind(init) != N::ExprCall
+        || t.ty(init).is_none()
+        || world.tys.kind(t.ty(init)) != K::Adt
+        || world.tys.a(t.ty(init)) != world.tys.a(ty)
+    {
         return None;
     }
     let Res::Def(def) = t.res(init) else {
@@ -5308,7 +5317,8 @@ fn collect_async_body_nodes(
     if kind == N::ExprAwait {
         if let Some(&inner) = src.children(node).first() {
             collect_async_body_nodes(world, src, t, inner, awaits, extra_slots);
-            let fut_ty = t.ty(inner);
+            let args = t.args(node);
+            let fut_ty = if args.is_none() { t.ty(inner) } else { world.tys.arg(args, 0) };
             let out_ty = t.ty(node);
             if !fut_ty.is_none() && !out_ty.is_none() {
                 let mut borrowed = Vec::new();
@@ -5386,6 +5396,19 @@ fn collect_async_body_nodes(
             } else {
                 continue;
             };
+            if kind == N::ExprBinary && src.kind(value) == N::ExprField {
+                let mut base = value;
+                while matches!(src.kind(base), N::ExprField | N::ExprParen) {
+                    let Some(inner) = src.first_child(base) else { break };
+                    base = inner;
+                }
+                if matches!(src.kind(base), N::ExprAwait | N::ExprTry | N::ExprCall | N::ExprMethod)
+                    && !t.ty(base).is_none()
+                    && t.adj(base).coerce == Coerce::None
+                {
+                    extra_slots.push((base, t.ty(base)));
+                }
+            }
             let mut ty = t.ty(value);
             if !ty.is_none() {
                 let adj = t.adj(value);
@@ -5791,6 +5814,11 @@ fn translate_const_val_from_delta(world: &mut World, delta: &WorkerWorldDelta, v
         crate::world::ConstVal::Repeat(inner, _) | crate::world::ConstVal::Ref(inner) => {
             translate_const_val_from_delta(world, delta, inner);
         }
+        crate::world::ConstVal::Function(ty) if ty.0 >= delta.base_tys => {
+            let mut memo = vec![Ty::NONE; delta.kind.len()];
+            let mapped = world.translate_ty_from_delta(delta, *ty, &mut memo);
+            ty.0 = mapped.0;
+        }
         crate::world::ConstVal::Struct(def, fields) => {
             *def = world.translate_def_from_delta(delta, *def);
             for field in fields {
@@ -5902,7 +5930,7 @@ fn translate_typeck_from_delta(
     ensure_typeck_extern_adts(world, tc);
 }
 
-fn translate_const_val_readonly(base_defs: u32, def_map: &[u32], val: &mut crate::world::ConstVal) {
+fn translate_const_val_readonly(base_defs: u32, def_map: &[u32], base_tys: u32, ty_map: &[Ty], val: &mut crate::world::ConstVal) {
     use crate::world::ConstVal;
     match val {
         ConstVal::Struct(adt, fields) => {
@@ -5913,16 +5941,21 @@ fn translate_const_val_readonly(base_defs: u32, def_map: &[u32], val: &mut crate
                 }
             }
             for f in fields {
-                translate_const_val_readonly(base_defs, def_map, f);
+                translate_const_val_readonly(base_defs, def_map, base_tys, ty_map, f);
             }
         }
         ConstVal::Array(elems) | ConstVal::Tuple(elems) => {
             for e in elems {
-                translate_const_val_readonly(base_defs, def_map, e);
+                translate_const_val_readonly(base_defs, def_map, base_tys, ty_map, e);
             }
         }
         ConstVal::Repeat(inner, _) | ConstVal::Ref(inner) => {
-            translate_const_val_readonly(base_defs, def_map, inner);
+            translate_const_val_readonly(base_defs, def_map, base_tys, ty_map, inner);
+        }
+        ConstVal::Function(ty) if ty.0 >= base_tys => {
+            if let Some(mapped) = ty_map.get((ty.0 - base_tys) as usize) {
+                ty.0 = mapped.0;
+            }
         }
         _ => {}
     }
@@ -6047,9 +6080,7 @@ fn translate_typeck_readonly(
             if has_tys {
                 *ty = map_ty(*ty, base_tys, ty_map);
             }
-            if has_defs {
-                translate_const_val_readonly(base_defs, def_map, cval);
-            }
+            translate_const_val_readonly(base_defs, def_map, base_tys, ty_map, cval);
         }
     }
     if has_defs && !tc.read_defs.is_empty() {
@@ -11590,7 +11621,7 @@ fn collect_ws_dep_body_items(world: &mut World, items: &mut Items, start_body_id
                         N::ItemEnum => DefKind::Enum,
                         _ => DefKind::Union,
                     };
-                    let def = world.add_def(def_kind, name, module, node);
+                    let def = world.add_def(def_kind, name, enclosing_def, node);
                     items.def_file.insert(def, file);
                     if kind == N::ItemStruct {
                         items.body_struct_names.insert((file, name));
@@ -12246,6 +12277,10 @@ impl LazyReachability {
     fn visit_const_val(&mut self, world: &World, val: &crate::world::ConstVal) {
         use crate::world::ConstVal;
         match val {
+            ConstVal::Function(ty) => {
+                self.enqueue_def(world.tys.a(*ty));
+                self.visit_ty(world, *ty);
+            }
             ConstVal::Struct(def, fields)
                 if fields.is_empty() && matches!(world.def_kind.get(*def as usize), Some(DefKind::Fn | DefKind::AssocFn)) =>
             {
@@ -12894,12 +12929,13 @@ pub(crate) fn ty_has_closure(world: &World, ty: Ty, depth: u8) -> bool {
     }
 }
 
-fn const_val_refs_ge(val: &crate::world::ConstVal, limit: u32) -> bool {
+fn const_val_refs_ge(val: &crate::world::ConstVal, limit: u32, ty_limit: u32) -> bool {
     use crate::world::ConstVal;
     match val {
-        ConstVal::Struct(d, fields) => *d >= limit || fields.iter().any(|f| const_val_refs_ge(f, limit)),
-        ConstVal::Array(elems) | ConstVal::Tuple(elems) => elems.iter().any(|e| const_val_refs_ge(e, limit)),
-        ConstVal::Repeat(inner, _) | ConstVal::Ref(inner) => const_val_refs_ge(inner, limit),
+        ConstVal::Function(instance) => instance.0 >= ty_limit,
+        ConstVal::Struct(d, fields) => *d >= limit || fields.iter().any(|f| const_val_refs_ge(f, limit, ty_limit)),
+        ConstVal::Array(elems) | ConstVal::Tuple(elems) => elems.iter().any(|e| const_val_refs_ge(e, limit, ty_limit)),
+        ConstVal::Repeat(inner, _) | ConstVal::Ref(inner) => const_val_refs_ge(inner, limit, ty_limit),
         _ => false,
     }
 }
@@ -13916,7 +13952,7 @@ fn run_lazy_check_waves(
                     safe_consts = world
                         .const_values
                         .iter()
-                        .filter(|&(&d, v)| d < snap_defs && !const_val_refs_ge(v, snap_defs))
+                        .filter(|&(&d, v)| d < snap_defs && !const_val_refs_ge(v, snap_defs, main_delta.base_tys))
                         .map(|(&d, v)| (d, v.clone()))
                         .collect();
                 }
