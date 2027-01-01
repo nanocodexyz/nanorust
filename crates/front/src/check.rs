@@ -3852,6 +3852,10 @@ impl<'a> Cx<'a> {
                 let children = self.src.children(node);
                 let inner = self.lower_body_ty(children[0])?;
                 let len = children[1];
+                if self.src.kind(len) == N::ExprUnderscore {
+                    let inferred = self.fresh(K::Var);
+                    return Ok(self.world.tys.array_const(inner, inferred));
+                }
                 let mut found_len = crate::collect::eval_const_usize(self.world, self.items, self.t.file, self.tycx.module, len, 0);
                 if found_len.is_none() && self.src.kind(len) == N::ExprPath {
                     let pnode = self.src.children(len).first().copied().unwrap_or(len);
@@ -5730,7 +5734,7 @@ impl<'a> Cx<'a> {
                     return Ok(batch_ty);
                 }
                 let e = expect.ty();
-                let constrained = !e.is_none() && matches!(self.kind_of(e), K::Array | K::Slice);
+                let constrained = !e.is_none() && matches!(self.kind_of(e), K::Array | K::ArrayConst | K::Slice);
                 let mut elem_ty = if constrained {
                     let s = self.shallow(e);
                     self.world.tys.inner(s)
@@ -7366,7 +7370,7 @@ impl<'a> Cx<'a> {
         let e = expect.ty();
         let mut hinted = None;
         let mut expected_inner = Ty::NONE;
-        if !e.is_none() && matches!(self.kind_of(e), K::Array | K::Slice) {
+        if !e.is_none() && matches!(self.kind_of(e), K::Array | K::ArrayConst | K::Slice) {
             let s = self.shallow(e);
             let inner = self.shallow(self.world.tys.inner(s));
             let ik = self.world.tys.kind(inner);
@@ -10639,10 +10643,10 @@ impl<'a> Cx<'a> {
             return Ok(Tys::BOOL);
         }
         if applicable.is_empty()
-            && name == "ne"
+            && (name == "ne" || self.world.tys.has_param(r))
             && let Some(trait_def) = self.world.def_for_hash(trait_hash)
             && self.implemented(trait_def, &[ls, r], 0)?
-            && let Some(method) = self.world.trait_method(trait_def, "ne")
+            && let Some(method) = self.world.trait_method(trait_def, name)
         {
             let tuple = self.world.tys.tuple(&[ls, r]);
             self.set_res(expr, Res::Def(method));
@@ -12470,10 +12474,10 @@ impl<'a> Cx<'a> {
                     self.unify_unique_trait_impl(from, &[*ret, *input])?;
                 }
                 let parent = self.world.def_parent[def as usize];
-                if parent != NONE && self.world.kind(parent) == DefKind::Trait && self.world.path_eq(parent, "core::convert::From") {
-                    let resolved: Vec<Ty> = generic.iter().map(|&g| self.resolve_vars(g)).collect();
-                    if resolved.iter().any(|&t| self.has_unresolved(t)) {
-                        let _ = self.unify_unique_trait_impl(parent, &resolved);
+                if parent != NONE && self.world.kind(parent) == DefKind::Trait {
+                    let count = self.world.def_params[parent as usize] as usize;
+                    if count > 1 && count <= generic.len() {
+                        self.unify_unique_trait_impl(parent, &generic[..count])?;
                     }
                 }
                 Ok(*ret)
@@ -14255,7 +14259,6 @@ impl<'a> Cx<'a> {
                         return Ok(true);
                     }
                 }
-                return Ok(false);
             }
         }
         if kind == K::Tuple {
@@ -16108,7 +16111,6 @@ impl<'a> Cx<'a> {
             }
         }
         let mut ext_matches: Vec<(u16, u32, bool)> = Vec::new();
-        let mut ext_has_parametric_arg: Vec<bool> = Vec::new();
         if let Some(&trait_hash) = self.world.def_hash.get(&trait_def) {
             let rows = self.world.impl_rows_for(trait_hash, self_ty);
             for &(rec_id, row, blanket) in rows.iter() {
@@ -16120,7 +16122,6 @@ impl<'a> Cx<'a> {
                 let generic = self.fresh_args(imp_def)?;
                 let pat = self.world.tys.subst(impl_self, &generic);
                 let mut fits = self.unify(pat, self_ty);
-                let mut parametric_trait_arg = false;
                 if fits {
                     for (a, b) in impl_args.iter().skip(1).zip(&resolved[1..]) {
                         let sub = self.world.tys.subst(*a, &generic);
@@ -16128,34 +16129,16 @@ impl<'a> Cx<'a> {
                             fits = false;
                             break;
                         }
-                        if self.world.tys.has_param(*a) {
-                            parametric_trait_arg = true;
-                        }
                     }
                 }
                 self.rollback(snapshot);
                 if fits {
                     ext_matches.push((rec_id, row, blanket));
-                    ext_has_parametric_arg.push(parametric_trait_arg);
                 }
             }
         }
-        if !strict && ext_matches.len() > 1 {
-            let has_non_blanket = ext_matches.iter().any(|&(_, _, b)| !b);
-            let has_non_parametric = ext_has_parametric_arg.iter().any(|&p| !p);
-            if has_non_blanket || has_non_parametric {
-                let filtered: Vec<((u16, u32, bool), bool)> = ext_matches
-                    .iter()
-                    .copied()
-                    .zip(ext_has_parametric_arg.iter().copied())
-                    .filter(|&((_, _, blanket), parametric)| {
-                        let keep_blanket = !has_non_blanket || !blanket;
-                        let keep_parametric = !has_non_parametric || !parametric;
-                        keep_blanket && keep_parametric
-                    })
-                    .collect();
-                ext_matches = filtered.iter().map(|&(m, _)| m).collect();
-            }
+        if !strict && ext_matches.len() > 1 && ext_matches.iter().any(|&(_, _, blanket)| !blanket) {
+            ext_matches.retain(|&(_, _, blanket)| !blanket);
         }
         if local_matches.len() == 1 && ext_matches.is_empty() {
             let imp = local_matches[0];
@@ -16925,7 +16908,7 @@ fn expect_int(expect: Expect) -> Expect {
 
 fn contains_infer(src: &Src, node: u32) -> bool {
     let first = src.first(node);
-    (first..=node).any(|child| src.kind(child) == N::TyInfer)
+    (first..=node).any(|child| matches!(src.kind(child), N::TyInfer | N::ExprUnderscore))
 }
 
 pub enum ValueRes {

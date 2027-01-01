@@ -7464,9 +7464,7 @@ fn emit_native_nrx_parts(
     for idef in &impl_defs_pre {
         if (*idef as usize) < total_defs && !world.ext.def_src.contains_key(idef) {
             collect_foreign_in_ty(world, world.impl_self[idef], total_defs, &mut seen_walk_tys, &mut foreign_needed);
-            if world.tys.kind(world.impl_self[idef]) == FrontK::Param
-                && let Some(bounds) = world.bounds.get(idef)
-            {
+            if let Some(bounds) = world.bounds.get(idef) {
                 for &(subject, trait_def, ref args) in bounds {
                     if world.ext.def_src.contains_key(&trait_def) {
                         foreign_needed.insert(trait_def);
@@ -7636,8 +7634,7 @@ fn emit_native_nrx_parts(
                 b.push_u32(NrxS::ParamDefault, default);
             }
             let mut predicates = Vec::new();
-            if let Some(&self_ty) = world.impl_self.get(&def_u32)
-                && world.tys.kind(self_ty) == FrontK::Param
+            if world.impl_self.contains_key(&def_u32)
                 && let Some(bounds) = world.bounds.get(&def_u32)
             {
                 for &(subject, trait_def, ref args) in bounds {
@@ -8280,7 +8277,7 @@ fn nrx_simple_self_hash(world: &mut FrontWorld, b: &NrxBuilder, def_map: &[u32],
                 0
             }
         }
-        _ => 0,
+        _ => world.simple_key(ty).unwrap_or(0),
     }
 }
 

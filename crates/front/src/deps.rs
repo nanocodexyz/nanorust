@@ -5158,6 +5158,21 @@ impl World {
                 if self.impl_disqualified_sized(rec_id, impl_row, &binds) {
                     continue;
                 }
+                if blanket && trait_args.iter().any(|&arg| self.tys.has_param(arg)) {
+                    let Some(preds) = self.impl_trait_preds(rec_id, row) else {
+                        continue;
+                    };
+                    if preds.iter().any(|(bound, args)| {
+                        !self.ext.marker_hashes[..self.ext.marker_hashes_len].contains(bound)
+                            && self.ext.lang.get("sized") != Some(bound)
+                            && args.iter().any(|&arg| {
+                                let sub = self.tys.subst(arg, &binds);
+                                self.tys.has_param(sub)
+                            })
+                    }) {
+                        continue;
+                    }
+                }
                 let mut full_binds = binds;
                 full_binds.extend_from_slice(gat_args);
                 let Some(next_ty) = self.impl_assoc_type((rec_id, row), assoc, &full_binds) else {

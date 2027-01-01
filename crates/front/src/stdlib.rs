@@ -17473,41 +17473,13 @@ impl<'a> Lower<'a> {
                         if values.len() == 2
                             && rk == K::RefMut
                             && ret_ty == Tys::UNIT
-                            && self.iter_item_ty(values[1].1)? == Some(elem_ty)
                             && let Some(opt_def) = self.world.prelude_def("Option", true)
                             && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some") =>
                     {
-                        let (iter, iter_ty) = values[1];
-                        let it_place = self.spill(iter, iter_ty)?;
-                        let it_addr = self.place_addr(it_place, iter_ty, expr)?;
                         let opt_ty = self.world.tys.adt(opt_def, &[elem_ty]);
-                        let hdr = self.b.create_block();
-                        let body = self.b.create_block();
-                        let done = self.b.create_block();
-                        self.b.jump(hdr, &[]);
-                        self.b.switch_to_block(hdr);
-                        let next = self
-                            .emit_iter_next(it_addr, iter_ty, opt_ty, expr)?
-                            .ok_or(Error::Unsupported("VecDeque::extend iterator", expr))?;
-                        if !self.dead() {
-                            let next_place = self.spill(next, opt_ty)?;
-                            let more = self
-                                .variant_test(next_place, opt_ty, some_v)?
-                                .ok_or(Error::Unsupported("Option::Some", expr))?;
-                            self.b.brif(more, body, &[], done, &[]);
-                            self.b.switch_to_block(body);
-                            let payload = self.project_field_any(next_place, opt_ty, some_v, 0, expr)?;
-                            let item = self.read(payload, elem_ty)?;
-                            if !self.emit_vec_deque_push(addr, offsets, item, false)? {
-                                return Err(Error::Unsupported("VecDeque::extend allocation", expr));
-                            }
-                            self.b.jump(hdr, &[]);
+                        if values[1].1 == opt_ty || self.iter_item_ty(values[1].1)? == Some(elem_ty) {
+                            return self.emit_vec_deque_extend(addr, offsets, values[1], opt_ty, some_v, expr);
                         }
-                        self.b.switch_to_block(done);
-                        if self.needs_drop(iter_ty)? {
-                            self.drop_glue(it_addr, iter_ty, None)?;
-                        }
-                        return Ok(Some(V::Zst));
                     }
                     "remove"
                         if values.len() == 2
@@ -25318,6 +25290,55 @@ impl<'a> Lower<'a> {
         let new_len = self.b.binary(BinaryOp::Iadd, len, one);
         self.b.store(MemFlags::aligned(8), new_len, addr, len_off as i32);
         Ok(())
+    }
+
+    fn emit_vec_deque_extend(
+        &mut self,
+        addr: Value,
+        offsets: (u64, u64, u64, u64, Ty),
+        (source, source_ty): (V, Ty),
+        opt_ty: Ty,
+        some_v: u32,
+        expr: u32,
+    ) -> R<Option<V>> {
+        let done = self.b.create_block();
+        let mut iterator = None;
+        let (next, resume) = if source_ty == opt_ty {
+            (source, done)
+        } else {
+            let place = self.spill(source, source_ty)?;
+            let it_addr = self.place_addr(place, source_ty, expr)?;
+            iterator = Some(it_addr);
+            let hdr = self.b.create_block();
+            self.b.jump(hdr, &[]);
+            self.b.switch_to_block(hdr);
+            let next = self
+                .emit_iter_next(it_addr, source_ty, opt_ty, expr)?
+                .ok_or(Error::Unsupported("VecDeque::extend iterator", expr))?;
+            (next, hdr)
+        };
+        if !self.dead() {
+            let place = self.spill(next, opt_ty)?;
+            let more = self
+                .variant_test(place, opt_ty, some_v)?
+                .ok_or(Error::Unsupported("Option::Some", expr))?;
+            let body = self.b.create_block();
+            self.b.brif(more, body, &[], done, &[]);
+            self.b.switch_to_block(body);
+            let payload = self.project_field_any(place, opt_ty, some_v, 0, expr)?;
+            let item = self.read(payload, offsets.4)?;
+            if !self.emit_vec_deque_push(addr, offsets, item, false)? {
+                return Err(Error::Unsupported("VecDeque::extend allocation", expr));
+            }
+            self.b.jump(resume, &[]);
+        }
+        self.b.switch_to_block(done);
+        if let Some(it_addr) = iterator
+            && self.needs_drop(source_ty)?
+        {
+            self.drop_glue(it_addr, source_ty, None)?;
+        }
+        Ok(Some(V::Zst))
     }
 
     fn emit_vec_deque_push(&mut self, addr: Value, offsets: (u64, u64, u64, u64, Ty), item: V, front: bool) -> R<bool> {
