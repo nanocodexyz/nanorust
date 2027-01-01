@@ -2190,6 +2190,16 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    fn remaining_chars_offsets(&mut self, ty: Ty) -> R<Option<CharsIterOffsets>> {
+        if let Some((_, base, _, ch)) = self.char_indices_iter_offsets(ty)? {
+            return Ok(Some(CharsIterOffsets {
+                ptr_off: base + ch.ptr_off,
+                end_off: base + ch.end_off,
+            }));
+        }
+        self.chars_iter_offsets(ty)
+    }
+
     pub(super) fn chars_iter_offsets(&mut self, ty: Ty) -> R<Option<CharsIterOffsets>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);
@@ -8061,6 +8071,13 @@ impl<'a> Lower<'a> {
         } else {
             self.world.tys.adt(vec_def, &[elem_ty])
         };
+        let Some(vec_val) = self.try_vec_from_iter(iter, elem_ty, vec_ty, expr)? else {
+            return Ok(None);
+        };
+        self.try_lower_rc_arc_from(vec_val, vec_ty, ret_ty, expr)
+    }
+
+    fn try_vec_from_iter(&mut self, iter: (V, Ty), elem_ty: Ty, vec_ty: Ty, expr: u32) -> R<Option<V>> {
         let (iter, iter_ty) = if self.iter_item_ty(iter.1)? == Some(elem_ty) {
             iter
         } else if let Some(tr) = self.world.prelude_def("IntoIterator", true)
@@ -8073,10 +8090,7 @@ impl<'a> Lower<'a> {
         } else {
             return Ok(None);
         };
-        let Some(vec_val) = self.emit_collect_into_vec((iter, iter_ty), elem_ty, vec_ty, expr)? else {
-            return Ok(None);
-        };
-        self.try_lower_rc_arc_from(vec_val, vec_ty, ret_ty, expr)
+        self.emit_collect_into_vec((iter, iter_ty), elem_ty, vec_ty, expr)
     }
 
     fn emit_consume_iter(
@@ -8428,6 +8442,15 @@ impl<'a> Lower<'a> {
             let zero = self.b.iconst(Type::I64, 0);
             self.b.store(MemFlags::aligned(8), zero, cursor, pos_off as i32);
             return self.canonical_owned(cursor, ret_ty).map(Some);
+        }
+        if name == "from_iter"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.prelude_def("Vec", true) == Some(self.world.tys.a(ret_ty))
+            && self.uses_global_allocator(ret_ty)
+            && let Some(&elem_ty) = self.world.tys.args_of(ret_ty).first()
+        {
+            return self.try_vec_from_iter(values[0], elem_ty, ret_ty, expr);
         }
         if name == "from_iter"
             && values.len() == 1
@@ -15322,12 +15345,21 @@ impl<'a> Lower<'a> {
             self.b.store(MemFlags::aligned(8), end, slot, (it_off + ch.end_off) as i32);
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
+        if values.len() == 1
+            && rk.is_ref()
+            && name == "offset"
+            && ret_ty == Tys::USIZE
+            && let Some((front, _, _, _)) = self.char_indices_iter_offsets(self.world.tys.inner(recv_ty))?
+        {
+            let addr = self.scalar(values[0].0, recv_ty)?;
+            return Ok(Some(V::Scalar(self.b.load(Type::I64, MemFlags::aligned(8), addr, front as i32))));
+        }
         if name == "as_str"
             && values.len() == 1
             && rk.is_ref()
             && self.world.tys.kind(ret_ty) == K::Ref
             && self.world.tys.inner(ret_ty) == Tys::STR
-            && let Some(ch) = self.chars_iter_offsets(self.world.tys.inner(recv_ty))?
+            && let Some(ch) = self.remaining_chars_offsets(self.world.tys.inner(recv_ty))?
         {
             let addr = self.scalar(values[0].0, recv_ty)?;
             let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, ch.ptr_off as i32);

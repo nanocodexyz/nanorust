@@ -5177,11 +5177,12 @@ fn has_opaque_return(world: &World, def: u32) -> bool {
     if sig.is_none() {
         return false;
     }
-    let inputs = world.tys.args_small(sig);
-    let Some(&ret) = inputs.last() else {
-        return false;
+    let output = if world.async_fns.contains(&def) {
+        world.async_output.get(&def)
+    } else {
+        world.tys.args_of(sig).last()
     };
-    world.tys.has_alias_or_opaque(ret) && ty_contains_owned_opaque(world, ret, def)
+    output.is_some_and(|&ret| world.tys.has_alias_or_opaque(ret) && ty_contains_owned_opaque(world, ret, def))
 }
 
 fn ty_contains_owned_opaque(world: &World, ty: Ty, owner: u32) -> bool {
@@ -5191,9 +5192,7 @@ fn ty_contains_owned_opaque(world: &World, ty: Ty, owner: u32) -> bool {
     }
     if kind == K::Adt {
         let d = world.tys.a(ty);
-        if world.kind(d) == DefKind::Opaque
-            && !world.async_fns.contains(&owner)
-            && (world.opaque_owner.get(&d).copied() == Some(owner) || world.def_parent[d as usize] == owner)
+        if world.kind(d) == DefKind::Opaque && (world.opaque_owner.get(&d).copied() == Some(owner) || world.def_parent[d as usize] == owner)
         {
             return true;
         }

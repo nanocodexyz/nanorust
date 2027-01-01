@@ -16142,8 +16142,8 @@ impl<'a> Cx<'a> {
         Ok(true)
     }
 
-    fn infer_local_bound(&mut self, raw: Ty, bound: u32, params: &[Ty], generic: &[Ty]) -> R<()> {
-        if params.len() < 2 || self.is_ext(bound) {
+    fn infer_multi_argument_bound(&mut self, raw: Ty, bound: u32, params: &[Ty], generic: &[Ty]) -> R<()> {
+        if params.len() < 2 {
             return Ok(());
         }
         let predicate: Vec<_> = std::iter::once(raw)
@@ -16155,7 +16155,15 @@ impl<'a> Cx<'a> {
             .collect();
         if !self.has_unresolved(predicate[0]) && predicate[1..].iter().any(|&arg| self.has_unresolved(arg)) {
             let snap = self.snapshot();
-            if !self.infer_local_predicate(bound, &predicate, 0)? {
+            if self.is_ext(bound) {
+                self.unify_trait_args(bound, &predicate, true)?;
+                if predicate[1..].iter().any(|&arg| {
+                    let resolved = self.resolve_vars(arg);
+                    self.has_unresolved(resolved)
+                }) {
+                    self.rollback(snap);
+                }
+            } else if !self.infer_local_predicate(bound, &predicate, 0)? {
                 self.rollback(snap);
             }
         }
@@ -16314,7 +16322,7 @@ impl<'a> Cx<'a> {
                         }
                         continue;
                     }
-                    self.infer_local_bound(raw, trait_def, &args, &generic)?;
+                    self.infer_multi_argument_bound(raw, trait_def, &args, &generic)?;
                     let &[arg] = args.as_slice() else { continue };
                     let subject = self.world.tys.subst(raw, &generic);
                     let arg = self.world.tys.subst(arg, &generic);
@@ -16388,7 +16396,7 @@ impl<'a> Cx<'a> {
             && let Some(preds) = self.world.bounds.get(&def).cloned()
         {
             for (subject, bound, params) in preds {
-                self.infer_local_bound(subject, bound, &params, generic)?;
+                self.infer_multi_argument_bound(subject, bound, &params, generic)?;
             }
         }
         let local_projs = self.local_proj_bounds(def);

@@ -1,6 +1,11 @@
 // UNSUPPORTED: darwin
-// RUN: rm -rf "%t.dir" && mkdir -p "%t.dir/src"
+// RUN: rm -rf "%t.dir" && mkdir -p "%t.dir/src" "%t.dir/helper/src"
 // RUN: printf '[package]\nname="c61_w5_nanocode_bin"\nversion="0.1.0"\nedition="2024"\n' > "%t.dir/Cargo.toml"
+// RUN: printf '[dependencies]\nhelper={path="helper"}\n' >> "%t.dir/Cargo.toml"
+// RUN: printf '[package]\nname="helper"\nversion="0.1.0"\nedition="2024"\n' > "%t.dir/helper/Cargo.toml"
+// RUN: printf 'pub trait Handle<A,E> { fn value(&self) -> usize; }\npub struct Contract(usize);\nimpl Contract { pub fn typed<A,E>(h: impl Handle<A,E>) -> Self { Self(h.value()) } pub fn get(&self) -> usize { self.0 } }\n' > "%t.dir/helper/src/lib.rs"
+// RUN: printf 'struct Handler;\nimpl helper::Handle<u32,String> for Handler { fn value(&self) -> usize { 19 } }\npub fn result() -> usize { helper::Contract::typed(Handler).get() }\n' > "%t.dir/src/lib.rs"
+// RUN: env PATH=/usr/bin:/bin NANORUST_STORE="%t.dir/store" NANORUST_LD_STRICT=1 %nanorust build --lib --manifest-path "%t.dir/Cargo.toml" --target-dir "%t.dir/out" -j 2
 // RUN: grep -v '^//' "%s" > "%t.dir/src/main.rs"
 // RUN: env PATH=/usr/bin:/bin NANORUST_STORE="%t.dir/store" NANORUST_LD_STRICT=1 %nanorust build --manifest-path "%t.dir/Cargo.toml" --target-dir "%t.dir/out" -j 2
 // RUN: timeout 15 "%t.dir/out/debug/c61_w5_nanocode_bin" | %FileCheck "%s"
@@ -128,7 +133,78 @@ fn unpack(text: std::borrow::Cow<'_, str>) -> String {
     }
 }
 
+struct Pairs(Vec<(String, String)>);
+struct Entries<'a>(std::slice::Iter<'a, (String, String)>);
+impl<'a> IntoIterator for &'a Pairs {
+    type Item = (&'a String, &'a String);
+    type IntoIter = Entries<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        Entries(self.0.iter())
+    }
+}
+impl<'a> Iterator for Entries<'a> {
+    type Item = (&'a String, &'a String);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|pair| (&pair.0, &pair.1))
+    }
+}
+struct Counts {
+    used: usize,
+}
+
+const fn put(bytes: &mut [u8], at: &mut usize, value: u8) {
+    if *at < bytes.len() {
+        bytes[*at] = value;
+    }
+    *at += 1;
+}
+
+const fn copy_nonzero(input: &[u8], bytes: &mut [u8], at: &mut usize) {
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] != 0 {
+            put(bytes, at, input[i]);
+        }
+        i += 1;
+    }
+}
+
+const fn measure(bytes: &mut [u8]) -> Counts {
+    let mut counts = Counts { used: 0 };
+    copy_nonzero(&[4, 0, 9], bytes, &mut counts.used);
+    counts
+}
+const SIZE: Counts = measure(&mut []);
+const fn fill() -> [u8; SIZE.used] {
+    let mut bytes = [0; SIZE.used];
+    assert!(measure(&mut bytes).used == SIZE.used);
+    bytes
+}
+const FILLED: [u8; SIZE.used] = fill();
+
+const WIDTH: usize = 3;
+const fn padded_width<const N: usize>(offset: usize) -> usize {
+    N + offset
+}
+const PADDED: usize = padded_width::<WIDTH>(2);
+const PAD: [u8; PADDED] = [1; 5];
+
 fn main() {
+    assert!(c61_w5_nanocode_bin::result() == 19);
+    let mut chars = "πx🚀".char_indices();
+    assert!(chars.offset() == 0 && chars.as_str() == "πx🚀");
+    assert!(chars.next().unwrap().1 == 'π');
+    assert!(chars.offset() == 2 && chars.as_str() == "x🚀");
+    assert!(chars.next_back().unwrap().0 == 3);
+    assert!(chars.offset() == 2 && chars.as_str() == "x");
+    assert!(chars.next().unwrap().0 == 2);
+    assert!(chars.offset() == 3 && chars.as_str().is_empty());
+    assert!(PAD.len() == 5);
+    assert!(FILLED.len() == 2 && FILLED[0] == 4 && FILLED[1] == 9);
+    let pairs = Pairs(vec![(String::from("key"), String::from("value"))]);
+    let entries = Vec::from_iter(&pairs);
+    assert!(entries.len() == 1 && entries[0].0 == "key" && entries[0].1 == "value");
+    assert!(Vec::from_iter([3u32, 7])[1] == 7);
     assert!(unpack(std::borrow::Cow::Owned(String::from("owned"))) == "owned");
     assert!(unpack(std::borrow::Cow::Borrowed("borrowed")) == "borrowed");
     assert!(axis() == 12);

@@ -4956,6 +4956,7 @@ fn try_eval_const_def(world: &mut World, items: &Items, def: u32, file: u32) -> 
     });
     let evaluated = scoped_const_call(world, items, def, file, expr)
         .or_else(|| eval_const_with_scope(world, items, def, file, module, self_ty, expr))
+        .or_else(|| eval_body_const_call(world, items, file, module, self_ty, expr, &[]))
         .or_else(|| eval_const_with_self(world, items, file, module, self_ty, expr, 0));
     CTFE_EXPECTED_TY.with(|c| c.set(prev_exp));
     let val = if let Some(v) = evaluated {
@@ -5306,6 +5307,7 @@ pub fn eval_const_def_with_expected(world: &mut World, items: &Items, def: u32, 
     });
     let val = scoped_const_call(world, items, def, file, expr)
         .or_else(|| eval_const_with_scope(world, items, def, file, module, self_ty, expr))
+        .or_else(|| eval_body_const_call(world, items, file, module, self_ty, expr, &[]))
         .or_else(|| eval_const_with_self(world, items, file, module, self_ty, expr, 0));
     CTFE_EXPECTED_TY.with(|c| c.set(prev_exp));
     let val = finalize_const_value(world, items, def, val?)?;
@@ -7005,7 +7007,7 @@ fn const_segment_args(
     };
     let local_names = items.params.get(&def).cloned();
     let mut kinds = world.def_param_kinds.get(&def).cloned();
-    if kinds.is_none() && local_names.is_none() && world.ext.def_src.contains_key(&def) {
+    if kinds.is_none() && world.ext.def_src.contains_key(&def) {
         kinds = world.param_kinds(def);
     }
     let mut count = world.def_params.get(def as usize).copied().unwrap_or(0) as usize;
@@ -7060,7 +7062,7 @@ fn const_segment_args(
 fn fill_const_type_args(world: &mut World, items: &Items, def: u32, given: Vec<Ty>) -> Option<Vec<Ty>> {
     let local_names = items.params.get(&def).cloned();
     let mut kinds = world.def_param_kinds.get(&def).cloned();
-    if kinds.is_none() && local_names.is_none() && world.ext.def_src.contains_key(&def) {
+    if kinds.is_none() && world.ext.def_src.contains_key(&def) {
         kinds = world.param_kinds(def);
     }
     let mut count = world.def_params.get(def as usize).copied().unwrap_or(0) as usize;
@@ -7601,6 +7603,40 @@ fn ctfe_lookup<'a>(env: &'a [CtfeBinding], name: &str) -> Option<&'a CtfeBinding
     env.iter().rev().find(|binding| binding.name == name)
 }
 
+fn ctfe_local_sequence<'a>(src: &Src, node: u32, env: &'a [CtfeBinding]) -> Option<(&'a ConstVal, Ty)> {
+    if src.kind(node) != N::ExprPath || src.hi(node) != src.lo(node) + 1 {
+        return None;
+    }
+    let binding = ctfe_lookup(env, src.ident(src.lo(node)))?;
+    let mut value = &binding.value;
+    while let ConstVal::Ref(inner) = value {
+        value = inner;
+    }
+    match value {
+        ConstVal::Array(_) | ConstVal::Repeat(..) | ConstVal::Bytes(_) | ConstVal::Str(_) => Some((value, binding.ty)),
+        _ => None,
+    }
+}
+
+fn ctfe_sequence_len(value: &ConstVal) -> Option<usize> {
+    match value {
+        ConstVal::Array(items) => Some(items.len()),
+        ConstVal::Repeat(_, count) => Some(*count),
+        ConstVal::Bytes(bytes) => Some(bytes.len()),
+        ConstVal::Str(text) => Some(text.len()),
+        _ => None,
+    }
+}
+
+fn ctfe_sequence_at(value: &ConstVal, index: usize) -> Option<ConstVal> {
+    match value {
+        ConstVal::Array(items) => items.get(index).cloned(),
+        ConstVal::Repeat(elem, count) if index < *count => Some((**elem).clone()),
+        ConstVal::Bytes(bytes) => Some(ConstVal::Int(u128::from(*bytes.get(index)?))),
+        _ => None,
+    }
+}
+
 fn ctfe_lookup_mut<'a>(env: &'a mut [CtfeBinding], name: &str) -> Option<&'a mut ConstVal> {
     env.iter_mut()
         .rev()
@@ -7609,6 +7645,7 @@ fn ctfe_lookup_mut<'a>(env: &'a mut [CtfeBinding], name: &str) -> Option<&'a mut
 }
 
 enum CtfeProjection<'a> {
+    Deref,
     Field(&'a str),
     Index(usize),
 }
@@ -7638,6 +7675,11 @@ fn ctfe_place<'a>(
             Some((seg_name(&src, *seg), Vec::new()))
         }
         N::ExprParen => ctfe_place(world, items, file, module, base, env, depth + 1, budget),
+        N::ExprUnary if src.tok(src.lo(node)) == T::Star => {
+            let (root, mut projections) = ctfe_place(world, items, file, module, base, env, depth + 1, budget)?;
+            projections.push(CtfeProjection::Deref);
+            Some((root, projections))
+        }
         N::ExprField | N::ExprIndex => {
             let (root, mut projections) = ctfe_place(world, items, file, module, base, env, depth + 1, budget)?;
             let projection = if src.kind(node) == N::ExprField {
@@ -7655,6 +7697,25 @@ fn ctfe_place<'a>(
         }
         _ => None,
     }
+}
+
+fn ctfe_project_mut<'a>(
+    world: &World,
+    mut slot: &'a mut ConstVal,
+    projections: &[CtfeProjection<'_>],
+    budget: &mut u32,
+) -> Option<&'a mut ConstVal> {
+    for projection in projections {
+        slot = match projection {
+            CtfeProjection::Deref => {
+                let ConstVal::Ref(inner) = slot else { return None };
+                inner
+            }
+            CtfeProjection::Field(name) => ctfe_field_slot(world, slot, name)?,
+            CtfeProjection::Index(index) => ctfe_array_slot(slot, *index, budget)?,
+        };
+    }
+    Some(slot)
 }
 
 fn ctfe_pointed_field(base: ConstVal, index: u32) -> Option<ConstVal> {
@@ -7694,6 +7755,7 @@ fn ctfe_static_field(world: &World, items: &Items, mut value: &ConstVal, name: &
 
 fn ctfe_field_slot<'a>(world: &World, value: &'a mut ConstVal, name: &str) -> Option<&'a mut ConstVal> {
     match value {
+        ConstVal::Ref(inner) => ctfe_field_slot(world, inner, name),
         ConstVal::Struct(def, values) => values.get_mut(ctfe_field_index(world, *def, name)?),
         ConstVal::Tuple(values) => values.get_mut(name.parse::<usize>().ok()?),
         _ => None,
@@ -7915,6 +7977,30 @@ fn ctfe_eval_binop(world: &World, op: &str, l: ConstVal, r: ConstVal) -> Option<
             Some(ConstVal::Int(out))
         }
     }
+}
+
+fn ctfe_mut_parameter(world: &World, items: &Items, def: u32, index: usize) -> bool {
+    let sig = world.def_ty[def as usize];
+    if !sig.is_none() && world.tys.kind(sig) == K::FnPtr {
+        return world.tys.args_of(sig).get(index).is_some_and(|&ty| world.tys.kind(ty) == K::RefMut);
+    }
+    let Some(&file) = items.def_file.get(&def) else { return false };
+    let src = items.files[file as usize].src();
+    let node = world.def_node[def as usize];
+    node != NONE
+        && src
+            .children(node)
+            .into_iter()
+            .filter(|&child| matches!(src.kind(child), N::Param | N::SelfParam))
+            .nth(index)
+            .and_then(|param| src.children(param).get(1).copied())
+            .is_some_and(|ty| {
+                src.kind(ty) == N::TyRef
+                    && src
+                        .children(ty)
+                        .last()
+                        .is_some_and(|&inner| (src.lo(ty)..src.lo(inner)).any(|tok| src.tok(tok) == T::KwMut))
+            })
 }
 
 fn ctfe_param_ty(world: &mut World, def: u32, index: usize, src: &Src, ty_node: Option<u32>) -> Ty {
@@ -8951,13 +9037,7 @@ fn ctfe_expr_with_output(
                     other => return Some(other),
                 };
                 let (root, projections) = ctfe_place(world, items, file, module, kids[0], env, depth + 1, budget)?;
-                let mut slot = ctfe_lookup_mut(env, root)?;
-                for projection in projections {
-                    slot = match projection {
-                        CtfeProjection::Field(name) => ctfe_field_slot(world, slot, name)?,
-                        CtfeProjection::Index(index) => ctfe_array_slot(slot, index, budget)?,
-                    };
-                }
+                let slot = ctfe_project_mut(world, ctfe_lookup_mut(env, root)?, &projections, budget)?;
                 *slot = if base_op.is_empty() {
                     rv
                 } else {
@@ -9127,6 +9207,15 @@ fn ctfe_expr_with_output(
             if kids.len() < 2 {
                 return None;
             }
+            if let Some((_, ty)) = ctfe_local_sequence(&src, kids[0], env) {
+                let iv = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)?;
+                let index = usize::try_from(ctfe_as_int(world, &iv)?).ok()?;
+                let (value, _) = ctfe_local_sequence(&src, kids[0], env)?;
+                if !ty.is_none() && matches!(world.tys.kind(ty), K::Array | K::Slice) {
+                    output.clone_from(&world.tys.inner(ty));
+                }
+                return ctfe_sequence_at(value, index).map(CtfeCtrl::Val);
+            }
             if src.kind(kids[0]) == N::ExprField
                 && let Some(root) = src.first_child(kids[0])
                 && src.kind(root) == N::ExprPath
@@ -9149,12 +9238,7 @@ fn ctfe_expr_with_output(
                 if !ty.is_none() && matches!(world.tys.kind(ty), K::Array | K::Slice) {
                     output.clone_from(&world.tys.inner(ty));
                 }
-                return match array {
-                    ConstVal::Array(values) => Some(CtfeCtrl::Val(values.get(index)?.clone())),
-                    ConstVal::Repeat(val, count) if index < *count => Some(CtfeCtrl::Val(val.as_ref().clone())),
-                    ConstVal::Bytes(bytes) => Some(CtfeCtrl::Val(ConstVal::Int(u128::from(*bytes.get(index)?)))),
-                    _ => None,
-                };
+                return ctfe_sequence_at(array, index).map(CtfeCtrl::Val);
             }
             let mut base_ty = Ty::NONE;
             let mut base = ctfe_val(ctfe_expr_with_output(
@@ -9192,16 +9276,23 @@ fn ctfe_expr_with_output(
             }
             let iv = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)?;
             let idx = usize::try_from(ctfe_as_int(world, &iv)?).ok()?;
-            match base {
-                ConstVal::Array(arr) => Some(CtfeCtrl::Val(arr.get(idx)?.clone())),
-                ConstVal::Repeat(elem, count) if idx < count => Some(CtfeCtrl::Val(*elem)),
-                ConstVal::Bytes(b) => Some(CtfeCtrl::Val(ConstVal::Int(u128::from(*b.get(idx)?)))),
-                _ => None,
-            }
+            ctfe_sequence_at(&base, idx).map(CtfeCtrl::Val)
         }
         N::ExprMethod => {
             let kids = src.children(node);
             let recv_node = *kids.first()?;
+            if kids.len() == 1
+                && src.tok(src.hi(recv_node)) == T::Dot
+                && let name @ ("len" | "is_empty") = src.ident(src.hi(recv_node) + 1)
+                && let Some((value, _)) = ctfe_local_sequence(&src, recv_node, env)
+            {
+                let len = ctfe_sequence_len(value)?;
+                if name == "len" {
+                    output.clone_from(&Tys::USIZE);
+                    return Some(CtfeCtrl::Val(ConstVal::Int(len as u128)));
+                }
+                return Some(CtfeCtrl::Val(ConstVal::Bool(len == 0)));
+            }
             let mut recv_ty = Ty::NONE;
             let mut recv = ctfe_val(ctfe_expr_with_output(
                 world,
@@ -9304,24 +9395,12 @@ fn ctfe_expr_with_output(
             }
             match name {
                 "len" if kids.len() == 1 => {
-                    let n = match recv {
-                        ConstVal::Array(a) => a.len(),
-                        ConstVal::Repeat(_, c) => c,
-                        ConstVal::Bytes(b) => b.len(),
-                        ConstVal::Str(s) => s.len(),
-                        _ => return None,
-                    };
+                    let n = ctfe_sequence_len(&recv)?;
                     *output = Tys::USIZE;
                     Some(CtfeCtrl::Val(ConstVal::Int(n as u128)))
                 }
                 "is_empty" if kids.len() == 1 => {
-                    let empty = match recv {
-                        ConstVal::Array(a) => a.is_empty(),
-                        ConstVal::Repeat(_, c) => c == 0,
-                        ConstVal::Bytes(b) => b.is_empty(),
-                        ConstVal::Str(s) => s.is_empty(),
-                        _ => return None,
-                    };
+                    let empty = ctfe_sequence_len(&recv)? == 0;
                     Some(CtfeCtrl::Val(ConstVal::Bool(empty)))
                 }
                 "as_bytes" if kids.len() == 1 => match recv {
@@ -9958,13 +10037,36 @@ fn ctfe_expr_with_output(
                 world.load_adt(def);
             }
             let mut args = Vec::with_capacity(kids.len() - 1);
-            for &arg in &kids[1..] {
-                args.push(ctfe_val(ctfe_expr(world, items, file, module, arg, env, depth + 1, budget)?)?);
+            let mut writebacks = Vec::new();
+            let sig = world.def_ty[def as usize];
+            let is_fn = matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn);
+            for (index, &arg) in kids[1..].iter().enumerate() {
+                let borrow = src.kind(arg) == N::ExprRef && src.tok(src.lo(arg) + 1) == T::KwMut;
+                let reborrow = is_fn && src.kind(arg) == N::ExprPath && ctfe_mut_parameter(world, items, def, index);
+                if is_fn
+                    && (borrow || reborrow)
+                    && let Some((root, projections)) = ctfe_place(
+                        world,
+                        items,
+                        file,
+                        module,
+                        if borrow { src.first_child(arg)? } else { arg },
+                        env,
+                        depth + 1,
+                        budget,
+                    )
+                    && let Some(slot) = ctfe_lookup_mut(env, root)
+                {
+                    let value = std::mem::replace(ctfe_project_mut(world, slot, &projections, budget)?, ConstVal::Uninit);
+                    args.push(if borrow { ConstVal::Ref(Box::new(value)) } else { value });
+                    writebacks.push((index, root, projections, borrow));
+                } else {
+                    args.push(ctfe_val(ctfe_expr(world, items, file, module, arg, env, depth + 1, budget)?)?);
+                }
             }
-            if matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn) {
-                let sig = world.def_ty[def as usize];
+            if is_fn {
                 if !sig.is_none() && world.tys.kind(sig) == K::FnPtr {
-                    *output = *world.tys.args_of(sig).last()?;
+                    output.clone_from(world.tys.args_of(sig).last()?);
                 }
                 let instance = segs.last().and_then(|&seg| seg_generic_args(&src, seg)).and_then(|ga| {
                     let types = src
@@ -9980,16 +10082,14 @@ fn ctfe_expr_with_output(
                     CTFE_INSTANCE.with(|cell| cell.set(previous));
                 }
                 let result = result?;
-                for (&node, value) in kids[1..].iter().zip(args) {
-                    if src.kind(node) == N::ExprRef
-                        && src.tok(src.lo(node) + 1) == T::KwMut
-                        && let Some(&place) = src.children(node).first()
-                        && src.kind(place) == N::ExprPath
-                        && let [seg] = &*segments(&src, *src.children(place).first()?)
-                        && let Some(slot) = ctfe_lookup_mut(env, seg_name(&src, *seg))
-                        && let ConstVal::Ref(mut data) = value
-                    {
-                        std::mem::swap(slot, &mut data);
+                for (index, root, projections, borrow) in writebacks {
+                    let slot = ctfe_project_mut(world, ctfe_lookup_mut(env, root)?, &projections, budget)?;
+                    let value = args.get_mut(index)?;
+                    let ConstVal::Ref(data) = value else { return None };
+                    if borrow {
+                        std::mem::swap(slot, data);
+                    } else {
+                        std::mem::swap(slot, value);
                     }
                 }
                 return Some(CtfeCtrl::Val(result));
