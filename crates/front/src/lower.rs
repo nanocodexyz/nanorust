@@ -4381,7 +4381,12 @@ impl<'a> Lower<'a> {
                     index_def
                 };
                 let output = self.node_ty(expr);
-                if matches!(self.world.tys.kind(base_ty), K::Slice | K::Array) {
+                let builtin_index = index_ty == Tys::USIZE
+                    || (self.world.tys.kind(index_ty) == K::Adt
+                        && ["RangeFull", "Range", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeInclusive"]
+                            .iter()
+                            .any(|lang| self.world.lang_def(lang) == Some(self.world.tys.a(index_ty))));
+                if matches!(self.world.tys.kind(base_ty), K::Slice | K::Array) && builtin_index {
                     let (elem, len) = match self.world.tys.kind(base_ty) {
                         K::Array => (
                             self.world.tys.inner(base_ty),
@@ -5341,6 +5346,7 @@ impl<'a> Lower<'a> {
             N::ExprFor => self.lower_for(expr),
             N::ExprClosure => self.lower_closure_expr(expr, ty),
             N::ExprAsync => self.lower_async_block_expr(expr, ty),
+            N::ExprBlock if matches!(self.t.res(expr), Res::Closure(_)) => self.lower_async_block_expr(expr, ty),
             N::ExprAwait => self.lower_await_expr(expr, ty),
             N::ExprRange => {
                 let children = self.src.children(expr);
@@ -7396,7 +7402,12 @@ impl<'a> Lower<'a> {
             _ => {}
         }
         let nonzero = kind == K::Adt && self.world.path_eq(self.world.tys.a(ty), "core::num::nonzero::NonZero");
-        if !kind.is_int() && kind != K::Bool && kind != K::Char && !nonzero {
+        if !kind.is_int()
+            && kind != K::Bool
+            && kind != K::Char
+            && !nonzero
+            && !(kind.is_ptr() && matches!(self.lay(ty)?.repr, Repr::Scalar(_)))
+        {
             return unsupported("non-scalar constant pattern", pat);
         }
         let value = self.pat_value_scalar(place, ty)?;
@@ -9225,6 +9236,14 @@ impl<'a> Lower<'a> {
         }
         if matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") {
             let kind = self.world.tys.kind(lhs_ty);
+            if kind.is_ptr() && matches!(self.lay(lhs_ty)?.repr, Repr::Pair(..)) {
+                let (la, lm) = self.pair(lhs, lhs_ty)?;
+                let (ra, rm) = self.pair(rhs, rhs_ty)?;
+                let eq = self.b.icmp(IntCC::Eq, la, ra);
+                let addresses = self.compare_scalar(&op, kind, la, ra);
+                let metadata = self.compare_scalar(&op, kind, lm, rm);
+                return Ok(V::Scalar(self.b.select(eq, metadata, addresses)));
+            }
             if kind == K::Tuple && lhs_ty == rhs_ty {
                 let places = (self.spill(lhs, lhs_ty)?, self.spill(rhs, rhs_ty)?);
                 let equal = self.b.iconst(Type::I8, u128::from(matches!(op.as_str(), "==" | "<=" | ">=")));
@@ -14546,7 +14565,7 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some(items) = self.items
-            && subst_args.iter().any(|&arg| self.world.tys.kind(arg) == K::ConstInt)
+            && !subst_args.is_empty()
             && let Some(value) = crate::collect::eval_const_instance(self.world, items, cdef, &subst_args)
         {
             return Some(value);

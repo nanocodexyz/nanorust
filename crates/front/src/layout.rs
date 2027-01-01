@@ -349,7 +349,7 @@ pub fn ptr_scalar(non_null: bool) -> Scalar {
     }
 }
 
-fn is_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
+pub(crate) fn is_unsized(world: &mut World, ty: Ty, depth: u32) -> bool {
     if depth > 16 {
         return false;
     }

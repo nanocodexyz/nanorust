@@ -4502,6 +4502,51 @@ impl<'a> Lower<'a> {
         self.read(dest, ret_ty).map(Some)
     }
 
+    pub(super) fn emit_alloc_layout(&mut self, ok_ty: Ty, sz: Value, al: Value) -> R<V> {
+        let ok_lay = self.lay(ok_ty)?;
+        let size_off = self.field_offset_by_name(ok_ty, "size")?.map_or(0, |(o, _)| o);
+        let align_off = self.field_offset_by_name(ok_ty, "align")?.map_or(8, |(o, _)| o);
+        let lslot = self.slot(ok_lay.size.max(16), ok_lay.align.max(8))?;
+        self.b.store(MemFlags::aligned(8), sz, lslot, size_off as i32);
+        self.b.store(MemFlags::aligned(8), al, lslot, align_off as i32);
+        self.canonical_owned(lslot, ok_ty)
+    }
+
+    pub(super) fn emit_layout_result(
+        &mut self,
+        ret_ty: Ty,
+        ok_ty: Ty,
+        variants: (u32, u32),
+        sz: Value,
+        al: Value,
+        valid: Value,
+    ) -> R<Option<V>> {
+        let (ok_v, err_v) = variants;
+        let dest = self.dest(ret_ty)?;
+        let ok_bb = self.b.create_block();
+        let err_bb = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.brif(valid, ok_bb, &[], err_bb, &[]);
+        self.b.switch_to_block(ok_bb);
+        let lv = self.emit_alloc_layout(ok_ty, sz, al)?;
+        let ov = self.construct(ret_ty, ok_v, &[lv])?;
+        if let Some(d) = dest {
+            self.store(d, ov, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(err_bb);
+        let ev = self.construct(ret_ty, err_v, &[V::Zst])?;
+        if let Some(d) = dest {
+            self.store(d, ev, ret_ty)?;
+        }
+        self.b.jump(join, &[]);
+        self.b.switch_to_block(join);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
     pub(super) fn try_lower_sync_or_map_call(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
         let name = self.world.name(def).to_string();
         if let Some(v) = self.try_lower_sync_fmt_blanket(def, values, ret_ty, expr)? {
@@ -4868,35 +4913,7 @@ impl<'a> Lower<'a> {
                 let sz_ok = self.b.icmp(IntCC::Ule, sz, max_sz);
                 let ok1 = self.b.binary(BinaryOp::Band, al_nz, al_p2);
                 let valid = self.b.binary(BinaryOp::Band, ok1, sz_ok);
-                let dest = self.dest(ret_ty)?;
-                let ok_bb = self.b.create_block();
-                let err_bb = self.b.create_block();
-                let join = self.b.create_block();
-                self.b.brif(valid, ok_bb, &[], err_bb, &[]);
-                self.b.switch_to_block(ok_bb);
-                let ok_lay = self.lay(ok_ty)?;
-                let size_off = self.field_offset_by_name(ok_ty, "size")?.map_or(0, |(o, _)| o);
-                let align_off = self.field_offset_by_name(ok_ty, "align")?.map_or(8, |(o, _)| o);
-                let lslot = self.slot(ok_lay.size.max(16), ok_lay.align.max(8))?;
-                self.b.store(MemFlags::aligned(8), sz, lslot, size_off as i32);
-                self.b.store(MemFlags::aligned(8), al, lslot, align_off as i32);
-                let lv = self.canonical_owned(lslot, ok_ty)?;
-                let ov = self.construct(ret_ty, ok_v, &[lv])?;
-                if let Some(d) = dest {
-                    self.store(d, ov, ret_ty)?;
-                }
-                self.b.jump(join, &[]);
-                self.b.switch_to_block(err_bb);
-                let ev = self.construct(ret_ty, err_v, &[V::Zst])?;
-                if let Some(d) = dest {
-                    self.store(d, ev, ret_ty)?;
-                }
-                self.b.jump(join, &[]);
-                self.b.switch_to_block(join);
-                return match dest {
-                    Some(d) => self.read(d, ret_ty).map(Some),
-                    None => Ok(Some(V::Zst)),
-                };
+                return self.emit_layout_result(ret_ty, ok_ty, (ok_v, err_v), sz, al, valid);
             }
         }
         if matches!(name.as_str(), "size" | "align") && values.len() == 1 && ret_ty == Tys::USIZE {
@@ -8514,6 +8531,7 @@ impl<'a> Lower<'a> {
         if matches!(
             name.as_str(),
             "ln" | "log2"
+                | "log10"
                 | "exp"
                 | "sin"
                 | "cos"
@@ -8524,6 +8542,7 @@ impl<'a> Lower<'a> {
                 | "ceil"
                 | "powi"
                 | "powf"
+                | "atan2"
                 | "abs"
                 | "to_bits"
                 | "classify"
@@ -8558,7 +8577,7 @@ impl<'a> Lower<'a> {
                 if values.len() == 1
                     && matches!(
                         name.as_str(),
-                        "ln" | "log2" | "exp" | "sin" | "cos" | "tan" | "sqrt" | "round" | "floor" | "ceil"
+                        "ln" | "log2" | "log10" | "exp" | "sin" | "cos" | "tan" | "sqrt" | "round" | "floor" | "ceil"
                     )
                     && ret_ty == f_ty
                 {
@@ -8567,6 +8586,8 @@ impl<'a> Lower<'a> {
                         ("ln", true) => "logf",
                         ("log2", false) => "log2",
                         ("log2", true) => "log2f",
+                        ("log10", false) => "log10",
+                        ("log10", true) => "log10f",
                         ("exp", false) => "exp",
                         ("exp", true) => "expf",
                         ("sin", false) => "sin",
@@ -8606,9 +8627,14 @@ impl<'a> Lower<'a> {
                     );
                     return Ok(Some(V::Scalar(self.b.call(f, &[fv, nf], &[ir_f])[0])));
                 }
-                if values.len() == 2 && name == "powf" && values[1].1 == f_ty && ret_ty == f_ty {
+                if values.len() == 2 && matches!(name.as_str(), "powf" | "atan2") && values[1].1 == f_ty && ret_ty == f_ty {
                     let y = self.scalar(values[1].0, f_ty)?;
-                    let cname = if is_f32 { "powf" } else { "pow" };
+                    let cname = match (name.as_str(), is_f32) {
+                        ("atan2", true) => "atan2f",
+                        ("atan2", false) => "atan2",
+                        (_, true) => "powf",
+                        (_, false) => "pow",
+                    };
                     let f = self.ctx.get_or_declare_func(
                         self.module,
                         cname,
@@ -10597,13 +10623,27 @@ impl<'a> Lower<'a> {
             && rk.is_ref()
             && values[1].1 == Tys::USIZE
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.prelude_def("String", true) == Some(self.world.tys.a(ret_ty))
+            && (self.world.prelude_def("String", true) == Some(self.world.tys.a(ret_ty))
+                || (self.world.prelude_def("Vec", true) == Some(self.world.tys.a(ret_ty))
+                    && self.world.tys.args_of(ret_ty).first() == Some(&Tys::U8)
+                    && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Slice
+                    && self.world.tys.inner(self.world.tys.inner(recv_ty)) == Tys::U8))
             && let Some((sp, sl, None)) = self.extract_as_bytes_arg(values[0], expr)?
             && let Some((ptr_off, cap_off, len_off, _)) = self.vec_field_offsets(ret_ty)?
             && let Some(alloc_fn) = self.alloc_import("__rust_alloc")
         {
             let n = self.scalar(values[1].0, Tys::USIZE)?;
-            let total = self.b.binary(BinaryOp::Imul, sl, n);
+            let (total, overflow) = self.b.overflow(OverflowOp::Umul, sl, n);
+            let limit = self.b.iconst(Type::I64, i64::MAX as u128);
+            let too_big = self.b.icmp(IntCC::Ugt, total, limit);
+            let invalid = self.b.binary(BinaryOp::Bor, overflow, too_big);
+            let fail = self.b.create_block();
+            let valid = self.b.create_block();
+            self.b.brif(invalid, fail, &[], valid, &[]);
+            self.b.switch_to_block(fail);
+            self.b.set_cold(fail);
+            self.emit_panic_msg(None, "capacity overflow", expr)?;
+            self.b.switch_to_block(valid);
             let zero64 = self.b.iconst(Type::I64, 0);
             let one64 = self.b.iconst(Type::I64, 1);
             let non_empty = self.b.icmp(IntCC::Ne, total, zero64);
@@ -16520,7 +16560,19 @@ impl<'a> Lower<'a> {
 
     #[allow(clippy::type_complexity)]
     pub(super) fn extract_as_bytes_arg(&mut self, (val, ty): (V, Ty), expr: u32) -> R<Option<(Value, Value, Option<(Value, Ty)>)>> {
-        if self.world.tys.kind(ty).is_ref() {
+        let kind = self.world.tys.kind(ty);
+        let inner = if kind.is_ref() { self.world.tys.inner(ty) } else { ty };
+        if self.world.tys.kind(inner) == K::Adt
+            && self.world.path_eq(self.world.tys.a(inner), "std::path::Component")
+            && let Some(os) = self.world.path_def("std::ffi::os_str::OsStr")
+        {
+            let os_ty = self.world.tys.adt(os, &[]);
+            let reference = self.world.tys.reference(os_ty, false);
+            if let Some(V::Pair(ptr, len)) = self.try_lower_path_os_str_method("as_os_str", &[(val, ty)], ty, kind, reference, expr)? {
+                return Ok(Some((ptr, len, None)));
+            }
+        }
+        if kind.is_ref() {
             let mut cur_val = val;
             let mut cur_ty = ty;
             while self.world.tys.kind(cur_ty).is_ref() && self.world.tys.kind(self.world.tys.inner(cur_ty)).is_ref() {
@@ -17919,7 +17971,7 @@ impl<'a> Lower<'a> {
                 return Ok(Some(res));
             }
             if name == "symlink_metadata"
-                && let Some(res) = self.emit_posix_fs_lstat(p, l, ret_ty, expr)?
+                && let Some(res) = self.emit_posix_fs_stat(p, l, ret_ty, expr, false)?
             {
                 self.drop_temp_arg(drop_p)?;
                 return Ok(Some(res));
@@ -18490,6 +18542,10 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let ipath = self.world.path(self.world.tys.a(inner_ty));
+        if ipath == "std::path::Path" && name == "metadata" && values.len() == 1 {
+            let (ptr, len) = self.pair(values[0].0, recv_ty)?;
+            return self.emit_posix_fs_stat(ptr, len, ret_ty, expr, true);
+        }
         if matches!(ipath.as_str(), "core::io::error::Error" | "std::io::error::Error")
             && name == "get_ref"
             && values.len() == 1
@@ -19769,7 +19825,7 @@ impl<'a> Lower<'a> {
         Ok(Some(V::Scalar(ptr)))
     }
 
-    fn emit_posix_fs_lstat(&mut self, p: Value, l: Value, ret_ty: Ty, expr: u32) -> R<Option<V>> {
+    fn emit_posix_fs_stat(&mut self, p: Value, l: Value, ret_ty: Ty, expr: u32, follow: bool) -> R<Option<V>> {
         let Some(res_def) = self.world.prelude_def("Result", true) else {
             return Ok(None);
         };
@@ -19839,7 +19895,7 @@ impl<'a> Lower<'a> {
 
         let lstat_fn = self.ctx.get_or_declare_func(
             self.module,
-            "lstat",
+            if follow { "stat" } else { "lstat" },
             Signature::new(&[Type::Ptr, Type::Ptr], &[Type::I32]),
             Linkage::Import,
             Visibility::Default,
@@ -22062,7 +22118,7 @@ impl<'a> Lower<'a> {
         ret_ty: Ty,
         some_v: u32,
         none_v: u32,
-        _expr: u32,
+        nonblocking: bool,
     ) -> R<Option<V>> {
         let elem_lay = self.lay(elem_ty)?;
         let dest = self.dest(ret_ty)?;
@@ -22111,7 +22167,11 @@ impl<'a> Lower<'a> {
 
         self.b.switch_to_block(empty_bb);
         let senders = self.b.load(Type::I64, MemFlags::aligned(8), chan, 8);
-        let closed = self.b.icmp(IntCC::Eq, senders, zero64);
+        let closed = if nonblocking {
+            self.b.iconst(Type::I8, 1)
+        } else {
+            self.b.icmp(IntCC::Eq, senders, zero64)
+        };
         self.b.brif(closed, err_bb, &[], wait_bb, &[]);
 
         self.b.switch_to_block(err_bb);
@@ -22404,10 +22464,13 @@ impl<'a> Lower<'a> {
             };
         }
         if ipath == "std::sync::mpsc::Receiver"
-            && name == "iter"
+            && matches!(name, "iter" | "try_iter")
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::sync::mpsc::Iter"
+            && matches!(
+                self.world.path_small(self.world.tys.a(ret_ty)).as_str(),
+                "std::sync::mpsc::Iter" | "std::sync::mpsc::TryIter"
+            )
         {
             let lay = self.lay(ret_ty)?;
             let slot = self.slot(lay.size.max(8), lay.align.max(8))?;

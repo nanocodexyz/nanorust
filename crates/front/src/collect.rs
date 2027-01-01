@@ -108,13 +108,20 @@ pub fn preload_crate_dir_parallel(
 
 pub type CfgEntry = (String, Option<String>);
 
+#[derive(Clone)]
+pub struct GlobImport {
+    pub file: u32,
+    pub segments: Vec<u32>,
+    private: bool,
+}
+
 #[derive(Default)]
 pub struct Items {
     pub files: Vec<SourceFile>,
     pub def_file: FastMap<u32, u32>,
     pub uses: FastMap<(u32, u32), (u32, Vec<u32>)>,
     pub extern_aliases: FastMap<(u32, u32), u32>,
-    pub globs: FastMap<u32, Vec<(u32, Vec<u32>)>>,
+    pub globs: FastMap<u32, Vec<GlobImport>>,
     pub pub_uses: Vec<(u32, u32, u32, Vec<u32>)>,
     pub pub_globs: Vec<(u32, u32, Vec<u32>)>,
     pub params: FastMap<u32, Vec<u32>>,
@@ -131,6 +138,7 @@ pub struct Items {
     pub skip_keys: bool,
     pub body_scopes: FastMap<u32, Vec<(u32, u32, bool)>>,
     pub body_item_defs: FastMap<(u32, u32), u32>,
+    pub body_trait_scopes: FastMap<u32, (u32, u32)>,
     pub const_fn_items: FastMap<(u32, u32), u32>,
     pub body_uses: FastMap<u32, Vec<u32>>,
 }
@@ -268,8 +276,20 @@ fn lookup_local_visited(
         }
     }
     if let Some(globs) = items.globs.get(&module) {
-        for (file, segs) in globs {
-            let src = items.files[*file as usize].src();
+        let mut scope = visited[0];
+        while scope != NONE && scope != module {
+            let parent = world.def_parent[scope as usize];
+            if parent == scope {
+                break;
+            }
+            scope = parent;
+        }
+        for glob in globs {
+            if glob.private && scope != module {
+                continue;
+            }
+            let src = items.files[glob.file as usize].src();
+            let segs = &glob.segments;
             if let Some(PathRes::Def(target) | PathRes::Module(target)) = resolve_module_path(world, items, module, &src, segs, depth + 1) {
                 let found = if matches!(world.kind(target), DefKind::Enum) {
                     world.load_adt(target);
@@ -449,7 +469,7 @@ fn collect_body_items_nested(
     if !parent_scope.is_empty() {
         items.body_scopes.insert(enclosing_def, parent_scope.to_vec());
     }
-    let found: Vec<(u32, N, Option<String>)> = {
+    let found: Vec<(u32, N, Option<String>, u32)> = {
         let src = items.files[file as usize].src();
         let Some(body) = body_block(&src, fn_node) else {
             return;
@@ -461,6 +481,7 @@ fn collect_body_items_nested(
                 N::ItemStruct
                     | N::ItemEnum
                     | N::ItemUnion
+                    | N::ItemTrait
                     | N::ItemImpl
                     | N::ItemFn
                     | N::ItemStatic
@@ -474,15 +495,16 @@ fn collect_body_items_nested(
             return;
         }
         let mut stack = Vec::with_capacity(64);
-        stack.push(body);
+        stack.push((body, body));
         let mut out = Vec::new();
-        while let Some(cur) = stack.pop() {
+        while let Some((cur, block)) = stack.pop() {
             for child in src.children(cur) {
                 let ck = src.kind(child);
                 match ck {
                     N::ItemStruct
                     | N::ItemEnum
                     | N::ItemUnion
+                    | N::ItemTrait
                     | N::ItemImpl
                     | N::ItemFn
                     | N::ItemStatic
@@ -495,6 +517,7 @@ fn collect_body_items_nested(
                         }
                         let kw = match ck {
                             N::ItemStruct => Some(T::KwStruct),
+                            N::ItemTrait => Some(T::KwTrait),
                             N::ItemEnum => Some(T::KwEnum),
                             N::ItemFn => Some(T::KwFn),
                             N::ItemStatic => Some(T::KwStatic),
@@ -511,16 +534,16 @@ fn collect_body_items_nested(
                         } else {
                             kw.and_then(|k| src.keyword_ident(child, k)).map(|tok| src.ident(tok).to_string())
                         };
-                        out.push((child, ck, name));
+                        out.push((child, ck, name, block));
                     }
                     N::ItemUse => {
                         if !cfg_off(&src, items.cfg_for(file), child) {
-                            out.push((child, ck, None));
+                            out.push((child, ck, None, block));
                         }
                     }
-                    N::ItemTrait | N::ItemMacroRules | N::ItemMacro => {}
+                    N::ItemMacroRules | N::ItemMacro => {}
                     _ => {
-                        stack.push(child);
+                        stack.push((child, if ck == N::Block { child } else { block }));
                     }
                 }
             }
@@ -532,7 +555,7 @@ fn collect_body_items_nested(
     let mut nested_fns: Vec<(u32, u32)> = Vec::new();
     let mut nested_statics: Vec<(u32, u32, u32)> = Vec::new();
     let mut body_uses: Vec<u32> = Vec::new();
-    for (node, kind, name_opt) in found {
+    for (node, kind, name_opt, block) in found {
         match kind {
             N::ItemMod => {
                 let Some(name) = name_opt else { continue };
@@ -621,11 +644,22 @@ fn collect_body_items_nested(
                     collected_defs.push(init_fn);
                 }
             }
-            N::ItemImpl => {
-                let index = items.impl_counts.entry(module).or_default();
-                let sym = world.syms.intern(&format!("{{impl#{index}}}"));
-                *index += 1;
-                let def = world.add_def(DefKind::Impl, sym, module, node);
+            N::ItemImpl | N::ItemTrait => {
+                let def = if kind == N::ItemTrait {
+                    let Some(name) = name_opt else { continue };
+                    let sym = world.syms.intern(&name);
+                    let def = world.add_def(DefKind::Trait, sym, enclosing_def, node);
+                    items.body_item_defs.insert((file, node), def);
+                    let src = items.files[file as usize].src();
+                    items.body_trait_scopes.insert(def, (src.ast.first_descendant(block), block));
+                    scope.push((sym, def, true));
+                    def
+                } else {
+                    let index = items.impl_counts.entry(module).or_default();
+                    let sym = world.syms.intern(&format!("{{impl#{index}}}"));
+                    std::ops::AddAssign::add_assign(index, 1);
+                    world.add_def(DefKind::Impl, sym, module, node)
+                };
                 items.def_file.insert(def, file);
                 collected_defs.push(def);
                 items.pending.push((def, file));
@@ -656,9 +690,12 @@ fn collect_body_items_nested(
                     let mdef = world.add_def(mk, msym, def, child);
                     items.def_file.insert(mdef, file);
                     std::sync::Arc::make_mut(&mut world.impl_items).insert((def, msym), mdef);
+                    if kind == N::ItemTrait {
+                        std::sync::Arc::make_mut(&mut world.trait_items).insert((def, msym), mdef);
+                    }
                     collected_defs.push(mdef);
                     items.pending.push((mdef, file));
-                    if ck == N::ItemFn {
+                    if ck == N::ItemFn && body_block(&items.files[file as usize].src(), child).is_some() {
                         items.bodies.push(mdef);
                         nested_fns.push((child, mdef));
                     }
@@ -1213,7 +1250,9 @@ fn collect_in(
                 items.pending.push((def, file));
                 let lazy_init = kind == N::ItemStatic && maybe_collect_lazylock_init(world, items, def, module, file, node).is_some();
                 if !lazy_init {
-                    collect_static_callbacks(world, items, def, file, node);
+                    for local in collect_static_callbacks(world, items, def, file, node) {
+                        item_nodes.push(local);
+                    }
                 }
                 for local in collect_initializer_items(world, items, file, node, module, def) {
                     item_nodes.push(local);
@@ -1710,9 +1749,11 @@ fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, modul
     let mut stack: Vec<(u32, Vec<u32>)> = Vec::new();
     let src = items.files[file as usize].src();
     let mut is_pub = false;
+    let mut private = true;
     for child in src.children(node) {
-        if src.kind(child) == N::Vis && src.hi(child) == src.lo(child) + 1 && src.tok(src.lo(child)) == T::KwPub {
-            is_pub = true;
+        if src.kind(child) == N::Vis && src.tok(src.lo(child)) == T::KwPub {
+            private = false;
+            is_pub = src.hi(child) == src.lo(child) + 1;
         }
         if src.kind(child) == N::UseTree {
             stack.push((child, Vec::new()));
@@ -1759,7 +1800,11 @@ fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, modul
             if is_pub {
                 items.pub_globs.push((module, file, segs.clone()));
             }
-            items.globs.entry(module).or_default().push((file, segs));
+            items.globs.entry(module).or_default().push(GlobImport {
+                file,
+                segments: segs,
+                private,
+            });
         } else if alias == "_" {
             let anon = format!("__anon_use_{}", items.uses.len());
             let sym = world.syms.intern(&anon);
@@ -2191,7 +2236,26 @@ impl TyCx<'_> {
             if let Some(index) = self.params.iter().position(|param| *param == sym) {
                 return Some((PathRes::Param(index as u32), segs));
             }
-            if let Some(&(_, def, _)) = self.body_scope.iter().rev().find(|&&(s, _, is_ty)| s == sym && is_ty) {
+            if let Some(&(_, def, _)) = self
+                .body_scope
+                .iter()
+                .rev()
+                .filter(|&&(s, def, is_ty)| {
+                    s == sym
+                        && is_ty
+                        && self
+                            .items
+                            .body_trait_scopes
+                            .get(&def)
+                            .is_none_or(|&(first, last)| (first..=last).contains(&path))
+                })
+                .min_by_key(|&&(_, def, _)| {
+                    self.items
+                        .body_trait_scopes
+                        .get(&def)
+                        .map_or(u32::MAX, |&(first, last)| last - first)
+                })
+            {
                 if segs.len() == 1 {
                     return Some((PathRes::Def(def), segs));
                 }
@@ -2814,6 +2878,9 @@ impl TyCx<'_> {
                                                 targs.push(ty);
                                             }
                                         }
+                                    }
+                                    if targs.is_empty() && world.trait_defaults_rhs_to_self(td) {
+                                        targs.push(qself);
                                     }
                                     (Some(td), targs)
                                 }
@@ -4346,7 +4413,8 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
 
 fn items_body_const(_def: u32) {}
 
-fn collect_static_callbacks(world: &mut World, items: &mut Items, owner: u32, file: u32, node: u32) {
+fn collect_static_callbacks(world: &mut World, items: &mut Items, owner: u32, file: u32, node: u32) -> Vec<u32> {
+    let mut callbacks = Vec::new();
     let src = items.files[file as usize].src();
     let mut stack = vec![node];
     while let Some(parent) = stack.pop() {
@@ -4358,6 +4426,7 @@ fn collect_static_callbacks(world: &mut World, items: &mut Items, owner: u32, fi
                     items.def_file.insert(def, file);
                     items.const_fn_items.insert((file, child), def);
                     items.bodies.push(def);
+                    callbacks.push((child, def));
                 }
             } else if matches!(
                 src.kind(child),
@@ -4367,6 +4436,12 @@ fn collect_static_callbacks(world: &mut World, items: &mut Items, owner: u32, fi
             }
         }
     }
+    let mut modules = Vec::new();
+    let module = module_of(world, owner);
+    for (closure, def) in callbacks {
+        collect_body_items_nested(world, items, (file, closure), module, def, &[], &mut modules);
+    }
+    modules
 }
 
 fn static_closure_field(world: &mut World, items: &Items, file: u32, node: u32, ty: Ty) -> Option<ConstVal> {
@@ -4508,6 +4583,17 @@ fn maybe_collect_lazylock_init(world: &mut World, items: &mut Items, def: u32, e
         ]),
     );
     Some(init_fn)
+}
+
+fn primitive_limit_call(src: &Src, segs: &[u32]) -> Option<ConstVal> {
+    let &[receiver, method] = segs else { return None };
+    let kind = K::from_prim_name(seg_name(src, receiver))?;
+    let constant = match seg_name(src, method) {
+        "max_value" => "MAX",
+        "min_value" => "MIN",
+        _ => return None,
+    };
+    prim_assoc_const(kind, constant).map(|(_, val)| val)
 }
 
 pub fn prim_assoc_const(kind: K, name: &str) -> Option<(Ty, ConstVal)> {
@@ -5076,6 +5162,15 @@ fn const_shorthand_callback(world: &mut World, items: &Items, module: u32, field
     Some(ConstVal::Struct(def, Vec::new()))
 }
 
+fn float_from_bits(kind: K, value: ConstVal) -> Option<ConstVal> {
+    let ConstVal::Int(bits) = value else { return None };
+    match kind {
+        K::F64 => Some(ConstVal::Float(u64::try_from(bits).ok()?)),
+        K::F32 => Some(ConstVal::Float(f64::from(f32::from_bits(u32::try_from(bits).ok()?)).to_bits())),
+        _ => None,
+    }
+}
+
 pub fn eval_const_with_self(
     world: &mut World,
     items: &Items,
@@ -5513,6 +5608,14 @@ pub fn eval_const_with_self(
                 return None;
             }
             let method = src.ident(dot + 1);
+            if matches!(method, "len_utf8" | "len_utf16")
+                && children.len() == 1
+                && let ConstVal::Char(raw) = eval_const_with_self(world, items, file, module, self_ty, recv_node, depth + 1)?
+            {
+                let ch = char::from_u32(raw)?;
+                let len = if method == "len_utf8" { ch.len_utf8() } else { ch.len_utf16() };
+                return Some(ConstVal::Int(len as u128));
+            }
             if method == "len" && children.len() == 1 {
                 if let Some(mut recv) = eval_const_with_self(world, items, file, module, self_ty, recv_node, depth + 1) {
                     while let ConstVal::Ref(inner) = recv {
@@ -5703,6 +5806,9 @@ pub fn eval_const_with_self(
                 return ctfe_from_utf8(world, bytes, &mut budget);
             }
             if children.len() == 1 {
+                if let Some(limit) = primitive_limit_call(&src, &segs) {
+                    return Some(limit);
+                }
                 let last = seg_name(&src, *segs.last()?);
                 if matches!(last, "null" | "null_mut") {
                     return Some(ConstVal::Int(0));
@@ -5804,6 +5910,10 @@ pub fn eval_const_with_self(
             if segs.len() >= 2 && children.len() == 2 {
                 let method = seg_name(&src, segs[segs.len() - 1]);
                 let owner = seg_name(&src, segs[segs.len() - 2]);
+                if method == "from_bits" && matches!(owner, "f32" | "f64") {
+                    let value = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)?;
+                    return float_from_bits(K::from_prim_name(owner)?, value);
+                }
                 if method == "new_unchecked" && is_nonzero_wrapper(world, items, module, &src, &segs[..segs.len() - 1]) {
                     let ConstVal::Int(value) = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)? else {
                         return None;
@@ -5898,11 +6008,17 @@ pub fn eval_const_with_self(
             if children.len() - 1 != fields {
                 return None;
             }
-            let adt_args: Vec<Ty> = if !self_ty.is_none() && world.tys.kind(self_ty) == K::Adt && world.tys.a(self_ty) == def {
-                world.tys.args_of(self_ty).to_vec()
+            let owner = if world.kind(def) == DefKind::Variant {
+                world.def_parent[def as usize]
             } else {
-                Vec::new()
+                def
             };
+            let expected = CTFE_EXPECTED_TY.with(|c| c.get());
+            let adt_args = [expected, self_ty]
+                .into_iter()
+                .find(|&ty| !ty.is_none() && world.tys.kind(ty) == K::Adt && world.tys.a(ty) == owner)
+                .map(|ty| world.tys.args_of(ty).to_vec())
+                .unwrap_or_default();
             let mut out = Vec::with_capacity(fields);
             for (idx, &arg) in children[1..].iter().enumerate() {
                 let raw_fty = field_defs[idx].ty;
@@ -5918,7 +6034,11 @@ pub fn eval_const_with_self(
                         Ty::NONE
                     })
                 });
-                let v = eval_const_with_self(world, items, file, module, self_ty, arg, depth + 1);
+                let v = if src.kind(arg) == N::ExprClosure {
+                    static_closure_field(world, items, file, arg, fty)
+                } else {
+                    eval_const_with_self(world, items, file, module, self_ty, arg, depth + 1)
+                };
                 CTFE_EXPECTED_TY.with(|c| c.set(prev_exp));
                 out.push(v?);
             }
@@ -6476,7 +6596,9 @@ pub(crate) fn eval_const_instance(world: &mut World, items: &Items, def: u32, ar
     let mut budget = CTFE_STEPS_MAX;
     let module = module_of(world, def);
     let previous = CTFE_SELF_TY.with(|cell| cell.replace(concrete));
+    let instance = CTFE_INSTANCE.with(|cell| cell.replace((def, world.tys.tuple(args))));
     let result = ctfe_expr(world, items, file, module, body, &mut env, 0, &mut budget);
+    CTFE_INSTANCE.with(|cell| cell.set(instance));
     CTFE_SELF_TY.with(|cell| cell.set(previous));
     ctfe_val(result?)
 }
@@ -6511,7 +6633,7 @@ fn eval_const_fn_with_consts(
             N::Param => {
                 let pchildren = src.children(child);
                 if let Some(&pat) = pchildren.first() {
-                    let ty = pchildren.get(1).copied().map(|tn| ctfe_numeric_ty(&src, tn)).unwrap_or(Ty::NONE);
+                    let ty = ctfe_param_numeric_ty(world, def, param_pats.len(), &src, pchildren.get(1).copied());
                     param_pats.push((pat, ty));
                 }
             }
@@ -7070,7 +7192,7 @@ fn ctfe_call_fn(
             N::Param => {
                 let pchildren = src.children(child);
                 if let Some(&pat) = pchildren.first() {
-                    let ty = pchildren.get(1).copied().map(|tn| ctfe_numeric_ty(&src, tn)).unwrap_or(Ty::NONE);
+                    let ty = ctfe_param_numeric_ty(world, def, param_pats.len(), &src, pchildren.get(1).copied());
                     param_pats.push((pat, ty));
                 }
             }
@@ -7396,6 +7518,19 @@ fn ctfe_eval_binop(world: &World, op: &str, l: ConstVal, r: ConstVal) -> Option<
             Some(ConstVal::Int(out))
         }
     }
+}
+
+fn ctfe_param_numeric_ty(world: &mut World, def: u32, index: usize, src: &Src, ty_node: Option<u32>) -> Ty {
+    let sig = world.def_ty[def as usize];
+    if !sig.is_none()
+        && world.tys.kind(sig) == K::FnPtr
+        && let Some(&raw) = world.tys.args_of(sig).get(index)
+        && let ty = world.normalize_deep(raw)
+        && world.tys.kind(ty).is_numeric()
+    {
+        return ty;
+    }
+    ty_node.map(|node| ctfe_numeric_ty(src, node)).unwrap_or(Ty::NONE)
 }
 
 fn ctfe_numeric_ty(src: &Src, ty_node: u32) -> Ty {
@@ -7811,6 +7946,7 @@ fn ctfe_pat_match_bind(
 }
 
 thread_local! {
+    static CTFE_INSTANCE: std::cell::Cell<(u32, Ty)> = const { std::cell::Cell::new((NONE, Ty::NONE)) };
     static CTFE_SELF_TY: std::cell::Cell<Ty> = const { std::cell::Cell::new(Ty::NONE) };
     static CTFE_EXPECTED_TY: std::cell::Cell<Ty> = const { std::cell::Cell::new(Ty::NONE) };
 }
@@ -8971,7 +9107,39 @@ fn ctfe_expr_with_output(
             if src.tok(tok - 1) != T::Dot || tok >= src.hi(node) {
                 return None;
             }
-            let slot = ctfe_field_slot(world, &mut recv, src.ident(tok))?;
+            let name = src.ident(tok);
+            if let ConstVal::StaticRef(def) = recv {
+                let file = *items.def_file.get(&def)?;
+                let src = items.files[file as usize].src();
+                let item = world.def_node[def as usize];
+                let init = src
+                    .children(item)
+                    .into_iter()
+                    .find(|&n| src.kind(n).category() == nanorust_syntax::Category::Expr)?;
+                if (src.after_attrs(item)..src.lo(init))
+                    .take_while(|&t| src.tok(t) != T::Colon)
+                    .any(|t| src.tok(t) == T::KwMut)
+                {
+                    return None;
+                }
+                if src.kind(init) == N::ExprStruct
+                    && let Some(field) = src.children(init).into_iter().find(|&child| {
+                        src.kind(child) == N::FieldInit
+                            && src.ident(src.after_attrs(child)) == name
+                            && !cfg_off(&src, items.cfg_for(file), child)
+                    })
+                    && let Some(&value) = src.children(field).last()
+                    && src.kind(value) == N::ExprLit
+                {
+                    return eval_const_with_self(world, items, file, module_of(world, def), Ty::NONE, value, depth + 1).map(CtfeCtrl::Val);
+                }
+                recv = if let Some(value) = world.const_values.get(&def) {
+                    value.clone()
+                } else {
+                    eval_const_with_self(world, items, file, module_of(world, def), Ty::NONE, init, depth + 1)?
+                };
+            }
+            let slot = ctfe_field_slot(world, &mut recv, name)?;
             Some(CtfeCtrl::Val(slot.clone()))
         }
         N::ExprCall => {
@@ -8983,6 +9151,9 @@ fn ctfe_expr_with_output(
             let path = *src.children(callee).first()?;
             let segs = segments(&src, path);
             if kids.len() == 1 && !segs.is_empty() {
+                if let Some(limit) = primitive_limit_call(&src, &segs) {
+                    return Some(CtfeCtrl::Val(limit));
+                }
                 let last = seg_name(&src, *segs.last()?);
                 if matches!(last, "null" | "null_mut") {
                     return Some(CtfeCtrl::Val(ConstVal::Int(0)));
@@ -8991,16 +9162,32 @@ fn ctfe_expr_with_output(
                     && let Some(ga) = seg_generic_args(&src, *segs.last()?)
                     && let Some(&targ) = src.children(ga).first()
                 {
+                    let (def, args) = CTFE_INSTANCE.with(|cell| cell.get());
+                    let owner = if def != NONE
+                        && items.def_file.get(&def) == Some(&file)
+                        && let node = world.def_node[def as usize]
+                        && (src.ast.first_descendant(node)..=node).contains(&targ)
+                    {
+                        world.def_parent[def as usize]
+                    } else {
+                        NONE
+                    };
                     let tycx = TyCx {
                         items,
                         module,
-                        self_ty: Ty::NONE,
-                        params: Vec::new(),
+                        self_ty: CTFE_SELF_TY.with(|cell| cell.get()),
+                        params: items.params.get(&owner).cloned().unwrap_or_default(),
                         file,
                         body_scope: &[],
-                        owner: NONE,
+                        owner,
                     };
-                    if let Ok(ty) = tycx.lower_ty(world, targ)
+                    if let Ok(raw) = tycx.lower_ty(world, targ)
+                        && let ty = if owner == NONE {
+                            raw
+                        } else {
+                            let subst = world.tys.args_small(args);
+                            world.subst_ty(raw, &subst)
+                        }
                         && ty != Tys::ERROR
                         && !world.tys.has_param(ty)
                         && let Ok(lid) = crate::layout::layout(world, ty)
@@ -9075,6 +9262,12 @@ fn ctfe_expr_with_output(
             if segs.len() >= 2 && kids.len() == 2 {
                 let method = seg_name(&src, segs[segs.len() - 1]);
                 let owner = seg_name(&src, segs[segs.len() - 2]);
+                if method == "from_bits" && matches!(owner, "f32" | "f64") {
+                    let kind = K::from_prim_name(owner)?;
+                    let value = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)?;
+                    output.clone_from(&Tys::prim(kind));
+                    return Some(CtfeCtrl::Val(float_from_bits(kind, value)?));
+                }
                 if method == "new_unchecked" && is_nonzero_wrapper(world, items, module, &src, &segs[..segs.len() - 1]) {
                     let ConstVal::Int(value) = ctfe_val(ctfe_expr(world, items, file, module, kids[1], env, depth + 1, budget)?)? else {
                         return None;

@@ -92,6 +92,15 @@ pub(super) struct BTreeIterLayout {
     pub(super) kind: BTreeIterKind,
 }
 
+pub(super) struct BTreeUnionLayout {
+    inner: Ty,
+    iter_ty: Ty,
+    peeked: Ty,
+    left: u64,
+    right: u64,
+    pub(super) iter: BTreeIterLayout,
+}
+
 pub(super) struct BTreeIntersectionLayout {
     inner_off: u64,
     inner_ty: Ty,
@@ -514,6 +523,153 @@ impl<'a> Lower<'a> {
             BTreeIterKind::IntoValues => il.bt.v_ty,
             BTreeIterKind::SetInto => il.bt.k_ty,
         }
+    }
+
+    pub(super) fn btree_union_layout(&mut self, ty: Ty) -> R<Option<BTreeUnionLayout>> {
+        if self.world.tys.kind(ty) != K::Adt || !self.world.path_eq(self.world.tys.a(ty), "alloc::collections::btree::set::Union") {
+            return Ok(None);
+        }
+        let (outer, fields) = self.field_layout(ty, NONE)?;
+        let &[inner] = &*fields else { return Ok(None) };
+        let (layout, fields) = self.field_layout(inner, NONE)?;
+        let &[iter_ty, right_ty, peeked] = &*fields else { return Ok(None) };
+        let Some(iter) = self.btree_iter_layout(iter_ty)? else {
+            return Ok(None);
+        };
+        if iter.kind != BTreeIterKind::SetRef || iter_ty != right_ty || !self.is_option_ty(peeked) {
+            return Ok(None);
+        }
+        Ok(Some(BTreeUnionLayout {
+            inner,
+            iter_ty,
+            peeked,
+            left: outer.offsets[0] + layout.offsets[0],
+            right: outer.offsets[0] + layout.offsets[1],
+            iter,
+        }))
+    }
+
+    pub(super) fn emit_btree_union_next(&mut self, addr: Value, layout: &BTreeUnionLayout, ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let item = self.btree_iter_item_ty(&layout.iter);
+        if !self.is_option_ty(ret_ty) || self.world.tys.args_of(ret_ty) != [item] {
+            return Ok(None);
+        }
+        let Some(some) = self.adt_variant_by_name(self.world.tys.a(ret_ty), "Some") else {
+            return Ok(None);
+        };
+        let left = self.ptr_add(addr, layout.left);
+        let right = self.ptr_add(addr, layout.right);
+        let iter = self.lay(layout.iter_ty)?;
+        let size = self.b.iconst(Type::I64, iter.size as u128);
+        let a = self.slot(iter.size, iter.align)?;
+        let b = self.slot(iter.size, iter.align)?;
+        self.b.memcpy(a, left, size);
+        self.b.memcpy(b, right, size);
+        let x = self
+            .emit_btree_iter_step(a, &layout.iter, false, ret_ty, expr)?
+            .ok_or(Error::Unsupported("union left iterator", expr))?;
+        let y = self
+            .emit_btree_iter_step(b, &layout.iter, false, ret_ty, expr)?
+            .ok_or(Error::Unsupported("union right iterator", expr))?;
+        let xp = self.spill(x, ret_ty)?;
+        let yp = self.spill(y, ret_ty)?;
+        let has_x = self
+            .variant_test(xp, ret_ty, some)?
+            .ok_or(Error::Unsupported("union left item", expr))?;
+        let has_y = self
+            .variant_test(yp, ret_ty, some)?
+            .ok_or(Error::Unsupported("union right item", expr))?;
+        let both = self.b.binary(BinaryOp::Band, has_x, has_y);
+        let compare = self.b.create_block();
+        let single = self.b.create_block();
+        let done = self.b.create_block();
+        let result = self.dest(ret_ty)?.ok_or(Error::Unsupported("union item", expr))?;
+        self.b.brif(both, compare, &[], single, &[]);
+        self.b.switch_to_block(single);
+        self.b.memcpy(left, a, size);
+        self.b.memcpy(right, b, size);
+        let first = self.place_addr(xp, ret_ty, expr)?;
+        let second = self.place_addr(yp, ret_ty, expr)?;
+        let chosen = self.b.select(has_x, first, second);
+        let value = self.read(Place::Mem(chosen, None), ret_ty)?;
+        self.store(result, value, ret_ty)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(compare);
+        let kx = self.project_field_any(xp, ret_ty, some, 0, expr)?;
+        let ky = self.project_field_any(yp, ret_ty, some, 0, expr)?;
+        let xv = self.read(kx, item)?;
+        let yv = self.read(ky, item)?;
+        let x_addr = self.scalar(xv, item)?;
+        let y_addr = self.scalar(yv, item)?;
+        let ord = self
+            .btree_cmp_key(x_addr, layout.iter.bt.k_ty, yv, item, expr)?
+            .ok_or(Error::Unsupported("union key comparison", expr))?;
+        let zero = self.b.iconst(Type::I8, 0);
+        let take_left = self.b.icmp(IntCC::Sle, ord, zero);
+        let take_right = self.b.icmp(IntCC::Sge, ord, zero);
+        let update_left = self.b.create_block();
+        let check_right = self.b.create_block();
+        let update_right = self.b.create_block();
+        let chosen = self.b.select(take_left, x_addr, y_addr);
+        let value = self.construct(ret_ty, some, &[V::Scalar(chosen)])?;
+        self.store(result, value, ret_ty)?;
+        self.b.brif(take_left, update_left, &[], check_right, &[]);
+        self.b.switch_to_block(update_left);
+        self.b.memcpy(left, a, size);
+        self.b.jump(check_right, &[]);
+        self.b.switch_to_block(check_right);
+        self.b.brif(take_right, update_right, &[], done, &[]);
+        self.b.switch_to_block(update_right);
+        self.b.memcpy(right, b, size);
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.read(result, ret_ty).map(Some)
+    }
+
+    fn emit_btree_subset(&mut self, left: Value, right: Value, bt: &BTreeLayout, expr: u32) -> R<Option<V>> {
+        let Some(iter_def) = self.world.path_def("alloc::collections::btree::set::Iter") else {
+            return Ok(None);
+        };
+        let iter_ty = self.world.tys.adt(iter_def, &[Tys::REGION, bt.k_ty]);
+        let Some(iter) = self.btree_iter_layout(iter_ty)? else {
+            return Ok(None);
+        };
+        let Some(opt) = self.world.prelude_def("Option", true) else {
+            return Ok(None);
+        };
+        let Some(some) = self.adt_variant_by_name(opt, "Some") else {
+            return Ok(None);
+        };
+        let item = self.btree_iter_item_ty(&iter);
+        let option = self.world.tys.adt(opt, &[item]);
+        let Some(value) = self.emit_btree_iter_init(left, bt, iter_ty, expr)? else {
+            return Ok(None);
+        };
+        let place = self.spill(value, iter_ty)?;
+        let ptr = self.place_addr(place, iter_ty, expr)?;
+        let step = self.b.create_block();
+        let probe = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.jump(step, &[]);
+        self.b.switch_to_block(step);
+        let value = self
+            .emit_btree_iter_step(ptr, &iter, false, option, expr)?
+            .ok_or(Error::Unsupported("subset iterator", expr))?;
+        let place = self.spill(value, option)?;
+        let present = self
+            .variant_test(place, option, some)?
+            .ok_or(Error::Unsupported("subset option", expr))?;
+        self.b.brif(present, probe, &[], done, &[]);
+        self.b.switch_to_block(probe);
+        let field = self.project_field_any(place, option, some, 0, expr)?;
+        let key = self.read(field, item)?;
+        let (found, _, _, _) = self
+            .emit_btree_find(right, bt, key, item, expr)?
+            .ok_or(Error::Unsupported("subset lookup", expr))?;
+        self.b.brif(found, step, &[], done, &[]);
+        self.b.switch_to_block(done);
+        let zero = self.b.iconst(Type::I8, 0);
+        Ok(Some(V::Scalar(self.b.icmp(IntCC::Eq, present, zero))))
     }
 
     pub(super) fn btree_intersection_layout(&mut self, ty: Ty) -> R<Option<BTreeIntersectionLayout>> {
@@ -3321,6 +3477,26 @@ impl<'a> Lower<'a> {
         if name == "new" && values.is_empty() {
             return self.try_lower_btree_default(ret_ty, expr);
         }
+        if name == "from_iter"
+            && values.len() == 1
+            && self.btree_set_layout(ret_ty)?.is_some()
+            && let Some(tr) = self
+                .world
+                .path_def("core::iter::traits::collect::Extend")
+                .or_else(|| self.world.prelude_def("Extend", true))
+            && let Some(extend) = self.world.trait_method(tr, "extend")
+            && let Some(empty) = self.try_lower_btree_default(ret_ty, expr)?
+        {
+            let place = self.spill(empty, ret_ty)?;
+            let ptr = self.place_addr(place, ret_ty, expr)?;
+            let reference = self.world.tys.reference(ret_ty, true);
+            if self
+                .try_lower_btree_method(extend, &[(V::Scalar(ptr), reference), values[0]], Tys::UNIT, expr)?
+                .is_some()
+            {
+                return self.read(place, ret_ty).map(Some);
+            }
+        }
         Ok(None)
     }
 
@@ -4657,6 +4833,13 @@ impl<'a> Lower<'a> {
         }
         if name == "next"
             && values.len() == 1
+            && let Some(layout) = self.btree_union_layout(inner_ty)?
+        {
+            let ptr = self.scalar(values[0].0, recv_ty)?;
+            return self.emit_btree_union_next(ptr, &layout, ret_ty, expr);
+        }
+        if name == "next"
+            && values.len() == 1
             && let Some(layout) = self.btree_intersection_layout(inner_ty)?
         {
             let ptr = self.scalar(values[0].0, recv_ty)?;
@@ -5223,6 +5406,30 @@ impl<'a> Lower<'a> {
                 }
                 "range" if values.len() == 2 => {
                     return self.emit_btree_range_init(map_ptr, &bt, values[1].0, values[1].1, ret_ty, expr);
+                }
+                "is_subset" if values.len() == 2 && values[1].1 == recv_ty && ret_ty == Tys::BOOL => {
+                    let other = self.scalar(values[1].0, recv_ty)?;
+                    let other_map = self.ptr_add(other, map_off);
+                    return self.emit_btree_subset(map_ptr, other_map, &bt, expr);
+                }
+                "union" if values.len() == 2 && values[1].1 == recv_ty => {
+                    let Some(layout) = self.btree_union_layout(ret_ty)? else {
+                        return Ok(None);
+                    };
+                    let Some(none) = self.adt_variant_by_name(self.world.tys.a(layout.peeked), "None") else {
+                        return Ok(None);
+                    };
+                    let other = self.scalar(values[1].0, recv_ty)?;
+                    let other_map = self.ptr_add(other, map_off);
+                    let Some(left) = self.emit_btree_iter_init(map_ptr, &bt, layout.iter_ty, expr)? else {
+                        return Ok(None);
+                    };
+                    let Some(right) = self.emit_btree_iter_init(other_map, &bt, layout.iter_ty, expr)? else {
+                        return Ok(None);
+                    };
+                    let empty = self.construct(layout.peeked, none, &[])?;
+                    let inner = self.construct(layout.inner, NONE, &[left, right, empty])?;
+                    return self.construct(ret_ty, NONE, &[inner]).map(Some);
                 }
                 "intersection" if values.len() == 2 && values[1].1 == recv_ty => {
                     let Some(layout) = self.btree_intersection_layout(ret_ty)? else {
