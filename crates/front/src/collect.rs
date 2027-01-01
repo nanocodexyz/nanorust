@@ -7427,6 +7427,33 @@ fn ctfe_call_fn(
         return None;
     }
     *budget = budget.checked_sub(1)?;
+    if world.ext.def_src.contains_key(&def) && world.name(def) == "new" && matches!(args.len(), 4 | 8) {
+        let sig = world.ext_def_ty(def);
+        if !sig.is_none() && world.tys.kind(sig) == K::FnPtr {
+            let ret = *world.tys.args_of(sig).last()?;
+            if world.tys.kind(ret) == K::Adt {
+                let adt = world.tys.a(ret);
+                if args.len() == 4 && world.path_eq(adt, "core::net::ip_addr::Ipv4Addr") {
+                    let bytes = args
+                        .iter()
+                        .map(|value| {
+                            let ConstVal::Int(octet) = value else { return None };
+                            u8::try_from(*octet).ok()
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    return Some(ConstVal::RawBytes(bytes));
+                }
+                if args.len() == 8 && world.path_eq(adt, "core::net::ip_addr::Ipv6Addr") {
+                    let mut bytes = Vec::with_capacity(16);
+                    for value in args {
+                        let ConstVal::Int(segment) = value else { return None };
+                        bytes.extend_from_slice(&u16::try_from(*segment).ok()?.to_be_bytes());
+                    }
+                    return Some(ConstVal::RawBytes(bytes));
+                }
+            }
+        }
+    }
     let file = *items.def_file.get(&def)?;
     let fn_node = world.def_node[def as usize];
     if fn_node == NONE {

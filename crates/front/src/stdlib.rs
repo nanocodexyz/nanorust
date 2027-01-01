@@ -2119,31 +2119,11 @@ impl<'a> Lower<'a> {
         if let Some(sc) = self.iter_successors_offsets(ty)? {
             return Ok(Some(sc.item_ty));
         }
-        if let Some(ff) = self.iter_from_fn_offsets(ty)? {
-            let opt_ret = match self.world.tys.kind(ff.fn_ty) {
-                K::Closure => {
-                    let id = self.world.tys.a(ff.fn_ty) as usize;
-                    if self.world.closures[id].params.is_empty() {
-                        let cargs = self.world.tys.args_small(ff.fn_ty);
-                        let raw_ret = self.world.subst_ty(self.world.closures[id].ret, &cargs);
-                        Some(self.world.normalize_deep(raw_ret))
-                    } else {
-                        None
-                    }
-                }
-                K::FnPtr => {
-                    let args = self.world.tys.args_of(ff.fn_ty);
-                    if args.len() == 1 { Some(args[0]) } else { None }
-                }
-                _ => None,
-            };
-            if let Some(r) = opt_ret
-                && self.world.tys.kind(r) == K::Adt
-                && self.world.prelude_def("Option", true) == Some(self.world.tys.a(r))
-                && self.world.tys.args_of(r).len() == 1
-            {
-                return Ok(Some(self.world.tys.arg(r, 0)));
-            }
+        if let Some(ff) = self.iter_from_fn_offsets(ty)?
+            && let Some(output) = self.callable_ret_ty(ff.fn_ty, 0)
+            && self.is_option_ty(output)
+        {
+            return Ok(Some(self.world.tys.arg(output, 0)));
         }
         if let Some(item) = self.iter_item_ty_extra(ty)? {
             return Ok(Some(item));
@@ -3100,23 +3080,11 @@ impl<'a> Lower<'a> {
                 };
             }
         }
-        if let Some(ff) = self.iter_from_fn_offsets(iter_ty)? {
+        if let Some(ff) = self.iter_from_fn_offsets(iter_ty)?
+            && self.callable_ret_ty(ff.fn_ty, 0) == Some(ret_ty)
+        {
             let fn_addr = self.ptr_add(iter_addr, ff.fn_off);
-            match self.world.tys.kind(ff.fn_ty) {
-                K::Closure => {
-                    let id = self.world.tys.a(ff.fn_ty) as usize;
-                    if self.world.closures[id].params.is_empty() {
-                        let out = self.call_closure_place(Place::Mem(fn_addr, None), ff.fn_ty, &[], expr)?;
-                        return Ok(Some(out));
-                    }
-                }
-                K::FnPtr if self.world.tys.args_of(ff.fn_ty).len() == 1 => {
-                    let fv = self.read(Place::Mem(fn_addr, None), ff.fn_ty)?;
-                    let out = self.call_fn_ptr_values(fv, ff.fn_ty, &[], ret_ty, expr)?;
-                    return Ok(Some(out));
-                }
-                _ => {}
-            }
+            return self.call_iter_fn(fn_addr, ff.fn_ty, &[], ret_ty, expr).map(Some);
         }
 
         if let Some(v) = self.emit_iter_next_extra(iter_addr, iter_ty, ret_ty, some_v, none_v, expr)? {
@@ -21437,6 +21405,13 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(self.b.select(is_upper, lowered, c))));
             }
         }
+        if matches!(name.as_str(), "to_canonical" | "to_ipv4_mapped")
+            && values.len() == 1
+            && rk.is_ref()
+            && let Some(value) = self.lower_ip_mapping(&name, values[0], ret_ty, expr)?
+        {
+            return Ok(Some(value));
+        }
         if name == "segments"
             && values.len() == 1
             && rk.is_ref()
@@ -24243,6 +24218,81 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         Ok(Some(boxed))
+    }
+
+    fn lower_ip_mapping(&mut self, name: &str, (value, receiver): (V, Ty), ret: Ty, expr: u32) -> R<Option<V>> {
+        let ip = self.world.tys.inner(receiver);
+        if self.world.tys.kind(ip) != K::Adt || self.world.tys.kind(ret) != K::Adt {
+            return Ok(None);
+        }
+        let owner = self.world.tys.a(ip);
+        let canonical = name == "to_canonical";
+        let (mapped_name, original_name) = if canonical {
+            if !self.world.path_eq(owner, "core::net::ip_addr::IpAddr") || ret != ip {
+                return Ok(None);
+            }
+            ("V4", "V6")
+        } else {
+            if !self.world.path_eq(owner, "core::net::ip_addr::Ipv6Addr") || !self.is_option_ty(ret) {
+                return Ok(None);
+            }
+            ("Some", "None")
+        };
+        let result = self.world.tys.a(ret);
+        let Some(mapped) = self.adt_variant_by_name(result, mapped_name) else {
+            return Ok(None);
+        };
+        let Some(original) = self.adt_variant_by_name(result, original_name) else {
+            return Ok(None);
+        };
+        let (_, fields) = self.field_layout(ret, mapped)?;
+        let &[v4] = &*fields else { return Ok(None) };
+        if self.world.tys.kind(v4) != K::Adt || !self.world.path_eq(self.world.tys.a(v4), "core::net::ip_addr::Ipv4Addr") {
+            return Ok(None);
+        }
+        let addr = self.scalar(value, receiver)?;
+        let src = Place::Mem(addr, None);
+        let dst = self.dest(ret)?.ok_or(Error::Unsupported("IP mapping result", expr))?;
+        let convert = self.b.create_block();
+        let keep = self.b.create_block();
+        let done = self.b.create_block();
+        let v6 = if canonical {
+            let inspect = self.b.create_block();
+            let is_v6 = self
+                .variant_test(src, ip, original)?
+                .ok_or(Error::Unsupported("IP address variant", expr))?;
+            self.b.brif(is_v6, inspect, &[], keep, &[]);
+            self.b.switch_to_block(inspect);
+            let payload = self.project_field_any(src, ip, original, 0, expr)?;
+            let (_, types) = self.field_layout(ip, original)?;
+            self.place_addr(payload, types[0], expr)?
+        } else {
+            addr
+        };
+        let prefix = self.b.load(Type::I64, MemFlags::aligned(1), v6, 0);
+        let marker = self.b.load(Type::I32, MemFlags::aligned(1), v6, 8);
+        let zero = self.b.iconst(Type::I64, 0);
+        let mapped_marker = self.b.iconst(Type::I32, u32::from_le_bytes([0, 0, 255, 255]).into());
+        let zero_prefix = self.b.icmp(IntCC::Eq, prefix, zero);
+        let is_marker = self.b.icmp(IntCC::Eq, marker, mapped_marker);
+        let is_mapped = self.b.binary(BinaryOp::Band, zero_prefix, is_marker);
+        self.b.brif(is_mapped, convert, &[], keep, &[]);
+        self.b.switch_to_block(convert);
+        let tail = self.ptr_add(v6, 12);
+        let octets = self.read(Place::Mem(tail, None), v4)?;
+        let converted = self.construct(ret, mapped, &[octets])?;
+        self.store(dst, converted, ret)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(keep);
+        let unchanged = if canonical {
+            self.read(src, ip)?
+        } else {
+            self.construct(ret, original, &[])?
+        };
+        self.store(dst, unchanged, ret)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.read(dst, ret).map(Some)
     }
 
     fn try_lower_duration_abs_diff(&mut self, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
@@ -32807,6 +32857,13 @@ impl<'a> Lower<'a> {
         if ty != receiver && self.world.tys.kind(ty) == K::Dyn {
             return Ok(Some(ty));
         }
+        if self.world.tys.kind(ty) == K::Adt
+            && self.world.lang_def("owned_box") == Some(self.world.tys.a(ty))
+            && let Some(&inner) = self.world.tys.args_of(ty).first()
+            && self.world.tys.kind(inner) == K::Dyn
+        {
+            return Ok(Some(inner));
+        }
         Ok(self.rc_arc_layout(ty)?.filter(|ra| ra.is_dyn).map(|ra| ra.elem_ty))
     }
 
@@ -32860,6 +32917,16 @@ impl<'a> Lower<'a> {
             let addr = self.scalar(recv.0, recv.1)?;
             recv = (self.read(Place::Mem(addr, None), target)?, target);
             target = self.world.tys.inner(target);
+        }
+        if self.world.tys.kind(target) == K::Adt
+            && self.world.lang_def("owned_box") == Some(self.world.tys.a(target))
+            && let Some(&inner) = self.world.tys.args_of(target).first()
+            && self.world.tys.kind(inner) == K::Dyn
+        {
+            let addr = self.scalar(recv.0, recv.1)?;
+            let reference = self.world.tys.reference(inner, false);
+            recv = (self.read(Place::Mem(addr, None), reference)?, reference);
+            target = inner;
         }
         if let Some(ra) = self.rc_arc_layout(target)?.filter(|ra| ra.is_dyn) {
             let addr = self.scalar(recv.0, recv.1)?;
@@ -33096,6 +33163,7 @@ impl<'a> Lower<'a> {
             let text = match self.world.path_small(adt).as_str() {
                 "core::cell::UnsafeCell" => Some("UnsafeCell { .. }"),
                 "core::marker::PhantomPinned" => Some("PhantomPinned"),
+                "core::num::error::TryFromIntError" => Some("TryFromIntError(())"),
                 _ => None,
             };
             if let Some(text) = text {

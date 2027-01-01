@@ -2794,6 +2794,27 @@ impl World {
         }
         if let Some((mrec_id, mc_row)) = self.ext_const_mir(def) {
             let rec = self.ext.recs[mrec_id as usize];
+            if rec.u8(S::McKind, mc_row as usize) == schema::MC_INDIRECT {
+                let row = mc_row as usize;
+                let ga = rec.u32(S::McA, row) as usize;
+                if rec.u8(S::GaKind, ga) & 7 == schema::GA_MEMORY {
+                    let alloc = rec.u32(S::GaA, ga) as usize;
+                    if rec.csr(S::AllocProvStart, alloc).is_empty() {
+                        let ty = self.rec_ty(mrec_id, rec.u32(S::McTy, row))?;
+                        let layout = crate::layout::layout(self, ty).ok()?;
+                        let len = usize::try_from(self.layouts[layout as usize].size).ok()?;
+                        let bytes = rec.csr(S::AllocByteStart, alloc);
+                        let start = bytes.start.checked_add(usize::try_from(rec.u128(S::McValue, row)).ok()?)?;
+                        let end = start.checked_add(len)?;
+                        if end <= bytes.end {
+                            let data = (start..end).map(|at| rec.u8(S::AllocBytes, at)).collect();
+                            let value = crate::world::ConstVal::RawBytes(data);
+                            Arc::make_mut(&mut self.const_values).insert(def, value.clone());
+                            return Some(value);
+                        }
+                    }
+                }
+            }
             if rec.u8(S::McKind, mc_row as usize) == schema::MC_INT {
                 let raw = rec.u128(S::McValue, mc_row as usize);
                 let cty = if self.def_ty[def as usize].is_none() {

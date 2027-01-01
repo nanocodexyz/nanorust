@@ -2770,6 +2770,27 @@ impl<'a> Lower<'a> {
         self.emit_hasher_write_bytes(h_slot, h_ty, tmp, len, expr)
     }
 
+    fn hash_fields(&self, ty: Ty) -> bool {
+        self.world.tys.kind(ty) == K::Tuple
+            || (self.world.tys.kind(ty) == K::Adt
+                && matches!(
+                    self.world.path_small(self.world.tys.a(ty)).as_str(),
+                    "core::net::socket_addr::SocketAddrV4" | "core::net::socket_addr::SocketAddrV6"
+                ))
+    }
+
+    fn ip_hash_kind(&self, ty: Ty) -> Option<K> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return None;
+        }
+        match self.world.path_small(self.world.tys.a(ty)).as_str() {
+            "core::net::ip_addr::Ipv4Addr" => Some(K::U32),
+            "core::net::ip_addr::Ipv6Addr" => Some(K::U128),
+            "core::net::ip_addr::IpAddr" | "core::net::socket_addr::SocketAddr" => Some(K::Adt),
+            _ => None,
+        }
+    }
+
     pub(super) fn emit_hash_value(&mut self, q_val: V, q_ty: Ty, h_slot: Value, h_ty: Ty, expr: u32) -> R<bool> {
         let mut val = q_val;
         let mut ty = q_ty;
@@ -2783,6 +2804,46 @@ impl<'a> Lower<'a> {
         }
         let inner = self.world.tys.inner(ty);
         let ik = self.world.tys.kind(inner);
+        if let Some(kind) = self.ip_hash_kind(inner) {
+            let ptr = self.scalar(val, ty)?;
+            if kind.is_int() {
+                let width = if kind == K::U32 { Type::I32 } else { Type::I128 };
+                let bits = self.b.load(width, MemFlags::aligned(1), ptr, 0);
+                return self.emit_hasher_write_int(h_slot, h_ty, V::Scalar(bits), Tys::prim(kind), expr);
+            }
+            let adt = self.world.tys.a(inner);
+            let Some(v4) = self.adt_variant_by_name(adt, "V4") else {
+                return Ok(false);
+            };
+            let Some(v6) = self.adt_variant_by_name(adt, "V6") else {
+                return Ok(false);
+            };
+            let place = Place::Mem(ptr, None);
+            let Some(is_v6) = self.variant_test(place, inner, v6)? else {
+                return Ok(false);
+            };
+            let tag = self.b.cast(CastOp::Zext, Type::I64, is_v6);
+            if !self.emit_hasher_write_int(h_slot, h_ty, V::Scalar(tag), Tys::ISIZE, expr)? {
+                return Ok(false);
+            }
+            let v4_block = self.b.create_block();
+            let v6_block = self.b.create_block();
+            let join = self.b.create_block();
+            self.b.brif(is_v6, v6_block, &[], v4_block, &[]);
+            for (variant, block) in [(v4, v4_block), (v6, v6_block)] {
+                self.b.switch_to_block(block);
+                let (_, fields) = self.field_layout(inner, variant)?;
+                let payload = self.project_field_any(place, inner, variant, 0, expr)?;
+                let addr = self.place_addr(payload, fields[0], expr)?;
+                let reference = self.world.tys.reference(fields[0], false);
+                if !self.emit_hash_value(V::Scalar(addr), reference, h_slot, h_ty, expr)? {
+                    return Ok(false);
+                }
+                self.b.jump(join, &[]);
+            }
+            self.b.switch_to_block(join);
+            return Ok(true);
+        }
         if ik.is_ptr() && self.lay(inner)?.size == self.lay(Tys::USIZE)?.size {
             let p = self.scalar(val, ty)?;
             let bits = self.read(Place::Mem(p, None), Tys::USIZE)?;
@@ -3010,7 +3071,7 @@ impl<'a> Lower<'a> {
             let slice_ref = self.world.tys.reference(slice_ty, false);
             return self.emit_hash_value(V::Pair(sptr, slen), slice_ref, h_slot, h_ty, expr);
         }
-        if ik == K::Tuple {
+        if self.hash_fields(inner) {
             let (lay, ftys) = self.field_layout(inner, NONE)?;
             if ftys.is_empty() {
                 return Ok(true);
@@ -3050,7 +3111,7 @@ impl<'a> Lower<'a> {
         if ik.is_ptr() {
             return Ok(self.lay(inner)?.size == self.lay(Tys::USIZE)?.size);
         }
-        if ik.is_int() || matches!(ik, K::Bool | K::Char | K::Str) || self.is_rc_arc_str(inner) {
+        if ik.is_int() || matches!(ik, K::Bool | K::Char | K::Str) || self.is_rc_arc_str(inner) || self.ip_hash_kind(inner).is_some() {
             return Ok(true);
         }
         if let Some(bt) = self.btree_map_layout(inner)? {
@@ -3121,7 +3182,7 @@ impl<'a> Lower<'a> {
         {
             return self.can_hash_inner_ty_depth(elem_ty, h_ty, depth + 1);
         }
-        if ik == K::Tuple {
+        if self.hash_fields(inner) {
             let (_, ftys) = self.field_layout(inner, NONE)?;
             for fty in ftys {
                 if !self.can_hash_inner_ty_depth(fty, h_ty, depth + 1)? {

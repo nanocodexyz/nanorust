@@ -187,6 +187,7 @@ struct ClosureFrame {
 #[derive(Clone, Copy)]
 enum DeferredBound {
     Call(u32, Ty),
+    From { trait_def: u32, source: Ty, target: Ty },
     Associated { path: u32, trait_def: u32, receiver: Ty },
 }
 
@@ -3333,7 +3334,7 @@ impl<'a> Cx<'a> {
 
     fn infer_object_projections(&mut self, node: u32, concrete: Ty, object: Ty) -> R<()> {
         let concrete = self.resolve_vars(concrete);
-        if self.world.tys.kind(concrete) != K::Adt || !self.has_unresolved(concrete) {
+        if self.world.tys.kind(concrete) != K::Adt {
             return Ok(());
         }
         let id = self.world.tys.a(object);
@@ -10720,6 +10721,11 @@ impl<'a> Cx<'a> {
         if applicable.is_empty() && !self.world.ext.recs.is_empty() {
             let scope_traits = self.traits_in_scope();
             let mut all_traits: Vec<u32> = scope_traits.to_vec();
+            for &(_, def, is_type) in &self.local_uses {
+                if is_type && self.world.kind(def) == DefKind::Trait && !all_traits.contains(&def) {
+                    all_traits.push(def);
+                }
+            }
             let mut cur_def = self.t.def;
             while cur_def != NONE {
                 if let Some(&(td, _)) = self.world.impl_trait.get(&cur_def) {
@@ -12184,7 +12190,17 @@ impl<'a> Cx<'a> {
                 {
                     let out_r = self.resolve_vars(output);
                     let s_r = self.resolve_vars(s);
-                    let _ = self.unify_unique_trait_impl(from_trait, &[out_r, s_r]);
+                    self.unify_unique_trait_impl(from_trait, &[out_r, s_r])?;
+                    if self.has_unresolved(s_r)
+                        && self.has_unresolved(out_r)
+                        && self.world.path_def("core::convert::Into") == Some(method_parent)
+                    {
+                        self.deferred_bounds.push(DeferredBound::From {
+                            trait_def: from_trait,
+                            source: s_r,
+                            target: out_r,
+                        });
+                    }
                 }
                 if matches!(name_text, "as_ref" | "as_mut") && args.is_empty() && self.has_unresolved(output) {
                     let trait_path = if name_text == "as_mut" {
@@ -16102,8 +16118,13 @@ impl<'a> Cx<'a> {
 
     fn infer_deferred_bounds(&mut self) -> R<()> {
         for index in 0..self.deferred_bounds.len() {
-            let DeferredBound::Call(def, tuple) = self.deferred_bounds[index] else {
-                continue;
+            let (def, tuple) = match self.deferred_bounds[index] {
+                DeferredBound::Call(def, tuple) => (def, tuple),
+                DeferredBound::From { trait_def, source, target } => {
+                    self.unify_unique_trait_impl(trait_def, &[target, source])?;
+                    continue;
+                }
+                DeferredBound::Associated { .. } => continue,
             };
             let generic = self.world.tys.args_small(tuple);
             let resolved = self.resolve_vars(tuple);
@@ -16125,7 +16146,7 @@ impl<'a> Cx<'a> {
                     if args.is_empty() {
                         let raw_sub = self.world.tys.subst(raw, &generic);
                         let subject = self.resolve_vars(raw_sub);
-                        if self.world.tys.kind(subject) == K::Array && self.world.tys.has_infer(subject) {
+                        if matches!(self.world.tys.kind(subject), K::Array | K::Tuple) && self.world.tys.has_infer(subject) {
                             self.unify_trait_args(trait_def, &[subject], true)?;
                         }
                         if self.world.tys.kind(subject) == K::IntVar
@@ -16340,6 +16361,15 @@ impl<'a> Cx<'a> {
         self.world.poll_fn_return(function)
     }
 
+    fn optional_callable_item(&mut self, callable: Ty) -> Option<Ty> {
+        let ret = self.closure_or_fn_ret_ty(callable)?;
+        let option = self.shallow(ret);
+        if self.world.tys.kind(option) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(option)) {
+            return None;
+        }
+        self.world.tys.args_of(option).first().copied()
+    }
+
     fn iter_item_ty(&mut self, ty: Ty, depth: u8) -> Option<Ty> {
         if depth > 8 {
             return None;
@@ -16398,16 +16428,14 @@ impl<'a> Cx<'a> {
                         return Some(ret);
                     }
                 }
+                "FromFn" if args.len() == 1 && self.world.path_eq(def, "core::iter::sources::from_fn::FromFn") => {
+                    if let Some(item) = self.optional_callable_item(args[0]) {
+                        return Some(item);
+                    }
+                }
                 "FilterMap" if args.len() >= 2 => {
-                    let ret = self.closure_or_fn_ret_ty(args[1]);
-                    if let Some(r) = ret {
-                        let rs = self.shallow(r);
-                        if self.world.tys.kind(rs) == K::Adt
-                            && self.world.prelude_def("Option", true) == Some(self.world.tys.a(rs))
-                            && !self.world.tys.args_of(rs).is_empty()
-                        {
-                            return Some(self.world.tys.arg(rs, 0));
-                        }
+                    if let Some(item) = self.optional_callable_item(args[1]) {
+                        return Some(item);
                     }
                 }
                 "Filter" | "Take" | "Skip" | "Rev" | "Peekable" | "Inspect" | "TakeWhile" | "SkipWhile" | "StepBy" | "Fuse" | "Cycle"

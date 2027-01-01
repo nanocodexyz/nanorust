@@ -4056,6 +4056,7 @@ impl<'a> Lower<'a> {
                         | "std::path::PathBuf"
                         | "std::ffi::os_str::OsString"
                         | "core::num::error::ParseIntError"
+                        | "core::num::error::TryFromIntError"
                         | "core::str::error::Utf8Error"
                         | "std::env::VarError"
                 )
